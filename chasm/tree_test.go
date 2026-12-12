@@ -3974,6 +3974,24 @@ func (s *nodeSuite) TestCloseTransaction_ApplyMutation_SideEffectTasks() {
 	s.NoError(err)
 }
 
+func (s *nodeSuite) TestApplyMutation_ChildBeforeParentResetsTaskStatus() {
+	root, err := s.newTestTree(nil)
+	s.NoError(err)
+	child := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		Attributes: &persistencespb.ChasmNodeMetadata_DataAttributes{DataAttributes: &persistencespb.ChasmDataAttributes{}},
+	}}
+	s.NoError(root.applyUpdates(map[string]*persistencespb.ChasmNode{"parent/child": child}, false))
+	parent := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		Attributes: &persistencespb.ChasmNodeMetadata_ComponentAttributes{ComponentAttributes: &persistencespb.ChasmComponentAttributes{
+			SideEffectTasks: []*persistencespb.ChasmComponentAttributes_Task{{PhysicalTaskStatus: physicalTaskStatusCreated}},
+			PureTasks:       []*persistencespb.ChasmComponentAttributes_Task{{PhysicalTaskStatus: physicalTaskStatusCreated}},
+		}},
+	}}
+	s.NoError(root.applyUpdates(map[string]*persistencespb.ChasmNode{"parent": parent}, false))
+	s.Equal(physicalTaskStatusNone, parent.GetMetadata().GetComponentAttributes().GetSideEffectTasks()[0].GetPhysicalTaskStatus())
+	s.Equal(physicalTaskStatusNone, parent.GetMetadata().GetComponentAttributes().GetPureTasks()[0].GetPhysicalTaskStatus())
+}
+
 func (s *nodeSuite) TestCloseTransaction_ApplyMutation_PureTasks() {
 	now := s.timeSource.Now().UTC()
 	persistenceNodes := map[string]*persistencespb.ChasmNode{

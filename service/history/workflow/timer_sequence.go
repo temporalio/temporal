@@ -3,12 +3,14 @@
 package workflow
 
 import (
+	"context"
 	"sort"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/primitives/timestamp"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -57,7 +59,7 @@ type (
 		CreateNextActivityTimer() (bool, error)
 
 		LoadAndSortUserTimers() []TimerSequenceID
-		LoadAndSortActivityTimers() []TimerSequenceID
+		LoadAndSortActivityTimers() ([]TimerSequenceID, error)
 	}
 
 	timerSequenceImpl struct {
@@ -117,7 +119,10 @@ func (t *timerSequenceImpl) CreateNextUserTimer() (bool, error) {
 
 func (t *timerSequenceImpl) CreateNextActivityTimer() (bool, error) {
 
-	sequenceIDs := t.LoadAndSortActivityTimers()
+	sequenceIDs, err := t.LoadAndSortActivityTimers()
+	if err != nil {
+		return false, err
+	}
 	if len(sequenceIDs) == 0 {
 		return false, nil
 	}
@@ -142,7 +147,6 @@ func (t *timerSequenceImpl) CreateNextActivityTimer() (bool, error) {
 	}
 	// mark timer task mask as indication that timer task is generated
 	activityInfo.TimerTaskStatus |= timerTypeToTimerMask(firstTimerTask.TimerType)
-	var err error
 	var timerTaskStamp *time.Time
 	if firstTimerTask.TimerType == enumspb.TIMEOUT_TYPE_HEARTBEAT {
 		timerTaskStamp = &firstTimerTask.Timestamp
@@ -178,15 +182,26 @@ func (t *timerSequenceImpl) LoadAndSortUserTimers() []TimerSequenceID {
 	return timers
 }
 
-func (t *timerSequenceImpl) LoadAndSortActivityTimers() []TimerSequenceID {
+func (t *timerSequenceImpl) LoadAndSortActivityTimers() ([]TimerSequenceID, error) {
 	// there can be 4 timer per activity
 	// see TimerType
 	pendingActivities := t.mutableState.GetPendingActivityInfos()
 	activityTimers := make(TimerSequenceIDs, 0, len(pendingActivities)*4)
+	var chasmWorkflow *chasmworkflow.Workflow
+	if len(pendingActivities) > 0 && t.mutableState.ChasmEnabled() && t.mutableState.IsWorkflow() {
+		wf, _, err := t.mutableState.ChasmWorkflowComponentReadOnly(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		chasmWorkflow = wf
+	}
 
 	for _, activityInfo := range pendingActivities {
 		// skip activities that are paused
 		if activityInfo.Paused {
+			continue
+		}
+		if chasmWorkflow != nil && chasmWorkflow.HasActivity(activityInfo.GetScheduledEventId()) {
 			continue
 		}
 		if sequenceID, ok := t.getActivityScheduleToCloseTimeout(
@@ -215,7 +230,7 @@ func (t *timerSequenceImpl) LoadAndSortActivityTimers() []TimerSequenceID {
 	}
 
 	sort.Sort(activityTimers)
-	return activityTimers
+	return activityTimers, nil
 }
 
 func (t *timerSequenceImpl) getUserTimerTimeout(

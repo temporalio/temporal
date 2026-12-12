@@ -237,18 +237,18 @@ func (t *timerQueueActiveTaskExecutor) executeActivityTimeoutTask(
 	// one heartbeat task was persisted multiple times with different taskIDs due to the retry logic
 	// for updating workflow execution. In that case, only one new heartbeat timeout task should be
 	// created.
-	isHeartBeatTask := task.TimeoutType == enumspb.TIMEOUT_TYPE_HEARTBEAT
-	ai, heartbeatTimeoutVis, ok := mutableState.GetActivityInfoWithTimerHeartbeat(task.EventID)
-	if isHeartBeatTask && ok && queues.IsTimeExpired(task, task.GetVisibilityTime(), mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis)) {
-		if err := mutableState.UpdateActivityTaskStatusWithTimerHeartbeat(
-			ai.ScheduledEventId, ai.TimerTaskStatus&^workflow.TimerTaskStatusCreatedHeartbeat, nil); err != nil {
-			return err
-		}
-		updateMutableState = true
+	updated, err := clearExpiredActivityHeartbeatTimer(ctx, mutableState, task)
+	if err != nil {
+		return err
 	}
+	updateMutableState = updated
 
+	timerSequenceIDs, err := timerSequence.LoadAndSortActivityTimers()
+	if err != nil {
+		return err
+	}
 Loop:
-	for _, timerSequenceID := range timerSequence.LoadAndSortActivityTimers() {
+	for _, timerSequenceID := range timerSequenceIDs {
 		if !queues.IsTimeExpired(task, referenceTime, mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(timerSequenceID.Timestamp)) {
 			// timer sequence IDs are sorted, once there is one timer
 			// sequence ID not expired, all after that wil not expired
@@ -278,6 +278,26 @@ Loop:
 		return errNoTimerFired
 	}
 	return t.updateWorkflowExecution(ctx, weContext, mutableState, scheduleWorkflowTask)
+}
+
+func clearExpiredActivityHeartbeatTimer(ctx context.Context, mutableState historyi.MutableState, task *tasks.ActivityTimeoutTask) (bool, error) {
+	ai, heartbeatTimeoutVis, ok := mutableState.GetActivityInfoWithTimerHeartbeat(task.EventID)
+	if task.TimeoutType != enumspb.TIMEOUT_TYPE_HEARTBEAT || !ok || !queues.IsTimeExpired(task, task.GetVisibilityTime(), mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis)) {
+		return false, nil
+	}
+	if mutableState.ChasmEnabled() {
+		wf, _, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+		if err != nil {
+			return false, err
+		}
+		if wf.HasActivity(ai.GetScheduledEventId()) {
+			return false, nil
+		}
+	}
+	if err := mutableState.UpdateActivityTaskStatusWithTimerHeartbeat(ai.ScheduledEventId, ai.TimerTaskStatus&^workflow.TimerTaskStatusCreatedHeartbeat, nil); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type processingActivityTimeoutResult struct {

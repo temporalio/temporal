@@ -31,18 +31,25 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/chasm"
 	chasmactivity "go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -61,6 +68,1067 @@ func TestActivityTestSuite(t *testing.T) {
 
 func TestActivityClientTestSuite(t *testing.T) {
 	parallelsuite.Run(t, &ActivityClientTestSuite{})
+}
+
+func (s *ActivityTestSuite) TestHandoffActivityRejectsTimeSkipping() {
+	s.T().Run("enable with pending activity", func(t *testing.T) {
+		env := newActivityParityEnv(t)
+		env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
+		cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err := env.FrontendClient().UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
+			Namespace: env.Namespace().String(), WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+			WorkflowExecutionOptions: &workflowpb.WorkflowExecutionOptions{TimeSkippingConfig: &commonpb.TimeSkippingConfig{Enabled: true}},
+			UpdateMask:               &fieldmaskpb.FieldMask{Paths: []string{"time_skipping_config"}},
+		})
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+		require.ErrorContains(t, err, "time skipping is not supported")
+	})
+	s.T().Run("schedule with time skipping enabled", func(t *testing.T) {
+		env := newActivityParityEnv(t)
+		env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		client := env.FrontendClient()
+		tv := env.Tv()
+		started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+			TaskQueue: tv.TaskQueue(), RequestId: uuid.NewString(), TimeSkippingConfig: &commonpb.TimeSkippingConfig{Enabled: true},
+		})
+		require.NoError(t, err)
+		task, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(),
+		})
+		require.NoError(t, err)
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId: "handoff", ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+						StartToCloseTimeout: durationpb.New(time.Minute), HandoffOptions: &activitypb.HandoffOptions{},
+					},
+				},
+			}},
+		})
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+		require.ErrorContains(t, err, "time skipping")
+		history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+		})
+		require.NoError(t, err)
+		var failure *historypb.WorkflowTaskFailedEventAttributes
+		for _, event := range history.GetHistory().GetEvents() {
+			if event.GetWorkflowTaskFailedEventAttributes() != nil {
+				failure = event.GetWorkflowTaskFailedEventAttributes()
+			}
+		}
+		require.NotNil(t, failure)
+		require.Contains(t, failure.GetFailure().GetMessage(), "time skipping")
+	})
+}
+
+func (s *ActivityTestSuite) TestResetBeforeEmbeddedActivitySchedule() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	var resetPoint, scheduledID int64
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED && resetPoint == 0 {
+			resetPoint = event.GetEventId()
+		}
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+			scheduledID = event.GetEventId()
+		}
+	}
+	require.Positive(t, resetPoint)
+	require.Greater(t, scheduledID, resetPoint)
+	task := a.pollForTask(t, 10*time.Second)
+	_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "hold-workflow-task-open",
+	})
+	require.NoError(t, err)
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, wft.GetTaskToken())
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	shardID := common.WorkflowIDToHistoryShard(env.NamespaceID().String(), a.workflowID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+	before, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+		ShardID: shardID, NamespaceID: env.NamespaceID().String(), WorkflowID: a.workflowID,
+		RunID: a.runID, ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	require.NoError(t, err)
+	var bufferedStart, bufferedCompletion bool
+	for _, event := range before.State.GetBufferedEvents() {
+		bufferedStart = bufferedStart || event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED
+		bufferedCompletion = bufferedCompletion || event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED
+	}
+	require.True(t, bufferedStart, "the deferred activity start must be buffered while the workflow task is open")
+	require.True(t, bufferedCompletion, "completion must be buffered while the workflow task is open")
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: resetPoint, Reason: "test reset before activity schedule",
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+	}()
+	description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+	})
+	require.NoError(t, err)
+	require.Empty(t, description.GetPendingActivities())
+	resetHistory, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+	})
+	require.NoError(t, err)
+	for _, event := range resetHistory.GetHistory().GetEvents() {
+		require.NotEqual(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, event.GetEventType(), "activity events after the reset point must not be cherry-picked")
+		require.NotEqual(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, event.GetEventType(), "buffered activity start must not be cherry-picked")
+		require.NotEqual(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, event.GetEventType(), "activity completion after the reset point must not be cherry-picked")
+	}
+	state, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+		ShardID: shardID, NamespaceID: env.NamespaceID().String(), WorkflowID: a.workflowID,
+		RunID: reset.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	require.NoError(t, err)
+	for encodedPath := range state.State.ChasmNodes {
+		path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
+		require.NoError(t, err)
+		require.False(t, len(path) > 1 && path[0] == "Activities", "activity child exists before its schedule event: %v", path)
+	}
+}
+
+func (s *ActivityTestSuite) TestResetReconstructsEmbeddedActivityWithFeatureDisabled() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+
+	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "reset-point",
+	})
+	require.NoError(t, err)
+	workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+	})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	var resetPoint int64
+	var originalScheduleTime time.Time
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+			originalScheduleTime = event.GetEventTime().AsTime()
+		}
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+		}
+	}
+	require.Positive(t, resetPoint)
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+	}})
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: resetPoint, Reason: "test embedded activity reconstruction",
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, a.runID, reset.GetRunId())
+	defer func() {
+		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+	}()
+	_, err = client.PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	task, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+	})
+	require.NoError(t, err)
+	require.Equal(t, reset.GetRunId(), task.GetWorkflowExecution().GetRunId())
+	token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
+	require.NoError(t, err)
+	require.NotEmpty(t, token.GetComponentRef(), "reset must preserve CHASM ownership")
+	require.NotNil(t, task.GetHandoffOptions(), "reset must recover options even when new admission is disabled")
+	require.False(t, originalScheduleTime.IsZero())
+	require.True(t, task.GetScheduledTime().AsTime().After(originalScheduleTime), "reset must rebase the scheduled activity time")
+	_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID,
+		ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},
+		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}}, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err, "ordinary edits to an existing owner must remain available")
+	update := &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID,
+		ActivityOptions: &activitypb.ActivityOptions{}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: uuid.NewString(),
+	}
+	_, err = client.UpdateActivityExecutionOptions(ctx, update)
+	require.NoError(t, err)
+	update.ActivityOptions = &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}}
+	update.RequestId = uuid.NewString()
+	_, err = client.UpdateActivityExecutionOptions(ctx, update)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument), "re-adding absent options requires admission")
+	restore := &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID,
+		RestoreOriginal: true, RequestId: uuid.NewString(),
+	}
+	_, err = client.UpdateActivityExecutionOptions(ctx, restore)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument), "restoring absent options requires admission")
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true,
+	}})
+	restore.RequestId = uuid.NewString()
+	_, err = client.UpdateActivityExecutionOptions(ctx, restore)
+	require.NoError(t, err)
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+	}})
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+	})
+	require.NoError(t, err, "a recovered activity must remain completable while admission is disabled")
+}
+
+func (s *ActivityTestSuite) TestResetEmbeddedActivityTimeoutWithFeatureDisabled() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	cfg := activityConfig{MaxAttempts: 1, StartToClose: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "reset-point",
+	})
+	require.NoError(t, err)
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+	})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: wft.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	var resetPoint int64
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+		}
+	}
+	require.Positive(t, resetPoint)
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+	}})
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: resetPoint, Reason: "test recovered timeout",
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+	}()
+	task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+	})
+	require.NoError(t, err)
+	require.Equal(t, reset.GetRunId(), task.GetWorkflowExecution().GetRunId())
+	token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
+	require.NoError(t, err)
+	require.NotEmpty(t, token.GetComponentRef())
+	resetExecution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()}
+	await.Require(ctx, t, func(t *await.T) {
+		history, err := client.GetWorkflowExecutionHistory(t.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: env.Namespace().String(), Execution: resetExecution,
+		})
+		require.NoError(t, err)
+		var timeout *historypb.ActivityTaskTimedOutEventAttributes
+		for _, event := range history.GetHistory().GetEvents() {
+			if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT {
+				timeout = event.GetActivityTaskTimedOutEventAttributes()
+			}
+		}
+		require.NotNil(t, timeout)
+		require.Equal(t, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, timeout.GetFailure().GetTimeoutFailureInfo().GetTimeoutType())
+	}, 20*time.Second, 100*time.Millisecond)
+}
+
+func (s *ActivityTestSuite) TestResetEmbeddedActivityAfterRecordedStart() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	oldTask := a.pollForTask(t, 10*time.Second)
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "recorded-start-fixture",
+	})
+	require.NoError(t, err)
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+	})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: wft.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	adminState, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	branch, err := versionhistory.GetCurrentVersionHistory(adminState.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories())
+	require.NoError(t, err)
+	shardID := common.WorkflowIDToHistoryShard(env.NamespaceID().String(), a.workflowID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+	manager := env.GetTestCluster().ExecutionManager()
+	history, err := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{
+		ShardID: shardID, BranchToken: branch.GetBranchToken(), MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100,
+	})
+	require.NoError(t, err)
+	require.Empty(t, history.NextPageToken)
+	var workflowCompleted, activityStarted, signalEvent *historypb.HistoryEvent
+	for _, batch := range history.History {
+		for _, event := range batch.GetEvents() {
+			switch event.GetEventType() {
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				workflowCompleted = event
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+				activityStarted = event
+			case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
+				signalEvent = event
+			default:
+				continue
+			}
+		}
+	}
+	require.NotNil(t, workflowCompleted)
+	require.NotNil(t, activityStarted)
+	require.NotNil(t, signalEvent)
+	require.Less(t, signalEvent.GetEventId(), workflowCompleted.GetEventId())
+	require.Less(t, workflowCompleted.GetEventId(), activityStarted.GetEventId())
+	startedID, oldStartedID, resetPoint := signalEvent.GetEventId(), activityStarted.GetEventId(), workflowCompleted.GetEventId()
+	// Construct recorded-start history while preserving workflow-task batch boundaries.
+	startedFixture, signalFixture := common.CloneProto(activityStarted), common.CloneProto(signalEvent)
+	startedFixture.EventId, signalFixture.EventId = startedID, oldStartedID
+	var previousTransactionID int64
+	for i, batch := range history.History {
+		for index, event := range batch.GetEvents() {
+			switch event.GetEventId() {
+			case startedID:
+				batch.Events[index] = startedFixture
+			case oldStartedID:
+				batch.Events[index] = signalFixture
+			default:
+				if attr := event.GetActivityTaskCompletedEventAttributes(); attr != nil && attr.GetStartedEventId() == oldStartedID {
+					attr.StartedEventId = startedID
+				}
+			}
+		}
+		transactionID := history.TransactionIDs[i] + 1
+		_, err = manager.AppendHistoryNodes(ctx, &persistence.AppendHistoryNodesRequest{
+			ShardID: shardID, BranchToken: branch.GetBranchToken(), Events: batch.GetEvents(),
+			PrevTransactionID: previousTransactionID, TransactionID: transactionID,
+		})
+		require.NoError(t, err)
+		previousTransactionID = transactionID
+	}
+	rewritten, err := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{
+		ShardID: shardID, BranchToken: branch.GetBranchToken(), MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100,
+	})
+	require.NoError(t, err)
+	var lastID int64
+	for _, batch := range rewritten.History {
+		for _, event := range batch.GetEvents() {
+			require.Equal(t, lastID+1, event.GetEventId())
+			lastID = event.GetEventId()
+		}
+	}
+	require.GreaterOrEqual(t, lastID, oldStartedID)
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: resetPoint, Reason: "recorded activity start fixture",
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+	}()
+	resetExecution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()}
+	resetHistory, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: resetExecution,
+	})
+	require.NoError(t, err)
+	var sawStart, sawFailure bool
+	for _, event := range resetHistory.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED && event.GetEventId() == startedID {
+			sawStart = true
+		}
+		if failure := event.GetActivityTaskFailedEventAttributes(); failure != nil {
+			require.Equal(t, startedID, failure.GetStartedEventId())
+			require.Equal(t, enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, failure.GetRetryState())
+			sawFailure = true
+		}
+	}
+	require.True(t, sawStart)
+	require.True(t, sawFailure, "reset must record the failure of the started activity")
+	description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: resetExecution,
+	})
+	require.NoError(t, err)
+	require.Empty(t, description.GetPendingActivities())
+	state, err := manager.GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+		ShardID: shardID, NamespaceID: env.NamespaceID().String(), WorkflowID: a.workflowID,
+		RunID: reset.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	require.NoError(t, err)
+	for encodedPath := range state.State.ChasmNodes {
+		path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
+		require.NoError(t, err)
+		require.False(t, len(path) > 1 && path[0] == "Activities", "reset must remove the failed activity child")
+	}
+}
+
+func (s *ActivityTestSuite) TestResetEmbeddedActivityRejectsOldRunToken() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{
+		InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3,
+	}}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	oldTask := a.pollForTask(t, 10*time.Second)
+	_, err := client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
+		Failure: &failurepb.Failure{Message: "retry before reset", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{},
+		}},
+	})
+	require.NoError(t, err)
+	oldTask = a.pollForTask(t, 10*time.Second)
+	require.EqualValues(t, 2, oldTask.GetHandoffAttempt())
+	_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	beforeReset, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, beforeReset.GetPendingActivities(), 1)
+	require.True(t, beforeReset.GetPendingActivities()[0].GetHandedOff())
+
+	_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "reset-point",
+	})
+	require.NoError(t, err)
+	workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+	})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(),
+	})
+	require.NoError(t, err)
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	var resetPoint int64
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+		}
+	}
+	require.Positive(t, resetPoint)
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+		WorkflowTaskFinishEventId: resetPoint, Reason: "test old activity token after reset",
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+	}()
+
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
+	})
+	require.ErrorAs(t, err, new(*serviceerror.NotFound), "a token from the old run must not complete the reset run's activity")
+	afterReset, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+	})
+	require.NoError(t, err)
+	require.Len(t, afterReset.GetPendingActivities(), 1)
+	require.False(t, afterReset.GetPendingActivities()[0].GetHandedOff(), "historyless handoff must not be copied into the reset run")
+	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	newTask, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+	})
+	require.NoError(t, err)
+	require.Equal(t, reset.GetRunId(), newTask.GetWorkflowExecution().GetRunId())
+	require.EqualValues(t, 1, newTask.GetAttempt())
+	require.EqualValues(t, 1, newTask.GetHandoffAttempt(), "historyless retries must not be copied into the reset run")
+	newToken, err := tasktoken.NewSerializer().Deserialize(newTask.GetTaskToken())
+	require.NoError(t, err)
+	require.NotEmpty(t, newToken.GetComponentRef())
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: newTask.GetTaskToken(),
+	})
+	require.NoError(t, err)
+}
+
+func (s *ActivityTestSuite) TestResetAfterEmbeddedActivityTerminalRemovesChild() {
+	for _, terminal := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+	} {
+		s.T().Run(terminal.String(), func(t *testing.T) {
+			env := newActivityParityEnv(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			client := env.FrontendClient()
+			cfg := activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}
+			if terminal == enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT {
+				cfg.StartToClose = activityShortTimeout
+			}
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			task := a.pollForTask(t, 10*time.Second)
+			var err error
+			switch terminal {
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+				_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+					Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+				})
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+				_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+					Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+					Failure: &failurepb.Failure{FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+						ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{NonRetryable: true},
+					}},
+				})
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+				token, tokenErr := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
+				require.NoError(t, tokenErr)
+				_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}, SignalName: "cancel",
+				})
+				require.NoError(t, err)
+				cancelTask, pollErr := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+				})
+				require.NoError(t, pollErr)
+				_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(), TaskToken: cancelTask.GetTaskToken(),
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+							RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: token.GetScheduledEventId()},
+						},
+					}},
+				})
+				require.NoError(t, err)
+				_, err = client.RespondActivityTaskCanceled(ctx, &workflowservice.RespondActivityTaskCanceledRequest{
+					Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+				})
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+				// The server generates the timeout while the workflow task poll waits below.
+			default:
+				t.Fatalf("unexpected terminal event: %v", terminal)
+			}
+			require.NoError(t, err)
+			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+			})
+			require.NoError(t, err)
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(),
+			})
+			require.NoError(t, err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+			history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: env.Namespace().String(), Execution: execution,
+			})
+			require.NoError(t, err)
+			var resetPoint int64
+			var sawTerminal bool
+			for _, event := range history.GetHistory().GetEvents() {
+				if event.GetEventType() == terminal {
+					sawTerminal = true
+				}
+				if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED && sawTerminal {
+					resetPoint = event.GetEventId()
+				}
+			}
+			require.Positive(t, resetPoint, "reset must occur after the terminal activity event")
+			reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+				WorkflowTaskFinishEventId: resetPoint, Reason: "test completed activity reconstruction",
+			})
+			require.NoError(t, err)
+			defer func() {
+				_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+			}()
+			shardID := common.WorkflowIDToHistoryShard(env.NamespaceID().String(), a.workflowID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+			state, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+				ShardID: shardID, NamespaceID: env.NamespaceID().String(), WorkflowID: a.workflowID,
+				RunID: reset.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+			})
+			require.NoError(t, err)
+			for encodedPath := range state.State.ChasmNodes {
+				path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
+				require.NoError(t, err)
+				require.False(t, len(path) > 1 && path[0] == "Activities", "terminal activity child survived reset: %v", path)
+			}
+			if terminal == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED {
+				resetTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+				})
+				require.NoError(t, err)
+				require.Equal(t, reset.GetRunId(), resetTask.GetWorkflowExecution().GetRunId())
+				_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(), TaskToken: resetTask.GetTaskToken(),
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+							ActivityId: a.activityID, ActivityType: task.GetActivityType(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+							StartToCloseTimeout: durationpb.New(time.Minute), HandoffOptions: &activitypb.HandoffOptions{},
+						}},
+					}},
+				})
+				require.NoError(t, err)
+				reused, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+				})
+				require.NoError(t, err)
+				require.Equal(t, a.activityID, reused.GetActivityId())
+				require.Equal(t, reset.GetRunId(), reused.GetWorkflowExecution().GetRunId())
+				_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+					Namespace: env.Namespace().String(), TaskToken: reused.GetTaskToken(),
+				})
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func (s *ActivityTestSuite) TestResetPreservesPendingActivityCancellation() {
+	for _, tc := range []struct {
+		name    string
+		options *activitypb.HandoffOptions
+	}{
+		{name: "mutable-state"},
+		{name: "chasm", options: &activitypb.HandoffOptions{}},
+	} {
+		s.T().Run(tc.name, func(t *testing.T) {
+			env := newActivityParityEnv(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			client := env.FrontendClient()
+			cfg := activityConfig{MaxAttempts: 2, HandoffOptions: tc.options}
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			task := a.pollForTask(t, 10*time.Second)
+			token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
+			require.NoError(t, err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+			_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "cancel",
+			})
+			require.NoError(t, err)
+			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+			})
+			require.NoError(t, err)
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(),
+				Commands: []*commandpb.Command{{
+					CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+						RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: token.GetScheduledEventId()},
+					},
+				}},
+			})
+			require.NoError(t, err)
+			_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "reset-point",
+			})
+			require.NoError(t, err)
+			workflowTask, err = client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+			})
+			require.NoError(t, err)
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(),
+			})
+			require.NoError(t, err)
+			history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: env.Namespace().String(), Execution: execution,
+			})
+			require.NoError(t, err)
+			var resetPoint int64
+			var sawCancelRequest bool
+			for _, event := range history.GetHistory().GetEvents() {
+				if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED {
+					sawCancelRequest = true
+				}
+				if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED && sawCancelRequest {
+					resetPoint = event.GetEventId()
+				}
+			}
+			require.Positive(t, resetPoint)
+			reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
+				WorkflowTaskFinishEventId: resetPoint, Reason: "test pending activity cancellation",
+			})
+			require.NoError(t, err)
+			defer func() {
+				_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
+			}()
+			newTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+			})
+			require.NoError(t, err)
+			require.Equal(t, reset.GetRunId(), newTask.GetWorkflowExecution().GetRunId())
+			heartbeat, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+				Namespace: env.Namespace().String(), TaskToken: newTask.GetTaskToken(),
+			})
+			require.NoError(t, err)
+			require.True(t, heartbeat.GetCancelRequested(), "the reset run must retain the pending cancellation")
+		})
+	}
+}
+
+func (s *ActivityTestSuite) TestEmbeddedActivityInputIsNotDuplicatedInMutableState() {
+	t := s.T()
+	env := testcore.NewEnv(t, testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.MutableStateSizeLimitError, 64*1024))
+	ctx, tv, client := s.Context(), env.Tv(), env.FrontendClient()
+	input := payloads.EncodeString(strings.Repeat("x", 160*1024))
+	sizes := make(map[string]int)
+	for _, owner := range []string{"legacy", "chasm"} {
+		workflowID := tv.WorkflowID() + "-" + owner
+		started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(), WorkflowId: workflowID, WorkflowType: tv.WorkflowType(),
+			TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID() + owner,
+		})
+		require.NoError(t, err)
+		task, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, workflowID, task.GetWorkflowExecution().GetWorkflowId())
+		attrs := &commandpb.ScheduleActivityTaskCommandAttributes{
+			ActivityId: "activity", ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(), Input: input,
+			StartToCloseTimeout: durationpb.New(time.Minute),
+		}
+		if owner == "chasm" {
+			attrs.HandoffOptions = &activitypb.HandoffOptions{}
+		}
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes:  &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs},
+			}},
+		})
+		require.NoError(t, err)
+		persisted, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+			Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()},
+		})
+		require.NoError(t, err)
+		sizes[owner] = proto.Size(persisted.GetDatabaseMutableState())
+	}
+	require.Less(t, sizes["chasm"], sizes["legacy"]+32*1024,
+		"the embedded activity must not retain another copy of its large history-backed input")
+	require.Greater(t, proto.Size(input), 64*1024)
+	for _, owner := range []string{"legacy", "chasm"} {
+		require.Less(t, sizes[owner], 64*1024, "%s mutable state must fit under the configured limit", owner)
+	}
+	for range 2 {
+		task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, task.GetTaskToken())
+		protorequire.ProtoEqual(t, input, task.GetInput())
+	}
+}
+
+func (s *ActivityTestSuite) TestMixedOwnerBulkResetRunningActivities() {
+	t := s.T()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+	)
+	ctx, tv, client := s.Context(), env.Tv(), env.FrontendClient()
+	started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+		TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+	})
+	require.NoError(t, err)
+	workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+	})
+	require.NoError(t, err)
+	commands := make([]*commandpb.Command, 0, 2)
+	for _, id := range []string{"legacy", "chasm"} {
+		attrs := &commandpb.ScheduleActivityTaskCommandAttributes{
+			ActivityId: id, ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+			StartToCloseTimeout: durationpb.New(time.Minute),
+		}
+		if id == "chasm" {
+			attrs.HandoffOptions = &activitypb.HandoffOptions{}
+		}
+		commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}})
+	}
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(), Commands: commands,
+	})
+	require.NoError(t, err)
+	tasks := make(map[string]*workflowservice.PollActivityTaskQueueResponse)
+	for range 2 {
+		task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, task.GetTaskToken())
+		tasks[task.GetActivityId()] = task
+	}
+	require.Len(t, tasks, 2)
+	execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+	_, err = client.PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+		Activity: &workflowservice.PauseActivityRequest_Type{Type: tv.ActivityType().GetName()},
+	})
+	require.NoError(t, err)
+	_, err = client.ResetActivity(ctx, &workflowservice.ResetActivityRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+		Activity: &workflowservice.ResetActivityRequest_MatchAll{MatchAll: true}, KeepPaused: true,
+	})
+	require.NoError(t, err)
+	for _, id := range []string{"legacy", "chasm"} {
+		response, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+			Namespace: env.Namespace().String(), TaskToken: tasks[id].GetTaskToken(),
+		})
+		require.NoError(t, err, "%s worker token must stay valid", id)
+		require.True(t, response.GetActivityReset(), "%s must receive the pending reset", id)
+		_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+			Namespace: env.Namespace().String(), TaskToken: tasks[id].GetTaskToken(),
+			Failure: &failurepb.Failure{Message: "finish the running attempt", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+				ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{},
+			}},
+		})
+		require.NoError(t, err, "%s must accept the active worker's failure", id)
+	}
+	description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, description.GetPendingActivities(), 2)
+	for _, info := range description.GetPendingActivities() {
+		require.True(t, info.GetPaused(), "%s must remain paused", info.GetActivityId())
+		expectedAttempt := int32(1)
+		if info.GetActivityId() == "legacy" {
+			expectedAttempt = 2
+		}
+		require.Equal(t, expectedAttempt, info.GetAttempt(), "%s must retain its owner's deferred-reset behavior", info.GetActivityId())
+	}
+	_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+		Activity: &workflowservice.UnpauseActivityRequest_Id{Id: "chasm"},
+	})
+	require.NoError(t, err)
+	description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, description.GetPendingActivities(), 2)
+	for _, info := range description.GetPendingActivities() {
+		require.Equal(t, info.GetActivityId() == "legacy", info.GetPaused(), "%s must retain the selected pause state", info.GetActivityId())
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, activityDriverTimeout)
+	defer cancel()
+	task, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, task.GetTaskToken())
+	require.Equal(t, "chasm", task.GetActivityId(), "only the selected activity should be re-dispatched")
+}
+
+func (s *ActivityTestSuite) TestMixedOwnerActivityFailureBudget() {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		second string
+	}{{name: "LegacyFirst", first: "legacy", second: "chasm"}, {name: "ChasmFirst", first: "chasm", second: "legacy"}} {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			t := s.T()
+			env := testcore.NewEnv(t,
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+				testcore.WithDynamicConfig(dynamicconfig.MutableStateActivityFailureTotalSizeLimitError, 2000),
+			)
+			ctx, tv, client := s.Context(), env.Tv(), env.FrontendClient()
+			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+				TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+			})
+			require.NoError(t, err)
+			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+			})
+			require.NoError(t, err)
+			commands := make([]*commandpb.Command, 0, 2)
+			for _, id := range []string{"legacy", "chasm"} {
+				attrs := &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: id, ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+					StartToCloseTimeout: durationpb.New(time.Minute),
+					RetryPolicy:         &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumAttempts: 3},
+				}
+				if id == "chasm" {
+					attrs.HandoffOptions = &activitypb.HandoffOptions{}
+				}
+				commands = append(commands, &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: attrs}})
+			}
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: workflowTask.GetTaskToken(), Commands: commands,
+			})
+			require.NoError(t, err)
+			tasks := make(map[string]*workflowservice.PollActivityTaskQueueResponse)
+			for range 2 {
+				task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, task.GetTaskToken())
+				tasks[task.GetActivityId()] = task
+			}
+			require.Len(t, tasks, 2)
+			_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+				Namespace: env.Namespace().String(), TaskToken: tasks["chasm"].GetTaskToken(),
+			})
+			require.NoError(t, err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+			for i, id := range []string{tc.first, tc.second} {
+				_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+					Namespace: env.Namespace().String(), TaskToken: tasks[id].GetTaskToken(),
+					Failure: &failurepb.Failure{Message: strings.Repeat(id, 300),
+						FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}}},
+				})
+				require.NoError(t, err)
+				if i == 0 {
+					_, err = env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err, "reload before recording the second owner's failure")
+				}
+			}
+			persisted, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+				Namespace: env.Namespace().String(), Execution: execution,
+			})
+			require.NoError(t, err)
+			foundChasm := false
+			for _, info := range persisted.GetDatabaseMutableState().GetActivityInfos() {
+				if info.GetActivityId() == "chasm" {
+					foundChasm = true
+					require.Nil(t, info.GetRetryLastFailure(), "the parent must not persist a second copy of the CHASM failure")
+				}
+			}
+			require.True(t, foundChasm)
+			description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), Execution: execution,
+			})
+			require.NoError(t, err)
+			require.Len(t, description.GetPendingActivities(), 2)
+			for _, info := range description.GetPendingActivities() {
+				if info.GetActivityId() == tc.first {
+					require.Equal(t, strings.Repeat(tc.first, 300), info.GetLastFailure().GetMessage())
+				} else {
+					require.Equal(t, tc.second, info.GetActivityId())
+					require.NotEmpty(t, info.GetLastFailure().GetMessage())
+					require.LessOrEqual(t, info.GetLastFailure().Size(), 128, "both owners must share one failure budget")
+				}
+			}
+			_, err = client.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{
+				Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tc.first,
+			})
+			require.NoError(t, err)
+			_, err = client.ResetActivityExecution(ctx, &workflowservice.ResetActivityExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tc.second,
+			})
+			require.NoError(t, err)
+			task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.second, task.GetActivityId())
+			if tc.second == "chasm" {
+				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+					Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+				})
+				require.NoError(t, err)
+			}
+			_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+				Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+				Failure: &failurepb.Failure{Message: strings.Repeat(tc.second, 300),
+					FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}}},
+			})
+			require.NoError(t, err)
+			description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), Execution: execution,
+			})
+			require.NoError(t, err)
+			require.Len(t, description.GetPendingActivities(), 1)
+			require.Equal(t, strings.Repeat(tc.second, 300), description.GetPendingActivities()[0].GetLastFailure().GetMessage(),
+				"closing and resetting activities must release the retained-failure budget")
+		})
+	}
 }
 
 func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringBackoff() {
@@ -1597,6 +2665,14 @@ func (s *ActivityClientTestSuite) TestActivity_AttemptsExceeded() {
 	s.ContainsHistory(`ActivityTaskFailed`, &historypb.History{Events: history})
 }
 
+func requireNoHandoffHistoryFields(t *testing.T, message proto.Message) {
+	t.Helper()
+	fields := message.ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		require.NotContains(t, string(fields.Get(i).Name()), "handoff")
+	}
+}
+
 func (s *ActivityTestSuite) TestEmbeddedActivityTerminalIdentity() {
 	for _, testCase := range []struct {
 		name   string
@@ -1633,7 +2709,10 @@ func (s *ActivityTestSuite) TestEmbeddedActivityTerminalIdentity() {
 					},
 				)
 				require.NoError(t, err)
-				require.Equal(t, identity, a.terminalEvent().GetActivityTaskCanceledEventAttributes().GetIdentity())
+				attrs := a.terminalEvent().GetActivityTaskCanceledEventAttributes()
+				require.NotNil(t, attrs)
+				require.Equal(t, identity, attrs.GetIdentity())
+				requireNoHandoffHistoryFields(t, attrs)
 			} else {
 				_, err := env.FrontendClient().RespondActivityTaskFailed(
 					s.Context(),
@@ -1649,8 +2728,16 @@ func (s *ActivityTestSuite) TestEmbeddedActivityTerminalIdentity() {
 					},
 				)
 				require.NoError(t, err)
-				require.Equal(t, identity, a.terminalEvent().GetActivityTaskFailedEventAttributes().GetIdentity())
+				attrs := a.terminalEvent().GetActivityTaskFailedEventAttributes()
+				require.NotNil(t, attrs)
+				require.Equal(t, identity, attrs.GetIdentity())
+				requireNoHandoffHistoryFields(t, attrs)
 			}
+			description, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+			})
+			require.NoError(t, err)
+			require.Empty(t, description.GetPendingActivities(), "terminal WFA handoff metadata must not remain in pending activities")
 		})
 	}
 }
@@ -1670,10 +2757,18 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		enableAfterWorkflowStart bool
 		persistedChasmRoot       bool
 		restorePriority          bool
+		bulkOperators            bool
+		bulkByType               bool
+		updatePriority           bool
+		deprecatedIDOperators    bool
 	}{
 		{name: "CompleteWithTaskToken"},
 		{name: "RestoredPriorityOnDispatch", restorePriority: true},
 		{name: "EnableAfterWorkflowStartWithoutChasmRoot", enableAfterWorkflowStart: true},
+		{name: "MixedOwnerBulkOperators", enableAfterWorkflowStart: true, bulkOperators: true},
+		{name: "MixedOwnerBulkTypeOperators", enableAfterWorkflowStart: true, bulkOperators: true, bulkByType: true},
+		{name: "UpdatedPriorityOnDispatch", updatePriority: true},
+		{name: "DeprecatedIDOperators", deprecatedIDOperators: true},
 		{
 			name:                     "EnableAfterWorkflowStartWithChasmRoot",
 			enableAfterWorkflowStart: true,
@@ -1844,6 +2939,189 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			require.NoError(t, err)
 
 			if originalActivityTask != nil {
+				if testCase.bulkOperators {
+					execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+					_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: originalActivityTask.GetActivityId(),
+						ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
+						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "reject-legacy-opt-in",
+					})
+					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument), "an existing legacy activity cannot migrate to CHASM")
+					_, err = client.PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.PauseActivityRequest_Type{Type: tv.ActivityType().GetName()},
+						Identity: tv.WorkerIdentity(), Reason: "operator requested pause", RequestId: "bulk-pause",
+					})
+					require.NoError(t, err)
+					description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.Contains(t, []enumspb.PendingActivityState{enumspb.PENDING_ACTIVITY_STATE_PAUSED, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED}, info.GetState())
+						require.Equal(t, tv.WorkerIdentity(), info.GetPauseInfo().GetManual().GetIdentity())
+						require.Equal(t, "operator requested pause", info.GetPauseInfo().GetManual().GetReason())
+					}
+					// A rejected mixed-owner request must not persist a partial unpause.
+					_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.UnpauseActivityRequest_Type{Type: tv.ActivityType().GetName()},
+						Identity: tv.WorkerIdentity(), ResetAttempts: true,
+					})
+					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.True(t, info.GetPaused(), "a rejected bulk unpause must not partially commit")
+					}
+					resetMetrics := env.StartNamespaceMetricCapture()
+					resetRequest := &workflowservice.ResetActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity:   &workflowservice.ResetActivityRequest_MatchAll{MatchAll: true},
+						KeepPaused: true, Identity: tv.WorkerIdentity(),
+					}
+					if testCase.bulkByType {
+						resetRequest.Activity = &workflowservice.ResetActivityRequest_Type{Type: tv.ActivityType().GetName()}
+					}
+					_, err = client.ResetActivity(ctx, resetRequest)
+					require.NoError(t, err)
+					resets := resetMetrics.Metric(metrics.ActivityReset.Name())
+					require.Len(t, resets, 2, "bulk reset must record one operation for each owner")
+					for _, reset := range resets {
+						require.EqualValues(t, 1, reset.Value)
+					}
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.True(t, info.GetPaused(), "bulk reset with keep-paused must preserve each pause")
+					}
+					heartbeat, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+						Namespace: env.Namespace().String(), TaskToken: originalActivityTask.GetTaskToken(),
+					})
+					require.NoError(t, err)
+					require.True(t, heartbeat.GetActivityReset(), "bulk reset must reach the running mutable-state activity")
+					// A match-all update must reach both persisted owners in the same workflow.
+					updateRequest := &workflowservice.UpdateActivityOptionsRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity:        &workflowservice.UpdateActivityOptionsRequest_MatchAll{MatchAll: true},
+						ActivityOptions: &activitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(30 * time.Second)},
+						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}},
+					}
+					if testCase.bulkByType {
+						updateRequest.Activity = &workflowservice.UpdateActivityOptionsRequest_Type{Type: tv.ActivityType().GetName()}
+					}
+					_, err = client.UpdateActivityOptions(ctx, updateRequest)
+					require.NoError(t, err)
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.Equal(t, 30*time.Second, info.GetActivityOptions().GetHeartbeatTimeout().AsDuration(), info.GetActivityId())
+						require.True(t, info.GetPaused())
+					}
+					restoreRequest := &workflowservice.UpdateActivityOptionsRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.UpdateActivityOptionsRequest_MatchAll{MatchAll: true}, RestoreOriginal: true,
+					}
+					if testCase.bulkByType {
+						restoreRequest.Activity = &workflowservice.UpdateActivityOptionsRequest_Type{Type: tv.ActivityType().GetName()}
+					}
+					_, err = client.UpdateActivityOptions(ctx, restoreRequest)
+					require.NoError(t, err)
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.Zero(t, info.GetActivityOptions().GetHeartbeatTimeout().AsDuration(), "restore must apply to both owners")
+						if info.GetActivityId() == tv.ActivityID() {
+							require.NotNil(t, info.GetActivityOptions().GetHandoffOptions())
+						} else {
+							require.Nil(t, info.GetActivityOptions().GetHandoffOptions())
+						}
+					}
+					env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+						Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+					}})
+					priorityUpdate, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tv.ActivityID(),
+						ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 2}},
+						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority"}}, RequestId: "update-priority",
+					})
+					require.NoError(t, err)
+					require.EqualValues(t, 2, priorityUpdate.GetActivityOptions().GetPriority().GetPriorityKey())
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						if info.GetActivityId() == tv.ActivityID() {
+							require.EqualValues(t, 2, info.GetActivityOptions().GetPriority().GetPriorityKey())
+						} else {
+							require.Equal(t, activityPriority.GetPriorityKey(), info.GetActivityOptions().GetPriority().GetPriorityKey(), "ID selection must not update the other owner")
+						}
+					}
+					priorityRestore, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tv.ActivityID(),
+						RestoreOriginal: true, RequestId: "restore-priority",
+					})
+					require.NoError(t, err)
+					require.Equal(t, activityPriority.GetPriorityKey(), priorityRestore.GetActivityOptions().GetPriority().GetPriorityKey())
+					env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+						Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true,
+					}})
+					_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.UnpauseActivityRequest_Type{Type: tv.ActivityType().GetName()},
+						Identity: tv.WorkerIdentity(),
+					})
+					require.NoError(t, err)
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.False(t, info.GetPaused(), "bulk unpause must resume both owners")
+					}
+					_, err = client.PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.PauseActivityRequest_Type{Type: tv.ActivityType().GetName()},
+					})
+					require.NoError(t, err)
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.True(t, info.GetPaused(), "bulk pause must pause both owners before unpause-all")
+					}
+					_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+						Activity: &workflowservice.UnpauseActivityRequest_UnpauseAll{UnpauseAll: true},
+					})
+					require.NoError(t, err)
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 2)
+					for _, info := range description.GetPendingActivities() {
+						require.False(t, info.GetPaused(), "unpause-all must resume both owners")
+					}
+				}
 				// The existing activity supports reporting, but keeps its original execution policy and token.
 				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
 					Namespace: env.Namespace().String(),
@@ -1908,6 +3186,64 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 				protorequire.ProtoEqual(t, restored.GetActivityOptions().GetHandoffOptions(), options.GetHandoffOptions())
 			}
 
+			if testCase.deprecatedIDOperators {
+				execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+				_, err = client.PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+					Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.PauseActivityRequest_Id{Id: tv.ActivityID()},
+				})
+				require.NoError(t, err)
+				description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), Execution: execution,
+				})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 1)
+				require.True(t, description.GetPendingActivities()[0].GetPaused())
+				for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
+					_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UnpauseActivityRequest_Id{Id: tv.ActivityID()},
+						ResetAttempts: flags.attempts, ResetHeartbeat: flags.heartbeat,
+					})
+					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(), Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 1)
+					require.True(t, description.GetPendingActivities()[0].GetPaused(), "a rejected unpause must leave the activity paused")
+				}
+				_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+					Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UnpauseActivityRequest_Id{Id: tv.ActivityID()},
+				})
+				require.NoError(t, err)
+				resetMetrics := env.StartNamespaceMetricCapture()
+				_, err = client.ResetActivity(ctx, &workflowservice.ResetActivityRequest{
+					Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.ResetActivityRequest_Id{Id: tv.ActivityID()},
+				})
+				require.NoError(t, err)
+				require.Len(t, resetMetrics.Metric(metrics.ActivityReset.Name()), 1)
+				_, err = client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
+					Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: tv.ActivityID()},
+					ActivityOptions: &activitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(30 * time.Second)},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}},
+				})
+				require.NoError(t, err)
+				description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), Execution: execution,
+				})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 1)
+				require.False(t, description.GetPendingActivities()[0].GetPaused())
+				require.Equal(t, 30*time.Second, description.GetPendingActivities()[0].GetActivityOptions().GetHeartbeatTimeout().AsDuration())
+			}
+			if testCase.updatePriority {
+				_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tv.ActivityID(),
+					ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 2}},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority"}}, RequestId: "priority-before-pickup",
+				})
+				require.NoError(t, err)
+				activityPriority.PriorityKey = 2
+			}
 			var activityTask *workflowservice.PollActivityTaskQueueResponse
 			if !testCase.forceComplete {
 				// Legacy and CHASM-backed activities must preserve the same task fields, including on retries.
@@ -1989,11 +3325,25 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 					retryTask(false)
 				}
 
+				var beforeHandoff *workflowservice.GetWorkflowExecutionHistoryResponse
+				if testCase.name == "CompleteWithTaskToken" {
+					beforeHandoff, err = client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+						Namespace: env.Namespace().String(), Execution: activityTask.GetWorkflowExecution(),
+					})
+					require.NoError(t, err)
+				}
 				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
 					Namespace: env.Namespace().String(),
 					TaskToken: activityTask.GetTaskToken(),
 				})
 				require.NoError(t, err)
+				if beforeHandoff != nil {
+					afterHandoff, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+						Namespace: env.Namespace().String(), Execution: activityTask.GetWorkflowExecution(),
+					})
+					require.NoError(t, err)
+					protorequire.ProtoEqual(t, beforeHandoff.GetHistory(), afterHandoff.GetHistory())
+				}
 
 				if testCase.enableAfterWorkflowStart {
 					// Restore the new activity from persistence after it has accepted handoff.
@@ -2068,6 +3418,12 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 				})
 				require.NoError(t, err)
 			}
+			description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+			})
+			require.NoError(t, err)
+			require.Empty(t, description.GetPendingActivities(), "completed activity must not remain in the workflow's pending activities")
 
 			task = pollWorkflow()
 			if activityTask != nil {
@@ -2097,6 +3453,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			}
 
 			require.Len(t, completed, 1)
+			requireNoHandoffHistoryFields(t, completed[0])
 			require.Equal(t, tv.ClientIdentity(), completed[0].GetIdentity())
 			protorequire.ProtoEqual(t, result, completed[0].GetResult())
 			require.Len(t, pickups, 1)
