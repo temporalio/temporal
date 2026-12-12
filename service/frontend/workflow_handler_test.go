@@ -60,6 +60,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/visibility"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
@@ -4243,8 +4244,9 @@ func (s *WorkflowHandlerSuite) TestDescribeBatchOperation_QueryAndExecutions() {
 		s.Equal(executions, resp.GetExecutions())
 	})
 
+	// History returns event 1 in one of three places, depending on
+	// history.sendRawHistoryBetweenInternalServices and frontend.sendRawWorkflowHistory.
 	s.Run("ExecutionsReadFromStartedEventInput", func() {
-		runID := uuid.NewString()
 		executions := []*commonpb.Execution{
 			{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: "workflow-1", RunId: "run-1"},
 			{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: "workflow-2"},
@@ -4262,61 +4264,92 @@ func (s *WorkflowHandlerSuite) TestDescribeBatchOperation_QueryAndExecutions() {
 			},
 		})
 		s.Require().NoError(err)
-
-		s.mockHistoryClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-			&historyservice.DescribeWorkflowExecutionResponse{
-				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
-					Execution: &commonpb.WorkflowExecution{WorkflowId: jobID, RunId: runID},
-					StartTime: now,
-					Status:    enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-					Memo: &commonpb.Memo{
-						Fields: map[string]*commonpb.Payload{
-							batcher.BatchOperationTypeMemo:           payload.EncodeString(batcher.BatchTypeTerminateWorkflows),
-							batcher.BatchOperationExecutionCountMemo: countPayload,
-						},
-					},
-					Type:             batchJobWorkflowType(),
-					SearchAttributes: batchJobSearchAttributes(),
+		startedEvents := []*historypb.HistoryEvent{{
+			EventId:   1,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+				WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+					Input: inputPayload,
 				},
-				ExecutionConfig: batchJobExecutionConfig(primitives.PerNSWorkerTaskQueue),
-			}, nil,
-		)
-		// The executions come from event 1 of the batch job's own run.
-		s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(
-				_ context.Context,
-				request *historyservice.GetWorkflowExecutionHistoryRequest,
-				_ ...grpc.CallOption,
-			) (*historyservice.GetWorkflowExecutionHistoryResponse, error) {
-				s.Equal(namespaceID.String(), request.GetNamespaceId())
-				s.Equal(jobID, request.GetRequest().GetExecution().GetWorkflowId())
-				s.Equal(runID, request.GetRequest().GetExecution().GetRunId())
-				s.EqualValues(1, request.GetRequest().GetMaximumPageSize())
-				return &historyservice.GetWorkflowExecutionHistoryResponse{
-					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
-						History: &historypb.History{
-							Events: []*historypb.HistoryEvent{{
-								EventId:   1,
-								EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-								Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
-									WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
-										Input: inputPayload,
-									},
-								},
-							}},
-						},
-					},
-				}, nil
 			},
-		)
+		}}
+		startedBlob, err := serialization.NewSerializer().SerializeEvents(startedEvents)
+		s.Require().NoError(err)
 
-		resp, err := wh.DescribeBatchOperation(context.Background(), &workflowservice.DescribeBatchOperationRequest{
-			Namespace: testNamespace.String(),
-			JobId:     jobID,
-		})
-		s.NoError(err)
-		s.Empty(resp.GetQuery())
-		protorequire.ProtoSliceEqual(s.T(), executions, resp.GetExecutions())
+		testCases := []struct {
+			name         string
+			historyReply *historyservice.GetWorkflowExecutionHistoryResponse
+		}{
+			{
+				name: "DecodedEvents",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+						History: &historypb.History{Events: startedEvents},
+					},
+				},
+			},
+			{
+				name: "RawHistoryBetweenInternalServices",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{},
+					History:  &historypb.History{Events: startedEvents},
+				},
+			},
+			{
+				name: "RawWorkflowHistory",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+						History:    &historypb.History{},
+						RawHistory: []*commonpb.DataBlob{startedBlob},
+					},
+				},
+			},
+		}
+		for _, tc := range testCases {
+			s.Run(tc.name, func() {
+				runID := uuid.NewString()
+				s.mockHistoryClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&historyservice.DescribeWorkflowExecutionResponse{
+						WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+							Execution: &commonpb.WorkflowExecution{WorkflowId: jobID, RunId: runID},
+							StartTime: now,
+							Status:    enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+							Memo: &commonpb.Memo{
+								Fields: map[string]*commonpb.Payload{
+									batcher.BatchOperationTypeMemo:           payload.EncodeString(batcher.BatchTypeTerminateWorkflows),
+									batcher.BatchOperationExecutionCountMemo: countPayload,
+								},
+							},
+							Type:             batchJobWorkflowType(),
+							SearchAttributes: batchJobSearchAttributes(),
+						},
+						ExecutionConfig: batchJobExecutionConfig(primitives.PerNSWorkerTaskQueue),
+					}, nil,
+				)
+				// The executions come from event 1 of the batch job's own run.
+				s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(
+						_ context.Context,
+						request *historyservice.GetWorkflowExecutionHistoryRequest,
+						_ ...grpc.CallOption,
+					) (*historyservice.GetWorkflowExecutionHistoryResponse, error) {
+						s.Equal(namespaceID.String(), request.GetNamespaceId())
+						s.Equal(jobID, request.GetRequest().GetExecution().GetWorkflowId())
+						s.Equal(runID, request.GetRequest().GetExecution().GetRunId())
+						s.EqualValues(1, request.GetRequest().GetMaximumPageSize())
+						return tc.historyReply, nil
+					},
+				)
+
+				resp, err := wh.DescribeBatchOperation(context.Background(), &workflowservice.DescribeBatchOperationRequest{
+					Namespace: testNamespace.String(),
+					JobId:     jobID,
+				})
+				s.NoError(err)
+				s.Empty(resp.GetQuery())
+				protorequire.ProtoSliceEqual(s.T(), executions, resp.GetExecutions())
+			})
+		}
 	})
 
 	s.Run("MissingTypeQueryAndExecutionsMemo_DefaultToZeroValues", func() {

@@ -6278,10 +6278,17 @@ func (wh *WorkflowHandler) batchOperationExecutionsFromInput(
 	if err != nil {
 		return nil, err
 	}
-	// With history.sendRawHistoryBetweenInternalServices, events arrive in the outer History.
+	// With history.sendRawHistoryBetweenInternalServices, events arrive in the outer History;
+	// with frontend.sendRawWorkflowHistory, as serialized blobs in RawHistory.
 	events := resp.GetHistory().GetEvents()
 	if len(events) == 0 {
 		events = resp.GetResponse().GetHistory().GetEvents()
+	}
+	if rawHistory := resp.GetResponse().GetRawHistory(); len(events) == 0 && len(rawHistory) > 0 {
+		events, err = wh.payloadSerializer.DeserializeEvents(rawHistory[0])
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(events) == 0 {
 		return nil, serviceerror.NewInternal("batch operation history has no events")
