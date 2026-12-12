@@ -32,8 +32,8 @@ type internalWFTProblemsTestWorkflow struct {
 	shouldFail atomic.Bool
 }
 
-func newInternalWFTProblemsTestWorkflow(ctx context.Context, env *testcore.TestEnv) *internalWFTProblemsTestWorkflow {
-	return &internalWFTProblemsTestWorkflow{testCtx: ctx, env: env}
+func (s *WFTFailureReportedProblemsTestSuite) newInternalWFTProblemsTestWorkflow(env *testcore.TestEnv) *internalWFTProblemsTestWorkflow {
+	return &internalWFTProblemsTestWorkflow{testCtx: s.Context(), env: env}
 }
 
 func (w *internalWFTProblemsTestWorkflow) SimpleWorkflowWithShouldFail(_ workflow.Context) (string, error) {
@@ -89,7 +89,7 @@ func (s *WFTFailureReportedProblemsTestSuite) newWFTProblemsEnv() *testcore.Test
 func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_SetAndClear() {
 	env := s.newWFTProblemsEnv()
 
-	tw := newInternalWFTProblemsTestWorkflow(s.Context(), env)
+	tw := s.newInternalWFTProblemsTestWorkflow(env)
 	tw.shouldFail.Store(true)
 
 	env.SdkWorker().RegisterWorkflow(tw.SimpleWorkflowWithShouldFail)
@@ -133,7 +133,7 @@ func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_Set
 func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_NotClearedBySignals() {
 	env := s.newWFTProblemsEnv()
 
-	tw := newInternalWFTProblemsTestWorkflow(s.Context(), env)
+	tw := s.newInternalWFTProblemsTestWorkflow(env)
 
 	env.SdkWorker().RegisterWorkflow(tw.WorkflowWithSignalsThatFails)
 
@@ -199,7 +199,7 @@ func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_Not
 func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_SetAndClear_FailAfterActivity() {
 	env := s.newWFTProblemsEnv()
 
-	tw := newInternalWFTProblemsTestWorkflow(s.Context(), env)
+	tw := s.newInternalWFTProblemsTestWorkflow(env)
 	tw.shouldFail.Store(true)
 
 	env.SdkWorker().RegisterWorkflow(tw.WorkflowWithActivity)
@@ -244,7 +244,7 @@ func (s *WFTFailureReportedProblemsTestSuite) TestWFTFailureReportedProblems_Dyn
 	cleanup := env.OverrideDynamicConfig(dynamicconfig.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute, 0)
 	defer cleanup()
 
-	tw := newInternalWFTProblemsTestWorkflow(s.Context(), env)
+	tw := s.newInternalWFTProblemsTestWorkflow(env)
 	tw.shouldFail.Store(true)
 
 	env.SdkWorker().RegisterWorkflow(tw.SimpleWorkflowWithShouldFail)

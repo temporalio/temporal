@@ -682,7 +682,6 @@ func (s *ClientMiscTestSuite) Test_FinishWorkflowWithDeferredCommands() {
 // This is the same behavior as the SDK used to do, but now we would do on server.
 func (s *ClientMiscTestSuite) TestInvalidCommandAttribute() {
 	env := testcore.NewEnv(s.T())
-	testCtx := s.Context()
 	activityFn := func(ctx context.Context) error {
 		return nil
 	}
@@ -697,7 +696,7 @@ func (s *ClientMiscTestSuite) TestInvalidCommandAttribute() {
 
 		var currentAttemptStartedTime time.Time
 		err := workflow.SideEffect(ctx, func(_ workflow.Context) any {
-			rpcCtx := testCtx
+			rpcCtx := s.Context()
 			if deadline, ok := ctx.Deadline(); ok {
 				var cancel context.CancelFunc
 				rpcCtx, cancel = context.WithDeadline(rpcCtx, deadline)
