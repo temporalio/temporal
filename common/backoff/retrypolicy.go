@@ -93,6 +93,10 @@ func NewExponentialRetryPolicy(initialInterval time.Duration) *ExponentialRetryP
 
 // NewRetrier is used for creating a new instance of Retrier
 func NewRetrier(policy RetryPolicy, timeSource clock.TimeSource) Retrier {
+	return newRetrier(policy, timeSource)
+}
+
+func newRetrier(policy RetryPolicy, timeSource clock.TimeSource) *retrierImpl {
 	return &retrierImpl{
 		policy:         policy,
 		timeSource:     timeSource,
@@ -219,10 +223,14 @@ func NewConditionalRetryPolicy(predicate func(err error) bool, whenTrue, whenFal
 }
 
 func (p *ConditionalRetryPolicy) ComputeNextDelay(elapsedTime time.Duration, numAttempts int, err error) time.Duration {
+	return p.selectPolicy(err).ComputeNextDelay(elapsedTime, numAttempts, err)
+}
+
+func (p *ConditionalRetryPolicy) selectPolicy(err error) RetryPolicy {
 	if p.predicate(err) {
-		return p.whenTrue.ComputeNextDelay(elapsedTime, numAttempts, err)
+		return p.whenTrue
 	}
-	return p.whenFalse.ComputeNextDelay(elapsedTime, numAttempts, err)
+	return p.whenFalse
 }
 
 // Reset will set the Retrier into initial state
@@ -233,11 +241,31 @@ func (r *retrierImpl) Reset() {
 
 // NextBackOff returns the next delay interval.  This is used by Retry to delay calling the operation again
 func (r *retrierImpl) NextBackOff(err error) time.Duration {
-	nextInterval := r.policy.ComputeNextDelay(r.getElapsedTime(), r.currentAttempt, err)
-
-	// Now increment the current attempt
-	r.currentAttempt++
+	nextInterval, _ := r.nextBackOffWithExpiration(err)
 	return nextInterval
+}
+
+// nextBackOffWithExpiration reports the expiration of the selected built-in
+// policy together with its delay, without evaluating a conditional predicate
+// twice. Custom policies retain the RetryPolicy interface's existing semantics.
+func (r *retrierImpl) nextBackOffWithExpiration(err error) (time.Duration, time.Duration) {
+	elapsed := r.getElapsedTime()
+	policy := r.policy
+	for {
+		conditional, ok := policy.(*ConditionalRetryPolicy)
+		if !ok {
+			break
+		}
+		policy = conditional.selectPolicy(err)
+	}
+	nextInterval := policy.ComputeNextDelay(elapsed, r.currentAttempt, err)
+	r.currentAttempt++
+
+	expiration := time.Duration(NoInterval)
+	if exponential, ok := policy.(*ExponentialRetryPolicy); ok {
+		expiration = exponential.expirationInterval
+	}
+	return nextInterval, expiration
 }
 
 func (r *retrierImpl) getElapsedTime() time.Duration {
