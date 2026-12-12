@@ -62,8 +62,8 @@ func newRegistrationTestServer(
 		)
 		interceptors = append(interceptors, auth.Intercept)
 	}
-	if interceptor := grpcfaults.UnaryServerInterceptor(registry, nil); interceptor != nil {
-		interceptors = append(interceptors, interceptor)
+	if faults := grpcfaults.UnaryServerInterceptor(registry, nil); faults != nil {
+		interceptors = append(interceptors, faults)
 	}
 	var server *grpc.Server
 	require.NoError(t, fx.New(
