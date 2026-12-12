@@ -8,7 +8,7 @@ import (
 	"go.temporal.io/testx/failpoint"
 )
 
-func TestKeyRegistrations(t *testing.T) {
+func TestKeyRegistrations(t *testing.T) { //nolint:parallelsuitelint // exercises the exported remote-control entry points directly
 	t.Parallel()
 
 	key, ok := failpoint.LookupKey("test.fault")

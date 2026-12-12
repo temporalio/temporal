@@ -121,6 +121,7 @@ func (info keyInfo) public(name string) KeyInfo {
 		key.Switch = Switch{keyBase{name: name, description: info.description}}
 	case kindFault:
 		key.Fault = FaultKey{keyBase{name: name, description: info.description}}
+	default:
 	}
 	return key
 }
