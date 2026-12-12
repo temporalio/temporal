@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
@@ -34,7 +35,8 @@ func (s *failpointSuite) TestChaosRules() {
 		}),
 	)
 	registry := testcore.FailpointRegistry(env.GetTestCluster())
-	scope := failpointscope.Scope(env.NamespaceID(), env.Namespace())
+	scope := failpointscope.NamespaceScope(env.NamespaceID())
+	ruleScope := map[string]string{failpointscope.NamespaceIDName: env.NamespaceID().String()}
 	tripped := func() bool { return matching.SkipSyncMatch.Trip(registry, scope...) }
 
 	s.RunSequential("the rule that the server started with fires", func(s *failpointSuite) {
@@ -43,15 +45,16 @@ func (s *failpointSuite) TestChaosRules() {
 
 	s.RunSequential("a rule that never fires replaces it", func(s *failpointSuite) {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), ActivationProbability: new(1.0), Probability: new(0.0)}},
+			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), Scope: ruleScope, ActivationProbability: new(1.0), Probability: new(0.0)}},
 		})
 		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 
-	s.RunSequential("a rule for a key pattern replaces that", func(s *failpointSuite) {
+	s.RunSequential("a rule for a key pattern fires only in the test namespace", func(s *failpointSuite) {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{Key: "matching.*", ActivationProbability: new(1.0), Probability: new(1.0)}},
+			Rules: []failpoint.RuleSpec{{Key: "matching.*", Scope: ruleScope, ActivationProbability: new(1.0), Probability: new(1.0)}},
 		})
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
 }
