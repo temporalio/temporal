@@ -18,6 +18,7 @@ func RunLegacySequential[T any](*testing.T, T, ...any) {}
 
 func (*Suite[T]) Run(string, func(T)) bool               { return true }
 func (*Suite[T]) RunSequential(string, func(T)) bool     { return true }
+func (*Suite[T]) Go(func(T))                             {}
 func (*Suite[T]) T() *testing.T                          { return nil }
 func (*Suite[T]) TB() testing.TB                         { return nil }
 func (*Suite[T]) Context() context.Context               { return nil }
