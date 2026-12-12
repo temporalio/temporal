@@ -47,7 +47,7 @@ type (
 	// internalTask represents an activity, workflow, query or started (received from another host).
 	// this struct is more like a union and only one of [ query, event, forwarded ] is
 	// non-nil for any given task
-	// TODO(pri): after deprecating classic matcher, we can consolidate backlogCountHint, recycleToken,
+	// TODO(pri): after deprecating classic matcher, we can consolidate backlogCountHint
 	// and removeFromMatcher into a single *physicalTaskQueueManager field.
 	internalTask struct {
 		event            *genericTaskInfo // non-nil for activity or workflow task that's locally generated
@@ -71,10 +71,17 @@ type (
 		// queued is true while this task is in matcherData.tasks. It's a matcher field (see below)
 		// but lives here so it packs into the padding next to redirectedFromBacklog.
 		queued bool
+		// fcBlockedBy is the enumsspb.LimiterType that first blocked this task in flow control,
+		// or zero if the task isn't blocked. fcBlockedByFairnessKey is true if that limiter was
+		// a per-fairness-key limiter, and fcBlockedAtMs is when, as truncated unix milliseconds.
+		// Only the difference between two such times is meaningful. They're accessed under
+		// matcherData lock, and are sized to also pack into this padding.
+		fcBlockedBy            uint8
+		fcBlockedByFairnessKey bool
+		fcBlockedAtMs          uint32
 		// pollerScalingDecision is assigned when the queue has advice to give to the poller about whether
 		// it should adjust its poller count
 		pollerScalingDecision *taskqueuepb.PollerScalingDecision
-		recycleToken          func(*internalTask)
 		removeFromMatcher     atomic.Pointer[func()]
 		// taskDispatchRevisionNumber represents the revision number used by the task and is
 		// max(taskDirectiveRevisionNumber, routingConfigRevisionNumber) for the task.
@@ -83,6 +90,11 @@ type (
 		// pollSuccessMatcher is the matcher that handed this task to a poller. finish has it
 		// record poll_success if the dispatch succeeded.
 		pollSuccessMatcher *priTaskMatcher
+
+		// Flow control fields:
+		// After construction, limiters should only be accessed under matcherData lock.
+		limiters []fc.Limiter
+		fcTx     *fc.Tx
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
@@ -95,7 +107,6 @@ type (
 		// in between priority levels.
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
-		limiters          []fc.Limiter
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -373,42 +384,44 @@ func (task *internalTask) setEvicted() {
 // and marks it as started. If the task is unable to marked as started, then this
 // method should be called with a non-nil error argument.
 //
-// A non-nil error recycles the task's rate-limit token, if it took one.
-//
-// A non-nil error will generally cause a backlog task to be kept and attempted to match again,
-// but if the task should be dropped instead, pass a dropReason as err. The reason will be
-// recorded in metrics.
+// When a backlog task is being dropped rather than dispatched, use one of the values of
+// dropReason as err; it is carried on the taskResponse and counted in tasks_dropped by the
+// backlog completion callback (reader.completeTask).
 //
 // A successful dispatch (nil err) records poll_success, so each task leaves the backlog exactly
 // once across poll_success and tasks_dropped.
 func (task *internalTask) finish(err error) {
+	if err != nil {
+		task.fcTx.Rollback(context.Background())
+	}
+
 	pollSuccessMatcher := task.pollSuccessMatcher
 	task.pollSuccessMatcher = nil // clear so it's only used once; a re-dispatch sets it again
 	if pollSuccessMatcher != nil && err == nil {
 		pollSuccessMatcher.recordPollSuccess(task)
 	}
+
 	if dr, ok := err.(dropReason); ok {
-		task.finishInternal(taskResponse{dropReason: dr}, true)
+		task.finishInternal(taskResponse{dropReason: dr})
 	} else {
-		task.finishInternal(taskResponse{startErr: err}, err != nil)
+		task.finishInternal(taskResponse{startErr: err})
 	}
 }
 
 // finishForward must be called after forwarding a task.
 func (task *internalTask) finishForward(forwardRes any, forwardErr error) {
-	// Don't recycle for query or nexus since forwardErr isn't a remote "start" error for those
+	// Don't rollback for query or nexus since forwardErr isn't a remote "start" error for those
 	// (they don't have RecordTaskStarted calls), it's a query/nexus error. This doesn't really
 	// matter since we don't apply rate limits there anyway.
-	recycle := forwardErr != nil && !task.isQuery() && !task.isNexus()
-	task.finishInternal(taskResponse{forwarded: true, forwardRes: forwardRes, forwardErr: forwardErr}, recycle)
+	if forwardErr != nil && !task.isQuery() && !task.isNexus() {
+		task.fcTx.Rollback(context.Background())
+	}
+
+	task.finishInternal(taskResponse{forwarded: true, forwardRes: forwardRes, forwardErr: forwardErr})
 }
 
-func (task *internalTask) finishInternal(res taskResponse, recycle bool) {
-	recycleToken := task.recycleToken
-	task.recycleToken = nil // clear recycleToken so it's only used once
-	if recycle && recycleToken != nil {
-		recycleToken(task)
-	}
+func (task *internalTask) finishInternal(res taskResponse) {
+	task.fcTx.Close()
 
 	switch {
 	case task.responseC != nil:

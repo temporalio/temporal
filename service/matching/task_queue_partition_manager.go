@@ -99,6 +99,8 @@ type (
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
+		// flow control manager
+		fcManager *fcManager
 
 		scaleManager *scaleManager
 
@@ -141,7 +143,14 @@ func newTaskQueuePartitionManager(
 	rateLimitManager := newRateLimitManager(
 		userDataManager,
 		tqConfig,
-		partition.TaskQueue().TaskType())
+		partition.TaskQueue().TaskType(),
+	)
+	fcManager := newFCManager(
+		partition,
+		rateLimitManager,
+		e.fcReadiness,
+		metricsHandler,
+	)
 
 	factories := e.taskHookFactories
 	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
@@ -198,10 +207,12 @@ func newTaskQueuePartitionManager(
 		versionedQueues:    make(map[PhysicalTaskQueueVersion]physicalTaskQueueManager),
 		userDataManager:    userDataManager,
 		rateLimitManager:   rateLimitManager,
+		fcManager:          fcManager,
 		scaleManager:       scaleManager,
 		defaultQueueFuture: future.NewFuture[physicalTaskQueueManager](),
 		taskHooks:          taskHooks,
 	}
+	pm.rateLimitManager.onRateLimitChanged = pm.notifyQueuesOfConfigChange
 	pm.initCtx, pm.initCancel = context.WithCancel(context.Background())
 
 	if pm.partition.IsRoot() {
@@ -739,7 +750,7 @@ func (pm *taskQueuePartitionManagerImpl) grantEagerDispatch(
 		// backlog priority is higher and prevents eager dispatch when it is <= priority.
 		granted := int32(0)
 		if backlogPriority == 0 || backlogPriority > priority {
-			granted = pm.rateLimitManager.grantTokens(item.GetPriority(), item.GetCount())
+			granted = pm.fcManager.grantEagerTokens(item.GetPriority(), item.GetCount())
 			outcomeCounts.granted += int64(granted)
 			outcomeCounts.rateLimit += int64(item.GetCount() - granted)
 		} else {
@@ -2620,9 +2631,13 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 }
 
 func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
-	// Update rateLimits if any change is userData.
 	pm.rateLimitManager.UserDataChanged()
+	pm.notifyQueuesOfConfigChange()
+}
 
+// notifyQueuesOfConfigChange refreshes queued tasks after API, worker, or system limit changes.
+// The rate limit manager calls it after releasing its lock.
+func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange() {
 	// Do not use defaultQueue() because that treats
 	// not being ready as an error, which is expected during bringup here.
 	defaultQ, err := pm.defaultQueueFuture.GetIfReady()

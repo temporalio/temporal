@@ -11,6 +11,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 )
@@ -42,7 +43,7 @@ func newWaitingConcurrencyLimiter() (*Readiness, *concurrencyState, <-chan concu
 			return nil, ctx.Err()
 		}
 	}}
-	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	setTokens(r, 7, 0)
 	return r, r.getConcurrencyLimiter(testNsID, testConKey), calls
 }
@@ -146,7 +147,7 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 			},
 		}
 		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
-		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 		defer r.Stop()
 		defer func() {
 			// Let the batcher exit before leaving the synctest bubble.

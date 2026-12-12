@@ -7,10 +7,70 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
+
+func TestCleanupPassRecordsCacheMetrics(t *testing.T) {
+	t.Parallel()
+	ts := clock.NewEventTimeSource().Update(time.Unix(1, 0))
+	ts.UseAsyncTimers(true)
+	handler := metricstest.NewCaptureHandler()
+	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()), handler)
+	t.Cleanup(r.Stop)
+
+	// The first task takes the only token, so the second blocks and its callback waits.
+	task := newLocalLimiterTestTask(1)
+	tx := r.NewTx(localLimiterTestNamespace, task, nil)
+	require.NoError(t, tx.Check())
+	tx.Close()
+	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, task, &testCallback{}).Check(), ErrLocalLimiterBlocked)
+	r.getLocalLimiter(localLimiterTestNamespace, "idle").unpin()
+
+	first := handler.StartCapture()
+	var state cleanupState
+	r.cleanupPass(&state)
+	handler.StopCapture(first)
+	snap := first.Snapshot()
+	requireRecorded(t, snap, metrics.FlowControlReadinessLimiters.Name(), float64(2),
+		metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
+	requireRecorded(t, snap, metrics.FlowControlReadinessLimiters.Name(), float64(0),
+		metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
+	requireRecorded(t, snap, metrics.FlowControlReadinessWaitingLimiters.Name(), float64(1))
+	requireRecorded(t, snap, metrics.FlowControlReadinessWaitingQueues.Name(), float64(1))
+	requireRecorded(t, snap, metrics.FlowControlReadinessLimitersCreated.Name(), int64(2))
+	require.Empty(t, snap[metrics.FlowControlReadinessLimitersDropped.Name()])
+
+	// The first pass dropped the idle limiter, which is counted on the next pass. That pass is
+	// within the idle interval, so it doesn't record gauges again.
+	second := handler.StartCapture()
+	r.cleanupPass(&state)
+	handler.StopCapture(second)
+	snap = second.Snapshot()
+	requireRecorded(t, snap, metrics.FlowControlReadinessLimitersDropped.Name(), int64(1))
+	require.Empty(t, snap[metrics.FlowControlReadinessLimiters.Name()])
+}
+
+func requireRecorded(t *testing.T, snap metricstest.CaptureSnapshot, name string, want any, tags ...metrics.Tag) {
+	t.Helper()
+	for _, rec := range snap[name] {
+		matches := true
+		for _, tag := range tags {
+			matches = matches && rec.Tags[tag.Key] == tag.Value
+		}
+		if matches {
+			require.Equal(t, want, rec.Value)
+			return
+		}
+	}
+	require.Failf(t, "metric not recorded", "%s with tags %v", name, tags)
+}
 
 func TestCleanupWorkerCollectsAfterIdleInterval(t *testing.T) {
 	t.Parallel()
