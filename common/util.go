@@ -629,11 +629,13 @@ func CheckEventBlobSizeLimit(
 				tag.WorkflowSize(int64(actualSize)),
 				tag.BlobSizeViolationOperation(operation))
 		}
+	}
 
-		if actualSize > errorLimit {
-			metrics.BlobSizeError.With(metricsHandler).Record(1, metrics.OperationTag(operation))
-			return ErrBlobSizeExceedsLimit
-		}
+	// The error limit is enforced independently of the warn limit, so that it still
+	// applies when it is configured lower than the warn limit.
+	if actualSize > errorLimit {
+		metrics.BlobSizeError.With(metricsHandler).Record(1, metrics.OperationTag(operation))
+		return ErrBlobSizeExceedsLimit
 	}
 	return nil
 }
