@@ -58,7 +58,17 @@ type ChasmTree interface {
 	) (isTaskInTree bool, isValidByComponent bool, err error)
 	IsStale(chasm.ComponentRef) error
 	ScheduleMemoryWakeup() error
-	RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error)
+	RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffectTasks int) (chasm.MemoryWakeupResult, error)
+	ExecuteSpeculativeSideEffectTask(
+		ctx context.Context,
+		executionKey chasm.ExecutionKey,
+		task chasm.SpeculativeTask,
+		validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
+	) error
+	// Adds task to queue.  Use this to add a new task or if a task is delated because of the circuit breaker
+	DeferSpeculativeTask(task chasm.SpeculativeTask, at time.Time) bool
+	// Requeue increment the attempt count. Use this if execution fails
+	RequeueSpeculativeTask(task chasm.SpeculativeTask, at time.Time) bool
 	Component(chasm.Context, chasm.ComponentRef) (chasm.Component, error)
 	ComponentByPath(chasm.Context, []string) (chasm.Component, error)
 }

@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
@@ -33,12 +34,15 @@ type (
 		TracerProvider    trace.TracerProvider
 		Logger            log.SnTaggedLogger
 
-		ExecutorWrapper queues.ExecutorWrapper `optional:"true"`
+		CircuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
+		ExecutorWrapper    queues.ExecutorWrapper `optional:"true"`
 	}
 
 	memoryScheduledQueueFactory struct {
 		workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task]
 		chasmTimerScheduler          ctasks.Scheduler[ctasks.Task]
+		sideEffectPool               ctasks.RunnableScheduler
+		circuitBreakerPool           *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		priorityAssigner             queues.PriorityAssigner
 
 		namespaceRegistry namespace.Registry
@@ -54,6 +58,18 @@ type (
 		executorWrapper queues.ExecutorWrapper
 	}
 )
+
+type chasmSideEffectPoolLimits struct {
+	config *configs.Config
+}
+
+func (l chasmSideEffectPoolLimits) Concurrency() int {
+	return max(1, l.config.MemoryTimerProcessorChasmSideEffectWorkerCount())
+}
+
+func (l chasmSideEffectPoolLimits) BufferSize() int {
+	return l.config.MemoryTimerProcessorChasmSideEffectBufferSize()
+}
 
 func NewMemoryScheduledQueueFactory(
 	params memoryScheduledQueueFactoryParams,
@@ -80,20 +96,25 @@ func NewMemoryScheduledQueueFactory(
 	return &memoryScheduledQueueFactory{
 		workflowTaskTimeoutScheduler: workflowTaskTimeoutScheduler,
 		chasmTimerScheduler:          chasmTimerScheduler,
+		sideEffectPool: ctasks.NewDynamicWorkerPoolScheduler(
+			chasmSideEffectPoolLimits{params.Config},
+			params.MetricsHandler.WithTags(metrics.OperationTag("ChasmSpeculativeSideEffect")),
+		),
 		priorityAssigner: queues.NewPriorityAssigner(
 			params.NamespaceRegistry,
 			params.ClusterMetadata.GetCurrentClusterName(),
 		),
-		namespaceRegistry: params.NamespaceRegistry,
-		clusterMetadata:   params.ClusterMetadata,
-		workflowCache:     params.WorkflowCache,
-		timeSource:        params.TimeSource,
-		chasmRegistry:     params.ChasmRegistry,
-		chasmEngine:       params.ChasmEngine,
-		metricsHandler:    metricsHandler,
-		tracer:            params.TracerProvider.Tracer(telemetry.ComponentQueueMemory),
-		logger:            logger,
-		executorWrapper:   params.ExecutorWrapper,
+		circuitBreakerPool: params.CircuitBreakerPool,
+		namespaceRegistry:  params.NamespaceRegistry,
+		clusterMetadata:    params.ClusterMetadata,
+		workflowCache:      params.WorkflowCache,
+		timeSource:         params.TimeSource,
+		chasmRegistry:      params.ChasmRegistry,
+		chasmEngine:        params.ChasmEngine,
+		metricsHandler:     metricsHandler,
+		tracer:             params.TracerProvider.Tracer(telemetry.ComponentQueueMemory),
+		logger:             logger,
+		executorWrapper:    params.ExecutorWrapper,
 	}
 }
 
@@ -105,6 +126,8 @@ func (f *memoryScheduledQueueFactory) Start() {
 func (f *memoryScheduledQueueFactory) Stop() {
 	f.workflowTaskTimeoutScheduler.Stop()
 	f.chasmTimerScheduler.Stop()
+	f.sideEffectPool.InitiateShutdown()
+	f.sideEffectPool.WaitShutdown()
 }
 
 func (f *memoryScheduledQueueFactory) CreateQueue(
@@ -113,7 +136,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 
 	// Reuse TimerQueueActiveTaskExecutor only for speculative workflow task timeouts and CHASM
 	// memory timers. Unused dependencies are nil.
-	speculativeTaskExecutor := newTimerQueueActiveTaskExecutor(
+	timerExecutor := newTimerQueueActiveTaskExecutor(
 		shardCtx,
 		f.workflowCache,
 		nil,
@@ -123,6 +146,9 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		nil,
 		f.chasmEngine,
 	)
+	timerExecutor.circuitBreakerPool = f.circuitBreakerPool
+	timerExecutor.submitSideEffect = f.sideEffectPool.TrySubmit
+	var speculativeTaskExecutor queues.Executor = timerExecutor
 	if f.executorWrapper != nil {
 		speculativeTaskExecutor = f.executorWrapper.Wrap(speculativeTaskExecutor)
 	}
