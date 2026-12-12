@@ -596,6 +596,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	}
 
 	newWorkflowTaskType := enumsspb.WORKFLOW_TASK_TYPE_UNSPECIFIED
+	sessionActivitiesWaitForBinding := ms.SessionWorkerQueue() == "" && ms.HasPendingSessionActivities()
 	// Do not schedule a new workflow task if the workflow is paused. Accepting the in-flight
 	// WT completion is intentional (see HistoryBuilder buffering of WORKFLOW_EXECUTION_PAUSED),
 	// but scheduling a follow-up WT would call ApplyWorkflowTaskScheduledEvent, which resets
@@ -608,7 +609,14 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			activityNotStartedCancelled ||
 			// If the workflow has an ongoing transition to another deployment version, we should ensure
 			// it has a pending wft so it does not remain in the transition phase for long.
-			ms.GetDeploymentTransition() != nil {
+			ms.GetDeploymentTransition() != nil ||
+			// Session activities wait until a worker binds the workflow, and only a new workflow task can bind it.
+			// Example: this task runs on worker A (v1), Current moves to v2, and A refuses a session activity, which
+			// unbinds the workflow. Without a new workflow task, that activity would never run! And given that a workflow
+			// can only have one pending workflow task at a given moment in time, we now check at completion time as well
+			// to see if we have anything that had caused a session unbinding earlier. If it has, we schedule another WFT
+			// that shall complete the binding to an appropriate worker.
+			sessionActivitiesWaitForBinding {
 
 			newWorkflowTaskType = enumsspb.WORKFLOW_TASK_TYPE_NORMAL
 
@@ -652,9 +660,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			}
 		}
 
-		if ms.GetDeploymentTransition() != nil {
-			// Do not return new wft to worker if the workflow is transitioning to a different deployment version.
-			// Let the task go through matching and get dispatched to the right worker
+		// Do not return new wft to worker if the workflow is transitioning to a different deployment version, or if it
+		// waits for a session worker to bind it: only a workflow task started through Matching binds the workflow.
+		// Let the task go through matching and get dispatched to the right worker
+		if ms.GetDeploymentTransition() != nil || sessionActivitiesWaitForBinding {
 			bypassTaskGeneration = false
 		}
 
@@ -841,6 +850,19 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Mutable state was already persisted and doesn't need to be cleared although error is returned to the worker.
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewInvalidArgument(wtFailedCause.Message())
+	}
+
+	if request.GetForceCreateNewWorkflowTask() {
+		source := "without_whn"
+		if request.GetNotificationTriggeredHeartbeat() {
+			source = "with_whn"
+		}
+		metrics.WorkflowTaskHeartbeat.With(handler.metricsHandler).Record(
+			1,
+			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope),
+			metrics.NamespaceTag(nsName),
+			metrics.StringTag("source", source),
+		)
 	}
 
 	resp := &historyservice.RespondWorkflowTaskCompletedResponse{}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -239,8 +240,8 @@ func SendWorkflowHeartbeatNotification(
 	// concurrency and drop notifications when full. Options:
 	//   - The history in-memory task queue. It currently only supports timed history tasks (CategoryMemoryTimer),
 	//     so it would first need to support immediate tasks. Its timer fires at the task's exact visibility time,
-	//     but when all scheduler workers are busy it pushes the task back by 1s (workerBusyRescheduleDelay).
-	//     Matching's 1s deadline buffer leaves about 500ms of the default 1500ms dispatch timeout. Check it is fast enough.
+	//     but when all scheduler workers are busy it delays the task by workerBusyRescheduleDelay.
+	//     Check whether that delay is acceptable for heartbeat notification delivery.
 	//   - A dedicated ctasks.FIFOScheduler with its own worker pool, where TrySubmit drops when the queue is full.
 	go func() {
 		logger := log.With(shardCtx.GetLogger(),
@@ -251,7 +252,12 @@ func SendWorkflowHeartbeatNotification(
 		var panicErr error
 		defer log.CapturePanic(logger, &panicErr)
 
-		handler := shardCtx.GetMetricsHandler().WithTags(
+		metricsHandler := shardCtx.GetMetricsHandler()
+		inflight := metrics.WorkflowHeartbeatNotificationDispatchInflight.With(metricsHandler)
+		inflight.Record(1, metrics.StringTag("stage", "start"))
+		defer inflight.Record(1, metrics.StringTag("stage", "complete"))
+
+		handler := metricsHandler.WithTags(
 			metrics.NamespaceTag(notification.namespaceName),
 			metrics.EventTypeTag(notification.triggerEventType),
 		)
@@ -276,8 +282,6 @@ func SendWorkflowHeartbeatNotification(
 			logger.Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
 			return
 		}
-		// TODO(experimental@whn): relax WorkflowHeartbeatNotificationDispatchTimeout once Matching keeps a shorter
-		// buffer than the 1s Nexus MinDispatchTaskTimeout for WHN commands.
 		dispatchCtx, dispatchCancel := context.WithTimeout(
 			context.WithoutCancel(ctx),
 			shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName),
@@ -354,13 +358,20 @@ func recordWorkflowHeartbeatNotificationResult(
 		return
 	}
 	outcome := whnResult.GetOutcome()
-	results.Record(1, metrics.StringTag("result", workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(outcome)]))
 	if outcome == workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH {
+		currentTaskToken := whnResult.GetCurrentTaskToken()
+		if len(currentTaskToken) == 0 {
+			results.Record(1, metrics.StringTag("result", "outcome_mismatch_empty_token"))
+			return
+		}
+		results.Record(1, metrics.StringTag("result", "outcome_mismatch_different_token"))
 		logger.Info("WHN: Workflow heartbeat notification task token mismatch",
 			tag.NewStringTag("notification_task_token", base64.StdEncoding.EncodeToString(notification.taskToken)),
-			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(whnResult.GetCurrentTaskToken())),
+			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(currentTaskToken)),
 		)
+		return
 	}
+	results.Record(1, metrics.StringTag("result", strings.ToLower(workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(outcome)])))
 }
 
 // decodeWorkflowHeartbeatNotificationResult returns a nil result for an empty payload.
