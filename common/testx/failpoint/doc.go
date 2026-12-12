@@ -1,94 +1,183 @@
-// Package failpoint lets a test change what code does at a named point: take another branch, inject an
-// error, delay a call, or hold it. Code under test asks a [*Registry] whether a failpoint is on there. In
-// production the registry is nil and the question costs one nil check.
+// Package failpoint lets tests inject errors, delays, pauses, or alternate branches at named points
+// in production code.
 //
-// # Add a failpoint to code
+// Production code checks a [*Registry] at each failpoint (nil in normal operation, so it adds no
+// overhead). Tests create a registry, pass it to the code under test, and configure which failpoints
+// should fire.
 //
-// Declare a key at package level next to the code that checks it, and check it behind a nil guard:
+// # Injecting an error
 //
-//	var SkipCache = failpoint.NewSwitch("billing.skipCache",
-//		"Fires before Load reads the cache. Tests turn it on to force the uncached path.")
+// Start by declaring a [FaultKey] at package level next to the code that uses it, then check it
+// behind a nil guard:
 //
-//	var BeforeLoad = failpoint.NewFaultKey("billing.beforeLoad",
-//		"Fires before Load reads the cache. Tests use it to inject a load error.")
+//	var BeforeLoad = failpoint.NewFaultKey(
+//		"billing.beforeLoad",
+//		"Fires before Load reads from storage.",
+//	)
 //
-//	func (s *Service) Load(ctx context.Context) error {
-//		if s.failpoints != nil && SkipCache.Trip(s.failpoints) {
-//			return s.loadUncached(ctx)
-//		}
+//	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
 //		if s.failpoints != nil {
 //			if err := BeforeLoad.Fail(ctx, s.failpoints); err != nil {
-//				return err
+//				return nil, err
 //			}
+//		}
+//		return s.store.Get(ctx, id)
+//	}
+//
+// Key names must be unique and both name and description are required.
+//
+// In a test, create a [*Registry] and inject the fault with failpointtest.Inject:
+//
+//	registry := failpoint.NewRegistry()
+//	svc := NewService(store, registry)
+//
+//	failpointtest.Inject(t, registry, BeforeLoad).Return(errBoom)
+//
+//	_, err := svc.Load(ctx, "acct-1") // returns errBoom
+//
+// failpointtest.Inject cleans up automatically when the test ends. It also fails the test if the
+// failpoint never fired, catching typos or unreachable paths. Pass failpointtest.MayNotFire() when
+// firing is optional.
+//
+// # Blocking, delaying, and dynamic callbacks
+//
+// Beyond returning a fixed error, a fault key can control timing or run custom logic.
+//
+// Use [Failpoint.Block] to pause an execution at a precise point—useful for testing races and
+// in-flight state—then release it with [Failpoint.Disable]:
+//
+//	fp := failpointtest.Inject(t, registry, BeforeLoad)
+//	waitBlocked := fp.Block()
+//
+//	go svc.Load(ctx, "acct-1")
+//	require.NoError(t, waitBlocked(ctx)) // Load is now paused at BeforeLoad
+//
+//	// Inspect in-flight state or trigger a concurrent operation here.
+//
+//	fp.Disable() // release the blocked call
+//
+// Use [Failpoint.Pause] to inject a fixed delay on each execution:
+//
+//	failpointtest.Inject(t, registry, BeforeLoad).Pause(200 * time.Millisecond)
+//
+// Disabling or reconfiguring a failpoint releases any executions currently held by Block or Pause.
+//
+// For conditional behavior, pass an argument from the call site with [FaultKey.FailWith] and handle
+// it in the test with [Failpoint.CallWith] (or [Failpoint.Call] when no argument is needed):
+//
+//	// Production code:
+//	if s.failpoints != nil {
+//		if err := BeforeLoad.FailWith(ctx, s.failpoints, id); err != nil {
+//			return nil, err
+//		}
+//	}
+//
+//	// Test: fail only requests for one account.
+//	failpointtest.Inject(t, registry, BeforeLoad).CallWith(func(ctx context.Context, id string) error {
+//		if id == "acct-1" {
+//			return errBoom
+//		}
+//		return nil
+//	})
+//
+// # Taking an alternate branch
+//
+// When a test only needs to toggle a branch (such as bypassing a cache), declare a [Switch] instead
+// of a fault key:
+//
+//	var SkipCache = failpoint.NewSwitch(
+//		"billing.skipCache",
+//		"Fires before Load checks the cache, forcing an uncached read.",
+//	)
+//
+//	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
+//		if s.failpoints != nil && SkipCache.Trip(s.failpoints) {
+//			return s.loadUncached(ctx, id)
 //		}
 //		// ...
 //	}
 //
-// A switch is on or off ([Switch.Trip]). A fault key returns an error, or delays or holds the call
-// ([FaultKey.Fail]). The description is the key's documentation. Names and descriptions are required, and a
-// name can be declared once. Declare a key [ExactOnly] if firing it at random is not legal behavior of the
-// production code, such as a planted bug.
-//
-// To fail or skip a whole call, declare a [Wrapper] instead: [Wrapper.Do] and [Wrapper.Wrap] run the call
-// between a before key, which can skip it, and an after key, which can replace its result.
-//
-// # Use it in a test
-//
-//	registry := failpoint.NewRegistry()
-//	svc := NewService(registry)
+// Turn the switch on in the test with On:
 //
 //	failpointtest.Inject(t, registry, SkipCache).On()
-//	failpointtest.Inject(t, registry, BeforeLoad).Return(errBoom)
 //
-// failpointtest.Inject removes the failpoint at the end of the test and fails the test if it never fired, so
-// a wrong key can't make a test pass without testing anything. Pass failpointtest.MayNotFire to allow that.
+// If firing a key at random would violate production invariants (for example, a planted bug or a
+// synchronization hook), declare it with [ExactOnly] so wildcard rules never fire it.
 //
-// What a fault key can do:
+// # Wrapping a whole call
 //
-//   - Failpoint.Return returns an error. Failpoint.Call and Failpoint.CallWith run a callback, which gets the
-//     argument that the call site passed with [FaultKey.FailWith], or the request of a [Wrapper].
-//   - Failpoint.Block holds executions until the test releases them. Failpoint.Pause delays each one.
+// To inject faults either before a call (skipping it) or after it (replacing its result), declare a
+// [Wrapper] instead of two separate fault keys:
 //
-// Disabling or reconfiguring a failpoint releases the executions it holds.
+//	var StoreGet = failpoint.NewWrapper("billing.storeGet", "store.Get")
 //
-// # Narrow it to a scope
+//	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
+//		return StoreGet.Wrap(ctx, s.failpoints, id, func() (*Account, error) {
+//			return s.store.Get(ctx, id)
+//		})
+//	}
 //
-// A call site can report what it knows about an execution, such as the tenant. Declare the dimension where
-// the concept lives, report it at the call site, and match it in the test:
+// In tests, target StoreGet.Before() to skip the call or StoreGet.After() to fail after it runs
+// (callbacks on After receive a [Result] with the request, response, and error):
+//
+//	failpointtest.Inject(t, registry, StoreGet.After()).Return(errTimeout)
+//
+// Use [Wrapper.Do] for calls that return only an error, or [Wrapper2] when the call derives its
+// scope from two typed arguments.
+//
+// # Scoping failpoints to specific executions
+//
+// In parallel tests or shared clusters, you often want a failpoint to affect only one tenant,
+// workflow, or operation. Declare a [Dimension] where the concept lives, report it on the context
+// with [WithScope] (or directly at the call site), and match it in the test:
 //
 //	var Tenant = failpoint.NewDimension("tenant")
 //
-//	SkipCache.Trip(s.failpoints, Tenant.Is(tenantID))
+//	// Set once for all failpoints below this layer:
+//	ctx = failpoint.WithScope(ctx, Tenant.Is(tenantID))
 //
-//	failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("acme"))).On()
+//	// Or pass directly at the call site:
+//	BeforeLoad.Fail(ctx, s.failpoints, Tenant.Is(tenantID))
 //
-// The registration with the most matching conditions applies, even if it is off, so a failpoint for one
-// tenant overrides a general one. A layer that knows a dimension can set it once for everything below it with
-// [WithScope].
+// Match the dimension in the test with failpointtest.Scoped:
 //
-// # Fire keys at random
+//	failpointtest.Inject(t, registry, BeforeLoad,
+//		failpointtest.Scoped(Tenant.Matches("acme")),
+//	).Return(errBoom)
 //
-// Rules fire keys at random from a seed, so a test or a cluster session can be repeated. A registry takes
-// them with [Registry.SetRules], and needs no registered failpoint:
+// Combine multiple dimensions with [Matcher.And] or repeated failpointtest.Scoped options. The most
+// specific matching registration wins—even if disabled—so a scoped failpoint overrides a general one.
 //
-//		err := registry.SetRules(failpoint.RuleSet{Seed: 42, Rules: []failpoint.Rule{{
-//			Key:                   "billing.*", // a declared key name, or a pattern
-//			ActivationProbability: 0.5,         // the chance that a key is on, decided once per key
-//			FireProbability:       0.1,         // the chance that an execution of an active key fires
+// # Firing failpoints at random
+//
+// For chaos or soak testing, configure a [RuleSet] with [Registry.SetRules] to fire matching keys
+// probabilistically from a seed:
+//
+//	err := registry.SetRules(failpoint.RuleSet{
+//		Seed: 42,
+//		Rules: []failpoint.Rule{{
+//			Key:                   "billing.*",
+//			ActivationProbability: 0.5, // chance each matching key is enabled
+//			FireProbability:       0.1, // chance each execution of an active key fires
 //			Faults: []failpoint.Fault{
 //				{Weight: 3, Errors: []error{ErrBusy}},
 //				{Weight: 1, Delay: failpoint.Delay{Min: 50 * time.Millisecond, Max: 2 * time.Second}},
 //			},
-//		}}})
+//		}},
+//	})
 //
-//	  - A fired execution picks one of the faults by weight. An error comes from a name declared with
-//	    [DeclareError]. A fault with no error and no delay trips a switch.
-//	  - The first rule that matches the key and the scope decides, so put the specific rule first. A pattern
-//	    never fires an [ExactOnly] key. A failpoint that a test registers always wins over a rule.
-//	  - The same seed fires the same executions.
+// A few rules of thumb:
 //
-// To load rules from a configuration file, decode them with [DecodeRules] and resolve them with
-// [RuleSetSpec.Resolve]:
+//   - The same seed and rules replay the exact same firing decisions.
+//   - The first matching rule wins, so place specific rules before broad patterns.
+//   - Wildcard patterns never fire [ExactOnly] keys, and explicit test registrations always win over rules.
+//   - A fault with neither errors nor delay trips a [Switch].
+//
+// To load rules from YAML or JSON instead, register errors by name with [DeclareError]:
+//
+//	var ErrBusy = failpoint.DeclareError("billing.busy", errors.New("busy"))
+//
+// Write the rule config:
 //
 //	seed: 42
 //	rules:
@@ -97,8 +186,14 @@
 //	    fireProbability: 0.2
 //	    scope: {tenant: acme}
 //	    errors: {billing.busy: 3, billing.timeout: 1}
-//	  - key: billing.afterLoad
+//	  - key: billing.storeGet.after
 //	    activationProbability: 0.5
 //	    fireProbability: 0.1
 //	    delay: {min: 50ms, max: 2s}
+//
+// Then decode and resolve it into a [RuleSet]:
+//
+//	spec, err := failpoint.DecodeRules(rawConfig)
+//	ruleSet, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": Tenant}, fallbackSeed)
+//	err = registry.SetRules(ruleSet)
 package failpoint
