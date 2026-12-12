@@ -171,6 +171,15 @@ func processActivityOptionsRequest(
 			return nil, nil, err
 		}
 		if chasmWorkflow != nil {
+			if _, updateTaskQueue := updateFields["taskQueue.name"]; updateTaskQueue {
+				if mergeFrom.GetTaskQueue() == nil {
+					return nil, nil, serviceerror.NewInvalidArgument("TaskQueue is not provided")
+				}
+				taskQueue := &taskqueuepb.TaskQueue{Name: mergeFrom.GetTaskQueue().GetName()}
+				if err := validator.ValidateActivityTaskQueue(taskQueue, mutableState.GetExecutionInfo().GetTaskQueue()); err != nil {
+					return nil, nil, err
+				}
+			}
 			adjustedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
 				Namespace:       updateRequest.GetNamespace(),
 				ActivityId:      activityId,
