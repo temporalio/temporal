@@ -1044,9 +1044,12 @@ pollLoop:
 		if task.isStarted() {
 			// The remote partition already started the task and recorded dispatch latency.
 			response, err := e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
-			// Replace the normal partition's hint with the sticky queue's
-			// backlog hint so the worker sees the backlog for the queue it polled.
-			if response != nil && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY && task.backlogCountHint != nil {
+			// Use the backlog hint from the partition that received the poll.
+			// This is especially important for sticky polls with priority backlog
+			// forwarding. If a normal partition supplies the task, returning its
+			// hint can make the worker mistake normal backlog for sticky backlog
+			// and divert polls from the normal queue to an empty sticky queue.
+			if response != nil && task.backlogCountHint != nil {
 				response.BacklogCountHint = task.backlogCountHint()
 			}
 			return response, err

@@ -933,23 +933,23 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueues() {
 	s.Equal(expectedResp, resp)
 }
 
-// TestForwardedStickyWorkflowPollUsesStickyBacklogHint checks that the worker gets
-// the sticky queue's backlog hint when a normal partition supplies the task.
-func TestForwardedStickyWorkflowPollUsesStickyBacklogHint(t *testing.T) {
+func TestForwardedWorkflowPollUsesReceivingPartitionBacklogHint(t *testing.T) {
 	t.Parallel()
 
-	// Give the normal partition a distinct hint so the test catches it being
-	// returned to the worker on a sticky poll.
+	// Give the forwarding target a distinct hint so the test can tell which
+	// partition supplied the worker's hint.
 	const forwardedResponseBacklogHint int64 = 100
 	for _, tc := range []struct {
-		name                      string
-		sticky                    bool
-		pollingQueueBacklogHint   int64
-		workerResponseBacklogHint int64
+		name                        string
+		sticky                      bool
+		pollingQueueBacklogHint     int64
+		omitPollingQueueBacklogHint bool
+		workerResponseBacklogHint   int64
 	}{
 		{name: "empty sticky queue reports zero", sticky: true, workerResponseBacklogHint: 0},
 		{name: "sticky queue reports its own backlog", sticky: true, pollingQueueBacklogHint: 5, workerResponseBacklogHint: 5},
-		{name: "forwarded normal poll keeps the remote hint", pollingQueueBacklogHint: 5, workerResponseBacklogHint: forwardedResponseBacklogHint},
+		{name: "normal poll reports the receiving partition's backlog", pollingQueueBacklogHint: 5, workerResponseBacklogHint: 5},
+		{name: "poll without a receiving partition hint keeps the forwarded hint", omitPollingQueueBacklogHint: true, workerResponseBacklogHint: forwardedResponseBacklogHint},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -968,8 +968,10 @@ func TestForwardedStickyWorkflowPollUsesStickyBacklogHint(t *testing.T) {
 				BacklogCountHint: forwardedResponseBacklogHint,
 			}
 			task := newInternalStartedTask(&startedTaskInfo{workflowTaskInfo: forwardedResponse})
-			// The queue manager that received the worker's poll attaches its own backlog callback.
-			task.backlogCountHint = func() int64 { return tc.pollingQueueBacklogHint }
+			if !tc.omitPollingQueueBacklogHint {
+				// The queue manager that received the poll provides its backlog hint.
+				task.backlogCountHint = func() int64 { return tc.pollingQueueBacklogHint }
+			}
 
 			partitionManager := NewMocktaskQueuePartitionManager(gomock.NewController(t))
 			partitionManager.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
