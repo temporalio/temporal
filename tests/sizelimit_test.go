@@ -257,14 +257,13 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 	s.NoError(err)
 
 	s.Go(func(s *SizeLimitSuite) {
-		ctx := s.Context()
 		_, err := poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			s.Snd(sigReadyToSendChan, struct{}{})
 
 			select {
 			case <-sigSendDoneChan:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			case <-s.Context().Done():
+				return nil, s.Context().Err()
 			}
 			return &workflowservice.RespondWorkflowTaskCompletedRequest{
 				Commands: []*commandpb.Command{
@@ -279,7 +278,7 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 					},
 				},
 			}, nil
-		}, taskpoller.WithContext(ctx))
+		}, taskpoller.WithContext(s.Context()))
 		env.Logger.Info("PollAndHandleWorkflowTask", tag.Error(err))
 	})
 

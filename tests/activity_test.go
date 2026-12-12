@@ -1405,16 +1405,15 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 
 	// execute activity task which waits for signal before sending heartbeat.
 	s.Go(func(s *ActivityTestSuite) {
-		ctx := s.Context()
 		activityPoller := *poller
 		activityPoller.ActivityTaskHandler = func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
 			s.Snd(activityStartedSignal, true) // signal the start of activity task.
 			select {
 			case <-heartbeatSignalChan: // wait for signal before sending heartbeat.
-			case <-ctx.Done():
-				return nil, false, ctx.Err()
+			case <-s.Context().Done():
+				return nil, false, s.Context().Err()
 			}
-			_, err := env.FrontendClient().RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+			_, err := env.FrontendClient().RecordActivityTaskHeartbeat(s.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
 				Namespace: env.Namespace().String(),
 				TaskToken: task.GetTaskToken(),
 				Details:   payloads.EncodeString("details"),
@@ -1426,8 +1425,8 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 			select {
 			case <-endActivityTask: // wait for signal before completing the task
 				return payloads.EncodeString("Activity Result"), false, nil
-			case <-ctx.Done():
-				return nil, false, ctx.Err()
+			case <-s.Context().Done():
+				return nil, false, s.Context().Err()
 			}
 		}
 		err := activityPoller.PollAndProcessActivityTask(false)
