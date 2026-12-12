@@ -160,16 +160,15 @@ func processActivityOptionsRequest(
 
 	var adjustedOptions *activitypb.ActivityOptions
 	updatedActivities := make([]*persistencespb.ActivityInfo, 0, len(activityIDs))
-	var err error
 	for _, activityId := range activityIDs {
 		ai, activityFound := mutableState.GetActivityByActivityID(activityId)
 
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
 		}
-		chasmWorkflow, chasmContext, lookupErr := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
-		if lookupErr != nil {
-			return nil, nil, lookupErr
+		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return nil, nil, err
 		}
 		if chasmWorkflow != nil {
 			adjustedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
@@ -374,12 +373,12 @@ func restoreOriginalOptions(
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
 		}
-		chasmWorkflow, chasmContext, lookupErr := ms.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
-		if lookupErr != nil {
-			return nil, nil, lookupErr
+		chasmWorkflow, chasmContext, err := ms.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+		if err != nil {
+			return nil, nil, err
 		}
 		if chasmWorkflow != nil {
-			options, err := chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			updatedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
 				Namespace:       updateRequest.GetNamespace(),
 				ActivityId:      activityId,
 				Identity:        updateRequest.GetIdentity(),
@@ -389,7 +388,6 @@ func restoreOriginalOptions(
 			if err != nil {
 				return nil, nil, err
 			}
-			updatedOptions = options
 			updatedActivities = append(updatedActivities, ai)
 			continue
 		}
