@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -262,9 +261,7 @@ func (s *WorkflowResetSuite) TestResetWorkflowWithOptionsUpdate() {
 	// Setup runs with versioning enabled so that the version is present in the task queue before the
 	// versioning override is set.
 	workflowID := env.Tv().WorkflowID()
-	pollCtx, cancelPoll := context.WithCancel(s.Context())
-	defer cancelPoll()
-	s.startVersionedPollerAndValidate(pollCtx, env, deploymentName, buildID)
+	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
 	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true)
 	currentRunID := runIDs[0]
 
@@ -337,13 +334,11 @@ func (s *WorkflowResetSuite) TestBatchResetWithOptionsUpdate() {
 	buildID := "v.456"
 
 	// Setup runs
-	pollCtx, cancelPoll := context.WithCancel(s.Context())
-	defer cancelPoll()
 	workflowID1 := env.Tv().Sub("workflow-1").WorkflowID()
-	s.startVersionedPollerAndValidate(pollCtx, env, deploymentName, buildID)
+	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
 	runIDs1 := s.prepareWorkflowRuns(env, workflowID1, 1, true)
 	workflowID2 := env.Tv().Sub("workflow-2").WorkflowID()
-	s.startVersionedPollerAndValidate(pollCtx, env, deploymentName, buildID)
+	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
 	runIDs2 := s.prepareWorkflowRuns(env, workflowID2, 1, true)
 
 	// Create versioning override for post-reset operations
@@ -620,7 +615,6 @@ func (s *WorkflowResetSuite) prepareSingleFailedRun(env *testcore.TestEnv, workf
 // startVersionedPollerAndValidate starts a versioned poller for the given task queue
 // and validates that the version is present in the task queue via matching RPC.
 func (s *WorkflowResetSuite) startVersionedPollerAndValidate(
-	pollCtx context.Context,
 	env *testcore.TestEnv,
 	deploymentName string,
 	buildID string,
@@ -628,7 +622,7 @@ func (s *WorkflowResetSuite) startVersionedPollerAndValidate(
 	tv := env.Tv()
 	// Start versioned poller in background
 	s.Go(func(s *WorkflowResetSuite) {
-		_, _ = env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: tv.TaskQueue(),
 			Identity:  tv.WorkerIdentity(),

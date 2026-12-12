@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -425,10 +424,8 @@ func (s *WorkerRegistryTestSuite) TestWorkerRegistry_SendHeartbeatViaPollNexusTa
 
 	// Send worker heartbeat via PollNexusTaskQueue in a goroutine.
 	// This is because PollNexusTaskQueue is a blocking call and we need to wait for the heartbeat to be registered.
-	pollCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 	s.Go(func(s *WorkerRegistryTestSuite) {
-		_, _ = env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
+		_, _ = env.FrontendClient().PollNexusTaskQueue(s.Context(), &workflowservice.PollNexusTaskQueueRequest{
 			Namespace:       env.Namespace().String(),
 			TaskQueue:       &taskqueuepb.TaskQueue{Name: nexusTaskQueue},
 			Identity:        nexusWorkerKey,

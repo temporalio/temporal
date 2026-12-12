@@ -112,18 +112,18 @@ func (s *WorkflowHeartbeatNotificationSuite) signal(env *testcore.TestEnv, tv *t
 }
 
 // sendUpdate sends an Update that stays unanswered. The returned channel gets the RPC error if the call ends.
-func (s *WorkflowHeartbeatNotificationSuite) sendUpdate(ctx context.Context, env *testcore.TestEnv, tv *testvars.TestVars, runID string) <-chan error {
+func (s *WorkflowHeartbeatNotificationSuite) sendUpdate(env *testcore.TestEnv, tv *testvars.TestVars, runID string) <-chan error {
 	request := s.updateRequest(env, tv, runID)
-	return s.callInBackground(ctx, func(ctx context.Context) error {
+	return s.callInBackground(func(ctx context.Context) error {
 		_, err := env.FrontendClient().UpdateWorkflowExecution(ctx, request)
 		return err
 	})
 }
 
-func (s *WorkflowHeartbeatNotificationSuite) callInBackground(ctx context.Context, call func(context.Context) error) <-chan error {
+func (s *WorkflowHeartbeatNotificationSuite) callInBackground(call func(context.Context) error) <-chan error {
 	errCh := make(chan error, 1)
 	s.Go(func(s *WorkflowHeartbeatNotificationSuite) {
-		s.Snd(errCh, call(ctx))
+		s.Snd(errCh, call(s.Context()))
 	})
 	return errCh
 }
@@ -255,12 +255,12 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 	for _, tc := range []struct {
 		name string
 		// holdWorkflowTask returns the run ID and the token of the started Workflow Task the worker holds.
-		holdWorkflowTask func(ctx context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte)
+		holdWorkflowTask func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte)
 	}{
 		{
 			// #scenario-1: Signal notifies a Workflow Task received through normal polling.
 			name: "matching poll",
-			holdWorkflowTask: func(_ context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				return start.GetRunId(), s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken()
 			},
@@ -268,7 +268,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		{
 			// #scenario-2: Signal notifies a Workflow Task received through sticky polling.
 			name: "sticky poll",
-			holdWorkflowTask: func(_ context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				s.completeWorkflowTask(env, s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken(),
 					&workflowservice.RespondWorkflowTaskCompletedRequest{StickyAttributes: tv.StickyExecutionAttributes(10 * time.Second)})
@@ -318,7 +318,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		{
 			// #scenario-3: Signal notifies the transient retry after a Workflow Task failure.
 			name: "transient",
-			holdWorkflowTask: func(_ context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				_, err := env.FrontendClient().RespondWorkflowTaskFailed(s.Context(), &workflowservice.RespondWorkflowTaskFailedRequest{
 					Namespace: env.Namespace().String(),
@@ -335,12 +335,12 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		{
 			// #scenario-4: Signal notifies a speculative Workflow Task created by an Update.
 			name: "speculative",
-			holdWorkflowTask: func(ctx context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				s.completeWorkflowTask(env, s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken(),
 					&workflowservice.RespondWorkflowTaskCompletedRequest{})
 				// The update stays unanswered; the test only needs the speculative task it creates.
-				task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), s.sendUpdate(ctx, env, tv, start.GetRunId()))
+				task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), s.sendUpdate(env, tv, start.GetRunId()))
 				s.Len(task.GetMessages(), 1)
 				return start.GetRunId(), task.GetTaskToken()
 			},
@@ -348,7 +348,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		{
 			// #scenario-5: Signal notifies the inline Workflow Task returned by a workflow heartbeat.
 			name: "inline task",
-			holdWorkflowTask: func(_ context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				resp := s.completeWorkflowTask(env, s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken(),
 					&workflowservice.RespondWorkflowTaskCompletedRequest{
@@ -362,7 +362,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		{
 			// #scenario-6: Signal notifies the Workflow Task returned by eager start.
 			name: "eager start",
-			holdWorkflowTask: func(_ context.Context, s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, true)
 				s.NotEmpty(start.GetEagerWorkflowTask().GetTaskToken())
 				return start.GetRunId(), start.GetEagerWorkflowTask().GetTaskToken()
@@ -372,9 +372,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() 
 		s.Run(tc.name, func(s *WorkflowHeartbeatNotificationSuite) {
 			env := s.newEnv()
 			tv := env.Tv()
-			ctx, cancel := context.WithCancel(s.Context())
-			defer cancel()
-			runID, heldToken := tc.holdWorkflowTask(ctx, s, env, tv)
+			runID, heldToken := tc.holdWorkflowTask(s, env, tv)
 
 			s.signal(env, tv, runID)
 			s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, runID, heldToken)
@@ -464,9 +462,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesWorker()
 		tv := env.Tv()
 		runID, heldToken := hold(s, env, tv)
 
-		ctx, cancel := context.WithCancel(s.Context())
-		defer cancel()
-		updateErr := s.sendUpdate(ctx, env, tv, runID)
+		updateErr := s.sendUpdate(env, tv, runID)
 		s.requireNotificationToken(s.receiveNotification(env, tv, updateErr), tv, runID, heldToken)
 	})
 
@@ -486,9 +482,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesWorker()
 			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 		}
 		updateRequest := s.updateRequest(env, tv, "")
-		ctx, cancel := context.WithCancel(s.Context())
-		defer cancel()
-		multiOpErr := s.callInBackground(ctx, func(ctx context.Context) error {
+		multiOpErr := s.callInBackground(func(ctx context.Context) error {
 			_, err := env.FrontendClient().ExecuteMultiOperation(ctx, &workflowservice.ExecuteMultiOperationRequest{
 				Namespace: env.Namespace().String(),
 				Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{

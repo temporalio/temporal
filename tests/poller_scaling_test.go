@@ -263,10 +263,8 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	}
 	pollResultCh := make(chan pollResult, 1)
 
-	workflowPollCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 	s.Go(func(s *PollerScalingIntegSuite) {
-		pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(workflowPollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+		pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
@@ -700,10 +698,8 @@ func (s *PollerScalingIntegSuite) startWorkflowAfterPollerWait(env *testcore.Tes
 		err  error
 	}
 	resCh := make(chan pollResult, 1)
-	pollCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 	s.Go(func(s *PollerScalingIntegSuite) {
-		resp, err := env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:  identity,

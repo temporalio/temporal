@@ -2134,8 +2134,6 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersio
 
 	const versions = 10
 	errChan := make(chan error, versions)
-	updateCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 
 	for i := range versions {
 		s.startVersionWorkflow(env, env.Tv().WithBuildIDNumber(i))
@@ -2144,7 +2142,7 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersio
 	// Concurrently set 10 different versions as current version
 	for i := range versions {
 		s.Go(func(s *WorkerDeploymentSuite) {
-			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(updateCtx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(s.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
 				Version:                 env.Tv().WithBuildIDNumber(i).DeploymentVersionString(),
@@ -2183,15 +2181,13 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_SameVersion_NoU
 
 	const attempts = 10
 	errChan := make(chan error, attempts)
-	updateCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 
 	s.startVersionWorkflow(env, env.Tv()) // create version
 
 	// Concurrently set the same version as current version 10 times.
 	for range attempts {
 		s.Go(func(s *WorkerDeploymentSuite) {
-			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(updateCtx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(s.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
 				Version:                 env.Tv().DeploymentVersionString(),
@@ -2265,8 +2261,6 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersio
 
 	const versions = 10
 	errChan := make(chan error, versions)
-	updateCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 
 	for i := range versions {
 		s.startVersionWorkflow(env, env.Tv().WithBuildIDNumber(i))
@@ -2275,7 +2269,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersio
 	// Concurrently set 10 different versions as ramping version
 	for i := range versions {
 		s.Go(func(s *WorkerDeploymentSuite) {
-			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(updateCtx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
 				Version:                 env.Tv().WithBuildIDNumber(i).DeploymentVersionString(),
@@ -2315,15 +2309,13 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_SameVersion_NoU
 
 	const attempts = 10
 	errChan := make(chan error, attempts)
-	updateCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 
 	s.startVersionWorkflow(env, env.Tv()) // create version
 
 	// Concurrently set the same version as ramping version 10 times.
 	for range attempts {
 		s.Go(func(s *WorkerDeploymentSuite) {
-			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(updateCtx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
 				Version:                 env.Tv().DeploymentVersionString(),

@@ -109,10 +109,8 @@ func (s *GetHistorySuite) TestGetWorkflowExecutionHistory_All(enableTransitionHi
 	}
 	historyPageCh := make(chan historyPage, 1)
 	pageToken := token
-	pollCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 	s.Go(func(s *GetHistorySuite) {
-		response, err := env.FrontendClient().GetWorkflowExecutionHistory(pollCtx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		response, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{
 				WorkflowId: env.Tv().WorkflowID(),
@@ -380,10 +378,8 @@ func (s *RawHistorySuite) TestGetWorkflowExecutionHistory_GetRawHistoryData() {
 	}
 	rawHistoryPageCh := make(chan rawHistoryPage, 1)
 	pageToken := token
-	pollCtx, cancel := context.WithCancel(s.Context())
-	defer cancel()
 	s.Go(func(s *RawHistorySuite) {
-		response, err := env.FrontendClient().GetWorkflowExecutionHistory(pollCtx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		response, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{
 				WorkflowId: env.Tv().WorkflowID(),

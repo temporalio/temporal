@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -50,7 +49,6 @@ func (s *WorkflowAliasSearchAttributeTestSuite) workflowFunc(ctx workflow.Contex
 }
 
 func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
-	pollCtx context.Context,
 	env *testcore.TestEnv,
 	tv *testvars.TestVars,
 ) {
@@ -61,7 +59,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 
 	// Start versioned poller in background
 	s.Go(func(s *WorkflowAliasSearchAttributeTestSuite) {
-		_, _ = env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: taskQueue,
 			Identity:  "versioned-poller",
@@ -95,13 +93,12 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 }
 
 func (s *WorkflowAliasSearchAttributeTestSuite) createWorkflow(
-	pollCtx context.Context,
 	env *testcore.TestEnv,
 	tv *testvars.TestVars,
 	sa *commonpb.SearchAttributes,
 ) (*workflowservice.StartWorkflowExecutionResponse, error) {
 	// Start a versioned poller so that the version, which will be set as an override, is present in the task queue.
-	s.startVersionedPollerAndValidate(pollCtx, env, tv)
+	s.startVersionedPollerAndValidate(env, tv)
 
 	request := &workflowservice.StartWorkflowExecutionRequest{
 		RequestId:          tv.Any().String(),
@@ -131,9 +128,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) terminateWorkflow(
 func (s *WorkflowAliasSearchAttributeTestSuite) TestWorkflowAliasSearchAttribute() {
 	env := s.newTestEnv()
 
-	pollCtx, cancelPoll := context.WithCancel(s.Context())
-	defer cancelPoll()
-	_, err := s.createWorkflow(pollCtx, env, env.Tv(), nil)
+	_, err := s.createWorkflow(env, env.Tv(), nil)
 	s.NoError(err)
 
 	s.EventuallyWithT(
@@ -188,9 +183,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) TestWorkflowAliasSearchAttribute
 		},
 	}
 
-	pollCtx, cancelPoll := context.WithCancel(s.Context())
-	defer cancelPoll()
-	_, err = s.createWorkflow(pollCtx, env, env.Tv(), sa)
+	_, err = s.createWorkflow(env, env.Tv(), sa)
 	s.NoError(err)
 
 	s.EventuallyWithT(

@@ -1476,8 +1476,6 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 				})
 			s.NoError(err)
 
-			pollCtx, cancelPoll := context.WithCancel(s.Context())
-			defer cancelPoll()
 			s.Go(func(s *WorkflowUpdateSuite) {
 				// Process update in workflow task (it is sticky).
 				res, err := env.TaskPoller().
@@ -1501,7 +1499,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 								Commands: env.UpdateAcceptCompleteCommands(env.Tv()),
 								Messages: env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg),
 							}, nil
-						}, taskpoller.WithContext(pollCtx))
+						}, taskpoller.WithContext(s.Context()))
 				s.NoError(err)
 				s.NotNil(res)
 				s.EqualValues(0, res.GetResetHistoryEventId())

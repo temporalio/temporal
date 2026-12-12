@@ -91,10 +91,8 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 					},
 				}
 				result := make(chan error, 1)
-				updateCtx, cancel := context.WithCancel(s.Context())
-				defer cancel()
 				s.Go(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
-					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(updateCtx, request)
+					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), request)
 					s.Snd(result, updateErr)
 				})
 				_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
@@ -174,18 +172,16 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				updateRequest.Namespace = ""
 			}
 			updateResult := make(chan error, 1)
-			updateCtx, cancel := context.WithCancel(s.Context())
-			defer cancel()
 			s.Go(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
 				if !withStart {
-					response, callErr := env.FrontendClient().UpdateWorkflowExecution(updateCtx, updateRequest)
+					response, callErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), updateRequest)
 					if callErr == nil && response.GetStage() < enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED {
 						callErr = errors.New("Update was not accepted")
 					}
 					s.Snd(updateResult, callErr)
 					return
 				}
-				response, callErr := env.FrontendClient().ExecuteMultiOperation(updateCtx, &workflowservice.ExecuteMultiOperationRequest{
+				response, callErr := env.FrontendClient().ExecuteMultiOperation(s.Context(), &workflowservice.ExecuteMultiOperationRequest{
 					Namespace: env.Namespace().String(),
 					Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
 						{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{

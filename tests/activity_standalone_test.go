@@ -4733,13 +4733,11 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 		activityPollDone := make(chan struct{})
 		var describeResp *workflowservice.DescribeActivityExecutionResponse
 		var describeErr error
-		pollCtx, cancelPoll := context.WithCancel(s.Context())
-		defer cancelPoll()
 
 		s.Go(func(s *standaloneActivityTestSuite) {
 			defer close(activityPollDone)
 			// Second poll uses token and therefore waits for a state transition
-			describeResp, describeErr = env.FrontendClient().DescribeActivityExecution(pollCtx, &workflowservice.DescribeActivityExecutionRequest{
+			describeResp, describeErr = env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
 				Namespace:     env.Namespace().String(),
 				ActivityId:    activityID,
 				RunId:         startResp.RunId,
@@ -4752,7 +4750,7 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 
 		// Worker picks up activity task, triggering transition (via RecordActivityTaskStarted)
 		s.Go(func(s *standaloneActivityTestSuite) {
-			_, err := env.pollActivityTaskQueue(metadata.NewOutgoingContext(pollCtx, metadata.MD{}), taskQueue.Name)
+			_, err := env.pollActivityTaskQueue(metadata.NewOutgoingContext(s.Context(), metadata.MD{}), taskQueue.Name)
 			s.Snd(taskQueuePollErr, err)
 		})
 
