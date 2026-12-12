@@ -4,6 +4,8 @@ import (
 	"errors"
 	"time"
 
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
 )
@@ -60,5 +62,37 @@ func (s *applierSuite) TestLogEvents() {
 				"failpoint-rule":      "failpointrules.delay",
 			},
 		})
+	})
+}
+
+func (s *applierSuite) TestCountEvents() {
+	s.Synctest(func(s *applierSuite) {
+		handler := metricstest.NewCaptureHandler()
+		capture := handler.StartCapture()
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testFault)
+		fp.Return(errTest)
+		registry.Set(fp, failpoint.AnyScope)
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   "failpointrules.delay",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Delay: failpoint.Delay{Min: time.Second, Max: time.Second}}},
+			}},
+		}))
+		defer registry.OnEvent(CountEvents(handler))()
+
+		s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+		s.NoError(testDelayKey.Fail(s.Context(), registry))
+
+		snapshot := capture.Snapshot()
+		fires := snapshot[metrics.FailpointFires.Name()]
+		s.Len(fires, 2)
+		s.Equal(map[string]string{"failpoint_key": "failpointrules.fault", "failpoint_action": "Return"}, fires[0].Tags)
+		s.Equal(map[string]string{"failpoint_key": "failpointrules.delay", "failpoint_action": "Pause"}, fires[1].Tags)
+		activations := snapshot[metrics.FailpointActivations.Name()]
+		s.Len(activations, 1)
+		s.Equal(map[string]string{"failpoint_key": "failpointrules.delay", "failpoint_active": "true"}, activations[0].Tags)
 	})
 }

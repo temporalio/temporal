@@ -5,6 +5,7 @@ import (
 
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/testx/failpoint"
 )
 
@@ -33,6 +34,22 @@ func LogEvents(logger log.Logger) func(context.Context, failpoint.Event) {
 				tags = append(tags, tag.FailpointDelay(e.Delay))
 			}
 			logger.Info("Failpoint fired", tags...)
+		default:
+		}
+	}
+}
+
+// CountEvents counts the fires of rules and registered failpoints and the activation
+// decisions of rules. The key names are declared, so the tags have a bounded set of values.
+func CountEvents(handler metrics.Handler) func(context.Context, failpoint.Event) {
+	return func(_ context.Context, e failpoint.Event) {
+		switch e := e.(type) {
+		case failpoint.Activation:
+			metrics.FailpointActivations.With(handler).Record(1,
+				metrics.FailpointKeyTag(e.Name), metrics.FailpointActiveTag(e.Active))
+		case failpoint.Fire:
+			metrics.FailpointFires.With(handler).Record(1,
+				metrics.FailpointKeyTag(e.Name), metrics.FailpointActionTag(e.Action.String()))
 		default:
 		}
 	}

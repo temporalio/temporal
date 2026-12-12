@@ -177,11 +177,16 @@ func NewServerFx(topLevelModule fx.Option, opts ...ServerOption) (*ServerFx, err
 	return &s, nil
 }
 
-func (s *ServerFx) handleFailpointEvents(registry *failpoint.Registry, logger log.Logger) {
+func (s *ServerFx) handleFailpointEvents(registry *failpoint.Registry, logger log.Logger, metricsHandler metrics.Handler) {
 	if registry == nil {
 		return
 	}
-	s.stopFailpointEvents = registry.OnEvent(failpointrules.LogEvents(logger))
+	logEvent := failpointrules.LogEvents(logger)
+	countEvent := failpointrules.CountEvents(metricsHandler)
+	s.stopFailpointEvents = registry.OnEvent(func(ctx context.Context, e failpoint.Event) {
+		logEvent(ctx, e)
+		countEvent(ctx, e)
+	})
 }
 
 func (s *ServerFx) stopHandlingFailpointEvents() {
