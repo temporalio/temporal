@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/matchingservice/v1"
+	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -73,6 +74,10 @@ func (s *NexusRequestForwardingSuite) SetupSuite() {
 		dynamicconfig.FrontendGlobalNamespaceNamespaceReplicationInducingAPIsRPS.Key(): 1000,
 		dynamicconfig.RefreshNexusEndpointsMinWait.Key():                               1 * time.Millisecond,
 		dynamicconfig.FrontendNexusRequestHeadersBlacklist.Key():                       []string{"internal-test-*"},
+	}
+	if !s.enableTransitionHistory {
+		// CHASM Nexus operations require transition history.
+		s.dynamicConfigOverrides[chasmnexus.EnableChasmWorkflowOperations.Key()] = false
 	}
 	s.setupSuite()
 }
@@ -480,15 +485,12 @@ func (s *NexusRequestForwardingSuite) TestOperationCompletionForwardedFromStandb
 
 	for _, tc := range testCases {
 		s.T().Run(tc.name, func(t *testing.T) {
-			// Override templates to always return passive cluster in callback URL
-			s.clusters[0].OverrideDynamicConfig(
-				s.T(),
-				nexusoperations.CallbackURLTemplate,
-				"http://"+s.clusters[1].Host().FrontendHTTPAddress()+"/namespaces/{{.NamespaceName}}/nexus/callback")
-			s.clusters[1].OverrideDynamicConfig(
-				s.T(),
-				nexusoperations.CallbackURLTemplate,
-				"http://"+s.clusters[1].Host().FrontendHTTPAddress()+"/namespaces/{{.NamespaceName}}/nexus/callback")
+			// Send callbacks to the standby cluster regardless of the operation backend.
+			callbackURL := "http://" + s.clusters[1].Host().FrontendHTTPAddress() + "/namespaces/{{.NamespaceName}}/nexus/callback"
+			for _, cluster := range s.clusters {
+				cluster.OverrideDynamicConfig(t, nexusoperations.CallbackURLTemplate, callbackURL)
+				cluster.OverrideDynamicConfig(t, chasmnexus.CallbackURLTemplate, callbackURL)
+			}
 
 			ctx := testcore.NewContext()
 			ns := s.createGlobalNamespace()

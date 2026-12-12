@@ -45,21 +45,19 @@ var EnabledCallbackKinds = dynamicconfig.NewNamespaceTypedSettingWithConverter(
 
 var EnableChasmWorkflowOperations = dynamicconfig.NewNamespaceBoolSetting(
 	"nexusoperation.enableChasmWorkflowOperations",
-	false,
+	true,
 	`Feature flag that controls whether the legacy HSM-based implementation (when flag is false; default) or the newer
 CHASM-based implementation of Nexus will be used when scheduling new Nexus Operations.`,
 )
 
 var ChasmWorkflowOperationsRolloutPercent = dynamicconfig.NewNamespaceIntSetting(
 	"nexusoperation.chasmWorkflowOperationsRolloutPercent",
-	0,
+	100,
 	`Per-namespace percentage [0,100] of workflows whose new Nexus Operations are created on the CHASM-based
 implementation instead of the legacy HSM-based implementation. This setting is only consulted when
 enableChasmWorkflowOperations is true and is re-evaluated on every ScheduleNexusOperation command. Membership is
 decided by a stable hash of the namespace and workflow ID, so a given workflow consistently lands on the same
-implementation across all of its operations and dialing the percentage up is monotonic. Defaults to 0 (conservative
-dial-up model): even when enableChasmWorkflowOperations is on, no operations are routed to CHASM until the percentage
-is explicitly dialed up.`,
+implementation across all of its operations at a given percentage. By default, all eligible workflows use CHASM.`,
 )
 
 // UseChasmForWorkflow reports whether new Nexus operations for a workflow

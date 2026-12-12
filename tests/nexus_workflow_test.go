@@ -82,7 +82,7 @@ func TestNexusWorkflowTestSuiteCHASM(t *testing.T) {
 }
 
 func (s *NexusWorkflowTestSuite) newTestEnv(chasmEnabled bool, opts ...testcore.TestOption) *NexusTestEnv {
-	// CHASM tests need 100% rollout because the setting defaults to 0.
+	// Pin the rollout percentage so each suite consistently uses its intended backend.
 	rolloutPercent := 0
 	if chasmEnabled {
 		rolloutPercent = 100
