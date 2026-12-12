@@ -1,5 +1,3 @@
-// Package failpointscope holds what the server adds to the generic failpoint package: the
-// dimensions along which its failpoints are scoped.
 package failpointscope
 
 import (
@@ -7,21 +5,22 @@ import (
 	"go.temporal.io/testx/failpoint"
 )
 
-// The namespace of an execution, which a failpoint can match by ID or by name.
-var (
-	NamespaceID = failpoint.NewDimension("namespaceID")
-	Namespace   = failpoint.NewDimension("namespace")
+// The names of the dimensions in the scope of a rule.
+const (
+	NamespaceIDName = "namespaceID"
 )
 
-// Scope returns the scope of an execution in a namespace. A call site that doesn't know the ID or
-// the name passes it empty, and the scope leaves it out.
-func Scope(id namespace.ID, name namespace.Name) failpoint.Scope {
-	scope := make(failpoint.Scope, 0, 2)
-	if id != "" {
-		scope = append(scope, NamespaceID.Is(id))
+// NamespaceID is the ID of the namespace a call site reports for an execution.
+var NamespaceID = failpoint.NewDimension(NamespaceIDName)
+
+// RuleDimensions are the dimensions a failpoint rule's scope can name.
+// Use scope: {namespaceID: <id>} to limit a rule to that namespace.
+var RuleDimensions = map[string]failpoint.Dimension{NamespaceIDName: NamespaceID}
+
+// NamespaceScope reports the namespace ID of an execution. An empty ID yields an empty scope.
+func NamespaceScope(id namespace.ID) failpoint.Scope {
+	if id == "" {
+		return nil
 	}
-	if name != "" {
-		scope = append(scope, Namespace.Is(name))
-	}
-	return scope
+	return failpoint.Scope{NamespaceID.Is(id)}
 }

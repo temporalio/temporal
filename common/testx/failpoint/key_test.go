@@ -29,6 +29,9 @@ func (s *keySuite) TestNewSwitchPanics() {
 	s.Run("empty name", func(s *keySuite) {
 		s.Panics(func() { failpoint.NewSwitch("", "test key") })
 	})
+	s.Run("wildcard in the name", func(s *keySuite) {
+		s.Panics(func() { failpoint.NewSwitch("test.*", "test key") })
+	})
 	s.Run("empty description", func(s *keySuite) {
 		s.Panics(func() { failpoint.NewSwitch("test.undescribed", "") })
 	})

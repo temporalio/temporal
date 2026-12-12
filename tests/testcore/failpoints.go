@@ -32,3 +32,9 @@ func InjectFailpointIn(
 	scoped := append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(nsID)))
 	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
 }
+
+// FailpointRegistry returns the cluster's failpoint registry. On a shared cluster it also holds
+// other tests' failpoints.
+func FailpointRegistry(cluster *TestCluster) *failpoint.Registry {
+	return cluster.host.failpointRegistry
+}
