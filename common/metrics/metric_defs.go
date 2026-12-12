@@ -844,6 +844,19 @@ var (
 
 	VisibilityListWorkflowsQueryLength = NewDimensionlessHistogramDef("visibility_list_workflows_query_length")
 
+	HistoryEventLinksAttached = NewCounterDef(
+		"history_event_links_attached",
+		WithDescription("Number of newly attached top-level links, recorded after an acknowledged active workflow write, by namespace, event type, and link variant."),
+	)
+	HistoryEventLinksPerEvent = NewDimensionlessHistogramDef(
+		"history_event_links_per_event",
+		WithDescription("Number of newly attached top-level links per event with at least one such link, recorded after an acknowledged active workflow write, by namespace and event type."),
+	)
+	HistoryEventCompletionCallbacksAttached = NewCounterDef(
+		"history_event_completion_callbacks_attached",
+		WithDescription("Number of newly attached completion callbacks, recorded after an acknowledged active workflow write, by namespace and event type."),
+	)
+
 	// History
 	CacheRequests                                = NewCounterDef("cache_requests")
 	CacheFailures                                = NewCounterDef("cache_errors")

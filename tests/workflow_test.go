@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,11 +23,14 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/searchattribute/sadefs"
@@ -45,6 +49,64 @@ type WorkflowTestSuite struct {
 
 func TestWorkflowTestSuite(t *testing.T) {
 	parallelsuite.Run(t, &WorkflowTestSuite{})
+}
+
+func (s *WorkflowTestSuite) TestStartAttachmentMetricsRequireSuccessfulCreate() {
+	tv := testvars.New(s.T())
+	workflowID := tv.WorkflowID()
+	var rejectCreate atomic.Bool
+	rejectCreate.Store(true)
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDisableTestloggerFailure(),
+		testcore.WithDynamicConfig(callback.AllowedAddresses, []any{map[string]any{"Pattern": "localhost", "AllowInsecure": true}}),
+		testcore.InjectPersistenceFault(func(target config.FaultInjectionTarget) error {
+			snapshot := target.Request.(*persistence.InternalCreateWorkflowExecutionRequest).NewWorkflowSnapshot
+			if snapshot.ExecutionInfo.GetWorkflowId() == workflowID && rejectCreate.CompareAndSwap(true, false) {
+				return serviceerror.NewNotFound("injected workflow create failure")
+			}
+			return nil
+		}, testcore.WithStore(config.ExecutionStoreName), testcore.WithMethod("CreateWorkflowExecution")),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   workflowID,
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+		RequestId:    tv.RequestID(),
+		Links:        []*commonpb.Link{{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "origin"}}}},
+		CompletionCallbacks: []*commonpb.Callback{{
+			Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+		}},
+	}
+	start := func() (*workflowservice.StartWorkflowExecutionResponse, error) {
+		return env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+	}
+	attachmentMetrics := []string{
+		metrics.HistoryEventLinksAttached.Name(),
+		metrics.HistoryEventLinksPerEvent.Name(),
+		metrics.HistoryEventCompletionCallbacksAttached.Name(),
+	}
+
+	_, err := start()
+	s.ErrorContains(err, "injected workflow create failure")
+	for _, name := range attachmentMetrics {
+		s.Empty(capture.Metric(name), name)
+	}
+
+	created, err := start()
+	s.NoError(err)
+	s.True(created.GetStarted())
+
+	retry, err := start()
+	s.NoError(err)
+	s.Equal(created.GetRunId(), retry.GetRunId())
+
+	for _, name := range attachmentMetrics {
+		recordings := capture.Metric(name)
+		s.Len(recordings, 1, name)
+		s.Equal(int64(1), recordings[0].Value, name)
+	}
 }
 
 func (s *WorkflowTestSuite) TestStartWorkflowExecution() {

@@ -1173,6 +1173,80 @@ func (ms *MutableStateImpl) SetHistoryBuilder(hBuilder *historybuilder.HistoryBu
 	ms.hBuilder = hBuilder
 }
 
+func (ms *MutableStateImpl) queueAttachmentMetrics(ctx context.Context, write any, attachmentEvents []historybuilder.AttachmentEvent) {
+	if len(attachmentEvents) == 0 {
+		return
+	}
+	scope, ok := ctx.Value(attachmentMetricsContextKey{}).(*attachmentMetrics)
+	if !ok {
+		return
+	}
+	if scope.pending == nil {
+		scope.pending = make(map[any]func())
+	}
+	handler := ms.metricsHandler
+	namespaceTag := metrics.NamespaceTag(ms.namespaceEntry.Name().String())
+	scope.pending[write] = func() {
+		emitAttachmentMetrics(handler, namespaceTag, attachmentEvents)
+	}
+}
+
+func emitAttachmentMetrics(handler metrics.Handler, namespaceTag metrics.Tag, attachments []historybuilder.AttachmentEvent) {
+	for _, attachment := range attachments {
+		emitEventAttachmentMetrics(handler, namespaceTag, attachment)
+	}
+}
+
+func emitEventAttachmentMetrics(handler metrics.Handler, namespaceTag metrics.Tag, attachment historybuilder.AttachmentEvent) {
+	event := attachment.Event
+	links := event.GetLinks()
+
+	eventTypeTag := metrics.EventTypeTag(enumspb.EventType_name[int32(event.GetEventType())])
+	if len(links) > 0 {
+		linkCounter := metrics.HistoryEventLinksAttached.With(handler)
+		countByVariant := make(map[string]int64, len(links))
+		for _, link := range links {
+			countByVariant[linkVariant(link)]++
+		}
+		for variant, count := range countByVariant {
+			linkCounter.Record(count, namespaceTag, eventTypeTag, metrics.Tag{Key: "link_variant", Value: variant})
+		}
+		metrics.HistoryEventLinksPerEvent.With(handler).Record(
+			int64(len(links)),
+			namespaceTag,
+			eventTypeTag,
+		)
+	}
+	if attachment.CompletionCallbackCount > 0 {
+		metrics.HistoryEventCompletionCallbacksAttached.With(handler).Record(
+			int64(attachment.CompletionCallbackCount),
+			namespaceTag,
+			eventTypeTag,
+		)
+	}
+}
+
+// linkVariant maps a link to a closed set of tag values. Keep in sync with the variants handled by
+// common/links.validateFields.
+func linkVariant(link *commonpb.Link) string {
+	switch link.GetVariant().(type) {
+	case *commonpb.Link_WorkflowEvent_:
+		return "workflow_event"
+	case *commonpb.Link_Callback_:
+		return "callback"
+	case *commonpb.Link_BatchJob_:
+		return "batch_job"
+	case *commonpb.Link_NexusOperation_:
+		return "nexus_operation"
+	case *commonpb.Link_Activity_:
+		return "activity"
+	case *commonpb.Link_Workflow_:
+		return "workflow"
+	default:
+		return "unknown"
+	}
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,
@@ -8302,6 +8376,7 @@ func (ms *MutableStateImpl) CloseTransactionAsSnapshot(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowSnapshot, result.attachmentEvents)
 	return workflowSnapshot, result.workflowEventsSeq, nil
 }
 
@@ -8345,6 +8420,7 @@ func (ms *MutableStateImpl) updateMemo(
 }
 
 type closeTransactionResult struct {
+	attachmentEvents   []historybuilder.AttachmentEvent
 	workflowEventsSeq  []*persistence.WorkflowEvents
 	bufferEvents       []*historypb.HistoryEvent
 	clearBuffer        bool
@@ -8425,10 +8501,13 @@ func (ms *MutableStateImpl) closeTransaction(
 	// the latter might fail the workflow task and buffered events must be flushed afterwards.
 	// We need to save the value of ms.isStateDirty() before calling closeTransactionPrepareEvents
 	// because flushing the buffered events might change the dirty state.
-	workflowEventsSeq, eventBatches, bufferEvents, clearBuffer, err := ms.closeTransactionPrepareEvents(transactionPolicy)
+	workflowEventsSeq, historyMutation, err := ms.closeTransactionPrepareEvents(transactionPolicy)
 	if err != nil {
 		return closeTransactionResult{}, err
 	}
+	eventBatches := historyMutation.DBEventsBatches
+	bufferEvents := historyMutation.DBBufferBatch
+	clearBuffer := historyMutation.DBClearBuffer
 
 	// Only stamp on the active cluster. Standby (passive) replays events that
 	// were already stamped by the active side, and we must not overwrite those principals.
@@ -8509,7 +8588,12 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.dbRecordVersion += 1
 	}
 
+	var attachmentEvents []historybuilder.AttachmentEvent
+	if transactionPolicy == historyi.TransactionPolicyActive {
+		attachmentEvents = historyMutation.AttachmentEvents
+	}
 	return closeTransactionResult{
+		attachmentEvents:   attachmentEvents,
 		workflowEventsSeq:  workflowEventsSeq,
 		bufferEvents:       bufferEvents,
 		clearBuffer:        clearBuffer,
@@ -9276,31 +9360,29 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 
 func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 	transactionPolicy historyi.TransactionPolicy,
-) ([]*persistence.WorkflowEvents, [][]*historypb.HistoryEvent, []*historypb.HistoryEvent, bool, error) {
+) ([]*persistence.WorkflowEvents, *historybuilder.HistoryMutation, error) {
 	currentBranchToken, err := ms.GetCurrentBranchToken()
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 
 	historyMutation, err := ms.hBuilder.Finish(!ms.HasStartedWorkflowTask())
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 
 	// TODO @wxing1292 need more refactoring to make the logic clean
 	ms.bufferEventsInDB = historyMutation.MemBufferBatch
-	newBufferBatch := historyMutation.DBBufferBatch
-	clearBuffer := historyMutation.DBClearBuffer
 	newEventsBatches := historyMutation.DBEventsBatches
 	err = ms.updatePendingEventIDs(historyMutation.BufferedEventIDs)
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 
 	workflowEventsSeq := make([]*persistence.WorkflowEvents, len(newEventsBatches))
 	historyNodeTxnIDs, err := ms.shard.GenerateTaskIDs(len(newEventsBatches))
 	if err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 	for index, eventBatch := range newEventsBatches {
 		workflowEventsSeq[index] = &persistence.WorkflowEvents{
@@ -9319,7 +9401,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 		if ms.config.ExternalPayloadsEnabled(ms.GetNamespaceEntry().Name().String()) {
 			externalPayloadSize, externalPayloadCount, err := CalculateExternalPayloadSize(eventBatch, ms.metricsHandler)
 			if err != nil {
-				return nil, nil, nil, false, err
+				return nil, nil, err
 			}
 			ms.AddExternalPayloadSize(externalPayloadSize)
 			ms.AddExternalPayloadCount(externalPayloadCount)
@@ -9330,7 +9412,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 		transactionPolicy,
 		workflowEventsSeq,
 	); err != nil {
-		return nil, nil, nil, false, err
+		return nil, nil, err
 	}
 
 	if len(workflowEventsSeq) > 0 {
@@ -9340,11 +9422,11 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 			lastEvent,
 			transactionPolicy,
 		); err != nil {
-			return nil, nil, nil, false, err
+			return nil, nil, err
 		}
 	}
 
-	return workflowEventsSeq, newEventsBatches, newBufferBatch, clearBuffer, nil
+	return workflowEventsSeq, historyMutation, nil
 }
 
 func (ms *MutableStateImpl) eventsToReplicationTask(

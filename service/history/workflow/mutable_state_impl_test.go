@@ -56,6 +56,7 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/transitionhistory"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -12704,5 +12705,102 @@ func (s *mutableStateSuite) TestStickyScheduleToStartTimeoutForBoundWorkflow() {
 
 			s.Equal(tc.wantTimeout, timeout.AsDuration())
 		})
+	}
+}
+
+func TestAttachmentMetricsAreScopedToEachWrite(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	state := &MutableStateImpl{
+		metricsHandler: handler,
+		namespaceEntry: tests.GlobalNamespaceEntry,
+	}
+	ctx := WithAttachmentMetrics(t.Context())
+	mutation := &persistence.WorkflowMutation{}
+	snapshot := &persistence.WorkflowSnapshot{}
+	link := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "job"}}}
+	state.queueAttachmentMetrics(ctx, mutation, []historybuilder.AttachmentEvent{{
+		Event: &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Links: []*commonpb.Link{link}},
+	}})
+	state.queueAttachmentMetrics(ctx, snapshot, []historybuilder.AttachmentEvent{{
+		Event: &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, Links: []*commonpb.Link{link, link}},
+	}})
+
+	counts := func() []any {
+		var values []any
+		for _, recording := range capture.SnapshotMetric(metrics.HistoryEventLinksAttached.Name()) {
+			values = append(values, recording.Value)
+		}
+		return values
+	}
+	recordCommittedAttachmentMetrics(WithAttachmentMetrics(ctx), mutation, snapshot)
+	require.Empty(t, counts())
+	recordCommittedAttachmentMetrics(ctx, mutation)
+	require.Equal(t, []any{int64(1)}, counts())
+	recordCommittedAttachmentMetrics(ctx, mutation, snapshot)
+	require.Equal(t, []any{int64(1), int64(2)}, counts())
+}
+
+func TestEventAttachmentsSkipInheritedStarts(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	timeSource := clock.NewEventTimeSource()
+	taskIDs := func(n int) ([]int64, error) { return make([]int64, n), nil }
+	link := &commonpb.Link{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{}}}
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		Links: []*commonpb.Link{link, link},
+		CompletionCallbacks: []*commonpb.Callback{
+			{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{}}},
+		},
+	}
+
+	for _, run := range []struct {
+		id        string
+		previous  string
+		initiator enumspb.ContinueAsNewInitiator
+	}{
+		{id: "initial"},
+		{id: "continued", previous: "initial", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW},
+		{id: "continued-again", previous: "continued", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW},
+		{id: "retry", previous: "continued-again", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY},
+	} {
+		builder := historybuilder.New(timeSource, taskIDs, 1, common.FirstEventID, nil, handler, dynamicconfig.GetIntPropertyFn(0))
+		event := builder.AddWorkflowExecutionStartedEvent(timeSource.Now(), &historyservice.StartWorkflowExecutionRequest{
+			StartRequest:           request,
+			ContinueAsNewInitiator: run.initiator,
+		}, nil, run.previous, "initial", run.id)
+		require.Len(t, event.GetLinks(), 2)
+		require.Len(t, event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks(), 1)
+		mutation, err := builder.Finish(false)
+		require.NoError(t, err)
+		emitAttachmentMetrics(handler, metrics.NamespaceTag("test-namespace"), mutation.AttachmentEvents)
+	}
+
+	for _, metric := range []struct {
+		name  string
+		value int64
+	}{
+		{metrics.HistoryEventLinksAttached.Name(), 2},
+		{metrics.HistoryEventLinksPerEvent.Name(), 2},
+		{metrics.HistoryEventCompletionCallbacksAttached.Name(), 1},
+	} {
+		recordings := capture.SnapshotMetric(metric.name)
+		require.Len(t, recordings, 1, metric.name)
+		require.Equal(t, metric.value, recordings[0].Value, metric.name)
+	}
+}
+
+func TestLinkVariantTagValues(t *testing.T) {
+	t.Parallel()
+	var link commonpb.Link
+	variant := link.ProtoReflect().Descriptor().Oneofs().ByName("variant")
+	require.NotNil(t, variant)
+	fields := variant.Fields()
+	for i := range fields.Len() {
+		field := fields.Get(i)
+		link.ProtoReflect().Mutable(field)
+		require.Equal(t, string(field.Name()), linkVariant(&link))
 	}
 }

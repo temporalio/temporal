@@ -2888,3 +2888,17 @@ func (s *historyBuilderSuite) TestUpdateAcceptedLinksAreIncludedInBatchSize() {
 	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{link}, event.GetLinks())
 	s.Equal(proto.Size(marker)+proto.Size(event), b.memLatestBatchSize)
 }
+
+func (s *historyBuilderSuite) TestFinishTransfersAndClearsAttachments() {
+	builder := s.newBuilderWithMaxBatchBytes(0)
+	event := builder.AddWorkflowExecutionStartedEvent(s.now, &historyservice.StartWorkflowExecutionRequest{
+		StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+			CompletionCallbacks: []*commonpb.Callback{{}},
+		},
+	}, nil, "", "", testRunID)
+
+	mutation, err := builder.Finish(false)
+	s.Require().NoError(err)
+	s.Nil(builder.attachmentEvents)
+	s.Equal([]AttachmentEvent{{Event: event, CompletionCallbackCount: 1}}, mutation.AttachmentEvents)
+}
