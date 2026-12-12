@@ -258,6 +258,7 @@ func newClusterWithPersistenceTestBaseFactory(
 	clusterMetadataConfig, pConfig, err = temporal.ApplyClusterMetadataConfigProvider(
 		logger,
 		cfg,
+		dynamicconfig.NewCollection(dynamicconfig.NewNoopClient(), logger),
 		resolver.NewNoopResolver(),
 		persistenceclient.FactoryProvider,
 		testBase.AbstractDataStoreFactory,
