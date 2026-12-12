@@ -39,6 +39,10 @@ type (
 	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
 	// transitions.
 	SpeculativeOptions struct {
+		// EnableTasks runs scheduled pure tasks from memory while the execution stays cached.
+		// TODO: Support side-effect tasks.
+		EnableTasks bool
+
 		// AutoPersist persists a pending speculative transition after a while. It is read when a
 		// speculative transition starts a new unpersisted window.
 		AutoPersist AutoPersistOptions
@@ -315,6 +319,17 @@ func (rc *RegistrableComponent) hasBusinessIDAlias() bool {
 // GoType returns the reflect.Type of the component's Go struct.
 func (rc *RegistrableComponent) GoType() reflect.Type {
 	return rc.goType
+}
+
+// ID returns the component type ID. It is only meaningful once the component is registered to a library.
+func (rc *RegistrableComponent) ID() uint32 {
+	return rc.componentID
+}
+
+// FullyQualifiedName returns the fully qualified name of the component, which is a combination of
+// the library name and the component type.
+func (rc *RegistrableComponent) FullyQualifiedName() string {
+	return rc.fqType()
 }
 
 // fqType returns the fully qualified name of the component, which is a combination of

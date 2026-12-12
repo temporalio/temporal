@@ -481,6 +481,7 @@ message DeleteWorkflowExecutionRequest {
   string archetype = 3;
   // (-- api-linter: core::0141::forbidden-types=disabled --)
   uint32 archetype_id = 4;
+  string namespace_id = 5;
 }
 
 message DeleteWorkflowExecutionResponse {
