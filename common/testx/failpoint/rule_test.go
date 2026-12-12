@@ -1538,7 +1538,7 @@ func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 			})
 		}
 		close(start)
-		wg.Wait()
+		s.Join(&wg)
 		s.Equal(want, counts[0]+counts[1]+counts[2], "round %d", round)
 	}
 }
