@@ -11,6 +11,13 @@ var (
 	declaredKeys = map[string]keyInfo{}
 )
 
+type keyKind uint8
+
+const (
+	kindUnknown keyKind = iota
+	kindSwitch
+)
+
 type keyInfo struct {
 	description string
 	noChaos     bool
@@ -24,6 +31,17 @@ type KeyOption func(*keyInfo)
 // and a rule that names it is an error; a failpoint that a test registers still fires it.
 func NoChaos(info *keyInfo) {
 	info.noChaos = true
+}
+
+// KeyOf associates a key with its failpoint type.
+type KeyOf[F Handle] interface {
+	anyKey
+	newHandle() F
+}
+
+type anyKey interface {
+	Name() string
+	registryKey() registryKey
 }
 
 // Switch is the key of a failpoint that makes code take an alternate branch. A switch is either on
@@ -78,6 +96,14 @@ func (k Switch) String() string {
 	return k.name
 }
 
+func (k Switch) registryKey() registryKey {
+	return registryKey{name: k.name, kind: kindSwitch}
+}
+
+func (k Switch) newHandle() *SwitchFailpoint {
+	return &SwitchFailpoint{fp: &Failpoint[bool]{key: k.registryKey()}}
+}
+
 // Trip reports whether the switch is on for the scope. Among the failpoints registered for the key,
 // the one whose matcher matches the scope applies; one without a matcher applies when no other
 // matches. A failpoint that applies decides, even when it is off. Otherwise the first rule that
@@ -88,8 +114,16 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if registry == nil {
 		return false
 	}
-	if fp := registry.lookup(k.name, scope); fp != nil {
-		return fp.fire()
+	if fp := lookupRegistered[bool](registry, k.registryKey(), scope); fp != nil {
+		on, _ := fp.execute()
+		return on
 	}
 	return registry.fireRule(k.name, scope)
+}
+
+func lookupRegistered[T any](registry *Registry, key registryKey, scope Scope) *Failpoint[T] {
+	if fp, ok := registry.lookup(key, scope).(*Failpoint[T]); ok {
+		return fp
+	}
+	return nil
 }

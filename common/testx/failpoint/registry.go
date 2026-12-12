@@ -7,19 +7,25 @@ import (
 	"sync/atomic"
 )
 
+type registryKey struct {
+	name string
+	kind keyKind
+}
+
 // registration is a failpoint and the executions that it applies to.
 type registration struct {
-	matcher   Matcher
-	failpoint *SwitchFailpoint
+	matcher Matcher
+	entry   entry
+	handle  Handle
 }
 
 // Registry manages failpoint instances.
 // It supports concurrent registration and queries using immutable snapshots of registrations.
 type Registry struct {
 	writeMu sync.Mutex
-	// failpoints holds the registrations of each key name and is nil when empty. A name has few
+	// failpoints holds the registrations of each key and is nil when empty. A key has few
 	// registrations, so lookup walks them.
-	failpoints atomic.Pointer[map[string][]*registration]
+	failpoints atomic.Pointer[map[registryKey][]*registration]
 
 	rulesMu sync.Mutex
 	// rules holds the rules that SetRules set, nil when there are none. Executions read it without
@@ -32,39 +38,44 @@ func NewRegistry() *Registry {
 	return &Registry{}
 }
 
-// Get retrieves the failpoint that is registered for key with exactly matcher. Returns nil if
-// not found.
-func (r *Registry) Get(key Switch, matcher Matcher) *SwitchFailpoint {
+// Get retrieves the failpoint that is registered for key with exactly matcher. Returns the zero
+// handle if not found.
+func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
+	var none F
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
-		return nil
+		return none
 	}
-	for _, reg := range (*snapshot)[key.name] {
-		if reg.matcher == matcher {
-			return reg.failpoint
+	for _, reg := range (*snapshot)[key.registryKey()] {
+		if reg.matcher != matcher {
+			continue
 		}
+		if fp, ok := reg.handle.(F); ok {
+			return fp
+		}
+		break
 	}
-	return nil
+	return none
 }
 
 // lookup returns the most specific match, breaking ties by registration order, even if it is off.
-func (r *Registry) lookup(name string, scope Scope) *SwitchFailpoint {
+func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return nil
 	}
-	regs := (*snapshot)[name]
-	var best *SwitchFailpoint
+	regs := (*snapshot)[key]
+	var best entry
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity && reg.matcher.matches(scope) {
-			best, bestSpecificity = reg.failpoint, specificity
+			best, bestSpecificity = reg.entry, specificity
 		}
 	}
 	if best == nil {
 		// No registration applies: tell the ones that record why they did not fire.
 		for _, reg := range regs {
-			reg.failpoint.noteMiss(scope)
+			reg.entry.misses().noteMiss(scope)
 		}
 	}
 	return best
@@ -74,84 +85,85 @@ func (r *Registry) lookup(name string, scope Scope) *SwitchFailpoint {
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
-func (r *Registry) Set(fp *SwitchFailpoint, matcher Matcher) (remove func()) {
-	if fp == nil {
+func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	e := fp.asEntry()
+	if e == nil {
 		//nolint:forbidigo // registering a nil failpoint is a programming error
 		panic("failpoint: nil failpoint")
 	}
-	name := fp.key.name
-	if name == "" {
+	key := e.registryKey()
+	if key.name == "" {
 		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
 		panic("failpoint: empty key name")
 	}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	var current map[string][]*registration
+	var current map[registryKey][]*registration
 	if snapshot := r.failpoints.Load(); snapshot != nil {
 		current = *snapshot
 	}
-	regs := current[name]
+	regs := current[key]
 	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher == matcher })
-	if i >= 0 && regs[i].failpoint == fp {
+	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
-		return func() { r.compareAndDelete(name, matcher, registered) }
+		return func() { r.compareAndDelete(key, matcher, registered) }
 	}
-	registered := &registration{matcher: matcher, failpoint: fp}
+	registered := &registration{matcher: matcher, entry: e, handle: fp}
 	next := maps.Clone(current)
 	if next == nil {
-		next = make(map[string][]*registration)
+		next = make(map[registryKey][]*registration)
 	}
-	var replaced *SwitchFailpoint
+	var replaced entry
 	if i >= 0 {
-		replaced = regs[i].failpoint
+		replaced = regs[i].entry
 		regs = slices.Clone(regs)
 		regs[i] = registered
 	} else {
 		regs = append(slices.Clip(regs), registered)
 	}
-	next[name] = regs
+	next[key] = regs
 	r.failpoints.Store(&next)
 	if replaced != nil {
 		replaced.Disable()
 	}
-	return func() { r.compareAndDelete(name, matcher, registered) }
+	return func() { r.compareAndDelete(key, matcher, registered) }
 }
 
 // Delete removes and disables the failpoint registered for key and matcher.
-func (r *Registry) Delete(key Switch, matcher Matcher) {
-	r.compareAndDelete(key.name, matcher, nil)
+func (r *Registry) Delete(key anyKey, matcher Matcher) {
+	r.compareAndDelete(key.registryKey(), matcher, nil)
 }
 
-func (r *Registry) compareAndDelete(name string, matcher Matcher, expected *registration) {
+func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *registration) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return
 	}
-	regs := (*snapshot)[name]
+	regs := (*snapshot)[key]
 	for i, reg := range regs {
 		if reg.matcher != matcher || (expected != nil && reg != expected) {
 			continue
 		}
 		next := maps.Clone(*snapshot)
 		if len(regs) == 1 {
-			delete(next, name)
+			delete(next, key)
 		} else {
-			next[name] = slices.Delete(slices.Clone(regs), i, i+1)
+			next[key] = slices.Delete(slices.Clone(regs), i, i+1)
 		}
 		if len(next) == 0 {
 			r.failpoints.Store(nil)
 		} else {
 			r.failpoints.Store(&next)
 		}
-		reg.failpoint.Disable()
+		reg.entry.Disable()
 		return
 	}
 }
 
-// SetRules replaces the registry's rules and their seed. The registry consults the rules for a key
-// only when no failpoint is registered for that key and scope, so a test's failpoint always wins
+// SetRules replaces the registry's rules and their seed. The registry consults the rules for a switch
+// only when no switch failpoint applies to its scope, so a test's switch failpoint always wins
 // over a rule.
 //
 // The first rule that matches the key and the scope decides, even if it did not activate the key. A
