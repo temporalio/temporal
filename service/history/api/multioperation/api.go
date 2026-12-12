@@ -42,6 +42,7 @@ type (
 		shardContext       historyi.ShardContext
 		namespaceId        namespace.ID
 		consistencyChecker api.WorkflowConsistencyChecker
+		matchingClient     matchingservice.MatchingServiceClient
 		testHooks          testhooks.TestHooks
 
 		updateReq *historyservice.UpdateWorkflowExecutionRequest
@@ -50,6 +51,9 @@ type (
 		updater            *updateworkflow.Updater
 		starter            *startworkflow.Starter
 		workflowWasStarted bool // indicates whether the workflow was started or not
+		// startDedupedToClosedRun is set when the Start was deduplicated against a closed run that an
+		// earlier attempt of this request started. Retrying can never start another run.
+		startDedupedToClosedRun bool
 	}
 )
 
@@ -89,6 +93,7 @@ func Invoke(
 			shardContext:       shardContext,
 			namespaceId:        namespace.ID(req.NamespaceId),
 			consistencyChecker: workflowConsistencyChecker,
+			matchingClient:     matchingClient,
 			testHooks:          testHooks,
 			updateReq:          updateReq,
 			startReq:           startReq,
@@ -168,7 +173,7 @@ func Invoke(
 }
 
 func (uws *updateWithStart) updateOnlyWasAbortedByClosingWorkflow(err error) bool {
-	if uws.workflowWasStarted {
+	if uws.workflowWasStarted || uws.startDedupedToClosedRun {
 		return false
 	}
 	var multiOpsErr *serviceerror.MultiOperationExecution
@@ -368,6 +373,11 @@ func (uws *updateWithStart) startAndUpdateWorkflow(ctx context.Context) (*histor
 		// A start error occurred.
 		return nil, newMultiOpError(err, multiOpAbortedErr)
 	}
+	if startOutcome == startworkflow.StartDeduped {
+		if res, handled, err := uws.updateClosedDedupedRun(ctx, startResp); handled {
+			return res, err
+		}
+	}
 	if startOutcome != startworkflow.StartNew {
 		// The workflow was meant to be started - but was actually *not* started.
 		// The problem is that the update has not been applied.
@@ -391,6 +401,48 @@ func (uws *updateWithStart) startAndUpdateWorkflow(ctx context.Context) (*histor
 	}
 
 	return makeResponse(startResp, updateResp), nil
+}
+
+// updateClosedDedupedRun answers for the Update when the Start was deduplicated against a run that an
+// earlier attempt of this request started and that has since closed. The deduplicated Start can never
+// create another run, so a retryable error would repeat for as long as the closed run is current.
+// Instead, the Update is answered from the closed run, the same way UpdateWorkflowExecution answers
+// for a closed workflow. It returns handled=false if the run is still running or can't be loaded; the
+// caller then treats the dedup as a race and returns a retryable error.
+func (uws *updateWithStart) updateClosedDedupedRun(
+	ctx context.Context,
+	startResp *historyservice.StartWorkflowExecutionResponse,
+) (_ *historyservice.ExecuteMultiOperationResponse, handled bool, _ error) {
+	workflowLease, err := uws.consistencyChecker.GetWorkflowLease(
+		ctx,
+		nil,
+		definition.NewWorkflowKey(uws.namespaceId.String(), uws.startReq.StartRequest.WorkflowId, startResp.GetRunId()),
+		locks.PriorityHigh,
+	)
+	if err != nil {
+		return nil, false, nil
+	}
+	ms := workflowLease.GetMutableState()
+	if ms.IsWorkflowExecutionRunning() {
+		workflowLease.GetReleaseFn()(nil)
+		return nil, false, nil
+	}
+	uws.startDedupedToClosedRun = true
+
+	// The Starter may already have applied the Update to the run it tried to create, so use a fresh
+	// Updater. On a closed workflow, ApplyRequest only looks up an existing Update; it never admits one.
+	uws.updater = updateworkflow.NewUpdater(uws.shardContext, uws.consistencyChecker, uws.matchingClient, uws.updateReq)
+	_, err = uws.updater.ApplyRequest(ctx, workflowLease.GetContext().UpdateRegistry(ctx), ms)
+	workflowLease.GetReleaseFn()(nil)
+	if err != nil {
+		return nil, true, newMultiOpError(nil, err) // `nil` for start since it was deduplicated
+	}
+
+	updateResp, err := uws.updater.OnSuccess(ctx)
+	if err != nil {
+		return nil, true, newMultiOpError(nil, err)
+	}
+	return makeResponse(startResp, updateResp), true, nil
 }
 
 func makeResponse(

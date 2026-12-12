@@ -5847,6 +5847,47 @@ func (s *UpdateWithStartSuite) TestWorkflowStartConflict() {
 		uwsRes := <-uwsCh
 		s.NoError(uwsRes.err)
 	})
+
+	s.Run("same request ID: deduplicated against a running run", func(s *UpdateWithStartSuite) {
+		env := testcore.NewEnv(s.T())
+		startReq := s.updateWithStartReq(env, env.Tv())
+		startReq.RequestId = env.Tv().RequestID()
+		startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+		updateReq := updateWorkflowRequest(env, env.Tv(),
+			&updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
+
+		// Another attempt with the same Start request ID starts the workflow first. The Start is
+		// deduplicated against a run that is still running, so the request is retried and the
+		// Update attaches to that run.
+		env.InjectHook(testhooks.NewHook(testhooks.UpdateWithStartInBetweenLockAndStart, func() {
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+			s.NoError(err)
+		}))
+
+		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
+
+		updateHandled := false
+		for range 2 {
+			_, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(),
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					if len(task.Messages) == 0 {
+						return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+					}
+					updateHandled = true
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						Messages: env.UpdateAcceptCompleteMessages(env.Tv(), task.Messages[0]),
+					}, nil
+				})
+			s.NoError(err)
+			if updateHandled {
+				break
+			}
+		}
+		s.True(updateHandled, "update not processed in either WFT")
+
+		uwsRes := <-uwsCh
+		s.NoError(uwsRes.err)
+	})
 }
 
 func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
@@ -5981,6 +6022,61 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
 		s.ErrorContains(errs[1], update.AbortedByWorkflowClosingErr.Error())
+	})
+
+	s.Run("identical retry after the started workflow closed gets the same answer", func(s *UpdateWithStartSuite) {
+		env := testcore.NewEnv(s.T())
+
+		// The caller keeps the same Start request ID and Update ID across retries.
+		startReq := s.updateWithStartReq(env, env.Tv())
+		startReq.RequestId = env.Tv().RequestID()
+		startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+		updateReq := updateWorkflowRequest(env, env.Tv(),
+			&updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED})
+		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
+
+		// The request starts the workflow, which completes before accepting the Update.
+		waitUpdateAdmitted(env, env.Tv())
+		_, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(),
+			func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Commands: []*commandpb.Command{
+						{
+							CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+							Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+								CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+							},
+						},
+					},
+				}, nil
+			})
+		s.NoError(err)
+
+		uwsRes := <-uwsCh
+		s.Error(uwsRes.err)
+		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
+		s.Len(errs, 2)
+		s.NoError(errs[0], "the workflow was started")
+		s.ErrorContains(errs[1], update.AbortedByWorkflowClosingErr.Error())
+
+		// The caller lost that response and sends the identical request. The Start is deduplicated
+		// against the closed run, so no new run can be started. The retry must get a final answer
+		// for the Update instead of a retryable error that repeats while that run stays current.
+		_, err = env.FrontendClient().ExecuteMultiOperation(s.Context(), &workflowservice.ExecuteMultiOperationRequest{
+			Namespace: env.Namespace().String(),
+			Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
+				{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: startReq}},
+				{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{UpdateWorkflow: updateReq}},
+			},
+		})
+		var multiOpErr *serviceerror.MultiOperationExecution
+		s.ErrorAs(err, &multiOpErr)
+		errs = multiOpErr.OperationErrors()
+		s.Len(errs, 2)
+		s.NoError(errs[0], "the Start was deduplicated against the run it started")
+		// Depending on whether the closed run's workflow context is cached, the Update is reported as
+		// aborted by the closing workflow or as unknown to a completed workflow. Both are final.
+		s.ErrorAs(errs[1], new(*serviceerror.NotFound))
 	})
 }
 
