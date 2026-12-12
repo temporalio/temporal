@@ -387,6 +387,7 @@ func TestFailpointRegistry(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			// A server config, a logger whose output the test reads, and the options of the case.
 			cfg := loadSQLiteConfig(t)
 			cfg.Failpoints.Enabled = tc.enabled
 			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
@@ -400,6 +401,8 @@ func TestFailpointRegistry(t *testing.T) {
 				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
 			}
 
+			// Build the server. Its graph sets a failpoint on a persistence key and fires it, which
+			// is only possible when the server has a registry.
 			key := faultinjection.FailpointWrapper(config.ClusterMDStoreName, "GetClusterMetadata").Before()
 			injected := errors.New("injected construction fault")
 			var registry *failpoint.Registry
@@ -417,13 +420,17 @@ func TestFailpointRegistry(t *testing.T) {
 					}
 				}),
 			), opts...)
-
 			require.NoError(t, err)
 			require.NoError(t, server.Stop())
+
+			// The server has a registry only when the case expects one, and it is the supplied
+			// one if there is one.
 			require.Equal(t, tc.wantRegistry, registry != nil)
 			if tc.option != nil {
 				require.Same(t, tc.option, registry)
 			}
+
+			// A registry runs the failpoint and logs that it fired.
 			if tc.wantRegistry {
 				require.ErrorIs(t, fired, injected)
 				logs.RequireContains(t, testlogger.CapturedLogPattern{
@@ -435,6 +442,8 @@ func TestFailpointRegistry(t *testing.T) {
 					},
 				})
 			}
+
+			// The startup warning is logged if and only if the server has a registry.
 			warned := slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
 				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")
 			})

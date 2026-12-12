@@ -118,7 +118,7 @@ func (f *Failpoint[T]) Pause(duration time.Duration) {
 }
 
 // execute snapshots the configuration so callbacks and waits run without the failpoint lock.
-func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg any, scope Scope) (T, error) {
+func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any, scope Scope) (T, error) {
 	var zero T
 	f.mu.Lock()
 	if f.config.action == ActionNone {
@@ -132,21 +132,21 @@ func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg 
 	}
 	f.mu.Unlock()
 
-	list := observers.snapshot()
-	event := Event{
-		Kind:   EventFire,
-		Name:   f.key.name,
-		Action: config.action,
-		Delay:  max(config.duration, 0),
+	list := handlers.snapshot()
+	event := Fire{
+		Decision: Decision{Name: f.key.name},
+		Action:   config.action,
+		Delay:    max(config.duration, 0),
 	}
 	if config.action == ActionCall {
-		defer func() { list.enqueue(ctx, event, scope, nil) }()
+		defer func() { list.sendFire(ctx, event, scope, nil) }()
 		value := config.callback(ctx, arg)
 		event.Err, _ = any(value).(error) //nolint:revive // a value that is not an error records no error
 		return value, nil
 	}
 	event.Err, _ = any(config.value).(error) //nolint:revive // a value that is not an error records no error
-	list.enqueue(ctx, event, scope, nil)
+	list.sendFire(ctx, event, scope, nil)
+
 	switch config.action {
 	case ActionReturn:
 		return config.value, nil

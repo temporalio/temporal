@@ -3,11 +3,7 @@ package failpointrules
 import (
 	"context"
 	"errors"
-	"io"
-	"strings"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -50,7 +46,6 @@ func (s *applierSuite) newTestApplier(value any) (*applier, *failpoint.Registry,
 	}
 	// The applier gets a client that can't notify, so the tests apply changes by hand.
 	a := newApplier(registry, struct{ dynamicconfig.Client }{client}, log.NewNoopLogger())
-	a.traceOut = io.Discard
 	s.T().Cleanup(func() { s.NoError(a.stop(context.Background())) })
 	return a, registry, client
 }
@@ -167,66 +162,6 @@ func (s *applierSuite) TestApplier() {
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
 		s.NoError(a.stop(s.Context()))
 		s.True(testKey.Trip(registry))
-	})
-
-	for _, tc := range []struct {
-		name    string
-		initial bool
-	}{
-		{name: "at startup", initial: true},
-		{name: "after a config update"},
-	} {
-		s.Run("traces rules "+tc.name, func(s *applierSuite) {
-			value := rulesValue(1, testKey.Name(), nil)
-			var initial any
-			if tc.initial {
-				initial = value
-			}
-			a, registry, client := s.newTestApplier(initial)
-			var out strings.Builder
-			a.traceOut = &out
-			s.NoError(a.start(s.Context()))
-			if !tc.initial {
-				client.OverrideSetting(dynamicconfig.TestingFailpointRules, value)
-				s.NoError(a.watcher.Update())
-			}
-			s.True(testKey.Trip(registry))
-			s.NoError(a.stop(s.Context()))
-
-			s.Equal(`CHAOS event=activation key="failpointrules.test" rule="failpointrules.test" active=true
-CHAOS event=fire key="failpointrules.test" scope="" execution=1 action=On rule="failpointrules.test"
-`, out.String())
-		})
-	}
-
-	s.Run("stop does not wait for a trace that cannot be written", func(s *applierSuite) {
-		s.Synctest(func(s *applierSuite) {
-			a, registry, _ := s.newTestApplier(rulesValue(1, testKey.Name(), nil))
-			release := make(chan struct{})
-			defer close(release)
-			a.traceOut = writerFunc(func(p []byte) (int, error) {
-				<-release
-				return len(p), nil
-			})
-			s.NoError(a.start(s.Context()))
-			s.True(testKey.Trip(registry))
-			synctest.Wait()
-
-			start := time.Now()
-			s.NoError(a.stop(context.Background()))
-			s.Equal(5*time.Second, time.Since(start))
-		})
-	})
-
-	s.Run("does not trace without rules", func(s *applierSuite) {
-		a, registry, _ := s.newTestApplier(nil)
-		var out strings.Builder
-		a.traceOut = &out
-		s.NoError(a.start(s.Context()))
-		registry.Set(failpoint.New(testKey).On(), failpoint.AnyScope)
-		s.True(testKey.Trip(registry))
-		s.NoError(a.stop(s.Context()))
-		s.Empty(out.String())
 	})
 
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {

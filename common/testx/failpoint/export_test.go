@@ -14,8 +14,6 @@ func UndeclaredSwitch(name string) Switch {
 	return Switch{keyBase{name: name}}
 }
 
-const ObserverQueueSize = observerQueueSize
-
 // Cutoffs returns the cutoffs that the fire probability and weights make on the draw grid.
 var Cutoffs = cutoffs
 

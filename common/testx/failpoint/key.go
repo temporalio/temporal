@@ -68,7 +68,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	}
 	key := k.registryKey()
 	if fp := lookupRegistered[bool](registry, key, scope); fp != nil {
-		on, _ := fp.execute(context.Background(), &registry.observers, nil, scope)
+		on, _ := fp.execute(context.Background(), &registry.handlers, nil, scope)
 		return on
 	}
 	return registry.fireRule(context.Background(), key, scope).fired
@@ -113,7 +113,7 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
 	key := k.registryKey()
 	if fp := lookupRegistered[error](registry, key, scope); fp != nil {
-		value, err := fp.execute(ctx, &registry.observers, arg, scope)
+		value, err := fp.execute(ctx, &registry.handlers, arg, scope)
 		if err != nil {
 			return err
 		}
