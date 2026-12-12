@@ -31,29 +31,47 @@ func newFaultInjectionShardStore(
 	}
 }
 
+// ShardStoreMethods are the methods of ShardStore that fault injection wraps, by name.
+var ShardStoreMethods = []string{
+	"AssertShardOwnership",
+	"GetOrCreateShard",
+	"UpdateShard",
+}
+
 // AssertShardOwnership wraps ShardStore.AssertShardOwnership.
 func (d faultInjectionShardStore) AssertShardOwnership(ctx context.Context, request *_sourcePersistence.AssertShardOwnershipRequest) (err error) {
-	err = d.generator.generate("AssertShardOwnership", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "AssertShardOwnership", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.ShardStore.AssertShardOwnership(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
 
 // GetOrCreateShard wraps ShardStore.GetOrCreateShard.
 func (d faultInjectionShardStore) GetOrCreateShard(ctx context.Context, request *_sourcePersistence.InternalGetOrCreateShardRequest) (ip1 *_sourcePersistence.InternalGetOrCreateShardResponse, err error) {
-	err = d.generator.generate("GetOrCreateShard", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "GetOrCreateShard", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.ShardStore.GetOrCreateShard(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalGetOrCreateShardResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // UpdateShard wraps ShardStore.UpdateShard.
 func (d faultInjectionShardStore) UpdateShard(ctx context.Context, request *_sourcePersistence.InternalUpdateShardRequest) (err error) {
-	err = d.generator.generate("UpdateShard", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "UpdateShard", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.ShardStore.UpdateShard(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }

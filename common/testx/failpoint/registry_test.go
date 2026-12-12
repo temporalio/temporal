@@ -94,6 +94,28 @@ func (s *registrySuite) TestSetGetDelete() {
 		removeUnscoped()
 		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
 	})
+
+	s.Run("is configured while a failpoint or a rule set is installed", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.False(registry.Configured())
+		remove := registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+		s.True(registry.Configured())
+		set := failpoint.RuleSet{Rules: []failpoint.Rule{{
+			Key: "test.switch", ActivationProbability: 1, FireProbability: 1, Faults: []failpoint.Fault{{}},
+		}}}
+		s.NoError(registry.SetRules(set))
+		remove()
+		s.True(registry.Configured())
+		s.True(registry.ClearRules(set))
+		s.False(registry.Configured())
+
+		s.NoError(registry.SetRules(set))
+		remove = registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+		s.NoError(registry.SetRules(failpoint.RuleSet{}))
+		s.True(registry.Configured())
+		remove()
+		s.False(registry.Configured())
+	})
 }
 
 func (s *registrySuite) TestLookupSpecificity() {

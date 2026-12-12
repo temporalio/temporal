@@ -31,38 +31,64 @@ func newFaultInjectionNexusEndpointStore(
 	}
 }
 
+// NexusEndpointStoreMethods are the methods of NexusEndpointStore that fault injection wraps, by name.
+var NexusEndpointStoreMethods = []string{
+	"CreateOrUpdateNexusEndpoint",
+	"DeleteNexusEndpoint",
+	"GetNexusEndpoint",
+	"ListNexusEndpoints",
+}
+
 // CreateOrUpdateNexusEndpoint wraps NexusEndpointStore.CreateOrUpdateNexusEndpoint.
 func (d faultInjectionNexusEndpointStore) CreateOrUpdateNexusEndpoint(ctx context.Context, request *_sourcePersistence.InternalCreateOrUpdateNexusEndpointRequest) (err error) {
-	err = d.generator.generate("CreateOrUpdateNexusEndpoint", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "CreateOrUpdateNexusEndpoint", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.NexusEndpointStore.CreateOrUpdateNexusEndpoint(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
 
 // DeleteNexusEndpoint wraps NexusEndpointStore.DeleteNexusEndpoint.
 func (d faultInjectionNexusEndpointStore) DeleteNexusEndpoint(ctx context.Context, request *_sourcePersistence.DeleteNexusEndpointRequest) (err error) {
-	err = d.generator.generate("DeleteNexusEndpoint", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "DeleteNexusEndpoint", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.NexusEndpointStore.DeleteNexusEndpoint(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
 
 // GetNexusEndpoint wraps NexusEndpointStore.GetNexusEndpoint.
 func (d faultInjectionNexusEndpointStore) GetNexusEndpoint(ctx context.Context, request *_sourcePersistence.GetNexusEndpointRequest) (ip1 *_sourcePersistence.InternalNexusEndpoint, err error) {
-	err = d.generator.generate("GetNexusEndpoint", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "GetNexusEndpoint", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.NexusEndpointStore.GetNexusEndpoint(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalNexusEndpoint
+		return zeroip1, err
+	}
 	return
 }
 
 // ListNexusEndpoints wraps NexusEndpointStore.ListNexusEndpoints.
 func (d faultInjectionNexusEndpointStore) ListNexusEndpoints(ctx context.Context, request *_sourcePersistence.ListNexusEndpointsRequest) (ip1 *_sourcePersistence.InternalListNexusEndpointsResponse, err error) {
-	err = d.generator.generate("ListNexusEndpoints", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "ListNexusEndpoints", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.NexusEndpointStore.ListNexusEndpoints(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalListNexusEndpointsResponse
+		return zeroip1, err
+	}
 	return
 }
