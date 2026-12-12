@@ -9659,7 +9659,7 @@ func (ms *MutableStateImpl) startTransactionHandleWorkflowTaskFailover() (bool, 
 	// NOTE: namespace cache version change may occur after seeing events with higher version
 	//  meaning that the flush buffer logic in NDC branch manager should be kept.
 	//
-	// 1. active -> passive => fail workflow task & flush buffer using last write version
+	// 1. active -> passive => fail workflow task & flush buffer using last write version, only if there are buffered events
 	// 2. active -> active => fail workflow task & flush buffer using last write version
 	// 3. passive -> active => fail workflow task using current version, no buffered events
 	// 4. passive -> passive => no buffered events, since always passive, nothing to be done
@@ -9670,6 +9670,12 @@ func (ms *MutableStateImpl) startTransactionHandleWorkflowTaskFailover() (bool, 
 		if ms.HasBufferedEvents() {
 			return false, serviceerror.NewInternal("MutableStateImpl encountered previous passive workflow with buffered events")
 		}
+		return false, nil
+	}
+
+	// handle case 1 without buffered events: nothing to flush, so don't write as active after losing active.
+	// The write would land on a branch that loses to the new active, which fails the task itself (case 3).
+	if lastWriteCluster == currentCluster && currentVersionCluster != currentCluster && !ms.HasBufferedEvents() {
 		return false, nil
 	}
 
