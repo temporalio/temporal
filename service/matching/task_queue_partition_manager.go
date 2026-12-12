@@ -517,6 +517,7 @@ reredirectTask:
 	}
 
 	behavior := directive.GetBehavior()
+	fairnessKey := params.taskInfo.GetPriority().GetFairnessKey()
 
 	var outcome syncMatchOutcome
 	var forwardedForSyncMatch bool
@@ -530,7 +531,7 @@ reredirectTask:
 				// Note: We should not use targetVersion because targetVersion is always routing-config-deriven.
 				// For pinned workflows, targetVersion is not necessarily the same as the pinned version.
 				pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
-				syncMatchQueue.RecordTaskAdd(metrics.TaskAddResultSyncMatch, forwardedForSyncMatch, behavior)
+				syncMatchQueue.RecordTaskAdd(metrics.TaskAddResultSyncMatch, forwardedForSyncMatch, behavior, fairnessKey)
 			}
 
 			// Build ID is not returned for sync match. The returned build ID is used by History to update
@@ -567,7 +568,7 @@ reredirectTask:
 		// Unpinned tasks are written to the default queue for late binding, in case target version
 		// changes by the time they can be dispatched.
 		pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
-		spoolQueue.RecordTaskAdd(metrics.TaskAddResultBacklog, forwardedForSyncMatch, behavior)
+		spoolQueue.RecordTaskAdd(metrics.TaskAddResultBacklog, forwardedForSyncMatch, behavior, fairnessKey)
 	}
 
 	return assignedBuildId, false, err

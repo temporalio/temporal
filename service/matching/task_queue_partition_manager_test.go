@@ -2337,7 +2337,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_SingleSession() {
 				queue.EXPECT().SpoolTask(gomock.Any()).Return(nil)
 			}
 			queue.EXPECT().TrySyncMatch(gomock.Any(), gomock.Any()).Return(outcome, false, nil)
-			queue.EXPECT().RecordTaskAdd(gomock.Any(), false, enumspb.VERSIONING_BEHAVIOR_PINNED)
+			queue.EXPECT().RecordTaskAdd(gomock.Any(), false, enumspb.VERSIONING_BEHAVIOR_PINNED, gomock.Any())
 			hook := &capturingTaskMatchHook{}
 			pm.taskHooks = []hooks.TaskHook{hook.Create(&hooks.TaskHookFactoryCreateDetails{Namespace: pm.ns, Partition: pm.partition})}
 			pm.engine.updateTaskQueue(pm.partition, pm)

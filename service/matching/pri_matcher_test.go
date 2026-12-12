@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
@@ -161,6 +162,48 @@ func (s *PriMatcherSuite) TestValidatorWorksOnRoot() {
 	}
 
 	s.True(validatorValidatedTask.Load(), "Validator should have called maybeValidate")
+}
+
+// TestEmitDispatchLatency_FairnessKeyTag verifies the matcher tags
+// TaskDispatchLatencyPerTaskQueue with the task's fairness key, and that the
+// breakdownByFairnessKey gate replaces it with "__omitted__" when disabled.
+func (s *PriMatcherSuite) TestEmitDispatchLatency_FairnessKeyTag() {
+	cases := []struct {
+		name      string
+		breakdown bool
+		taskKey   string
+		wantKey   string
+	}{
+		{"breakdown enabled tags the real key", true, "orders", "orders"},
+		{"breakdown enabled maps an empty key to none", true, "", "__none__"},
+		{"breakdown disabled omits a real key", false, "orders", "__omitted__"},
+		{"breakdown disabled still marks an empty key as none", false, "", "__none__"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			tm := s.newTestMatcher(ctx, testMatcherOpts{config: func(cfg *taskQueueConfig) {
+				// Emit at the matcher (not at poll) so emitDispatchLatency actually records.
+				cfg.EmitTaskDispatchLatencyAtPoll = func() bool { return false }
+				cfg.BreakdownMetricsByFairnessKey = func() bool { return tc.breakdown }
+			}})
+			capture := s.metricsHandler.StartCapture()
+			defer s.metricsHandler.StopCapture(capture)
+
+			task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
+				CreateTime: timestamppb.New(time.Now().Add(-time.Second)),
+				Priority:   &commonpb.Priority{PriorityKey: 3, FairnessKey: tc.taskKey},
+			}, nil, 0, nil)
+
+			tm.emitDispatchLatency(task, false)
+
+			recs := capture.Snapshot()[metrics.TaskDispatchLatencyPerTaskQueue.Name()]
+			s.Require().Len(recs, 1)
+			s.Equal(tc.wantKey, recs[0].Tags[metrics.FairnessKeyTagName])
+		})
+	}
 }
 
 // TestForwardPollRetriesOnResourceExhausted verifies that when a child partition's
