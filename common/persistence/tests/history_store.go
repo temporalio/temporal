@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
@@ -932,4 +934,481 @@ func (s *HistoryEventsSuite) newHistoryEvents(
 		prevTransactionID: prevTransactionID,
 		events:            events,
 	}
+}
+
+func (s *HistoryEventsSuite) TestReadHistoryBranch_PageSizeBytes() {
+	testCases := []struct {
+		name string
+		// payloadSizes holds the payload size of the single event in each batch.
+		payloadSizes []int
+		pageSize     int
+		// pageSizeBytes holds the byte limit of each read. Reads past its end start over from the first limit.
+		pageSizeBytes []int
+	}{
+		{
+			name:          "pages fill up to the byte limit",
+			payloadSizes:  []int{400, 300, 200, 1500, 900, 100, 700, 700, 700, 150, 2000, 300, 1200, 1100, 500, 50},
+			pageSize:      100,
+			pageSizeBytes: []int{2600},
+		},
+		{
+			name:          "oversized batch is returned on its own",
+			payloadSizes:  []int{6000, 300, 400, 5000, 200, 3000, 4000, 500, 600, 7000},
+			pageSize:      100,
+			pageSizeBytes: []int{2600},
+		},
+		{
+			name:          "page size caps the number of batches",
+			payloadSizes:  []int{60, 60, 60, 60, 60, 60, 60, 60, 60, 60},
+			pageSize:      3,
+			pageSizeBytes: []int{1 << 20},
+		},
+		{
+			name:          "byte limit without page size",
+			payloadSizes:  []int{400, 300, 200, 1500, 900, 100, 700, 700, 700, 150, 2000, 300, 1200, 1100, 500, 50},
+			pageSize:      0,
+			pageSizeBytes: []int{2600},
+		},
+		{
+			name:          "byte limit changes between pages",
+			payloadSizes:  []int{400, 300, 200, 1500, 900, 100, 700, 700, 700, 150, 2000, 300, 1200, 1100, 500, 50},
+			pageSize:      100,
+			pageSizeBytes: []int{1300, 6000, 650, 3100, 2600},
+		},
+		{
+			name:          "no byte limit",
+			payloadSizes:  []int{6000, 300, 400, 5000, 200, 3000, 4000},
+			pageSize:      2,
+			pageSizeBytes: []int{0},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.ShardID++
+			branchToken := s.newHistoryBranch()
+			batches := s.appendHistoryBatchesWithPayload(s.ShardID, branchToken, common.FirstEventID, 0, tc.payloadSizes)
+			for _, read := range s.historyPageReads() {
+				s.Run(read.name, func() {
+					pages := s.readHistoryPages(read, s.ShardID, branchToken, batches, tc.pageSize, tc.pageSizeBytes)
+					s.Equal(packHistoryBatches(batches, read.reverse, tc.pageSize, tc.pageSizeBytes), pages)
+				})
+			}
+		})
+	}
+}
+
+func (s *HistoryEventsSuite) TestReadHistoryBranch_PageSizeBytes_ForkedBranch() {
+	const pageSizeBytes = 2600
+
+	baseBranchToken := s.newHistoryBranch()
+	baseBatches := s.appendHistoryBatchesWithPayload(
+		s.ShardID, baseBranchToken, common.FirstEventID, 0, []int{900, 600, 1800, 700, 1500, 400, 2000},
+	)
+	// The fork inherits the first four batches. The base branch keeps three batches the fork does not read.
+	inherited := baseBatches[:4]
+	forkNodeID := baseBatches[4].nodeID
+	forkBranchToken := s.forkHistoryBranch(s.ShardID, baseBranchToken, forkNodeID)
+	batches := append(slices.Clone(inherited), s.appendHistoryBatchesWithPayload(
+		s.ShardID, forkBranchToken, forkNodeID, inherited[3].transactionID, []int{1200, 800, 2200, 300, 1000, 900},
+	)...)
+
+	for _, read := range s.historyPageReads() {
+		s.Run(read.name, func() {
+			pages := s.readHistoryPages(read, s.ShardID, forkBranchToken, batches, 100, []int{pageSizeBytes})
+			s.requireWholeHistoryWithinByteLimit(batches, read.reverse, pageSizeBytes, pages)
+		})
+	}
+}
+
+func (s *HistoryEventsSuite) TestReadHistoryBranch_PageSizeBytes_Shadowing() {
+	const pageSizeBytes = 1500
+
+	branchToken := s.newHistoryBranch()
+	// Each inner slice holds the writes to one node. The last write shadows the earlier ones.
+	writesPerNode := [][]int{{500}, {9000, 400}, {1500}, {300, 8000, 700}, {200}, {2500, 1100}, {900}}
+	var batches []HistoryEventsPacket
+	transactionID := rand.Int63n(1 << 40)
+	prevTransactionID := int64(0)
+	for index, payloadSizes := range writesPerNode {
+		var packet HistoryEventsPacket
+		for _, payloadSize := range payloadSizes {
+			transactionID++
+			packet = s.newHistoryEventsWithPayload(common.FirstEventID+int64(index), payloadSize, transactionID, prevTransactionID)
+			s.appendHistoryEvents(s.ShardID, branchToken, packet)
+		}
+		batches = append(batches, packet)
+		prevTransactionID = packet.transactionID
+	}
+
+	for _, read := range s.historyPageReads() {
+		s.Run(read.name, func() {
+			pages := s.readHistoryPages(read, s.ShardID, branchToken, batches, 100, []int{pageSizeBytes})
+			s.requireWholeHistoryWithinByteLimit(batches, read.reverse, pageSizeBytes, pages)
+		})
+	}
+}
+
+func (s *HistoryEventsSuite) TestReadFullPage_PageSizeBytes() {
+	const pageSizeBytes = 2600
+
+	branchToken := s.newHistoryBranch()
+	batches := s.appendHistoryBatchesWithPayload(
+		s.ShardID, branchToken, common.FirstEventID, 0,
+		[]int{400, 300, 200, 1500, 900, 100, 700, 700, 700, 150, 2000, 300, 1200, 1100, 500, 50},
+	)
+
+	for _, read := range s.historyFullPageReads() {
+		s.Run(read.name, func() {
+			pages := s.readHistoryPages(read, s.ShardID, branchToken, batches, 100, []int{pageSizeBytes})
+			s.Equal(packHistoryBatches(batches, read.reverse, 100, []int{pageSizeBytes}), pages)
+		})
+	}
+}
+
+// TestReadHistoryBranch_PageSizeBytes_ReadsOnlyReturnedNodes checks that the store hands back only the nodes
+// that fit the byte limit. The history holds many small batches and a few batches larger than the limit.
+func (s *HistoryEventsSuite) TestReadHistoryBranch_PageSizeBytes_ReadsOnlyReturnedNodes() {
+	payloadSizes := make([]int, 120)
+	for index := range payloadSizes {
+		payloadSizes[index] = 40 + 20*(index%3)
+		if index%50 == 23 {
+			payloadSizes[index] = 20000
+		}
+	}
+	branchToken := s.newHistoryBranch()
+	batches := s.appendHistoryBatchesWithPayload(s.ShardID, branchToken, common.FirstEventID, 0, payloadSizes)
+	historySize := 0
+	for _, batch := range batches {
+		historySize += s.historyBatchSize(batch)
+	}
+
+	countingStore := &historyReadCountingStore{ExecutionStore: s.rawStore}
+	executionManager := s.store
+	s.store = p.NewExecutionManager(
+		countingStore,
+		s.serializer,
+		nil,
+		s.logger,
+		dynamicconfig.GetIntPropertyFn(4*1024*1024),
+		dynamicconfig.GetBoolPropertyFn(false),
+	)
+	defer func() { s.store = executionManager }()
+
+	for _, read := range s.historyPageReads() {
+		s.Run(read.name, func() {
+			countingStore.dataSize = 0
+			pages := s.readHistoryPages(read, s.ShardID, branchToken, batches, 100, []int{3000})
+			s.requireWholeHistoryWithinByteLimit(batches, read.reverse, 3000, pages)
+			s.Equal(historySize, countingStore.dataSize)
+		})
+	}
+}
+
+// historyReadCountingStore adds up the event data of the history nodes the wrapped store returns.
+type historyReadCountingStore struct {
+	p.ExecutionStore
+	dataSize int
+}
+
+func (s *historyReadCountingStore) ReadHistoryBranch(
+	ctx context.Context,
+	request *p.InternalReadHistoryBranchRequest,
+) (*p.InternalReadHistoryBranchResponse, error) {
+	resp, err := s.ExecutionStore.ReadHistoryBranch(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	for _, node := range resp.Nodes {
+		s.dataSize += len(node.Events.GetData())
+	}
+	return resp, nil
+}
+
+// historyPageRead reads one page of a branch and returns the IDs of the events in the page.
+type historyPageRead struct {
+	name    string
+	reverse bool
+	read    func(request *p.ReadHistoryBranchRequest, lastBatch HistoryEventsPacket) ([]int64, []byte)
+}
+
+// historyPageReads returns the ExecutionManager reads that page through history.
+func (s *HistoryEventsSuite) historyPageReads() []historyPageRead {
+	return []historyPageRead{
+		{
+			name: "ReadHistoryBranch",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				resp, err := s.store.ReadHistoryBranch(s.Ctx, request)
+				s.NoError(err)
+				return historyEventIDs(resp.HistoryEvents), resp.NextPageToken
+			},
+		},
+		{
+			name: "ReadHistoryBranchByBatch",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				resp, err := s.store.ReadHistoryBranchByBatch(s.Ctx, request)
+				s.NoError(err)
+				return historyBatchEventIDs(resp.History), resp.NextPageToken
+			},
+		},
+		{
+			name: "ReadRawHistoryBranch",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				resp, err := s.store.ReadRawHistoryBranch(s.Ctx, request)
+				s.NoError(err)
+				return s.historyBlobEventIDs(resp.HistoryEventBlobs), resp.NextPageToken
+			},
+		},
+		{
+			name:    "ReadHistoryBranchReverse",
+			reverse: true,
+			read: func(request *p.ReadHistoryBranchRequest, lastBatch HistoryEventsPacket) ([]int64, []byte) {
+				resp, err := s.store.ReadHistoryBranchReverse(s.Ctx, newReadHistoryBranchReverseRequest(request, lastBatch))
+				s.NoError(err)
+				return historyEventIDs(resp.HistoryEvents), resp.NextPageToken
+			},
+		},
+	}
+}
+
+// historyFullPageReads returns the ReadFullPage helpers that page through history.
+func (s *HistoryEventsSuite) historyFullPageReads() []historyPageRead {
+	return []historyPageRead{
+		{
+			name: "ReadFullPageEvents",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				events, _, token, err := p.ReadFullPageEvents(s.Ctx, s.store, request)
+				s.NoError(err)
+				return historyEventIDs(events), token
+			},
+		},
+		{
+			name: "ReadFullPageEventsByBatch",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				batches, _, token, err := p.ReadFullPageEventsByBatch(s.Ctx, s.store, request)
+				s.NoError(err)
+				return historyBatchEventIDs(batches), token
+			},
+		},
+		{
+			name: "ReadFullPageRawEvents",
+			read: func(request *p.ReadHistoryBranchRequest, _ HistoryEventsPacket) ([]int64, []byte) {
+				blobs, _, token, err := p.ReadFullPageRawEvents(s.Ctx, s.store, request)
+				s.NoError(err)
+				return s.historyBlobEventIDs(blobs), token
+			},
+		},
+		{
+			name:    "ReadFullPageEventsReverse",
+			reverse: true,
+			read: func(request *p.ReadHistoryBranchRequest, lastBatch HistoryEventsPacket) ([]int64, []byte) {
+				events, _, token, err := p.ReadFullPageEventsReverse(s.Ctx, s.store, newReadHistoryBranchReverseRequest(request, lastBatch))
+				s.NoError(err)
+				return historyEventIDs(events), token
+			},
+		},
+	}
+}
+
+func newReadHistoryBranchReverseRequest(
+	request *p.ReadHistoryBranchRequest,
+	lastBatch HistoryEventsPacket,
+) *p.ReadHistoryBranchReverseRequest {
+	return &p.ReadHistoryBranchReverseRequest{
+		ShardID:                request.ShardID,
+		BranchToken:            request.BranchToken,
+		MaxEventID:             lastBatch.events[len(lastBatch.events)-1].GetEventId() + 1,
+		PageSize:               request.PageSize,
+		PageSizeBytes:          request.PageSizeBytes,
+		LastFirstTransactionID: lastBatch.transactionID,
+		NextPageToken:          request.NextPageToken,
+	}
+}
+
+// readHistoryPages pages through the branch and returns the event IDs of each page that holds events.
+func (s *HistoryEventsSuite) readHistoryPages(
+	read historyPageRead,
+	shardID int32,
+	branchToken []byte,
+	batches []HistoryEventsPacket,
+	pageSize int,
+	pageSizeBytes []int,
+) [][]int64 {
+	var pages [][]int64
+	var token []byte
+	for call := 0; call == 0 || len(token) > 0; call++ {
+		var eventIDs []int64
+		eventIDs, token = read.read(&p.ReadHistoryBranchRequest{
+			ShardID:       shardID,
+			BranchToken:   branchToken,
+			MinEventID:    common.FirstEventID,
+			MaxEventID:    common.LastEventID,
+			PageSize:      pageSize,
+			PageSizeBytes: pageSizeBytes[call%len(pageSizeBytes)],
+			NextPageToken: token,
+		}, batches[len(batches)-1])
+		if len(eventIDs) > 0 {
+			pages = append(pages, eventIDs)
+		}
+	}
+	return pages
+}
+
+// packHistoryBatches returns the event IDs of the pages a reader gets for the given limits. A page takes
+// batches in read order until the next batch would go over the byte limit or the page holds pageSize batches.
+// A page always takes at least one batch.
+func packHistoryBatches(
+	batches []HistoryEventsPacket,
+	reverse bool,
+	pageSize int,
+	pageSizeBytes []int,
+) [][]int64 {
+	serializer := serialization.NewSerializer()
+	batches = slices.Clone(batches)
+	if reverse {
+		slices.Reverse(batches)
+	}
+	var pages [][]int64
+	for len(batches) > 0 {
+		byteLimit := pageSizeBytes[len(pages)%len(pageSizeBytes)]
+		var page []int64
+		count, size := 0, 0
+		for _, batch := range batches {
+			blob, _ := serializer.SerializeEvents(batch.events)
+			full := (pageSize > 0 && count >= pageSize) || (byteLimit > 0 && size+len(blob.Data) > byteLimit)
+			if count > 0 && full {
+				break
+			}
+			eventIDs := historyEventIDs(batch.events)
+			if reverse {
+				slices.Reverse(eventIDs)
+			}
+			page = append(page, eventIDs...)
+			size += len(blob.Data)
+			count++
+		}
+		pages = append(pages, page)
+		batches = batches[count:]
+	}
+	return pages
+}
+
+// requireWholeHistoryWithinByteLimit checks that the pages hold every batch once, in read order, that no page
+// splits a batch, and that a page with more than one batch is within the byte limit.
+func (s *HistoryEventsSuite) requireWholeHistoryWithinByteLimit(
+	batches []HistoryEventsPacket,
+	reverse bool,
+	pageSizeBytes int,
+	pages [][]int64,
+) {
+	batches = slices.Clone(batches)
+	if reverse {
+		slices.Reverse(batches)
+	}
+	for _, page := range pages {
+		count, size := 0, 0
+		for len(page) > 0 {
+			s.NotEmpty(batches)
+			eventIDs := historyEventIDs(batches[0].events)
+			if reverse {
+				slices.Reverse(eventIDs)
+			}
+			s.GreaterOrEqual(len(page), len(eventIDs))
+			s.Equal(eventIDs, page[:len(eventIDs)])
+			size += s.historyBatchSize(batches[0])
+			count++
+			page = page[len(eventIDs):]
+			batches = batches[1:]
+		}
+		if count > 1 {
+			s.LessOrEqual(size, pageSizeBytes)
+		}
+	}
+	s.Empty(batches)
+}
+
+func (s *HistoryEventsSuite) newHistoryBranch() []byte {
+	branchID := uuid.NewString()
+	branchToken, err := s.store.GetHistoryBranchUtil().NewHistoryBranch(
+		uuid.NewString(),
+		uuid.NewString(),
+		uuid.NewString(),
+		uuid.NewString(),
+		&branchID,
+		[]*persistencespb.HistoryBranchRange{},
+		time.Duration(0),
+		time.Duration(0),
+		time.Duration(0),
+	)
+	s.NoError(err)
+	return branchToken
+}
+
+// appendHistoryBatchesWithPayload appends one single-event batch per payload size, starting at firstEventID.
+// The transaction IDs of the batches are larger than prevTransactionID.
+func (s *HistoryEventsSuite) appendHistoryBatchesWithPayload(
+	shardID int32,
+	branchToken []byte,
+	firstEventID int64,
+	prevTransactionID int64,
+	payloadSizes []int,
+) []HistoryEventsPacket {
+	batches := make([]HistoryEventsPacket, len(payloadSizes))
+	transactionID := prevTransactionID + 1 + rand.Int63n(1<<40)
+	for index, payloadSize := range payloadSizes {
+		transactionID++
+		batches[index] = s.newHistoryEventsWithPayload(firstEventID+int64(index), payloadSize, transactionID, prevTransactionID)
+		s.appendHistoryEvents(shardID, branchToken, batches[index])
+		prevTransactionID = transactionID
+	}
+	return batches
+}
+
+func (s *HistoryEventsSuite) newHistoryEventsWithPayload(
+	eventID int64,
+	payloadSize int,
+	transactionID int64,
+	prevTransactionID int64,
+) HistoryEventsPacket {
+	packet := s.newHistoryEvents([]int64{eventID}, transactionID, prevTransactionID)
+	packet.events[0].EventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+	packet.events[0].Attributes = &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+		WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: make([]byte, payloadSize)}}},
+		},
+	}
+	return packet
+}
+
+// historyBatchSize returns the size of the batch's event data as stored.
+func (s *HistoryEventsSuite) historyBatchSize(batch HistoryEventsPacket) int {
+	blob, err := s.serializer.SerializeEvents(batch.events)
+	s.NoError(err)
+	return len(blob.Data)
+}
+
+func (s *HistoryEventsSuite) historyBlobEventIDs(blobs []*commonpb.DataBlob) []int64 {
+	var eventIDs []int64
+	for _, blob := range blobs {
+		events, err := s.serializer.DeserializeEvents(blob)
+		s.NoError(err)
+		eventIDs = append(eventIDs, historyEventIDs(events)...)
+	}
+	return eventIDs
+}
+
+func historyBatchEventIDs(batches []*historypb.History) []int64 {
+	var eventIDs []int64
+	for _, batch := range batches {
+		eventIDs = append(eventIDs, historyEventIDs(batch.GetEvents())...)
+	}
+	return eventIDs
+}
+
+func historyEventIDs(events []*historypb.HistoryEvent) []int64 {
+	var eventIDs []int64
+	for _, event := range events {
+		eventIDs = append(eventIDs, event.GetEventId())
+	}
+	return eventIDs
 }

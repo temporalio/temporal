@@ -24,6 +24,9 @@ const (
 	// TrimHistoryBranch will only dump metadata, relatively cheap
 	trimHistoryBranchPageSize = 1000
 	dataLossMsg               = "Potential data loss"
+	// byteLimitedHistoryPageSize is the number of batches read for a page when the caller only
+	// limits the page by PageSizeBytes.
+	byteLimitedHistoryPageSize = 1000
 )
 
 var (
@@ -257,6 +260,7 @@ func (m *executionManagerImpl) TrimHistoryBranch(
 			maxNodeID,
 			token,
 			pageSize,
+			0,
 			true,
 		)
 		if err != nil {
@@ -615,6 +619,7 @@ func (m *executionManagerImpl) readRawHistoryBranch(
 	maxNodeID int64,
 	token *historyPagingToken,
 	pageSize int,
+	pageSizeBytes int,
 	metadataOnly bool,
 ) ([]InternalHistoryNode, *historyPagingToken, error) {
 
@@ -655,6 +660,7 @@ func (m *executionManagerImpl) readRawHistoryBranch(
 		MaxNodeID:     maxNodeID,
 		NextPageToken: token.StoreToken,
 		PageSize:      pageSize,
+		PageSizeBytes: pageSizeBytes,
 		MetadataOnly:  metadataOnly,
 	})
 	if err != nil {
@@ -674,6 +680,7 @@ func (m *executionManagerImpl) readRawHistoryBranchReverse(
 	maxNodeID int64,
 	token *historyPagingToken,
 	pageSize int,
+	pageSizeBytes int,
 	metadataOnly bool,
 ) ([]InternalHistoryNode, *historyPagingToken, error) {
 	if token.CurrentRangeIndex == notStartedIndex {
@@ -715,6 +722,7 @@ func (m *executionManagerImpl) readRawHistoryBranchReverse(
 		MaxNodeID:     maxNodeID,
 		NextPageToken: token.StoreToken,
 		PageSize:      pageSize,
+		PageSizeBytes: pageSizeBytes,
 		MetadataOnly:  metadataOnly,
 		ReverseOrder:  true,
 	})
@@ -770,7 +778,8 @@ func (m *executionManagerImpl) readRawHistoryBranchAndFilter(
 		minNodeID,
 		maxNodeID,
 		token,
-		request.PageSize,
+		historyStorePageSize(request.PageSize, request.PageSizeBytes),
+		request.PageSizeBytes,
 		false,
 	)
 	if err != nil {
@@ -863,7 +872,8 @@ func (m *executionManagerImpl) readRawHistoryBranchReverseAndFilter(
 		minNodeID,
 		maxNodeID,
 		token,
-		request.PageSize,
+		historyStorePageSize(request.PageSize, request.PageSizeBytes),
+		request.PageSizeBytes,
 		false,
 	)
 	if err != nil {
@@ -1027,6 +1037,14 @@ func (m *executionManagerImpl) readHistoryBranchReverse(
 		return nil, nil, nil, 0, err
 	}
 	return historyEvents, transactionIDs, nextPageToken, dataSize, nil
+}
+
+// historyStorePageSize returns the number of history nodes to request from the store for one page.
+func historyStorePageSize(pageSize int, pageSizeBytes int) int {
+	if pageSizeBytes > 0 && pageSize <= 0 {
+		return byteLimitedHistoryPageSize
+	}
+	return pageSize
 }
 
 func (m *executionManagerImpl) reverseSlice(events []*historypb.HistoryEvent) []*historypb.HistoryEvent {

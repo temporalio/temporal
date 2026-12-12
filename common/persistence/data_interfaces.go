@@ -854,6 +854,11 @@ type (
 		// Maximum number of batches of events per page. Not that number of events in a batch >=1, it is not number of events per page.
 		// However for a single page, it is also possible that the returned events is less than PageSize (event zero events) due to stale events.
 		PageSize int
+		// PageSizeBytes optionally limits a page by the serialized size of the history batches it returns.
+		// A page holds whole batches only, and stops before the batch that would take it past this limit.
+		// The first batch of a page is always returned, even when it alone is larger than the limit.
+		// When set, PageSize still caps the number of batches read for the page. Zero means no byte limit.
+		PageSizeBytes int
 		// Token to continue reading next page of history append transactions.  Pass in empty slice for first page
 		NextPageToken []byte
 	}
@@ -881,6 +886,9 @@ type (
 		// Maximum number of batches of events per page. Not that number of events in a batch >=1, it is not number of events per page.
 		// However for a single page, it is also possible that the returned events is less than PageSize (event zero events) due to stale events.
 		PageSize int
+		// PageSizeBytes optionally limits a page by the serialized size of the history batches it returns.
+		// It has the same meaning as ReadHistoryBranchRequest.PageSizeBytes.
+		PageSizeBytes int
 		// LastFirstTransactionID specified in mutable state. Only used for reading in reverse order.
 		LastFirstTransactionID int64
 		// Token to continue reading next page of history append transactions.  Pass in empty slice for first page

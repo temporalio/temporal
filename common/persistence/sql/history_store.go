@@ -195,7 +195,7 @@ func (m *sqlExecutionStore) ReadHistoryBranch(
 		minTxnId = token.LastTxnID
 	}
 
-	rows, err := m.DB.RangeSelectFromHistoryNode(ctx, sqlplugin.HistoryNodeSelectFilter{
+	filter := sqlplugin.HistoryNodeSelectFilter{
 		ShardID:      request.ShardID,
 		TreeID:       treeIDBytes,
 		BranchID:     branchIDBytes,
@@ -206,7 +206,26 @@ func (m *sqlExecutionStore) ReadHistoryBranch(
 		PageSize:     request.PageSize,
 		MetadataOnly: request.MetadataOnly,
 		ReverseOrder: request.ReverseOrder,
-	})
+	}
+	// stoppedOnBytes is set when rows remain in the range that did not fit request.PageSizeBytes.
+	stoppedOnBytes := false
+	if request.PageSizeBytes > 0 && !request.MetadataOnly {
+		// Look at the sizes of the candidate rows first, then read the data of only the rows that fit.
+		sizeFilter := filter
+		sizeFilter.DataSizeOnly = true
+		sizes, err := m.DB.RangeSelectFromHistoryNode(ctx, sizeFilter)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		fit := rowsWithinBytes(sizes, request.PageSizeBytes)
+		if fit == 0 {
+			return &p.InternalReadHistoryBranchResponse{}, nil
+		}
+		stoppedOnBytes = fit < len(sizes)
+		filter.PageSize = fit
+	}
+
+	rows, err := m.DB.RangeSelectFromHistoryNode(ctx, filter)
 	switch err {
 	case nil:
 		// noop
@@ -227,7 +246,7 @@ func (m *sqlExecutionStore) ReadHistoryBranch(
 	}
 
 	var pagingToken []byte
-	if len(rows) < request.PageSize {
+	if len(rows) == 0 || (!stoppedOnBytes && len(rows) < request.PageSize) {
 		pagingToken = nil
 	} else {
 		lastRow := rows[len(rows)-1]
@@ -244,6 +263,19 @@ func (m *sqlExecutionStore) ReadHistoryBranch(
 		Nodes:         nodes,
 		NextPageToken: pagingToken,
 	}, nil
+}
+
+// rowsWithinBytes returns how many leading rows fit within pageSizeBytes, and at least one when
+// there are any, so that a row larger than the limit is still returned on its own.
+func rowsWithinBytes(rows []sqlplugin.HistoryNodeRow, pageSizeBytes int) int {
+	total := int64(0)
+	for index, row := range rows {
+		if index > 0 && total+row.DataSize > int64(pageSizeBytes) {
+			return index
+		}
+		total += row.DataSize
+	}
+	return len(rows)
 }
 
 // ForkHistoryBranch forks a new branch from an existing branch
