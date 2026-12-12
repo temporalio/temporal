@@ -41,9 +41,11 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protodiff"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -53,6 +55,7 @@ import (
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -6692,16 +6695,16 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 			var firstRequestID atomic.Value
 			firstRequestID.Store("")
 			env.registerCountingWorkflow(wt, &runs)
-			env.InjectRequestFault(func(req any) error {
-				if request, ok := req.(*workflowservice.StartWorkflowExecutionRequest); ok {
-					firstRequestID.CompareAndSwap("", request.RequestId)
-					if request.RequestId != firstRequestID.Load().(string) {
-						return nil
-					}
-					rejected.Add(1)
-					return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"}
+			startWorkflow := failpointtest.Scoped(
+				failpointscope.RPCMethod.Matches(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
+			)
+			env.InjectFailpoint(grpcfaults.Call.Before(), startWorkflow).CallWith(func(_ context.Context, request *workflowservice.StartWorkflowExecutionRequest) error {
+				firstRequestID.CompareAndSwap("", request.GetRequestId())
+				if request.GetRequestId() != firstRequestID.Load().(string) {
+					return nil
 				}
-				return nil
+				rejected.Add(1)
+				return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"}
 			})
 			first := time.Now().UTC().Truncate(time.Second).Add(3 * time.Second)
 			second := first.Add(20 * time.Second)
