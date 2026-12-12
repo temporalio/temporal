@@ -77,7 +77,7 @@ func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate 
 		}
 		st, created := rule.keyState(l.seed, key.name)
 		if created {
-			l.handlers().sendActivation(ctx, Activation{Decision: Decision{Name: key.name, Pattern: string(rule.rule.Key)}, Active: st.activated})
+			l.handlers().sendActivation(ctx, Activation{Name: key.name, Pattern: string(rule.rule.Key), Active: st.activated})
 		}
 		cs = append(cs, candidate{rule: rule, key: st})
 	}
@@ -186,7 +186,8 @@ func (c candidate) fire(ctx context.Context, list *ruleList, name string) ruleRe
 		result.released = c.rule.released
 	}
 	list.handlers().sendFire(ctx, Fire{
-		Decision:  Decision{Name: name, Pattern: string(c.rule.rule.Key)},
+		Name:      name,
+		Pattern:   string(c.rule.rule.Key),
 		Execution: n,
 		Action:    action,
 		Err:       result.err,

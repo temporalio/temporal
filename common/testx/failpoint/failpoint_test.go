@@ -211,9 +211,9 @@ func (s *failpointSuite) TestWhen() {
 
 			s.Equal([]failpoint.Event{
 				failpoint.Fire{
-					Decision: failpoint.Decision{Name: testFault.Name()},
-					Action:   tc.action,
-					Err:      errBoom,
+					Name:   testFault.Name(),
+					Action: tc.action,
+					Err:    errBoom,
 				},
 			}, events)
 		})

@@ -58,7 +58,7 @@ func (s *eventSuite) TestRegisteredFailpointEvents() {
 	registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
 
 	s.True(testSwitch.Trip(registry))
-	s.Equal([]failpoint.Event{failpoint.Fire{Decision: failpoint.Decision{Name: "test.switch"}, Action: failpoint.ActionReturn}}, rec.take())
+	s.Equal([]failpoint.Event{failpoint.Fire{Name: "test.switch", Action: failpoint.ActionReturn}}, rec.take())
 }
 
 func (s *eventSuite) TestNilHandlerPanics() {
