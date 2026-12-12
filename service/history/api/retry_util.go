@@ -1,12 +1,15 @@
 package api
 
 import (
+	"errors"
+
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/workflow/update"
 )
 
 func IsRetryableError(err error) bool {
@@ -14,7 +17,25 @@ func IsRetryableError(err error) bool {
 		err == consts.ErrLocateCurrentWorkflowExecution ||
 		err == consts.ErrBufferedQueryCleared ||
 		persistence.IsConflictErr(err) ||
+		isUpdateAbortedByServerErr(err) ||
 		common.IsServiceHandlerRetryableError(err)
+}
+
+// isUpdateAbortedByServerErr reports whether err is update.AbortedByServerErr, either directly or as an
+// operation error of a MultiOperation (Update-with-Start). It is a ResourceExhausted error, which
+// common.IsServiceHandlerRetryableError doesn't retry, but retrying it recreates the aborted Update.
+func isUpdateAbortedByServerErr(err error) bool {
+	if errors.Is(err, update.AbortedByServerErr) {
+		return true
+	}
+	if multiOpErr, ok := errors.AsType[*serviceerror.MultiOperationExecution](err); ok {
+		for _, opErr := range multiOpErr.OperationErrors() {
+			if errors.Is(opErr, update.AbortedByServerErr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func IsHistoryEventOnCurrentBranch(

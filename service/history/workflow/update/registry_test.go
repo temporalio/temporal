@@ -861,6 +861,10 @@ func TestClear(t *testing.T) {
 		_, err := upd.WaitLifecycleStage(
 			context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, 2*time.Second)
 		require.Equal(t, update.AbortedByServerErr, err)
+		var resourceExhausted *serviceerror.ResourceExhausted
+		require.ErrorAs(t, err, &resourceExhausted)
+		require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW, resourceExhausted.Cause)
+		require.Equal(t, enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM, resourceExhausted.Scope)
 	})
 
 	reg.Clear()
