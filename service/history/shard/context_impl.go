@@ -148,7 +148,8 @@ type (
 
 		// loadedShardInfo is the shard info blob read by loadShardMetadata. It's kept until the next range renewal
 		// succeeds, and that renewal writes only if the stored shard info is still this blob. This keeps a takeover
-		// from overwriting shard info that the previous owner wrote after it was loaded.
+		// from overwriting shard info that the previous owner wrote after it was loaded. It's only set when
+		// ShardAcquireConditionOnShardInfo is enabled.
 		loadedShardInfo *commonpb.DataBlob
 
 		// shardInfoWriteMu serializes shard info writes in updateShardInfo. Each write copies shardInfo while
@@ -2135,7 +2136,10 @@ func (s *ContextImpl) loadShardMetadata(ownershipChanged *bool) error {
 	defer s.wUnlock()
 
 	s.shardInfo = shardInfo
-	s.loadedShardInfo = resp.ShardInfoBlob
+	s.loadedShardInfo = nil
+	if s.config.ShardAcquireConditionOnShardInfo() {
+		s.loadedShardInfo = resp.ShardInfoBlob
+	}
 	s.persistedQueueStates = s.copyShardInfo(shardInfo).GetQueueStates()
 	s.remoteClusterInfos = remoteClusterInfos
 	s.taskKeyManager.setTaskMinScheduledTime(taskMinScheduledTime)

@@ -144,6 +144,7 @@ type Config struct {
 	QueueRangeCompleteBatchSize           dynamicconfig.IntPropertyFn
 	QueueRangeCompleteTimeout             dynamicconfig.DurationPropertyFn
 	QueueRangeCompleteBelowPersistedState dynamicconfig.BoolPropertyFn
+	ShardAcquireConditionOnShardInfo      dynamicconfig.BoolPropertyFn
 	EnableQueueStateCompaction            dynamicconfig.BoolPropertyFn
 	QueueMoveGroupTaskCountBase           dynamicconfig.IntPropertyFn
 	QueueMoveGroupTaskCountMultiplier     dynamicconfig.FloatPropertyFn
@@ -637,6 +638,7 @@ func NewConfig(
 		QueueRangeCompleteBatchSize:           dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
 		QueueRangeCompleteTimeout:             dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
 		QueueRangeCompleteBelowPersistedState: dynamicconfig.QueueRangeCompleteBelowPersistedState.Get(dc),
+		ShardAcquireConditionOnShardInfo:      dynamicconfig.ShardAcquireConditionOnShardInfo.Get(dc),
 		EnableQueueStateCompaction:            dynamicconfig.EnableQueueStateCompaction.Get(dc),
 		QueueMoveGroupTaskCountBase:           dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
 		QueueMoveGroupTaskCountMultiplier:     dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
