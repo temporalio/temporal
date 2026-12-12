@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"context"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -55,3 +56,52 @@ func (s *keySuite) TestFaultKey() {
 		})
 	}
 }
+
+func (s *keySuite) TestFaultContextScope() {
+	registry := failpoint.NewRegistry()
+	fp := failpoint.New(testFault)
+	fp.Return(errBoom)
+	registry.Set(fp, tenant.Matches("acme").And(region.Matches("eu")))
+	s.NoError(registry.SetRules(failpoint.RuleSet{
+		Rules: []failpoint.Rule{
+			{
+				Key:                   failpoint.KeyPattern(testFault.Name()),
+				Scope:                 tenant.Matches("globex").And(region.Matches("eu")),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{fault(0, errBang)},
+			},
+		},
+	}))
+	ambient := failpoint.WithScope(s.Context(), tenant.Is("acme"), region.Is("eu"))
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		scope failpoint.Scope
+		want  error
+	}{
+		{
+			name: "ambient values match registration",
+			ctx:  ambient,
+			want: errBoom,
+		},
+		{
+			name:  "explicit tenant overrides ambient tenant and matches rule",
+			ctx:   ambient,
+			scope: failpoint.Scope{tenant.Is("globex")},
+			want:  errBang,
+		},
+		{
+			name:  "unrelated context uses only explicit values",
+			ctx:   s.Context(),
+			scope: failpoint.Scope{tenant.Is("acme")},
+		},
+	} {
+		s.Run(tc.name, func(s *keySuite) {
+			s.ErrorIs(testFault.Fail(tc.ctx, registry, tc.scope...), tc.want)
+			s.ErrorIs(testFault.FailWith(tc.ctx, registry, "arg", tc.scope...), tc.want)
+		})
+	}
+}
+
+//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.

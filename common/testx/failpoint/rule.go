@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 )
 
 // RuleSet is the rules of a registry and the seed of their draws. A seed only means something
@@ -45,8 +46,9 @@ func (s RuleSet) validate() error {
 // A Rule contains a Matcher, so it cannot be compared with == or used as a map key.
 // Use Rule.Equal to compare rules.
 type Rule struct {
-	// Key selects the keys the rule applies to: switches, or fault keys if the faults have errors. A
-	// pattern never matches a key declared ExactOnly; only a rule that names the key exactly fires it.
+	// Key selects the keys the rule applies to: switches, or fault keys if the faults delay or return
+	// errors. A pattern never matches a key declared ExactOnly; only a rule that names the key exactly
+	// fires it.
 	Key KeyPattern
 	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
@@ -79,7 +81,7 @@ func (r Rule) validate() error {
 			return err
 		}
 		if fault.kind() != r.kind() {
-			return fmt.Errorf("faults[%d] mixes faults that trip a switch with faults that return errors", i)
+			return fmt.Errorf("faults[%d] mixes faults that trip a switch with faults that delay or return errors", i)
 		}
 	}
 	if total, _ := totalWeight(faultWeights(r.Faults)).Float64(); math.IsInf(total, 1) {
@@ -123,15 +125,29 @@ type Fault struct {
 	// Weight is the relative odds of this fault among the faults of the rule. Zero counts as one.
 	// A weight must be finite and nonnegative.
 	Weight float64
+	// Delay holds the call before it goes on, or before it returns an error. The zero Delay is no delay.
+	// A rules update that replaces or removes the rule releases a held call, which then goes on without
+	// the fault: FaultKey.Fail returns nil, not the errors of the fault.
+	Delay Delay
 	// Errors are what the fault returns, one of them with equal odds on each execution. Each must be
-	// non-nil, comparable, equal to itself, and unique within the fault. A fault without errors trips a
-	// switch, and all the faults of a rule are of one kind.
+	// non-nil, comparable, equal to itself, and unique within the fault. A fault without errors and
+	// without Delay trips a switch, and all the faults of a rule are of one kind.
 	Errors []error
 }
 
 func (f Fault) validate(index int) error {
 	if !(0 <= f.Weight && f.Weight <= math.MaxFloat64) {
 		return fmt.Errorf("faults[%d].weight %v must be finite and not negative", index, f.Weight)
+	}
+	if d := f.Delay; d != (Delay{}) {
+		switch {
+		case d.Min < 0:
+			return fmt.Errorf("faults[%d].delay: minimum must be nonnegative", index)
+		case d.Max <= 0:
+			return fmt.Errorf("faults[%d].delay: maximum must be positive", index)
+		case d.Max < d.Min:
+			return fmt.Errorf("faults[%d].delay: maximum must be at least the minimum", index)
+		}
 	}
 	seen := make(map[error]int, len(f.Errors))
 	for i, err := range f.Errors {
@@ -147,16 +163,23 @@ func (f Fault) validate(index int) error {
 }
 
 func (f Fault) kind() keyKind {
-	if len(f.Errors) > 0 {
+	if len(f.Errors) > 0 || f.Delay != (Delay{}) {
 		return kindFault
 	}
 	return kindSwitch
 }
 
 func (f Fault) equal(other Fault) bool {
-	return f.Weight == other.Weight && slices.EqualFunc(f.Errors, other.Errors, func(a, b error) bool {
+	return f.Weight == other.Weight && f.Delay == other.Delay && slices.EqualFunc(f.Errors, other.Errors, func(a, b error) bool {
 		return isComparableValue(reflect.ValueOf(a)) && isComparableValue(reflect.ValueOf(b)) && a == b
 	})
+}
+
+// Delay is how long a fault holds a call. It is sampled uniformly from Min to Max, both included,
+// at nanosecond resolution. Max must be positive and at least Min, unless the Delay is the zero value,
+// which holds nothing.
+type Delay struct {
+	Min, Max time.Duration
 }
 
 func faultWeights(faults []Fault) []float64 {
@@ -176,6 +199,9 @@ func validateExactKey(name string, kind keyKind) error {
 	info, declared, names := lookupKey(name)
 	if !declared {
 		return fmt.Errorf("key %q is not declared; declared keys: %s", name, strings.Join(names, ", "))
+	}
+	if info.kind == kindWrapper {
+		return fmt.Errorf("key %q names a wrapper; use %q or %q", name, name+".before", name+".after")
 	}
 	if info.kind != kind {
 		if kind == kindFault {
@@ -197,7 +223,7 @@ func errorValueProblem(err error) string {
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
 		if value.IsNil() {
-			return fmt.Sprintf("has a typed-nil error of type %T", err)
+			return fmt.Sprintf("is a typed-nil error of type %T", err)
 		}
 	default:
 	}

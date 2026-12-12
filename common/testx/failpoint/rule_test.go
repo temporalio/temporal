@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
@@ -18,8 +21,8 @@ import (
 var (
 	errorRuleKey   = failpoint.NewFaultKey("errrule.a", "A fault key for rule tests.")
 	exactOnlyFault = failpoint.NewFaultKey("errrule.exactonly", "An ExactOnly fault key for rule tests.", failpoint.ExactOnly)
-	errBoom        = errors.New("boom")
-	errBang        = errors.New("bang")
+	errBoom        = failpoint.DeclareError("errrule.Boom", errors.New("boom"))
+	errBang        = failpoint.DeclareError("errrule.Bang", errors.New("bang"))
 )
 
 type errorWithPayload struct{ payload any }
@@ -136,6 +139,7 @@ func (s *rulesSuite) TestRuleValidation() {
 		rule.Faults = faults
 		return set(rule)
 	}
+	delay := failpoint.Delay{Max: time.Second}
 
 	duplicateErrors := make([]error, 20000)
 	for i := range duplicateErrors {
@@ -203,6 +207,15 @@ func (s *rulesSuite) TestRuleValidation() {
 				Faults:                boom,
 			}),
 			wantErr: `rules[0] (key "test.switch"): key "test.switch" is not a fault key`,
+		},
+		{
+			name:    "a delay on a switch key",
+			set:     set(delayRule("test.switch", delay)),
+			wantErr: `key "test.switch" is not a fault key`,
+		},
+		{
+			name: "a delay on an ExactOnly fault key",
+			set:  set(delayRule("errrule.exactonly", delay)),
 		},
 		{
 			name: "undeclared switch key",
@@ -329,7 +342,38 @@ func (s *rulesSuite) TestRuleValidation() {
 		{
 			name:    "a bare fault with an error fault",
 			set:     faultSet(fault(0.2), fault(0.2, errBoom)),
-			wantErr: `rules[0] (key "errrule.a"): faults[1] mixes faults that trip a switch with faults that return errors`,
+			wantErr: `rules[0] (key "errrule.a"): faults[1] mixes faults that trip a switch with faults that delay or return errors`,
+		},
+		{
+			name: "a delay with an error",
+			set: faultSet(failpoint.Fault{
+				Delay:  delay,
+				Errors: []error{errBoom},
+			}),
+		},
+		{
+			name: "delay and error faults in the same rule",
+			set:  faultSet(failpoint.Fault{Delay: delay}, fault(2, errBoom)),
+		},
+		{
+			name:    "a delay fault with a bare fault",
+			set:     faultSet(fault(1), failpoint.Fault{Delay: delay}),
+			wantErr: "mixes faults that trip a switch with faults that delay or return errors",
+		},
+		{
+			name:    "a delay with a negative minimum",
+			set:     set(delayRule("*", failpoint.Delay{Min: -1, Max: 1})),
+			wantErr: "faults[0].delay: minimum must be nonnegative",
+		},
+		{
+			name:    "a delay with a zero maximum",
+			set:     set(delayRule("*", failpoint.Delay{Min: 1})),
+			wantErr: "faults[0].delay: maximum must be positive",
+		},
+		{
+			name:    "a delay with a reversed range",
+			set:     set(delayRule("*", failpoint.Delay{Min: 2, Max: 1})),
+			wantErr: "faults[0].delay: maximum must be at least the minimum",
 		},
 		{
 			name:    "nil error",
@@ -344,7 +388,7 @@ func (s *rulesSuite) TestRuleValidation() {
 		{
 			name:    "typed-nil error",
 			set:     faultSet(fault(1, (*errorWithPayload)(nil))),
-			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] has a typed-nil error of type *failpoint_test.errorWithPayload`,
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is a typed-nil error of type *failpoint_test.errorWithPayload`,
 		},
 		{
 			name:    "incomparable interface field",
@@ -475,6 +519,11 @@ func (s *rulesSuite) TestRuleValidation() {
 			wantErr: `rules[1]: key "errrule.a" with scope any scope is never reached because rules[0]`,
 		},
 		{
+			name:    "a delay pattern before an exact error",
+			set:     set(delayRule("errrule.*", delay), exactFault),
+			wantErr: `rules[1]: key "errrule.a" with scope any scope is never reached because rules[0]`,
+		},
+		{
 			name: "duplicate error rules",
 			set: set(
 				errorPattern,
@@ -531,6 +580,26 @@ func (s *rulesSuite) TestRuleEqual() {
 		{"same rule", weighted, weighted, true},
 		{"different order with unequal weights", weighted, withFaults(weighted.Faults[1], weighted.Faults[0]), false},
 		{"different error list", weighted, withFaults(fault(0.4, errBoom, errBang), weighted.Faults[1]), false},
+		{
+			name: "a delay against none",
+			left: rule,
+			right: withFaults(failpoint.Fault{
+				Weight: boom.Weight,
+				Delay:  failpoint.Delay{Max: time.Second},
+				Errors: boom.Errors,
+			}, bang),
+		},
+		{
+			name:  "equal delays",
+			left:  delayRule("*", failpoint.Delay{Max: time.Second}),
+			right: delayRule("*", failpoint.Delay{Max: time.Second}),
+			want:  true,
+		},
+		{
+			name:  "different delays",
+			left:  delayRule("*", failpoint.Delay{Max: time.Second}),
+			right: delayRule("*", failpoint.Delay{Max: 2 * time.Second}),
+		},
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
 			s.Equal(tc.want, tc.left.Equal(tc.right))
@@ -1556,4 +1625,221 @@ func (s *rulesSuite) TestSwitchFireDrawsIgnoreFaultWeights() {
 	multiple := sequence(s.newRulesRegistry(7, rule(fault(2), fault(3))), testSwitch, 200)
 	single := sequence(s.newRulesRegistry(7, rule(fault(0))), testSwitch, 200)
 	s.Equal(single, multiple)
+}
+
+func delayRule(key failpoint.KeyPattern, delay failpoint.Delay) failpoint.Rule {
+	return failpoint.Rule{
+		Key:                   key,
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{Delay: delay}},
+	}
+}
+
+func (s *rulesSuite) TestDelayDraws() {
+	s.Synctest(func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "*",
+			ActivationProbability: 1,
+			FireProbability:       0.5,
+			Faults: []failpoint.Fault{{
+				Delay: failpoint.Delay{Min: time.Nanosecond, Max: 3 * time.Nanosecond},
+			}},
+		}
+		run := func(registry *failpoint.Registry, key failpoint.FaultKey, n int, scope ...failpoint.ScopeValue) []time.Duration {
+			results := make([]time.Duration, n)
+			for i := range results {
+				start := time.Now()
+				s.NoError(key.Fail(s.Context(), registry, scope...))
+				results[i] = time.Since(start)
+				s.LessOrEqual(results[i], 3*time.Nanosecond)
+			}
+			return results
+		}
+		registry := s.newRulesRegistry(42, rule)
+		want := run(registry, errorRuleKey, 64)
+		for _, d := range []time.Duration{0, 1, 2, 3} {
+			s.Contains(want, d)
+		}
+		s.Equal(want, run(registry, errorRuleKey, 64, tenant.Is("acme")))
+		s.NotEqual(want, run(registry, testFault, 64))
+		s.NotEqual(want, run(s.newRulesRegistry(43, rule), errorRuleKey, 64))
+
+		registry = s.newRulesRegistry(42, rule)
+		got := run(registry, errorRuleKey, 16)
+		rule.Faults = []failpoint.Fault{{Delay: rule.Faults[0].Delay}}
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 42, Rules: []failpoint.Rule{rule}}))
+		s.Equal(want, append(got, run(registry, errorRuleKey, 48)...))
+
+		rule.ActivationProbability = 0
+		s.Equal(make([]time.Duration, 16), run(s.newRulesRegistry(42, rule), errorRuleKey, 16))
+	})
+}
+
+func (s *rulesSuite) TestDelayFaultHoldsThenReturnsItsError() {
+	s.Synctest(func(s *rulesSuite) {
+		const delay = 20 * time.Millisecond
+		rule := failpoint.Rule{
+			Key:                   failpoint.KeyPattern(errorRuleKey.Name()),
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults: []failpoint.Fault{{
+				Delay:  failpoint.Delay{Min: delay, Max: delay},
+				Errors: []error{errBoom},
+			}},
+		}
+		registry := s.newRulesRegistry(1, rule)
+
+		start := time.Now()
+		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
+		s.Equal(delay, time.Since(start))
+
+		ctx, cancel := context.WithCancel(s.Context())
+		cancel()
+		s.ErrorIs(errorRuleKey.Fail(ctx, registry), context.Canceled)
+	})
+}
+
+func (s *rulesSuite) TestRuleDelayRelease() {
+	rule := delayRule(failpoint.KeyPattern(errorRuleKey.Name()), failpoint.Delay{Min: time.Hour, Max: time.Hour})
+	rule.Faults[0].Errors = []error{errBoom}
+	set := failpoint.RuleSet{
+		Seed:  1,
+		Rules: []failpoint.Rule{rule},
+	}
+	for _, tc := range []struct {
+		name       string
+		update     func(*rulesSuite, *failpoint.Registry)
+		keepsDelay bool
+	}{
+		{
+			name: "set empty rules",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				s.NoError(registry.SetRules(failpoint.RuleSet{}))
+			},
+		},
+		{
+			name: "clear rules",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				s.True(registry.ClearRules(set))
+			},
+		},
+		{
+			name: "replace the rule",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				replacement := rule
+				replacement.FireProbability = 0.5
+				s.NoError(registry.SetRules(failpoint.RuleSet{
+					Seed:  set.Seed,
+					Rules: []failpoint.Rule{replacement},
+				}))
+			},
+		},
+		{
+			name: "change the seed",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				s.NoError(registry.SetRules(failpoint.RuleSet{
+					Seed:  set.Seed + 1,
+					Rules: []failpoint.Rule{rule},
+				}))
+			},
+		},
+		{
+			name: "reapply equal rules",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				s.NoError(registry.SetRules(set))
+			},
+			keepsDelay: true,
+		},
+		{
+			name: "keep the rule in a different set",
+			update: func(s *rulesSuite, registry *failpoint.Registry) {
+				other := delayRule(failpoint.KeyPattern(exactOnlyFault.Name()), rule.Faults[0].Delay)
+				s.NoError(registry.SetRules(failpoint.RuleSet{
+					Seed:  set.Seed,
+					Rules: []failpoint.Rule{other, rule},
+				}))
+			},
+			keepsDelay: true,
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			s.Synctest(func(s *rulesSuite) {
+				registry := s.newRulesRegistry(set.Seed, set.Rules...)
+				ctx, cancel := context.WithCancel(s.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- errorRuleKey.Fail(ctx, registry) }()
+				synctest.Wait()
+				s.Empty(done)
+
+				tc.update(s, registry)
+				synctest.Wait()
+				var wantErr error
+				if tc.keepsDelay {
+					s.Empty(done)
+					cancel()
+					synctest.Wait()
+					wantErr = context.Canceled
+				}
+				s.Len(done, 1, "execution released without advancing time")
+				s.ErrorIs(s.Rcv(done), wantErr)
+			})
+		})
+	}
+}
+
+func (s *rulesSuite) TestDelayRuleKindAndPrecedence() {
+	const delay = time.Second
+	alwaysSwitch := failpoint.Rule{
+		Key:                   "*",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
+	}
+	alwaysDelay := delayRule("*", failpoint.Delay{Min: delay, Max: delay})
+	type outcome struct {
+		switchOn bool
+		delay    time.Duration
+	}
+	for _, tc := range []struct {
+		name     string
+		rules    []failpoint.Rule
+		register bool
+		want     outcome
+	}{
+		{
+			name:  "delay rule only",
+			rules: []failpoint.Rule{alwaysDelay},
+			want:  outcome{delay: delay},
+		},
+		{
+			name:  "switch rule before delay rule",
+			rules: []failpoint.Rule{alwaysSwitch, alwaysDelay},
+			want:  outcome{switchOn: true, delay: delay},
+		},
+		{
+			name:     "a disabled fault registration overrides the delay rule",
+			rules:    []failpoint.Rule{alwaysDelay},
+			register: true,
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			s.Synctest(func(s *rulesSuite) {
+				registry := s.newRulesRegistry(1, tc.rules...)
+				if tc.register {
+					registry.Set(failpoint.New(errorRuleKey), tenant.Matches("acme"))
+				}
+				scope := failpoint.Scope{tenant.Is("acme")}
+				switchOn := testSwitch.Trip(registry, scope...)
+				start := time.Now()
+				s.NoError(errorRuleKey.Fail(s.Context(), registry, scope...))
+				s.Equal(tc.want, outcome{switchOn: switchOn, delay: time.Since(start)})
+				start = time.Now()
+				s.NoError(exactOnlyFault.Fail(s.Context(), registry, scope...))
+				s.NoError(failpoint.FaultKey{}.Fail(s.Context(), registry, scope...))
+				s.Zero(time.Since(start))
+			})
+		})
+	}
 }

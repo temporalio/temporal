@@ -12,7 +12,9 @@ import (
 	"go.uber.org/fx/fxtest"
 )
 
-var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
+var (
+	testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
+)
 
 func rulesValue(seed any, key string, fireProbability any) map[string]any {
 	if fireProbability == nil {
