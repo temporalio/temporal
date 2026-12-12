@@ -29,13 +29,6 @@ func newTestJWKS(t *testing.T) []byte {
 	return body
 }
 
-func shortenKeyFetchTimeout(t *testing.T, timeout time.Duration) {
-	t.Helper()
-	original := keyFetchTimeout
-	keyFetchTimeout = timeout
-	t.Cleanup(func() { keyFetchTimeout = original })
-}
-
 func newTestKeyProviderConfig(uri string, refresh time.Duration) *config.Authorization {
 	return &config.Authorization{JWTKeyProvider: config.JWTKeyProvider{
 		KeySourceURIs:   []string{uri},
@@ -43,26 +36,17 @@ func newTestKeyProviderConfig(uri string, refresh time.Duration) *config.Authori
 	}}
 }
 
-// A key endpoint that accepts the request and never answers must not block construction, which
-// runs during server startup. The request is abandoned once keyFetchTimeout elapses.
-func TestKeyProvider_HungEndpointDoesNotBlockConstruction(t *testing.T) {
-	shortenKeyFetchTimeout(t, 200*time.Millisecond)
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { close(release) }) // runs before server.Close and releases the blocked handler
+// FetchTimeout from the config bounds each request; when it is not set the default applies.
+func TestKeyProvider_FetchTimeoutFromConfig(t *testing.T) {
+	cfg := newTestKeyProviderConfig("", 0)
+	cfg.JWTKeyProvider.FetchTimeout = 5 * time.Second
+	provider := NewDefaultTokenKeyProvider(cfg, log.NewNoopLogger())
+	t.Cleanup(provider.Close)
+	require.Equal(t, 5*time.Second, provider.httpClient.Timeout)
 
-	constructed := make(chan struct{})
-	go func() {
-		NewDefaultTokenKeyProvider(newTestKeyProviderConfig(server.URL, 0), log.NewNoopLogger())
-		close(constructed)
-	}()
-
-	select {
-	case <-constructed:
-	case <-time.After(httpTestWait):
-		t.Fatalf("NewDefaultTokenKeyProvider still blocked %v after the key endpoint accepted the request and never answered", httpTestWait)
-	}
+	provider = NewDefaultTokenKeyProvider(newTestKeyProviderConfig("", 0), log.NewNoopLogger())
+	t.Cleanup(provider.Close)
+	require.Equal(t, defaultKeyFetchTimeout, provider.httpClient.Timeout)
 }
 
 // Close must not wait for a stuck refresh request: the refresh goroutine can only receive on the

@@ -670,6 +670,8 @@ type (
 	JWTKeyProvider struct {
 		KeySourceURIs   []string      `yaml:"keySourceURIs"`
 		RefreshInterval time.Duration `yaml:"refreshInterval"`
+		// FetchTimeout bounds each request for a key set. Defaults to 30s when not set.
+		FetchTimeout time.Duration `yaml:"fetchTimeout"`
 	}
 	// @@@SNIPEND
 )

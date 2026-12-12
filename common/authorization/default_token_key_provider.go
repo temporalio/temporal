@@ -22,10 +22,10 @@ import (
 	"go.temporal.io/server/common/log/tag"
 )
 
-// keyFetchTimeout bounds a single request for a key set. Without it, an endpoint that accepts the
-// connection and never answers blocks server startup and the periodic refresh indefinitely.
-// It is a variable so that tests can shorten it.
-var keyFetchTimeout = 10 * time.Second
+// defaultKeyFetchTimeout is used when JWTKeyProvider.FetchTimeout is not set. It bounds each key
+// set request, covering the connection, any redirects and reading the response body, so an
+// endpoint that accepts the connection and never answers cannot block startup or a key refresh.
+const defaultKeyFetchTimeout = 30 * time.Second
 
 // Default token key provider
 type defaultTokenKeyProvider struct {
@@ -44,11 +44,6 @@ type defaultTokenKeyProvider struct {
 
 var _ TokenKeyProvider = (*defaultTokenKeyProvider)(nil)
 
-// jwksHTTPClient bounds each JWKS fetch at 30s, covering the connection, any redirects and
-// reading the response body, so an unresponsive endpoint cannot block startup or a key refresh.
-// It is a var so tests can shorten the timeout.
-var jwksHTTPClient = &http.Client{Timeout: 30 * time.Second}
-
 func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *defaultTokenKeyProvider {
 	provider := defaultTokenKeyProvider{config: cfg.JWTKeyProvider, logger: logger}
 	provider.initialize()
@@ -58,7 +53,11 @@ func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *d
 func (a *defaultTokenKeyProvider) initialize() {
 	a.rsaKeys = make(map[string]*rsa.PublicKey)
 	a.ecKeys = make(map[string]*ecdsa.PublicKey)
-	a.httpClient = &http.Client{Timeout: keyFetchTimeout}
+	fetchTimeout := a.config.FetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultKeyFetchTimeout
+	}
+	a.httpClient = &http.Client{Timeout: fetchTimeout}
 	a.fetchContext, a.cancelFetch = context.WithCancel(context.Background())
 	if a.config.HasSourceURIsConfigured() {
 		err := a.updateKeys()
