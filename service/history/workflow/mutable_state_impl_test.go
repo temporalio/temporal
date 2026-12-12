@@ -9444,7 +9444,7 @@ func (s *mutableStateSuite) TestCloseTransactionPersistsChasmSignalEventID() {
 	ctx := chasm.NewMutableContext(s.T().Context(), tree)
 	wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(ms))
 	s.NoError(tree.SetRootComponent(wf))
-	s.NoError(wf.AddIncomingSignalEvent(ctx, requestID, common.BufferedEventID))
+	s.True(wf.AddIncomingSignalEvent(ctx, requestID, common.BufferedEventID))
 
 	mutation, workflowEvents, err := ms.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
 	s.NoError(err)
