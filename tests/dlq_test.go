@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -40,6 +41,7 @@ import (
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -92,16 +94,16 @@ func (s *DLQSuite) startTestEnv(failDoomedWorkflows bool, opts ...testcore.TestO
 
 	if failDoomedWorkflows {
 		// Return a terminal error that will cause workflow task to be added to the DLQ.
-		opts = append(opts, testcore.InjectPersistenceFault(
-			func(target config.FaultInjectionTarget) error {
-				request, ok := target.Request.(*persistence.GetWorkflowExecutionRequest)
-				if !ok || !strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load()) {
-					return nil
-				}
-				return serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error"))
+		opts = append(opts, testcore.WithFailpoint(
+			faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(),
+			func(fp *failpoint.Failpoint[error]) {
+				fp.CallWith(func(_ context.Context, request *persistence.GetWorkflowExecutionRequest) error {
+					if request == nil || !strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load()) {
+						return nil
+					}
+					return serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error"))
+				})
 			},
-			testcore.WithStore(config.ExecutionStoreName),
-			testcore.WithMethod("GetWorkflowExecution"),
 		))
 	}
 	w.TestEnv = testcore.NewEnv(s.T(), opts...)
@@ -444,43 +446,43 @@ func (s *DLQSuite) TestDLQErrorRules() {
 	var mu sync.Mutex
 	failures := map[string]map[taskExecutorKind]int{}
 	transferPassed := map[string]bool{}
-	faultOpt := testcore.InjectPersistenceFault(
-		func(target config.FaultInjectionTarget) error {
-			request, ok := target.Request.(*persistence.GetWorkflowExecutionRequest)
-			if !ok {
-				return nil
-			}
-			id := request.WorkflowID
-			kind := callingTaskExecutor()
-			mu.Lock()
-			defer mu.Unlock()
-			if failures[id] == nil {
-				failures[id] = map[taskExecutorKind]int{}
-			}
-			var injected error
-			switch {
-			case strings.HasPrefix(id, targetPrefix):
-				injected = busyErr
-			case strings.HasPrefix(id, fewerPrefix) && kind != otherCaller && failures[id][kind] < underAttempts:
-				injected = busyErr
-			case strings.HasPrefix(id, otherErrPrefix) && mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
-				injected = otherErr
-			case (strings.HasPrefix(id, otherNSPrefix) || strings.HasPrefix(id, beforeRulePrefix) || strings.HasPrefix(id, afterRulePrefix)) &&
-				mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
-				injected = busyErr
-			default:
-			}
-			if injected == nil {
-				if kind == transferExecutor {
-					transferPassed[id] = true
+	faultOpt := testcore.WithFailpoint(
+		faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(),
+		func(fp *failpoint.Failpoint[error]) {
+			fp.CallWith(func(_ context.Context, request *persistence.GetWorkflowExecutionRequest) error {
+				if request == nil {
+					return nil
 				}
-				return nil
-			}
-			failures[id][kind]++
-			return injected
+				id := request.WorkflowID
+				kind := callingTaskExecutor()
+				mu.Lock()
+				defer mu.Unlock()
+				if failures[id] == nil {
+					failures[id] = map[taskExecutorKind]int{}
+				}
+				var injected error
+				switch {
+				case strings.HasPrefix(id, targetPrefix):
+					injected = busyErr
+				case strings.HasPrefix(id, fewerPrefix) && kind != otherCaller && failures[id][kind] < underAttempts:
+					injected = busyErr
+				case strings.HasPrefix(id, otherErrPrefix) && mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
+					injected = otherErr
+				case (strings.HasPrefix(id, otherNSPrefix) || strings.HasPrefix(id, beforeRulePrefix) || strings.HasPrefix(id, afterRulePrefix)) &&
+					mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
+					injected = busyErr
+				default:
+				}
+				if injected == nil {
+					if kind == transferExecutor {
+						transferPassed[id] = true
+					}
+					return nil
+				}
+				failures[id][kind]++
+				return injected
+			})
 		},
-		testcore.WithStore(config.ExecutionStoreName),
-		testcore.WithMethod("GetWorkflowExecution"),
 	)
 	env := s.newTestEnv(
 		faultOpt,
