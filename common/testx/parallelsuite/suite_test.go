@@ -713,6 +713,51 @@ func (s *goSuite) TestBlockingHelpersWakeOnFatalFailure() {
 	}
 }
 
+func (s *goSuite) TestDoneClosesOnFatalFailure() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+
+		start := time.Now()
+		s.Go(func(s *goSuite) {
+			<-time.After(time.Second)
+			s.FailNow("worker failed")
+		})
+		select {
+		case <-s.Done():
+		case <-time.After(time.Minute):
+			s.FailNow("Done did not close when the worker failed")
+		}
+
+		s.Equal(time.Second, time.Since(start))
+	})
+}
+
+func (s *goSuite) TestDoneStaysOpenWhenTheBodyReturns() {
+	var sawDone, finished atomic.Bool
+	s.Synctest(func(s *goSuite) {
+		s.Go(func(s *goSuite) {
+			select {
+			case <-s.Done():
+				sawDone.Store(true)
+			case <-time.After(time.Second):
+			}
+			finished.Store(true)
+		})
+	})
+	s.True(finished.Load())
+	s.False(sawDone.Load())
+}
+
+func (s *goSuite) TestDoneWithoutGoIsTheTestContext() {
+	select {
+	case <-s.Done():
+		s.FailNow("Done closed while the test is running")
+	default:
+	}
+	s.Equal(s.Context().Done(), s.Done())
+}
+
 type goTopLevelSuite struct{ Suite[*goTopLevelSuite] }
 
 func TestGoJoinsTopLevel(t *testing.T) {
