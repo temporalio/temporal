@@ -30,8 +30,12 @@ func (s *failpointSuite) TestChaosRules() {
 	env := testcore.NewEnv(s.T(),
 		testcore.WithDedicatedCluster(),
 		testcore.WithDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Seed:  new(uint64(42)),
-			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), ActivationProbability: new(1.0), Probability: new(1.0)}},
+			Seed: new(uint64(42)),
+			Rules: []failpoint.RuleSpec{{
+				Key:                   matching.SkipSyncMatch.Name(),
+				ActivationProbability: new(1.0),
+				FireProbability:       new(1.0),
+			}},
 		}),
 	)
 	registry := testcore.FailpointRegistry(env.GetTestCluster())
@@ -45,14 +49,24 @@ func (s *failpointSuite) TestChaosRules() {
 
 	s.RunSequential("a rule that never fires replaces it", func(s *failpointSuite) {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), Scope: ruleScope, ActivationProbability: new(1.0), Probability: new(0.0)}},
+			Rules: []failpoint.RuleSpec{{
+				Key:                   matching.SkipSyncMatch.Name(),
+				Scope:                 ruleScope,
+				ActivationProbability: new(1.0),
+				FireProbability:       new(0.0),
+			}},
 		})
 		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 
 	s.RunSequential("a rule for a key pattern fires only in the test namespace", func(s *failpointSuite) {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{Key: "matching.*", Scope: ruleScope, ActivationProbability: new(1.0), Probability: new(1.0)}},
+			Rules: []failpoint.RuleSpec{{
+				Key:                   "matching.*",
+				Scope:                 ruleScope,
+				ActivationProbability: new(1.0),
+				FireProbability:       new(1.0),
+			}},
 		})
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))

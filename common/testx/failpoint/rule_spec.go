@@ -22,64 +22,73 @@ type RuleSetSpec struct {
 func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
-		matcher, err := rs.matcher(dimensions)
+		rule, err := rs.resolve(dimensions)
 		if err != nil {
 			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		probability, err := requiredProbability("probability", rs.Probability)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		rules[i] = Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}
+		rules[i] = rule
 	}
-	// A throwaway registry validates the rules as a real one will.
+	// The rules are validated as Registry.SetRules will validate them.
 	set := RuleSet{Seed: fallbackSeed, Rules: rules}
 	if s.Seed != nil {
 		set.Seed = *s.Seed
 	}
-	if err := NewRegistry().SetRules(set); err != nil {
+	if err := set.validate(); err != nil {
 		return RuleSet{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	return set, nil
 }
 
-// RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
-// never fires, so Resolve returns an error for a rule that leaves one out instead of reading it as 0.
+// RuleSpec is Rule as data. Both activationProbability and fireProbability are required: an
+// omitted field in a Rule is 0, which never fires, so Resolve returns an error for a rule that
+// leaves one out instead of reading it as 0.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
 	Key string `json:"key"`
 	// Scope limits the rule to executions that report these dimension values (dimension name ->
-	// value). Empty: every execution. For now it has at most one entry, since a Matcher selects on one
-	// dimension. A value must not be empty.
+	// value). An empty scope matches every execution. Values must be nonempty.
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
-	Probability           *float64          `json:"probability"`
+	FireProbability       *float64          `json:"fireProbability"`
+}
+
+func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
+	matcher, err := rs.matcher(dimensions)
+	if err != nil {
+		return Rule{}, err
+	}
+	activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
+	if err != nil {
+		return Rule{}, err
+	}
+	fireProbability, err := requiredProbability("fireProbability", rs.FireProbability)
+	if err != nil {
+		return Rule{}, err
+	}
+	return Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Faults: []Fault{{Probability: fireProbability}}}, nil
 }
 
 func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
-	switch len(rs.Scope) {
-	case 0:
-		return AnyScope, nil
-	case 1:
-	default:
-		return Matcher{}, fmt.Errorf("scope has %d entries, at most one is supported", len(rs.Scope))
-	}
-	for name, value := range rs.Scope {
+	var matcher Matcher
+	// Sort the names so the first validation error is deterministic.
+	for _, name := range slices.Sorted(maps.Keys(rs.Scope)) {
 		dimension, ok := dimensions[name]
 		if !ok {
 			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
 				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
 		}
+		if dimension == (Dimension{}) {
+			return Matcher{}, fmt.Errorf("scope dimension %q maps to the zero dimension", name)
+		}
+		value := rs.Scope[name]
 		if value == "" {
 			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
 		}
-		return dimension.Matches(value), nil
+		if !matcher.addCondition(dimension.Is(value)) {
+			return Matcher{}, fmt.Errorf("scope dimension %q repeats the dimension of another entry", name)
+		}
 	}
-	return Matcher{}, nil
+	return matcher, nil
 }
 
 // DecodeRules decodes raw, such as a value read from YAML, to a RuleSetSpec. Names are
@@ -108,7 +117,7 @@ func DecodeRules(raw any) (_ RuleSetSpec, err error) {
 		return *v, nil
 	default:
 	}
-	data, err := json.Marshal(raw)
+	data, err := json.Marshal(raw, json.Deterministic(true))
 	if err != nil {
 		return RuleSetSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}

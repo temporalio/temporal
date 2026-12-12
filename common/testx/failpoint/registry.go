@@ -47,7 +47,7 @@ func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
 		return none
 	}
 	for _, reg := range (*snapshot)[key.registryKey()] {
-		if reg.matcher != matcher {
+		if !reg.matcher.Equal(matcher) {
 			continue
 		}
 		if fp, ok := reg.handle.(F); ok {
@@ -103,7 +103,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 		current = *snapshot
 	}
 	regs := current[key]
-	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher == matcher })
+	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }
@@ -143,7 +143,7 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 	}
 	regs := (*snapshot)[key]
 	for i, reg := range regs {
-		if reg.matcher != matcher || (expected != nil && reg != expected) {
+		if !reg.matcher.Equal(matcher) || (expected != nil && reg != expected) {
 			continue
 		}
 		next := maps.Clone(*snapshot)
@@ -207,17 +207,12 @@ func (r *Registry) ClearRules(set RuleSet) bool {
 	return true
 }
 
-// fireRule reports whether the first rule that matches the key name and the scope fires.
-func (r *Registry) fireRule(name string, scope Scope) bool {
+// fireRule reports whether the first rule that matches the key and the scope fires.
+func (r *Registry) fireRule(key registryKey, scope Scope) bool {
 	list := r.rules.Load()
 	// A zero Switch has no name, which a pattern would otherwise match.
-	if list == nil || name == "" {
+	if list == nil || key.name == "" {
 		return false
 	}
-	for _, c := range list.candidates(keyName(name)) {
-		if c.rule.Scope.matches(scope) {
-			return c.fire(list.seed, scope)
-		}
-	}
-	return false
+	return list.decide(key, scope)
 }

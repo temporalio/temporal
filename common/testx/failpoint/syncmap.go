@@ -14,6 +14,10 @@ func (s *syncMap[K, V]) load(key K) (V, bool) {
 	return typed, ok && isV
 }
 
+func (s *syncMap[K, V]) store(key K, value V) {
+	s.m.Store(key, value)
+}
+
 func (s *syncMap[K, V]) loadOrStore(key K, value V) (V, bool) {
 	v, loaded := s.m.LoadOrStore(key, value)
 	typed, isV := v.(V)

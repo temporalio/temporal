@@ -75,17 +75,37 @@ func (s *injectSuite) TestInject() {
 		s.False(rec.failed)
 	})
 
-	s.Run("Scoped limits the failpoint to the scope", func(s *injectSuite) {
-		registry := failpoint.NewRegistry()
-		rec := &recordingTB{TB: s.T()}
-		matcher := tenant.Matches("acme")
-		failpointtest.Inject(rec, registry, injectKey, failpointtest.Scoped(matcher)).On()
-		s.True(injectKey.Trip(registry, tenant.Is("acme")))
-		s.False(injectKey.Trip(registry, tenant.Is("globex")))
+	s.Run("Scoped options", func(s *injectSuite) {
+		region := failpoint.NewDimension("region")
+		byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
+		opts := []failpointtest.Option{failpointtest.Scoped(byTenant), failpointtest.Scoped(byRegion)}
+		acme := tenant.Is("acme")
+		europe := region.Is("eu")
+		for _, tc := range []struct {
+			name    string
+			options []failpointtest.Option
+			matcher failpoint.Matcher
+			match   failpoint.Scope
+			misses  []failpoint.Scope
+		}{
+			{"one Scoped option", opts[:1], byTenant, failpoint.Scope{acme}, []failpoint.Scope{{tenant.Is("globex")}}},
+			{"two Scoped options", opts, byRegion.And(byTenant), failpoint.Scope{acme, europe}, []failpoint.Scope{{acme}, {europe}}},
+		} {
+			s.Run(tc.name, func(s *injectSuite) {
+				registry := failpoint.NewRegistry()
+				rec := &recordingTB{TB: s.T()}
+				fp := failpointtest.Inject(rec, registry, injectKey, tc.options...).On()
+				s.Same(fp, registry.Get(injectKey, tc.matcher))
+				s.True(injectKey.Trip(registry, tc.match...))
+				for _, scope := range tc.misses {
+					s.False(injectKey.Trip(registry, scope...))
+				}
 
-		rec.finish()
-		s.Nil(registry.Get(injectKey, matcher))
-		s.False(rec.failed)
+				rec.finish()
+				s.Nil(registry.Get(injectKey, tc.matcher))
+				s.False(rec.failed)
+			})
+		}
 	})
 
 	s.Run("fails the test if the failpoint never fired", func(s *injectSuite) {
