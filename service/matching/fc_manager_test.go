@@ -7,13 +7,52 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestParentPollForwarderBypassesFlowControl(t *testing.T) {
+	t.Parallel()
+	testPollForwarderBypassesFlowControl(t, parentPollForwarder)
+}
+
+func TestPriorityBacklogPollForwarderBypassesFlowControl(t *testing.T) {
+	t.Parallel()
+	testPollForwarderBypassesFlowControl(t, priorityBacklogPollForwarder)
+}
+
+func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) {
+	t.Helper()
+	dc := dynamicconfig.NewNoopCollection()
+	taskQueue := tqid.UnsafeTaskQueueFamily("ns", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), "namespace")
+	ts := clock.NewEventTimeSource()
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc))
+	t.Cleanup(readiness.Stop)
+
+	// Pause local dispatch.
+	rateLimit := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(0, 0)}
+	manager := newFCManager(taskQueue.RootPartition(), rateLimit, readiness)
+	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
+	t.Cleanup(data.Stop)
+
+	task := newPollForwarderTask(pollForwarderPriority, kind)
+	require.NoError(t, data.EnqueueTaskNoWait(task))
+	require.Empty(t, task.Limiters())
+
+	// The forwarder takes the poll without a local token.
+	poller := &waitingPoller{startTime: ts.Now(), forwardCtx: t.Context()}
+	require.Nil(t, data.MatchPollerImmediately(poller))
+	require.NotNil(t, task.matchResult)
+	require.Same(t, poller, task.matchResult.poller)
+	require.Nil(t, task.fcTx)
+}
 
 func TestFCManagerInitialGrants(t *testing.T) {
 	t.Parallel()
@@ -92,6 +131,34 @@ func newGrantTestFCManager(t *testing.T, rateLimit *rateLimitManager, timeSource
 	readiness := fc.NewReadiness(timeSource, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(readiness.Stop)
 	return newFCManager(partition, rateLimit, readiness)
+}
+
+func TestEagerDispatchConsumesRateTokenForRegularDispatch(t *testing.T) {
+	t.Parallel()
+	manager, task := newTaskWithSharedDispatchRate(t)
+
+	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1))
+	require.ErrorIs(t, manager.TaskReady(task, nil), fc.ErrLocalLimiterBlocked)
+}
+
+func TestRegularDispatchConsumesRateTokenForEagerDispatch(t *testing.T) {
+	t.Parallel()
+	manager, task := newTaskWithSharedDispatchRate(t)
+
+	require.NoError(t, manager.TaskReady(task, nil))
+	task.fcTx.Close()
+	require.Zero(t, manager.grantEagerTokens(nil, 1))
+}
+
+func newTaskWithSharedDispatchRate(t *testing.T) (*fcManager, *internalTask) {
+	t.Helper()
+	rateLimit := &rateLimitManager{
+		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
+	}
+	manager := newGrantTestFCManager(t, rateLimit, clock.NewEventTimeSource().Update(time.Now()))
+	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
+	require.NoError(t, task.updateLimitersFromConfig(manager))
+	return manager, task
 }
 
 func TestEagerDispatchFairnessGrantPreservesOtherKeysCapacity(t *testing.T) {

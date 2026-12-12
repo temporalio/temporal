@@ -71,6 +71,7 @@ import (
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/testx/failpoint"
@@ -245,6 +246,9 @@ type (
 		// Rate limiter to limit the task dispatch
 		rateLimiter TaskDispatchRateLimiter
 
+		// Flow control readiness client
+		fcReadiness *fc.Readiness
+
 		taskHookFactories []hooks.TaskHookFactory
 	}
 )
@@ -339,6 +343,7 @@ func NewEngine(
 	taskHookFactories []hooks.TaskHookFactory,
 	partitionScalerFactory PartitionScalerFactory,
 	eventLogger otellog.Logger,
+	fcReadiness *fc.Readiness,
 ) Engine {
 	scopedMetricsHandler := metricsHandler.WithTags(metrics.OperationTag(metrics.MatchingEngineScope))
 	e := &matchingEngineImpl{
@@ -386,6 +391,7 @@ func NewEngine(
 		rateLimiter:               rateLimiter,
 		taskHookFactories:         taskHookFactories,
 		partitionScalerFactory:    partitionScalerFactory,
+		fcReadiness:               fcReadiness,
 	}
 	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,

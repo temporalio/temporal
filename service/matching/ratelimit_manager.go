@@ -49,6 +49,8 @@ type (
 		perKeyReady     cache.Cache
 		perKeyOverrides fairnessWeightOverrides // TODO(fairness): get this from config
 		cancels         []func()
+		// Set before Start. Called outside mu when effective limiter parameters change.
+		onRateLimitChanged func()
 
 		// Flow control tasks can retain this snapshot after the rate configuration changes.
 		// TODO(fc): Store only the immutable snapshot once PR X removes the legacy matcher callers.
@@ -99,24 +101,33 @@ func (r *rateLimitManager) Start() {
 
 func (r *rateLimitManager) setAdminNsRate(rps float64) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.adminNsRate = rps
-	r.computeAndApplyRateLimitLocked()
+	changed := r.computeAndApplyRateLimitLocked()
+	r.mu.Unlock()
+	if changed && r.onRateLimitChanged != nil {
+		r.onRateLimitChanged()
+	}
 }
 
 func (r *rateLimitManager) setAdminTqRate(rps float64) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.adminTqRate = rps
-	r.computeAndApplyRateLimitLocked()
+	changed := r.computeAndApplyRateLimitLocked()
+	r.mu.Unlock()
+	if changed && r.onRateLimitChanged != nil {
+		r.onRateLimitChanged()
+	}
 }
 
 func (r *rateLimitManager) setNumReadPartitions(val int) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	// Defaulting to 1 partition if misconfigured
 	r.numReadPartitions = max(val, 1)
-	r.computeAndApplyRateLimitLocked()
+	changed := r.computeAndApplyRateLimitLocked()
+	r.mu.Unlock()
+	if changed && r.onRateLimitChanged != nil {
+		r.onRateLimitChanged()
+	}
 }
 
 // Computes the effectiveRPS and its source by evaluating all possible rate limit configurations.
@@ -154,7 +165,8 @@ func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
 	}
 }
 
-func (r *rateLimitManager) computeAndApplyRateLimitLocked() {
+func (r *rateLimitManager) computeAndApplyRateLimitLocked() bool {
+	oldQueueLimit, oldKeyLimit := r.wholeQueueLimit, r.perKeyLimit
 	oldRPS := r.effectiveRPS
 	r.computeEffectiveRPSAndSourceLocked()
 	newRPS := r.effectiveRPS
@@ -164,6 +176,7 @@ func (r *rateLimitManager) computeAndApplyRateLimitLocked() {
 	}
 	// Internally, checks if the per-key rate limit has changed and updates it accordingly.
 	r.updatePerKeySimpleRateLimitWithBurstLocked(defaultBurstDuration)
+	return oldQueueLimit != r.wholeQueueLimit || oldKeyLimit != r.perKeyLimit
 }
 
 // Lazy injection of poll metadata.
@@ -171,7 +184,6 @@ func (r *rateLimitManager) computeAndApplyRateLimitLocked() {
 // This allows the rate limit manager to adjust its rate limits based on any updates right before polling happens.
 func (r *rateLimitManager) InjectWorkerRPS(meta *pollMetadata) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	var rps *float64
 	if meta != nil && meta.taskQueueMetadata != nil {
 		if workerRPS := meta.taskQueueMetadata.GetMaxTasksPerSecond(); workerRPS != nil {
@@ -180,7 +192,11 @@ func (r *rateLimitManager) InjectWorkerRPS(meta *pollMetadata) {
 		}
 	}
 	r.workerRPS = rps
-	r.computeAndApplyRateLimitLocked()
+	changed := r.computeAndApplyRateLimitLocked()
+	r.mu.Unlock()
+	if changed && r.onRateLimitChanged != nil {
+		r.onRateLimitChanged()
+	}
 }
 
 // Return the effective RPS and its source together.
@@ -216,6 +232,8 @@ func (r *rateLimitManager) GetPerKeyLimit(pri *commonpb.Priority) simplelimiter.
 
 // Updates the API-configured RPS based on the latest user data
 // and applies the new rate limit if the effective RPS has changed.
+// This does not invoke onRateLimitChanged: the partition manager already notifies
+// queues of user-data changes, including changes unrelated to rate limits.
 func (r *rateLimitManager) UserDataChanged() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
