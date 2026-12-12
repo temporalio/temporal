@@ -10,7 +10,10 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
-// checkSuiteChannels reports bare channel operations in files with a suite test.
+// checkSuiteChannels reports bare channel operations in suite-owned scopes in files
+// with a suite test. A suite receiver or parameter establishes the scope. Each
+// enclosing literal must be a direct suite callback or be invoked immediately
+// or by defer.
 //
 //	value := <-ch            // reported
 //	value := s.Rcv(ch)       // expected
@@ -36,19 +39,23 @@ func checkSuiteChannels(pass *analysis.Pass) {
 					return true
 				}
 				channel, arrow, method = node.X, node.OpPos, "Rcv"
-				message = "use s.Rcv(ch) instead of a bare channel receive (await.Rcv(t, ch) outside a suite)"
+				message = "use s.Rcv(ch) instead of a bare channel receive"
 			case *ast.SendStmt:
 				channel, value, arrow, method = node.Chan, node.Value, node.Arrow, "Snd"
-				message = "use s.Snd(ch, v) instead of a bare channel send (await.Snd(t, ch, v) outside a suite)"
+				message = "use s.Snd(ch, v) instead of a bare channel send"
 			default:
 				return true
 			}
 			if selectCommunication(node, stack) {
 				return true
 			}
+			binding, owned := suiteChannelScope(pass, stack)
+			if !owned {
+				return true
+			}
 
 			diagnostic := analysis.Diagnostic{Pos: node.Pos(), End: node.End(), Message: message}
-			scope := channelFixScope(pass, file, stack, node.Pos())
+			scope := channelFixScope(pass, file, binding, node.Pos())
 			fixable := pass.ReadFile != nil && scope != nil &&
 				suiteChannelCallCompiles(pass, scope, node.Pos(), method, channel, value)
 			if fixable && source == nil {
@@ -133,37 +140,96 @@ func selectCommunication(operation ast.Node, stack []ast.Node) bool {
 	return false
 }
 
+// suiteChannelScope walks outward across each function boundary to check ownership.
+// It also returns the binding for a fix, if the active suite is named s.
+func suiteChannelScope(pass *analysis.Pass, stack []ast.Node) (types.Object, bool) {
+	var binding types.Object
+	var hasCallbackSuite bool
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch fn := stack[i].(type) {
+		case *ast.FuncLit:
+			parent := i - 1
+			for {
+				if _, paren := stack[parent].(*ast.ParenExpr); !paren {
+					break
+				}
+				parent--
+			}
+			call, ok := stack[parent].(*ast.CallExpr)
+			if !ok {
+				return nil, false
+			}
+			// A plain go statement runs the literal's body in a goroutine and evaluates its
+			// arguments in the calling goroutine.
+			if parent > 0 {
+				if _, async := stack[parent-1].(*ast.GoStmt); async {
+					return nil, false
+				}
+			}
+			usesOwnSuite, owned := suiteChannelCallback(pass, call, fn)
+			if !owned {
+				return nil, false
+			}
+			if !hasCallbackSuite && (usesOwnSuite || binding == nil) {
+				binding = suiteBinding(pass, fn.Type.Params)
+				hasCallbackSuite = usesOwnSuite
+			}
+		case *ast.FuncDecl:
+			if !hasCallbackSuite && binding == nil {
+				binding = suiteBinding(pass, fn.Recv)
+				if binding == nil {
+					binding = suiteBinding(pass, fn.Type.Params)
+				}
+			}
+			if fn.Recv != nil && suiteExpression(pass, fn.Recv.List[0].Type) {
+				return binding, true
+			}
+			for _, param := range fn.Type.Params.List {
+				if suiteExpression(pass, param.Type) {
+					return binding, true
+				}
+			}
+			return nil, false
+		default:
+		}
+	}
+	return nil, false
+}
+
+func suiteChannelCallback(pass *analysis.Pass, call *ast.CallExpr, literal *ast.FuncLit) (usesOwnSuite, owned bool) {
+	if ast.Unparen(call.Fun) == literal {
+		return false, true
+	}
+	selector, _ := selectedFunction(pass, call)
+	selection := pass.TypesInfo.Selections[selector]
+	if selection == nil || selection.Kind() != types.MethodVal {
+		return false, false
+	}
+	var index int
+	switch selector.Sel.Name {
+	case "Run", "RunSequential":
+		index = 1
+	case "Synctest", "Await", "Go", "AwaitTrue":
+	default:
+		return false, false
+	}
+	owned = index < len(call.Args) && ast.Unparen(call.Args[index]) == literal && suiteMethod(selection)
+	return selector.Sel.Name != "AwaitTrue", owned
+}
+
 // channelFixScope returns the scope if s is a visible suite parameter or receiver.
-// A plain go statement runs the literal's body in a goroutine and evaluates its
-// arguments in the calling goroutine.
-func channelFixScope(pass *analysis.Pass, file *ast.File, stack []ast.Node, pos token.Pos) *types.Scope {
+func channelFixScope(pass *analysis.Pass, file *ast.File, binding types.Object, pos token.Pos) *types.Scope {
+	if binding == nil {
+		return nil
+	}
 	scope := pass.TypesInfo.Scopes[file].Innermost(pos)
 	if scope == nil {
 		return nil
 	}
-	_, visible := scope.LookupParent("s", pos)
-	if visible == nil {
+	if _, visible := scope.LookupParent("s", pos); visible != binding {
 		return nil
 	}
-	found := false
-	for _, node := range stack {
-		switch node := node.(type) {
-		case *ast.FuncDecl:
-			found = found || suiteBinding(pass, node.Recv) == visible || suiteBinding(pass, node.Type.Params) == visible
-		case *ast.FuncLit:
-			found = found || suiteBinding(pass, node.Type.Params) == visible
-		case *ast.GoStmt:
-			if literal, ok := ast.Unparen(node.Call.Fun).(*ast.FuncLit); ok &&
-				literal.Body.Pos() <= pos && pos < literal.Body.End() {
-				return nil
-			}
-		default:
-		}
-	}
-	if found {
-		return scope
-	}
-	return nil
+	return scope
 }
 
 // suiteChannelCallCompiles checks inference for the proposed generic method call.

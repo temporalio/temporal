@@ -22,9 +22,10 @@
 //
 //	func TestThing(t *testing.T) { parallelsuite.Run(t, &thingSuite{}) }
 //
-// Channel operations (check_suite_channels.go): in files with a suite test, use
-// the suite's context-aware channel helpers. Outside a suite, use await.Rcv and
-// await.Snd with the test handle.
+// The channel check (check_suite_channels.go) applies in files with a suite test.
+// Use the suite's context-aware channel helpers in functions with a suite receiver
+// or parameter. This includes direct suite callbacks and immediately invoked or
+// deferred literals within those functions. A Go callback uses its own suite parameter.
 //
 //	value := <-ch    // reported: use s.Rcv(ch)
 //	ch <- value      // reported: use s.Snd(ch, value)
