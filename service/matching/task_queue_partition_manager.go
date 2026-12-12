@@ -211,7 +211,9 @@ func newTaskQueuePartitionManager(
 		defaultQueueFuture: future.NewFuture[physicalTaskQueueManager](),
 		taskHooks:          taskHooks,
 	}
-	pm.rateLimitManager.onRateLimitChanged = pm.notifyQueuesOfConfigChange
+	pm.rateLimitManager.onRateLimitChanged = func() {
+		pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+	}
 	pm.initCtx, pm.initCancel = context.WithCancel(context.Background())
 
 	if pm.partition.IsRoot() {
@@ -2631,12 +2633,10 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 
 func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
 	pm.rateLimitManager.UserDataChanged()
-	pm.notifyQueuesOfConfigChange()
+	pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.UserDataChanged)
 }
 
-// notifyQueuesOfConfigChange refreshes queued tasks after API, worker, or system limit changes.
-// The rate limit manager calls it after releasing its lock.
-func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange() {
+func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange(notify func(physicalTaskQueueManager)) {
 	// Do not use defaultQueue() because that treats
 	// not being ready as an error, which is expected during bringup here.
 	defaultQ, err := pm.defaultQueueFuture.GetIfReady()
@@ -2648,10 +2648,10 @@ func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange() {
 	// Notify all queues so they can re-evaluate their backlog.
 	pm.versionedQueuesLock.RLock()
 	for _, vq := range pm.versionedQueues {
-		go vq.UserDataChanged()
+		go notify(vq)
 	}
 	pm.versionedQueuesLock.RUnlock()
 
 	// Do this one in this goroutine.
-	defaultQ.UserDataChanged()
+	notify(defaultQ)
 }

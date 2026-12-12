@@ -437,15 +437,30 @@ func (d *matcherData) MatchPollerImmediately(poller *waitingPoller) *matchResult
 	return nil
 }
 
-func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalTask {
+// RefreshLimiters applies a whole-queue rate change to tasks already in the matcher.
+func (d *matcherData) RefreshLimiters() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
-	// This is called when userdata changes, which includes the whole-queue concurrency limit
-	// in task queue config. We should update limiters on all tasks that we have already.
-	d.tasks.ForEachTask(func(task *internalTask) bool {
-		return false
-	}, nil)
+	if d.stopped {
+		return
+	}
+
+	wholeQueueLimit := d.fcManager.rateLimitManager.GetWholeQueueLimit()
+	d.tasks.tree.Scan(func(task *internalTask) bool {
+		if !task.isPollForwarder() {
+			task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
+		}
+		return true
+	})
+	// Rebuild readiness registrations as matching rechecks the updated limiters.
+	d.fcManager.CancelAllCallbacks(d)
+	d.findAndWakeMatches()
+}
+
+func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalTask {
+	d.lock.Lock()
+	defer d.lock.Unlock()
 
 	reprocess := make([]*internalTask, 0, d.tasks.Len())
 	d.tasks.ForEachTask(

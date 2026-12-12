@@ -3421,9 +3421,12 @@ func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueueParti
 	return newFCManager(pm.partition, pm.rateLimitManager, readiness)
 }
 
-func (s *PartitionManagerTestSuite) TestWorkerRateChangeNotifiesQueue() {
+func (s *PartitionManagerTestSuite) TestWorkerRateChangeRefreshesLimiters() {
 	const rps = 20
-	pm, _ := s.newPartitionManagerExpectingRateChange(rps)
+	pm, _, queue := s.newPartitionManagerForRateChange()
+	queue.EXPECT().RefreshLimiters().Do(func() {
+		s.requireQueueRateLimit(pm.rateLimitManager, rps)
+	}).Times(1)
 
 	pm.rateLimitManager.InjectWorkerRPS(&pollMetadata{
 		taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rps)},
@@ -3432,7 +3435,10 @@ func (s *PartitionManagerTestSuite) TestWorkerRateChangeNotifiesQueue() {
 
 func (s *PartitionManagerTestSuite) TestAPIRateChangeNotifiesQueue() {
 	const rps = 20
-	pm, userData := s.newPartitionManagerExpectingRateChange(rps)
+	pm, userData, queue := s.newPartitionManagerForRateChange()
+	queue.EXPECT().UserDataChanged().Do(func() {
+		s.requireQueueRateLimit(pm.rateLimitManager, rps)
+	}).Times(1)
 
 	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
 		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
@@ -3444,7 +3450,7 @@ func (s *PartitionManagerTestSuite) TestAPIRateChangeNotifiesQueue() {
 	pm.userDataChanged(userData.data)
 }
 
-func (s *PartitionManagerTestSuite) newPartitionManagerExpectingRateChange(rps float64) (*taskQueuePartitionManagerImpl, *mockUserDataManager) {
+func (s *PartitionManagerTestSuite) newPartitionManagerForRateChange() (*taskQueuePartitionManagerImpl, *mockUserDataManager, *MockphysicalTaskQueueManager) {
 	fixture := s.partitionMgr
 	userData := fixture.userDataManager.(*mockUserDataManager)
 	pm, err := newTaskQueuePartitionManager(fixture.engine, fixture.ns, fixture.partition,
@@ -3455,11 +3461,13 @@ func (s *PartitionManagerTestSuite) newPartitionManagerExpectingRateChange(rps f
 	rate := pm.rateLimitManager
 	rate.Start()
 	s.T().Cleanup(rate.Stop)
-	want := simplelimiter.MakeParams(rps/float64(rate.GetNumReadPartitionsForTesting()), defaultBurstDuration)
 	queue := NewMockphysicalTaskQueueManager(s.controller)
-	queue.EXPECT().UserDataChanged().Do(func() {
-		s.Equal(want, *rate.GetWholeQueueLimit())
-	}).Times(1)
 	pm.defaultQueueFuture.Set(queue, nil)
-	return pm, userData
+	return pm, userData, queue
+}
+
+func (s *PartitionManagerTestSuite) requireQueueRateLimit(rate *rateLimitManager, rps float64) {
+	s.T().Helper()
+	want := simplelimiter.MakeParams(rps/float64(rate.GetNumReadPartitionsForTesting()), defaultBurstDuration)
+	s.Equal(want, *rate.GetWholeQueueLimit())
 }

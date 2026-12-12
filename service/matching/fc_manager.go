@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/server/service/matching/simplelimiter"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -109,18 +110,17 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
 	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
 	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).
-	limiters = m.updateLocalRateLimiter(limiters)
+	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
 	return limiters, nil
 }
 
-func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter) []fc.Limiter {
+func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
 	lim := fc.Limiter{
 		Type:   enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT,
 		Key:    m.localKey,
 		Source: fc.LimiterSourceConfig,
 	}
-	wholeQueueLimit := m.rateLimitManager.GetWholeQueueLimit()
 	if wholeQueueLimit == nil || !wholeQueueLimit.Limited() && !wholeQueueLimit.Never() {
 		// currently there is always some whole queue limit (after Start), so this is unreachable
 		return m.removeLimiter(lim, limiters)

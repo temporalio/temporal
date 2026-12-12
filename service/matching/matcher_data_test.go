@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/softassert"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
@@ -654,6 +655,29 @@ func (s *MatcherDataSuite) TestRateLimitCancelWakesBlockedMatch() {
 	case <-time.After(time.Second):
 		s.FailNow("recycling the token did not wake the blocked match")
 	}
+}
+
+func (s *MatcherDataSuite) TestRefreshLimitersUnblocksQueuedTask() {
+	rate := s.fcm.rateLimitManager
+	rate.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	rate.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	task := s.newBacklogTask(1, 0, nil)
+	s.Require().NoError(s.md.EnqueueTaskNoWait(task))
+	polled := make(chan *matchResult, 1)
+	ctx := s.T().Context()
+	go func() { polled <- s.pollContext(ctx, nil) }()
+	s.waitForPollers(1)
+
+	rate.SetEffectiveRPSAndSourceForTesting(1, enumspb.RATE_LIMIT_SOURCE_API)
+	rate.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.md.RefreshLimiters()
+	s.ts.Advance(time.Second)
+
+	result := await.Rcv(s.T(), polled)
+	s.Require().NoError(result.ctxErr)
+	s.Same(task, result.task)
+	result.task.fcTx.Close()
 }
 
 func (s *MatcherDataSuite) TestOrder() {

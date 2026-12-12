@@ -512,6 +512,10 @@ func (c *physicalTaskQueueManagerImpl) UserDataChanged() {
 	c.matcher.ReprocessAllTasks()
 }
 
+func (c *physicalTaskQueueManagerImpl) RefreshLimiters() {
+	c.matcher.data.RefreshLimiters()
+}
+
 // DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
 // if dispatched to local poller then nil and nil is returned.
 func (c *physicalTaskQueueManagerImpl) DispatchQueryTask(
