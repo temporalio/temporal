@@ -151,6 +151,8 @@ func callWatchingBackground[T any](
 		case err := <-background:
 			s.NoError(err, "background RPC failed")
 			background = nil
+		case <-s.Context().Done():
+			s.FailNow("timed out waiting for the call to return")
 		}
 	}
 }
