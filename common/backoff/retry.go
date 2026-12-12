@@ -2,6 +2,7 @@ package backoff
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"time"
@@ -78,7 +79,8 @@ func ThrottleRetryContext(
 			return err
 		}
 
-		if _, ok := err.(*serviceerror.ResourceExhausted); ok {
+		var exhausted *serviceerror.ResourceExhausted
+		if errors.As(err, &exhausted) {
 			next = max(next, t.NextBackOff(err))
 		}
 
@@ -139,7 +141,8 @@ func ThrottleRetryContextWithReturn[T any](
 			return zero, err
 		}
 
-		if _, ok := err.(*serviceerror.ResourceExhausted); ok {
+		var exhausted *serviceerror.ResourceExhausted
+		if errors.As(err, &exhausted) {
 			next = max(next, t.NextBackOff(err))
 		}
 

@@ -2,6 +2,7 @@ package backoff
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -296,4 +297,29 @@ func TestExponentialBackoffOverflow(t *testing.T) {
 		}, 100)
 		require.Equal(t, 100*time.Second, interval)
 	})
+}
+
+func (s *RetrySuite) TestWrappedResourceExhaustedRespectsDeadline() {
+	wrapped := fmt.Errorf("operation failed: %w", &serviceerror.ResourceExhausted{})
+	policy := NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	attempts := 0
+	err := ThrottleRetryContext(ctx, func(context.Context) error {
+		attempts++
+		return wrapped
+	}, policy, nil)
+	s.ErrorIs(err, wrapped)
+	s.Equal(1, attempts)
+
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	attempts = 0
+	result, err := ThrottleRetryContextWithReturn(ctx, func(context.Context) (string, error) {
+		attempts++
+		return "ignored", wrapped
+	}, policy, nil)
+	s.ErrorIs(err, wrapped)
+	s.Empty(result)
+	s.Equal(1, attempts)
 }
