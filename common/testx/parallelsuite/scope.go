@@ -52,6 +52,7 @@ func (s contextScope) Context() context.Context {
 // The scope passed to fn carries the context and assertions for that attempt.
 // Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
 // [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+// Pass [await.Messagef] to add a formatted message to the timeout failure.
 func Await(s Scope, fn func(Scope), opts ...await.Option) {
 	tb := s.TB()
 	tb.Helper()

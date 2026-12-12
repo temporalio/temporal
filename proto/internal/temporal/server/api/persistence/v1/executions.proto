@@ -88,6 +88,10 @@ message WorkflowExecutionInfo {
   int32 workflow_task_attempt = 26;
   google.protobuf.Timestamp workflow_task_started_time = 27;
   string workflow_task_worker_control_queue = 119;
+  // The shard clock in the started Workflow Task's token, so History can rebuild the same token.
+  // Nil means there is no started Workflow Task or its clock is unknown.
+  // Rebuilding mutable state from history events leaves the clock unset.
+  temporal.server.api.clock.v1.VectorClock workflow_task_started_clock = 121;
   google.protobuf.Timestamp workflow_task_scheduled_time = 28;
   google.protobuf.Timestamp workflow_task_original_scheduled_time = 30;
   string workflow_task_request_id = 31;
@@ -448,6 +452,9 @@ message RequestIDInfo {
   // Set only for request IDs attached by the CHASM framework for UpdateComponent idempotency.
   // Used as an ordering key for lazy eviction when set.
   google.protobuf.Timestamp attach_time = 3;
+  // The one-based buffered event position for a CHASM callback reference mirrored here.
+  // Zero means the entry uses legacy event ID repair.
+  int32 buffered_event_position = 4;
 }
 
 // transfer column
