@@ -336,6 +336,10 @@ func (d *matcherData) ReenqueuePollerIfNotMatched(poller *waitingPoller) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
+	if d.stopped {
+		return
+	}
+
 	if poller.matchResult == nil {
 		d.pollers.Add(poller)
 		d.findAndWakeMatches()
@@ -440,7 +444,6 @@ func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalT
 	// This is called when userdata changes, which includes the whole-queue concurrency limit
 	// in task queue config. We should update limiters on all tasks that we have already.
 	d.tasks.ForEachTask(func(task *internalTask) bool {
-		_ = task.updateLimitersFromConfig(d.fcManager)
 		return false
 	}, nil)
 

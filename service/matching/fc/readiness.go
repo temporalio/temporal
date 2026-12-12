@@ -249,6 +249,8 @@ func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallba
 	}
 	// fwd is sorted by pri, so if cb is already present with a different pri, we have to
 	// remove the old entry first or we'll leave a stale one behind.
+	// TODO(fc): if we had an existing edge with a higher wakePriority, keep the higher one so
+	// that we don't downgrade the priority of this edge.
 	rs.removeEdgeLocked(limiter, cb)
 
 	newFEnt := fwdMapEntry{pri: pri, cb: cb}

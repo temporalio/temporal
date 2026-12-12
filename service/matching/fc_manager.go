@@ -19,7 +19,8 @@ type fcManager struct {
 	rateLimitManager *rateLimitManager
 	readiness        *fc.Readiness
 
-	// cached limiter keys
+	// cached values
+	nsID     namespace.ID
 	localKey string
 }
 
@@ -32,6 +33,7 @@ func newFCManager(
 		partition:        partition,
 		rateLimitManager: rateLimitManager,
 		readiness:        readiness,
+		nsID:             namespace.ID(partition.NamespaceId()),
 	}
 	m.localKey = m.localLimiterKey()
 	return m
@@ -43,7 +45,7 @@ func newFCManager(
 // task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
 // control protocol should be followed (see fc.Readiness.NewTx).
 func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
-	tx := m.readiness.NewTx(namespace.ID(m.partition.NamespaceId()), task, cb)
+	tx := m.readiness.NewTx(m.nsID, task, cb)
 
 	var err error
 	if task.isForwarded() {
@@ -62,7 +64,7 @@ func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error
 }
 
 func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
-	m.readiness.CancelAllCallbacks(namespace.ID(m.partition.NamespaceId()), cb)
+	m.readiness.CancelAllCallbacks(m.nsID, cb)
 }
 
 func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {
@@ -88,11 +90,10 @@ func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int3
 			return 0
 		}
 	}
-	nsID := namespace.ID(m.partition.NamespaceId())
 	// TODO(fc): Consider: optimize this to Check a batch at once instead of once at a time?
 	granted := int32(0)
 	for ; granted < requested; granted++ {
-		tx := m.readiness.NewTx(nsID, task, nil)
+		tx := m.readiness.NewTx(m.nsID, task, nil)
 		if err := tx.Check(); err != nil {
 			break
 		}
