@@ -44,13 +44,13 @@ func TestCancel_HandleFromStart(t *testing.T) {
 	ctx, client, teardown := setup(t, &asyncWithCancelHandler{expectHeader: true})
 	defer teardown()
 
-	result, err := client.StartOperation(ctx, "f/o/o", nil, nexus.StartOperationOptions{})
+	result, err := client.StartOperation(ctx, "f/o/o", nil, nexus.StartOperationOptions{}, nil)
 	require.NoError(t, err)
 	handle := result.Pending
 	require.NotNil(t, handle)
 	err = handle.Cancel(ctx, nexus.CancelOperationOptions{
 		Header: nexus.Header{"foo": "bar"},
-	})
+	}, nil)
 	require.NoError(t, err)
 }
 
@@ -60,7 +60,7 @@ func TestCancel_HandleFromClient(t *testing.T) {
 
 	handle, err := client.NewOperationHandle("f/o/o", "a/sync")
 	require.NoError(t, err)
-	err = handle.Cancel(ctx, nexus.CancelOperationOptions{})
+	err = handle.Cancel(ctx, nexus.CancelOperationOptions{}, nil)
 	require.NoError(t, err)
 }
 
@@ -96,7 +96,7 @@ func TestCancel_ContextDeadlinePropagated(t *testing.T) {
 
 	handle, err := client.NewOperationHandle("foo", "timeout")
 	require.NoError(t, err)
-	err = handle.Cancel(ctx, nexus.CancelOperationOptions{})
+	err = handle.Cancel(ctx, nexus.CancelOperationOptions{}, nil)
 	require.NoError(t, err)
 }
 
@@ -108,7 +108,7 @@ func TestCancel_RequestTimeoutHeaderOverridesContextDeadline(t *testing.T) {
 
 	handle, err := client.NewOperationHandle("foo", "timeout")
 	require.NoError(t, err)
-	err = handle.Cancel(ctx, nexus.CancelOperationOptions{Header: nexus.Header{nexus.HeaderRequestTimeout: nexusrpc.FormatDuration(timeout)}})
+	err = handle.Cancel(ctx, nexus.CancelOperationOptions{Header: nexus.Header{nexus.HeaderRequestTimeout: nexusrpc.FormatDuration(timeout)}}, nil)
 	require.NoError(t, err)
 }
 
@@ -118,6 +118,6 @@ func TestCancel_TimeoutNotPropagated(t *testing.T) {
 
 	handle, err := client.NewOperationHandle("foo", "timeout")
 	require.NoError(t, err)
-	err = handle.Cancel(context.Background(), nexus.CancelOperationOptions{})
+	err = handle.Cancel(context.Background(), nexus.CancelOperationOptions{}, nil)
 	require.NoError(t, err)
 }

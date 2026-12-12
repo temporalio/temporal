@@ -21,12 +21,8 @@ type OperationHandle[T any] struct {
 // Cancel requests to cancel an asynchronous operation.
 //
 // Cancelation is asynchronous and may be not be respected by the operation's implementation.
-func (h *OperationHandle[T]) Cancel(ctx context.Context, options nexus.CancelOperationOptions) error {
-	return h.CancelWithUserHeaders(ctx, options, nil)
-}
-
-// CancelWithUserHeaders sends user headers separately from protocol headers in options.Header.
-func (h *OperationHandle[T]) CancelWithUserHeaders(ctx context.Context, options nexus.CancelOperationOptions, userHeaders nexus.Header) error {
+// User headers are passed separately from protocol headers in options.Header.
+func (h *OperationHandle[T]) Cancel(ctx context.Context, options nexus.CancelOperationOptions, userHeaders nexus.Header) error {
 	u := h.client.serviceBaseURL.JoinPath(url.PathEscape(h.client.service), url.PathEscape(h.Operation), "cancel")
 	request, err := http.NewRequestWithContext(ctx, "POST", u.String(), nil)
 	if err != nil {

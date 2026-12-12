@@ -31,7 +31,7 @@ type HTTPClientOptions struct {
 	// A [FailureConverter] to convert a [Failure] instance to and from an [error]. Defaults to
 	// [DefaultFailureConverter].
 	FailureConverter FailureConverter
-	// EncodeUserHeaders uses the reserved Temporal wire headers for operation headers.
+	// EncodeUserHeaders encodes the separately supplied user headers under reserved Temporal wire headers.
 	// Enable only when the target server can decode them.
 	EncodeUserHeaders bool
 }
@@ -222,18 +222,10 @@ type ClientStartOperationResponse[T any] struct {
 //     [OperationError].
 //
 //  4. Any other error.
-func (c *HTTPClient) StartOperation(
-	ctx context.Context,
-	operation string,
-	input any,
-	options nexus.StartOperationOptions,
-) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
-	return c.StartOperationWithUserHeaders(ctx, operation, input, options, nil)
-}
-
-// StartOperationWithUserHeaders sends user headers separately from protocol headers in options.Header.
+//
+// User headers are passed separately from protocol headers in options.Header.
 // nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
-func (c *HTTPClient) StartOperationWithUserHeaders(
+func (c *HTTPClient) StartOperation(
 	ctx context.Context,
 	operation string,
 	input any,
@@ -498,7 +490,7 @@ func getUnsuccessfulStateFromHeader(response *http.Response, body []byte) (nexus
 // It accepts input of type I and returns a [ClientStartOperationResponse] of type O, removing the need to consume the
 // [LazyValue] returned by the client method.
 func StartOperation[I, O any](ctx context.Context, client *HTTPClient, operation nexus.OperationReference[I, O], input I, request nexus.StartOperationOptions) (*ClientStartOperationResponse[O], error) {
-	result, err := client.StartOperation(ctx, operation.Name(), input, request)
+	result, err := client.StartOperation(ctx, operation.Name(), input, request, nil)
 	if err != nil {
 		return nil, err
 	}

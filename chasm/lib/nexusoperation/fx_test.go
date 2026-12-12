@@ -141,7 +141,7 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = client.StartOperationWithUserHeaders(
+			_, err = client.StartOperation(
 				context.Background(),
 				"operation",
 				nil,
@@ -151,7 +151,7 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 			require.ErrorIs(t, err, test.expected)
 			handle, err := client.NewOperationHandle("operation", "operation-token")
 			require.NoError(t, err)
-			err = handle.CancelWithUserHeaders(
+			err = handle.Cancel(
 				context.Background(), nexus.CancelOperationOptions{}, nexus.Header{"x-trace": "hello"},
 			)
 			require.ErrorIs(t, err, test.expected)
@@ -214,7 +214,7 @@ func TestClientProviderFactoryRejectsRedirects(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = client.StartOperation(context.Background(), "operation", nil, nexus.StartOperationOptions{})
+			_, err = client.StartOperation(context.Background(), "operation", nil, nexus.StartOperationOptions{}, nil)
 			require.ErrorIs(t, err, commonnexus.ErrRedirectNotAllowed)
 			require.Zero(t, targetHits.Load(), "redirect target must not be contacted")
 		})

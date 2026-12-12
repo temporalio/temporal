@@ -63,7 +63,7 @@ func TestSuccess(t *testing.T) {
 		CallbackURL:    "http://test/callback",
 		CallbackHeader: nexus.Header{"callback-test": "ok"},
 		Header:         nexus.Header{"test": "ok"},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, response.Successful)
 	var responseBody []byte
@@ -88,7 +88,7 @@ func TestHandlerErrorRetryBehavior(t *testing.T) {
 	ctx, client, teardown := setup(t, &errorHandler{})
 	defer teardown()
 
-	_, err := client.StartOperation(ctx, "op", nil, nexus.StartOperationOptions{})
+	_, err := client.StartOperation(ctx, "op", nil, nexus.StartOperationOptions{}, nil)
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
 	require.Equal(t, nexus.HandlerErrorRetryBehaviorNonRetryable, handlerErr.RetryBehavior)
@@ -133,7 +133,7 @@ func TestClientRequestID(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			result, err := client.StartOperation(ctx, "foo", nil, c.request)
+			result, err := client.StartOperation(ctx, "foo", nil, c.request, nil)
 			require.NoError(t, err)
 			response := result.Successful
 			require.NotNil(t, response)
@@ -161,7 +161,7 @@ func TestJSON(t *testing.T) {
 	ctx, client, teardown := setup(t, &jsonHandler{})
 	defer teardown()
 
-	result, err := client.StartOperation(ctx, "foo", "success", nexus.StartOperationOptions{})
+	result, err := client.StartOperation(ctx, "foo", "success", nexus.StartOperationOptions{}, nil)
 	require.NoError(t, err)
 	response := result.Successful
 	require.NotNil(t, response)
@@ -235,7 +235,7 @@ func TestReaderIO(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := client.StartOperation(ctx, "foo", tc.input, nexus.StartOperationOptions{Header: tc.header, Links: tc.links})
+			result, err := client.StartOperation(ctx, "foo", tc.input, nexus.StartOperationOptions{Header: tc.header, Links: tc.links}, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.links, result.Links)
 			response := result.Successful
@@ -262,7 +262,7 @@ func TestAsync(t *testing.T) {
 	ctx, client, teardown := setup(t, &asyncHandler{})
 	defer teardown()
 
-	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{})
+	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result.Pending)
 }
@@ -285,7 +285,7 @@ func TestUnsuccessful(t *testing.T) {
 
 	cases := []string{"canceled", "failed"}
 	for _, c := range cases {
-		_, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{RequestID: c})
+		_, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{RequestID: c}, nil)
 		var unsuccessfulError *nexus.OperationError
 		require.ErrorAs(t, err, &unsuccessfulError)
 		require.Equal(t, nexus.OperationState(c), unsuccessfulError.State)
@@ -314,7 +314,7 @@ func TestStart_ContextDeadlinePropagated(t *testing.T) {
 
 	deadline, _ := ctx.Deadline()
 	initialTimeout := time.Until(deadline)
-	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{})
+	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{}, nil)
 
 	require.NoError(t, err)
 	requireTimeoutPropagated(t, result, initialTimeout)
@@ -326,7 +326,7 @@ func TestStart_RequestTimeoutHeaderOverridesContextDeadline(t *testing.T) {
 	defer teardown()
 
 	timeout := 100 * time.Millisecond
-	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{Header: nexus.Header{nexus.HeaderRequestTimeout: nexusrpc.FormatDuration(timeout)}})
+	result, err := client.StartOperation(ctx, "foo", nil, nexus.StartOperationOptions{Header: nexus.Header{nexus.HeaderRequestTimeout: nexusrpc.FormatDuration(timeout)}}, nil)
 
 	require.NoError(t, err)
 	requireTimeoutPropagated(t, result, timeout)
@@ -348,7 +348,7 @@ func TestStart_TimeoutNotPropagated(t *testing.T) {
 	_, client, teardown := setup(t, &timeoutEchoHandler{})
 	defer teardown()
 
-	result, err := client.StartOperation(context.Background(), "foo", nil, nexus.StartOperationOptions{})
+	result, err := client.StartOperation(context.Background(), "foo", nil, nexus.StartOperationOptions{}, nil)
 
 	require.NoError(t, err)
 	response := result.Successful
@@ -363,7 +363,7 @@ func TestStart_NilContentHeaderDoesNotPanic(t *testing.T) {
 	_, client, teardown := setup(t, &requestIDEchoHandler{})
 	defer teardown()
 
-	result, err := client.StartOperation(context.Background(), "op", &nexus.Content{Data: []byte("abc")}, nexus.StartOperationOptions{})
+	result, err := client.StartOperation(context.Background(), "op", &nexus.Content{Data: []byte("abc")}, nexus.StartOperationOptions{}, nil)
 
 	require.NoError(t, err)
 	response := result.Successful

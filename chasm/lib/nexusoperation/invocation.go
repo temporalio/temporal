@@ -157,7 +157,7 @@ func (i *invocationHTTP) Start(
 	if i.clientTrace != nil {
 		ctx = httptrace.WithClientTrace(ctx, i.clientTrace)
 	}
-	rawResult, callErr := i.client.StartOperationWithUserHeaders(
+	rawResult, callErr := i.client.StartOperation(
 		ctx, args.operation, args.payload, options, userHeadersWithoutProtocolHeaders(args.header, options.Header),
 	)
 
@@ -199,7 +199,7 @@ func (i *invocationHTTP) Cancel(
 	if err != nil {
 		return serviceerror.NewUnavailablef("failed to get handle for operation: %v", err)
 	}
-	return handle.CancelWithUserHeaders(ctx, options, userHeadersWithoutProtocolHeaders(args.headers, options.Header))
+	return handle.Cancel(ctx, options, userHeadersWithoutProtocolHeaders(args.headers, options.Header))
 }
 
 func userHeadersWithoutProtocolHeaders(headers map[string]string, protocolHeaders nexus.Header) nexus.Header {
