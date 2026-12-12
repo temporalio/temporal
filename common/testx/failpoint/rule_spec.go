@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -44,7 +43,7 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 }
 
 func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
-	matcher, err := rs.matcher(dimensions)
+	matcher, err := MatchScope(rs.Scope, dimensions)
 	if err != nil {
 		return Rule{}, err
 	}
@@ -174,7 +173,7 @@ func (rs RuleSpec) errorFaults() ([]Fault, error) {
 	faults := make([]Fault, 0, len(rs.Errors))
 	// Sorted names make the draws independent of map order.
 	for _, name := range slices.Sorted(maps.Keys(rs.Errors)) {
-		errValue, err := lookupError(name)
+		errValue, err := ResolveError(name)
 		if err != nil {
 			return nil, err
 		}
@@ -185,29 +184,6 @@ func (rs RuleSpec) errorFaults() ([]Fault, error) {
 		faults = append(faults, Fault{Weight: *weight, Errors: []error{errValue}})
 	}
 	return faults, nil
-}
-
-func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
-	var matcher Matcher
-	// Sort the names so the first validation error is deterministic.
-	for _, name := range slices.Sorted(maps.Keys(rs.Scope)) {
-		dimension, ok := dimensions[name]
-		if !ok {
-			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
-				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
-		}
-		if dimension == (Dimension{}) {
-			return Matcher{}, fmt.Errorf("scope dimension %q maps to the zero dimension", name)
-		}
-		value := rs.Scope[name]
-		if value == "" {
-			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
-		}
-		if !matcher.addCondition(dimension.Is(value)) {
-			return Matcher{}, fmt.Errorf("scope dimension %q repeats the dimension of another entry", name)
-		}
-	}
-	return matcher, nil
 }
 
 // FaultSpec is Fault as data. Weight defaults to 1. Error is the name of a declared error or a
@@ -264,7 +240,7 @@ func (fs FaultSpec) resolve() (Fault, error) {
 	}
 	fault.Errors = make([]error, 0, len(fs.Error))
 	for i, name := range fs.Error {
-		errValue, err := lookupError(name)
+		errValue, err := ResolveError(name)
 		if err != nil {
 			return Fault{}, err
 		}
