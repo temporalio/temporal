@@ -48,6 +48,7 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/failpointrules"
+	"go.temporal.io/server/common/testing/failpointservice"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/frontend"
@@ -559,6 +560,7 @@ func MatchingServiceProvider(
 	app := fx.New(
 		params.GetCommonServiceOptions(serviceName),
 		matching.Module,
+		failpointservice.InternodeModule,
 	)
 
 	return NewService(app, serviceName, params.Logger), app.Err()
