@@ -78,5 +78,6 @@ func (s *applierSuite) TestStructuredObserverDoesNotWriteStdout() {
 	cmd := exec.CommandContext(s.Context(), os.Args[0], "-test.run=^TestApplierSuite$/^TestStructuredObserver$")
 	out, err := cmd.Output()
 	s.NoError(err, "%s", out)
-	s.Equal("PASS\n", string(out))
+	// A run with coverage adds a coverage line after PASS. Anything else on stdout is a log line.
+	s.Regexp(`\APASS\n(coverage: [^\n]*\n)?\z`, string(out))
 }
