@@ -1,7 +1,9 @@
 package faultinjection
 
+import "context"
+
 type (
 	faultGenerator interface {
-		generate(methodName string, request ...any) *fault
+		generate(ctx context.Context, methodName string, request any) *fault
 	}
 )
