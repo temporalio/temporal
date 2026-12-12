@@ -171,6 +171,7 @@ func (s *ESVisibilitySuite) SetupTest() {
 		processorAckTimeout:            esProcessorAckTimeout,
 		disableOrderByClause:           visibilityDisableOrderByClause,
 		enableManualPagination:         visibilityEnableManualPagination,
+		enableNamespaceFirstListSort:   dynamicconfig.GetBoolPropertyFn(false),
 		metricsHandler:                 s.mockMetricsHandler,
 		logger:                         log.NewNoopLogger(),
 	}
@@ -1670,6 +1671,7 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 				processorAckTimeout:            dynamicconfig.GetDurationPropertyFn(1 * time.Minute * debug.TimeoutMultiplier),
 				disableOrderByClause:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 				enableManualPagination:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.manualPagination),
+				enableNamespaceFirstListSort:   dynamicconfig.GetBoolPropertyFn(false),
 				metricsHandler:                 s.mockMetricsHandler,
 				logger:                         log.NewNoopLogger(),
 			}

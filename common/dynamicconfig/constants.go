@@ -106,6 +106,14 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 		true,
 		`VisibilityEnableManualPagination is the config to enable manual pagination for Elasticsearch`,
 	)
+	VisibilityEnableNamespaceFirstListSort = NewGlobalBoolSetting(
+		"system.visibilityEnableNamespaceFirstListSort",
+		false,
+		`VisibilityEnableNamespaceFirstListSort lets the Elasticsearch visibility store sort List by NamespaceId first when
+the index is sorted by NamespaceId first, so the search can stop after one page. The store reads the index sort from
+the index settings, which needs the view_index_metadata privilege on the index. While this is on, a List that needs the
+index sort fails until that read succeeds.`,
+	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
 		true,

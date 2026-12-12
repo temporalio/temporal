@@ -824,6 +824,7 @@ func VisibilityManagerConfigProvider(serviceConfig *Config) *visibility.ManagerC
 		SecondaryVisibilityWritingMode: dynamicconfig.GetStringPropertyFn(visibility.SecondaryVisibilityWritingModeOff), // frontend visibility never write
 		DisableOrderByClause:           serviceConfig.VisibilityDisableOrderByClause,
 		EnableManualPagination:         serviceConfig.VisibilityEnableManualPagination,
+		EnableNamespaceFirstListSort:   serviceConfig.VisibilityEnableNamespaceFirstListSort,
 	}
 }
 

@@ -43,6 +43,7 @@ type ManagerConfig struct {
 	SecondaryVisibilityWritingMode dynamicconfig.StringPropertyFn
 	DisableOrderByClause           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableManualPagination         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableNamespaceFirstListSort   dynamicconfig.BoolPropertyFn
 }
 
 type ManagerParams struct {
