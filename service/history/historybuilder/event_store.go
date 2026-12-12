@@ -47,7 +47,8 @@ type EventStore struct {
 	callbackMirrorEventIDs map[CallbackMirrorEventKey]int64
 	updateCallbackEventIDs map[UpdateCallbackRequestKey]int64
 
-	metricsHandler metrics.Handler
+	metricsHandler   metrics.Handler
+	attachmentEvents map[*historypb.HistoryEvent]int
 }
 
 func (b *EventStore) IsDirty() bool {
@@ -82,6 +83,54 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 	// buffered events are not real events yet, so not taken into account here
 
 	return common.EmptyVersion, false
+}
+
+func (b *EventStore) trackAttachmentEvent(event *historypb.HistoryEvent) {
+	// A start with a previous run carries forward that run's start links and any inherited callbacks.
+	if event.GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != "" {
+		return
+	}
+	callbackCount := completionCallbackCount(event)
+	if len(event.GetLinks()) == 0 && callbackCount == 0 {
+		return
+	}
+	if b.attachmentEvents == nil {
+		b.attachmentEvents = make(map[*historypb.HistoryEvent]int)
+	}
+	b.attachmentEvents[event] = callbackCount
+}
+
+func (b *EventStore) collectAttachmentEvents(
+	eventBatches [][]*historypb.HistoryEvent,
+	newBufferedEvents []*historypb.HistoryEvent,
+) []AttachmentEvent {
+	if len(b.attachmentEvents) == 0 {
+		return nil
+	}
+
+	var attachments []AttachmentEvent
+	collectBatch := func(batch []*historypb.HistoryEvent) {
+		for _, event := range batch {
+			if callbackCount, ok := b.attachmentEvents[event]; ok {
+				attachments = append(attachments, AttachmentEvent{Event: event, CompletionCallbackCount: callbackCount})
+			}
+		}
+	}
+	for _, batch := range eventBatches {
+		collectBatch(batch)
+	}
+	collectBatch(newBufferedEvents)
+	return attachments
+}
+
+// completionCallbackCount returns the number of completion callbacks carried by an event.
+func completionCallbackCount(event *historypb.HistoryEvent) int {
+	switch event.GetEventType() {
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
+		return len(event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks())
+	default:
+		return 0
+	}
 }
 
 func (b *EventStore) add(
@@ -242,6 +291,7 @@ func (b *EventStore) Finish(
 	flushBufferEvent bool,
 ) (*HistoryMutation, error) {
 	defer func() {
+		b.attachmentEvents = nil
 		b.state = HistoryBuilderStateSealed
 	}()
 
@@ -278,6 +328,7 @@ func (b *EventStore) Finish(
 		DBBufferBatch:    dbBufferBatch,
 		MemBufferBatch:   memBufferBatch,
 		BufferedEventIDs: bufferedEventIDs,
+		AttachmentEvents: b.collectAttachmentEvents(dbEventsBatches, dbBufferBatch),
 	}, nil
 }
 
