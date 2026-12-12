@@ -46,6 +46,7 @@ type (
 		AddSpooledTask(task *internalTask) error
 		AddSpooledTaskToMatcher(task *internalTask) error
 		UserDataChanged()
+		RefreshLimiters()
 		// DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
 		// if dispatched to local poller then nil and nil is returned.
 		DispatchQueryTask(ctx context.Context, task *internalTask) (*matchingservice.QueryWorkflowResponse, error)

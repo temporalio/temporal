@@ -99,6 +99,8 @@ type (
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
+		// flow control manager
+		fcManager *fcManager
 
 		scaleManager *scaleManager
 
@@ -141,7 +143,13 @@ func newTaskQueuePartitionManager(
 	rateLimitManager := newRateLimitManager(
 		userDataManager,
 		tqConfig,
-		partition.TaskQueue().TaskType())
+		partition.TaskQueue().TaskType(),
+	)
+	fcManager := newFCManager(
+		partition,
+		rateLimitManager,
+		e.fcReadiness,
+	)
 
 	factories := e.taskHookFactories
 	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
@@ -198,9 +206,13 @@ func newTaskQueuePartitionManager(
 		versionedQueues:    make(map[PhysicalTaskQueueVersion]physicalTaskQueueManager),
 		userDataManager:    userDataManager,
 		rateLimitManager:   rateLimitManager,
+		fcManager:          fcManager,
 		scaleManager:       scaleManager,
 		defaultQueueFuture: future.NewFuture[physicalTaskQueueManager](),
 		taskHooks:          taskHooks,
+	}
+	pm.rateLimitManager.onRateLimitChanged = func() {
+		pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
 	}
 	pm.initCtx, pm.initCancel = context.WithCancel(context.Background())
 
@@ -739,7 +751,7 @@ func (pm *taskQueuePartitionManagerImpl) grantEagerDispatch(
 		// backlog priority is higher and prevents eager dispatch when it is <= priority.
 		granted := int32(0)
 		if backlogPriority == 0 || backlogPriority > priority {
-			granted = pm.rateLimitManager.grantTokens(item.GetPriority(), item.GetCount())
+			granted = pm.fcManager.grantEagerTokens(item.GetPriority(), item.GetCount())
 			outcomeCounts.granted += int64(granted)
 			outcomeCounts.rateLimit += int64(item.GetCount() - granted)
 		} else {
@@ -2620,9 +2632,11 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 }
 
 func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
-	// Update rateLimits if any change is userData.
 	pm.rateLimitManager.UserDataChanged()
+	pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.UserDataChanged)
+}
 
+func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange(notify func(physicalTaskQueueManager)) {
 	// Do not use defaultQueue() because that treats
 	// not being ready as an error, which is expected during bringup here.
 	defaultQ, err := pm.defaultQueueFuture.GetIfReady()
@@ -2634,10 +2648,10 @@ func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.Versi
 	// Notify all queues so they can re-evaluate their backlog.
 	pm.versionedQueuesLock.RLock()
 	for _, vq := range pm.versionedQueues {
-		go vq.UserDataChanged()
+		go notify(vq)
 	}
 	pm.versionedQueuesLock.RUnlock()
 
 	// Do this one in this goroutine.
-	defaultQ.UserDataChanged()
+	notify(defaultQ)
 }

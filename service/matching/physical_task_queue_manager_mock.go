@@ -307,6 +307,18 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) RecordTaskAdd(result, forwar
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecordTaskAdd", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).RecordTaskAdd), result, forwarded, behavior)
 }
 
+// RefreshLimiters mocks base method.
+func (m *MockphysicalTaskQueueManager) RefreshLimiters() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RefreshLimiters")
+}
+
+// RefreshLimiters indicates an expected call of RefreshLimiters.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) RefreshLimiters() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshLimiters", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).RefreshLimiters))
+}
+
 // RemovePoller mocks base method.
 func (m *MockphysicalTaskQueueManager) RemovePoller(arg0 pollerIdentity) {
 	m.ctrl.T.Helper()

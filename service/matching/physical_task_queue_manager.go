@@ -236,8 +236,8 @@ func newPhysicalTaskQueueManager(
 		pqMgr.taskValidator,
 		pqMgr.logger,
 		taggedMetricsHandler,
-		partitionMgr.rateLimitManager,
-		pqMgr.onRateLimited,
+		partitionMgr.fcManager,
+		pqMgr.onBlocked,
 		pqMgr.MarkAlive,
 		pqMgr.ExclusiveWorkerAssigned,
 		pqMgr.AssignExclusiveWorker,
@@ -529,10 +529,12 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 	c.liveness.markAlive()
 }
 
-// onRateLimited records a rate-limit event.
-func (c *physicalTaskQueueManagerImpl) onRateLimited() {
+// onBlocked records a rate-limit event.
+func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
-	c.tasksRateLimited.inc(1)
+	if reason == syncMatchRateLimited {
+		c.tasksRateLimited.inc(1)
+	}
 	c.taskTrackerLock.Unlock()
 }
 
@@ -546,6 +548,10 @@ func (c *physicalTaskQueueManagerImpl) AddSpooledTaskToMatcher(task *internalTas
 
 func (c *physicalTaskQueueManagerImpl) UserDataChanged() {
 	c.matcher.ReprocessAllTasks()
+}
+
+func (c *physicalTaskQueueManagerImpl) RefreshLimiters() {
+	c.matcher.data.RefreshLimiters()
 }
 
 // DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
