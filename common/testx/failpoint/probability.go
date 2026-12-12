@@ -1,29 +1,44 @@
 package failpoint
 
-import "math/big"
+import (
+	"cmp"
+	"math/big"
+)
 
-// maxTotal is the largest total probability of the faults of a rule: 1, with a margin for the rounding
-// of decimal probabilities that add up to 1, such as 0.1, 0.2 and 0.7.
-const maxTotal = 1 + 4*0x1p-52
-
-// cutoffs returns the cutoff of each probability, in draw order: the number of points of the draw grid
-// that the probabilities up to and including it cover, rounded up and never beyond the grid. A draw
-// below a cutoff, and not below the one before it, belongs to that probability. The total is summed
-// exactly, so a cutoff does not depend on how float64 rounds a running sum. The probabilities must be
-// in [0, 1]. It also reports whether they add up to more than maxTotal.
-func cutoffs(probabilities []float64) ([]uint64, bool) {
-	// A total below 2 whose smallest bit is 2^-1074 is exact in 1075 bits.
-	total := new(big.Float).SetPrec(1075)
-	var addend, scaled big.Float
-	cuts := make([]uint64, len(probabilities))
-	for i, p := range probabilities {
-		total.Add(total, addend.SetFloat64(p))
-		scaled.SetMantExp(total, drawBits)
-		cut, _ := scaled.Uint64() // truncated
-		if !scaled.IsInt() {
-			cut++
-		}
-		cuts[i] = min(cut, drawRange)
+// cutoffs returns the cutoff of each fault, in draw order. Each cutoff is the number of grid
+// points covered by the cumulative share of the fire probability, rounded up and capped at the
+// grid size. A draw belongs to the first fault whose cutoff exceeds it. The calculation uses the
+// exact rational values of the supplied float64 inputs.
+func cutoffs(fireProbability float64, weights []float64) []uint64 {
+	cuts := make([]uint64, len(weights))
+	if len(weights) == 0 {
+		return cuts
 	}
-	return cuts, total.Cmp(big.NewFloat(maxTotal)) > 0
+	var scale, grid big.Rat
+	scale.SetFloat64(fireProbability)
+	scale.Mul(&scale, grid.SetInt64(drawRange))
+	scale.Quo(&scale, totalWeight(weights))
+
+	var cumulative, addend, scaled big.Rat
+	var quotient, remainder big.Int
+	for i, weight := range weights {
+		cumulative.Add(&cumulative, addend.SetFloat64(cmp.Or(weight, 1)))
+		scaled.Mul(&cumulative, &scale)
+		quotient.QuoRem(scaled.Num(), scaled.Denom(), &remainder)
+		cutoff := quotient.Uint64()
+		if remainder.Sign() > 0 {
+			cutoff++
+		}
+		cuts[i] = min(cutoff, drawRange)
+	}
+	return cuts
+}
+
+func totalWeight(weights []float64) *big.Rat {
+	total := new(big.Rat)
+	var addend big.Rat
+	for _, weight := range weights {
+		total.Add(total, addend.SetFloat64(cmp.Or(weight, 1)))
+	}
+	return total
 }

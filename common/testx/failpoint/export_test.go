@@ -17,14 +17,15 @@ func UndeclaredSwitch(name string) Switch {
 // MaxScopes is the number of counters that a key and a rule keep, one for each scope.
 var MaxScopes = maxScopes
 
-// Cutoffs and DrawRange are the cutoffs that probabilities make on the draw grid, and the size of the grid.
-var (
-	Cutoffs   = cutoffs
-	DrawRange = uint64(drawRange)
+// Cutoffs returns the cutoffs that the fire probability and weights make on the draw grid.
+var Cutoffs = cutoffs
+
+const (
+	FaultPickSalt = faultPickSalt
+	ErrorPickSalt = errorPickSalt
 )
 
-// Cutoffs1 is the cutoff of one probability.
-func Cutoffs1(p float64) uint64 {
-	cuts, _ := cutoffs([]float64{p})
-	return cuts[0]
+// Draw returns the grid point for the given seed, key name, and execution number.
+func Draw(seed uint64, name string, n uint64) uint64 {
+	return draw(seed, nameMix(name), n)
 }
