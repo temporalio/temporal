@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptrace"
+	"strings"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -155,7 +156,9 @@ func (i *invocationHTTP) Start(
 	if i.clientTrace != nil {
 		ctx = httptrace.WithClientTrace(ctx, i.clientTrace)
 	}
-	rawResult, callErr := i.client.StartOperation(ctx, args.operation, args.payload, options)
+	rawResult, callErr := i.client.StartOperationWithUserHeaders(
+		ctx, args.operation, args.payload, options, userHeadersWithoutProtocolHeaders(args.header, options.Header),
+	)
 
 	var result *nexusrpc.ClientStartOperationResponse[*commonpb.Payload]
 	if callErr == nil {
@@ -195,7 +198,17 @@ func (i *invocationHTTP) Cancel(
 	if err != nil {
 		return serviceerror.NewUnavailablef("failed to get handle for operation: %v", err)
 	}
-	return handle.Cancel(ctx, options)
+	return handle.CancelWithUserHeaders(ctx, options, userHeadersWithoutProtocolHeaders(args.headers, options.Header))
+}
+
+func userHeadersWithoutProtocolHeaders(headers map[string]string, protocolHeaders nexus.Header) nexus.Header {
+	userHeaders := buildRequestHeader(headers)
+	for key := range userHeaders {
+		if _, exists := protocolHeaders[strings.ToLower(key)]; exists {
+			delete(userHeaders, key)
+		}
+	}
+	return userHeaders
 }
 
 type invocationSystem struct {

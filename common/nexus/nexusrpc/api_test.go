@@ -74,6 +74,30 @@ func TestHTTPHeaderToNexusHeader(t *testing.T) {
 	}
 }
 
+func TestEncodedUserHeaderRoundTrip(t *testing.T) {
+	t.Parallel()
+	request := http.Header{}
+	request.Set(headerRequestID, "server-request-id")
+	require.NoError(t, addEncodedUserHeaderToHTTPHeader(nexus.Header{
+		"x-trace": "value with spaces",
+	}, request))
+
+	require.Empty(t, request.Get("x-trace"))
+	require.Equal(t, "dmFsdWUgd2l0aCBzcGFjZXM", request.Get("Temporal-User-Header-x-trace"))
+	got, err := httpHeaderToNexusHeader(request)
+	require.NoError(t, err)
+	require.Equal(t, nexus.Header{
+		headerRequestID: "server-request-id",
+		"x-trace":       "value with spaces",
+	}, got)
+}
+
+func TestEncodedUserHeaderRejectsInvalidKey(t *testing.T) {
+	t.Parallel()
+	err := addEncodedUserHeaderToHTTPHeader(nexus.Header{"bad name": "value"}, http.Header{})
+	require.ErrorContains(t, err, "invalid user header key")
+}
+
 func TestAddLinksToHeader(t *testing.T) {
 	type testcase struct {
 		name   string

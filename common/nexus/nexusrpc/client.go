@@ -31,6 +31,9 @@ type HTTPClientOptions struct {
 	// A [FailureConverter] to convert a [Failure] instance to and from an [error]. Defaults to
 	// [DefaultFailureConverter].
 	FailureConverter FailureConverter
+	// EncodeUserHeaders uses the reserved Temporal wire headers for operation headers.
+	// Enable only when the target server can decode them.
+	EncodeUserHeaders bool
 }
 
 // User-Agent header set on HTTP requests.
@@ -145,8 +148,9 @@ func (c *baseHTTPClient) bestEffortHandlerErrorFromResponse(response *http.Respo
 // [Nexus HTTP API]: https://github.com/nexus-rpc/api
 type HTTPClient struct {
 	baseHTTPClient
-	service        string
-	serviceBaseURL *url.URL
+	service           string
+	serviceBaseURL    *url.URL
+	encodeUserHeaders bool
 }
 
 // NewHTTPClient creates a new [HTTPClient] from provided [HTTPClientOptions].
@@ -182,8 +186,9 @@ func NewHTTPClient(options HTTPClientOptions) (*HTTPClient, error) {
 			failureConverter: options.FailureConverter,
 			httpCaller:       options.HTTPCaller,
 		},
-		serviceBaseURL: baseURL,
-		service:        options.Service,
+		serviceBaseURL:    baseURL,
+		service:           options.Service,
+		encodeUserHeaders: options.EncodeUserHeaders,
 	}, nil
 }
 
@@ -217,13 +222,23 @@ type ClientStartOperationResponse[T any] struct {
 //     [OperationError].
 //
 //  4. Any other error.
-//
-// nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
 func (c *HTTPClient) StartOperation(
 	ctx context.Context,
 	operation string,
 	input any,
 	options nexus.StartOperationOptions,
+) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
+	return c.StartOperationWithUserHeaders(ctx, operation, input, options, nil)
+}
+
+// StartOperationWithUserHeaders sends user headers separately from protocol headers in options.Header.
+// nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
+func (c *HTTPClient) StartOperationWithUserHeaders(
+	ctx context.Context,
+	operation string,
+	input any,
+	options nexus.StartOperationOptions,
+	userHeaders nexus.Header,
 ) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
 	var reader *nexus.Reader
 	var contentLength *int64
@@ -281,6 +296,13 @@ func (c *HTTPClient) StartOperation(
 		return nil, fmt.Errorf("failed to serialize links into header: %w", err)
 	}
 	addContextTimeoutToHTTPHeader(ctx, request.Header)
+	if c.encodeUserHeaders {
+		if err := addEncodedUserHeaderToHTTPHeader(userHeaders, request.Header); err != nil {
+			return nil, err
+		}
+	} else {
+		addNexusHeaderToHTTPHeader(userHeaders, request.Header)
+	}
 	addNexusHeaderToHTTPHeader(options.Header, request.Header)
 
 	response, err := c.httpCaller(request)
