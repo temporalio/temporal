@@ -247,11 +247,15 @@ func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallba
 	if cb == nil {
 		return
 	}
-	// fwd is sorted by pri, so if cb is already present with a different pri, we have to
-	// remove the old entry first or we'll leave a stale one behind.
-	// TODO(fc): if we had an existing edge with a higher wakePriority, keep the higher one so
-	// that we don't downgrade the priority of this edge.
-	rs.removeEdgeLocked(limiter, cb)
+	rEnts := rs.rev[cb]
+	if i, found := slices.BinarySearchFunc(rEnts, revMapEntry{limiter: limiter}, revMapEntryCmp); found {
+		if rEnts[i].pri <= pri {
+			return
+		}
+		// fwd is sorted by pri, so if cb is already present with a different pri, we have to
+		// remove the old entry first or we'll leave a stale one behind.
+		rs.removeEdgeLocked(limiter, cb)
+	}
 
 	newFEnt := fwdMapEntry{pri: pri, cb: cb}
 	fEnts := rs.fwd[limiter]
@@ -262,7 +266,7 @@ func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallba
 	}
 
 	newREnt := revMapEntry{limiter: limiter, pri: pri}
-	rEnts := rs.rev[cb]
+	rEnts = rs.rev[cb]
 	if i, found := slices.BinarySearchFunc(rEnts, newREnt, revMapEntryCmp); found {
 		rEnts[i] = newREnt
 	} else {

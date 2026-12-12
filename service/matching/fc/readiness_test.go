@@ -109,7 +109,7 @@ func (s *readinessSuite) TestRepeatedRegistrationNotifiesOnce() {
 	s.requireNotifications(notifications)
 }
 
-func (s *readinessSuite) TestRegistrationUpdatesPriority() {
+func (s *readinessSuite) TestRegistrationKeepsBestPriority() {
 	r := s.newReadiness()
 	limiter := s.newLimiter(r, "namespace")
 	notifications := make(chan string, 8)
@@ -117,6 +117,7 @@ func (s *readinessSuite) TestRegistrationUpdatesPriority() {
 	s.register(limiter, first, 20)
 	s.register(limiter, second, 10)
 	s.register(limiter, first, 5)
+	s.register(limiter, first, 15)
 
 	s.wake(limiter, 1)
 	s.requireNotifications(notifications, "first")
