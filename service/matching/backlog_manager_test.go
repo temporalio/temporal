@@ -3,7 +3,6 @@ package matching
 import (
 	"container/list"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/quotas"
 	testutil "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -45,16 +46,17 @@ var awaitQuickly = await.Options(await.Timeout(5*time.Second), await.PollFixed(1
 type BacklogManagerTestSuite struct {
 	suite.Suite
 
-	cfgcli     *dynamicconfig.MemoryClient
-	cfgcol     *dynamicconfig.Collection
-	fairness   bool
-	logger     *testlogger.TestLogger
-	blm        backlogManager
-	controller *gomock.Controller
-	cancelCtx  context.CancelFunc
-	taskMgr    *testTaskManager
-	ptqMgr     *MockphysicalTaskQueueManager
-	metricsCap *metricstest.CaptureHandler
+	cfgcli         *dynamicconfig.MemoryClient
+	cfgcol         *dynamicconfig.Collection
+	fairness       bool
+	logger         *testlogger.TestLogger
+	blm            backlogManager
+	controller     *gomock.Controller
+	cancelCtx      context.CancelFunc
+	taskMgr        *testTaskManager
+	ptqMgr         *MockphysicalTaskQueueManager
+	metricsCap     *metricstest.CaptureHandler
+	rewriteLimiter *quotas.DynamicRateLimiterImpl
 
 	capturedTasksLock  sync.Mutex
 	capturedTasksSlice []*internalTask
@@ -95,6 +97,7 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 	prtn := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(0)
 	queue := UnversionedQueueKey(prtn)
 	tlCfg := newTaskQueueConfig(prtn.TaskQueue(), NewConfig(s.cfgcol), "test-namespace")
+	s.rewriteLimiter = newTaskRewriteLimiter(tlCfg.TaskRewriteMaxRatePerSecond)
 
 	s.ptqMgr = NewMockphysicalTaskQueueManager(s.controller)
 	s.ptqMgr.EXPECT().QueueKey().Return(queue).AnyTimes()
@@ -117,6 +120,7 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 			s.logger,
 			nil,
 			s.metricsCap,
+			s.rewriteLimiter,
 			func() counter.Counter { return counter.NewMapCounter(1000) },
 			false,
 		)
@@ -130,6 +134,7 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 			s.logger,
 			nil,
 			s.metricsCap,
+			s.rewriteLimiter,
 			false,
 		)
 	}
@@ -726,20 +731,116 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
 	task1 := s.capturedTasks()[0]
 
-	task1.finish(errors.New("failed to start"))
-
+	capture := s.metricsCap.StartCapture()
+	defer s.metricsCap.StopCapture(capture)
+	task1.finish(serviceerror.NewNamespaceNotActive("test-namespace", "standby", "active"))
 	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, awaitQuickly)
+	recordings := capture.SnapshotMetric(metrics.TaskRewrites.Name())
+	s.Require().Len(recordings, 1)
+	s.Equal(int64(1), recordings[0].Value)
+	s.Equal("serviceerror.NamespaceNotActive", recordings[0].Tags[metrics.ErrorTypeTagName])
+
 	task2 := s.capturedTasks()[1]
 	protorequire.ProtoEqual(s.T(), task1.event.Data, task2.event.Data)
 	s.NotEqual(task1.event.TaskId, task2.event.TaskId)
-	s.EqualValues(1, totalApproximateBacklogCount(s.blm))
 
 	// the original task gets acked and deleted, leaving only the respooled copy
 	queue := s.blm.getDB().queue
 	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, awaitQuickly)
+	s.EqualValues(1, totalApproximateBacklogCount(s.blm))
 
 	task2.finish(nil)
 	s.Zero(totalApproximateBacklogCount(s.blm))
+}
+
+func (s *BacklogManagerTestSuite) TestThrottledTaskRewriteKeepsOriginal() {
+	s.Require().InDelta(50, s.rewriteLimiter.Rate(), 0)
+	s.cfgcli.OverrideSetting(dynamicconfig.MatchingTaskRewriteMaxRatePerSecond, []dynamicconfig.ConstrainedValue{
+		{Constraints: dynamicconfig.Constraints{Namespace: "test-namespace"}, Value: 0.5},
+	})
+	s.rewriteLimiter.Refresh()
+	s.Require().InDelta(0.5, s.rewriteLimiter.Rate(), 0)
+	s.InDelta(50, dynamicconfig.MatchingTaskRewriteMaxRatePerSecond.Get(s.cfgcol)("other-namespace"), 0)
+	s.setupToCaptureTasks()
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(s.T().Context()))
+
+	s.Require().NoError(s.blm.SpoolTask(&persistencespb.TaskInfo{
+		WorkflowId: "wf",
+		CreateTime: timestamp.TimeNowPtrUtc(),
+	}))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
+	original := s.capturedTasks()[0]
+	capture := s.metricsCap.StartCapture()
+	defer s.metricsCap.StopCapture(capture)
+	s.Require().Zero(s.rewriteLimiter.Reserve().Delay()) // Use the first permit.
+
+	original.finish(serviceerror.NewNamespaceNotActive("test-namespace", "standby", "active"))
+	await.RequireTrue(s.T(), func() bool {
+		return len(capture.SnapshotMetric(metrics.TaskRewriteThrottles.Name())) == 1
+	}, awaitQuickly)
+	s.Empty(capture.SnapshotMetric(metrics.TaskRewrites.Name()))
+	s.Equal(1, s.capturedTasksLen())
+	s.EqualValues(1, totalApproximateBacklogCount(s.blm))
+
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, awaitQuickly)
+	rewritten := s.capturedTasks()[1]
+	protorequire.ProtoEqual(s.T(), original.event.GetData(), rewritten.event.GetData())
+	s.NotEqual(original.event.GetTaskId(), rewritten.event.GetTaskId())
+	rewritten.finish(nil)
+	await.RequireTrue(s.T(), func() bool { return totalApproximateBacklogCount(s.blm) == 0 }, awaitQuickly)
+}
+
+func TestRewriteTaskRateLimit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		limiter := newTaskRewriteLimiter(func() float64 { return 2 })
+		handler := metricstest.NewCaptureHandler()
+		capture := handler.StartCapture()
+		defer handler.StopCapture(capture)
+		cause := serviceerror.NewNamespaceNotActive("ns", "standby", "active")
+		attempts := make(chan time.Time, 4)
+		var attemptCount atomic.Int64
+		spool := func() error {
+			attempts <- time.Now()
+			if attemptCount.Add(1) == 2 {
+				return serviceerror.NewUnavailable("retry the rewrite")
+			}
+			return nil
+		}
+		results := make(chan error, 3)
+		finish := func(err error) { results <- err }
+
+		start := time.Now()
+		rewriteTask(ctx, limiter, handler, cause, spool, finish)
+		synctest.Wait()
+		require.NoError(t, await.Rcv(t, results))
+		require.Equal(t, start, await.Rcv(t, attempts))
+		rewriteTask(ctx, limiter, handler, cause, spool, finish)
+		synctest.Wait()
+		require.Empty(t, attempts)
+		require.Empty(t, results)
+
+		require.NoError(t, await.Rcv(t, results))
+		require.WithinDuration(t, start.Add(500*time.Millisecond), await.Rcv(t, attempts), time.Microsecond)
+		require.WithinDuration(t, start.Add(time.Second), await.Rcv(t, attempts), time.Microsecond)
+		recordings := capture.SnapshotMetric(metrics.TaskRewriteThrottles.Name())
+		require.Len(t, recordings, 1)
+		require.Equal(t, int64(1), recordings[0].Value)
+		require.Equal(t, "serviceerror.NamespaceNotActive", recordings[0].Tags[metrics.ErrorTypeTagName])
+
+		rewriteTask(ctx, limiter, handler, cause, spool, finish)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		require.Empty(t, attempts)
+		require.Empty(t, results)
+		require.Len(t, capture.SnapshotMetric(metrics.TaskRewriteThrottles.Name()), 2)
+		require.Len(t, capture.SnapshotMetric(metrics.TaskRewrites.Name()), 2)
+	})
 }
 
 // TestTaskGC_BatchSize checks that acked tasks are deleted from persistence once

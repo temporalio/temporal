@@ -71,6 +71,7 @@ type (
 		ForwarderMaxOutstandingTasks             dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		ForwarderMaxRatePerSecond                dynamicconfig.FloatPropertyFnWithTaskQueueFilter
 		SessionWorkerQueueDrainMaxRatePerSecond  dynamicconfig.FloatPropertyFnWithTaskQueueFilter
+		TaskRewriteMaxRatePerSecond              dynamicconfig.FloatPropertyFnWithNamespaceFilter
 		ForwarderMaxChildrenPerNode              dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		VersionCompatibleSetLimitPerQueue        dynamicconfig.IntPropertyFnWithNamespaceFilter
 		VersionBuildIdLimitPerQueue              dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -194,6 +195,7 @@ type (
 
 		// Max rate at which a dead multi-session worker's queue asks History to unbind its backlog tasks' workflows
 		SessionWorkerQueueDrainMaxRatePerSecond func() float64
+		TaskRewriteMaxRatePerSecond             func() float64
 
 		GetUserDataLongPollTimeout dynamicconfig.DurationPropertyFn
 		GetUserDataMinWaitTime     time.Duration
@@ -343,6 +345,7 @@ func NewConfig(
 		ForwarderMaxOutstandingTasks:             dynamicconfig.MatchingForwarderMaxOutstandingTasks.Get(dc),
 		ForwarderMaxRatePerSecond:                dynamicconfig.MatchingForwarderMaxRatePerSecond.Get(dc),
 		SessionWorkerQueueDrainMaxRatePerSecond:  dynamicconfig.MatchingSessionWorkerQueueDrainMaxRatePerSecond.Get(dc),
+		TaskRewriteMaxRatePerSecond:              dynamicconfig.MatchingTaskRewriteMaxRatePerSecond.Get(dc),
 		ForwarderMaxChildrenPerNode:              dynamicconfig.MatchingForwarderMaxChildrenPerNode.Get(dc),
 		AlignMembershipChange:                    dynamicconfig.MatchingAlignMembershipChange.Get(dc),
 		GradualMembershipChange:                  dynamicconfig.MatchingGradualMembershipChange.Get(dc),
@@ -491,6 +494,9 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		},
 		SessionWorkerQueueDrainMaxRatePerSecond: func() float64 {
 			return config.SessionWorkerQueueDrainMaxRatePerSecond(ns.String(), taskQueueName, taskType)
+		},
+		TaskRewriteMaxRatePerSecond: func() float64 {
+			return config.TaskRewriteMaxRatePerSecond(ns.String())
 		},
 		PriorityLevels:             priorityLevels,
 		DefaultPriorityKey:         defaultPriorityKey,

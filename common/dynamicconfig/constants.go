@@ -1601,6 +1601,11 @@ backlog lag, count, and age for VERSIONED queues.`,
 		`MatchingSessionWorkerQueueDrainMaxRatePerSecond is the max rate at which a dead multi-session worker's queue asks
 History to unbind the workflows of its backlog tasks`,
 	)
+	MatchingTaskRewriteMaxRatePerSecond = NewNamespaceFloatSetting(
+		"matching.taskRewriteMaxRatePerSecond",
+		50,
+		`Maximum backlog task rewrite attempts per second per physical task queue, configured by namespace. Non-positive values disable the limit. This config is meant to protect the system against continuous task rewrites. When effective, it can slow down backlog processing, hence user impact.`,
+	)
 	MatchingForwarderMaxChildrenPerNode = NewTaskQueueIntSetting(
 		"matching.forwarderMaxChildrenPerNode",
 		20,

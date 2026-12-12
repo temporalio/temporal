@@ -133,11 +133,13 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 
 	// On other errors: ask backlog manager to re-spool to persistence
 	if err != nil {
-		if tr.backlogMgr.respoolTaskAfterError(task.event.Data) != nil {
-			return // task queue will unload now
-		}
+		tr.backlogMgr.respoolTaskAfterError(task.event.GetData(), err, func() { tr.ackTask(task) })
+		return
 	}
+	tr.ackTask(task)
+}
 
+func (tr *priTaskReader) ackTask(task *internalTask) {
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
 
