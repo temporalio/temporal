@@ -78,8 +78,11 @@ const (
 	MigrationHandoffFixes = 13
 	// update the desired time for a buffered start when refresh discovers the prior action completed
 	RefreshCompletionDesiredTime = 14
+	// record the custom search attribute diff in a SideEffect, so renaming or removing a
+	// search attribute alias can't change it on replay
+	StableCustomSearchAttributeDiff = 15
 	// LatestSchedulerWorkflowVersion is the newest workflow behavior this binary can activate.
-	LatestSchedulerWorkflowVersion SchedulerWorkflowVersion = RefreshCompletionDesiredTime
+	LatestSchedulerWorkflowVersion SchedulerWorkflowVersion = StableCustomSearchAttributeDiff
 )
 
 const (
@@ -1364,13 +1367,36 @@ func (s *scheduler) updateCustomSearchAttributes(searchAttributes *commonpb.Sear
 		return
 	}
 
+	var upsertMap map[string]any
+	if s.hasMinVersion(StableCustomSearchAttributeDiff) {
+		// The diff reads workflow.GetInfo().SearchAttributes, which the server aliases with the
+		// namespace's current mapping each time history is read, so an alias rename after the
+		// fact changes the diff on replay.
+		panicIfErr(workflow.SideEffect(s.ctx, func(workflow.Context) any {
+			return s.customSearchAttributesDiff(searchAttributes)
+		}).Get(&upsertMap))
+	} else {
+		upsertMap = s.customSearchAttributesDiff(searchAttributes)
+	}
+	if len(upsertMap) == 0 {
+		return
+	}
+	//nolint:staticcheck // SA1019 The untyped function here is more convenient.
+	if err := workflow.UpsertSearchAttributes(s.ctx, upsertMap); err != nil {
+		s.logger.Error("error updating search attributes of the scheule", "error", err)
+	}
+}
+
+// customSearchAttributesDiff returns the upsert that moves the workflow's current custom search
+// attributes to searchAttributes: changed values set, missing keys nil. Nil means no upsert.
+func (s *scheduler) customSearchAttributesDiff(searchAttributes *commonpb.SearchAttributes) map[string]any {
 	upsertMap := map[string]any{}
 	//workflowcheck:ignore (map iteration order does not affect history)
 	for key, valuePayload := range searchAttributes.GetIndexedFields() {
 		var value any
 		if err := payload.Decode(valuePayload, &value); err != nil {
 			s.logger.Error("error updating search attributes of the scheule", "error", err)
-			return
+			return nil
 		}
 		upsertMap[key] = value
 	}
@@ -1394,13 +1420,7 @@ func (s *scheduler) updateCustomSearchAttributes(searchAttributes *commonpb.Sear
 			delete(upsertMap, key)
 		}
 	}
-	if len(upsertMap) == 0 {
-		return
-	}
-	//nolint:staticcheck // SA1019 The untyped function here is more convenient.
-	if err := workflow.UpsertSearchAttributes(s.ctx, upsertMap); err != nil {
-		s.logger.Error("error updating search attributes of the scheule", "error", err)
-	}
+	return upsertMap
 }
 
 func (s *scheduler) updateMemoAndSearchAttributes() {
