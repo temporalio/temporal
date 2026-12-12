@@ -22,6 +22,8 @@ type registration struct {
 // Registry manages failpoint instances.
 // It supports concurrent registration and queries using immutable snapshots of registrations.
 type Registry struct {
+	registryExt
+
 	writeMu sync.Mutex
 	// failpoints holds the registrations of each key and is nil when empty. A key has few
 	// registrations, so lookup walks them.

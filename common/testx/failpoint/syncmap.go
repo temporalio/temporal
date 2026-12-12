@@ -10,8 +10,8 @@ type syncMap[K comparable, V any] struct {
 
 func (s *syncMap[K, V]) load(key K) (V, bool) {
 	v, ok := s.m.Load(key)
-	typed, isV := v.(V)
-	return typed, ok && isV
+	typed, _ := v.(V) //nolint:revive // a stored nil of an interface type is a hit
+	return typed, ok
 }
 
 func (s *syncMap[K, V]) store(key K, value V) {
@@ -20,6 +20,6 @@ func (s *syncMap[K, V]) store(key K, value V) {
 
 func (s *syncMap[K, V]) loadOrStore(key K, value V) (V, bool) {
 	v, loaded := s.m.LoadOrStore(key, value)
-	typed, isV := v.(V)
-	return typed, loaded && isV
+	typed, _ := v.(V) //nolint:revive // a stored nil of an interface type is a hit
+	return typed, loaded
 }

@@ -1,11 +1,21 @@
 //go:build test_dep
 
-package testhooks
+package testonlyfailpoint
 
 import (
 	"sync"
 	"sync/atomic"
+
+	"go.temporal.io/testx/failpoint"
 )
+
+// storeKey is the key of the hooks that a failpoint.Registry holds.
+type storeKey struct{}
+
+// Enabled is true when test hooks exist, that is with the test_dep build tag. Wrap work that only a
+// hook needs, such as building its scope, in `if Enabled { ... }`: the compiler removes the block
+// when Enabled is false.
+const Enabled = true
 
 type hookKey struct {
 	id    keyID
@@ -17,8 +27,8 @@ type hookEntry[T any] struct {
 	_     byte // Each registration has a distinct address even when T has zero size.
 }
 
-// TestHooks holds a registry of active test hooks. Create it with [NewTestHooks]
-// and use it with [Get] and [Set].
+// TestHooks holds the active test hooks of a failpoint.Registry. Create it with [NewTestHooksOn],
+// or with [NewTestHooks] for a registry of its own, and use it with [Get] and [Set].
 //
 // TestHooks are an inherently unclean way of writing tests. They require mixing test-only
 // concerns into production code. In general you should prefer other ways of writing tests
@@ -27,9 +37,19 @@ type TestHooks struct {
 	data *sync.Map
 }
 
-// NewTestHooks returns an empty registry.
+// NewTestHooks returns test hooks on a new registry.
 func NewTestHooks() TestHooks {
-	return TestHooks{data: &sync.Map{}}
+	return NewTestHooksOn(failpoint.NewRegistry())
+}
+
+// NewTestHooksOn returns the test hooks of registry. Every TestHooks on the same registry shares
+// its hooks, and a nil registry has none.
+func NewTestHooksOn(registry *failpoint.Registry) TestHooks {
+	if registry == nil {
+		return TestHooks{}
+	}
+	data := registry.Ext(storeKey{}, func() any { return &sync.Map{} }).(*sync.Map) //nolint:revive
+	return TestHooks{data: data}
 }
 
 // Get gets the value of a test hook from the registry.
@@ -99,7 +119,7 @@ func NewHook[T any, S any](key Key[T, S], value T) Hook {
 			typedScope, ok := scope.(S)
 			if !ok {
 				//nolint:forbidigo // A mismatched scope is a test configuration error.
-				panic("testhooks: scope type mismatch")
+				panic("testonlyfailpoint: scope type mismatch")
 			}
 			return Set(th, key, value, typedScope)
 		},
