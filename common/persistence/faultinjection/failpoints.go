@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
 
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/namespace"
@@ -84,6 +85,9 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 			}
 		}
 		scope := failpointscope.NamespaceScope(namespace.ID(rs.NamespaceID))
+		if rs.ShardID != 0 {
+			scope = append(scope, failpointscope.ShardID.Is(strconv.FormatInt(int64(rs.ShardID), 10)))
+		}
 		if err := wrapper.Before().FailWith(ctx, registry, target.Request, scope...); err != nil {
 			return &fault{err: withRequestShardID(err, rs.ShardID)}
 		}
