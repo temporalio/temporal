@@ -90,7 +90,7 @@ func (mdb *db) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	}
 	xtx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return nil, mdb.handle.ConvertError(err)
+		return nil, mdb.handle.ConvertErrorContext(ctx, err)
 	}
 	return newDB(mdb.dbKind, mdb.dbName, mdb.handle, xtx, mdb.logger), nil
 }
@@ -142,27 +142,27 @@ func (mdb *db) VerifyVersion() error {
 // Helper methods to hide common error handling
 func (mdb *db) ExecContext(ctx context.Context, stmt string, args ...any) (sql.Result, error) {
 	res, err := mdb.conn().ExecContext(ctx, stmt, args...)
-	return res, mdb.handle.ConvertError(err)
+	return res, mdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (mdb *db) GetContext(ctx context.Context, dest any, query string, args ...any) error {
 	err := mdb.conn().GetContext(ctx, dest, query, args...)
-	return mdb.handle.ConvertError(err)
+	return mdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (mdb *db) SelectContext(ctx context.Context, dest any, query string, args ...any) error {
 	err := mdb.conn().SelectContext(ctx, dest, query, args...)
-	return mdb.handle.ConvertError(err)
+	return mdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (mdb *db) NamedExecContext(ctx context.Context, query string, arg any) (sql.Result, error) {
 	res, err := mdb.conn().NamedExecContext(ctx, query, arg)
-	return res, mdb.handle.ConvertError(err)
+	return res, mdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (mdb *db) PrepareNamedContext(ctx context.Context, query string) (*sqlx.NamedStmt, error) {
 	stmt, err := mdb.conn().PrepareNamedContext(ctx, query)
-	return stmt, mdb.handle.ConvertError(err)
+	return stmt, mdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (mdb *db) Rebind(query string) string {
