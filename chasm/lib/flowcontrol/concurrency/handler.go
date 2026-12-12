@@ -231,10 +231,14 @@ func (h *Handler) applyBatch(
 		getWakeLevel:   func(wantTokens int32) (int64, bool) { return h.getWakeLevel(key, wantTokens) },
 	}
 
-	// TODO(fc): instead of depending on some arbitrary context, we should take the longest
-	// deadline among the input calls, create a detached context from that, add that deadline,
-	// and run the batch with that one.
-	batchCtx := items[0].ctx
+	batchCtx, cancel := contextutil.WithLatestDeadline(func(yield func(context.Context) bool) {
+		for _, it := range items {
+			if !yield(it.ctx) {
+				return
+			}
+		}
+	})
+	defer cancel()
 
 	if needStart {
 		opts = append(opts, chasm.WithBusinessIDPolicy(
