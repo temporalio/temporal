@@ -389,8 +389,6 @@ func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
 // ResumeScheduledDispatch recreates a dispatch that may have been discarded during parent pause.
 func (a *Activity) ResumeScheduledDispatch(ctx chasm.MutableContext) {
 	if TransitionStarted.Possible(a) {
-		// Invalidation already reissued the Schedule-to-Start timer with this stamp.
-		// Preserve the original dispatch time so a later pause retains its deadline.
 		a.reissueDispatch(ctx, a.LastAttempt.Get(ctx))
 	}
 }
