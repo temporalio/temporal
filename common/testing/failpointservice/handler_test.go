@@ -40,7 +40,7 @@ func TestValidation(t *testing.T) {
 		{name: "unknown key", target: &failpointservice.Target{Key: "remote.unknown"}, code: codes.NotFound, message: testFault.Name()},
 		{name: "missing key", code: codes.InvalidArgument, message: "key is required"},
 		{name: "wrong kind", target: &failpointservice.Target{Key: testSwitch.Name()}, code: codes.InvalidArgument, message: "requires a fault key"},
-		{name: "unknown scope", target: &failpointservice.Target{Key: testFault.Name(), Scope: map[string]string{"cluster": "a"}}, code: codes.InvalidArgument, message: "remoteCluster"},
+		{name: "unknown scope", target: &failpointservice.Target{Key: testFault.Name(), Scope: map[string]string{"cluster": "a"}}, code: codes.InvalidArgument, message: "known dimensions: namespaceID"},
 		{name: "empty scope value", target: &failpointservice.Target{Key: testFault.Name(), Scope: map[string]string{"namespaceID": ""}}, code: codes.InvalidArgument, message: "empty value"},
 		{name: "unspecified recurrence", target: fault, errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
 		{name: "unknown recurrence", target: fault, recurrence: enumsspb.FailpointRecurrence(42), errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
