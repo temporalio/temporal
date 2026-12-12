@@ -169,6 +169,28 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	blocking.Snd(ctx, tb, ch, value)
 }
 
+// Done returns a channel that closes when the context that [Suite.Rcv], [Suite.Snd]
+// and [Suite.Join] wait on ends: the test context ends or, once [Suite.Go] has
+// started a goroutine, a goroutine fails fatally. Use it as the exit case of a
+// select that waits on channels, so the select cannot block forever:
+//
+//	select {
+//	case v := <-ch:
+//		use(v)
+//	case <-s.Done():
+//		s.FailNow("timed out waiting for the result")
+//	}
+//
+// Unlike [Suite.Context] inside a Go callback, it does not close when the test
+// body returns.
+func (s *Suite[T]) Done() <-chan struct{} {
+	if !s.testState.goUsed.Load() {
+		return s.Context().Done()
+	}
+	ctx, _ := s.goroutineWaitScope()
+	return ctx.Done()
+}
+
 // Join waits for wg to finish or fails the test when its context ends.
 func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()
