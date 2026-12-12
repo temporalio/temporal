@@ -64,6 +64,11 @@ func (s *observerSuite) TestTrace() {
 	scopeSwitch.Trip(registry, tenant.Is("acme"), region.Is("r1"))
 	scopeSwitch.Trip(registry, tenant.Is("globex"))
 	s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), injected)
+	fp.Panic("injected panic", failpoint.Once)
+	s.PanicsWithValue("injected panic", func() {
+		_ = testFault.Fail(s.Context(), registry, tenant.Is("acme"))
+	})
+	s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")))
 	s.NoError(stop(s.Context()))
 
 	s.Equal([]string{
@@ -74,6 +79,7 @@ func (s *observerSuite) TestTrace() {
 		`CHAOS event=activation key="scope.a" rule="scope.*" active=false`,
 		`CHAOS event=fire key="scope.a" scope="tenant=acme,region=r1" execution=1 action=On rule="scope.*" scopematch="region=r1 and tenant=acme"`,
 		`CHAOS event=fire key="test.fault" scope="tenant=acme" execution=0 action=Return error="boom \"quoted\"\nsecond line"`,
+		`CHAOS event=fire key="test.fault" scope="tenant=acme" execution=0 action=Panic`,
 	}, strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"))
 }
 
