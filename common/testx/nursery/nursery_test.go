@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -159,7 +160,7 @@ func (s *GoroutineSuite) TestGoSkipReportsTheCallerOfTheWrapper() {
 		startWorker(tb, func(*nursery.T) { <-release })
 		tb.finish()
 		synctest.Wait()
-		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s", file, line+1)}, tb.errors())
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 	})
 }
 
@@ -241,6 +242,119 @@ func (s *GoroutineSuite) TestJoinCanRunAgain() {
 	})
 }
 
+func (s *GoroutineSuite) TestCallbackContextsStopWhenBodyReturns() {
+	s.Synctest(func(s *GoroutineSuite) {
+		type key struct{}
+
+		tb := newRecordingTB(s.T())
+		ready := make(chan context.Context, 1)
+		stopped := make(chan error, 1)
+		release := make(chan struct{})
+		defer close(release)
+		nursery.Go(tb, func(t *nursery.T) {
+			ctx := t.Context()
+			ready <- ctx
+			select {
+			case <-ctx.Done():
+				stopped <- context.Cause(ctx)
+			case <-release:
+			}
+		})
+
+		first := <-ready
+		s.NoError(first.Err())
+		testcontext.AttachDecorator(tb, "first", func(ctx context.Context) context.Context {
+			return context.WithValue(ctx, key{}, "decorated")
+		})
+		var latest context.Context
+		nursery.Go(tb, func(t *nursery.T) {
+			latest = t.Context()
+			require.Same(t, latest, t.Context())
+			require.Equal(t, "decorated", latest.Value(key{}))
+		})
+		synctest.Wait()
+
+		helpers := nursery.Context(tb)
+		start := time.Now()
+		nurseryjoin.Join(tb)
+		s.Equal(start, time.Now())
+		s.Empty(tb.errors())
+		s.False(tb.Failed())
+		s.NoError(helpers.Err())
+		s.NoError(nursery.Context(tb).Err())
+		s.ErrorIs(first.Err(), context.Canceled)
+		s.ErrorContains(<-stopped, "test body returned")
+		s.Same(context.Cause(first), context.Cause(latest))
+
+		testcontext.AttachDecorator(tb, "second", func(ctx context.Context) context.Context {
+			return context.WithValue(ctx, key{}, "latest")
+		})
+		nursery.Go(tb, func(t *nursery.T) {
+			ctx := t.Context()
+			require.Equal(t, "latest", ctx.Value(key{}))
+			require.Same(t, context.Cause(first), context.Cause(ctx))
+		})
+		nurseryjoin.Join(tb)
+		s.Empty(tb.errors())
+	})
+}
+
+func (s *GoroutineSuite) TestFailureAfterBodyReturnsAddsOneHint() {
+	const hint = "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the body (s.Join/s.Rcv) if its result matters"
+	for _, tc := range []struct {
+		name string
+		fail func(*nursery.T)
+	}{
+		{name: "Assertion", fail: func(t *nursery.T) { require.NoError(t, t.Context().Err()) }},
+		{name: "ErrorAndErrorf", fail: func(t *nursery.T) { t.Error("error"); t.Errorf("errorf") }},
+		{name: "Fail", fail: func(t *nursery.T) { t.Fail() }},
+		{name: "FailNow", fail: func(t *nursery.T) { t.FailNow() }},
+		{name: "Panic", fail: func(*nursery.T) { panic("worker panic") }}, //nolint:forbidigo // Exercise panic recovery in nursery.
+	} {
+		s.Run(tc.name, func(s *GoroutineSuite) {
+			s.Synctest(func(s *GoroutineSuite) {
+				tb := newRecordingTB(s.T())
+				release := make(chan struct{})
+				defer close(release)
+				nursery.Go(tb, func(t *nursery.T) {
+					select {
+					case <-t.Context().Done():
+						tc.fail(t)
+					case <-release:
+					}
+				})
+				synctest.Wait()
+				nurseryjoin.Join(tb)
+				s.True(tb.Failed())
+				hints := 0
+				for _, message := range tb.errors() {
+					hints += strings.Count(message, hint)
+				}
+				s.Equal(1, hints)
+			})
+		})
+	}
+}
+
+func (s *GoroutineSuite) TestFailureAfterBodyReturnsOmitsHintForExpiredContext() {
+	s.Synctest(func(s *GoroutineSuite) {
+		tb := newRecordingTB(s.T())
+		testcontext.For(tb, testcontext.WithTimeout(time.Second))
+		expired := make(chan error, 1)
+		nursery.Go(tb, func(t *nursery.T) {
+			ctx := t.Context()
+			<-ctx.Done()
+			expired <- context.Cause(ctx)
+			<-time.After(time.Second)
+			t.Errorf("worker failed")
+		})
+
+		s.ErrorIs(<-expired, context.DeadlineExceeded)
+		nurseryjoin.Join(tb)
+		s.Equal([]string{"worker failed"}, tb.errors())
+	})
+}
+
 func (s *GoroutineSuite) TestJoinTimeoutAndLateError() {
 	for _, join := range []string{"Join", "Cleanup"} {
 		s.Run(join, func(s *GoroutineSuite) {
@@ -264,7 +378,7 @@ func (s *GoroutineSuite) TestJoinTimeoutAndLateError() {
 				tb.finish()
 				s.Equal(10*time.Second, time.Since(start))
 				synctest.Wait()
-				s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s", file, line+1)}, tb.errors())
+				s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 
 				release <- struct{}{}
 				<-finished
@@ -357,6 +471,10 @@ func (r *recordingTB) Errorf(format string, args ...any) {
 	}
 	r.failed = true
 	r.messages = append(r.messages, fmt.Sprintf(format, args...))
+}
+
+func (r *recordingTB) Error(args ...any) {
+	r.Errorf("%s", fmt.Sprint(args...))
 }
 
 func (r *recordingTB) Fail() {

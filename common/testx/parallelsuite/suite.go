@@ -126,8 +126,11 @@ func (s *Suite[T]) AssertionT() require.TestingT {
 
 // Context returns the test-scoped context (created from [testcontext]).
 // Inside an [Await] callback, it returns the await-scoped context.
-// Inside a [Suite.Go] callback, it returns the nursery context, which is
-// canceled on the first fatal goroutine failure.
+// Inside a [Suite.Go] callback, it returns a context that is canceled when
+// the test method or subtest callback returns, before the goroutines are joined.
+// The first fatal goroutine failure also cancels it.
+// Use [context.WithoutCancel] if the callback needs a context that stays live
+// after the body returns.
 //
 // Call Context again to pick up a new deadline or decorator. See [testcontext.EnsureRemaining].
 func (s *Suite[T]) Context() context.Context {
@@ -187,6 +190,16 @@ func (s *Suite[T]) goroutineWaitScope() (context.Context, blocking.TestingT) {
 }
 
 // Go runs fn in a new goroutine with a suite whose assertions are safe there.
+// Inside fn, [Suite.Context] is canceled when the test method or subtest
+// callback returns, before the goroutines are joined. Goroutines that should
+// stop with the test can use that context directly.
+//
+// The helpers [Suite.Rcv], [Suite.Snd], and [Suite.Join] keep waiting across the
+// body return. Wait for a goroutine's result in the body with [Suite.Join] or
+// [Suite.Rcv]. The automatic join cleans up goroutines still running when the
+// body returns. Use [context.WithoutCancel] on the callback's context if the
+// goroutine needs it to stay live during the join.
+//
 // See [nursery.Go].
 func (s *Suite[T]) Go(fn func(T)) {
 	t := s.T()

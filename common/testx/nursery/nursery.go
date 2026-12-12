@@ -2,6 +2,7 @@ package nursery
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -15,23 +16,28 @@ import (
 const gracePeriod = 10 * time.Second
 
 var (
-	states        sync.Map // testing.TB to *testState
-	createStateMu sync.Mutex
+	states          sync.Map // testing.TB to *testState
+	createStateMu   sync.Mutex
+	errBodyReturned = errors.New("nursery: test body returned")
 )
 
 type testState struct {
-	tb     testing.TB
-	failed context.Context
-	cancel context.CancelFunc
+	tb      testing.TB
+	failed  context.Context
+	cancel  context.CancelFunc
+	stopped context.Context
+	stop    context.CancelCauseFunc
 
 	mu      sync.Mutex
 	running map[*T]startSite
 	idle    chan struct{}
 	closed  bool
 
-	contextMu sync.Mutex
-	base      context.Context
-	joined    context.Context
+	contextMu       sync.Mutex
+	base            context.Context
+	joined          context.Context
+	callback        context.Context
+	callbackCancels []context.CancelCauseFunc
 }
 
 type startSite struct {
@@ -63,8 +69,17 @@ func stateFor(tb testing.TB) *testState {
 	}
 
 	failed, cancel := context.WithCancel(parent)
-	state := &testState{tb: tb, failed: failed, cancel: cancel, running: make(map[*T]startSite)}
+	stopped, stop := context.WithCancelCause(failed)
+	state := &testState{
+		tb:      tb,
+		failed:  failed,
+		cancel:  cancel,
+		stopped: stopped,
+		stop:    stop,
+		running: make(map[*T]startSite),
+	}
 	tb.Cleanup(func() {
+		state.stopCallbacks()
 		state.cancel()
 		state.join(true)
 		createStateMu.Lock()
@@ -77,6 +92,10 @@ func stateFor(tb testing.TB) *testState {
 
 // Go runs fn in a new goroutine whose assertions are safe.
 // The goroutine is always joined before the test is done.
+// The callback's [T.Context] is canceled before the join, which runs during
+// cleanup for a standalone Go call. Wait in the test body if it needs the
+// goroutine's result. Use [context.WithoutCancel] if the goroutine needs a
+// context that stays live after the body returns.
 func Go(tb testing.TB, fn func(t *T)) {
 	GoSkip(tb, 1, fn)
 }
@@ -112,7 +131,7 @@ func GoSkip(tb testing.TB, skip int, fn func(t *T)) {
 		defer func() {
 			if value := recover(); value != nil {
 				t.Errorf("nursery: panic: %v\n%s", value, debug.Stack())
-				state.cancel()
+				state.fail()
 			}
 		}()
 		fn(t)
@@ -123,11 +142,15 @@ func init() {
 	nurseryjoin.Join = wait
 }
 
-// wait blocks until every goroutine started with tb has finished, for at most
-// 10 seconds. The cleanup registered by the first Go also joins them, so waiting
-// earlier is only needed by parallelsuite, which joins before a method's cleanups.
+// wait stops the callback contexts and waits at most 10 seconds for the
+// goroutines started with tb. Parallelsuite calls it when the body returns,
+// before the test's cleanups run.
 func wait(tb testing.TB) {
 	if state := loadState(tb); state != nil {
+		state.stopCallbacks()
+		if tb.Failed() {
+			state.fail()
+		}
 		state.join(false)
 	}
 }
@@ -135,6 +158,8 @@ func wait(tb testing.TB) {
 // Context returns the nursery context for tb. It inherits the current deadline
 // and decorators from [testcontext.For]. Call Context again to pick up changes.
 // The first fatal failure of any goroutine started with tb cancels every context returned.
+// These contexts stay live during the body-end join for helpers that wait on a
+// goroutine. Use [T.Context] for work that should stop when the body returns.
 // Like Go, it initializes the per-test state.
 func Context(tb testing.TB) context.Context {
 	if state := stateFor(tb); state != nil {
@@ -147,6 +172,10 @@ func Context(tb testing.TB) context.Context {
 func (s *testState) context() context.Context {
 	s.contextMu.Lock()
 	defer s.contextMu.Unlock()
+	return s.contextLocked()
+}
+
+func (s *testState) contextLocked() context.Context {
 	if parent := s.tb.Context(); parent.Err() != nil {
 		if s.joined != nil {
 			return s.joined
@@ -161,8 +190,45 @@ func (s *testState) context() context.Context {
 		context.AfterFunc(s.failed, cancel)
 		s.base = base
 		s.joined = ctx
+		s.callback = nil
 	}
 	return s.joined
+}
+
+func (s *testState) callbackContext() context.Context {
+	s.contextMu.Lock()
+	defer s.contextMu.Unlock()
+	parent := s.contextLocked()
+	if s.callback == nil {
+		ctx, cancel := context.WithCancelCause(parent)
+		if cause := context.Cause(s.stopped); cause != nil {
+			cancel(cause)
+		} else {
+			context.AfterFunc(s.stopped, func() { cancel(context.Cause(s.stopped)) })
+			s.callbackCancels = append(s.callbackCancels, cancel)
+		}
+		s.callback = ctx
+	}
+	return s.callback
+}
+
+func (s *testState) stopCallbacks() {
+	s.contextMu.Lock()
+	defer s.contextMu.Unlock()
+	s.stop(errBodyReturned)
+	// AfterFunc runs asynchronously. Cancel each context before the join starts.
+	cause := context.Cause(s.stopped)
+	for _, cancel := range s.callbackCancels {
+		cancel(cause)
+	}
+	s.callbackCancels = nil
+}
+
+func (s *testState) fail() {
+	// Let an in-progress body stop set the cause before the parent can cancel the callbacks.
+	s.contextMu.Lock()
+	defer s.contextMu.Unlock()
+	s.cancel()
 }
 
 func (s *testState) finished(t *T) {
@@ -191,7 +257,7 @@ func (s *testState) join(cleanup bool) {
 				if !s.closed && len(s.running) > 0 {
 					s.closed = true
 					for _, site := range s.running {
-						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s", site.file, site.line, gracePeriod)
+						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", site.file, site.line, gracePeriod)
 					}
 				}
 				return

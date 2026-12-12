@@ -2,7 +2,9 @@ package nursery
 
 import (
 	"context"
+	"fmt"
 	"runtime"
+	"sync"
 
 	"github.com/stretchr/testify/require"
 )
@@ -10,14 +12,25 @@ import (
 // T is the assertion target for a goroutine started by [Go].
 type T struct {
 	state *testState
+
+	contextMu sync.Mutex
+	ctx       context.Context
+	hinted    bool
 }
 
 var _ require.TestingT = (*T)(nil)
 
-// Context returns the same per-test context as [Context]. Call it again to pick
-// up a new deadline or decorator. The first fatal failure of any of the test's
-// goroutines started by [Go] cancels every context returned.
-func (t *T) Context() context.Context { return t.state.context() }
+// Context returns the callback's context. It is canceled before the goroutines
+// are joined or when any goroutine started by [Go] fails fatally. Call Context
+// again to pick up a new deadline or decorator. Use [context.WithoutCancel] if
+// the callback needs a context that stays live after the test body returns.
+func (t *T) Context() context.Context {
+	ctx := t.state.callbackContext()
+	t.contextMu.Lock()
+	defer t.contextMu.Unlock()
+	t.ctx = ctx
+	return ctx
+}
 
 // Name returns the underlying test's name.
 func (t *T) Name() string { return t.state.tb.Name() }
@@ -35,7 +48,11 @@ func (t *T) Errorf(format string, args ...any) {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.tb.Helper()
-		s.tb.Errorf(format, args...)
+		if hint := t.takeStopHint(); hint != "" {
+			s.tb.Errorf("%s\n%s", fmt.Sprintf(format, args...), hint)
+		} else {
+			s.tb.Errorf(format, args...)
+		}
 	}
 }
 
@@ -46,7 +63,11 @@ func (t *T) Error(args ...any) {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.tb.Helper()
-		s.tb.Error(args...)
+		if hint := t.takeStopHint(); hint != "" {
+			s.tb.Errorf("%s%s", fmt.Sprintln(args...), hint)
+		} else {
+			s.tb.Error(args...)
+		}
 	}
 }
 
@@ -56,8 +77,23 @@ func (t *T) Fail() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
-		s.tb.Fail()
+		if hint := t.takeStopHint(); hint != "" {
+			s.tb.Helper()
+			s.tb.Errorf("%s", hint)
+		} else {
+			s.tb.Fail()
+		}
 	}
+}
+
+func (t *T) takeStopHint() string {
+	t.contextMu.Lock()
+	defer t.contextMu.Unlock()
+	if t.hinted || t.ctx == nil || context.Cause(t.ctx) != errBodyReturned {
+		return ""
+	}
+	t.hinted = true
+	return "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the body (s.Join/s.Rcv) if its result matters"
 }
 
 // FailNow marks the underlying test as failed, cancels the nursery contexts and exits
@@ -65,7 +101,7 @@ func (t *T) Fail() {
 // calls it without a preceding Errorf still fails the test.
 func (t *T) FailNow() {
 	t.Fail()
-	t.state.cancel()
+	t.state.fail()
 	runtime.Goexit()
 }
 

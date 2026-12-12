@@ -476,6 +476,163 @@ func (s *goSuite) TestWorkerContextUsesTestContext() {
 	close(attached)
 }
 
+func (s *goSuite) TestWorkerLoopAndPollStopWhenMethodReturns() {
+	ready := make(chan context.Context, 2)
+	s.Go(func(s *goSuite) {
+		ready <- s.Context()
+		watchdog := time.After(time.Second)
+		for s.Context().Err() == nil {
+			select {
+			case <-watchdog:
+				s.FailNow("worker loop did not stop")
+			default:
+				runtime.Gosched()
+			}
+		}
+		s.ErrorContains(context.Cause(s.Context()), "test body returned")
+	})
+	s.Go(func(s *goSuite) {
+		ctx := s.Context()
+		ready <- ctx
+		select {
+		case <-ctx.Done():
+			s.ErrorContains(context.Cause(ctx), "test body returned")
+		case <-time.After(time.Second):
+			s.FailNow("worker poll did not stop")
+		}
+	})
+
+	s.NoError(s.Rcv(ready).Err())
+	s.NoError(s.Rcv(ready).Err())
+}
+
+func (s *goSuite) TestWorkerContextWithoutCancelStaysLiveDuringJoin() {
+	s.Run("subtest", func(s *goSuite) {
+		ready := make(chan struct{})
+		s.Go(func(s *goSuite) {
+			ctx := s.Context()
+			detached := context.WithoutCancel(ctx)
+			close(ready)
+			select {
+			case <-ctx.Done():
+				s.ErrorContains(context.Cause(ctx), "test body returned")
+				s.NoError(detached.Err())
+			case <-time.After(time.Second):
+				s.FailNow("subtest worker context did not stop")
+			}
+		})
+		s.Rcv(ready)
+	})
+}
+
+func (s *goSuite) TestReadersFinishAfterBodyReleasesBarrier() {
+	s.Synctest(func(s *goSuite) {
+		const readers = 1024
+		var barrier sync.WaitGroup
+		barrier.Add(1)
+		value := make(chan struct{})
+		finished := make(chan struct{}, readers)
+		for range readers {
+			s.Go(func(s *goSuite) {
+				s.Join(&barrier)
+				<-value
+				finished <- struct{}{}
+			})
+		}
+		s.Go(func(s *goSuite) {
+			s.Join(&barrier)
+			<-time.After(time.Millisecond)
+			close(value)
+		})
+		s.T().Cleanup(func() {
+			s.Len(finished, readers)
+		})
+		synctest.Wait()
+		barrier.Done()
+	})
+}
+
+func (s *goSuite) TestWorkerSendsAfterContextBoundCall() {
+	for _, tc := range []struct {
+		name    string
+		receive bool
+	}{
+		{name: "BodyReceives", receive: true},
+		{name: "BodyReturns"},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				results := make(chan error, 1)
+				s.Go(func(s *goSuite) {
+					ctx := s.Context()
+					select {
+					case <-time.After(time.Second):
+					case <-ctx.Done():
+					}
+					s.Snd(results, context.Cause(ctx))
+				})
+				if tc.receive {
+					s.NoError(s.Rcv(results))
+				} else {
+					s.T().Cleanup(func() {
+						select {
+						case cause := <-results:
+							s.ErrorContains(cause, "test body returned")
+						default:
+							s.FailNow("worker did not send its result")
+						}
+					})
+					synctest.Wait()
+				}
+			})
+		})
+	}
+}
+
+func (s *goSuite) TestFailedBodyUnblocksWorkerSend() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		afterSend := false
+		s.Go(func(s *goSuite) {
+			s.Snd(make(chan int), 1)
+			afterSend = true
+		})
+		synctest.Wait()
+
+		tb.Fail()
+		start := time.Now()
+		s.waitForGoroutines()
+		s.Equal(start, time.Now())
+		s.False(afterSend)
+		s.Equal([]string{"context ended while waiting to send to channel: context canceled"}, tb.errors)
+	})
+}
+
+func (s *goSuite) TestCapturedOuterContextCanCauseJoinTimeout() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		outer := s.Context()
+		release := make(chan struct{})
+		defer close(release)
+
+		_, file, line, _ := runtime.Caller(0)
+		s.Go(func(*goSuite) {
+			select {
+			case <-outer.Done():
+			case <-release:
+			}
+		})
+		synctest.Wait()
+		start := time.Now()
+		s.waitForGoroutines()
+		s.Equal(10*time.Second, time.Since(start))
+		s.NoError(outer.Err())
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors)
+	})
+}
+
 func (s *goSuite) TestWorkerAssertionReportsAtCallSite() {
 	s.Synctest(func(s *goSuite) {
 		tb := &goRecordingTB{TB: s.T()}
@@ -594,12 +751,14 @@ type goRecordingTB struct {
 	testing.TB
 	errors []string
 	fatals []string
-	failed bool
+	failed atomic.Bool
 }
 
 func (*goRecordingTB) Helper() {}
 
-func (r *goRecordingTB) Fail() { r.failed = true }
+func (r *goRecordingTB) Fail() { r.failed.Store(true) }
+
+func (r *goRecordingTB) Failed() bool { return r.failed.Load() }
 
 func (r *goRecordingTB) Errorf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
