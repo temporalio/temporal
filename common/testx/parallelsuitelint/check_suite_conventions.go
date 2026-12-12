@@ -13,6 +13,7 @@ import (
 //	require.Equal(s.T(), 1, 1)           // reported: use suite assertion methods directly
 //	s.T().Parallel()                     // reported: the suite runner controls parallelism
 //	await.RequireTrue(s.T(), f, d, i)    // reported: use suite AwaitTrue instead of await.RequireTrue
+//	s.T().Context()                      // reported: use s.Context()
 func checkSuiteConventions(pass *analysis.Pass) {
 	for _, file := range pass.Files {
 		for node := range ast.Preorder(file) {
@@ -73,6 +74,7 @@ func checkSuiteNames(pass *analysis.Pass, fields []*ast.Field, message string) {
 //	s.T().Run("child", f)   // reported: use suite Run or RunSequential
 //	s.T().Parallel()        // reported: the suite runner controls parallelism
 //	s.T().Fatalf("boom")    // reported: use suite assertion methods directly
+//	s.T().Context()         // reported: use s.Context()
 func checkSuiteCall(pass *analysis.Pass, call *ast.CallExpr) {
 	fn := calledFunction(pass, call.Fun)
 	if fn == nil || fn.Pkg() == nil {
@@ -115,6 +117,29 @@ func checkSuiteCall(pass *analysis.Pass, call *ast.CallExpr) {
 		pass.Reportf(call.Pos(), "do not call Parallel on a suite test handle; the suite runner controls parallelism")
 	case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
 		pass.Reportf(call.Pos(), "use suite assertion methods directly")
+	case "Context":
+		if fn.Pkg().Path() != "testing" {
+			return
+		}
+		accessor := suiteAccessor(pass, sel.X)
+		if !testHandles[accessor.Sel.Name] {
+			return
+		}
+		diagnostic := analysis.Diagnostic{
+			Pos:     call.Pos(),
+			Message: "use s.Context() instead of the test handle's Context",
+		}
+		if receiver, ok := accessor.X.(*ast.Ident); ok {
+			diagnostic.SuggestedFixes = []analysis.SuggestedFix{{
+				Message: "Use the suite's Context method",
+				TextEdits: []analysis.TextEdit{{
+					Pos:     call.Pos(),
+					End:     call.End(),
+					NewText: []byte(receiver.Name + ".Context()"),
+				}},
+			}}
+		}
+		pass.Report(diagnostic)
 	default:
 	}
 }
