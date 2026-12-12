@@ -67,6 +67,12 @@ func (s *nDCEventReapplicationSuite) SetupTest() {
 	s.hsmNode = root
 }
 
+func (s *nDCEventReapplicationSuite) newReapplyMutableState(withoutTracking func(func() error) error) *historyi.MockMutableState {
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().WithoutHistoryAttachmentEventTracking(gomock.Any()).DoAndReturn(withoutTracking).Times(1)
+	return ms
+}
+
 func (s *nDCEventReapplicationSuite) TearDownTest() {
 	s.controller.Finish()
 }
@@ -101,7 +107,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_WorkflowExec
 	}
 	attr := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -151,7 +157,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_WorkflowExec
 	}
 	attr := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -211,7 +217,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Signal() {
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -263,7 +269,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {
 		},
 	} {
 
-		msCurrent := historyi.NewMockMutableState(s.controller)
+		msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 		msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 		msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 		updateRegistry := update.NewRegistry(msCurrent)
@@ -312,7 +318,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_Noop() {
 		}},
 	}
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -356,7 +362,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_PartialAppliedEvent() {
 	}
 	attr1 := event1.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -404,7 +410,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_Error() {
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -444,7 +450,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Termination(
 			Identity: "test",
 		}},
 	}
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -502,7 +508,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_NoPendingWor
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
@@ -556,7 +562,7 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_PausedWorkflow_NoWorkflow
 	}
 	attr := event.GetWorkflowExecutionSignaledEventAttributes()
 
-	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent := s.newReapplyMutableState(func(f func() error) error { return f() })
 	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
 	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
 	updateRegistry := update.NewRegistry(msCurrent)
