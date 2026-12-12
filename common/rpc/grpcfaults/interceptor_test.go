@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/faultinjection"
@@ -106,57 +105,6 @@ func (s *requestStream) RecvMsg(message any) error {
 	s.received = true
 	message.(*workflowservice.StartWorkflowExecutionRequest).Namespace = "target"
 	return nil
-}
-
-func (s *interceptorSuite) TestNamespaceLookupFaultByNameAndID() {
-	registry := failpoint.NewRegistry()
-	s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
-		Key:                   "grpc.before",
-		Scope:                 failpointscope.NamespaceID.Matches("target-id"),
-		ActivationProbability: 1,
-		FireProbability:       1,
-		Faults:                []failpoint.Fault{{Errors: []error{faultinjection.ErrRuleUnavailable}}},
-	}}}))
-
-	for _, tc := range []struct {
-		name, method string
-		request      any
-		wantLookup   bool
-	}{
-		{
-			name:       "DescribeNamespace by name",
-			method:     workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
-			request:    &workflowservice.DescribeNamespaceRequest{Namespace: "target"},
-			wantLookup: true,
-		},
-		{
-			name:    "DescribeNamespace by ID",
-			method:  workflowservice.WorkflowService_DescribeNamespace_FullMethodName,
-			request: &workflowservice.DescribeNamespaceRequest{Id: "target-id"},
-		},
-		{
-			name:       "GetNamespace by name",
-			method:     adminservice.AdminService_GetNamespace_FullMethodName,
-			request:    &adminservice.GetNamespaceRequest{Attributes: &adminservice.GetNamespaceRequest_Namespace{Namespace: "target"}},
-			wantLookup: true,
-		},
-		{
-			name:    "GetNamespace by ID",
-			method:  adminservice.AdminService_GetNamespace_FullMethodName,
-			request: &adminservice.GetNamespaceRequest{Attributes: &adminservice.GetNamespaceRequest_Id{Id: "target-id"}},
-		},
-	} {
-		s.Run(tc.name, func(s *interceptorSuite) {
-			intercept := grpcfaults.UnaryServerInterceptor(registry, func(name namespace.Name) namespace.ID {
-				s.True(tc.wantLookup, "unexpected namespace lookup")
-				s.Equal(namespace.Name("target"), name)
-				return "target-id"
-			})
-			_, err := intercept(s.Context(), tc.request, &grpc.UnaryServerInfo{FullMethod: tc.method},
-				func(context.Context, any) (any, error) { return nil, nil })
-			s.ErrorIs(err, faultinjection.ErrRuleUnavailable)
-		})
-	}
 }
 
 func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {

@@ -31,7 +31,7 @@ func (s *wrapSuite) request(method, path string) *http.Request {
 func (s *wrapSuite) TestBroadRuleSamplesAcrossPaths() {
 	injectedErr := errors.New("injected")
 	rules := failpoint.RuleSet{Seed: 42, Rules: []failpoint.Rule{{
-		Key:                   "http.before",
+		Key:                   "http.call.before",
 		Scope:                 failpointscope.NamespaceID.Matches("target"),
 		ActivationProbability: 1,
 		FireProbability:       0.5,
