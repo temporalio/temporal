@@ -35,7 +35,7 @@ type Registry struct {
 	// a lock; SetRules replaces it whole.
 	rules atomic.Pointer[ruleList]
 
-	observers observerHub
+	handlers eventHandlers
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -195,7 +195,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 	case len(set.Rules) == 0:
 		r.replaceRules(nil)
 	case !prev.sameAs(set):
-		r.replaceRules(newRuleList(set, prev, r.observers.snapshot))
+		r.replaceRules(newRuleList(set, prev, r.handlers.snapshot))
 	default:
 	}
 	return nil

@@ -2,8 +2,8 @@ package failpoint
 
 import (
 	"context"
-	"sync"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -13,7 +13,7 @@ type ruleList struct {
 	seed  uint64
 	rules []*ruleState
 	// Get the emitter before passing a scope so variadic scopes can stay on the stack.
-	emit func() *observerList
+	emit func() *handlerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
 	byKey syncMap[registryKey, []candidate]
@@ -23,7 +23,7 @@ type ruleList struct {
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList, emit func() *observerList) *ruleList {
+func newRuleList(set RuleSet, prev *ruleList, emit func() *handlerList) *ruleList {
 	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules)), emit: emit}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
@@ -84,7 +84,7 @@ func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate 
 		}
 		st, created := rule.keyState(l.seed, key.name)
 		if created {
-			l.emit().enqueue(ctx, Event{Kind: EventActivation, Name: key.name, Active: st.activated}, nil, &rule.rule)
+			l.emit().sendActivation(ctx, Activation{Decision: Decision{Name: key.name}, Active: st.activated}, &rule.rule)
 		}
 		cs = append(cs, candidate{rule: rule, key: st})
 	}
@@ -185,21 +185,15 @@ func (c candidate) fire(ctx context.Context, list *ruleList, name string, scope 
 		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
 	}
 	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
-	action := ActionOn
-	switch {
-	case result.err != nil:
-		action = ActionError
-	case fault.Delay != (Delay{}):
-		action = ActionDelay
-	default:
-	}
+	// A rule fire is a return of true or of an error, or a pause for a delay.
+	action := ActionReturn
 	if fault.Delay != (Delay{}) {
+		action = ActionPause
 		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
 		result.released = c.rule.released
 	}
-	list.emit().enqueue(ctx, Event{
-		Kind:      EventFire,
-		Name:      name,
+	list.emit().sendFire(ctx, Fire{
+		Decision:  Decision{Name: name},
 		Execution: n,
 		Action:    action,
 		Err:       result.err,
