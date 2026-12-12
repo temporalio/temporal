@@ -34,6 +34,16 @@ type WorkflowResetSuite struct {
 	parallelsuite.Suite[*WorkflowResetSuite]
 }
 
+// versioningConfig contains configuration for setting up versioned pollers.
+type versioningConfig struct {
+	// Required indicates whether a versioned poller should be started for a particular test.
+	Required bool
+	// DeploymentName is the deployment name for versioning.
+	DeploymentName string
+	// BuildID is the build ID for versioning.
+	BuildID string
+}
+
 func TestWorkflowResetTestSuite(t *testing.T) {
 	parallelsuite.Run(t, &WorkflowResetSuite{})
 }
@@ -42,7 +52,7 @@ func TestWorkflowResetTestSuite(t *testing.T) {
 func (s *WorkflowResetSuite) TestNoBaseCurrentRunning() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true, versioningConfig{})
 	currentRunID := runIDs[0]
 
 	// Reset the current run (i.e don't give an explicit runID)
@@ -71,7 +81,7 @@ func (s *WorkflowResetSuite) TestNoBaseCurrentRunning() {
 func (s *WorkflowResetSuite) TestNoBaseCurrentClosed() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, false)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, false, versioningConfig{})
 	currentRunID := runIDs[0]
 
 	// Reset the current run (i.e don't give an explicit runID)
@@ -100,7 +110,7 @@ func (s *WorkflowResetSuite) TestNoBaseCurrentClosed() {
 func (s *WorkflowResetSuite) TestSameBaseCurrentRunning() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[0]
 
@@ -114,7 +124,7 @@ func (s *WorkflowResetSuite) TestSameBaseCurrentRunning() {
 func (s *WorkflowResetSuite) TestSameBaseCurrentClosed() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, false)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, false, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[0]
 
@@ -127,7 +137,7 @@ func (s *WorkflowResetSuite) TestSameBaseCurrentClosed() {
 func (s *WorkflowResetSuite) TestDifferentBaseCurrentRunning() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, true)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, true, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[1]
 
@@ -140,7 +150,7 @@ func (s *WorkflowResetSuite) TestDifferentBaseCurrentRunning() {
 func (s *WorkflowResetSuite) TestDifferentBaseCurrentClosed() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, false)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, false, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[1]
 
@@ -153,7 +163,7 @@ func (s *WorkflowResetSuite) TestDifferentBaseCurrentClosed() {
 func (s *WorkflowResetSuite) TestRepeatedResets() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, false)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 2, false, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[1]
 
@@ -218,7 +228,7 @@ func (s *WorkflowResetSuite) TestRepeatedResets_FailedWorkflowDoesNotDoubleCount
 func (s *WorkflowResetSuite) TestWithMoreClosedRuns() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 5, false)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 5, false, versioningConfig{})
 	baseRunID := runIDs[0]
 	currentRunID := runIDs[4]
 	noChangeRuns := runIDs[1:4]
@@ -237,7 +247,7 @@ func (s *WorkflowResetSuite) TestWithMoreClosedRuns() {
 func (s *WorkflowResetSuite) TestOriginalExecutionRunId() {
 	env := testcore.NewEnv(s.T())
 	workflowID := env.Tv().WorkflowID()
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true, versioningConfig{})
 	baseRunID := runIDs[0]
 	// Reset the current run repeatedly. Verify that each time the new run points to the original baseRunID
 	for range 5 {
@@ -261,8 +271,11 @@ func (s *WorkflowResetSuite) TestResetWorkflowWithOptionsUpdate() {
 	// Setup runs with versioning enabled so that the version is present in the task queue before the
 	// versioning override is set.
 	workflowID := env.Tv().WorkflowID()
-	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
-	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true)
+	runIDs := s.prepareWorkflowRuns(env, workflowID, 1, true, versioningConfig{
+		Required:       true,
+		DeploymentName: deploymentName,
+		BuildID:        buildID,
+	})
 	currentRunID := runIDs[0]
 
 	override := &workflowpb.VersioningOverride{
@@ -334,12 +347,11 @@ func (s *WorkflowResetSuite) TestBatchResetWithOptionsUpdate() {
 	buildID := "v.456"
 
 	// Setup runs
+	versioningConfig := versioningConfig{Required: true, DeploymentName: deploymentName, BuildID: buildID}
 	workflowID1 := env.Tv().Sub("workflow-1").WorkflowID()
-	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
-	runIDs1 := s.prepareWorkflowRuns(env, workflowID1, 1, true)
+	runIDs1 := s.prepareWorkflowRuns(env, workflowID1, 1, true, versioningConfig)
 	workflowID2 := env.Tv().Sub("workflow-2").WorkflowID()
-	s.startVersionedPollerAndValidate(env, deploymentName, buildID)
-	runIDs2 := s.prepareWorkflowRuns(env, workflowID2, 1, true)
+	runIDs2 := s.prepareWorkflowRuns(env, workflowID2, 1, true, versioningConfig)
 
 	// Create versioning override for post-reset operations
 	override := &workflowpb.VersioningOverride{
@@ -500,8 +512,13 @@ func (s *WorkflowResetSuite) assertResetWorkflowLink(env *testcore.TestEnv, work
 }
 
 // prepareWorkflowRuns prepares a workflow with n runs. If isCurrentRunning is true then the last run is kept open.
-func (s *WorkflowResetSuite) prepareWorkflowRuns(env *testcore.TestEnv, workflowID string, n int, isCurrentRunning bool) []string {
+func (s *WorkflowResetSuite) prepareWorkflowRuns(env *testcore.TestEnv, workflowID string, n int, isCurrentRunning bool, versioningConfig versioningConfig) []string {
 	var runIDs []string
+
+	// If versioning is requested, start a versioned poller and validate version membership
+	if versioningConfig.Required {
+		s.startVersionedPollerAndValidate(env, versioningConfig.DeploymentName, versioningConfig.BuildID)
+	}
 
 	for i := 0; i < n-1; i++ {
 		runIDs = append(runIDs, s.prepareSingleRun(env, workflowID, false))
