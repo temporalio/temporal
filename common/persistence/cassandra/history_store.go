@@ -1,7 +1,9 @@
 package cassandra
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -12,6 +14,10 @@ import (
 )
 
 const (
+	// byteLimitedFetchSize is the most rows a byte-limited history read fetches at a time. A smaller
+	// fetch reads less past the byte limit, a larger one makes fewer round trips.
+	byteLimitedFetchSize = 8
+
 	// below are templates for history_node table
 	v2templateUpsertHistoryNode = `INSERT INTO history_node (` +
 		`tree_id, branch_id, node_id, prev_txn_id, txn_id, data, data_encoding) ` +
@@ -166,12 +172,31 @@ func (h *HistoryStore) ReadHistoryBranch(
 		queryString = v2templateReadHistoryNode
 	}
 
-	query := h.Session.Query(queryString, treeID, branchID, request.MinNodeID, request.MaxNodeID).WithContext(ctx)
+	token, err := decodeHistoryPageToken(request.NextPageToken)
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgumentf("ReadHistoryBranch - invalid page token: %v", err)
+	}
+	minNodeID, maxNodeID := request.MinNodeID, request.MaxNodeID
+	if token.ResumeNodeID != 0 {
+		if request.ReverseOrder {
+			maxNodeID = min(maxNodeID, token.ResumeNodeID)
+		} else {
+			minNodeID = max(minNodeID, token.ResumeNodeID)
+		}
+	}
+	query := h.Session.Query(queryString, treeID, branchID, minNodeID, maxNodeID).WithContext(ctx)
 
-	iter := query.PageSize(request.PageSize).PageState(request.NextPageToken).Iter()
+	if request.PageSizeBytes > 0 && !request.MetadataOnly {
+		return h.readHistoryBranchByBytes(query, request, token)
+	}
+
+	iter := query.PageSize(request.PageSize).PageState(token.PageState).Iter()
 	var pagingToken []byte
 	if len(iter.PageState()) > 0 {
-		pagingToken = iter.PageState()
+		pagingToken, err = encodeHistoryPageToken(historyPageToken{ResumeNodeID: token.ResumeNodeID, PageState: iter.PageState()})
+		if err != nil {
+			return nil, serviceerror.NewInternalf("ReadHistoryBranch - unable to encode page token: %v", err)
+		}
 	}
 
 	nodes := make([]p.InternalHistoryNode, 0, request.PageSize)
@@ -189,6 +214,98 @@ func (h *HistoryStore) ReadHistoryBranch(
 		Nodes:         nodes,
 		NextPageToken: pagingToken,
 	}, nil
+}
+
+// readHistoryBranchByBytes reads nodes until the next node would take the page past
+// request.PageSizeBytes, or the page holds request.PageSize nodes. A page never splits the versions of
+// one node. CQL cannot select the size of a blob, so the node that ends the page is read here and again
+// by the next page. A gocql page state cannot resume in the middle of a fetch, so a page that stops
+// early returns a token that restarts the query at the node it stopped on.
+func (h *HistoryStore) readHistoryBranchByBytes(
+	query gocql.Query,
+	request *p.InternalReadHistoryBranchRequest,
+	token historyPageToken,
+) (*p.InternalReadHistoryBranchResponse, error) {
+	fetchSize := min(request.PageSize, byteLimitedFetchSize)
+	var nodes []p.InternalHistoryNode
+	nodeCount, size := 0, 0
+	var next *p.InternalHistoryNode
+	pageState := token.PageState
+	for next == nil {
+		iter := query.PageSize(fetchSize).PageState(pageState).Iter()
+		for {
+			message := make(map[string]any)
+			if !iter.MapScan(message) {
+				break
+			}
+			node := convertHistoryNode(message)
+			newNode := len(nodes) == 0 || node.NodeID != nodes[len(nodes)-1].NodeID
+			if newNode && len(nodes) > 0 && (nodeCount >= request.PageSize || size+len(node.Events.Data) > request.PageSizeBytes) {
+				next = &node
+				break
+			}
+			if newNode {
+				nodeCount++
+			}
+			nodes = append(nodes, node)
+			size += len(node.Events.Data)
+		}
+		pageState = iter.PageState()
+		if err := iter.Close(); err != nil {
+			return nil, gocql.ConvertError("ReadHistoryBranch", err)
+		}
+		if len(pageState) == 0 {
+			break
+		}
+	}
+
+	var pagingToken []byte
+	if next != nil {
+		resume := next.NodeID // forward reads continue from the next node
+		if request.ReverseOrder {
+			resume = next.NodeID + 1 // the reverse query's upper bound is exclusive
+		}
+		var err error
+		pagingToken, err = encodeHistoryPageToken(historyPageToken{ResumeNodeID: resume})
+		if err != nil {
+			return nil, serviceerror.NewInternalf("ReadHistoryBranch - unable to encode page token: %v", err)
+		}
+	}
+	return &p.InternalReadHistoryBranchResponse{
+		Nodes:         nodes,
+		NextPageToken: pagingToken,
+	}, nil
+}
+
+// historyPageTokenPrefix marks a history page token written by this store that carries a resume node.
+// Tokens without it are plain gocql page states, as written before byte-limited reads existed.
+var historyPageTokenPrefix = []byte("\x00temporal-history-page:")
+
+// historyPageToken continues a history read. ResumeNodeID, when set, narrows the query: forward reads
+// start at that node, reverse reads stop below it. PageState pages through that narrowed query.
+type historyPageToken struct {
+	ResumeNodeID int64  `json:",omitempty"`
+	PageState    []byte `json:",omitempty"`
+}
+
+func decodeHistoryPageToken(data []byte) (historyPageToken, error) {
+	if !bytes.HasPrefix(data, historyPageTokenPrefix) {
+		return historyPageToken{PageState: data}, nil
+	}
+	var token historyPageToken
+	err := json.Unmarshal(data[len(historyPageTokenPrefix):], &token)
+	return token, err
+}
+
+func encodeHistoryPageToken(token historyPageToken) ([]byte, error) {
+	if token.ResumeNodeID == 0 {
+		return token.PageState, nil
+	}
+	data, err := json.Marshal(token)
+	if err != nil {
+		return nil, err
+	}
+	return append(bytes.Clone(historyPageTokenPrefix), data...), nil
 }
 
 // ForkHistoryBranch forks a new branch from an existing branch

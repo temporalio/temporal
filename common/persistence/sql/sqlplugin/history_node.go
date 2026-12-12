@@ -18,6 +18,9 @@ type (
 		TxnID        int64
 		Data         []byte
 		DataEncoding string
+		// DataSize is the length of Data in bytes. It is only set by a DataSizeOnly select, which
+		// leaves Data and DataEncoding empty.
+		DataSize int64
 	}
 
 	// HistoryNodeSelectFilter contains the column names within history_node table that
@@ -32,6 +35,9 @@ type (
 		MaxTxnID     int64
 		PageSize     int
 		MetadataOnly bool
+		// DataSizeOnly selects node_id, prev_txn_id, txn_id and the size of data instead of data itself,
+		// in the same order as the full select, so a caller can see how many rows fit a byte budget.
+		DataSizeOnly bool
 		ReverseOrder bool
 	}
 

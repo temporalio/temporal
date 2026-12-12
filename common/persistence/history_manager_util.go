@@ -30,7 +30,7 @@ func ReadFullPageEvents(
 		}
 		historyEvents = append(historyEvents, response.HistoryEvents...)
 		size += response.Size
-		if len(historyEvents) >= req.PageSize || len(response.NextPageToken) == 0 {
+		if pageFull(len(historyEvents), size, req.PageSize, req.PageSizeBytes) || len(response.NextPageToken) == 0 {
 			return historyEvents, size, response.NextPageToken, nil
 		}
 		req.NextPageToken = response.NextPageToken
@@ -54,7 +54,7 @@ func ReadFullPageRawEvents(
 		}
 		blobs = append(blobs, response.HistoryEventBlobs...)
 		size += response.Size
-		if len(blobs) >= req.PageSize || len(response.NextPageToken) == 0 {
+		if pageFull(len(blobs), size, req.PageSize, req.PageSizeBytes) || len(response.NextPageToken) == 0 {
 			return blobs, size, response.NextPageToken, nil
 		}
 		req.NextPageToken = response.NextPageToken
@@ -82,7 +82,7 @@ func ReadFullPageEventsByBatch(
 			eventsRead += len(batch.Events)
 		}
 		size += response.Size
-		if eventsRead >= req.PageSize || len(response.NextPageToken) == 0 {
+		if pageFull(eventsRead, size, req.PageSize, req.PageSizeBytes) || len(response.NextPageToken) == 0 {
 			return historyBatches, size, response.NextPageToken, nil
 		}
 		req.NextPageToken = response.NextPageToken
@@ -106,11 +106,21 @@ func ReadFullPageEventsReverse(
 		}
 		historyEvents = append(historyEvents, response.HistoryEvents...)
 		size += response.Size
-		if len(historyEvents) >= req.PageSize || len(response.NextPageToken) == 0 {
+		if pageFull(len(historyEvents), size, req.PageSize, req.PageSizeBytes) || len(response.NextPageToken) == 0 {
 			return historyEvents, size, response.NextPageToken, nil
 		}
 		req.NextPageToken = response.NextPageToken
 	}
+}
+
+// pageFull reports whether a page assembled by the ReadFullPage helpers is complete. With a byte limit,
+// each ExecutionManager page is already filled up to that limit, so the first page that returns any
+// history completes it; reading on would take the page past the limit.
+func pageFull(count int, size int, pageSize int, pageSizeBytes int) bool {
+	if pageSizeBytes > 0 {
+		return size > 0 || (pageSize > 0 && count >= pageSize)
+	}
+	return count >= pageSize
 }
 
 // GetBeginNodeID gets node id from last ancestor
