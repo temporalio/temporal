@@ -3,11 +3,26 @@ package dynamicconfig
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"gopkg.in/yaml.v3"
+)
+
+type constraintFields uint16
+
+const (
+	fieldNamespace constraintFields = 1 << iota
+	fieldNamespaceID
+	fieldTaskQueueName
+	fieldTaskQueueType
+	fieldTaskType
+	fieldShardID
+	fieldDestination
+	fieldChasmTaskType
 )
 
 type (
@@ -166,9 +181,16 @@ func convertKeyTypeToStringSlice(s []any) ([]any, error) {
 
 // nolint:revive // cognitive-complexity, it's just a big switch
 func convertYamlConstraints(key Key, m map[string]any, precedence Precedence, lr *YamlLoader) Constraints {
+	supportedCombinations := constraintCombinations[precedence]
+	var allowedFields, userSuppliedFields constraintFields
+	for _, combination := range supportedCombinations {
+		allowedFields |= combination
+	}
+
+	errorsBefore := len(lr.Errors)
 	var cs Constraints
 	for k, v := range m {
-		validConstraint := true
+		var field constraintFields
 		switch strings.ToLower(k) {
 		case "namespace":
 			if v, ok := v.(string); ok {
@@ -176,21 +198,21 @@ func convertYamlConstraints(key Key, m map[string]any, precedence Precedence, lr
 			} else {
 				lr.errorf("namespace constraint must be string")
 			}
-			validConstraint = precedence == PrecedenceNamespace || precedence == PrecedenceTaskQueue || precedence == PrecedenceDestination
+			field = fieldNamespace
 		case "namespaceid":
 			if v, ok := v.(string); ok {
 				cs.NamespaceID = v
 			} else {
 				lr.errorf("namespaceID constraint must be string")
 			}
-			validConstraint = precedence == PrecedenceNamespaceID
+			field = fieldNamespaceID
 		case "taskqueuename":
 			if v, ok := v.(string); ok {
 				cs.TaskQueueName = v
 			} else {
 				lr.errorf("taskQueueName constraint must be string")
 			}
-			validConstraint = precedence == PrecedenceTaskQueue
+			field = fieldTaskQueueName
 		case "tasktype":
 			switch v := v.(type) {
 			case string:
@@ -210,7 +232,7 @@ func convertYamlConstraints(key Key, m map[string]any, precedence Precedence, lr
 			default:
 				lr.errorf("taskType constraint must be Workflow/Activity")
 			}
-			validConstraint = precedence == PrecedenceTaskQueue
+			field = fieldTaskQueueType
 		case "historytasktype":
 			switch v := v.(type) {
 			case string:
@@ -226,38 +248,43 @@ func convertYamlConstraints(key Key, m map[string]any, precedence Precedence, lr
 			default:
 				lr.errorf("historytasktype %T constraint is not supported", v)
 			}
-			validConstraint = precedence == PrecedenceTaskType
+			field = fieldTaskType
 		case "shardid":
 			if v, ok := v.(int); ok {
 				cs.ShardID = int32(v)
 			} else {
 				lr.errorf("shardID constraint must be integer")
 			}
-			validConstraint = precedence == PrecedenceShardID
+			field = fieldShardID
 		case "destination":
 			if v, ok := v.(string); ok {
 				cs.Destination = v
 			} else {
 				lr.errorf("destination constraint must be string")
 			}
-			validConstraint = precedence == PrecedenceDestination
+			field = fieldDestination
 		case "chasmtasktype":
 			if v, ok := v.(string); ok {
 				cs.ChasmTaskType = v
 			} else {
 				lr.errorf("chasmtasktype constraint must be string")
 			}
-			validConstraint = precedence == PrecedenceChasmTaskType
+			field = fieldChasmTaskType
 		default:
 			lr.errorf("unknown constraint type %q", k)
+			continue
 		}
 
-		// don't log error for PrecedenceUnknown, we would already have logged for an
-		// unregistered key above
+		userSuppliedFields |= field
 		// TODO: raise this to error level
-		if !validConstraint && precedence != PrecedenceUnknown {
+		if precedence != PrecedenceUnknown && allowedFields&field == 0 {
 			lr.warnf("constraint %q isn't valid for dynamic config key %q", k, key)
 		}
+	}
+	if precedence != PrecedenceUnknown && len(lr.Errors) == errorsBefore &&
+		userSuppliedFields&^allowedFields == 0 && !slices.Contains(supportedCombinations, userSuppliedFields) {
+		names := slices.Sorted(maps.Keys(m))
+		lr.warnf("unsupported constraint combination {%s} for dynamic config key %q", strings.Join(names, ", "), key)
 	}
 	return cs
 }

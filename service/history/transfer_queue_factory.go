@@ -1,6 +1,7 @@
 package history
 
 import (
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/log"
@@ -40,6 +41,7 @@ type (
 	transferQueueFactory struct {
 		transferQueueFactoryParams
 		QueueFactoryBase
+		concurrencyBatchingClient fcpb.ConcurrencyServiceClient
 	}
 )
 
@@ -48,6 +50,12 @@ func NewTransferQueueFactory(
 ) QueueFactory {
 	return &transferQueueFactory{
 		transferQueueFactoryParams: params,
+		concurrencyBatchingClient: concurrency.NewBatchingClient(
+			params.ConcurrencyServiceClient,
+			params.Config.FlowControlClientBatcherOptions(),
+			params.TimeSource,
+			nil, // history only releases, it doesn't cache limiter state
+		),
 		QueueFactoryBase: QueueFactoryBase{
 			HostScheduler: queues.NewScheduler(
 				params.ClusterMetadata.GetCurrentClusterName(),
@@ -133,7 +141,7 @@ func (f *transferQueueFactory) CreateQueue(
 		f.Config,
 		f.HistoryRawClient,
 		f.MatchingRawClient,
-		f.ConcurrencyServiceClient,
+		f.concurrencyBatchingClient,
 		f.VisibilityManager,
 		f.ChasmEngine,
 		f.VersionMembershipCache,
@@ -215,6 +223,7 @@ func (f *transferQueueFactory) CreateQueue(
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
 			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
 			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
 			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,

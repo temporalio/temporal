@@ -970,7 +970,7 @@ func (s *TaskQueueStatsVersionSuite) pollWorkflowTasksAndScheduleActivitiesParal
 		})
 	}
 
-	s.WaitGroup(&wg)
+	s.Join(&wg)
 	close(errCh)
 	for err := range errCh {
 		s.NoError(err)
