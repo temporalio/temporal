@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -49,6 +50,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) workflowFunc(ctx workflow.Contex
 }
 
 func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
+	pollCtx context.Context,
 	env *testcore.TestEnv,
 	tv *testvars.TestVars,
 ) {
@@ -58,8 +60,8 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 	}
 
 	// Start versioned poller in background
-	go func() {
-		_, _ = env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	s.Go(func(s *WorkflowAliasSearchAttributeTestSuite) {
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: taskQueue,
 			Identity:  "versioned-poller",
@@ -69,7 +71,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
-	}()
+	})
 
 	// Validate version is present via matching RPC
 	version := &deploymentspb.WorkerDeploymentVersion{
@@ -93,12 +95,13 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 }
 
 func (s *WorkflowAliasSearchAttributeTestSuite) createWorkflow(
+	pollCtx context.Context,
 	env *testcore.TestEnv,
 	tv *testvars.TestVars,
 	sa *commonpb.SearchAttributes,
 ) (*workflowservice.StartWorkflowExecutionResponse, error) {
 	// Start a versioned poller so that the version, which will be set as an override, is present in the task queue.
-	s.startVersionedPollerAndValidate(env, tv)
+	s.startVersionedPollerAndValidate(pollCtx, env, tv)
 
 	request := &workflowservice.StartWorkflowExecutionRequest{
 		RequestId:          tv.Any().String(),
@@ -128,7 +131,9 @@ func (s *WorkflowAliasSearchAttributeTestSuite) terminateWorkflow(
 func (s *WorkflowAliasSearchAttributeTestSuite) TestWorkflowAliasSearchAttribute() {
 	env := s.newTestEnv()
 
-	_, err := s.createWorkflow(env, env.Tv(), nil)
+	pollCtx, cancelPoll := context.WithCancel(s.Context())
+	defer cancelPoll()
+	_, err := s.createWorkflow(pollCtx, env, env.Tv(), nil)
 	s.NoError(err)
 
 	s.EventuallyWithT(
@@ -183,7 +188,9 @@ func (s *WorkflowAliasSearchAttributeTestSuite) TestWorkflowAliasSearchAttribute
 		},
 	}
 
-	_, err = s.createWorkflow(env, env.Tv(), sa)
+	pollCtx, cancelPoll := context.WithCancel(s.Context())
+	defer cancelPoll()
+	_, err = s.createWorkflow(pollCtx, env, env.Tv(), sa)
 	s.NoError(err)
 
 	s.EventuallyWithT(

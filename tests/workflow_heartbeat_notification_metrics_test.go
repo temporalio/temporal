@@ -91,10 +91,12 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 					},
 				}
 				result := make(chan error, 1)
-				go func() {
-					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), request)
-					result <- updateErr
-				}()
+				updateCtx, cancel := context.WithCancel(s.Context())
+				defer cancel()
+				s.Go(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
+					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(updateCtx, request)
+					s.Snd(result, updateErr)
+				})
 				_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
 					func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 						s.Len(task.GetMessages(), 1)
@@ -172,16 +174,18 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				updateRequest.Namespace = ""
 			}
 			updateResult := make(chan error, 1)
-			go func() {
+			updateCtx, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			s.Go(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
 				if !withStart {
-					response, callErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), updateRequest)
+					response, callErr := env.FrontendClient().UpdateWorkflowExecution(updateCtx, updateRequest)
 					if callErr == nil && response.GetStage() < enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED {
 						callErr = errors.New("Update was not accepted")
 					}
-					updateResult <- callErr
+					s.Snd(updateResult, callErr)
 					return
 				}
-				response, callErr := env.FrontendClient().ExecuteMultiOperation(s.Context(), &workflowservice.ExecuteMultiOperationRequest{
+				response, callErr := env.FrontendClient().ExecuteMultiOperation(updateCtx, &workflowservice.ExecuteMultiOperationRequest{
 					Namespace: env.Namespace().String(),
 					Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
 						{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{
@@ -205,8 +209,8 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 						response.GetResponses()[1].GetUpdateWorkflow().GetStage() < enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED) {
 					callErr = errors.New("Update-with-Start started a workflow or the Update was not accepted")
 				}
-				updateResult <- callErr
-			}()
+				s.Snd(updateResult, callErr)
+			})
 
 			s.Await(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
 				for _, metric := range []string{

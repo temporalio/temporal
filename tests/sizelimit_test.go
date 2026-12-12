@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -256,17 +257,16 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 	we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 	s.NoError(err)
 
-	go func() {
-		_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			select {
-			case sigReadyToSendChan <- struct{}{}:
-			default:
-			}
+	pollCtx, cancelPoll := context.WithCancel(s.Context())
+	defer cancelPoll()
+	s.Go(func(s *SizeLimitSuite) {
+		_, err := poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.Snd(sigReadyToSendChan, struct{}{})
 
 			select {
 			case <-sigSendDoneChan:
-			case <-s.Context().Done():
-				return nil, s.Context().Err()
+			case <-pollCtx.Done():
+				return nil, pollCtx.Err()
 			}
 			return &workflowservice.RespondWorkflowTaskCompletedRequest{
 				Commands: []*commandpb.Command{
@@ -281,9 +281,9 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 					},
 				},
 			}, nil
-		})
+		}, taskpoller.WithContext(pollCtx))
 		env.Logger.Info("PollAndHandleWorkflowTask", tag.Error(err))
-	}()
+	})
 
 	s.Rcv(sigReadyToSendChan)
 

@@ -169,13 +169,14 @@ func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsAreSeenProbabilistic
 	)
 
 	ctx, startWfCancel := context.WithCancel(s.Context())
+	defer startWfCancel()
 	tq := testcore.RandomizeStr(s.T().Name())
 
 	// Fire off workflows until polling stops
-	go func() {
+	s.Go(func(s *PollerScalingIntegSuite) {
 		for {
 			_, _ = env.SdkClient().ExecuteWorkflow(
-				s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+				ctx, sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
 			select {
 			case <-ctx.Done():
 				return
@@ -183,7 +184,7 @@ func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsAreSeenProbabilistic
 				continue
 			}
 		}
-	}()
+	})
 
 	allScaleDecisions := make([]*taskqueuepb.PollerScalingDecision, 0, 15)
 	for range 15 {
@@ -262,8 +263,10 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	}
 	pollResultCh := make(chan pollResult, 1)
 
-	go func() {
-		pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	workflowPollCtx, cancel := context.WithCancel(s.Context())
+	defer cancel()
+	s.Go(func(s *PollerScalingIntegSuite) {
+		pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(workflowPollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
@@ -272,11 +275,12 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
-		pollResultCh <- pollResult{resp: pollResp, err: err}
-	}()
+		s.Snd(pollResultCh, pollResult{resp: pollResp, err: err})
+	})
 
 	// Also start a versioned activity poller so that the activity task queue is registered in the version
 	pollCtx, pollCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer pollCancel()
 	go func() {
 		_, _ = env.FrontendClient().PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
 			Namespace: env.Namespace().String(),
@@ -327,7 +331,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	pollCancel()
 
 	// Wait for the workflow poller to poll and receive a task.
-	poll := <-pollResultCh
+	poll := s.Rcv(pollResultCh)
 	s.NoError(poll.err)
 	s.NotNil(poll.resp)
 	pollResp := poll.resp
@@ -696,14 +700,16 @@ func (s *PollerScalingIntegSuite) startWorkflowAfterPollerWait(env *testcore.Tes
 		err  error
 	}
 	resCh := make(chan pollResult, 1)
-	go func() {
-		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	pollCtx, cancel := context.WithCancel(s.Context())
+	defer cancel()
+	s.Go(func(s *PollerScalingIntegSuite) {
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:  identity,
 		})
-		resCh <- pollResult{resp: resp, err: err}
-	}()
+		s.Snd(resCh, pollResult{resp: resp, err: err})
+	})
 
 	s.Await(func(s *PollerScalingIntegSuite) {
 		res, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
