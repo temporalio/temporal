@@ -86,9 +86,6 @@ func (r *Registry) KeyRegistrations() []KeyRegistrations {
 		if snapshot != nil {
 			for _, reg := range (*snapshot)[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
 				action, once := reg.entry.state()
-				if key.Kind == KeyKindSwitch && action == ActionReturn {
-					action = ActionOn
-				}
 				var scope map[string]string
 				if len(reg.matcher.conditions) > 0 {
 					scope = make(map[string]string, len(reg.matcher.conditions))
