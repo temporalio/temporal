@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/grpc"
@@ -70,7 +71,9 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	err := tx.Reserve(t.Context())
 	require.Len(t, batches, 1)
 	require.Zero(t, getTokens(r))
-	require.EqualValues(t, generation, r.getConcurrencyLimiter(testNsID, testConKey).generation)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	require.EqualValues(t, generation, lim.generation)
 	if !allow {
 		require.ErrorAs(t, err, new(*serviceerrors.FlowControlBlocked))
 		return
@@ -90,6 +93,58 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	require.EqualValues(t, 2, getTokens(r))
 }
 
+func TestConcurrencyBatchedReserveAppliesHintOnce(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const idleTime = time.Millisecond
+		var allowedSlot string
+		requests := make(chan *fcpb.ConcurrencyServiceBatchRequest, 2)
+		client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			requests <- req
+			res := &fcpb.ConcurrencyServiceBatchResponse{Generation: 2}
+			for _, slot := range req.GetReserveSlots() {
+				res.ReserveSuccess = append(res.ReserveSuccess, slot == allowedSlot)
+			}
+			return res, nil
+		}}
+		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+		cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
+			return streambatcher.BatcherOptions{MaxItems: 2, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: idleTime}
+		}
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(idleTime))
+		}()
+		setTokens(r, 1, 2)
+		lim := r.getConcurrencyLimiter(testNsID, testConKey)
+		checkSequence := lim.tokensSeq
+
+		allowed := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
+		blocked := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
+		defer allowed.Close()
+		defer blocked.Close()
+		require.NoError(t, allowed.Check())
+		require.NoError(t, blocked.Check())
+		allowedSlot = allowed.LimiterRefs()[0].GetSlotId()
+		blockedSlot := blocked.LimiterRefs()[0].GetSlotId()
+
+		result := make(chan error, 1)
+		go func() { result <- allowed.Reserve(t.Context()) }()
+		blockedErr := blocked.Reserve(t.Context())
+		require.NoError(t, await.Rcv(t, result))
+		require.ErrorAs(t, blockedErr, new(*serviceerrors.FlowControlBlocked))
+		require.Len(t, requests, 1)
+		req := await.Rcv(t, requests)
+		require.ElementsMatch(t, []string{allowedSlot, blockedSlot}, req.GetReserveSlots())
+		require.EqualValues(t, 2, lim.generation)
+		require.Equal(t, checkSequence+1, lim.tokensSeq)
+		require.Zero(t, getTokens(r), "rejected Reserve must not refund a token superseded by the batch hint")
+	})
+}
+
 func TestConcurrencyRollbackRefundsCheckToken(t *testing.T) {
 	t.Parallel()
 	r, tx := checkedConcurrencyTx(t)
@@ -100,7 +155,9 @@ func TestConcurrencyRollbackRefundsCheckToken(t *testing.T) {
 func TestConcurrencyRollbackPreservesReplacementTokens(t *testing.T) {
 	t.Parallel()
 	r, tx := checkedConcurrencyTx(t)
-	r.getConcurrencyLimiter(testNsID, testConKey).reportSlotsHint(1, 3, notifySync)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	lim.reportSlotsHint(1, 3, notifySync)
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 3, getTokens(r))
 }
@@ -108,7 +165,9 @@ func TestConcurrencyRollbackPreservesReplacementTokens(t *testing.T) {
 func TestConcurrencyIgnoresOlderGenerationHint(t *testing.T) {
 	t.Parallel()
 	r, tx := checkedConcurrencyTx(t)
-	r.getConcurrencyLimiter(testNsID, testConKey).reportSlotsHint(0, 3, notifySync)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	lim.reportSlotsHint(0, 3, notifySync)
 	require.Zero(t, getTokens(r))
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 1, getTokens(r))
@@ -146,10 +205,15 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 			cancels <- cancelCall{req: req, contextErr: ctx.Err(), deadline: deadline, hasDeadline: ok}
 			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, AvailableSlotsHint: 1}, nil
 		}}
-		r := NewReadiness(clock.NewRealTimeSource(), client, readinessConfig{
-			cancelReservationTimeout: func() time.Duration { return timeout },
-		})
+		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+		cfg.cancelReservationTimeout = func() time.Duration { return timeout }
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
 		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(cfg.clientBatcherOptions().IdleTime))
+		}()
 		tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 		defer tx.Close()
 		ctx, cancel := context.WithCancel(t.Context())
@@ -199,6 +263,7 @@ func newConcurrencyTestTask() *testTask {
 
 func setTokens(r *Readiness, gen int64, tokens int32) {
 	cs := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer cs.unpin()
 	cs.reportWaitResponse(gen, tokens, notifySync)
 }
 

@@ -51,6 +51,29 @@ func TestNewNilRegistry(t *testing.T) {
 	}
 }
 
+func TestComponentSchemaOf_Activity(t *testing.T) {
+	registry, err := all.NewNilRegistry(log.NewTestLogger())
+	require.NoError(t, err)
+
+	id, ok := registry.ComponentIDByFqn(activity.Archetype)
+	require.True(t, ok)
+	rc, ok := registry.ComponentByID(id)
+	require.True(t, ok)
+
+	schema, err := chasm.ComponentSchemaOf(rc.GoType())
+	require.NoError(t, err)
+	require.Equal(t, reflect.TypeFor[*activitypb.ActivityState](), schema.DataType)
+
+	fields := map[string]chasm.ComponentFieldSchema{}
+	for _, f := range schema.Fields {
+		fields[f.Name] = f
+	}
+	require.Equal(t, reflect.TypeFor[*activitypb.ActivityRequestData](), fields["RequestData"].ElemType)
+	require.Equal(t, chasm.ComponentFieldData, fields["RequestData"].Kind)
+	require.Equal(t, chasm.ComponentFieldMapSubComponent, fields["Callbacks"].Kind)
+	require.NotContains(t, fields, "Store", "ParentPtr must be excluded")
+}
+
 // TestDetachedRead_StandaloneActivity covers what an offline reader has: persisted nodes,
 // execution metadata, and a registry with nil handlers.
 func TestDetachedRead_StandaloneActivity(t *testing.T) {

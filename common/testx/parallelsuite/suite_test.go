@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"os"
+	"os/exec"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -122,10 +123,65 @@ func (s *awaitTrueSuite) TestAwaitTrueFalseRetry() {
 	}
 }
 
-func (s *awaitTrueSuite) TestAwaitTruef() {
-	s.AwaitTruef(func() bool {
-		return true
-	}, time.Second, time.Millisecond, "condition should pass")
+type awaitMessageSuite struct{ Suite[*awaitMessageSuite] }
+
+const awaitMessageChildEnv = "PARALLELSUITE_AWAIT_MESSAGE_CHILD"
+
+func TestAwaitMessage(t *testing.T) {
+	Run(t, &awaitMessageSuite{}, os.Getenv(awaitMessageChildEnv) == "1")
+}
+
+func (s *awaitMessageSuite) TestAwait(child bool) {
+	if !child {
+		s.checkTimeoutOutput("TestAwait")
+		return
+	}
+	for name, opts := range awaitMessageOptions() {
+		s.Run(name, func(s *awaitMessageSuite) {
+			s.Synctest(func(s *awaitMessageSuite) {
+				s.Await(func(s *awaitMessageSuite) {
+					s.Fail("not ready")
+				}, opts...)
+			})
+		})
+	}
+}
+
+func (s *awaitMessageSuite) TestAwaitTrue(child bool) {
+	if !child {
+		s.checkTimeoutOutput("TestAwaitTrue")
+		return
+	}
+	for name, opts := range awaitMessageOptions() {
+		s.Run(name, func(s *awaitMessageSuite) {
+			s.Synctest(func(s *awaitMessageSuite) {
+				s.AwaitTrue(func() bool { return false }, opts...)
+			})
+		})
+	}
+}
+
+func awaitMessageOptions() map[string][]await.Option {
+	timeout := await.Timeout(7 * time.Millisecond)
+	return map[string][]await.Option{
+		"fixed":   {await.Messagef("%s condition %d", "fixed", 42), timeout, await.PollFixed(2 * time.Millisecond)},
+		"backoff": {await.PollBackoff(2 * time.Millisecond), await.Messagef("overridden"), timeout, await.Messagef("%s condition %d", "backoff", 42)},
+	}
+}
+
+// checkTimeoutOutput runs the failing suite method in a subprocess because the suite uses a real *testing.T.
+func (s *awaitMessageSuite) checkTimeoutOutput(method string) {
+	exe, err := os.Executable()
+	s.NoError(err)
+	cmd := exec.CommandContext(s.Context(), exe, "-test.run=^TestAwaitMessage$/^"+method+"$")
+	cmd.Env = append(os.Environ(), awaitMessageChildEnv+"=1")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	s.ErrorAs(err, &exitErr, "%s", output)
+	s.Equal(1, exitErr.ExitCode(), "%s", output)
+	s.Regexp(`fixed condition 42 \(not satisfied after 7ms\)\n\s+details:\n\s+attempts\s+= 5\b`, string(output))
+	s.Regexp(`backoff condition 42 \(not satisfied after 7ms\)\n\s+details:\n\s+attempts\s+= 4\b`, string(output))
+	s.NotContains(string(output), "overridden")
 }
 
 type contextSuite struct{ Suite[*contextSuite] }
@@ -183,7 +239,7 @@ func (s *sealAfterRunSuite) TestAssertionAfterRun() {
 	require.Panics(t, func() { s.Rcv(ch) })
 
 	var wg sync.WaitGroup
-	require.Panics(t, func() { s.WaitGroup(&wg) })
+	require.Panics(t, func() { s.Join(&wg) })
 }
 
 func TestRun_AcceptsSuite(t *testing.T) {
