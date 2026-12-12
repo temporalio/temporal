@@ -105,7 +105,6 @@ func parseRules(data string) (failpoint.RuleSet, error) {
 }
 
 var wireActions = map[failpoint.Action]enumsspb.FailpointAction{
-	failpoint.ActionOn:     enumsspb.FAILPOINT_ACTION_ON,
 	failpoint.ActionReturn: enumsspb.FAILPOINT_ACTION_RETURN,
 	failpoint.ActionBlock:  enumsspb.FAILPOINT_ACTION_BLOCK,
 	failpoint.ActionPanic:  enumsspb.FAILPOINT_ACTION_PANIC,
@@ -125,6 +124,10 @@ func describeKey(key failpoint.KeyRegistrations) *failpointservice.FailpointInfo
 	}
 	for _, state := range key.Registrations {
 		reg := &failpointservice.Registration{Scope: state.Scope, Enabled: state.Action != failpoint.ActionNone, Action: wireActions[state.Action]}
+		// A switch that returns true is on.
+		if key.Kind == failpoint.KeyKindSwitch && state.Action == failpoint.ActionReturn {
+			reg.Action = enumsspb.FAILPOINT_ACTION_ON
+		}
 		if state.Once {
 			reg.Recurrence = enumsspb.FAILPOINT_RECURRENCE_ONCE
 		} else if reg.GetEnabled() {
