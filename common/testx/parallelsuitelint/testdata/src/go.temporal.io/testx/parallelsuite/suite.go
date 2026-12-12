@@ -18,6 +18,7 @@ func Run[T any](*testing.T, T, ...any)                 {}
 func RunLegacySequential[T any](*testing.T, T, ...any) {}
 
 func (*Suite[T]) Go(func(T))                             {}
+func (*Suite[T]) Synctest(func(T))                       {}
 func (*Suite[T]) Join(*sync.WaitGroup)                   {}
 func (*Suite[T]) Run(string, func(T)) bool               { return true }
 func (*Suite[T]) RunSequential(string, func(T)) bool     { return true }

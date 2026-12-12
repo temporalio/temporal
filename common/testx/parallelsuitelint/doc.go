@@ -16,6 +16,11 @@
 //
 //	s.Go(func(s *suite) { s.Equal(1, 1) })
 //
+// Call s.Context() inside a Go callback so its work stops when the test body
+// returns. A suite context captured from the body stays active through the join.
+//
+//	s.Go(func(s *suite) { rpc(s.Context()) })
+//
 // Conventions (check_suite_conventions.go): suite receivers and callback
 // parameters are named s, assertions go through the suite, and standalone await
 // calls give way to the suite's own methods.
