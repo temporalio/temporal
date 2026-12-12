@@ -446,6 +446,37 @@ func TestRecordChildWorkflowCompletedUnrelatedNotFoundDoesNotFallBack(t *testing
 	}
 }
 
+func TestRecordChildWorkflowCompletedInitiationReadFailure(t *testing.T) {
+	t.Parallel()
+
+	const initiatedID int64 = 7
+	ctrl := gomock.NewController(t)
+	request := &historyservice.RecordChildExecutionCompletedRequest{
+		NamespaceId:              tests.NamespaceID.String(),
+		ParentExecution:          &commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		ParentInitiatedId:        initiatedID,
+		ChildExecution:           &commonpb.WorkflowExecution{WorkflowId: "child", RunId: "child-run"},
+		ChildFirstExecutionRunId: "child-run",
+		CompletionEvent:          &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED},
+	}
+	ms := historyi.NewMockMutableState(ctrl)
+	ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	ms.EXPECT().GetNextEventID().Return(int64(10))
+	ms.EXPECT().GetChildExecutionInfo(initiatedID).Return(&persistencespb.ChildExecutionInfo{
+		InitiatedEventId:  initiatedID,
+		StartedWorkflowId: request.GetChildExecution().GetWorkflowId(),
+	}, true)
+	ms.EXPECT().GetChildExecutionInitiatedEvent(gomock.Any(), initiatedID).Return(nil, persistence.ErrPersistenceSystemLimitExceeded)
+	checker := api.NewMockWorkflowConsistencyChecker(ctrl)
+	checker.EXPECT().GetWorkflowLeaseWithConsistencyCheck(
+		gomock.Any(), gomock.Any(), gomock.Any(), tests.WorkflowKey, locks.PriorityHigh,
+	).Return(api.NewWorkflowLease(historyi.NewMockWorkflowContext(ctrl), func(error) {}, ms), nil)
+
+	resp, err := Invoke(t.Context(), request, activeShard(t, ctrl), checker)
+	require.Same(t, persistence.ErrPersistenceSystemLimitExceeded, err)
+	require.Nil(t, resp)
+}
+
 func activeShard(t *testing.T, ctrl *gomock.Controller) historyi.ShardContext {
 	t.Helper()
 	mockRegistry := namespace.NewMockRegistry(ctrl)

@@ -291,7 +291,7 @@ func recordStartedEventIfMissing(
 	if ci.StartedEventId == common.EmptyEventID {
 		initiatedEvent, err := mutableState.GetChildExecutionInitiatedEvent(ctx, parentInitiatedID)
 		if err != nil {
-			return consts.ErrChildExecutionNotFound
+			return err
 		}
 		initiatedAttr := initiatedEvent.GetStartChildWorkflowExecutionInitiatedEventAttributes()
 		execution := &commonpb.WorkflowExecution{
