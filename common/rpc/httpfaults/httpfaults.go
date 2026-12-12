@@ -29,7 +29,7 @@ func (w Wrapper) Wrap(
 	inner func(*http.Request) (*http.Response, error),
 ) func(*http.Request) (*http.Response, error) {
 	return failpointhttp.NewWrapper(w.registry, func(req *http.Request) failpoint.Scope {
-		method := failpointscope.Endpoint.Is(req.Method + " " + req.URL.EscapedPath()).OnlyCountWhenMatched()
-		return append(failpointscope.NamespaceScope(namespaceID), method)
+		endpoint := failpointscope.Endpoint.Is(req.Method + " " + req.URL.EscapedPath())
+		return append(failpointscope.NamespaceScope(namespaceID), endpoint)
 	}).Wrap(inner)
 }
