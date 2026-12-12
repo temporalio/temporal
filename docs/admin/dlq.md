@@ -14,26 +14,55 @@ You can specify the maximum number of task execution attempts with unexpected er
 `history.TaskDLQUnexpectedErrorAttempts`. The task will be sent to DLQ after the specified number of attempts.
 
 If you need to capture tasks that fail with specific errors, you can use the dynamic config
-`history.TaskDLQErrorRules`: a list of rules, each matching the error message with a regular expression and optionally
-narrowing by namespace, task type, attempts and how long the task has waited, until an end time. A task is sent to DLQ
-when its error matches a rule and every condition set on that rule holds. The fields are described on the setting
-in `common/dynamicconfig/constants.go` and on `TaskDLQErrorRule` in `common/dynamicconfig/shared_constants.go`.
+`history.TaskDLQErrorRules`. Every rule requires a nonblank, valid Go regexp in `ErrorPattern`. Rules can narrow
+matches by namespace, task type, attempts, or how long the task has waited. All configured filters must match.
+The regexp can match any substring of the error message unless you anchor it. Use `ErrorPattern: '.*'` to match any
+error message within those filters. `ExpiryTime` limits how long the rule applies.
+See [`TaskDLQErrorRule`](../../common/dynamicconfig/shared_constants.go) for field definitions.
 
-If any rule is invalid, all rules are silently ignored. A rule with an unknown field makes the whole setting fall back
-to no rules.
+`TaskTypes` accepts only protobuf enum names as strings. `MinAttempts` must be a nonnegative whole number within the
+field's range. The example below matches both transfer workflow tasks and transfer activity tasks.
 
-Before applying a value, check it with `TestValidateTaskDLQErrorRules` in
-`common/dynamicconfig/shared_constants_test.go`: its cases show valid values and common mistakes with the error each
-produces. Add your value as a case and run
-`go test -tags test_dep ./common/dynamicconfig -run TestValidateTaskDLQErrorRules -v`. Before applying the rule,
-check that `EndTimeUnixSeconds` is greater than the current Unix time in seconds (`date +%s`).
+```yaml
+history.TaskDLQErrorRules:
+  - value:
+      - ErrorPattern: '^(Workflow is busy\.|element iolock timeout)$'
+        TaskTypes: ["TASK_TYPE_TRANSFER_WORKFLOW_TASK", "TASK_TYPE_TRANSFER_ACTIVITY_TASK"]
+        MinAttempts: 2
+        ExpiryTime: "2027-01-15T20:00:00Z"
+    constraints: {}
+```
+
+Both error messages use the same task type, attempt, and expiry settings. The anchors require an exact match
+against either message.
+
+A rule is invalid if it contains an unknown field or an invalid field value, such as `MinAttempts: -1`.
+A rule is also invalid if it omits the required `ErrorPattern`. If any rule in `history.TaskDLQErrorRules` is invalid,
+History ignores the entire list, including the valid rules in it.
+
+Set `history.TaskDLQErrorRules` to `[]` to configure zero rules.
+
+History does not log rule validation errors after it successfully decodes the list. Before setting
+`history.TaskDLQErrorRules`, add a JSON case containing the complete proposed list under that key in
+[`TestValidateTaskDLQErrorRules`](../../common/dynamicconfig/shared_constants_test.go). Run the following command to
+validate the entire list. If a rule has an expiry, confirm that its cutoff is still in the future before applying it.
+
+```sh
+go test -tags test_dep ./common/dynamicconfig -run '^TestValidateTaskDLQErrorRules$' -v
+```
+
+After applying the configuration, check `task_dlq_error_rule_matches` for matches from `history.TaskDLQErrorRules`
+by namespace and task type.
+
+Omit `ExpiryTime` or set it to numeric `0` for a rule that never expires. To set a cutoff, use a future timestamp
+such as `"2027-01-15T20:00:00Z"` in RFC3339 format, or a nonzero Unix timestamp in seconds.
 
 Exercise caution when specifying the rules to avoid unintended matches, and remove them once the target tasks are in
-the DLQ. The rules have no effect unless `history.TaskDLQEnabled` is true. Matches are counted by the
-`task_dlq_error_rule_matches` metric, tagged with namespace and task type.
+the DLQ. Writing matched tasks to the DLQ requires `history.TaskDLQEnabled`.
 
-`history.TaskDLQErrorPattern` is deprecated but still honored: a pattern set there behaves like a rule with only that
-pattern and no end time.
+`history.TaskDLQErrorPattern` has been removed. To migrate, put the same regular expression in the `ErrorPattern`
+field of a `history.TaskDLQErrorRules` entry. Leave the other fields unset to match any namespace, task type, or
+attempt without an expiration.
 
 ## Detection
 There is a metric `dlq_writes`, which is incremented each time a message is enqueued to the DLQ.

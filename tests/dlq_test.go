@@ -484,10 +484,10 @@ func (s *DLQSuite) TestDLQErrorRules() {
 		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts, 1000),
 	)
 	env.OverrideDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules, []dynamicconfig.TaskDLQErrorRule{{
-		ErrorPattern:       `^Workflow is busy\.$`,
-		Namespaces:         []string{env.Namespace().String()},
-		MinAttempts:        minAttempts,
-		EndTimeUnixSeconds: time.Now().Add(time.Hour).Unix(),
+		ErrorPattern: `^Workflow is busy\.$`,
+		Namespaces:   []string{env.Namespace().String()},
+		MinAttempts:  minAttempts,
+		ExpiryTime:   time.Now().Add(time.Hour),
 	}})
 	targetMetrics := env.StartNamespaceMetricCapture()
 	otherNSMetrics := env.StartNamespaceMetricCaptureFor(env.ExternalNamespace().String())

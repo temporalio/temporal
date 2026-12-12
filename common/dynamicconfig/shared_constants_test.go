@@ -57,12 +57,8 @@ func TestHistoryReplicationRateLimiterFailsClosed(t *testing.T) {
 }
 
 func TestTaskDLQErrorRuleValidate(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_800_000_000, 0)
-	compile := func(rule TaskDLQErrorRule) TaskDLQErrorRule {
-		rules, err := ConvertTaskDLQErrorRules([]TaskDLQErrorRule{rule})
-		require.NoError(t, err)
-		return rules[0]
-	}
 	testCases := []struct {
 		name        string
 		rule        TaskDLQErrorRule
@@ -70,47 +66,63 @@ func TestTaskDLQErrorRuleValidate(t *testing.T) {
 	}{
 		{
 			name: "valid",
-			rule: TaskDLQErrorRule{ErrorPattern: "busy", EndTimeUnixSeconds: now.Add(time.Hour).Unix()},
+			rule: TaskDLQErrorRule{ErrorPattern: "busy", ExpiryTime: now.Add(time.Hour)},
 		},
 		{
-			name: "EndTimeUnixSeconds in the past is ended, not corrupt",
-			rule: TaskDLQErrorRule{ErrorPattern: "busy", EndTimeUnixSeconds: now.Add(-time.Hour).Unix()},
+			name: "a rule with a past ExpiryTime is valid",
+			rule: TaskDLQErrorRule{ErrorPattern: "busy", ExpiryTime: now.Add(-time.Hour)},
 		},
 		{
-			name:        "missing ErrorPattern",
-			rule:        TaskDLQErrorRule{EndTimeUnixSeconds: now.Add(time.Hour).Unix()},
+			name:        "empty rule has no ErrorPattern",
+			expectedErr: "ErrorPattern is required",
+		},
+		{
+			name:        "expiry-only rule has no ErrorPattern",
+			rule:        TaskDLQErrorRule{ExpiryTime: now.Add(time.Hour)},
+			expectedErr: "ErrorPattern is required",
+		},
+		{
+			name:        "missing ErrorPattern with a namespace filter",
+			rule:        TaskDLQErrorRule{Namespaces: []string{"ns-a"}},
+			expectedErr: "ErrorPattern is required",
+		},
+		{
+			name:        "whitespace-only ErrorPattern",
+			rule:        TaskDLQErrorRule{ErrorPattern: " \t "},
 			expectedErr: "ErrorPattern is required",
 		},
 		{
 			name:        "invalid ErrorPattern",
-			rule:        TaskDLQErrorRule{ErrorPattern: "busy(", EndTimeUnixSeconds: now.Add(time.Hour).Unix()},
+			rule:        TaskDLQErrorRule{ErrorPattern: "busy(", ExpiryTime: now.Add(time.Hour)},
 			expectedErr: "invalid ErrorPattern",
 		},
 		{
-			name:        "missing EndTimeUnixSeconds",
-			rule:        TaskDLQErrorRule{ErrorPattern: "busy"},
-			expectedErr: "EndTimeUnixSeconds is required",
+			name: "valid ErrorPattern with optional fields omitted",
+			rule: TaskDLQErrorRule{ErrorPattern: "busy"},
 		},
 		{
-			name:        "negative MinAttempts",
-			rule:        TaskDLQErrorRule{ErrorPattern: "busy", MinAttempts: -1, EndTimeUnixSeconds: now.Add(time.Hour).Unix()},
+			name:        "negative MinAttempts invalidates an otherwise valid rule",
+			rule:        TaskDLQErrorRule{ErrorPattern: "busy", MinAttempts: -1},
 			expectedErr: "MinAttempts must not be negative",
 		},
 		{
-			name:        "negative MinVisibilityDelay",
-			rule:        TaskDLQErrorRule{ErrorPattern: "busy", MinVisibilityDelay: -time.Hour, EndTimeUnixSeconds: now.Add(time.Hour).Unix()},
-			expectedErr: "MinVisibilityDelay must not be negative",
+			name:        "negative MinDelay",
+			rule:        TaskDLQErrorRule{ErrorPattern: "busy", MinDelay: -time.Hour, ExpiryTime: now.Add(time.Hour)},
+			expectedErr: "MinDelay must not be negative",
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := compile(tc.rule).Validate()
+			t.Parallel()
+			rules, err := ConvertTaskDLQErrorRules([]TaskDLQErrorRule{tc.rule})
+			require.NoError(t, err)
 			if tc.expectedErr == "" {
-				require.NoError(t, err)
+				require.NoError(t, tc.rule.Validate(), "raw rule")
+				require.NoError(t, rules[0].Validate(), "decoded rule")
 				return
 			}
-			require.ErrorContains(t, err, tc.expectedErr)
-			t.Log(err)
+			require.ErrorContains(t, tc.rule.Validate(), tc.expectedErr, "raw rule")
+			require.ErrorContains(t, rules[0].Validate(), tc.expectedErr, "decoded rule")
 		})
 	}
 }
@@ -118,9 +130,8 @@ func TestTaskDLQErrorRuleValidate(t *testing.T) {
 // TestValidateTaskDLQErrorRules doubles as a reference for writing history.TaskDLQErrorRules by hand: each json is the
 // whole value passed to dynamic config, e.g. `--json '<json>'`. To check your own value, add a case and run
 // `go test -tags test_dep ./common/dynamicconfig -run TestValidateTaskDLQErrorRules -v`.
-// Before applying the rule, check that its end time is greater than the current Unix time in seconds.
+// Before applying a rule with an expiry, check that its ExpiryTime is in the future.
 func TestValidateTaskDLQErrorRules(t *testing.T) {
-	// The example timestamps use 2027-01-15T08:00:00Z as the reference time.
 	parse := func(raw string) error {
 		var config map[string]any
 		if err := json.Unmarshal([]byte(raw), &config); err != nil {
@@ -151,12 +162,12 @@ func TestValidateTaskDLQErrorRules(t *testing.T) {
 		{
 			name: "valid: every field set",
 			json: `{"history.TaskDLQErrorRules": [{
-				"ErrorPattern": "^Workflow is busy\\.$",
+				"ErrorPattern": "^(Workflow is busy\\.|element iolock timeout)$",
 				"Namespaces": ["ns-a", "ns-b"],
 				"TaskTypes": ["TASK_TYPE_TRANSFER_WORKFLOW_TASK", "TASK_TYPE_TRANSFER_ACTIVITY_TASK"],
 				"MinAttempts": 100,
-				"MinVisibilityDelay": "2h",
-				"EndTimeUnixSeconds": 1800043200
+				"MinDelay": "2h",
+				"ExpiryTime": "2027-01-15T20:00:00Z"
 			}]}`,
 		},
 		{
@@ -165,7 +176,7 @@ func TestValidateTaskDLQErrorRules(t *testing.T) {
 				"ErrorPattern": "^Workflow is busy\\.$",
 				"Namespaces": ["my-namespace"],
 				"MinAttempts": 100,
-				"EndTimeUnixSeconds": 1800043200
+				"ExpiryTime": "2027-01-15T20:00:00Z"
 			}]}`,
 		},
 		{
@@ -174,96 +185,155 @@ func TestValidateTaskDLQErrorRules(t *testing.T) {
 				"ErrorPattern": "^Workflow is busy\\.$",
 				"Namespaces": ["my-namespace"],
 				"TaskTypes": ["TASK_TYPE_TRANSFER_ACTIVITY_TASK"],
-				"MinVisibilityDelay": "2h",
-				"EndTimeUnixSeconds": 1800043200
+				"MinDelay": "2h",
+				"ExpiryTime": "2027-01-15T20:00:00Z"
 			}]}`,
 		},
 		{
 			name: "valid: several rules, any of which sends a task to the DLQ",
 			json: `{"history.TaskDLQErrorRules": [
-				{"ErrorPattern": "^Workflow is busy\\.$", "Namespaces": ["ns-a"], "MinAttempts": 100, "EndTimeUnixSeconds": 1800043200},
-				{"ErrorPattern": "element iolock timeout", "Namespaces": ["ns-b", "ns-c"], "EndTimeUnixSeconds": 1800043200}
+				{"ErrorPattern": "^Workflow is busy\\.$", "Namespaces": ["ns-a"], "MinAttempts": 100, "ExpiryTime": "2027-01-15T20:00:00Z"},
+				{"ErrorPattern": "element iolock timeout", "Namespaces": ["ns-b", "ns-c"], "ExpiryTime": "2027-01-15T20:00:00Z"}
 			]}`,
 		},
 		{
-			name: "valid: no conditions matches every namespace and task type",
-			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "element iolock timeout", "EndTimeUnixSeconds": 1800043200}]}`,
+			name: "valid: error pattern only, with no expiry",
+			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "element iolock timeout"}]}`,
 		},
 		{
-			name: "valid: end time 72 hours after the example reference time",
-			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "EndTimeUnixSeconds": 1800259200}]}`,
+			name: "valid: task type by protobuf enum name",
+			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": ".*", "TaskTypes": ["TASK_TYPE_TRANSFER_ACTIVITY_TASK"]}]}`,
+		},
+		{
+			name:        "invalid: task type by protobuf enum number",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": ".*", "TaskTypes": [4]}]}`,
+			expectedErr: "entry 0 must be a protobuf task type name",
+		},
+		{
+			name: "valid: multiple task type names with delay in seconds",
+			json: `{"history.TaskDLQErrorRules": [{
+				"ErrorPattern": ".*",
+				"TaskTypes": ["TASK_TYPE_TRANSFER_WORKFLOW_TASK", "TASK_TYPE_TRANSFER_ACTIVITY_TASK"],
+				"MinDelay": 7200
+			}]}`,
+		},
+		{
+			name: "valid: MinAttempts written as a whole-valued decimal",
+			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinAttempts": 3.0}]}`,
+		},
+		{
+			name: "valid: ExpiryTime in Unix seconds",
+			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "ExpiryTime": 1800259200}]}`,
+		},
+		{
+			name: "valid: zero ExpiryTime means no expiry",
+			json: `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "ExpiryTime": 0}]}`,
 		},
 		{
 			name: "valid: empty list turns all rules off",
 			json: `{"history.TaskDLQErrorRules": []}`,
 		},
 		{
-			name:        "invalid: misspelled field would silently widen the rule",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "Namespace": ["my-namespace"], "EndTimeUnixSeconds": 1800043200}]}`,
+			name:        "invalid: empty rule in a list",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy"}, {}]}`,
+			expectedErr: "rule 1: ErrorPattern is required",
+		},
+		{
+			name:        "invalid: expiry-only rule",
+			json:        `{"history.TaskDLQErrorRules": [{"ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
+			expectedErr: "rule 0: ErrorPattern is required",
+		},
+		{
+			name:        "invalid: null rule entry",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy"}, null]}`,
+			expectedErr: "rule 1: ErrorPattern is required",
+		},
+		{
+			name: "valid: any error for one namespace and task type",
+			json: `{"history.TaskDLQErrorRules": [{
+				"ErrorPattern": ".*",
+				"Namespaces": ["my-namespace"],
+				"TaskTypes": ["TASK_TYPE_TRANSFER_ACTIVITY_TASK"]
+			}]}`,
+		},
+		{
+			name:        "invalid: task type filter without ErrorPattern",
+			json:        `{"history.TaskDLQErrorRules": [{"TaskTypes": ["TASK_TYPE_TRANSFER_ACTIVITY_TASK"]}]}`,
+			expectedErr: "rule 0: ErrorPattern is required",
+		},
+		{
+			name:        "invalid: delay filter with whitespace-only ErrorPattern",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "   ", "MinDelay": "2h"}]}`,
+			expectedErr: "rule 0: ErrorPattern is required",
+		},
+		{
+			name: "invalid: unknown field in one rule rejects the list",
+			json: `{"history.TaskDLQErrorRules": [
+				{"ErrorPattern": "busy"},
+				{"ErrorPattern": "timeout", "Namespace": ["my-namespace"]}
+			]}`,
 			expectedErr: "invalid keys: Namespace",
 		},
 		{
 			name:        "invalid: misspelled setting key",
-			json:        `{"history.TaskDLQErrorRule": [{"ErrorPattern": "busy", "EndTimeUnixSeconds": 1800043200}]}`,
+			json:        `{"history.TaskDLQErrorRule": [{"ErrorPattern": "busy", "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
 			expectedErr: "missing key history.TaskDLQErrorRules",
 		},
 		{
 			name:        "invalid: rules not in a list",
-			json:        `{"history.TaskDLQErrorRules": {"ErrorPattern": "busy", "EndTimeUnixSeconds": 1800043200}}`,
+			json:        `{"history.TaskDLQErrorRules": {"ErrorPattern": "busy", "ExpiryTime": "2027-01-15T20:00:00Z"}}`,
 			expectedErr: "source data must be an array or slice",
 		},
 		{
-			name:        "invalid: missing EndTimeUnixSeconds",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy"}]}`,
-			expectedErr: "rule 0: EndTimeUnixSeconds is required",
-		},
-		{
-			name:        "invalid: EndTimeUnixSeconds as a date string",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "EndTimeUnixSeconds": "2027-01-15T20:00:00Z"}]}`,
-			expectedErr: "EndTimeUnixSeconds",
-		},
-		{
-			name:        "invalid: missing ErrorPattern",
-			json:        `{"history.TaskDLQErrorRules": [{"Namespaces": ["my-namespace"], "EndTimeUnixSeconds": 1800043200}]}`,
-			expectedErr: "rule 0: ErrorPattern is required",
+			name:        "invalid: ExpiryTime without a time zone",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "ExpiryTime": "2027-01-15T20:00:00"}]}`,
+			expectedErr: "failed to parse time",
 		},
 		{
 			name:        "invalid: ErrorPattern is not a valid regexp",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "Workflow is busy(", "EndTimeUnixSeconds": 1800043200}]}`,
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "Workflow is busy(", "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
 			expectedErr: "rule 0: invalid ErrorPattern",
 		},
 		{
 			name:        "invalid: task type by display name instead of enum name",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "TaskTypes": ["TransferActivityTask"], "EndTimeUnixSeconds": 1800043200}]}`,
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "TaskTypes": ["TransferActivityTask"], "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
 			expectedErr: `name "TransferActivityTask" not found in enum`,
 		},
 		{
-			name:        "invalid: MinVisibilityDelay in words",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinVisibilityDelay": "2 hours", "EndTimeUnixSeconds": 1800043200}]}`,
-			expectedErr: "MinVisibilityDelay",
+			name: "invalid: numeric task type rejects an otherwise valid list",
+			json: `{"history.TaskDLQErrorRules": [
+				{"ErrorPattern": "busy"},
+				{"ErrorPattern": "timeout", "TaskTypes": ["TASK_TYPE_TRANSFER_WORKFLOW_TASK", 999]}
+			]}`,
+			expectedErr: "entry 1 must be a protobuf task type name",
+		},
+		{
+			name:        "invalid: MinDelay in words",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinDelay": "2 hours", "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
+			expectedErr: "MinDelay",
 		},
 		{
 			name:        "invalid: negative MinAttempts",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinAttempts": -1, "EndTimeUnixSeconds": 1800043200}]}`,
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinAttempts": -1, "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
 			expectedErr: "rule 0: MinAttempts must not be negative",
 		},
 		{
-			name:        "invalid: negative MinVisibilityDelay",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinVisibilityDelay": "-2h", "EndTimeUnixSeconds": 1800043200}]}`,
-			expectedErr: "rule 0: MinVisibilityDelay must not be negative",
+			name:        "invalid: negative MinDelay",
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinDelay": "-2h", "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
+			expectedErr: "rule 0: MinDelay must not be negative",
 		},
 		{
 			name:        "invalid: MinAttempts as a string",
-			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinAttempts": "100", "EndTimeUnixSeconds": 1800043200}]}`,
+			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": "busy", "MinAttempts": "100", "ExpiryTime": "2027-01-15T20:00:00Z"}]}`,
 			expectedErr: "MinAttempts",
 		},
 		{
-			name: "invalid: one corrupt rule turns off every rule",
+			name: "invalid: bad field value in one rule rejects an otherwise valid list",
 			json: `{"history.TaskDLQErrorRules": [
-				{"ErrorPattern": "busy", "EndTimeUnixSeconds": 1800043200},
-				{"ErrorPattern": "busy"}
+				{"ErrorPattern": "busy", "ExpiryTime": "2027-01-15T20:00:00Z"},
+				{"ErrorPattern": "busy", "MinAttempts": -1}
 			]}`,
-			expectedErr: "rule 1: EndTimeUnixSeconds is required",
+			expectedErr: "rule 1: MinAttempts must not be negative",
 		},
 	}
 	for _, tc := range testCases {

@@ -141,9 +141,6 @@ func (s *scheduledQueueSuite) SetupTest() {
 		func() bool {
 			return false
 		},
-		func() string {
-			return ""
-		},
 		func() []dynamicconfig.TaskDLQErrorRule {
 			return nil
 		},

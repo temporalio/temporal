@@ -37,7 +37,6 @@ type (
 		dlqEnabled                 dynamicconfig.BoolPropertyFn
 		attemptsBeforeSendingToDlq dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
 		dlqErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
 		throttleState              *ThrottleState
 	}
@@ -64,7 +63,6 @@ func NewExecutableFactory(
 	dlqEnabled dynamicconfig.BoolPropertyFn,
 	attemptsBeforeSendingToDlq dynamicconfig.IntPropertyFn,
 	dlqInternalErrors dynamicconfig.BoolPropertyFn,
-	dlqErrorPattern dynamicconfig.StringPropertyFn,
 	dlqErrorRules dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule],
 	throttleState *ThrottleState,
 ) *executableFactoryImpl {
@@ -85,7 +83,6 @@ func NewExecutableFactory(
 		dlqEnabled:                 dlqEnabled,
 		attemptsBeforeSendingToDlq: attemptsBeforeSendingToDlq,
 		dlqInternalErrors:          dlqInternalErrors,
-		dlqErrorPattern:            dlqErrorPattern,
 		dlqErrorRules:              dlqErrorRules,
 		throttleState:              throttleState,
 	}
@@ -112,7 +109,6 @@ func (f *executableFactoryImpl) NewExecutable(task tasks.Task, readerID int64) E
 			params.DLQWriter = f.dlqWriter
 			params.MaxUnexpectedErrorAttempts = f.attemptsBeforeSendingToDlq
 			params.DLQInternalErrors = f.dlqInternalErrors
-			params.DLQErrorPattern = f.dlqErrorPattern
 			params.DLQErrorRules = f.dlqErrorRules
 			params.ThrottleState = f.throttleState
 		},

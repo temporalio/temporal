@@ -1046,9 +1046,6 @@ func (s *queueBaseSuite) newQueueBase(
 		func() bool {
 			return false
 		},
-		func() string {
-			return ""
-		},
 		func() []dynamicconfig.TaskDLQErrorRule {
 			return nil
 		},

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -376,41 +377,55 @@ var DefaultPeerHealthCheckSettings = PeerHealthCheckSettings{
 	MinFailedHosts:   2,
 }
 
-// TaskDLQErrorRule sends a history task to the DLQ when its processing error message matches
-// ErrorPattern and every condition that is set also holds. Unset conditions match any task.
+// TaskDLQErrorRule matches a history task processing error when its required ErrorPattern and all configured filters
+// match. Namespaces, TaskTypes, MinAttempts, and MinDelay are optional filters. ExpiryTime sets an optional cutoff.
 type TaskDLQErrorRule struct {
-	ErrorPattern string
-	Namespaces   []string
-	TaskTypes    []enumsspb.TaskType
-	// MinAttempts is compared with the in-memory attempt count, which restarts when the task is
-	// reloaded or its namespace fails over.
-	MinAttempts        int
-	MinVisibilityDelay time.Duration
-	// EndTimeUnixSeconds is a Unix timestamp in seconds. The rule applies only before it.
-	EndTimeUnixSeconds int64
+	ErrorPattern string              // Required nonblank, valid Go regexp, e.g. `.*` or `^(Workflow is busy\.|element iolock timeout)$`.
+	Namespaces   []string            // Namespace names to match, e.g. "payments-prod". Empty matches any namespace.
+	TaskTypes    []enumsspb.TaskType // Configure protobuf enum names, e.g. ["TASK_TYPE_TRANSFER_WORKFLOW_TASK"]. Empty matches any task type.
+
+	MinAttempts int           // Minimum failed attempt number, e.g. 100. Zero means no minimum. The in-memory count resets on restart, task reload, or namespace failover.
+	MinDelay    time.Duration // Minimum time since the task became eligible to run, e.g. 2h. Zero means no minimum.
+
+	ExpiryTime time.Time // Exclusive cutoff, e.g. "2027-01-15T20:00:00Z". Omit it or set it to numeric 0 for no expiry.
 
 	errorRegexp *regexp.Regexp
 	compileErr  error
 }
 
-// Validate reports why the rule is corrupt. A rule that has already ended is not corrupt.
+// Validate checks the required error pattern and the optional matching filters.
 func (r TaskDLQErrorRule) Validate() error {
-	if r.ErrorPattern == "" {
-		return errors.New("ErrorPattern is required")
-	}
 	if r.compileErr != nil {
-		return fmt.Errorf("invalid ErrorPattern: %w", r.compileErr)
+		return r.compileErr
 	}
-	if r.EndTimeUnixSeconds <= 0 {
-		return errors.New("EndTimeUnixSeconds is required")
+	if r.errorRegexp == nil {
+		if _, err := compileDLQErrorPattern(r.ErrorPattern); err != nil {
+			return err
+		}
 	}
 	if r.MinAttempts < 0 {
 		return errors.New("MinAttempts must not be negative")
 	}
-	if r.MinVisibilityDelay < 0 {
-		return errors.New("MinVisibilityDelay must not be negative")
+	if r.MinDelay < 0 {
+		return errors.New("MinDelay must not be negative")
+	}
+	for _, taskType := range r.TaskTypes {
+		if _, ok := enumsspb.TaskType_name[int32(taskType)]; !ok {
+			return fmt.Errorf("unknown TaskTypes value %d", taskType)
+		}
 	}
 	return nil
+}
+
+func compileDLQErrorPattern(pattern string) (*regexp.Regexp, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, errors.New("ErrorPattern is required")
+	}
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ErrorPattern: %w", err)
+	}
+	return compiled, nil
 }
 
 // ValidateTaskDLQErrorRules reports the first corrupt rule. History ignores all rules when any is corrupt.
@@ -423,10 +438,8 @@ func ValidateTaskDLQErrorRules(rules []TaskDLQErrorRule) error {
 	return nil
 }
 
-func (r TaskDLQErrorRule) EndTime() time.Time {
-	return time.Unix(r.EndTimeUnixSeconds, 0)
-}
-
+// MatchesError reports whether the compiled ErrorPattern matches the error message.
+// Blank patterns are invalid and match no errors.
 func (r TaskDLQErrorRule) MatchesError(errMsg string) bool {
 	return r.errorRegexp != nil && r.errorRegexp.MatchString(errMsg)
 }

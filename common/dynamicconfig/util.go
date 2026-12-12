@@ -1,8 +1,10 @@
 package dynamicconfig
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/util"
 )
 
@@ -70,7 +73,13 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 		dec, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
 			Result:      &rules,
 			ErrorUnused: true,
-			DecodeHook:  mapstructure.ComposeDecodeHookFunc(mapstructureHookDLQRuleDuration, mapstructureHookProtoEnum),
+			DecodeHook: mapstructure.ComposeDecodeHookFunc(
+				mapstructureHookCheckedDuration,
+				mapstructureHookDLQRuleExpiryTime,
+				mapstructureHookCheckedInteger,
+				mapstructureHookDLQTaskTypeNames,
+				mapstructureHookProtoEnum,
+			),
 		})
 		if err != nil {
 			return nil, err
@@ -80,12 +89,23 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 		}
 	}
 	for i := range rules {
-		rules[i].errorRegexp, rules[i].compileErr = regexp.Compile(rules[i].ErrorPattern)
+		rule := &rules[i]
+		rule.errorRegexp, rule.compileErr = compileDLQErrorPattern(rule.ErrorPattern)
 	}
 	return rules, nil
 }
 
-func mapstructureHookDLQRuleDuration(from, to reflect.Type, data any) (any, error) {
+func mapstructureHookDLQRuleExpiryTime(from, to reflect.Type, data any) (any, error) {
+	if to == timeType {
+		// A numeric zero in config represents an unset expiry.
+		if seconds, err := convertFloat(data); err == nil && seconds == 0 {
+			return time.Time{}, nil
+		}
+	}
+	return mapstructureHookTimestamp(from, to, data)
+}
+
+func mapstructureHookCheckedDuration(from, to reflect.Type, data any) (any, error) {
 	if to != durationType {
 		return data, nil
 	}
@@ -103,4 +123,57 @@ func mapstructureHookDLQRuleDuration(from, to reflect.Type, data any) (any, erro
 		return mapstructureHookDuration(from, to, data)
 	}
 	return time.ParseDuration(seconds + "s")
+}
+
+func mapstructureHookCheckedInteger(from, to reflect.Value) (any, error) {
+	if to.Kind() != reflect.Int {
+		return from.Interface(), nil
+	}
+
+	// Check before mapstructure can truncate a fraction or narrow an out-of-range integer.
+	value := reflect.Indirect(from)
+	var number int64
+	valid := true
+	switch value.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		number = value.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		unsigned := value.Uint()
+		valid = unsigned <= math.MaxInt64
+		number = int64(unsigned)
+	case reflect.Float32, reflect.Float64:
+		float := value.Float()
+		valid = float == math.Trunc(float) && float >= math.MinInt64 && float < -float64(math.MinInt64)
+		if valid {
+			number = int64(float)
+		}
+	case reflect.String:
+		// Leave ordinary strings to mapstructure.
+		jsonNumber, ok := value.Interface().(json.Number)
+		if !ok {
+			return from.Interface(), nil
+		}
+		var err error
+		number, err = jsonNumber.Int64()
+		valid = err == nil
+	default:
+		return from.Interface(), nil
+	}
+	if !valid || to.OverflowInt(number) {
+		return nil, fmt.Errorf("expected a whole number in the range of %s, got %v", to.Type(), value.Interface())
+	}
+	return number, nil
+}
+
+func mapstructureHookDLQTaskTypeNames(from, to reflect.Value) (any, error) {
+	value := reflect.Indirect(from)
+	if to.Type() == reflect.TypeFor[[]enumsspb.TaskType]() && (value.Kind() == reflect.Slice || value.Kind() == reflect.Array) {
+		// Check the list before the decoder can coerce numbers or skip null entries.
+		for i := range value.Len() {
+			if _, ok := value.Index(i).Interface().(string); !ok {
+				return nil, fmt.Errorf("entry %d must be a protobuf task type name", i)
+			}
+		}
+	}
+	return from.Interface(), nil
 }

@@ -952,7 +952,7 @@ var (
 	)
 	TaskDLQErrorRuleMatches = NewCounterDef(
 		"task_dlq_error_rule_matches",
-		WithDescription("The number of history task processing errors that matched history.TaskDLQErrorPattern or history.TaskDLQErrorRules, causing the task to be sent to the DLQ."),
+		WithDescription("The number of history task processing errors that matched a rule in history.TaskDLQErrorRules and caused the task to be marked as terminally failed."),
 	)
 	TaskDLQFailures = NewCounterDef(
 		"task_dlq_failures",

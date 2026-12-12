@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -167,7 +166,6 @@ type (
 		alertableErrorCauseTag     metrics.Tag
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
 		dlqErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
 	}
 	ExecutableParams struct {
@@ -176,7 +174,6 @@ type (
 		DLQWriter                  *DLQWriter
 		MaxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		DLQInternalErrors          dynamicconfig.BoolPropertyFn
-		DLQErrorPattern            dynamicconfig.StringPropertyFn
 		DLQErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
 	}
 	ExecutableOption func(*ExecutableParams)
@@ -233,9 +230,6 @@ func NewExecutable(
 		DLQInternalErrors: func() bool {
 			return false
 		},
-		DLQErrorPattern: func() string {
-			return ""
-		},
 		DLQErrorRules: func() []dynamicconfig.TaskDLQErrorRule {
 			return nil
 		},
@@ -270,7 +264,6 @@ func NewExecutable(
 		dlqEnabled:                 params.DLQEnabled,
 		maxUnexpectedErrorAttempts: params.MaxUnexpectedErrorAttempts,
 		dlqInternalErrors:          params.DLQInternalErrors,
-		dlqErrorPattern:            params.DLQErrorPattern,
 		dlqErrorRules:              params.DLQErrorRules,
 		alertableErrorCauseTag:     metrics.LastAttemptCauseTag("none"),
 	}
@@ -704,14 +697,10 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 }
 
 func (e *executableImpl) matchDLQErrorRules(err error) error {
-	if !e.dlqEnabled() {
-		return nil
-	}
 	matchedRule, ok := e.findMatchedDLQErrorRule(err.Error())
 	if !ok {
 		return nil
 	}
-
 	e.logger.Error(
 		"Error matches a DLQ error rule. Marking task as terminally failed, will send to DLQ",
 		append([]tag.Tag{
@@ -726,21 +715,9 @@ func (e *executableImpl) matchDLQErrorRules(err error) error {
 }
 
 func (e *executableImpl) findMatchedDLQErrorRule(errMsg string) (string, bool) {
-	if pattern := e.dlqErrorPattern(); pattern != "" {
-		match, mErr := regexp.MatchString(pattern, errMsg)
-		if mErr != nil {
-			e.logger.Error(
-				fmt.Sprintf("Failed to match task processing error with %s", dynamicconfig.HistoryTaskDLQErrorPattern.Key()),
-				tag.String("pattern", pattern),
-				tag.Error(mErr),
-			)
-		} else if match {
-			return dynamicconfig.HistoryTaskDLQErrorPattern.Key().String(), true
-		}
-	}
 	rules := e.dlqErrorRules()
 	// One corrupt rule disables all rules, so a typo cannot DLQ more than intended.
-	if dynamicconfig.ValidateTaskDLQErrorRules(rules) != nil {
+	if len(rules) == 0 || dynamicconfig.ValidateTaskDLQErrorRules(rules) != nil {
 		return "", false
 	}
 	for i, rule := range rules {
@@ -752,7 +729,7 @@ func (e *executableImpl) findMatchedDLQErrorRule(errMsg string) (string, bool) {
 }
 
 func (e *executableImpl) satisfiesDLQErrorRule(rule dynamicconfig.TaskDLQErrorRule) bool {
-	if !e.timeSource.Now().Before(rule.EndTime()) {
+	if !rule.ExpiryTime.IsZero() && !e.timeSource.Now().Before(rule.ExpiryTime) {
 		return false
 	}
 	if len(rule.TaskTypes) > 0 && !slices.Contains(rule.TaskTypes, e.GetType()) {
@@ -761,7 +738,7 @@ func (e *executableImpl) satisfiesDLQErrorRule(rule dynamicconfig.TaskDLQErrorRu
 	if e.attempt.Load() < int64(rule.MinAttempts) {
 		return false
 	}
-	if rule.MinVisibilityDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.MinVisibilityDelay {
+	if rule.MinDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.MinDelay {
 		return false
 	}
 	if len(rule.Namespaces) > 0 {
