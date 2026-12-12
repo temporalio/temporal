@@ -37,7 +37,7 @@ func (s *apiSuite) TestGetJSONRetriesAfterRateLimit() {
 	endpoint := testEndpoint(server.URL, server.Client())
 
 	var response map[string]any
-	s.NoError(endpoint.getJSON(context.Background(), "/test", &response))
+	s.NoError(endpoint.getJSON(s.Context(), "/test", &response))
 	s.Equal(2, attempts)
 }
 
@@ -52,7 +52,7 @@ func (s *apiSuite) TestGetJSONFailsAfterRateLimitRetry() {
 
 	endpoint := testEndpoint(server.URL, server.Client())
 
-	err := endpoint.getJSON(context.Background(), "/test", &map[string]any{})
+	err := endpoint.getJSON(s.Context(), "/test", &map[string]any{})
 	var rateLimitErr *RateLimitError
 	s.ErrorAs(err, &rateLimitErr)
 	s.Equal("429 Too Many Requests", rateLimitErr.Status)
@@ -76,7 +76,7 @@ func (s *apiSuite) TestGetJSONFailsWhenRateLimitRetryRequestFails() {
 
 	endpoint := testEndpoint("https://api.example.test", client)
 
-	err := endpoint.getJSON(context.Background(), "/test", &map[string]any{})
+	err := endpoint.getJSON(s.Context(), "/test", &map[string]any{})
 	var rateLimitErr *RateLimitError
 	s.ErrorAs(err, &rateLimitErr)
 	s.ErrorContains(rateLimitErr, "GitHub retry request failed")

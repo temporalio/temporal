@@ -76,7 +76,7 @@ func (s *blobsSuite) TestEventBlobPayloads() {
 		},
 	}
 
-	err := Visit(context.Background(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
+	err := Visit(s.Context(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
 	s.NoError(err)
 
 	var got []string
@@ -94,7 +94,7 @@ func (s *blobsSuite) TestEventBlobKeepsJSONEncoding() {
 		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_JSON, scheduledEvent(1, "a"))},
 	}
 
-	err := Visit(context.Background(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
+	err := Visit(s.Context(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
 	s.NoError(err)
 
 	blob := resp.GetHistoryBatches()[0]
@@ -112,7 +112,7 @@ func (s *blobsSuite) TestEventBlobFallback() {
 	s.Run("with fallback", func(s *blobsSuite) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
 		var decodeErr error
-		err := Visit(context.Background(), resp, VisitOptions{
+		err := Visit(s.Context(), resp, VisitOptions{
 			Payloads: prefixPayloads("x"),
 			Opaque: func(context.Context, string, []byte) error {
 				s.FailNow("Opaque must not be called when the fallback decodes the blob")
@@ -137,7 +137,7 @@ func (s *blobsSuite) TestEventBlobFallback() {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
 		var gotPath string
 		var gotData []byte
-		err := Visit(context.Background(), resp, VisitOptions{
+		err := Visit(s.Context(), resp, VisitOptions{
 			Payloads: prefixPayloads("x"),
 			Opaque: func(_ context.Context, p string, data []byte) error {
 				gotPath, gotData = p, data
@@ -153,7 +153,7 @@ func (s *blobsSuite) TestEventBlobFallback() {
 	// Writing back an empty History would silently drop the original events.
 	s.Run("fallback returns nothing", func(s *blobsSuite) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
-		err := Visit(context.Background(), resp, VisitOptions{
+		err := Visit(s.Context(), resp, VisitOptions{
 			Payloads: prefixPayloads("x"),
 			Opaque:   noopOpaque,
 			EventBlobFallback: func(context.Context, *commonpb.DataBlob, error) ([]*historypb.HistoryEvent, error) {
@@ -181,7 +181,7 @@ func (s *blobsSuite) TestEmptyBlobs() {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
 			HistoryBatches: []*commonpb.DataBlob{nil, {EncodingType: enumspb.ENCODING_TYPE_PROTO3}},
 		}
-		s.NoError(Visit(context.Background(), resp, opts(s)))
+		s.NoError(Visit(s.Context(), resp, opts(s)))
 		s.Empty(resp.GetHistoryBatches()[1].GetData())
 	})
 
@@ -193,7 +193,7 @@ func (s *blobsSuite) TestEmptyBlobs() {
 				{CategoryId: 999},
 			},
 		}
-		s.NoError(Visit(context.Background(), req, opts(s)))
+		s.NoError(Visit(s.Context(), req, opts(s)))
 	})
 }
 
@@ -215,7 +215,7 @@ func (s *blobsSuite) TestAddTasksTimerTaskWithChasmInfo() {
 	}
 
 	var opaquePaths []string
-	err = Visit(context.Background(), req, VisitOptions{
+	err = Visit(s.Context(), req, VisitOptions{
 		Payloads: prefixPayloads("x"),
 		Opaque: func(_ context.Context, p string, _ []byte) error {
 			opaquePaths = append(opaquePaths, p)
@@ -250,7 +250,7 @@ func (s *blobsSuite) TestChangedPayloadReencodes() {
 			return ps, nil
 		},
 	}
-	s.NoError(Visit(context.Background(), resp, VisitOptions{Payloads: inPlace, Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), resp, VisitOptions{Payloads: inPlace, Opaque: noopOpaque}))
 
 	events := decodeEvents(s.T(), resp.GetHistoryBatches()[0])
 	s.Len(events, 1)
@@ -273,7 +273,7 @@ func (s *blobsSuite) TestConcurrentPayloadVisitorReencodes() {
 	// for concurrent use.
 	payloads := prefixPayloads("x")
 	payloads.ConcurrencyLimit = 4
-	s.NoError(Visit(context.Background(), resp, VisitOptions{Payloads: payloads, Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), resp, VisitOptions{Payloads: payloads, Opaque: noopOpaque}))
 
 	var got []string
 	for _, e := range decodeEvents(s.T(), resp.GetHistoryBatches()[0]) {
@@ -297,7 +297,7 @@ func (s *blobsSuite) TestAddTasksNestedChasmChangeReencodesBoth(parallelsuite.Se
 		Tasks: []*adminservice.AddTasksRequest_Task{{CategoryId: tasks.CategoryIDTimer, Blob: encodeProto(s.T(), info)}},
 	}
 
-	s.NoError(Visit(context.Background(), req, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), req, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 
 	// The change is in the CHASM task data, a blob inside the task blob, so both are re-encoded.
 	outer := decodeProto(s.T(), req.GetTasks()[0].GetBlob(), &persistencespb.TimerTaskInfo{})
@@ -315,7 +315,7 @@ func (s *blobsSuite) TestAddTasksUnknownCategory() {
 
 	var gotPath string
 	var gotData []byte
-	err := Visit(context.Background(), req, VisitOptions{
+	err := Visit(s.Context(), req, VisitOptions{
 		Payloads: prefixPayloads("x"),
 		Opaque: func(_ context.Context, p string, d []byte) error {
 			gotPath, gotData = p, d

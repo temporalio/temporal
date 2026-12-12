@@ -5143,7 +5143,7 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 			// The caller sets no deadline. However, the ctx received by the history service handler
 			// will have a 30s deadline that was applied by one of the upstream server layers, so we
 			// still must use a buffer < 30s.
-			ctx := context.Background()
+			ctx := context.WithoutCancel(s.Context())
 			cleanup1 := env.OverrideDynamicConfig(activity.LongPollBuffer, 29*time.Second)
 			defer cleanup1()
 			// DescribeActivityExecution will return when this long poll timeout expires.
@@ -13894,7 +13894,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("AfterRetry", func(t *testing.T) {
 		// Start activity, let it fail twice (attempt 3 backing off with long interval),
 		// then reset. Verify the next attempt starts at 1.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -13956,7 +13956,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	})
 
 	t.Run("TokenFromBeforeResetCannotCompleteResetAttempt", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14016,7 +14016,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("WhileRunning", func(t *testing.T) {
 		// Reset while the activity is STARTED. The reset is deferred to the next
 		// retry — the running attempt fails normally, then retries at attempt 1.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14065,7 +14065,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// promptly: reset honors start_delay (here 0, so immediate) but must NOT honor the retry
 	// backoff of the attempt that was in flight.
 	t.Run("WhileRunningOnLaterAttemptDropsRetryBackoff", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14103,7 +14103,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// Reset(keepPaused=true) of a STARTED activity on attempt > 1 lands it back in PAUSED via
 	// TransitionResetAttemptFailedToPaused.
 	t.Run("KeepPausedWhileRunningOnLaterAttemptDropsRetryBackoff", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14154,7 +14154,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("WhileCancelRequestedReturnsFailedPrecondition", func(t *testing.T) {
 		// Reset on a CANCEL_REQUESTED activity is rejected: cancel takes precedence and the
 		// state machine has no meaningful transition for "reset while cancel is pending".
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14205,7 +14205,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 
 	t.Run("InRetryWithLongInterval", func(t *testing.T) {
 		// Activity is backing off for a long interval. Reset re-dispatches immediately.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14255,7 +14255,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// when reset_heartbeat is set, so the new attempt 1 either resumes from it or starts fresh.
 	for _, resetHeartbeat := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ResetHeartbeatDetails/resetHeartbeat=%v", resetHeartbeat), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 			defer cancel()
 
 			activityID := testcore.RandomizeStr(t.Name())
@@ -14334,7 +14334,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// its checkpoint) undisturbed until then.
 	for _, resetHeartbeat := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ResetHeartbeatDetailsWhileStarted/resetHeartbeat=%v", resetHeartbeat), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 			defer cancel()
 
 			activityID := testcore.RandomizeStr(t.Name())
@@ -14431,7 +14431,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 
 	t.Run("TerminalStateReturnsNotFound", func(t *testing.T) {
 		// Resetting a completed activity should return NotFound.
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 15*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14460,7 +14460,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 		// Reset while activity is paused, with keepPaused=true.
 		// Verifies that the activity remains paused after reset and that the attempt
 		// count is reset to 1.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14566,7 +14566,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("ScheduledWithPauseStateKeepPausedFalse", func(t *testing.T) {
 		// PAUSED activity (SCHEDULED status), reset with keepPaused=false.
 		// Verify: attempt count reset to 1 and the activity dispatches (does not stay paused).
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14612,7 +14612,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("StartedWithPauseStateKeepPausedFalse", func(t *testing.T) {
 		// PAUSE_REQUESTED activity (STARTED status), reset with keepPaused=false.
 		// Reset is deferred; without ResetShouldPause the next retry dispatches instead of pausing.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14659,7 +14659,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	t.Run("StartedWithPauseStateKeepPausedTrue", func(t *testing.T) {
 		// PAUSE_REQUESTED activity (STARTED status), reset with keepPaused=true.
 		// Reset is deferred; ResetShouldPause is set so after the retry the activity stays paused.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14723,7 +14723,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// RESET_REQUESTED is a niche state permutation the server refuses rather than resolving
 	// ambiguously (e.g. by silently clearing the pending keep-paused intent).
 	t.Run("UnpauseWhileResetKeepPausedFails", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14776,7 +14776,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// UpdateOptions is rejected for any RESET_REQUESTED activity, which includes the window while a
 	// Reset(RestoreOriginalOptions) is deferred because the worker is still running.
 	t.Run("UpdateOptionsWhileDeferredRestorePendingFails", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14861,7 +14861,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 		// Start activity with specific options, update them, then reset with
 		// RestoreOriginalOptions=true and verify the original options come back
 		// along with the attempt count being reset to 1.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -14957,7 +14957,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 				defer cancel()
 				activityID := testcore.RandomizeStr(t.Name())
 
@@ -15009,7 +15009,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 
 	// A Reset request when STARTED should be honored even if the attempt fails non-retryably.
 	t.Run("RestoreOriginalOptions_WhileStarted_AttemptFailsNonRetryably", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 		activityID := testcore.RandomizeStr(t.Name())
 		originalTimeouts := []time.Duration{60 * time.Second, 50 * time.Second}
@@ -15042,7 +15042,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	})
 
 	t.Run("RestoreOriginalOptions_WhileStarted_AttemptSucceeds", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 		activityID := testcore.RandomizeStr(t.Name())
 		originalTimeouts := []time.Duration{60 * time.Second, 50 * time.Second}
@@ -15341,7 +15341,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// next attempt actually carries the restored timeouts. Without applyDeferredOptionRestore the next
 	// attempt would keep the in-flight (updated) values.
 	t.Run("ResetRestoreOriginal_Started_AppliesDeferredRestoreOnReschedule", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -15384,7 +15384,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// attempt, then fail it. The reset lands in PAUSED via TransitionResetAttemptFailedToPaused, which
 	// must also apply the deferred restore so the paused activity carries the original timeouts.
 	t.Run("ResetRestoreOriginal_KeepPaused_AppliesDeferredRestoreOnPausedLanding", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -15430,7 +15430,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 	// semantics question deferred for now; this pins the current behavior as an explicit rejection
 	// rather than the misleading "activity execution is not running".
 	t.Run("ResetWhileResetRequested_Rejected", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())
@@ -15643,7 +15643,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 		// A non-zero jitter should delay the dispatch task by at most jitter duration.
 		// Verify the activity is not immediately available (still SCHEDULED briefly) and
 		// then dispatches within the jitter window.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(testcontext.For(t), 30*time.Second)
 		defer cancel()
 
 		activityID := testcore.RandomizeStr(t.Name())

@@ -119,7 +119,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 			s.Run("AfterWorkflowCompleted", func(s *ActivityAPIPauseSuite) {
 				env := testcore.NewEnv(s.T())
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				workflowFn := func(workflow.Context) error { return nil }
@@ -160,7 +160,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				activityPausedCn := make(chan struct{})
@@ -286,7 +286,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -405,7 +405,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -501,7 +501,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -582,7 +582,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -684,7 +684,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				activityPausedCn := make(chan struct{})
@@ -810,7 +810,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				activityFunction := ActivityFunctions(func() (string, error) {
@@ -875,7 +875,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					}
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var activityWasReset atomic.Bool
@@ -993,7 +993,7 @@ func (s *ActivityAPIPauseSuite) TestAttributesToActivityInContextMetadata() {
 	// the frontend interceptor is constructed, so it must be set at cluster startup.
 	env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.FrontendContextMetadataSetTrailer, true))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 	defer cancel()
 
 	activityStartedCn := make(chan struct{}, 1)

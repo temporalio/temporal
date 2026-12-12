@@ -30,7 +30,7 @@ func TestNexusMatchingTestSuite(t *testing.T) {
 
 func (s *NexusMatchingTestSuite) TestDispatchNexusTaskWithMatchingBehaviors() {
 	runWithMatchingBehaviors(s, nil, func(s *NexusMatchingTestSuite, env *testcore.TestEnv, b testcore.MatchingBehavior) {
-		dispatchAndCompleteNexusTask(s.T(), env, b.ForceTaskForward, b.ForcePollForward)
+		s.dispatchAndCompleteNexusTask(env, b.ForceTaskForward, b.ForcePollForward)
 	})
 }
 
@@ -47,17 +47,18 @@ func (s *NexusMatchingTestSuite) TestDispatchNexusTaskOnNonRootPartitionNoForwar
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, false))
 
-	dispatchAndCompleteNexusTask(s.T(), env, false, false)
+	s.dispatchAndCompleteNexusTask(env, false, false)
 }
 
-func dispatchAndCompleteNexusTask(t *testing.T, s *testcore.TestEnv, expectTaskForwarded, expectPollForwarded bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (s *NexusMatchingTestSuite) dispatchAndCompleteNexusTask(env *testcore.TestEnv, expectTaskForwarded, expectPollForwarded bool) {
+	t := s.T()
+	ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 	defer cancel()
 
 	taskQueue := testcore.RandomizeStr("test-nexus-tq")
-	matchingClient := s.GetTestCluster().MatchingClient()
+	matchingClient := env.GetTestCluster().MatchingClient()
 
-	capture := s.StartNamespaceMetricCapture()
+	capture := env.StartNamespaceMetricCapture()
 
 	nexusRequest := &nexuspb.Request{
 		Header: map[string]string{
@@ -84,8 +85,8 @@ func dispatchAndCompleteNexusTask(t *testing.T, s *testcore.TestEnv, expectTaskF
 	}
 	pollDone := make(chan pollResult, 1)
 	go func() {
-		resp, err := s.FrontendClient().PollNexusTaskQueue(ctx, &workflowservice.PollNexusTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+		resp, err := env.FrontendClient().PollNexusTaskQueue(ctx, &workflowservice.PollNexusTaskQueueRequest{
+			Namespace: env.Namespace().String(),
 			Identity:  "test-worker",
 			TaskQueue: &taskqueuepb.TaskQueue{
 				Name: taskQueue,
@@ -97,7 +98,7 @@ func dispatchAndCompleteNexusTask(t *testing.T, s *testcore.TestEnv, expectTaskF
 
 	go func() {
 		resp, err := matchingClient.DispatchNexusTask(ctx, &matchingservice.DispatchNexusTaskRequest{
-			NamespaceId: s.NamespaceID().String(),
+			NamespaceId: env.NamespaceID().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{
 				Name: taskQueue,
 				Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
@@ -125,8 +126,8 @@ func dispatchAndCompleteNexusTask(t *testing.T, s *testcore.TestEnv, expectTaskF
 		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
 		Data:     []byte(`"nexus-result"`),
 	}
-	_, err := s.FrontendClient().RespondNexusTaskCompleted(ctx, &workflowservice.RespondNexusTaskCompletedRequest{
-		Namespace: s.Namespace().String(),
+	_, err := env.FrontendClient().RespondNexusTaskCompleted(ctx, &workflowservice.RespondNexusTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
 		Identity:  "test-worker",
 		TaskToken: pollRes.resp.TaskToken,
 		Response: &nexuspb.Response{

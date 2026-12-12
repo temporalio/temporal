@@ -280,8 +280,8 @@ func standaloneNexusTestLink(env *NexusTestEnv, workflowID string) *commonpb.Lin
 // TestStandaloneNexusOperationLinks covers links a caller attaches to a standalone Nexus operation,
 // on start and via on_conflict_options, along with the limits enforced on both paths.
 func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationLinks() {
-	ctx := context.Background()
 	env := s.newTestEnv()
+	ctx := s.Context()
 
 	// The async operation remains STARTED, so it remains open for on-conflict attaches.
 	endpointName := env.createAsyncEndpoint(ctx, s.T())
