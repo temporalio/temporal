@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -59,6 +60,8 @@ type (
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
 		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
+		task                       tasks.Task
 		logger                     log.Logger
 		throttleState              *queues.ThrottleState
 	}
@@ -1472,12 +1475,12 @@ func (s *executableSuite) TestExecute_ErrPatternIfDLQDisabled() {
 	err := executable.Execute()
 	err2 := executable.HandleErr(err)
 	s.Error(err2)
-	s.ErrorIs(err2, queues.ErrTerminalTaskFailure)
+	s.NotErrorIs(err2, queues.ErrTerminalTaskFailure)
 	s.Contains(err2.Error(), executionError.Error())
 
 	// Attempt 2
 	s.Error(executable.Execute())
-	s.Error(executable.HandleErr(err))
+	s.NotErrorIs(executable.HandleErr(err), queues.ErrTerminalTaskFailure)
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
@@ -1518,6 +1521,231 @@ func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
+func (s *executableSuite) TestHandleErr_DLQErrorRules() {
+	const busyErrMsg = "Workflow is busy."
+	// A positive clock keeps past end times positive, so an ended rule is still valid and reaches the expiry check.
+	s.timeSource.Update(time.Unix(1_800_000_000, 0))
+	rules := func(in ...dynamicconfig.TaskDLQErrorRule) []dynamicconfig.TaskDLQErrorRule {
+		for i := range in {
+			if in[i].EndTimeUnixSeconds == 0 {
+				in[i].EndTimeUnixSeconds = s.timeSource.Now().Add(time.Hour).Unix()
+			}
+		}
+		compiled, err := dynamicconfig.ConvertTaskDLQErrorRules(in)
+		s.NoError(err)
+		return compiled
+	}
+
+	testCases := []struct {
+		name            string
+		dlqDisabled     bool
+		errorPattern    string
+		rules           []dynamicconfig.TaskDLQErrorRule
+		visibilityDelay time.Duration
+		// terminalAttempt is the first attempt whose error becomes ErrTerminalTaskFailure; 0 means none of the 3 attempts.
+		terminalAttempt int
+	}{
+		{
+			name:            "rule with only ErrorPattern matches on first attempt",
+			rules:           rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "^Workflow is busy"}),
+			terminalAttempt: 1,
+		},
+		{
+			name: "rule ending in 72 hours matches immediately",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				EndTimeUnixSeconds: s.timeSource.Now().Add(72 * time.Hour).Unix(),
+			}),
+			terminalAttempt: 1,
+		},
+		{
+			name: "rule without ErrorPattern disables all rules",
+			rules: rules(
+				dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy"},
+				dynamicconfig.TaskDLQErrorRule{Namespaces: []string{tests.Namespace.String()}},
+			),
+		},
+		{
+			name: "rule with invalid ErrorPattern disables all rules",
+			rules: rules(
+				dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy"},
+				dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy("},
+			),
+		},
+		{
+			name:            "corrupt rule does not disable the legacy TaskDLQErrorPattern",
+			errorPattern:    "busy",
+			rules:           rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy("}),
+			terminalAttempt: 1,
+		},
+		{
+			name: "rule past EndTimeUnixSeconds",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				EndTimeUnixSeconds: s.timeSource.Now().Add(-time.Second).Unix(),
+			}),
+		},
+		{
+			name:  "error message does not match",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "some other error"}),
+		},
+		{
+			name:        "DLQ disabled",
+			dlqDisabled: true,
+			rules:       rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy"}),
+		},
+		{
+			name: "namespace matches",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns", tests.Namespace.String()},
+			}),
+			terminalAttempt: 1,
+		},
+		{
+			name: "namespace does not match",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns"},
+			}),
+		},
+		{
+			name: "task type matches",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}),
+			terminalAttempt: 1,
+		},
+		{
+			name: "task type does not match",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_ACTIVITY_TIMEOUT},
+			}),
+		},
+		{
+			name: "MinAttempts reached on third attempt",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				MinAttempts:  3,
+			}),
+			terminalAttempt: 3,
+		},
+		{
+			name: "MinAttempts not reached",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern: "busy",
+				MinAttempts:  4,
+			}),
+		},
+		{
+			name:            "unset MinVisibilityDelay matches a task with visibility time in the future",
+			rules:           rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy"}),
+			visibilityDelay: -time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinVisibilityDelay reached",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				MinVisibilityDelay: time.Hour,
+			}),
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinVisibilityDelay not reached",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				MinVisibilityDelay: time.Hour,
+			}),
+			visibilityDelay: 30 * time.Minute,
+		},
+		{
+			name: "all conditions satisfied",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				Namespaces:         []string{tests.Namespace.String()},
+				TaskTypes:          []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:        2,
+				MinVisibilityDelay: time.Hour,
+			}),
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 2,
+		},
+		{
+			name: "all conditions but namespace satisfied",
+			rules: rules(dynamicconfig.TaskDLQErrorRule{
+				ErrorPattern:       "busy",
+				Namespaces:         []string{"other-ns"},
+				TaskTypes:          []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:        2,
+				MinVisibilityDelay: time.Hour,
+			}),
+			visibilityDelay: 2 * time.Hour,
+		},
+		{
+			name: "second rule matches when first does not",
+			rules: rules(
+				dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy", Namespaces: []string{"other-ns"}},
+				dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy", MinAttempts: 2},
+			),
+			terminalAttempt: 2,
+		},
+		{
+			name:            "legacy TaskDLQErrorPattern matches",
+			errorPattern:    "busy",
+			terminalAttempt: 1,
+		},
+		{
+			name:            "invalid legacy TaskDLQErrorPattern falls through to rules",
+			errorPattern:    "busy(",
+			rules:           rules(dynamicconfig.TaskDLQErrorRule{ErrorPattern: "busy"}),
+			terminalAttempt: 1,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			parentAssertions := s.Assertions
+			s.Assertions = require.New(s.T())
+			defer func() { s.Assertions = parentAssertions }()
+
+			task := &tasks.ActivityTask{
+				WorkflowKey:         definition.NewWorkflowKey(tests.NamespaceID.String(), tests.WorkflowID, tests.RunID),
+				VisibilityTimestamp: s.timeSource.Now().Add(-tc.visibilityDelay),
+			}
+			executable := s.newTestExecutable(func(p *params) {
+				p.task = task
+				p.dlqEnabled = func() bool { return !tc.dlqDisabled }
+				p.dlqErrorPattern = func() string { return tc.errorPattern }
+				p.dlqErrorRules = func() []dynamicconfig.TaskDLQErrorRule { return tc.rules }
+			})
+			capture := s.metricsHandler.StartCapture()
+			defer s.metricsHandler.StopCapture(capture)
+
+			for attempt := 1; attempt <= 3; attempt++ {
+				err := executable.HandleErr(errors.New(busyErrMsg))
+				if attempt == tc.terminalAttempt {
+					s.ErrorIs(err, queues.ErrTerminalTaskFailure, "attempt %d", attempt)
+					break
+				}
+				s.NotErrorIs(err, queues.ErrTerminalTaskFailure, "attempt %d", attempt)
+			}
+
+			recordings := capture.Snapshot()[metrics.TaskDLQErrorRuleMatches.Name()]
+			if tc.terminalAttempt == 0 {
+				s.Empty(recordings)
+				return
+			}
+			s.Len(recordings, 1)
+			s.Equal(tests.Namespace.String(), recordings[0].Tags[metrics.NamespaceTag("").Key])
+			s.Equal(queues.GetTaskTypeTagValue(task, true, s.chasmRegistry), recordings[0].Tags[metrics.TaskTypeTagName])
+		})
+	}
+}
+
 func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 	p := params{
 		dlqWriter: nil,
@@ -1534,14 +1762,10 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 		dlqErrorPattern: func() string {
 			return ""
 		},
-		logger: log.NewTestLogger(),
-	}
-	for _, opt := range opts {
-		opt(&p)
-	}
-	return queues.NewExecutable(
-		queues.DefaultReaderId,
-		tasks.NewFakeTask(
+		dlqErrorRules: func() []dynamicconfig.TaskDLQErrorRule {
+			return nil
+		},
+		task: tasks.NewFakeTask(
 			definition.NewWorkflowKey(
 				tests.NamespaceID.String(),
 				tests.WorkflowID,
@@ -1550,6 +1774,14 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			tasks.CategoryTransfer,
 			s.timeSource.Now(),
 		),
+		logger: log.NewTestLogger(),
+	}
+	for _, opt := range opts {
+		opt(&p)
+	}
+	return queues.NewExecutable(
+		queues.DefaultReaderId,
+		p.task,
 		s.mockExecutor,
 		s.mockScheduler,
 		s.mockRescheduler,
@@ -1568,6 +1800,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			params.MaxUnexpectedErrorAttempts = p.maxUnexpectedErrorAttempts
 			params.DLQInternalErrors = p.dlqInternalErrors
 			params.DLQErrorPattern = p.dlqErrorPattern
+			params.DLQErrorRules = p.dlqErrorRules
 			params.ThrottleState = p.throttleState
 		},
 	)

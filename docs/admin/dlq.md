@@ -13,10 +13,27 @@ To enable the DLQ for non-replication history tasks, set `history.TaskDLQEnabled
 You can specify the maximum number of task execution attempts with unexpected errors using the dynamic config
 `history.TaskDLQUnexpectedErrorAttempts`. The task will be sent to DLQ after the specified number of attempts.
 
-If you need to capture tasks that fail with specific errors, you can utilize the config flag `history.TaskDLQErrorPattern`. 
-This allows you to define a regular expression that will match one or more errors. However, exercise caution when 
-specifying the regular expression to avoid unintended matches. Once configured, all task processing errors will be 
-compared against this pattern, which could affect performance. Therefore, use this flag only when necessary.
+If you need to capture tasks that fail with specific errors, you can use the dynamic config
+`history.TaskDLQErrorRules`: a list of rules, each matching the error message with a regular expression and optionally
+narrowing by namespace, task type, attempts and how long the task has waited, until an end time. A task is sent to DLQ
+when its error matches a rule and every condition set on that rule holds. The fields are described on the setting
+in `common/dynamicconfig/constants.go` and on `TaskDLQErrorRule` in `common/dynamicconfig/shared_constants.go`.
+
+If any rule is invalid, all rules are silently ignored. A rule with an unknown field makes the whole setting fall back
+to no rules.
+
+Before applying a value, check it with `TestValidateTaskDLQErrorRules` in
+`common/dynamicconfig/shared_constants_test.go`: its cases show valid values and common mistakes with the error each
+produces. Add your value as a case and run
+`go test -tags test_dep ./common/dynamicconfig -run TestValidateTaskDLQErrorRules -v`. Before applying the rule,
+check that `EndTimeUnixSeconds` is greater than the current Unix time in seconds (`date +%s`).
+
+Exercise caution when specifying the rules to avoid unintended matches, and remove them once the target tasks are in
+the DLQ. The rules have no effect unless `history.TaskDLQEnabled` is true. Matches are counted by the
+`task_dlq_error_rule_matches` metric, tagged with namespace and task type.
+
+`history.TaskDLQErrorPattern` is deprecated but still honored: a pattern set there behaves like a rule with only that
+pattern and no end time.
 
 ## Detection
 There is a metric `dlq_writes`, which is incremented each time a message is enqueued to the DLQ.

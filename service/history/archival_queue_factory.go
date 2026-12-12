@@ -178,6 +178,7 @@ func (f *archivalQueueFactory) newScheduledQueue(shard historyi.ShardContext, ex
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
 		f.Config.TaskDLQErrorPattern,
+		f.Config.TaskDLQErrorRules,
 		f.ThrottleState,
 	)
 	return queues.NewScheduledQueue(
