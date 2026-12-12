@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/log"
@@ -727,6 +728,15 @@ func TestMySQLQueueV2(t *testing.T) {
 	testData, tearDown := setUpMySQLTest(t)
 	t.Cleanup(tearDown)
 	RunQueueV2TestSuiteForSQL(t, testData.Factory)
+}
+
+func TestMySQLQueueV2ListQueuesAfterUpdate(t *testing.T) {
+	t.Parallel()
+	testData, tearDown := setUpMySQLTest(t)
+	t.Cleanup(tearDown)
+	queue, err := testData.Factory.NewQueueV2()
+	require.NoError(t, err)
+	RunListQueuesAfterUpdateTest(t, queue, nil)
 }
 
 func TestMySQLNexusEndpointPersistence(t *testing.T) {
