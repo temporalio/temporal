@@ -1,8 +1,13 @@
 package testcore
 
 import (
+	"testing"
+
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/matching"
+	"go.temporal.io/testx/failpoint/failpointtest"
 )
 
 // MatchingBehavior describes a test scenario for matching service behavior.
@@ -14,6 +19,9 @@ type MatchingBehavior struct {
 
 type hookInjector interface {
 	InjectHook(hook testhooks.Hook) (cleanup func())
+	T() *testing.T
+	NamespaceID() namespace.ID
+	GetTestCluster() *TestCluster
 }
 
 // Name returns a descriptive name for this behavior combination.
@@ -67,9 +75,10 @@ func (b MatchingBehavior) InjectHooks(env hookInjector) {
 		env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 0))
 	}
 	if b.ForceAsync {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, true))
-	} else {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, false))
+		// The tests of the matching behaviors don't all dispatch a task that history adds, such as
+		// the Nexus ones, so the failpoint may not fire.
+		InjectFailpointIn(env.T(), env.GetTestCluster(), env.NamespaceID(),
+			matching.SkipSyncMatch, failpointtest.MayNotFire()).On()
 	}
 }
 

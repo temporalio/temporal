@@ -1,6 +1,11 @@
 //go:build !test_dep
 
-package testhooks
+package testonlyfailpoint
+
+import "go.temporal.io/testx/failpoint"
+
+// Enabled is false without the test_dep build tag: see Enabled in test_impl.go.
+const Enabled = false
 
 // TestHooks (in production mode) is an empty struct just so the build works.
 // See TestHooks in test_impl.go.
@@ -12,6 +17,11 @@ type TestHooks struct{}
 
 // NewTestHooks returns an empty registry.
 func NewTestHooks() TestHooks {
+	return TestHooks{}
+}
+
+// NewTestHooksOn returns an empty registry: in production mode there are no hooks.
+func NewTestHooksOn(*failpoint.Registry) TestHooks {
 	return TestHooks{}
 }
 
@@ -32,7 +42,7 @@ func Call[S any](_ TestHooks, _ Key[func(), S], _ S) {}
 // Set is only to be used by test code together with the test_dep build tag.
 func Set[T any, S any](_ TestHooks, _ Key[T, S], _ T, _ S) func() {
 	//nolint:forbidigo // Setting a hook without test_dep is a test configuration error.
-	panic("testhooks.Set called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+	panic("testonlyfailpoint.Set called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
 }
 
 // NewKey returns a key that is ignored in production mode.
@@ -46,17 +56,17 @@ type Hook struct{}
 // NewHook requires the test_dep build tag.
 func NewHook[T any, S any](_ Key[T, S], _ T) Hook {
 	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testhooks.NewHook called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+	panic("testonlyfailpoint.NewHook called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
 }
 
 // Scope requires the test_dep build tag.
 func (h Hook) Scope() ScopeType {
 	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testhooks.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+	panic("testonlyfailpoint.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
 }
 
 // Apply requires the test_dep build tag.
 func (h Hook) Apply(_ TestHooks, _ any) func() {
 	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testhooks.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+	panic("testonlyfailpoint.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
 }

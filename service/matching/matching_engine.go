@@ -71,8 +71,10 @@ import (
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -208,6 +210,7 @@ type (
 		partitionScalerFactory        PartitionScalerFactory
 		versionChecker                headers.VersionChecker
 		testHooks                     testhooks.TestHooks
+		failpointRegistry             *failpoint.Registry
 		// Partitions loaded during a gradual membership change, whose ownership may change
 		// without a membership changed event. watchMembership picks them up from here.
 		routeChecksLock   sync.Mutex
@@ -242,6 +245,9 @@ type (
 		reachabilityCache reachabilityCache
 		// Rate limiter to limit the task dispatch
 		rateLimiter TaskDispatchRateLimiter
+
+		// Flow control readiness client
+		fcReadiness *fc.Readiness
 
 		taskHookFactories []hooks.TaskHookFactory
 	}
@@ -329,6 +335,7 @@ func NewEngine(
 	visibilityManager manager.VisibilityManager,
 	nexusEndpointManager persistence.NexusEndpointManager,
 	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	saProvider searchattribute.Provider,
 	saMapperProvider searchattribute.MapperProvider,
 	rateLimiter TaskDispatchRateLimiter,
@@ -336,6 +343,7 @@ func NewEngine(
 	taskHookFactories []hooks.TaskHookFactory,
 	partitionScalerFactory PartitionScalerFactory,
 	eventLogger otellog.Logger,
+	fcReadiness *fc.Readiness,
 ) Engine {
 	scopedMetricsHandler := metricsHandler.WithTags(metrics.OperationTag(metrics.MatchingEngineScope))
 	e := &matchingEngineImpl{
@@ -373,6 +381,7 @@ func NewEngine(
 		config:                    config,
 		versionChecker:            headers.NewDefaultVersionChecker(),
 		testHooks:                 testHooks,
+		failpointRegistry:         failpointRegistry,
 		queryResults:              collection.NewSyncMap[taskResultKey, chan *queryResult](),
 		nexusResults:              collection.NewSyncMap[taskResultKey, chan *nexusResult](),
 		outstandingPollers:        collection.NewSyncMap[string, context.CancelFunc](),
@@ -382,6 +391,7 @@ func NewEngine(
 		rateLimiter:               rateLimiter,
 		taskHookFactories:         taskHookFactories,
 		partitionScalerFactory:    partitionScalerFactory,
+		fcReadiness:               fcReadiness,
 	}
 	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,
@@ -1027,9 +1037,17 @@ pollLoop:
 			return nil, err
 		}
 		if task.isStarted() {
-			// tasks received from remote are already started. So, simply forward the response
-			// no need to emit task dispatch latency metric because the parent partition already did it.
-			return e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// The remote partition already started the task and recorded dispatch latency.
+			response, err := e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// Use the backlog hint from the partition that received the poll.
+			// This is especially important for sticky polls with priority backlog
+			// forwarding. If a normal partition supplies the task, returning its
+			// hint can make the worker mistake normal backlog for sticky backlog
+			// and divert polls from the normal queue to an empty sticky queue.
+			if response != nil && task.backlogCountHint != nil {
+				response.BacklogCountHint = task.backlogCountHint()
+			}
+			return response, err
 		}
 
 		if task.isQuery() {

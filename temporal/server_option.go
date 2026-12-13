@@ -19,7 +19,7 @@ import (
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/searchattribute"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc"
 )
 
@@ -235,11 +235,13 @@ func WithCustomMetricsHandler(provider metrics.Handler) ServerOption {
 	})
 }
 
-// WithTestHooks sets custom test hooks.
+// WithFailpointRegistry sets the failpoint registry of the server. A non-nil registry enables
+// failpoints without the failpoints.enabled static config switch.
+// The server logs the failpoint warning whenever it has a registry.
 // NOTE: this option is for tests only.
-func WithTestHooks(testHooks testhooks.TestHooks) ServerOption {
+func WithFailpointRegistry(registry *failpoint.Registry) ServerOption {
 	return applyFunc(func(s *serverOptions) {
-		s.testHooks = &testHooks
+		s.failpointRegistry = registry
 	})
 }
 
