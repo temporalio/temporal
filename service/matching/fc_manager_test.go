@@ -194,12 +194,29 @@ func TestEagerDispatchConcurrentGrants(t *testing.T) {
 	require.Equal(t, int32(11), total)
 }
 
+func newConcurrencyLimitedFCManager(t *testing.T) *fcManager {
+	t.Helper()
+
+	manager := newGrantTestFCManager(t, &rateLimitManager{
+		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
+	}, clock.NewEventTimeSource().Update(time.Now()))
+	manager.concurrencyLimitsEnabled = dynamicconfig.GetBoolPropertyFn(true)
+	manager.userDataManager = &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10}},
+			}},
+		},
+	}}}
+	return manager
+}
+
 func TestEagerDispatchBlocksConcurrencyLimitedQueues(t *testing.T) {
 	t.Parallel()
 
 	manager := newConcurrencyLimitedFCManager(t)
 	require.Zero(t, manager.grantEagerTokens(nil, 1))
-	manager.concurrencyLimitsEnabled = func() bool { return false }
+	manager.concurrencyLimitsEnabled = dynamicconfig.GetBoolPropertyFn(false)
 	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1), "blocked concurrency grants must not consume rate tokens")
 }
 
@@ -215,21 +232,4 @@ func TestCHASMActivityBypassesQueueConcurrencyLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, limiters, 1)
 	require.Equal(t, enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT, limiters[0].Type)
-}
-
-func newConcurrencyLimitedFCManager(t *testing.T) *fcManager {
-	t.Helper()
-
-	manager := newGrantTestFCManager(t, &rateLimitManager{
-		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
-	}, clock.NewEventTimeSource().Update(time.Now()))
-	manager.concurrencyLimitsEnabled = func() bool { return true }
-	manager.userDataManager = &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
-		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {Config: &taskqueuepb.TaskQueueConfig{
-				QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10}},
-			}},
-		},
-	}}}
-	return manager
 }

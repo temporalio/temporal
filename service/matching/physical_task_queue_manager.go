@@ -532,6 +532,8 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 // onBlocked records a rate-limit event.
 func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
+	defer c.taskTrackerLock.Unlock()
+
 	switch reason {
 	case syncMatchRateLimited:
 		c.tasksRateLimited.inc(1)
@@ -539,7 +541,6 @@ func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 		c.tasksConcurrencyLimited.inc(1)
 	default:
 	}
-	c.taskTrackerLock.Unlock()
 }
 
 func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error {

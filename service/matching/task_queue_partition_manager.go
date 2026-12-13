@@ -299,9 +299,6 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 // Stop does not unload the partition from matching engine. It is intended to be called by matching engine when
 // unloading the partition. For stopping and unloading a partition call unloadFromEngine instead.
 func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
-	if pm.cancelConcurrencyLimitsSub != nil {
-		pm.cancelConcurrencyLimitsSub()
-	}
 	pm.initCancel()
 	queue, err := pm.defaultQueueFuture.Get(context.Background())
 	if err == nil {
@@ -310,6 +307,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
 	}
 	pm.scaleManager.Stop()
 
