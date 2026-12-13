@@ -36,14 +36,14 @@ func (r dropReason) tag() metrics.Tag {
 		return metrics.ReasonTag(metrics.DroppedTaskReasonExpiredRead)
 	case dropReasonExpiredMemory:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonExpiredMemory)
-	case dropReasonInvalid:
-		return metrics.ReasonTag(metrics.DroppedTaskReasonInvalid)
-	case dropReasonFlowControlCommitFailed:
-		return metrics.ReasonTag(metrics.DroppedTaskReasonFlowControlCommitFailed)
 	case dropReasonStickyWorkerUnavailable:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonStickyWorkerUnavailable)
+	case dropReasonInvalid:
+		return metrics.ReasonTag(metrics.DroppedTaskReasonInvalid)
 	case dropReasonSessionWorkerQueueDraining:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonSessionWorkerQueueDraining)
+	case dropReasonFlowControlCommitFailed:
+		return metrics.ReasonTag(metrics.DroppedTaskReasonFlowControlCommitFailed)
 	default:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonInvalid)
 	}
