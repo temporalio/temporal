@@ -15,14 +15,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"golang.org/x/net/http/httpguts"
 )
 
 const (
-	// temporalUserHeaderPrefix carries a user header under a server-owned HTTP header name.
-	temporalUserHeaderPrefix = "temporal-user-header-"
+	// TemporalUserHeaderPrefix carries a user header under a server-owned HTTP header name.
+	TemporalUserHeaderPrefix = "temporal-user-header-"
 
 	// Nexus specific headers.
 	headerOperationState     = "nexus-operation-state"
@@ -113,7 +114,7 @@ func httpHeaderToNexusHeader(httpHeader http.Header, excludePrefixes ...string) 
 headerLoop:
 	for k, v := range httpHeader {
 		lowerK := strings.ToLower(k)
-		if strings.HasPrefix(lowerK, temporalUserHeaderPrefix) {
+		if strings.HasPrefix(lowerK, TemporalUserHeaderPrefix) {
 			continue
 		}
 		for _, prefix := range excludePrefixes {
@@ -127,26 +128,31 @@ headerLoop:
 	seenEncoded := make(map[string]struct{})
 	for k, v := range httpHeader {
 		lowerK := strings.ToLower(k)
-		if !strings.HasPrefix(lowerK, temporalUserHeaderPrefix) {
+		if !strings.HasPrefix(lowerK, TemporalUserHeaderPrefix) {
 			continue
 		}
-		key := lowerK[len(temporalUserHeaderPrefix):]
+		key := lowerK[len(TemporalUserHeaderPrefix):]
 		if !httpguts.ValidHeaderFieldName(key) {
 			return nil, fmt.Errorf("invalid encoded user header key %q", k)
 		}
-		if len(v) == 0 {
-			return nil, fmt.Errorf("invalid encoded user header %q", k)
+		for _, prefix := range excludePrefixes {
+			if strings.HasPrefix(key, prefix) {
+				return nil, fmt.Errorf("encoded user header %q uses a reserved key", k)
+			}
+		}
+		if len(v) != 1 {
+			return nil, fmt.Errorf("encoded user header %q must have exactly one value", k)
 		}
 		if _, exists := seenEncoded[key]; exists {
 			return nil, fmt.Errorf("duplicate encoded user header %q", key)
 		}
 		seenEncoded[key] = struct{}{}
-		if _, exists := header[key]; exists {
-			return nil, fmt.Errorf("encoded user header conflicts with HTTP header %q", key)
-		}
 		value, err := base64.RawURLEncoding.DecodeString(v[0])
 		if err != nil {
 			return nil, fmt.Errorf("invalid encoded user header value for %q: %w", key, err)
+		}
+		if !utf8.Valid(value) || !httpguts.ValidHeaderFieldValue(string(value)) {
+			return nil, fmt.Errorf("invalid encoded user header value for %q", key)
 		}
 		header[key] = string(value)
 	}

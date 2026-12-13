@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -33,6 +34,25 @@ import (
 )
 
 type mockAuthorizer struct{}
+
+func TestCopyOriginalNexusHeadersForForwarding(t *testing.T) {
+	t.Parallel()
+	original := http.Header{}
+	original.Set("Nexus-Request-Id", "request-id")
+	original.Set("X-Trace", "plain")
+	original.Set("Temporal-User-Header-X-Trace", "aGVsbG8")
+	forwarded := http.Header{}
+	forwarded.Set("Nexus-Request-Id", "request-id")
+	forwarded.Set("X-Trace", "hello")
+	forwarded.Set("User-Agent", "temporalio/server")
+
+	copyOriginalNexusHeadersForForwarding(forwarded, original)
+
+	require.Empty(t, forwarded.Values("X-Trace"))
+	require.Equal(t, "aGVsbG8", forwarded.Get("Temporal-User-Header-X-Trace"))
+	require.Equal(t, "request-id", forwarded.Get("Nexus-Request-Id"))
+	require.Equal(t, "temporalio/server", forwarded.Get("User-Agent"))
+}
 
 // Authorize implements authorization.Authorizer.
 func (mockAuthorizer) Authorize(ctx context.Context, caller *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error) {
