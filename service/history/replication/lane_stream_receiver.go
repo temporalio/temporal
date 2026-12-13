@@ -472,6 +472,9 @@ func (r *laneStreamReceiver) processMessages(
 			r.finishLaneBatch(laneID, messages.GetLaneInfo().GetRetire())
 		}
 		for _, task := range trackedTasks {
+			if r.PayloadObserver != nil {
+				observePayload(r.PayloadObserver, task.ReplicationTask(), clusterName, r.serverShardKey.ShardID, PayloadReceived, time.Now())
+			}
 			schedulerPriority, err := r.getTaskSchedulerPriority(priority, task)
 			if err != nil {
 				return err
