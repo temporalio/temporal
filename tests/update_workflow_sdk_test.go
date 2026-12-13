@@ -10,6 +10,7 @@ import (
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -17,10 +18,15 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/chasm"
+	chasmlib "go.temporal.io/server/chasm/lib/all"
 	"go.temporal.io/server/chasm/lib/callback"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/tests/testcore"
 )
 
@@ -60,7 +66,7 @@ func (s *UpdateWorkflowSdkSuite) TestTerminateWorkflowAfterUpdateAdmitted() {
 	var notFound *serviceerror.NotFound
 	s.ErrorAs(err, &notFound)
 
-	hist := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	hist := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEventsPrefix(`
   1 WorkflowExecutionStarted
   2 WorkflowTaskScheduled`, hist)
@@ -99,7 +105,7 @@ func (s *UpdateWorkflowSdkSuite) TestTimeoutWorkflowAfterUpdateAccepted() {
   2 WorkflowTaskScheduled
   3 WorkflowTaskStarted
   4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), env.Tv().WorkflowExecution()),
+		env.RequireHistoryFunc(s, env.Tv().WorkflowExecution()),
 		1*time.Second, 200*time.Millisecond)
 
 	updateHandle, err := s.updateWorkflowWaitAccepted(env, "my-update-arg")
@@ -126,7 +132,7 @@ func (s *UpdateWorkflowSdkSuite) TestTimeoutWorkflowAfterUpdateAccepted() {
   6 WorkflowTaskStarted
   7 WorkflowTaskCompleted
   8 WorkflowExecutionUpdateAccepted
-  9 WorkflowExecutionTimedOut`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+  9 WorkflowExecutionTimedOut`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 // TestUpdateWorkflow_TerminateWorkflowAfterUpdateAccepted executes an update, and while WF awaits
@@ -153,7 +159,7 @@ func (s *UpdateWorkflowSdkSuite) TestTerminateWorkflowAfterUpdateAccepted() {
   2 WorkflowTaskScheduled
   3 WorkflowTaskStarted
   4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), env.Tv().WorkflowExecution()),
+		env.RequireHistoryFunc(s, env.Tv().WorkflowExecution()),
 		1*time.Second, 200*time.Millisecond)
 
 	updateHandle, err := s.updateWorkflowWaitAccepted(env, "my-update-arg")
@@ -182,7 +188,7 @@ func (s *UpdateWorkflowSdkSuite) TestTerminateWorkflowAfterUpdateAccepted() {
   6 WorkflowTaskStarted
   7 WorkflowTaskCompleted
   8 WorkflowExecutionUpdateAccepted
-  9 WorkflowExecutionTerminated`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+  9 WorkflowExecutionTerminated`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 func (s *UpdateWorkflowSdkSuite) TestContinueAsNewAfterUpdateAdmitted() {
@@ -250,9 +256,9 @@ func (s *UpdateWorkflowSdkSuite) TestContinueAsNewAfterUpdateAdmitted() {
   3 WorkflowTaskStarted
   4 WorkflowTaskCompleted
   5 MarkerRecorded
-  6 WorkflowExecutionContinuedAsNew`, env.GetHistory(env.Namespace().String(), env.Tv().WithRunID(firstRun.GetRunID()).WorkflowExecution()))
+  6 WorkflowExecutionContinuedAsNew`, env.RequireHistory(s, env.Tv().WithRunID(firstRun.GetRunID()).WorkflowExecution()))
 
-	hist2 := env.GetHistory(env.Namespace().String(), env.Tv().WithRunID(secondRunID).WorkflowExecution())
+	hist2 := env.RequireHistory(s, env.Tv().WithRunID(secondRunID).WorkflowExecution())
 	s.EqualHistoryEventsPrefix(`
   1 WorkflowExecutionStarted
   2 WorkflowTaskScheduled
@@ -333,14 +339,14 @@ func (s *UpdateWorkflowSdkSuite) TestTimeoutWithRetryAfterUpdateAdmitted() {
   2 WorkflowTaskScheduled
   3 WorkflowTaskStarted
   4 WorkflowTaskFailed
-  5 WorkflowExecutionTimedOut`, env.GetHistory(env.Namespace().String(), env.Tv().WithRunID(firstRun.GetRunID()).WorkflowExecution()))
+  5 WorkflowExecutionTimedOut`, env.RequireHistory(s, env.Tv().WithRunID(firstRun.GetRunID()).WorkflowExecution()))
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted
   2 WorkflowTaskScheduled
   3 WorkflowTaskStarted
   4 WorkflowTaskCompleted
   5 WorkflowExecutionUpdateAccepted
-  6 WorkflowExecutionUpdateCompleted`, env.GetHistory(env.Namespace().String(), env.Tv().WithRunID(secondRunID).WorkflowExecution()))
+  6 WorkflowExecutionUpdateCompleted`, env.RequireHistory(s, env.Tv().WithRunID(secondRunID).WorkflowExecution()))
 }
 
 func (s *UpdateWorkflowSdkSuite) startWorkflow(env *testcore.TestEnv, workflowFn any) sdkclient.WorkflowRun {
@@ -385,8 +391,9 @@ func (s *UpdateWorkflowSdkSuite) pollUpdate(env *testcore.TestEnv, waitPolicy *u
 	})
 }
 
-// TestUpdateSameRequestIDDeduplicatesCallbacks verifies requestID-based
-// deduplication in AttachCallbacks. The update blocks (stays in stateAccepted), then:
+// TestUpdateSameRequestIDDeduplicatesCallbacks verifies requestID-based deduplication while
+// request IDs are dual-written to legacy execution state and the CHASM WorkflowUpdate.
+// The update blocks (stays in stateAccepted), then:
 //   - A second request with the same requestID is deduped (no new callback).
 //   - A third request with a different requestID creates an additional callback.
 //
@@ -472,9 +479,160 @@ func (s *UpdateWorkflowSdkSuite) TestUpdateSameRequestIDDeduplicatesCallbacks() 
 		}
 	}
 	s.Equal(2, updateCallbackCount, "expected 2 callbacks: requestID1 (original) + requestID2 (new), with duplicate requestID1 deduped")
+	requestIDInfos := descResp.GetWorkflowExtendedInfo().GetRequestIdInfos()
+	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, requestIDInfos[requestID1].GetEventType())
+	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, requestIDInfos[requestID2].GetEventType())
+	s.GreaterOrEqual(requestIDInfos[requestID1].GetEventId(), int64(1))
+	s.GreaterOrEqual(requestIDInfos[requestID2].GetEventId(), int64(1))
+	s.False(requestIDInfos[requestID1].GetBuffered())
+	s.False(requestIDInfos[requestID2].GetBuffered())
+
+	mutableState, err := env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID()},
+		Archetype: chasm.WorkflowArchetype,
+	})
+	s.NoError(err)
+	requestIDs := mutableState.GetDatabaseMutableState().GetExecutionState().GetRequestIds()
+	s.Contains(requestIDs, requestID1)
+	s.Contains(requestIDs, requestID2)
+
+	// Decode the persisted CHASM tree directly. Detached CHASM lookup does not consult the legacy
+	// request ID map, so this verifies that both event references survived service persistence.
+	registry, err := chasmlib.NewNilRegistry(log.NewNoopLogger())
+	s.NoError(err)
+	detachedWorkflow, chasmCtx, err := chasm.NewDetachedExecution[*chasmworkflow.Workflow](
+		s.Context(),
+		mutableState.GetDatabaseMutableState(),
+		registry,
+	)
+	s.NoError(err)
+	reference, found := detachedWorkflow.CallbackAttachmentEventReference(chasmCtx, env.Tv().UpdateID(), requestID1)
+	s.True(found)
+	s.Equal(requestIDs[requestID1].GetEventType(), reference.EventType)
+	s.Equal(requestIDs[requestID1].GetEventId(), reference.EventID)
+	s.Equal(requestIDInfos[requestID1].GetEventId(), reference.EventID)
+	reference, found = detachedWorkflow.CallbackAttachmentEventReference(chasmCtx, env.Tv().UpdateID(), requestID2)
+	s.True(found)
+	s.Equal(requestIDs[requestID2].GetEventType(), reference.EventType)
+	s.Equal(requestIDs[requestID2].GetEventId(), reference.EventID)
+	s.Equal(requestIDInfos[requestID2].GetEventId(), reference.EventID)
 
 	// Clean up.
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), run.GetRunID(), "complete-update", nil))
+	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), run.GetRunID(), "stop", nil))
+}
+
+func (s *UpdateWorkflowSdkSuite) TestUpdateNexusSerializationContext() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMCallbacks, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowUpdateCallbacks, true),
+		testcore.WithDynamicConfig(
+			callback.AllowedAddresses,
+			[]any{map[string]any{"Pattern": "localhost:9999", "AllowInsecure": true}},
+		),
+	)
+
+	serializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint:  "endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}
+	otherSerializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint:  "other-endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}
+
+	// Workflow where the update handler blocks until signaled.
+	wf := func(ctx workflow.Context, input string) (string, error) {
+		if err := workflow.SetUpdateHandler(ctx, env.Tv().HandlerName(), func(ctx workflow.Context, input string) (string, error) {
+			signalCh := workflow.GetSignalChannel(ctx, "complete-update")
+			signalCh.Receive(ctx, nil)
+			return "updated: " + input, nil
+		}); err != nil {
+			return "", err
+		}
+		signalCh := workflow.GetSignalChannel(ctx, "stop")
+		signalCh.Receive(ctx, nil)
+		return "done: " + input, nil
+	}
+
+	w := worker.New(env.SdkClient(), env.WorkerTaskQueue(), worker.Options{})
+	w.RegisterWorkflow(wf)
+	s.NoError(w.Start())
+	s.T().Cleanup(w.Stop)
+
+	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), sdkclient.StartWorkflowOptions{
+		ID:        env.Tv().WorkflowID(),
+		TaskQueue: env.WorkerTaskQueue(),
+	}, wf, "input")
+	s.NoError(err)
+
+	makeRequest := func(reqID string, nsCtx *nexuspb.PropagatedSerializationContext) *workflowservice.UpdateWorkflowExecutionRequest {
+		return &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID()},
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+			Request: &updatepb.Request{
+				Meta:      &updatepb.Meta{UpdateId: env.Tv().UpdateID()},
+				Input:     &updatepb.Input{Name: env.Tv().HandlerName(), Args: &commonpb.Payloads{Payloads: []*commonpb.Payload{testcore.MustToPayload(s.T(), "test")}}},
+				RequestId: reqID,
+				CompletionCallbacks: []*commonpb.Callback{{
+					Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost:9999/callback"}},
+				}},
+				PropagatedNexusSerializationContext: nsCtx,
+			},
+		}
+	}
+	// First request admits the update with its context.
+	resp, err := env.FrontendClient().UpdateWorkflowExecution(s.Context(), makeRequest(env.Tv().RequestID(), serializationContext))
+	s.NoError(err)
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, resp.GetStage())
+	protorequire.ProtoEqual(s.T(), serializationContext, resp.GetPropagatedNexusSerializationContext())
+
+	// Duplicates attach callbacks to the existing update and get back the original context.
+	resp, err = env.FrontendClient().UpdateWorkflowExecution(s.Context(), makeRequest(env.Tv().Sub("same").RequestID(), serializationContext))
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), serializationContext, resp.GetPropagatedNexusSerializationContext())
+	resp, err = env.FrontendClient().UpdateWorkflowExecution(s.Context(), makeRequest(env.Tv().Sub("other").RequestID(), otherSerializationContext))
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), serializationContext, resp.GetPropagatedNexusSerializationContext())
+	resp, err = env.FrontendClient().UpdateWorkflowExecution(s.Context(), makeRequest(env.Tv().Sub("missing").RequestID(), nil))
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), serializationContext, resp.GetPropagatedNexusSerializationContext())
+
+	pollUpdate := func(stage enumspb.UpdateWorkflowExecutionLifecycleStage) *workflowservice.PollWorkflowExecutionUpdateResponse {
+		pollResp, err := env.FrontendClient().PollWorkflowExecutionUpdate(s.Context(), &workflowservice.PollWorkflowExecutionUpdateRequest{
+			Namespace: env.Namespace().String(),
+			UpdateRef: &updatepb.UpdateRef{
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+				UpdateId:          env.Tv().UpdateID(),
+			},
+			WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: stage},
+		})
+		s.NoError(err)
+		s.Equal(stage, pollResp.GetStage())
+		return pollResp
+	}
+	protorequire.ProtoEqual(s.T(), serializationContext,
+		pollUpdate(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED).GetPropagatedNexusSerializationContext())
+
+	// Once completed, the update is no longer in the registry and its context is loaded from mutable state.
+	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), run.GetRunID(), "complete-update", nil))
+	protorequire.ProtoEqual(s.T(), serializationContext,
+		pollUpdate(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED).GetPropagatedNexusSerializationContext())
+
+	// A duplicate of the completed update returns the result and the original context.
+	completedReq := makeRequest(env.Tv().Sub("completed").RequestID(), otherSerializationContext)
+	completedReq.WaitPolicy.LifecycleStage = enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED
+	resp, err = env.FrontendClient().UpdateWorkflowExecution(s.Context(), completedReq)
+	s.NoError(err)
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, resp.GetStage())
+	s.NotNil(resp.GetOutcome().GetSuccess())
+	protorequire.ProtoEqual(s.T(), serializationContext, resp.GetPropagatedNexusSerializationContext())
+
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), run.GetRunID(), "stop", nil))
 }
 
@@ -561,12 +719,12 @@ func (s *UpdateWorkflowSdkSuite) TestUpdateCallbackCloseWhenWorkflowCloses() {
 	})
 	s.NoError(err)
 
-	completion := await.Rcv(s.T(), completionHandler.requestCh)
+	completion := s.Rcv(completionHandler.requestCh)
 	s.Equal(nexus.OperationStateSucceeded, completion.State)
 	var result string
 	s.NoError(completion.Result.Consume(&result))
 	s.Equal(updateResult, result)
-	await.Snd(s.T(), completionHandler.requestCompleteCh, nil)
+	s.Snd(completionHandler.requestCompleteCh, nil)
 
 	var workflowResult string
 	s.NoError(run.Get(s.Context(), &workflowResult))
@@ -577,7 +735,7 @@ func (s *UpdateWorkflowSdkSuite) TestUpdateCallbackCloseWhenWorkflowCloses() {
 WorkflowTaskCompleted
 WorkflowExecutionUpdateAccepted
 WorkflowExecutionUpdateCompleted
-WorkflowExecutionCompleted`, env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+WorkflowExecutionCompleted`, env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: run.GetID(),
 		RunId:      run.GetRunID(),
 	}))

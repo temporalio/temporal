@@ -38,13 +38,17 @@ const (
 	activityType            = "activityType"
 	commandType             = "commandType"
 	serviceName             = "service_name"
+	concurrencyLimitGroup   = "concurrency_limit_group"
 	actionType              = "action_type"
 	workerVersion           = "worker_version"
+	workerVersioningVersion = "worker_versioning_version"
 	workerDeploymentName    = "worker_deployment_name"
 	workerDeploymentBuildID = "worker_build_id"
 	destination             = "destination"
 	// Generic reason tag can be used anywhere a reason is needed.
 	reason = "reason"
+
+	nexusSerializationContextMatch = "context_match"
 	// See server.api.enums.v1.ReplicationTaskType
 	replicationTaskType                            = "replicationTaskType"
 	replicationTaskPriority                        = "replicationTaskPriority"
@@ -64,6 +68,7 @@ const (
 	queryTypeTag                                   = "query_type"
 	namespaceAllValue                              = "all"
 	clientName                                     = "client_name"
+	eventType                                      = "event_type"
 	isInternal                                     = "is_internal"
 	unknownValue                                   = "_unknown_"
 	totalMetricSuffix                              = "_total"
@@ -72,6 +77,7 @@ const (
 	trueValue                                      = "true"
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
+	sessionAdmissionModeTagName                    = "session_admission_mode"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -176,6 +182,22 @@ func ToClusterIDTag(value int32) Tag {
 	return Tag{Key: toCluster, Value: strconv.FormatInt(int64(value), 10)}
 }
 
+// FromClusterTag returns a new from cluster tag keyed by cluster name.
+func FromClusterTag(value string) Tag {
+	if len(value) == 0 {
+		value = unknownValue
+	}
+	return Tag{Key: fromCluster, Value: value}
+}
+
+// ToClusterTag returns a new to cluster tag keyed by cluster name.
+func ToClusterTag(value string) Tag {
+	if len(value) == 0 {
+		value = unknownValue
+	}
+	return Tag{Key: toCluster, Value: value}
+}
+
 // UnsafeTaskQueueTag returns a new task queue tag.
 // WARNING: Do not use this function directly in production code as it may create high number of unique task queue tag
 // values that can trouble the observability stack. Instead, use one of the following helper functions and pass a proper
@@ -203,6 +225,27 @@ func WorkerVersionTag(version string, versionBreakdown bool) Tag {
 		version = "__versioned__"
 	}
 	return Tag{Key: workerVersion, Value: version}
+}
+
+func WorkerVersioningVersionTag(featureVersion string) Tag {
+	return Tag{Key: workerVersioningVersion, Value: featureVersion}
+}
+
+// WorkerDeploymentLimitType identifies the limit that rejected a worker deployment request.
+type WorkerDeploymentLimitType string
+
+const (
+	workerDeploymentLimitTypeTagName = "limit_type"
+
+	WorkerDeploymentLimitTaskQueuesPerVersion      WorkerDeploymentLimitType = "task_queues"
+	WorkerDeploymentLimitVersionsPerDeployment     WorkerDeploymentLimitType = "versions"
+	WorkerDeploymentLimitVersionsPerTaskQueue      WorkerDeploymentLimitType = "versions_per_task_queue"
+	WorkerDeploymentLimitDeploymentsPerNamespace   WorkerDeploymentLimitType = "deployments"
+	WorkerDeploymentLimitWorkerControllerInstances WorkerDeploymentLimitType = "worker_controller_instances"
+)
+
+func WorkerDeploymentLimitTypeTag(limitType WorkerDeploymentLimitType) Tag {
+	return Tag{Key: workerDeploymentLimitTypeTagName, Value: string(limitType)}
 }
 
 func WorkerDeploymentNameTag(deploymentName string, versionBreakdown bool) Tag {
@@ -241,6 +284,24 @@ func CommandTypeTag(value string) Tag {
 		value = unknownValue
 	}
 	return Tag{Key: commandType, Value: value}
+}
+
+// EventTypeTag returns a new event type tag.
+func EventTypeTag(value string) Tag {
+	if len(value) == 0 {
+		value = unknownValue
+	}
+	return Tag{Key: eventType, Value: value}
+}
+
+// WorkflowHeartbeatNotificationBuildErrorTag marks a failed notification construction.
+func WorkflowHeartbeatNotificationBuildErrorTag() Tag {
+	return Tag{Key: "result", Value: "whn_build_error"}
+}
+
+// WorkflowHeartbeatNotificationNotSupportedTag marks a worker without a control queue.
+func WorkflowHeartbeatNotificationNotSupportedTag() Tag {
+	return Tag{Key: "result", Value: "whn_not_supported"}
 }
 
 // Returns a new service role tag.
@@ -325,12 +386,11 @@ func PollResultTag(result string) Tag {
 	return Tag{Key: pollResultTagName, Value: result}
 }
 
+// Values of task_add_result on tasks_added. Rejected adds are counted as errors on the
+// AddWorkflowTask and AddActivityTask RPCs (service_requests, service_error_with_type).
 const (
-	TaskAddResultSyncMatch        = "sync_match"
-	TaskAddResultSyncMatchUnavail = "sync_match_unavailable"
-	TaskAddResultBacklog          = "backlog"
-	TaskAddResultThrottled        = "throttled"
-	TaskAddResultFailure          = "failure"
+	TaskAddResultSyncMatch = "sync_match"
+	TaskAddResultBacklog   = "backlog"
 )
 
 func TaskAddResultTag(result string) Tag {
@@ -349,6 +409,14 @@ const (
 	PollerScaleReasonRatio                ReasonString = "ratio"
 	PollerScaleReasonRateLimited          ReasonString = "rate_limited"
 	PollerScaleReasonTaskQueueRateLimited ReasonString = "task_queue_rate_limited"
+)
+
+// Reasons for WorkflowTaskCompletionBufferLost.
+const (
+	BufferLostReasonNewPaginationLimit ReasonString = "new_pagination_limit"
+	BufferLostReasonMemoryLimit        ReasonString = "memory_limit"
+	BufferLostReasonMissingBuffer      ReasonString = "missing_buffer"
+	BufferLostReasonMissingPage        ReasonString = "missing_page"
 )
 
 // PollerScaleDecisionTag records the direction of a poller scaling decision (scale up, scale
@@ -437,6 +505,14 @@ func NexusOperationTag(value string) Tag {
 	return Tag{Key: nexusOperationTagName, Value: value}
 }
 
+func NexusOperationBackendTag(value string) Tag {
+	return Tag{Key: nexusOperationBackendTagName, Value: value}
+}
+
+func NexusSerializationContextMatchTag(value ReasonString) Tag {
+	return Tag{Key: nexusSerializationContextMatch, Value: string(value)}
+}
+
 // HttpStatusTag returns a new httpStatusTag.
 func HttpStatusTag(value int) Tag {
 	return Tag{Key: httpStatusTagName, Value: strconv.Itoa(value)}
@@ -448,6 +524,13 @@ func ResourceExhaustedCauseTag(cause enumspb.ResourceExhaustedCause) Tag {
 
 func ResourceExhaustedScopeTag(scope enumspb.ResourceExhaustedScope) Tag {
 	return Tag{Key: resourceExhaustedScopeTag, Value: scope.String()}
+}
+
+func ConcurrencyLimitGroupTag(value string) Tag {
+	if len(value) == 0 {
+		value = "not_applicable"
+	}
+	return Tag{Key: concurrencyLimitGroup, Value: value}
 }
 
 func LastAttemptCauseTag(value string) Tag {
@@ -641,6 +724,14 @@ func HeaderCallsiteTag(kind string) Tag {
 
 func TimeoutTypeTag(timeoutType string) Tag {
 	return Tag{Key: timeoutTypeTagName, Value: timeoutType}
+}
+
+// SessionAdmissionModeTag is the admission mode of the worker a workflow is bound to: single or multi session.
+func SessionAdmissionModeTag(exclusive bool) Tag {
+	if exclusive {
+		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
+	}
+	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {

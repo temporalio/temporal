@@ -1,6 +1,9 @@
 package matching
 
-import "math/bits"
+import (
+	"math/bits"
+	"slices"
+)
 
 // bitSet encapsulates simple bit manipulation functions on a uint64 slice.
 type bitSet []uint64
@@ -30,6 +33,18 @@ func (bs bitSet) set(i int32) bitSet {
 	}
 	bs[i/64] |= 1 << (i % 64)
 	return bs
+}
+
+// union returns the bitwise or of two bit sets. It does not modify either input.
+func (bs bitSet) union(other bitSet) bitSet {
+	if len(bs) < len(other) {
+		bs, other = other, bs
+	}
+	out := slices.Clone(bs)
+	for i, w := range other {
+		out[i] |= w
+	}
+	return out
 }
 
 // clear clears a bit (and shrinks the slice to the minimum required).

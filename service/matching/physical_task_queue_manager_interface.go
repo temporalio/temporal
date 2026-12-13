@@ -18,9 +18,11 @@ type (
 		Start()
 		Stop(unloadCause)
 		WaitUntilInitialized(context.Context) error
-		// StartScaleManager is called by backlog manager after it's loaded metadata from the
-		// default queue. (New matcher only.)
-		StartScaleManager(*persistencespb.PartitionScaleState)
+		// StartScaleManager is called by a backlog manager of the root partition's default
+		// queue after it's loaded metadata: by the active one if there's no draining one,
+		// otherwise by the draining one (with fromDraining=true), which merges the scale state
+		// from its own table into the active one's scale state first.
+		StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool)
 		// UpdateScaleState is called from the scale manager to update the scale state in the db.
 		UpdateScaleState(*persistencespb.PartitionScaleState, bool) error
 		SetupDraining()
@@ -36,19 +38,15 @@ type (
 		// MarkAlive updates the liveness timer to keep this physicalTaskQueueManager alive.
 		MarkAlive()
 		// TrySyncMatch tries to match task to a local or remote poller. Returns a syncMatchOutcome
-		// indicating success or the reason the match failed.
-		TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, error)
+		// indicating success or the reason the match failed, and a boolean indicating whether the
+		// task was forwarded to another partition (regardless of whether it matched there).
+		TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error)
 		// SpoolTask spools a task to persistence to be matched asynchronously when a poller is available.
 		SpoolTask(taskInfo *persistencespb.TaskInfo) error
-		// TODO(pri): old matcher cleanup
-		ProcessSpooledTask(ctx context.Context, task *internalTask) error
-		// DispatchSpooledTask dispatches a task to a poller. When there are no pollers to pick
-		// up the task, this method will return error. Task will not be persisted to db
-		// TODO(pri): old matcher cleanup
-		DispatchSpooledTask(ctx context.Context, task *internalTask, userDataChanged <-chan struct{}) error
 		AddSpooledTask(task *internalTask) error
 		AddSpooledTaskToMatcher(task *internalTask) error
 		UserDataChanged()
+		RefreshLimiters()
 		// DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
 		// if dispatched to local poller then nil and nil is returned.
 		DispatchQueryTask(ctx context.Context, task *internalTask) (*matchingservice.QueryWorkflowResponse, error)
@@ -62,8 +60,18 @@ type (
 		// LegacyDescribeTaskQueue returns pollers info and legacy TaskQueueStatus for this physical queue
 		LegacyDescribeTaskQueue(includeTaskQueueStatus bool) *matchingservice.DescribeTaskQueueResponse
 		GetStatsByPriority(includeRates bool) map[int32]*taskqueuepb.TaskQueueStats
+		// NonNegligibleBacklogPriority returns the highest-priority non-negligible backlog
+		// across active and draining queues, or 0 as a sentinel when neither has one.
+		NonNegligibleBacklogPriority() priorityKey
 		GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus
 		UnloadFromPartitionManager(unloadCause)
+		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
+		// whether it emptied.
+		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// UnbindSession asks History to unbind the task's workflow from this queue's multi-session worker.
+		UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error
+		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.
@@ -71,8 +79,9 @@ type (
 		// GetFairnessWeightOverrides returns current fairness weight overrides for this queue.
 		GetFairnessWeightOverrides() fairnessWeightOverrides
 		UpdateRemotePriorityBacklogs(remotePriorityBacklogSet)
-		// RecordTaskAdd records the outcome of a task add to this physical queue using
-		// the queue's tagged metrics handler, so all per-physical-queue labels are included.
+		// RecordTaskAdd records a task added to this physical queue using the queue's tagged
+		// metrics handler, so all per-physical-queue labels are included. Only call it on the
+		// partition that received the task, for tasks that were successfully added.
 		RecordTaskAdd(result string, forwarded bool, behavior enumspb.VersioningBehavior)
 	}
 )

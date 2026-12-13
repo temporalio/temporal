@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 const testStatusJobName = "Test Status"

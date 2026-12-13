@@ -15,8 +15,8 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"go.temporal.io/server/common/testing/objectleak"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/objectleak"
 	"go.uber.org/goleak"
 )
 
@@ -29,8 +29,8 @@ var goleakOpts = []goleak.Option{
 
 var objectLeakOpts = []objectleak.Option{
 	objectleak.WithPruneType("google.golang.org/protobuf/internal/impl.*"),
-	objectleak.WithExpected("FunctionalTestBase.testCluster.host*"),
-	objectleak.WithExpected("FunctionalTestBase.testCluster.testBase*"),
+	objectleak.WithExpected("functionalTestBase.testCluster.host*"),
+	objectleak.WithExpected("functionalTestBase.testCluster.testBase*"),
 }
 
 // TestClusterShutdownLeak is a goroutine-leak regression test for the functional

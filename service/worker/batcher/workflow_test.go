@@ -156,3 +156,165 @@ func (s *batcherSuite) TestBatchWorkflow_ValidParams_Executions_Protobuf() {
 	err := s.env.GetWorkflowError()
 	s.Require().NoError(err)
 }
+
+func (s *batcherSuite) TestSetDefaultParams() {
+	for _, tc := range []struct {
+		name                     string
+		input                    *batchspb.BatchOperationInput
+		expectedAttempts         int64
+		expectedHeartbeatTimeout time.Duration
+	}{
+		{
+			name:                     "unset takes the defaults",
+			input:                    &batchspb.BatchOperationInput{},
+			expectedAttempts:         defaultAttemptsOnRetryableError,
+			expectedHeartbeatTimeout: defaultActivityHeartBeatTimeout,
+		},
+		{
+			// A single retry is a valid request: the caller wants a task that
+			// keeps failing to be given up on quickly, not retried 50 times.
+			name:                     "one attempt is honored",
+			input:                    &batchspb.BatchOperationInput{AttemptsOnRetryableError: 1},
+			expectedAttempts:         1,
+			expectedHeartbeatTimeout: defaultActivityHeartBeatTimeout,
+		},
+		{
+			name:                     "explicit attempts are honored",
+			input:                    &batchspb.BatchOperationInput{AttemptsOnRetryableError: 7},
+			expectedAttempts:         7,
+			expectedHeartbeatTimeout: defaultActivityHeartBeatTimeout,
+		},
+		{
+			name:                     "negative attempts take the default",
+			input:                    &batchspb.BatchOperationInput{AttemptsOnRetryableError: -1},
+			expectedAttempts:         defaultAttemptsOnRetryableError,
+			expectedHeartbeatTimeout: defaultActivityHeartBeatTimeout,
+		},
+		{
+			name: "explicit heartbeat timeout is honored",
+			input: &batchspb.BatchOperationInput{
+				AttemptsOnRetryableError: 3,
+				ActivityHeartbeatTimeout: durationpb.New(time.Minute),
+			},
+			expectedAttempts:         3,
+			expectedHeartbeatTimeout: time.Minute,
+		},
+		{
+			name: "non-positive heartbeat timeout takes the default",
+			input: &batchspb.BatchOperationInput{
+				AttemptsOnRetryableError: 3,
+				ActivityHeartbeatTimeout: durationpb.New(0),
+			},
+			expectedAttempts:         3,
+			expectedHeartbeatTimeout: defaultActivityHeartBeatTimeout,
+		},
+	} {
+		s.Run(tc.name, func() {
+			params := setDefaultParams(tc.input)
+			s.Equal(tc.expectedAttempts, params.GetAttemptsOnRetryableError())
+			s.Equal(tc.expectedHeartbeatTimeout, params.GetActivityHeartbeatTimeout().AsDuration())
+		})
+	}
+}
+
+func (s *batcherSuite) TestTargetExecutionTypeForRequest() {
+	for _, tc := range []struct {
+		name     string
+		request  *workflowservice.StartBatchOperationRequest
+		expected enumspb.ExecutionType
+	}{
+		{"nil request", nil, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"unset", &workflowservice.StartBatchOperationRequest{}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"terminate workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"signal workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"cancel workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancellationOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"delete workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeletionOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"reset workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_ResetOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"update workflow options", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"unpause activities on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UnpauseActivitiesOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"reset activities on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_ResetActivitiesOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"update activity options on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UpdateActivityOptionsOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"terminate activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"cancel activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"delete activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"terminate nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"cancel nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"delete nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+	} {
+		s.Run(tc.name, func() {
+			s.Equal(tc.expected, TargetExecutionTypeForRequest(tc.request))
+		})
+	}
+}
+
+// TestBatchActivityOptions_IndependentPerCall verifies the activity options are
+// built per call and share no mutable state, so concurrent batch workflows on a
+// worker cannot race on them or pick up each other's heartbeat timeout.
+func (s *batcherSuite) TestBatchActivityOptions_IndependentPerCall() {
+	first := batchActivityOptions(time.Second)
+	second := batchActivityOptions(time.Hour)
+
+	s.Equal(time.Second, first.HeartbeatTimeout)
+	s.Equal(time.Hour, second.HeartbeatTimeout)
+	s.Equal(5*time.Minute, first.ScheduleToStartTimeout)
+	s.Equal(infiniteDuration, first.StartToCloseTimeout)
+
+	s.Require().NotNil(first.RetryPolicy)
+	s.Require().NotNil(second.RetryPolicy)
+	s.NotSame(first.RetryPolicy, second.RetryPolicy,
+		"each call must get its own retry policy, not a shared pointer")
+}
+
+// TestBatchWorkflow_HeartbeatTimeoutFromParams verifies the activity is scheduled
+// with the heartbeat timeout from its own params, defaulted when unset.
+func (s *batcherSuite) TestBatchWorkflow_HeartbeatTimeoutFromParams() {
+	for _, tc := range []struct {
+		name             string
+		heartbeatTimeout *durationpb.Duration
+		expected         time.Duration
+	}{
+		{
+			name:             "unset uses the default",
+			heartbeatTimeout: nil,
+			expected:         defaultActivityHeartBeatTimeout,
+		},
+		{
+			name:             "explicit value is used",
+			heartbeatTimeout: durationpb.New(42 * time.Second),
+			expected:         42 * time.Second,
+		},
+	} {
+		s.Run(tc.name, func() {
+			env := s.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(BatchWorkflowProtobuf)
+
+			var ac *activities
+			var gotHeartbeatTimeout time.Duration
+			env.OnActivity(ac.BatchActivityWithProtobuf, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					ctx, ok := args.Get(0).(context.Context)
+					s.Require().True(ok)
+					gotHeartbeatTimeout = activity.GetInfo(ctx).HeartbeatTimeout
+				}).
+				Return(HeartBeatDetails{}, nil)
+			env.OnUpsertMemo(mock.Anything).Return(nil).Once()
+
+			env.ExecuteWorkflow(BatchWorkflowProtobuf, &batchspb.BatchOperationInput{
+				ActivityHeartbeatTimeout: tc.heartbeatTimeout,
+				Request: &workflowservice.StartBatchOperationRequest{
+					JobId: uuid.NewString(),
+					Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+						TerminationOperation: &batchpb.BatchOperationTermination{},
+					},
+					VisibilityQuery: "WorkflowType = 'test'",
+					Reason:          "test-reason",
+					Namespace:       "test-namespace",
+				},
+				BatchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
+			})
+
+			s.Require().NoError(env.GetWorkflowError())
+			s.Equal(tc.expected, gotHeartbeatTimeout)
+		})
+	}
+}

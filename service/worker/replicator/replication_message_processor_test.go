@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	commonpb "go.temporal.io/api/common/v1"
@@ -19,6 +20,8 @@ import (
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	matchingclient "go.temporal.io/server/client/matching"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -30,6 +33,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -76,6 +80,7 @@ func TestRetryPolicyForTask(t *testing.T) {
 		nil, // logger
 		nil, // eventLogger
 		dynamicconfig.GetBoolPropertyFn(false),
+		nil, // userDataReplicationEvents
 		wideevents.NewDefaultNamespaceReplicationTaskEventDataProvider(),
 		nil,                        // remotePeer
 		metrics.NoopMetricsHandler, // metricsHandler — actually used by constructor
@@ -108,33 +113,44 @@ func TestRetryPolicyForTask(t *testing.T) {
 }
 
 func TestHandleNamespaceReplicationTaskEmitsReceivedAndPassesProcessingContext(t *testing.T) {
-	p, task, executor, _, eventLogger := newReplicationEventTestProcessor(t, true, 2)
-	var processingContext wideevents.NamespaceReplicationTaskContext
-	var processingContextSet bool
-	executor.EXPECT().Execute(gomock.Any(), task.GetNamespaceTaskAttributes()).DoAndReturn(
-		func(ctx context.Context, _ *replicationspb.NamespaceTaskAttributes) error {
-			processingContext, processingContextSet = wideevents.NamespaceReplicationTaskContextFromContext(ctx)
-			return nil
-		},
-	)
+	for _, tc := range []struct {
+		name         string
+		sourceTaskID int64
+	}{
+		{name: "nonzero source task ID", sourceTaskID: 42},
+		{name: "zero source task ID", sourceTaskID: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, task, executor, _, eventLogger := newReplicationEventTestProcessor(t, true, 2)
+			task.SourceTaskId = tc.sourceTaskID
+			var processingContext wideevents.NamespaceReplicationTaskContext
+			var processingContextSet bool
+			executor.EXPECT().Execute(gomock.Any(), task.GetNamespaceTaskAttributes()).DoAndReturn(
+				func(ctx context.Context, _ *replicationspb.NamespaceTaskAttributes) error {
+					processingContext, processingContextSet = wideevents.NamespaceReplicationTaskContextFromContext(ctx)
+					return nil
+				},
+			)
 
-	p.handleReplicationTasks()
-	require.Equal(t, []string{"received"}, replicationEventPhases(eventLogger.records))
+			p.handleReplicationTasks()
+			require.Equal(t, []string{"received"}, replicationEventPhases(eventLogger.records))
 
-	received := replicationEventDetails(t, eventLogger.records[0])
-	require.InDelta(t, float64(42), received["source_task_id"], 0)
-	require.Equal(t, "cluster-a", received["source_cluster"])
-	require.Equal(t, "cluster-b", received["target_cluster"])
-	require.True(t, processingContextSet)
-	eventData, ok := wideevents.NewDefaultNamespaceReplicationTaskEventDataProvider().Extract(task)
-	require.True(t, ok)
-	require.Equal(t, wideevents.NamespaceReplicationTaskContext{
-		SourceCluster: "cluster-a",
-		TargetCluster: "cluster-b",
-		SourceTaskID:  42,
-		AttemptCount:  1,
-		EventData:     eventData,
-	}, processingContext)
+			received := replicationEventDetails(t, eventLogger.records[0])
+			require.InDelta(t, float64(tc.sourceTaskID), received["source_task_id"], 0)
+			require.Equal(t, "cluster-a", received["source_cluster"])
+			require.Equal(t, "cluster-b", received["target_cluster"])
+			require.True(t, processingContextSet)
+			eventData, ok := wideevents.NewDefaultNamespaceReplicationTaskEventDataProvider().Extract(task)
+			require.True(t, ok)
+			require.Equal(t, wideevents.NamespaceReplicationTaskContext{
+				SourceCluster: "cluster-a",
+				TargetCluster: "cluster-b",
+				SourceTaskID:  &tc.sourceTaskID,
+				AttemptCount:  1,
+				EventData:     eventData,
+			}, processingContext)
+		})
+	}
 }
 
 func TestHandleNamespaceReplicationTaskCountsRetries(t *testing.T) {
@@ -217,10 +233,11 @@ func TestHandleTaskQueueUserDataDLQEmitsTerminalOutcome(t *testing.T) {
 			TaskQueueName: "task-queue",
 		},
 	}
-	ns := namespace.NewLocalNamespaceForTest(
+	ns := namespace.NewGlobalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "payments"},
 		nil,
-		"cluster-b",
+		&persistencespb.NamespaceReplicationConfig{Clusters: []string{"cluster-a", "cluster-b"}},
+		0,
 	)
 	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(ns, nil).Times(2)
 	matchingClient.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).
@@ -244,7 +261,8 @@ func TestHandleTaskQueueUserDataDLQEmitsTerminalOutcome(t *testing.T) {
 }
 
 func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
-	p, task, _, _, _ := newReplicationEventTestProcessor(t, false, 2)
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 2)
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
@@ -260,10 +278,11 @@ func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
 			TaskQueueName: "task-queue",
 		},
 	}
-	ns := namespace.NewLocalNamespaceForTest(
+	ns := namespace.NewGlobalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "payments"},
 		nil,
-		"cluster-b",
+		&persistencespb.NamespaceReplicationConfig{Clusters: []string{"cluster-a", "cluster-b"}},
+		0,
 	)
 	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(ns, nil).Times(2)
 	gomock.InOrder(
@@ -279,10 +298,86 @@ func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeApplied, outcomes[0].Tags[metrics.OutcomeTag("").Key])
 	require.Len(t, capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyEndToEndLatency.Name()], 1)
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult}, replicationEventPhases(eventLogger.records))
+	apply := replicationEventDetails(t, eventLogger.records[0])
+	require.Equal(t, "acknowledged", apply["outcome"])
+	require.InDelta(t, 2, apply["attempt_count"], 0)
+	require.Equal(t, "Unavailable", apply["first_error_code"])
+}
+
+func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
+	t.Parallel()
+
+	p, task, _, queue, eventLogger := newReplicationEventTestProcessor(t, false, 2)
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
+	controller := gomock.NewController(t)
+	registry := namespace.NewMockRegistry(controller)
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+	retryPolicy := backoff.NewExponentialRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
+	p.namespaceRegistry = registry
+	p.matchingClient = matchingclient.NewRetryableClient(matchingClient, retryPolicy, retryPolicy, common.IsServiceClientTransientError)
+	task.TaskType = enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA
+	task.Attributes = &replicationspb.ReplicationTask_TaskQueueUserDataAttributes{
+		TaskQueueUserDataAttributes: &replicationspb.TaskQueueUserDataAttributes{
+			NamespaceId:   "namespace-id",
+			TaskQueueName: "queue",
+		},
+	}
+	ns := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "payments"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{Clusters: []string{"cluster-a", "cluster-b"}},
+		0,
+	)
+	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(ns, nil).Times(3)
+	var calls []*matchingservice.TaskQueueUserDataReplicationInfo
+	gomock.InOrder(
+		matchingClient.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest, _ ...grpc.CallOption) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+				calls = append(calls, request.GetReplicationInfo())
+				return nil, serviceerror.NewUnavailable("owner response lost")
+			}),
+		matchingClient.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest, _ ...grpc.CallOption) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+				calls = append(calls, request.GetReplicationInfo())
+				return nil, serviceerror.NewInvalidArgument("version 392 != 393")
+			}),
+		queue.EXPECT().PublishToDLQ(gomock.Any(), task).Return(&persistence.TimeoutError{Msg: "write outcome unknown"}),
+		queue.EXPECT().PublishToDLQ(gomock.Any(), task).
+			DoAndReturn(func(ctx context.Context, _ *replicationspb.ReplicationTask) error {
+				persistence.RecordNamespaceReplicationDLQMessageID(ctx, 0)
+				return nil
+			}),
+		queue.EXPECT().GetDLQAckLevel(gomock.Any()).Return(int64(3), nil),
+	)
+
+	p.handleReplicationTasks()
+
+	require.Len(t, calls, 2)
+	require.NotEmpty(t, calls[0].GetDeliveryId())
+	require.Equal(t, calls[0].GetDeliveryId(), calls[1].GetDeliveryId())
+	require.Equal(t, int32(1), calls[0].GetWorkerAttempt())
+	require.Equal(t, int32(1), calls[1].GetWorkerAttempt())
+	require.Equal(t, task.GetSourceTaskId(), p.lastProcessedMessageID)
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult, wideevents.TaskQueueUserDataDLQWrite}, replicationEventPhases(eventLogger.records))
+	apply := replicationEventDetails(t, eventLogger.records[0])
+	require.InDelta(t, 1, apply["attempt_count"], 0)
+	require.NotContains(t, apply, "worker_attempt")
+	require.Equal(t, "InvalidArgument", apply["error_code"])
+	require.Equal(t, "non_retryable_error", apply["retry_stop_reason"])
+	require.Equal(t, calls[0].GetDeliveryId(), apply["delivery_id"])
+	dlq := replicationEventDetails(t, eventLogger.records[1])
+	require.Equal(t, calls[0].GetDeliveryId(), dlq["delivery_id"])
+	require.Equal(t, "acknowledged", dlq["outcome"])
+	require.InDelta(t, 2, dlq["attempt_count"], 0)
+	require.Equal(t, true, dlq["earlier_worker_dlq_attempt_unknown"])
+	require.InDelta(t, 0, dlq["dlq_message_id"], 0)
+	require.Equal(t, false, dlq["above_observed_dlq_ack_level"])
 }
 
 func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
-	p, task, _, _, _ := newReplicationEventTestProcessor(t, false, 1)
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	metricsHandler := metricstest.NewCaptureHandler()
@@ -301,10 +396,47 @@ func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
 
 	p.handleReplicationTasks()
 
+	require.Empty(t, eventLogger.records)
 	outcomes := capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyOutcomes.Name()]
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeNotAdmitted, outcomes[0].Tags[metrics.OutcomeTag("").Key])
 	require.Len(t, capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyEndToEndLatency.Name()], 1)
+}
+
+func TestHandleTaskQueueUserDataLocalNamespaceNotAdmitted(t *testing.T) {
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
+	controller := gomock.NewController(t)
+	registry := namespace.NewMockRegistry(controller)
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	p.applyOutcomeMetricsHandler = metricsHandler
+	p.namespaceRegistry = registry
+	task.TaskType = enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA
+	task.Attributes = &replicationspb.ReplicationTask_TaskQueueUserDataAttributes{
+		TaskQueueUserDataAttributes: &replicationspb.TaskQueueUserDataAttributes{
+			NamespaceId:   "namespace-id",
+			TaskQueueName: "task-queue",
+		},
+	}
+	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(
+		namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "payments"},
+			nil,
+			"cluster-b",
+		),
+		nil,
+	)
+
+	p.handleReplicationTasks()
+
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult}, replicationEventPhases(eventLogger.records))
+	details := replicationEventDetails(t, eventLogger.records[0])
+	require.Equal(t, "skipped", details["outcome"])
+	require.Equal(t, "local_namespace", details["skip_reason"])
+	outcomes := capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyOutcomes.Name()]
+	require.Len(t, outcomes, 1)
+	require.Equal(t, taskQueueUserDataMetricsOutcomeNotAdmitted, outcomes[0].Tags[metrics.OutcomeTag("").Key])
 }
 
 func TestHandleNamespaceReplicationTaskEventsDisabled(t *testing.T) {
@@ -419,10 +551,10 @@ func replicationEventPhases(records []otellog.Record) []string {
 	return phases
 }
 
-func replicationEventValues(record otellog.Record) map[string]otellog.Value {
-	values := make(map[string]otellog.Value)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		values[kv.Key] = kv.Value
+func replicationEventValues(record otellog.Record) map[string]attribute.Value {
+	values := make(map[string]attribute.Value)
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		values[string(kv.Key)] = kv.Value
 		return true
 	})
 	return values

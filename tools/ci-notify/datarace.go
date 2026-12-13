@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // maxRaceSites caps how many conflicting-access lines we surface per race in
@@ -33,7 +33,7 @@ const temporalModulePrefix = "go.temporal.io/server/"
 
 // DataRace is a single data race detected by the Go race detector during a CI
 // run. The test-runner surfaces these into the JUnit ALERTS suite and the
-// test-summary.json artifact (see tools/testrunner/junit.go).
+// test-summary.json artifact (see common/testx/testrunner/junit.go).
 type DataRace struct {
 	// Location is the package-qualified test where the race was detected,
 	// e.g. "service/history.TestFoo".
@@ -82,7 +82,8 @@ func getDataRaces(ctx context.Context, runID int64) ([]DataRace, error) {
 		if err != nil {
 			return
 		}
-		races = append(races, dataRacesFromRows(rows, jobIDFromArtifactName(artifactName))...)
+		artifact, _ := github.ParseArtifactName(artifactName)
+		races = append(races, dataRacesFromRows(rows, artifact.JobID)...)
 	})
 	if err != nil {
 		return nil, err
@@ -195,17 +196,6 @@ func firstGoFrame(lines []string) string {
 // trimRepoPath strips the CI checkout prefix from an absolute source path.
 func trimRepoPath(path string) string {
 	return repoPathPrefixRegex.ReplaceAllString(path, "")
-}
-
-// jobIDFromArtifactName extracts the job ID from a test-summary artifact name of
-// the form "test-summary-json--<run_id>--<job_id>--<run_attempt>--<suffix>".
-// Returns "" when the name doesn't carry a job ID.
-func jobIDFromArtifactName(name string) string {
-	parts := strings.Split(name, "--")
-	if len(parts) < 3 {
-		return ""
-	}
-	return parts[2]
 }
 
 // uniqueDataRaces removes duplicate races (the same race is reported by every

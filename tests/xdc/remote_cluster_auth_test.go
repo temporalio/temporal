@@ -197,7 +197,7 @@ func (s *RemoteClusterAuthSuite) SetupSuite() {
 			}
 		}
 	}
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		for _, c := range s.clusters {
 			resp, err := c.AdminClient().ListClusters(testcore.NewContext(), &adminservice.ListClustersRequest{})
 			if err != nil {
@@ -214,7 +214,7 @@ func (s *RemoteClusterAuthSuite) SetupSuite() {
 			}
 		}
 		return true
-	}, 5*time.Second, 50*time.Millisecond, "expected ListClusters on every cluster to include every peer after AddOrUpdateRemoteCluster")
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("expected ListClusters on every cluster to include every peer after AddOrUpdateRemoteCluster"))
 }
 
 func (s *RemoteClusterAuthSuite) SetupTest() {
@@ -228,7 +228,7 @@ func (s *RemoteClusterAuthSuite) TearDownSuite() {
 func (s *RemoteClusterAuthSuite) TestAuthTokenSentOnRemoteClusterConnection() {
 	// s.captured is populated by background goroutines (cluster metadata refresh, replication setup);
 	// a single-shot read can race their first invocation, especially under CI load.
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		for _, c := range s.clusters {
 			for _, call := range s.callsFor(c.ClusterName()) {
 				if call.token == "Bearer "+expectedXDCToken {
@@ -237,14 +237,14 @@ func (s *RemoteClusterAuthSuite) TestAuthTokenSentOnRemoteClusterConnection() {
 			}
 		}
 		return false
-	}, 15*time.Second, 250*time.Millisecond, "expected at least one cross-cluster RPC to carry the auth token")
+	}, await.Timeout(15*time.Second), await.PollBackoff(250*time.Millisecond), await.Messagef("expected at least one cross-cluster RPC to carry the auth token"))
 }
 
 // Asserts the bearer reaches the streaming replication path, not just unary RPCs.
 // Replication streams are opened once at peer-registration time and reused; we don't clear
 // captures here so the initial open is observable.
 func (s *RemoteClusterAuthSuite) TestAuthTokenSentOnStreamingRPC() {
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		for _, c := range s.clusters {
 			for _, call := range s.callsFor(c.ClusterName()) {
 				if strings.Contains(call.api, "StreamWorkflowReplicationMessages") && call.token == "Bearer "+expectedXDCToken {
@@ -253,7 +253,7 @@ func (s *RemoteClusterAuthSuite) TestAuthTokenSentOnStreamingRPC() {
 			}
 		}
 		return false
-	}, 15*time.Second, 250*time.Millisecond, "expected StreamWorkflowReplicationMessages to carry the auth token")
+	}, await.Timeout(15*time.Second), await.PollBackoff(250*time.Millisecond), await.Messagef("expected StreamWorkflowReplicationMessages to carry the auth token"))
 }
 
 // Receiver-side rejection is covered by TestTokenAuthHeader_ReceiverRejectsWrongToken in common/rpc/test;

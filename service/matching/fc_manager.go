@@ -1,0 +1,197 @@
+package matching
+
+import (
+	"errors"
+	"slices"
+	"strconv"
+
+	commonpb "go.temporal.io/api/common/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type fcManager struct {
+	partition        tqid.Partition
+	rateLimitManager *rateLimitManager
+	readiness        *fc.Readiness
+
+	// cached values
+	nsID     namespace.ID
+	localKey string
+}
+
+func newFCManager(
+	partition tqid.Partition,
+	rateLimitManager *rateLimitManager,
+	readiness *fc.Readiness,
+) *fcManager {
+	m := &fcManager{
+		partition:        partition,
+		rateLimitManager: rateLimitManager,
+		readiness:        readiness,
+		nsID:             namespace.ID(partition.NamespaceId()),
+	}
+	m.localKey = m.localLimiterKey()
+	return m
+}
+
+// TaskReady checks if a task is ready to dispatch using the flow control system, using only
+// local information at this phase. On error (not ready), cb will be registered to get a
+// callback when it may be ready. On success, a flow control transaction will be registered on
+// task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
+// control protocol should be followed (see fc.Readiness.NewTx).
+func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
+	tx := m.readiness.NewTx(m.nsID, task, cb)
+
+	var err error
+	if task.isForwarded() {
+		// The partition that forwarded this task already did Check, so we shouldn't Check
+		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
+		// back to the forwarding partition.
+		err = tx.SkipCheck()
+	} else {
+		err = tx.Check()
+	}
+	if err != nil {
+		tx = nil // avoid holding reference to closed tx and limiter state
+	}
+	task.fcTx = tx // attach to task so we can use it in matching engine
+	return err
+}
+
+func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
+	m.readiness.CancelAllCallbacks(m.nsID, cb)
+}
+
+func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {
+	if requested <= 0 {
+		return 0
+	}
+	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
+		Priority:   priority,
+		CreateTime: timestamppb.Now(),
+	}, nil, 0, nil)
+	err := task.updateLimitersFromConfig(m)
+	if err != nil {
+		return 0
+	}
+	if len(task.limiters) == 0 {
+		return requested
+	}
+	// For now, any limiters besides local rate limits are not supported for eager dispatch.
+	// TODO(fc): Support full flow control for eager dispatch (e.g. call Reserve here, return
+	// limiter refs to history, history calls Commit after committing its own transaction)
+	for _, lim := range task.limiters {
+		if lim.Type != enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT {
+			return 0
+		}
+	}
+	// TODO(fc): Consider: optimize this to Check a batch at once instead of once at a time?
+	granted := int32(0)
+	for ; granted < requested; granted++ {
+		tx := m.readiness.NewTx(m.nsID, task, nil)
+		if err := tx.Check(); err != nil {
+			break
+		}
+		tx.Close()
+	}
+	return granted
+}
+
+func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *internalTask) ([]fc.Limiter, error) {
+	if task.isPollForwarder() {
+		return nil, nil
+	}
+	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
+	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
+	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).
+	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
+	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
+	return limiters, nil
+}
+
+func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
+	lim := fc.Limiter{
+		Type:   enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT,
+		Key:    m.localKey,
+		Source: fc.LimiterSourceConfig,
+	}
+	if wholeQueueLimit == nil || !wholeQueueLimit.Limited() && !wholeQueueLimit.Never() {
+		// currently there is always some whole queue limit (after Start), so this is unreachable
+		return m.removeLimiter(lim, limiters)
+	}
+	lim.Config = wholeQueueLimit
+	return m.addOrUpdateLimiter(lim, limiters)
+}
+
+func (m *fcManager) updateFairnessRateLimiter(limiters []fc.Limiter, pri *commonpb.Priority) []fc.Limiter {
+	lim := fc.Limiter{
+		Type:   enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT,
+		Key:    m.localLimiterFairnessKey(pri.GetFairnessKey()),
+		Source: fc.LimiterSourceConfig,
+	}
+	fkeyLimit := m.rateLimitManager.GetPerKeyLimit(pri)
+	if !fkeyLimit.Limited() && !fkeyLimit.Never() {
+		return m.removeLimiter(lim, limiters)
+	}
+	lim.Config = &fkeyLimit
+	return m.addOrUpdateLimiter(lim, limiters)
+}
+
+func (*fcManager) addOrUpdateLimiter(newLim fc.Limiter, limiters []fc.Limiter) []fc.Limiter {
+	match := func(l fc.Limiter) bool {
+		return l.Key == newLim.Key && l.Type == newLim.Type && l.Source == newLim.Source
+	}
+	if i := slices.IndexFunc(limiters, match); i >= 0 {
+		// we found the one we previously set, update config
+		limiters[i].Config = newLim.Config
+		limiters[i].ConfigVersion = newLim.ConfigVersion
+		return limiters
+	} else if len(limiters) >= fc.MaxLimiters {
+		// We get here if we already have the maximum number of limiters set and we also try
+		// to add another from config. This should be an error, but it's quite awkward to
+		// handle an error at our call sites. Even if we could "handle" the error, the behavior
+		// would be to either drop the task or to block it forever, both of which are not
+		// good. Ideally we should detect and surface this at a higher level. For now, at this
+		// level, we just ignore the new limiter.
+		// TODO(fc): surface this error at a higher level somehow
+		return limiters
+	}
+	return append(limiters, newLim)
+}
+
+func (*fcManager) removeLimiter(oldLim fc.Limiter, limiters []fc.Limiter) []fc.Limiter {
+	match := func(l fc.Limiter) bool {
+		return l.Key == oldLim.Key && l.Type == oldLim.Type && l.Source == oldLim.Source
+	}
+	return slices.DeleteFunc(limiters, match)
+}
+
+func (m *fcManager) localLimiterKey() string {
+	partition := 0
+	if normal, ok := m.partition.(*tqid.NormalPartition); ok {
+		partition = normal.PartitionId()
+	}
+	name := m.partition.TaskQueue().Name()
+	// Prefix the queue name with its length so slashes in queue names and fairness keys cannot collide.
+	return "lim/" + strconv.Itoa(int(m.partition.TaskType())) + "/" + strconv.Itoa(partition) + "/" +
+		strconv.Itoa(len(name)) + "/" + name
+}
+
+func (m *fcManager) localLimiterFairnessKey(fkey string) string {
+	return "fk" + m.localKey + "/" + fkey
+}
+
+func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
+	switch {
+	case errors.Is(err, fc.ErrLocalLimiterBlocked):
+		return syncMatchRateLimited
+	default:
+		return syncMatchUnspecified
+	}
+}

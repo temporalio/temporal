@@ -9,18 +9,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
-	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -29,10 +31,12 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -55,8 +59,9 @@ const (
 
 type (
 	addTaskParams struct {
-		taskInfo    *persistencespb.TaskInfo
-		forwardInfo *taskqueuespb.TaskForwardInfo
+		taskInfo         *persistencespb.TaskInfo
+		forwardInfo      *taskqueuespb.TaskForwardInfo
+		sessionDirective *taskqueuespb.TaskSessionDirective
 	}
 	// physicalTaskQueueManagerImpl manages a set of physical queues that comprise one logical
 	// queue, corresponding to a single versioned queue of a task queue partition.
@@ -76,9 +81,7 @@ type (
 		drainBacklogMgrLock sync.Mutex
 		drainBacklogMgr     backlogManager // protected by drainBacklogMgrLock
 		liveness            *liveness
-		oldMatcher          *TaskMatcher // TODO(pri): old matcher cleanup
-		priMatcher          *priTaskMatcher
-		matcher             matcherInterface // TODO(pri): old matcher cleanup
+		matcher             *priTaskMatcher
 		namespaceRegistry   namespace.Registry
 		logger              log.Logger
 		throttledLogger     log.ThrottledLogger
@@ -86,10 +89,12 @@ type (
 		clusterMeta         cluster.Metadata
 		metricsHandler      metrics.Handler // namespace/taskqueue tagged metric scope
 		// pollerHistory stores poller which poll from this taskqueue in last few minutes
-		pollerHistory            *pollerHistory
-		currentPolls             atomic.Int64
-		taskValidator            taskValidator
-		deploymentRegistrationCh chan struct{}
+		pollerHistory                   *pollerHistory
+		currentPolls                    atomic.Int64
+		taskValidator                   taskValidator
+		deploymentRegistrationCh        chan struct{}
+		deploymentVersionMonitorRunning atomic.Bool
+
 		pollerScalingRateLimiter quotas.RateLimiter
 
 		taskTrackerLock sync.Mutex
@@ -102,18 +107,6 @@ type (
 		// tasksRateLimited tracks rate-limit events in a sliding window for stats reporting.
 		tasksRateLimited *taskTracker
 	}
-
-	// TODO(pri): old matcher cleanup
-	matcherInterface interface {
-		Start()
-		Stop()
-		Poll(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, error)
-		PollForQuery(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, error)
-		OfferQuery(ctx context.Context, task *internalTask) (*matchingservice.QueryWorkflowResponse, error)
-		OfferNexusTask(ctx context.Context, task *internalTask) (*matchingservice.DispatchNexusTaskResponse, error)
-		ReprocessAllTasks()
-		HasWaitingPoller() bool
-	}
 )
 
 var _ physicalTaskQueueManager = (*physicalTaskQueueManagerImpl)(nil)
@@ -124,11 +117,13 @@ var (
 	errDeploymentVersionNotReady = serviceerror.NewUnavailable("task queue is not ready to process polls from this deployment version, try again shortly")
 	ErrBlackholedQuery           = "You are trying to query a closed Workflow that is PINNED to Worker Deployment Version %s, but %s is drained and has no pollers to answer the query. Immediately: You can re-deploy Workers in this Deployment Version to take those queries, or you can workflow update-options to change your workflow to AUTO_UPGRADE. For the future: In your infrastructure, consider waiting longer after the last queried timestamp as reported in Describe Deployment before you sunset Workers. Or mark this workflow as AUTO_UPGRADE."
 
-	backlogTagClassic       = tag.String("backlog", "classic")
 	backlogTagPriority      = tag.String("backlog", "priority")
 	backlogTagFairness      = tag.String("backlog", "fairness")
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
+
+	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
+		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
 )
 
 func newPhysicalTaskQueueManager(
@@ -183,13 +178,13 @@ func newPhysicalTaskQueueManager(
 
 	pqMgr.taskValidator = newTaskValidator(
 		tqCtx,
+		config,
 		pqMgr.clusterMeta,
 		pqMgr.namespaceRegistry,
 		pqMgr.partitionMgr.engine.historyClient,
 	)
 
-	switch {
-	case config.EnableFairness:
+	if config.EnableFairness {
 		pqMgr.logger = log.With(partitionMgr.logger, buildIDTag, backlogTagFairness)
 		pqMgr.throttledLogger = log.With(partitionMgr.throttledLogger, buildIDTag, backlogTagFairness)
 
@@ -205,32 +200,7 @@ func newPhysicalTaskQueueManager(
 			pqMgr.counterFactory,
 			false,
 		)
-		var fwdr *priForwarder
-		var err error
-		if queue.Partition().IsChild() {
-			// Every DB Queue needs its own forwarder so that the throttles do not interfere
-			fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.testHooks)
-			if err != nil {
-				return nil, err
-			}
-		}
-		pqMgr.priMatcher = newPriTaskMatcher(
-			tqCtx,
-			config,
-			queue.partition,
-			fwdr,
-			pqMgr.matchingClient,
-			pqMgr.taskValidator,
-			pqMgr.logger,
-			taggedMetricsHandler,
-			partitionMgr.rateLimitManager,
-			pqMgr.onRateLimited,
-			pqMgr.MarkAlive,
-		)
-		pqMgr.matcher = pqMgr.priMatcher
-		return pqMgr, nil
-
-	case config.NewMatcher:
+	} else {
 		pqMgr.logger = log.With(partitionMgr.logger, buildIDTag, backlogTagPriority)
 		pqMgr.throttledLogger = log.With(partitionMgr.throttledLogger, buildIDTag, backlogTagPriority)
 
@@ -245,57 +215,34 @@ func newPhysicalTaskQueueManager(
 			taggedMetricsHandler,
 			false,
 		)
-		var fwdr *priForwarder
-		var err error
-		if queue.Partition().IsChild() {
-			// Every DB Queue needs its own forwarder so that the throttles do not interfere
-			fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.testHooks)
-			if err != nil {
-				return nil, err
-			}
-		}
-		pqMgr.priMatcher = newPriTaskMatcher(
-			tqCtx,
-			config,
-			queue.partition,
-			fwdr,
-			pqMgr.matchingClient,
-			pqMgr.taskValidator,
-			pqMgr.logger,
-			taggedMetricsHandler,
-			partitionMgr.rateLimitManager,
-			pqMgr.onRateLimited,
-			pqMgr.MarkAlive,
-		)
-		pqMgr.matcher = pqMgr.priMatcher
-		return pqMgr, nil
-	default:
-		pqMgr.logger = log.With(partitionMgr.logger, buildIDTag, backlogTagClassic)
-		pqMgr.throttledLogger = log.With(partitionMgr.throttledLogger, buildIDTag, backlogTagClassic)
-
-		pqMgr.backlogMgr = newBacklogManager(
-			tqCtx,
-			pqMgr,
-			config,
-			e.taskManager,
-			pqMgr.logger,
-			pqMgr.throttledLogger,
-			e.matchingRawClient,
-			taggedMetricsHandler,
-		)
-		var fwdr *Forwarder
-		var err error
-		if queue.Partition().IsChild() {
-			// Every DB Queue needs its own forwarder so that the throttles do not interfere
-			fwdr, err = newForwarder(&config.forwarderConfig, queue, e.matchingRawClient)
-			if err != nil {
-				return nil, err
-			}
-		}
-		pqMgr.oldMatcher = newTaskMatcher(config, fwdr, taggedMetricsHandler, pqMgr.partitionMgr.GetRateLimitManager().GetRateLimiter())
-		pqMgr.matcher = pqMgr.oldMatcher
-		return pqMgr, nil
 	}
+
+	var fwdr *priForwarder
+	var err error
+	if queue.Partition().IsChild() {
+		// Every DB Queue needs its own forwarder so that the throttles do not interfere
+		fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.testHooks)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pqMgr.matcher = newPriTaskMatcher(
+		tqCtx,
+		config,
+		queue.partition,
+		fwdr,
+		pqMgr.matchingClient,
+		pqMgr.taskValidator,
+		pqMgr.logger,
+		taggedMetricsHandler,
+		partitionMgr.fcManager,
+		pqMgr.onBlocked,
+		pqMgr.MarkAlive,
+		pqMgr.ExclusiveWorkerAssigned,
+		pqMgr.AssignExclusiveWorker,
+	)
+	return pqMgr, nil
 }
 
 func (c *physicalTaskQueueManagerImpl) Start() {
@@ -363,8 +310,41 @@ func (c *physicalTaskQueueManagerImpl) WaitUntilInitialized(ctx context.Context)
 	return err
 }
 
-// StartScaleManager is called by backlog manager after it's loaded metadata from the default queue. (New matcher only.)
-func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState) {
+// StartScaleManager is called by a backlog manager of the root partition's default queue after
+// it's loaded metadata. If there's no draining backlog manager, the active one calls this with
+// its scale state. Otherwise, the draining one calls this with fromDraining=true and the scale
+// state from the other table.
+//
+// Scale state is stored in task queue metadata, and the fairness and non-fairness tables have
+// separate metadata, so when we switch, the active one may have missing or stale scale state.
+// The active backlog manager defers starting the scale manager when it has a draining backlog
+// manager, so we can merge in the other table's scale state here first.
+//
+// This is sufficient to never lose track of partitions with backlog, without having to read
+// both metadata records on every load:
+//   - The draining backlog manager always writes OtherHasTasks=true to its own (the other)
+//     record. So the first time the root loads after a switch, the active record will have
+//     OtherHasTasks=true, and we'll get here.
+//   - The scale manager doesn't start, so scale state in the active record doesn't change,
+//     until after the draining backlog manager has taken ownership of the other record.
+//   - The merged state is in the active db in memory before the drain can finish, so the
+//     write that sets OtherHasTasks=false on the active record also persists the merged state.
+//
+// So whenever the active record has OtherHasTasks=false, its scale state supersedes the other.
+func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool) {
+	if fromDraining {
+		db := c.backlogMgr.getDB()
+		merged, changed := mergeScaleStates(db.getScaleState(), scaleState, time.Now())
+		if changed {
+			c.logger.Info("merged partition scale state from draining queue",
+				tag.Int32("read", scaleStateToReadCount(merged)),
+				tag.Int32("target", merged.GetTarget()))
+			// Update in memory only (ctx is unused). This will be persisted on the next metadata
+			// write, which will be no later than the write that clears OtherHasTasks.
+			_ = db.UpdateScaleState(c.tqCtx, merged, false)
+		}
+		scaleState = merged
+	}
 	c.partitionMgr.StartScaleManager(scaleState)
 }
 
@@ -381,10 +361,6 @@ func (c *physicalTaskQueueManagerImpl) UpdateScaleState(scaleState *persistences
 // Must be called by the active backlog manager before it sets itself initialized.
 // Must only be called when using new matcher.
 func (c *physicalTaskQueueManagerImpl) SetupDraining() {
-	if !softassert.That(c.logger, c.priMatcher != nil, "SetupDraining called with old matcher") {
-		return
-	}
-
 	var drainBacklogMgr backlogManager
 	var logger log.Logger
 	switch c.backlogMgr.(type) {
@@ -434,10 +410,6 @@ func (c *physicalTaskQueueManagerImpl) SetupDraining() {
 // FinishedDraining is called by a draining backlog manager when it has fully drained.
 // This updates the active backlog manager's metadata and unloads the draining manager.
 func (c *physicalTaskQueueManagerImpl) FinishedDraining() {
-	if !softassert.That(c.logger, c.priMatcher != nil, "FinishedDraining called with old matcher") {
-		return
-	}
-
 	c.drainBacklogMgrLock.Lock()
 	drainMgr := c.drainBacklogMgr
 	c.drainBacklogMgr = nil
@@ -461,10 +433,7 @@ func (c *physicalTaskQueueManagerImpl) FinishedDraining() {
 }
 
 func (c *physicalTaskQueueManagerImpl) ReprocessRedirectedTasksAfterStop() {
-	if c.priMatcher == nil {
-		return
-	}
-	c.priMatcher.ReprocessRedirectedTasksAfterStop()
+	c.matcher.ReprocessRedirectedTasksAfterStop()
 }
 
 func (c *physicalTaskQueueManagerImpl) SpoolTask(taskInfo *persistencespb.TaskInfo) error {
@@ -527,21 +496,22 @@ func (c *physicalTaskQueueManagerImpl) PollTask(
 		// history, but this is more efficient.
 		if task.event != nil && IsTaskExpired(task.event.AllocatedTaskInfo) {
 			// task is expired while polling
-			task.finish(taskFinishResult{dropReason: dropReasonExpiredMemory})
+			task.finish(dropReasonExpiredMemory)
 			continue
 		}
 
 		task.namespace = c.partitionMgr.ns.Name()
 		task.backlogCountHint = c.backlogCountHint
 
-		if pollMetadata.forwardedFrom == "" { // track the task on the child, not where a poll was forwarded to
-			pri := priorityKey(task.getPriority().GetPriorityKey())
+		pri := priorityKey(task.getPriority().GetPriorityKey())
+		if pollMetadata.forwardedFrom == "" {
+			// Count the dispatch on the partition that received the original poll.
 			c.incTaskTracker(c.tasksDispatched, pri, 1)
-			// Mirror the !task.isForwarded() guard on tasksAdded in TrySyncMatch. A task forwarded
-			// in from a child is not counted as added here, so it is not counted as matched here.
-			if task.source == enumsspb.TASK_SOURCE_HISTORY && !task.isForwarded() {
-				c.incTaskTracker(c.tasksSyncMatched, pri, 1)
-			}
+		}
+		if task.source == enumsspb.TASK_SOURCE_HISTORY && !task.isForwarded() {
+			// Count the sync match if the task was added and matched on this partition,
+			// even if the poll was forwarded.
+			c.incTaskTracker(c.tasksSyncMatched, pri, 1)
 		}
 		return task, nil
 	}
@@ -559,43 +529,13 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 	c.liveness.markAlive()
 }
 
-// onRateLimited records a rate-limit event.
-func (c *physicalTaskQueueManagerImpl) onRateLimited() {
+// onBlocked records a rate-limit event.
+func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
-	c.tasksRateLimited.inc(1)
+	if reason == syncMatchRateLimited {
+		c.tasksRateLimited.inc(1)
+	}
 	c.taskTrackerLock.Unlock()
-}
-
-// DispatchSpooledTask dispatches a task to a poller. When there are no pollers to pick
-// up the task or if rate limit is exceeded, this method will return error. Task
-// *will not* be persisted to db
-// TODO(pri): old matcher cleanup
-func (c *physicalTaskQueueManagerImpl) DispatchSpooledTask(
-	ctx context.Context,
-	task *internalTask,
-	userDataChanged <-chan struct{},
-) error {
-	if c.oldMatcher == nil {
-		return softassert.UnexpectedInternalErr(c.logger, "DispatchSpooledTask called on new matcher", nil)
-	}
-	return c.oldMatcher.MustOffer(ctx, task, userDataChanged)
-}
-
-// TODO(pri): old matcher cleanup
-func (c *physicalTaskQueueManagerImpl) ProcessSpooledTask(
-	ctx context.Context,
-	task *internalTask,
-) error {
-	if !c.taskValidator.maybeValidate(task.event.AllocatedTaskInfo, c.queue.TaskType()) {
-		task.finish(taskFinishResult{dropReason: getDroppedTaskExpiryReason(task)})
-		// Don't try to set read level here because it may have been advanced already.
-
-		// Stay alive as long as we're invalidating tasks
-		c.MarkAlive()
-
-		return nil
-	}
-	return c.partitionMgr.ProcessSpooledTask(ctx, task, c.queue)
 }
 
 func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error {
@@ -603,15 +543,15 @@ func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error 
 }
 
 func (c *physicalTaskQueueManagerImpl) AddSpooledTaskToMatcher(task *internalTask) error {
-	if c.priMatcher == nil {
-		softassert.Fail(c.logger, "AddSpooledTaskToMatcher called on old matcher")
-		return errInternalMatchError
-	}
-	return c.priMatcher.AddTask(task)
+	return c.matcher.AddTask(task)
 }
 
 func (c *physicalTaskQueueManagerImpl) UserDataChanged() {
 	c.matcher.ReprocessAllTasks()
+}
+
+func (c *physicalTaskQueueManagerImpl) RefreshLimiters() {
+	c.matcher.data.RefreshLimiters()
 }
 
 // DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
@@ -715,6 +655,19 @@ func (c *physicalTaskQueueManagerImpl) GetStatsByPriority(includeRates bool) map
 	return stats
 }
 
+// NonNegligibleBacklogPriority returns 0 when neither active nor draining queues have a
+// non-negligible backlog.
+func (c *physicalTaskQueueManagerImpl) NonNegligibleBacklogPriority() priorityKey {
+	highest := c.backlogMgr.NonNegligibleBacklogPriority()
+	if draining := c.getDrainBacklogMgr(); draining != nil {
+		drainingHighest := draining.NonNegligibleBacklogPriority()
+		if drainingHighest != 0 && (highest == 0 || drainingHighest < highest) {
+			highest = drainingHighest
+		}
+	}
+	return highest
+}
+
 func (c *physicalTaskQueueManagerImpl) GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus {
 	status := c.backlogMgr.InternalStatus()
 	if m := c.getDrainBacklogMgr(); m != nil {
@@ -727,28 +680,20 @@ func (c *physicalTaskQueueManagerImpl) GetInternalTaskQueueStatus() []*taskqueue
 	return status
 }
 
-func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, error) {
+func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error) {
 	if !task.isForwarded() {
 		// request sent by history service
 		c.liveness.markAlive()
 		c.incTaskTracker(c.tasksAdded, priorityKey(task.getPriority().GetPriorityKey()), 1)
-		if disable, _ := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDisableSyncMatch, c.partitionMgr.ns.ID()); disable {
-			return syncMatchNoPoller, nil
+
+		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
+		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
+			SkipSyncMatch.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
+			return syncMatchNoPoller, false, nil
 		}
 	}
 
-	if c.priMatcher != nil {
-		return c.priMatcher.Offer(ctx, task)
-	}
-
-	childCtx, cancel := contextutil.WithDeadlineBuffer(ctx, c.config.SyncMatchWaitDuration(), time.Second)
-	defer cancel()
-
-	matched, err := c.oldMatcher.Offer(childCtx, task)
-	if matched {
-		return syncMatchSuccess, err
-	}
-	return syncMatchNoPoller, err
+	return c.matcher.Offer(ctx, task)
 }
 
 func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
@@ -761,6 +706,10 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 		return err
 	}
 	if workerDeployment == nil {
+		return nil
+	}
+	// Skip registration for partitions that don't support versioning (e.g. worker commands).
+	if !c.partitionMgr.partition.SupportsVersioning() {
 		return nil
 	}
 	if !c.partitionMgr.engine.config.EnableDeploymentVersions(namespaceEntry.Name().String()) {
@@ -819,6 +768,8 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 	limit := c.config.MaxVersionsInTaskQueue()
 	// Using > instead of >= to give the Deployment a chance to delete some old versions if MatchingMaxVersionsInDeployment is also reached.
 	if worker_versioning.CountDeploymentVersions(deploymentData) > limit {
+		metrics.WorkerDeploymentLimitExceeded.With(c.partitionMgr.engine.metricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceEntry.Name().String()), metrics.WorkerDeploymentLimitTypeTag(metrics.WorkerDeploymentLimitVersionsPerTaskQueue))
 		// Before retrying the error, hold the poller for some time so it does not retry immediately
 		// Parallel polls are already serialized using the lock.
 		time.Sleep(backoff)
@@ -864,12 +815,80 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 		select {
 		case <-userDataChanged:
 		case <-ctx.Done():
-			c.logger.Error("timed out waiting for worker deployment version to appear in user data")
+			c.maybeStartDeploymentVersionMonitor()
+			c.throttledLogger.Warn("Worker deployment version not yet in user data; background monitoring active",
+				tag.Deployment(workerDeployment.SeriesName),
+				tag.BuildId(workerDeployment.BuildId),
+				tag.Error(ctx.Err()),
+			)
 			return ctx.Err()
 		}
 	}
 
 	return nil
+}
+
+// maybeStartDeploymentVersionMonitor starts a monitor goroutine if one is not already running.
+// The monitor checks whether this physical task queue's deployment version is present in user
+// data. It can be restarted: if the version appears then later disappears (e.g., after a
+// migration), a new poll will start a fresh monitor.
+func (c *physicalTaskQueueManagerImpl) maybeStartDeploymentVersionMonitor() {
+	if c.deploymentVersionMonitorRunning.CompareAndSwap(false, true) {
+		go c.monitorDeploymentVersionInUserData()
+	}
+}
+
+// monitorDeploymentVersionInUserData waits an initial grace period, then periodically checks
+// whether this physical task queue's deployment version is present in its task queue's user data.
+// If the version is missing after the grace period, it emits a counter on each check until the
+// version appears or the task queue unloads. No metric is emitted when the version is found.
+// Clears the running flag on exit so a future poll can restart the monitor if needed.
+func (c *physicalTaskQueueManagerImpl) monitorDeploymentVersionInUserData() {
+	defer c.deploymentVersionMonitorRunning.Store(false)
+
+	gracePeriod := c.config.DeploymentVersionMonitorGracePeriod()
+	// Grace period before first check to allow normal propagation to complete.
+	select {
+	case <-c.tqCtx.Done():
+		return
+	case <-time.After(gracePeriod):
+	}
+
+	version := worker_versioning.DeploymentVersionFromDeployment(c.queue.Version().Deployment())
+	ticker := time.NewTicker(c.config.DeploymentVersionMonitorInterval())
+	defer ticker.Stop()
+	for {
+		found, err := c.isDeploymentVersionInUserData(version)
+		if err != nil {
+			// Inconclusive (e.g., partition unloading); skip this tick.
+		} else if found {
+			return
+		} else {
+			c.throttledLogger.Error("Worker deployment version missing from user data beyond grace period",
+				tag.Deployment(version.GetDeploymentName()),
+				tag.BuildId(version.GetBuildId()),
+				tag.Duration("grace-period", gracePeriod),
+			)
+			metrics.DeploymentVersionMissingFromUserData.With(c.metricsHandler).Record(1)
+		}
+		select {
+		case <-c.tqCtx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// isDeploymentVersionInUserData checks whether the given deployment version is present in this
+// task queue's user data.
+func (c *physicalTaskQueueManagerImpl) isDeploymentVersionInUserData(
+	version *deploymentspb.WorkerDeploymentVersion,
+) (bool, error) {
+	userData, _, err := c.partitionMgr.getPerTypeUserData()
+	if err != nil {
+		return false, err
+	}
+	return worker_versioning.HasDeploymentVersion(userData.GetDeploymentData(), version), nil
 }
 
 func (c *physicalTaskQueueManagerImpl) QueueKey() *PhysicalTaskQueueKey {
@@ -878,6 +897,29 @@ func (c *physicalTaskQueueManagerImpl) QueueKey() *PhysicalTaskQueueKey {
 
 func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause unloadCause) {
 	c.partitionMgr.unloadPhysicalQueue(c, unloadCause)
+}
+
+func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
+	backlogDrained := func() bool {
+		for _, status := range c.backlogMgr.InternalStatus() {
+			if !status.GetBacklogDrained() {
+				return false
+			}
+		}
+		return true
+	}
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
+}
+
+func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{
+		NamespaceId: task.GetData().GetNamespaceId(),
+		Execution:   &commonpb.WorkflowExecution{WorkflowId: task.GetData().GetWorkflowId(), RunId: task.GetData().GetRunId()},
+		WorkerQueue: c.queue.Partition().RpcName(),
+	})
+	return err
 }
 
 func (c *physicalTaskQueueManagerImpl) counterFactory() counter.Counter {
@@ -940,10 +982,9 @@ func (c *physicalTaskQueueManagerImpl) makePollerScalingDecisionImpl(
 	if c.delaySignalFiring(stats, task) {
 		delta = 1
 		reason = metrics.PollerScaleReasonDelay
-	} else if c.queue.Partition().Kind() != enumspb.TASK_QUEUE_KIND_STICKY && !c.queue.Partition().IsRoot() {
-		// Non-root partitions don't have an appropriate view of the data to make decisions beyond backlog.
-		// Sticky queues are exempt: they aren't considered root but do have a complete view of their data,
-		// as they have only 1 partition.
+	} else if c.queue.Partition().SupportsPartitions() && !c.queue.Partition().IsRoot() {
+		// Only the root has a complete view when multiple partitions exist, so skip ratio-based scaling
+		// for non-root partitions. Queues without partition support have one partition and remain eligible.
 		return nil
 	} else if c.ratioSignalFiring(stats) {
 		delta = 1
@@ -961,8 +1002,8 @@ func (c *physicalTaskQueueManagerImpl) makePollerScalingDecisionImpl(
 }
 
 // recordPollerScaleDecision emits the poller_scale_decision metric describing the direction of a
-// poller scaling decision (scale up, down, or hold) and the reason for it. It is a no-op unless the
-// opt-in dynamic config matching.enablePollerScalingDecisionMetrics is enabled for this namespace/task queue.
+// poller scaling decision (scale up, down, or hold) and the reason for it. It is a no-op when the
+// dynamic config matching.enablePollerScalingDecisionMetrics is disabled for this namespace/task queue.
 func (c *physicalTaskQueueManagerImpl) recordPollerScaleDecision(decision string, reason metrics.ReasonString) {
 	if !c.partitionMgr.config.EnablePollerScalingDecisionMetrics() {
 		return
@@ -1019,9 +1060,7 @@ func (c *physicalTaskQueueManagerImpl) getAggregateRates() (addRate, syncMatchRa
 }
 
 func (c *physicalTaskQueueManagerImpl) UpdateRemotePriorityBacklogs(backlogs remotePriorityBacklogSet) {
-	if c.priMatcher != nil {
-		c.priMatcher.UpdateRemotePriorityBacklogs(backlogs)
-	}
+	c.matcher.UpdateRemotePriorityBacklogs(backlogs)
 }
 
 func (c *physicalTaskQueueManagerImpl) incTaskTracker(
@@ -1059,4 +1098,14 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 		taskqueue.MergeStats(result, s)
 	}
 	return result
+}
+
+func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
+	return c.backlogMgr.getDB().ExclusiveWorkerAssigned()
+}
+
+func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
+	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
+	defer cancel()
+	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
 }

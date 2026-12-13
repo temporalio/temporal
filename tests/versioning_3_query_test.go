@@ -76,7 +76,7 @@ func (s *Versioning3QuerySuite) testPinnedQueryDrainedVersion(env *VersioningTes
 		close(idlePollerDone)
 	}()
 	env.setCurrentDeployment(s, tv)
-	await.Rcv(s.T(), idlePollerDone)
+	s.Rcv(idlePollerDone)
 
 	wftCompleted := make(chan struct{})
 	env.pollWftAndHandle(s, tv, false, wftCompleted,
@@ -86,7 +86,7 @@ func (s *Versioning3QuerySuite) testPinnedQueryDrainedVersion(env *VersioningTes
 		})
 
 	env.startWorkflow(s, tv, tv.VersioningOverridePinned())
-	await.Rcv(s.T(), wftCompleted)
+	s.Rcv(wftCompleted)
 	env.verifyWorkflowVersioning(s, tv, vbPinned, tv.Deployment(), tv.VersioningOverridePinned(), nil)
 
 	// create version v2 and make it current which shall make v1 go from current -> draining/drained
@@ -97,7 +97,7 @@ func (s *Versioning3QuerySuite) testPinnedQueryDrainedVersion(env *VersioningTes
 		close(idlePollerDone)
 	}()
 	env.setCurrentDeployment(s, tv2)
-	await.Rcv(s.T(), idlePollerDone)
+	s.Rcv(idlePollerDone)
 
 	// wait for v1 to become drained
 	s.Await(func(s *Versioning3QuerySuite) {
@@ -107,7 +107,7 @@ func (s *Versioning3QuerySuite) testPinnedQueryDrainedVersion(env *VersioningTes
 		})
 		s.NoError(err)
 		s.Equal(enumspb.VERSION_DRAINAGE_STATUS_DRAINED, resp.GetWorkerDeploymentVersionInfo().GetDrainageInfo().GetStatus())
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	if !pollersPresent {
 		// simulate the pollers going away, which should make the query fail as now the version is drained + has no pollers polling it
@@ -137,7 +137,7 @@ func (s *Versioning3QuerySuite) testPinnedQueryDrainedVersion(env *VersioningTes
 			})
 			s.NoError(err)
 			s.Equal(enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, resp.GetWorkerDeploymentVersionInfo().GetStatus())
-		}, time.Second*10, time.Millisecond*1000)
+		}, await.PollBackoff(time.Millisecond*1000))
 
 		// the ramping status is propagated to the task queues
 		env.waitForDeploymentDataPropagation(s, tv, versionStatusRamping, false, tqTypeWf)
@@ -172,11 +172,11 @@ func (s *Versioning3QuerySuite) testQueryWithPinnedOverride(env *VersioningTestE
 		})
 		s.NoError(err)
 		s.True(resp.GetIsMember())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	runID := env.startWorkflow(s, tv, tv.VersioningOverridePinned())
 
-	await.Rcv(s.T(), wftCompleted)
+	s.Rcv(wftCompleted)
 	env.verifyWorkflowVersioning(s, tv, vbUnpinned, tv.Deployment(), tv.VersioningOverridePinned(), nil)
 	if sticky {
 		env.verifyWorkflowStickyQueue(s, tv.WithRunID(runID))
@@ -217,7 +217,7 @@ func (s *Versioning3QuerySuite) testUnpinnedQuery(env *VersioningTestEnv, sticky
 
 	runID := env.startWorkflow(s, tv, nil)
 
-	await.Rcv(s.T(), wftCompleted)
+	s.Rcv(wftCompleted)
 	env.verifyWorkflowVersioning(s, tv, vbUnpinned, tv.Deployment(), nil, nil)
 	if sticky {
 		env.verifyWorkflowStickyQueue(s, tv.WithRunID(runID))
@@ -229,7 +229,7 @@ func (s *Versioning3QuerySuite) testUnpinnedQuery(env *VersioningTestEnv, sticky
 		close(pollerDone)
 	}()
 	env.pollAndQueryWorkflow(s, tv, sticky)
-	await.Rcv(s.T(), pollerDone) // wait for the idle poller to complete to not interfere with the next poller
+	s.Rcv(pollerDone) // wait for the idle poller to complete to not interfere with the next poller
 
 	env.setCurrentDeployment(s, tv2)
 	env.waitForDeploymentDataPropagation(s, tv2, versionStatusCurrent, false, tqTypeWf)

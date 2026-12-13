@@ -79,6 +79,10 @@ func (wt *WorkflowTags) extractFromMatchingServiceServerMessage(message any) []t
 		return nil
 	case *matchingservice.DispatchNexusTaskResponse:
 		return nil
+	case *matchingservice.DrainSessionWorkerQueueRequest:
+		return nil
+	case *matchingservice.DrainSessionWorkerQueueResponse:
+		return nil
 	case *matchingservice.ForceLoadTaskQueuePartitionRequest:
 		return nil
 	case *matchingservice.ForceLoadTaskQueuePartitionResponse:
@@ -106,6 +110,10 @@ func (wt *WorkflowTags) extractFromMatchingServiceServerMessage(message any) []t
 	case *matchingservice.GetWorkerVersioningRulesRequest:
 		return nil
 	case *matchingservice.GetWorkerVersioningRulesResponse:
+		return nil
+	case *matchingservice.GrantEagerDispatchRequest:
+		return nil
+	case *matchingservice.GrantEagerDispatchResponse:
 		return nil
 	case *matchingservice.ListNexusEndpointsRequest:
 		return nil
