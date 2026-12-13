@@ -237,7 +237,7 @@ func (h *operationInvocationTaskHandler) Execute(
 // buildRequestHeader returns a copy of the supplied header, or a new map if nil.
 func buildRequestHeader(header map[string]string) nexus.Header {
 	if header == nil {
-		return make(nexus.Header, 2) // To set the failure support and timeout headers.
+		return make(nexus.Header)
 	}
 	return nexus.Header(maps.Clone(header))
 }

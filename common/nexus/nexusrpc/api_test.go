@@ -117,6 +117,10 @@ func TestEncodedUserHeaderRejectsInvalidKey(t *testing.T) {
 	t.Parallel()
 	err := addEncodedUserHeaderToHTTPHeader(nexus.Header{"bad name": "value"}, http.Header{})
 	require.ErrorContains(t, err, "invalid user header key")
+	var handlerErr *nexus.HandlerError
+	require.ErrorAs(t, err, &handlerErr)
+	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.False(t, handlerErr.Retryable())
 }
 
 func TestAddLinksToHeader(t *testing.T) {

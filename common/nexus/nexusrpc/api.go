@@ -172,9 +172,9 @@ func addNexusHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header
 func addEncodedUserHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) error {
 	for k, v := range nexusHeader {
 		if !httpguts.ValidHeaderFieldName(k) {
-			return fmt.Errorf("invalid user header key %q", k)
+			return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid user header key %q", k)
 		}
-		httpHeader.Set(temporalUserHeaderPrefix+strings.ToLower(k), base64.RawURLEncoding.EncodeToString([]byte(v)))
+		httpHeader.Set(TemporalUserHeaderPrefix+strings.ToLower(k), base64.RawURLEncoding.EncodeToString([]byte(v)))
 	}
 	return nil
 }
