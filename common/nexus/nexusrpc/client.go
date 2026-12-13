@@ -32,7 +32,6 @@ type HTTPClientOptions struct {
 	// [DefaultFailureConverter].
 	FailureConverter FailureConverter
 	// EncodeUserHeaders encodes the separately supplied user headers under reserved Temporal wire headers.
-	// Enable only when the target server can decode them.
 	EncodeUserHeaders bool
 }
 
