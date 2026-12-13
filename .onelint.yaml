@@ -2,6 +2,7 @@ version: 0.32.0
 
 sources:
   canon: github.com/temporalio/canon@v1.8.0
+  failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
 extends:
@@ -49,6 +50,10 @@ linters:
             enforced: true
             exclude:
               - /common/testx/**
+      failpointlint/golangci:
+        analyzers:
+          failpointlint: true
+        plugin: true
       forbidigo:
         # Temporal forbids assert.AnError along with the other assert usages.
         exclude: # onelint:replace canon/standard-go
