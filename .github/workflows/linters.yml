@@ -6,7 +6,6 @@ permissions:
 env:
   MISE_DISABLE_TOOLS: go:github.com/temporalio/onelint
   MISE_HTTP_TIMEOUT: 60s
-  USE_ONELINT: "false"
 jobs:
   lint-actions:
     runs-on: ubuntu-24.04-arm

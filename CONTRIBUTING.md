@@ -57,11 +57,6 @@ mise install
 
 Tools are configured in [mise.toml](./mise.toml), with the Go version read from [go.mod](./go.mod).
 
-If you do not have access to onelint, install the other tools with
-`MISE_DISABLE_TOOLS=go:github.com/temporalio/onelint mise install`. Set
-`USE_ONELINT=false` when running the lint and format targets to use the same
-commands as the public CI workflows.
-
 If you install Go through mise, [activate mise](https://mise.jdx.dev/cli/activate.html) or
 [enable its shims](https://mise.jdx.dev/dev-tools/shims.html) so `go` is available on `PATH`.
 Alternatively, run Make commands through mise:

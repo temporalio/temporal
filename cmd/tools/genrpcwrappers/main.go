@@ -616,7 +616,7 @@ func writeCopy(b *strings.Builder, t reflect.Type, path string, chain []string) 
 
 // pbPackage matches the api proto packages whose imports the linter requires to be
 // aliased: public ones as "<name>pb" and internal server ones as "<name>spb". Services
-// are the exception, they're imported unaliased. See .github/.golangci.yml.
+// are the exception, they're imported unaliased. See .onelint.yaml.
 var pbPackage = regexp.MustCompile(`^go\.temporal\.io(/server)?/api/(\w+)/v1$`)
 
 // goTypeName returns how t is referred to in generated code.
