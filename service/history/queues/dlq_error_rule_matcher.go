@@ -2,6 +2,7 @@ package queues
 
 import (
 	"fmt"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -13,19 +14,21 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 )
 
+const invalidDLQErrorRulesMsg = "Ignoring invalid DLQ error rules"
+
 // DLQErrorRuleMatcher shares a snapshot of the configured rules across a history host's queues.
 type DLQErrorRuleMatcher struct {
 	rules atomic.Pointer[[]dlqErrorRule]
 }
 
 type dlqErrorRule struct {
-	name         string
-	matchesError func(string) bool
-	namespaces   map[namespace.Name]struct{}
-	taskTypes    map[enumsspb.TaskType]struct{}
-	minAttempts  int64
-	minDelay     time.Duration
-	expiryTime   time.Time
+	name               string
+	errorPatternRegexp *regexp.Regexp
+	namespaces         map[namespace.Name]struct{}
+	taskTypes          map[enumsspb.TaskType]struct{}
+	minAttempts        int64
+	minDelay           time.Duration
+	expiryTime         time.Time
 }
 
 // Subscribe loads the initial rules and subscribes to updates until canceled.
@@ -46,7 +49,7 @@ func (m *DLQErrorRuleMatcher) update(rules []dynamicconfig.TaskDLQErrorRule, log
 	key := dynamicconfig.HistoryTaskDLQErrorRules.Key().String()
 	if err := dynamicconfig.ValidateTaskDLQErrorRules(rules); err != nil {
 		m.rules.Store(nil)
-		logger.Warn("Ignoring invalid DLQ error rules", tag.Key(key), tag.Error(err))
+		logger.Warn(invalidDLQErrorRulesMsg, tag.Key(key), tag.Error(err))
 		return
 	}
 	if len(rules) == 0 {
@@ -56,6 +59,12 @@ func (m *DLQErrorRuleMatcher) update(rules []dynamicconfig.TaskDLQErrorRule, log
 
 	snapshot := make([]dlqErrorRule, len(rules))
 	for i, rule := range rules {
+		errorPatternRegexp := rule.ErrorPatternRegexp()
+		if errorPatternRegexp == nil {
+			m.rules.Store(nil)
+			logger.Warn(invalidDLQErrorRulesMsg, tag.Key(key), tag.Error(fmt.Errorf("rule %d: ErrorPattern is not compiled", i)))
+			return
+		}
 		namespaces := make(map[namespace.Name]struct{}, len(rule.Namespaces))
 		for _, name := range rule.Namespaces {
 			namespaces[namespace.Name(name)] = struct{}{}
@@ -65,19 +74,19 @@ func (m *DLQErrorRuleMatcher) update(rules []dynamicconfig.TaskDLQErrorRule, log
 			taskTypes[taskType] = struct{}{}
 		}
 		snapshot[i] = dlqErrorRule{
-			name:         fmt.Sprintf("%s[%d]", key, i),
-			matchesError: rule.MatchesError,
-			namespaces:   namespaces,
-			taskTypes:    taskTypes,
-			minAttempts:  int64(rule.MinAttempts),
-			minDelay:     rule.MinDelay,
-			expiryTime:   rule.ExpiryTime,
+			name:               fmt.Sprintf("%s[%d]", key, i),
+			errorPatternRegexp: errorPatternRegexp,
+			namespaces:         namespaces,
+			taskTypes:          taskTypes,
+			minAttempts:        int64(rule.MinAttempts),
+			minDelay:           rule.MinDelay,
+			expiryTime:         rule.ExpiryTime,
 		}
 	}
 	m.rules.Store(&snapshot)
 }
 
-func (m *DLQErrorRuleMatcher) findMatch(errMsg string, satisfies func(dlqErrorRule) bool) (string, bool) {
+func (m *DLQErrorRuleMatcher) findMatch(e *executableImpl, errMsg string) (string, bool) {
 	if m == nil {
 		return "", false
 	}
@@ -85,10 +94,38 @@ func (m *DLQErrorRuleMatcher) findMatch(errMsg string, satisfies func(dlqErrorRu
 	if rules == nil {
 		return "", false
 	}
-	for _, rule := range *rules {
-		if rule.matchesError(errMsg) && satisfies(rule) {
+	for i := range *rules {
+		rule := &(*rules)[i]
+		if rule.errorPatternRegexp == nil {
+			return "", false
+		}
+		if rule.errorPatternRegexp.MatchString(errMsg) && rule.appliesTo(e) {
 			return rule.name, true
 		}
 	}
 	return "", false
+}
+
+func (r *dlqErrorRule) appliesTo(e *executableImpl) bool {
+	if !r.expiryTime.IsZero() && !e.timeSource.Now().Before(r.expiryTime) {
+		return false
+	}
+	if len(r.taskTypes) > 0 {
+		if _, ok := r.taskTypes[e.GetType()]; !ok {
+			return false
+		}
+	}
+	if e.attempt.Load() < r.minAttempts {
+		return false
+	}
+	if r.minDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < r.minDelay {
+		return false
+	}
+	if len(r.namespaces) > 0 {
+		nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
+		if _, ok := r.namespaces[nsName]; err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }

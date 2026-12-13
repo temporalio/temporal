@@ -207,7 +207,7 @@ func TestValidateTaskDLQErrorRules(t *testing.T) {
 		{
 			name:        "invalid: task type by protobuf enum number",
 			json:        `{"history.TaskDLQErrorRules": [{"ErrorPattern": ".*", "TaskTypes": [4]}]}`,
-			expectedErr: "entry 0 must be a protobuf task type name",
+			expectedErr: "entry 0 must be a TaskType name",
 		},
 		{
 			name: "valid: multiple task type names with delay in seconds",
@@ -305,7 +305,7 @@ func TestValidateTaskDLQErrorRules(t *testing.T) {
 				{"ErrorPattern": "busy"},
 				{"ErrorPattern": "timeout", "TaskTypes": ["TASK_TYPE_TRANSFER_WORKFLOW_TASK", 999]}
 			]}`,
-			expectedErr: "entry 1 must be a protobuf task type name",
+			expectedErr: "entry 1 must be a TaskType name",
 		},
 		{
 			name:        "invalid: MinDelay in words",

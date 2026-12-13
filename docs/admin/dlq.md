@@ -38,7 +38,9 @@ against either message.
 
 A rule is invalid if it contains an unknown field or an invalid field value, such as `MinAttempts: -1`.
 A rule is also invalid if it omits the required `ErrorPattern`. If any rule in `history.TaskDLQErrorRules` is invalid,
-History logs a warning and ignores the entire list, including the valid rules in it.
+History logs a warning tagged with the `history.TaskDLQErrorRules` key and ignores the entire list, including the valid
+rules in it. A rule that cannot be decoded, such as one with an unknown field, logs "Failed to convert value, using default";
+any other invalid rule logs "Ignoring invalid DLQ error rules".
 
 Set `history.TaskDLQErrorRules` to `[]` to configure zero rules.
 

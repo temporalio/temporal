@@ -389,8 +389,8 @@ type TaskDLQErrorRule struct {
 
 	ExpiryTime time.Time // Exclusive cutoff, e.g. "2027-01-15T20:00:00Z". Omit it or set it to numeric 0 for no expiry.
 
-	errorRegexp *regexp.Regexp
-	compileErr  error
+	errorPatternRegexp *regexp.Regexp
+	compileErr         error
 }
 
 // Validate checks the required error pattern and the optional matching filters.
@@ -398,7 +398,7 @@ func (r TaskDLQErrorRule) Validate() error {
 	if r.compileErr != nil {
 		return r.compileErr
 	}
-	if r.errorRegexp == nil {
+	if r.errorPatternRegexp == nil {
 		if _, err := compileDLQErrorPattern(r.ErrorPattern); err != nil {
 			return err
 		}
@@ -429,6 +429,7 @@ func compileDLQErrorPattern(pattern string) (*regexp.Regexp, error) {
 }
 
 // ValidateTaskDLQErrorRules reports the first corrupt rule. History ignores all rules when any is corrupt.
+// DLQErrorRuleMatcher calls it only when the rules change, not when handling a task error.
 func ValidateTaskDLQErrorRules(rules []TaskDLQErrorRule) error {
 	for i, rule := range rules {
 		if err := rule.Validate(); err != nil {
@@ -438,8 +439,13 @@ func ValidateTaskDLQErrorRules(rules []TaskDLQErrorRule) error {
 	return nil
 }
 
-// MatchesError reports whether the compiled ErrorPattern matches the error message.
-// Blank patterns are invalid and match no errors.
-func (r TaskDLQErrorRule) MatchesError(errMsg string) bool {
-	return r.errorRegexp != nil && r.errorRegexp.MatchString(errMsg)
+// ErrorPatternRegexp returns the compiled ErrorPattern, or nil if ErrorPattern is invalid.
+// DLQErrorRuleMatcher calls it only when the rules change, not when handling a task error.
+func (r TaskDLQErrorRule) ErrorPatternRegexp() *regexp.Regexp {
+	if r.errorPatternRegexp != nil {
+		return r.errorPatternRegexp
+	}
+	// A rule not decoded by ConvertTaskDLQErrorRules can pass Validate without a compiled pattern.
+	compiled, _ := compileDLQErrorPattern(r.ErrorPattern)
+	return compiled
 }

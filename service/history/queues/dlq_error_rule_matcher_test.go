@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/await"
@@ -29,15 +30,17 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	t.Cleanup(initial)
 
 	logger := log.NewMockLogger(gomock.NewController(t))
-	logger.EXPECT().Warn("Ignoring invalid DLQ error rules", gomock.Any(), gomock.Any())
+	logger.EXPECT().Warn(invalidDLQErrorRulesMsg, gomock.Any(), gomock.Any())
 	matcher := &DLQErrorRuleMatcher{}
 	t.Cleanup(matcher.Subscribe(collection, logger, testhooks.NewTestHooks()))
-	satisfies := func(dlqErrorRule) bool { return true }
+	timeSource := clock.NewEventTimeSource()
+	timeSource.Update(expiry.Add(-time.Hour))
+	executable := &executableImpl{timeSource: timeSource}
 	taskMatches := func(message, want string) bool {
-		name, ok := matcher.findMatch(message, satisfies)
+		name, ok := matcher.findMatch(executable, message)
 		return ok && name == want
 	}
-	name, matched := matcher.findMatch("busy", satisfies)
+	name, matched := matcher.findMatch(executable, "busy")
 	require.True(t, matched)
 	require.Equal(t, firstRule, name)
 
@@ -46,7 +49,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	})
 	t.Cleanup(removeUpdated)
 	await.RequireTrue(t, func() bool { return taskMatches("unavailable", firstRule) })
-	_, matched = matcher.findMatch("busy", satisfies)
+	_, matched = matcher.findMatch(executable, "busy")
 	require.False(t, matched)
 
 	removeInvalid := client.OverrideSetting(setting, []dynamicconfig.TaskDLQErrorRule{
@@ -55,7 +58,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	})
 	t.Cleanup(removeInvalid)
 	await.RequireTrue(t, func() bool {
-		_, matched := matcher.findMatch("unavailable", satisfies)
+		_, matched := matcher.findMatch(executable, "unavailable")
 		return !matched
 	})
 	removeInvalid()
@@ -64,7 +67,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	removeEmpty := client.OverrideSetting(setting, []dynamicconfig.TaskDLQErrorRule{})
 	t.Cleanup(removeEmpty)
 	await.RequireTrue(t, func() bool {
-		_, matched := matcher.findMatch("unavailable", satisfies)
+		_, matched := matcher.findMatch(executable, "unavailable")
 		return !matched
 	})
 }

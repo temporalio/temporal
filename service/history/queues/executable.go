@@ -693,7 +693,7 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 }
 
 func (e *executableImpl) matchDLQErrorRules(err error) error {
-	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(err.Error(), e.satisfiesDLQErrorRule)
+	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(e, err.Error())
 	if !ok {
 		return nil
 	}
@@ -708,30 +708,6 @@ func (e *executableImpl) matchDLQErrorRules(err error) error {
 	metrics.TaskDLQErrorRuleMatches.With(e.chasmMetricsHandler).Record(1)
 	metrics.TaskTerminalFailures.With(e.chasmMetricsHandler).Record(1)
 	return fmt.Errorf("%w: %v", ErrTerminalTaskFailure, err)
-}
-
-func (e *executableImpl) satisfiesDLQErrorRule(rule dlqErrorRule) bool {
-	if !rule.expiryTime.IsZero() && !e.timeSource.Now().Before(rule.expiryTime) {
-		return false
-	}
-	if len(rule.taskTypes) > 0 {
-		if _, ok := rule.taskTypes[e.GetType()]; !ok {
-			return false
-		}
-	}
-	if e.attempt.Load() < rule.minAttempts {
-		return false
-	}
-	if rule.minDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.minDelay {
-		return false
-	}
-	if len(rule.namespaces) > 0 {
-		nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
-		if _, ok := rule.namespaces[nsName]; err != nil || !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func (e *executableImpl) IsRetryableError(err error) bool {

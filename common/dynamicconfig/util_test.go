@@ -36,17 +36,17 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		require.Equal(t, 3, rules[0].MinAttempts)
 		require.Equal(t, 2*time.Hour, rules[0].MinDelay)
 		require.Equal(t, time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC), rules[0].ExpiryTime.UTC())
-		require.True(t, rules[0].MatchesError("Workflow is busy."))
-		require.True(t, rules[0].MatchesError("element iolock timeout"))
-		require.False(t, rules[0].MatchesError("Workflow is busy. retry later"))
-		require.False(t, rules[0].MatchesError("retry after element iolock timeout"))
+		require.True(t, rules[0].ErrorPatternRegexp().MatchString("Workflow is busy."))
+		require.True(t, rules[0].ErrorPatternRegexp().MatchString("element iolock timeout"))
+		require.False(t, rules[0].ErrorPatternRegexp().MatchString("Workflow is busy. retry later"))
+		require.False(t, rules[0].ErrorPatternRegexp().MatchString("retry after element iolock timeout"))
 	})
 
 	t.Run("only ErrorPattern leaves conditions unset", func(t *testing.T) {
 		rules, err := ConvertTaskDLQErrorRules([]any{map[string]any{"ErrorPattern": "busy"}})
 		require.NoError(t, err)
-		require.Equal(t, []TaskDLQErrorRule{{ErrorPattern: "busy", errorRegexp: rules[0].errorRegexp}}, rules)
-		require.True(t, rules[0].MatchesError("Workflow is busy."))
+		require.Equal(t, []TaskDLQErrorRule{{ErrorPattern: "busy", errorPatternRegexp: rules[0].errorPatternRegexp}}, rules)
+		require.True(t, rules[0].ErrorPatternRegexp().MatchString("Workflow is busy."))
 	})
 
 	t.Run("nil input means no rules", func(t *testing.T) {
@@ -60,8 +60,8 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		in := []TaskDLQErrorRule{{ErrorPattern: "busy"}}
 		rules, err := ConvertTaskDLQErrorRules(in)
 		require.NoError(t, err)
-		require.True(t, rules[0].MatchesError("Workflow is busy."))
-		require.Nil(t, in[0].errorRegexp)
+		require.True(t, rules[0].ErrorPatternRegexp().MatchString("Workflow is busy."))
+		require.Nil(t, in[0].errorPatternRegexp)
 	})
 
 	t.Run("entries without an error pattern are invalid", func(t *testing.T) {
@@ -80,8 +80,8 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rules, 2)
 		require.ErrorContains(t, ValidateTaskDLQErrorRules(rules), "rule 0: ErrorPattern is required")
-		require.False(t, rules[0].MatchesError("busy"))
-		require.False(t, rules[1].MatchesError("busy"))
+		require.Nil(t, rules[0].ErrorPatternRegexp())
+		require.Nil(t, rules[1].ErrorPatternRegexp())
 	})
 
 	t.Run("invalid regexp still decodes", func(t *testing.T) {
@@ -91,7 +91,7 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rules, 1)
 		require.Error(t, rules[0].compileErr)
-		require.False(t, rules[0].MatchesError("busy("))
+		require.Nil(t, rules[0].ErrorPatternRegexp())
 	})
 
 	t.Run("whitespace-only patterns are rejected without trimming valid patterns", func(t *testing.T) {
@@ -103,10 +103,10 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rules, 2)
 		require.ErrorContains(t, rules[0].Validate(), "ErrorPattern is required")
-		require.False(t, rules[0].MatchesError(" \t "))
+		require.Nil(t, rules[0].ErrorPatternRegexp())
 		require.NoError(t, rules[1].Validate())
-		require.False(t, rules[1].MatchesError("busy"))
-		require.True(t, rules[1].MatchesError("workflow busy again"))
+		require.False(t, rules[1].ErrorPatternRegexp().MatchString("busy"))
+		require.True(t, rules[1].ErrorPatternRegexp().MatchString("workflow busy again"))
 	})
 
 	t.Run("unknown task type is rejected", func(t *testing.T) {
@@ -134,7 +134,7 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 					"ErrorPattern": "busy",
 					"TaskTypes":    []any{"TASK_TYPE_TRANSFER_WORKFLOW_TASK", tc.value},
 				}})
-				require.ErrorContains(t, err, "entry 1 must be a protobuf task type name")
+				require.ErrorContains(t, err, "entry 1 must be a TaskType name")
 				require.Nil(t, rules)
 			})
 		}
@@ -150,8 +150,9 @@ func TestConvertTaskDLQErrorRules(t *testing.T) {
 		require.Nil(t, rules)
 	})
 
-	t.Run("rule without compiled regexp matches nothing", func(t *testing.T) {
-		require.False(t, TaskDLQErrorRule{ErrorPattern: ".*"}.MatchesError("anything"))
+	t.Run("rule not decoded by the converter compiles on demand", func(t *testing.T) {
+		require.True(t, TaskDLQErrorRule{ErrorPattern: ".*"}.ErrorPatternRegexp().MatchString("anything"))
+		require.Nil(t, TaskDLQErrorRule{ErrorPattern: "busy("}.ErrorPatternRegexp())
 	})
 }
 

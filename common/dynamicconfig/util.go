@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mitchellh/mapstructure"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/util"
 )
 
@@ -77,7 +76,7 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 				mapstructureHookCheckedDuration,
 				mapstructureHookDLQRuleExpiryTime,
 				mapstructureHookCheckedInteger,
-				mapstructureHookDLQTaskTypeNames,
+				mapstructureHookProtoEnumNames,
 				mapstructureHookProtoEnum,
 			),
 		})
@@ -90,7 +89,7 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 	}
 	for i := range rules {
 		rule := &rules[i]
-		rule.errorRegexp, rule.compileErr = compileDLQErrorPattern(rule.ErrorPattern)
+		rule.errorPatternRegexp, rule.compileErr = compileDLQErrorPattern(rule.ErrorPattern)
 	}
 	return rules, nil
 }
@@ -105,6 +104,7 @@ func mapstructureHookDLQRuleExpiryTime(from, to reflect.Type, data any) (any, er
 	return mapstructureHookTimestamp(from, to, data)
 }
 
+// TODO: merge the overflow check into convertDuration so every duration setting rejects overflow.
 func mapstructureHookCheckedDuration(from, to reflect.Type, data any) (any, error) {
 	if to != durationType {
 		return data, nil
@@ -165,13 +165,17 @@ func mapstructureHookCheckedInteger(from, to reflect.Value) (any, error) {
 	return number, nil
 }
 
-func mapstructureHookDLQTaskTypeNames(from, to reflect.Value) (any, error) {
+// mapstructureHookProtoEnumNames requires proto enum lists to hold full enum names, e.g.
+// "TASK_TYPE_TRANSFER_WORKFLOW_TASK"; enum numbers are rejected.
+func mapstructureHookProtoEnumNames(from, to reflect.Value) (any, error) {
 	value := reflect.Indirect(from)
-	if to.Type() == reflect.TypeFor[[]enumsspb.TaskType]() && (value.Kind() == reflect.Slice || value.Kind() == reflect.Array) {
+	listType := to.Type()
+	if listType.Kind() == reflect.Slice && listType.Elem().Implements(protoEnumType) &&
+		(value.Kind() == reflect.Slice || value.Kind() == reflect.Array) {
 		// Check the list before the decoder can coerce numbers or skip null entries.
 		for i := range value.Len() {
 			if _, ok := value.Index(i).Interface().(string); !ok {
-				return nil, fmt.Errorf("entry %d must be a protobuf task type name", i)
+				return nil, fmt.Errorf("entry %d must be a %s name", i, listType.Elem().Name())
 			}
 		}
 	}
