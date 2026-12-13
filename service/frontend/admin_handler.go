@@ -36,6 +36,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/chasm/lib/workflow"
@@ -120,6 +121,7 @@ type (
 		chasmRegistry              *chasm.Registry
 		repairPolicy               nsreplication.RepairPolicy
 		schedulerClient            schedulerpb.SchedulerServiceClient
+		concurrencyClient          fcpb.ConcurrencyServiceClient
 		metricsHandler             metrics.Handler
 		namespaceHandler           *namespaceHandler
 
@@ -158,6 +160,7 @@ type (
 		NamespaceDataMerger                 nsreplication.NamespaceDataMerger
 		RepairPolicy                        nsreplication.RepairPolicy
 		SchedulerClient                     schedulerpb.SchedulerServiceClient
+		ConcurrencyClient                   fcpb.ConcurrencyServiceClient
 		MetricsHandler                      metrics.Handler
 
 		// DEPRECATED: only history service on server side is supposed to
@@ -224,6 +227,7 @@ func NewAdminHandler(
 		chasmRegistry:              args.ChasmRegistry,
 		repairPolicy:               args.RepairPolicy,
 		schedulerClient:            args.SchedulerClient,
+		concurrencyClient:          args.ConcurrencyClient,
 		metricsHandler:             args.MetricsHandler,
 	}
 }
@@ -1939,6 +1943,100 @@ func (adh *AdminHandler) ForceUnloadTaskQueuePartition(
 	// The response returned is for multiple build Id's
 	return &adminservice.ForceUnloadTaskQueuePartitionResponse{
 		WasLoaded: resp.WasLoaded,
+	}, nil
+}
+
+// DescribeConcurrencyLimiter returns the configured limit and current slots of a flow control
+// concurrency limiter.
+func (adh *AdminHandler) DescribeConcurrencyLimiter(
+	ctx context.Context,
+	request *adminservice.DescribeConcurrencyLimiterRequest,
+) (_ *adminservice.DescribeConcurrencyLimiterResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.GetNamespace()) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	if len(request.GetKey()) == 0 {
+		return nil, errLimiterKeyNotSet
+	}
+
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+
+	// Describe takes the same execution lock as the limiter's production traffic. A background
+	// caller type makes history take it at low priority, so an operator can't slow production
+	// traffic. Tradeoff: low priority waits while any high-priority request is queued, so on a
+	// very hot limiter Describe may be slow or time out.
+	ctx = headers.SetCallerType(ctx, headers.CallerTypeBackgroundHigh)
+	resp, err := adh.concurrencyClient.Describe(ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: namespaceID.String(),
+		Key:         request.GetKey(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &adminservice.DescribeConcurrencyLimiterResponse{Limiter: resp.GetLimiter()}, nil
+}
+
+// ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.
+func (adh *AdminHandler) ReleaseConcurrencySlots(
+	ctx context.Context,
+	request *adminservice.ReleaseConcurrencySlotsRequest,
+) (_ *adminservice.ReleaseConcurrencySlotsResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.GetNamespace()) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	if len(request.GetKey()) == 0 {
+		return nil, errLimiterKeyNotSet
+	}
+	if len(request.GetSlotIds()) == 0 {
+		return nil, errSlotIDsNotSet
+	}
+
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+
+	adh.logger.Warn("Force-releasing concurrency limiter slots",
+		tag.WorkflowNamespace(request.GetNamespace()),
+		tag.Key(request.GetKey()),
+		tag.NewStringsTag("slot-ids", request.GetSlotIds()),
+	)
+
+	// This goes through the same batcher as production traffic and may be coalesced with it.
+	// On its own, a release-only batch fails with NotFound for a mistyped key rather than
+	// creating a limiter.
+	//
+	// Lock priority: unlike Describe, we don't lower it. tdbg tags its calls CallerTypeOperator,
+	// and history takes the lock at high priority for every caller type except background and
+	// preemptable ones. If history's batcher coalesces this release with other requests, the
+	// batch runs with the context of the request with the latest deadline, so it takes that
+	// request's priority. Either is fine: release is an incident mitigation that frees capacity.
+	resp, err := adh.concurrencyClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+		NamespaceId:  namespaceID.String(),
+		Key:          request.GetKey(),
+		ReleaseSlots: request.GetSlotIds(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &adminservice.ReleaseConcurrencySlotsResponse{
+		Generation:     resp.GetGeneration(),
+		AvailableSlots: resp.GetAvailableSlotsHint(),
 	}, nil
 }
 
