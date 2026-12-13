@@ -110,6 +110,49 @@ func TestFairTaskReaderBacklogCountAfterOutOfOrderCompletion(t *testing.T) {
 	require.EqualValues(t, 2, blm.db.getTotalApproximateBacklogCount())
 }
 
+func TestFairTaskReaderPendingRewriteSurvivesEviction(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name               string
+		completeBeforeRead bool
+	}{
+		{name: "complete before re-read", completeBeforeRead: true},
+		{name: "complete after re-read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader, blm := newBacklogCountTestReader(t, 1, 1)
+			reader.readPending = true
+			tasks := newBacklogCountTestTasks(2)
+			loaded := reader.mergeTasksLocked(tasks[1:], mergeReadToEnd)
+			require.Len(t, loaded, 1)
+			original := loaded[0]
+			original.resetMatcherState()
+			level := original.fairLevel()
+			reader.rewrites[level] = original
+
+			updateBacklogStatsForTest(blm.db, 1, time.Time{})
+			loaded = reader.mergeTasksLocked(tasks[:1], mergeWrite)
+			require.Len(t, loaded, 1)
+			_, found := reader.outstandingTasks.Get(outstandingTask{level: level})
+			require.False(t, found)
+			loaded[0].finish(nil)
+
+			if tc.completeBeforeRead {
+				reader.completeRewrite(original)
+			}
+			require.Empty(t, reader.mergeTasksLocked(tasks[1:], mergeReadToEnd))
+			if !tc.completeBeforeRead {
+				require.True(t, reader.ackLevel.less(level))
+				reader.completeRewrite(original)
+			}
+			require.Equal(t, level, reader.ackLevel)
+			require.True(t, reader.isDrained())
+		})
+	}
+}
+
 // newBacklogCountTestReader returns a reader whose backlog manager has no persistence store, so
 // tests must not trigger reads or GC. GC is configured to effectively never run.
 func newBacklogCountTestReader(t *testing.T, batchSize int, initialCount int64) (*fairTaskReader, *fairBacklogManagerImpl) {

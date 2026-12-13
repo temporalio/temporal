@@ -55,6 +55,12 @@ type (
 		// evicted before it could be used to advance ackLevel.
 		evictedAcks btree.BTreeG[fairLevel]
 
+		// Track rewrites by the original task's level across eviction from outstandingTasks.
+		// A non-nil task suppresses redispatch if the original row is reread while the rewrite
+		// is pending. A nil task marks a persisted replacement so a reread can acknowledge
+		// the original. The entry is removed when the ack level reaches the original level.
+		rewrites map[fairLevel]*internalTask
+
 		// Hold tasks written while a read is pending so we make sure to account for them in
 		// our read level.
 		newlyWrittenTasks []*persistencespb.AllocatedTaskInfo
@@ -74,7 +80,7 @@ type (
 	mergeMode int
 
 	// outstandingTask is one level-keyed entry in fairTaskReader.outstandingTasks. Each entry is
-	// either loaded (task != nil, the task is in the matcher awaiting dispatch) or acked
+	// either loaded (task != nil, including tasks pending rewrite) or acked
 	// (task == nil, the level is completed/expired but not yet advanced past).
 	outstandingTask struct {
 		level fairLevel
@@ -136,6 +142,7 @@ func newFairTaskReader(
 		readLevel:        initialAckLevel,
 		ackLevel:         initialAckLevel,
 		evictedAcks:      *btree.NewBTreeGOptions(fairLevel.less, btree.Options{NoLocks: true}),
+		rewrites:         make(map[fairLevel]*internalTask),
 
 		// gc state
 		lastGCTime: time.Now(),
@@ -159,14 +166,12 @@ func (tr *fairTaskReader) completeTask(task *internalTask, res taskResponse) {
 
 	tr.lock.Lock()
 
-	// We might have a race where mergeTasks tries to read a task from matcher (because new tasks
-	// came in under it), but it had already been matched and removed. In that case the
-	// removeFromMatcher will be a no-op, and we'll eventually end up here. We can tell because
-	// the task won't be present in outstandingTasks.
-	//
-	// We can't ack the task, so we'll eventually read it again and then discover that it's a
-	// duplicate when we try to RecordTaskStarted.
-	if entry, found := tr.outstandingTasks.Get(outstandingTask{level: task.fairLevel()}); !found {
+	// The reader can evict a task after it has been matched. If the row is reread before the
+	// original completion arrives, the same level will point to a new task instance. Ignore
+	// stale completions so they cannot acknowledge or retry the new instance.
+	// A nil entry.task marks an acknowledged task and is checked by the assertion below.
+	level := task.fairLevel()
+	if entry, found := tr.outstandingTasks.Get(outstandingTask{level: level}); !found || (entry.task != nil && entry.task != task) {
 		metrics.TaskCompletedMissing.With(tr.backlogMgr.metricsHandler).Record(1)
 		tr.lock.Unlock()
 		return
@@ -183,8 +188,6 @@ func (tr *fairTaskReader) completeTask(task *internalTask, res taskResponse) {
 		return
 	}
 
-	tr.lock.Unlock()
-
 	// We can handle some transient errors by just putting the task back in the matcher to
 	// match again. Note that for forwarded tasks, it's expected to get DeadlineExceeded when
 	// the task doesn't match on the root after backlogTaskForwardTimeout, and also expected to
@@ -192,6 +195,7 @@ func (tr *fairTaskReader) completeTask(task *internalTask, res taskResponse) {
 	if common.IsServiceClientTransientError(err) ||
 		common.IsContextDeadlineExceededErr(err) ||
 		common.IsContextCanceledErr(err) {
+		tr.lock.Unlock()
 		// TODO(pri): if this was a start error (not a forwarding error): consider adding a
 		// per-task backoff here, in case the error was workflow busy, we don't want to end up
 		// trying the same task immediately. maybe also: after a few attempts on the same task,
@@ -203,14 +207,20 @@ func (tr *fairTaskReader) completeTask(task *internalTask, res taskResponse) {
 	}
 
 	// On other errors: ask backlog manager to re-spool to persistence
-	if tr.backlogMgr.respoolTaskAfterError(task.event.Data) != nil {
-		return // task queue will unload now
-	}
+	tr.rewrites[level] = task
+	tr.lock.Unlock()
+	tr.backlogMgr.respoolTaskAfterError(task.event.GetData(), err, func() { tr.completeRewrite(task) })
+}
 
-	// If we re-spooled successfully, remove the old version of the task.
+func (tr *fairTaskReader) completeRewrite(task *internalTask) {
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
-	tr.completeTaskLocked(task)
+
+	level := task.fairLevel()
+	tr.rewrites[level] = nil
+	if _, found := tr.outstandingTasks.Get(outstandingTask{level: level}); found {
+		tr.completeTaskLocked(task)
+	}
 }
 
 func (tr *fairTaskReader) completeTaskLocked(task *internalTask) {
@@ -474,6 +484,11 @@ func (tr *fairTaskReader) mergeTasksLocked(tasks []*persistencespb.AllocatedTask
 			// On a write/read race or a re-read of a range we may see a task we already have
 			// (loaded or acked). Ignore tasks we already track.
 			continue
+		} else if pending, rewriting := tr.rewrites[level]; rewriting {
+			tr.outstandingTasks.SetHint(outstandingTask{level: level, task: pending}, &hint)
+			if pending != nil {
+				created = append(created, pending)
+			}
 		} else if _, wasAcked := tr.evictedAcks.Delete(level); wasAcked {
 			// This task was already acked, but its ack was evicted from memory before it could
 			// advance the ack level, and now we've re-read it. Insert it as a pre-acked (nil) entry
@@ -506,22 +521,20 @@ func (tr *fairTaskReader) mergeTasksLocked(tasks []*persistencespb.AllocatedTask
 		return true
 	})
 
-	// (3) Split the tasks we just created into survivors and overflow (at or above the cut). We
-	// never added the overflow to the matcher, so we just drop them from the tree; only survivors
-	// are counted and returned to be matched. After we get to this point, each survivor must
-	// eventually call task.finish/finishForwarded, which calls tr.completeTask.
+	// (3) Split the tasks we just added into survivors and overflow (at or above the cut).
+	// Count the survivors as loaded, and return those that still need to be dispatched.
 	created = slices.DeleteFunc(created, func(task *internalTask) bool {
-		if level := task.fairLevel(); !level.less(cut.level) {
+		level := task.fairLevel()
+		if !level.less(cut.level) {
 			tr.outstandingTasks.DeleteHint(outstandingTask{level: level}, &hint)
 			return true
 		}
 		tr.loadedTasks++
 		tr.backlogAge.record(task.event.Data.CreateTime, 1)
-		return false
+		return tr.rewrites[level] != nil
 	})
 
-	// (4) Chop the pre-existing entries at or above the cut and evict them. The overflow we created
-	// is already gone, so everything chopped here was in the matcher (a loaded task) or is an ack.
+	// (4) Chop the pre-existing entries at or above the cut and evict them.
 	// When there's no cut, cut is maxFairLevel and this range is empty.
 	chopped := tr.outstandingTasks.DeleteRange(cut, outstandingTask{level: maxFairLevel}, nil)
 	chopped.Scan(func(o outstandingTask) bool {
@@ -532,7 +545,7 @@ func (tr *fairTaskReader) mergeTasksLocked(tasks []*persistencespb.AllocatedTask
 			tr.backlogAge.record(o.task.event.Data.CreateTime, -1)
 			tr.loadedTasks--
 			o.task.setEvicted()
-		} else {
+		} else if _, rewritten := tr.rewrites[o.level]; !rewritten {
 			// An ack above the cut. Cache it so if we re-read the task we can skip it, rather
 			// than using the ack to advance the ack level across the tasks dropped below it.
 			tr.evictedAcks.Set(o.level)
@@ -608,7 +621,7 @@ func (tr *fairTaskReader) getLoadedTasks() int {
 func (tr *fairTaskReader) isDrained() bool {
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
-	return tr.atEnd && tr.loadedTasks == 0
+	return tr.atEnd && tr.loadedTasks == 0 && len(tr.rewrites) == 0
 }
 
 // Returns true if the ack level is pinned (which happens during the whole lifecycle of a
@@ -633,6 +646,7 @@ func (tr *fairTaskReader) advanceAckLevelLocked() {
 			break
 		}
 		tr.ackLevel = minItem.level
+		delete(tr.rewrites, minItem.level)
 		tr.outstandingTasks.PopMin()
 		numAcked += 1
 	}
