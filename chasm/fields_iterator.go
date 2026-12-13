@@ -1,6 +1,7 @@
 package chasm
 
 import (
+	"fmt"
 	"iter"
 	"reflect"
 	"strings"
@@ -151,6 +152,103 @@ func fieldName(f reflect.StructField) string {
 		return tagName
 	}
 	return f.Name
+}
+
+// ComponentFieldKind classifies a CHASM-managed child field of a component.
+type ComponentFieldKind uint8
+
+const (
+	// ComponentFieldData is a Field[T] where T is a proto message.
+	ComponentFieldData ComponentFieldKind = iota + 1
+	// ComponentFieldSubComponent is a Field[T] where T is a component.
+	ComponentFieldSubComponent
+	// ComponentFieldMapData is a Map[K, T] where T is a proto message.
+	ComponentFieldMapData
+	// ComponentFieldMapSubComponent is a Map[K, T] where T is a component.
+	ComponentFieldMapSubComponent
+	// ComponentFieldUntyped is a Field[T] or Map[K, T] where T is an interface, so the
+	// type of its children can't be determined statically.
+	ComponentFieldUntyped
+)
+
+// ComponentFieldSchema describes one CHASM-managed child field of a component.
+type ComponentFieldSchema struct {
+	// Name is the node name, honoring the `name` struct tag.
+	Name string
+	Kind ComponentFieldKind
+	// ElemType is the proto message type (data kinds) or the component type (sub-component
+	// kinds). It is nil for ComponentFieldUntyped.
+	ElemType reflect.Type
+}
+
+// ComponentSchema describes the statically known shape of a component's node tree.
+type ComponentSchema struct {
+	// DataType is the type of the component's own proto message field.
+	DataType reflect.Type
+	// Fields are the component's child fields, excluding MSPointer and ParentPtr.
+	Fields []ComponentFieldSchema
+}
+
+var componentT = reflect.TypeFor[Component]()
+
+// ComponentSchemaOf returns the schema of a component Go type (a struct or pointer to struct)
+// using the same field classification as the CHASM runtime ([fieldsOf]).
+func ComponentSchemaOf(componentGoType reflect.Type) (ComponentSchema, error) {
+	structT := componentGoType
+	if structT.Kind() == reflect.Pointer {
+		structT = structT.Elem()
+	}
+	if structT.Kind() != reflect.Struct {
+		return ComponentSchema{}, fmt.Errorf("component type %s is not a struct or pointer to struct", componentGoType)
+	}
+
+	var schema ComponentSchema
+	for fi := range fieldsOf(reflect.New(structT)) {
+		if fi.err != nil {
+			return ComponentSchema{}, fi.err
+		}
+		switch fi.kind {
+		case fieldKindData:
+			schema.DataType = fi.typ
+		case fieldKindSubField, fieldKindSubMap:
+			field, err := componentFieldSchema(fi)
+			if err != nil {
+				return ComponentSchema{}, fmt.Errorf("component %s: %w", componentGoType, err)
+			}
+			schema.Fields = append(schema.Fields, field)
+		default:
+			// MSPointer and ParentPtr are not nodes in the component tree.
+		}
+	}
+	return schema, nil
+}
+
+func componentFieldSchema(fi fieldInfo) (ComponentFieldSchema, error) {
+	isMap := fi.kind == fieldKindSubMap
+	fieldT := fi.typ
+	if isMap {
+		fieldT = fieldT.Elem() // Map[K, T] is map[K]Field[T].
+	}
+	elemT := reflect.Zero(fieldT).Interface().(interface{ valueType() reflect.Type }).valueType()
+
+	var kind ComponentFieldKind
+	switch {
+	case elemT.Kind() == reflect.Interface:
+		return ComponentFieldSchema{Name: fi.name, Kind: ComponentFieldUntyped}, nil
+	case elemT.AssignableTo(componentT):
+		kind = ComponentFieldSubComponent
+		if isMap {
+			kind = ComponentFieldMapSubComponent
+		}
+	case elemT.AssignableTo(protoMessageT):
+		kind = ComponentFieldData
+		if isMap {
+			kind = ComponentFieldMapData
+		}
+	default:
+		return ComponentFieldSchema{}, fmt.Errorf("field %s: element type %s is neither a component nor a proto message", fi.name, elemT)
+	}
+	return ComponentFieldSchema{Name: fi.name, Kind: kind, ElemType: elemT}, nil
 }
 
 // visibilityFieldT is the reflect.Type for Field[*Visibility], used to detect
