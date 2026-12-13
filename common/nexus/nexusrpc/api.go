@@ -144,8 +144,8 @@ headerLoop:
 	return header, nil
 }
 
-func decodeEncodedUserHeader(httpKey string, values []string, excludePrefixes []string) (string, string, error) {
-	key := strings.ToLower(httpKey)[len(TemporalUserHeaderPrefix):]
+func decodeEncodedUserHeader(httpKey string, values []string, excludePrefixes []string) (key, decodedValue string, err error) {
+	key = strings.ToLower(httpKey)[len(TemporalUserHeaderPrefix):]
 	if !httpguts.ValidHeaderFieldName(key) {
 		return "", "", fmt.Errorf("invalid encoded user header key %q", httpKey)
 	}
