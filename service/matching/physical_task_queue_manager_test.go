@@ -266,7 +266,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) getTaskManager() *testTaskManager {
 TestSingleSessionAcquisitionPoll tests acquisition through the physical queue manager:
 1. Poll an unassigned sticky queue and let the matcher forward to the normal queue.
 2. Return a workflow task, an empty response, or an RPC error, including a NoWait poll.
-3. Only a successful task acquisition records assignment; RangeID and the loaded queue stay unchanged.
+3. Only a successful task acquisition records assignment and bumps RangeID; the loaded queue stays.
 4. The poll refreshes the physical queue's idle timer.
 */
 func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
@@ -289,8 +289,9 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 			queue.partitionMgr.partition = partition
 			queue.queue = UnversionedQueueKey(partition)
 			queue.backlogMgr.getDB().queue = queue.queue
-			_, err := queue.backlogMgr.getDB().RenewLease(t.Context())
-			require.NoError(t, err)
+			queue.backlogMgr.Start()
+			defer queue.backlogMgr.Stop()
+			require.NoError(t, queue.backlogMgr.WaitUntilInitialized(t.Context()))
 			initialRangeID := queue.backlogMgr.getDB().RangeID()
 			queue.partitionMgr.engine.partitions[partition.Key()] = queue.partitionMgr
 			client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
@@ -331,10 +332,15 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 				require.NoError(t, err)
 				require.Same(t, response, task.pollWorkflowTaskQueueResponse())
 			}
-			require.Equal(t, initialRangeID, queue.backlogMgr.getDB().RangeID())
+			assigned := !tc.empty && tc.err == nil
+			wantRangeID := initialRangeID
+			if assigned {
+				wantRangeID++
+			}
+			require.Equal(t, wantRangeID, queue.backlogMgr.getDB().RangeID())
 			require.Same(t, queue.partitionMgr, queue.partitionMgr.engine.partitions[partition.Key()], "assignment must not unload the partition")
 			require.NoError(t, queue.tqCtx.Err())
-			require.Equal(t, !tc.empty && tc.err == nil, queue.ExclusiveWorkerAssigned())
+			require.Equal(t, assigned, queue.ExclusiveWorkerAssigned())
 			clock.Advance(30 * time.Second)
 			require.False(t, idle, "the acquisition poll must refresh the sticky queue's idle timer")
 			clock.Advance(30 * time.Second)
