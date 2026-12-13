@@ -131,32 +131,40 @@ headerLoop:
 		if !strings.HasPrefix(lowerK, TemporalUserHeaderPrefix) {
 			continue
 		}
-		key := lowerK[len(TemporalUserHeaderPrefix):]
-		if !httpguts.ValidHeaderFieldName(key) {
-			return nil, fmt.Errorf("invalid encoded user header key %q", k)
-		}
-		for _, prefix := range excludePrefixes {
-			if strings.HasPrefix(key, prefix) {
-				return nil, fmt.Errorf("encoded user header %q uses a reserved key", k)
-			}
-		}
-		if len(v) != 1 {
-			return nil, fmt.Errorf("encoded user header %q must have exactly one value", k)
+		key, value, err := decodeEncodedUserHeader(k, v, excludePrefixes)
+		if err != nil {
+			return nil, err
 		}
 		if _, exists := seenEncoded[key]; exists {
 			return nil, fmt.Errorf("duplicate encoded user header %q", key)
 		}
 		seenEncoded[key] = struct{}{}
-		value, err := base64.RawURLEncoding.DecodeString(v[0])
-		if err != nil {
-			return nil, fmt.Errorf("invalid encoded user header value for %q: %w", key, err)
-		}
-		if !utf8.Valid(value) || !httpguts.ValidHeaderFieldValue(string(value)) {
-			return nil, fmt.Errorf("invalid encoded user header value for %q", key)
-		}
-		header[key] = string(value)
+		header[key] = value
 	}
 	return header, nil
+}
+
+func decodeEncodedUserHeader(httpKey string, values []string, excludePrefixes []string) (string, string, error) {
+	key := strings.ToLower(httpKey)[len(TemporalUserHeaderPrefix):]
+	if !httpguts.ValidHeaderFieldName(key) {
+		return "", "", fmt.Errorf("invalid encoded user header key %q", httpKey)
+	}
+	for _, prefix := range excludePrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return "", "", fmt.Errorf("encoded user header %q uses a reserved key", httpKey)
+		}
+	}
+	if len(values) != 1 {
+		return "", "", fmt.Errorf("encoded user header %q must have exactly one value", httpKey)
+	}
+	value, err := base64.RawURLEncoding.DecodeString(values[0])
+	if err != nil {
+		return "", "", fmt.Errorf("invalid encoded user header value for %q: %w", key, err)
+	}
+	if !utf8.Valid(value) || !httpguts.ValidHeaderFieldValue(string(value)) {
+		return "", "", fmt.Errorf("invalid encoded user header value for %q", key)
+	}
+	return key, string(value), nil
 }
 
 func addNexusHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) http.Header {
