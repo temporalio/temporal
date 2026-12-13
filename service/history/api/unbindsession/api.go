@@ -44,10 +44,9 @@ func Invoke(
 	return &historyservice.UnbindSessionResponse{}, nil
 }
 
-// UnbindFromDeadWorker unbinds a workflow once Matching reports its bound worker unavailable: a multi-session worker
-// that is dead, or a single-session worker that acquired another workflow. It unbinds rather than waiting for another
-// worker to start the task, so the workflow shows as unbound right away. Callers run it in-process, as a query clears a
-// dead sticky queue. A completed workflow has nothing to unbind.
+// UnbindFromDeadWorker unbinds a workflow from its multi-session worker once Matching reports that worker dead, rather
+// than waiting for another worker to start the task, so the workflow shows as unbound right away. Callers run it
+// in-process, as a query clears a dead sticky queue. A completed workflow has nothing to unbind.
 func UnbindFromDeadWorker(
 	ctx context.Context,
 	request *historyservice.UnbindSessionRequest,
@@ -68,10 +67,11 @@ func unbindSession(mutableState historyi.MutableState, workerQueue string) (*api
 	if mutableState.SessionWorkerQueue() != workerQueue {
 		return &api.UpdateWorkflowAction{Noop: true}, nil
 	}
-	if mutableState.HasExclusiveBinding() && !mutableState.CanClearExclusiveBinding() {
+	if mutableState.HasExclusiveBinding() {
+		// Only a multi-session worker's queue is drained; a single-session binding is never released.
 		return nil, serviceerror.NewFailedPrecondition("workflow is bound to a single-session worker and cannot be unbound from it")
 	}
-	unbound, err := mutableState.UpdateWorkerBinding(nil, "")
+	unbound, err := mutableState.UpdateNonExclusiveWorkerBinding(nil, "")
 	if err != nil {
 		return nil, err
 	}

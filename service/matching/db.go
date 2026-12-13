@@ -112,34 +112,27 @@ func newTaskQueueDB(
 	}
 }
 
-// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker is assigned to, or "" if none.
-func (db *taskQueueDB) ExclusiveWorkerWorkflowID() string {
+func (db *taskQueueDB) ExclusiveWorkerAssigned() bool {
 	db.Lock()
 	defer db.Unlock()
-	return db.exclusiveWorkerAssignment.GetWorkflowId()
+	return db.exclusiveWorkerAssignment != nil
 }
 
-func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context, workflowID string) error {
+func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
 	db.Lock()
 	defer db.Unlock()
 	if db.exclusiveWorkerAssignment != nil {
-		// An acquisition and a task added for a lost assignment can race to assign the queue: the first one wins.
-		if db.exclusiveWorkerAssignment.GetWorkflowId() == workflowID {
-			return nil
-		}
-		return serviceerror.NewFailedPrecondition("task queue is already assigned to another workflow")
+		// Unexpected: an acquisition only starts on an unassigned queue. This should only happen when a previous
+		// single-session acquisition did not reach persistence and a new acquisition followed it.
+		softassert.Fail(db.logger, "exclusive worker assignment requested for an already assigned task queue")
+		return serviceerror.NewInternal("task queue is already assigned to an exclusive worker: a previous single-session acquisition may not have been persisted")
 	}
-	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: workflowID}
+	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
 	db.lastChange = time.Now()
 	// TODO (Shivam): Protect against a delayed scanner deleting this record using a pre-assignment
 	// snapshot with the same RangeID. Keep the range unchanged here so the writer retains its ID block.
 	// Not super urgent to fix since the probability of this happening is quite low.
-	if err := db.updateTaskQueueLocked(ctx, false); err != nil {
-		// The worker may only be handed a workflow that is persisted as its assignment.
-		db.exclusiveWorkerAssignment = nil
-		return err
-	}
-	return nil
+	return db.updateTaskQueueLocked(ctx, false)
 }
 
 // RangeID returns the current persistence view of rangeID

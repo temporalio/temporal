@@ -2328,7 +2328,6 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_SingleSession() {
 			queue := pm.defaultQueue().(*MockphysicalTaskQueueManager)
 			queue.EXPECT().QueueKey().Return(UnversionedQueueKey(pm.partition)).AnyTimes()
 			queue.EXPECT().HasPollerAfter(gomock.Any()).Return(true).AnyTimes()
-			queue.EXPECT().ExclusiveWorkerWorkflowID().Return(tv.WorkflowID()).AnyTimes()
 			outcome := syncMatchNoPoller
 			hookOutcome := hooks.SyncMatchOutcomeNotMatched
 			if tc.syncMatch {

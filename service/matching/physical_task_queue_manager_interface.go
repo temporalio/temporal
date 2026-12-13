@@ -64,10 +64,8 @@ type (
 		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
 		// whether it emptied.
 		DrainSessionWorkerQueueAsync(onDone func(drained bool))
-		// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker is assigned to, or "" if none.
-		ExclusiveWorkerWorkflowID() string
-		// AssignExclusiveWorker records the workflow this queue's single-session worker is assigned to.
-		AssignExclusiveWorker(workflowID string) error
+		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.
