@@ -47,6 +47,7 @@ func newTestMutableContext(now time.Time) *chasm.MockMutableContext {
 
 type testHandlerContext struct {
 	ctx        context.Context
+	engine     *chasmtest.Engine
 	handler    *Handler
 	key        batchKey
 	timeSource *clock.EventTimeSource
@@ -62,6 +63,7 @@ func newTestHandlerContext(t *testing.T) *testHandlerContext {
 	engine := chasmtest.NewEngine(t, registry, chasmtest.WithTimeSource(timeSource))
 	return &testHandlerContext{
 		ctx:        chasm.NewEngineContext(context.Background(), engine),
+		engine:     engine,
 		handler:    NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection()),
 		key:        batchKey{namespaceID: "namespace", key: "limiter"},
 		timeSource: timeSource,
@@ -356,6 +358,96 @@ func TestHandlerWaitRetriesWithCurrentGeneration(t *testing.T) {
 	require.Zero(t, req.WakePriority)
 	require.Zero(t, req.RequestedWakeTokens)
 	require.Empty(t, tc.handler.waiterShardFor(tc.key).waiters)
+}
+
+func TestHandlerWaitPreviewsConfigUntilReserve(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestHandlerContext(t)
+		tc.start(t, 0)
+		ref := chasm.NewComponentRef[*Component](chasm.ExecutionKey{
+			NamespaceID: tc.key.namespaceID, BusinessID: tc.key.key,
+		})
+		backend, err := tc.engine.BackendForRef(ref)
+		require.NoError(t, err)
+		startTransition := backend.CurrentVersionedTransition().GetTransitionCount()
+
+		req := &fcpb.ConcurrencyServiceWaitRequest{
+			NamespaceId:         tc.key.namespaceID,
+			Key:                 tc.key.key,
+			ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 1},
+			ConfigUpdateVersion: 2,
+		}
+		res, err := tc.handler.Wait(tc.ctx, req)
+		require.NoError(t, err)
+		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceWaitResponse{WakeTokens: 1}, res)
+
+		configVersion := func() int64 {
+			version, err := chasm.ReadComponent(tc.ctx, ref, func(c *Component, _ chasm.Context, _ struct{}) (int64, error) {
+				return c.GetConfigVersion(), nil
+			}, struct{}{})
+			require.NoError(t, err)
+			return version
+		}
+		require.EqualValues(t, 1, configVersion())
+		require.Equal(t, startTransition, backend.CurrentVersionedTransition().GetTransitionCount())
+
+		result := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:        []string{"slot"},
+			ConfigUpdate:        req.GetConfigUpdate(),
+			ConfigUpdateVersion: req.GetConfigUpdateVersion(),
+		})[0]
+		require.NoError(t, result.err)
+		require.Equal(t, []bool{true}, result.res.GetReserveSuccess())
+		require.EqualValues(t, 2, configVersion())
+		require.Equal(t, startTransition, backend.CurrentVersionedTransition().GetTransitionCount())
+
+		result = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"slot"}})[0]
+		require.NoError(t, result.err)
+		require.Equal(t, []bool{true}, result.res.GetCommitSuccess())
+		require.EqualValues(t, 2, configVersion())
+		require.Equal(t, startTransition+1, backend.CurrentVersionedTransition().GetTransitionCount())
+	})
+}
+
+func TestHandlerWaitPreviewsConfigDecrease(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestHandlerContext(t)
+		tc.start(t, 1)
+		req := &fcpb.ConcurrencyServiceWaitRequest{
+			NamespaceId:         tc.key.namespaceID,
+			Key:                 tc.key.key,
+			ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 0},
+			ConfigUpdateVersion: 2,
+		}
+
+		start := time.Now()
+		res, err := tc.handler.Wait(tc.ctx, req)
+		require.NoError(t, err)
+		require.Zero(t, res.GetWakeTokens())
+		require.Equal(t, tc.handler.longPollOpts().Timeout, time.Since(start))
+
+		req.ConfigUpdate = &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 1}
+		req.ConfigUpdateVersion = 1
+		res, err = tc.handler.Wait(tc.ctx, req)
+		require.NoError(t, err)
+		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceWaitResponse{WakeTokens: 1}, res)
+	})
+}
+
+func TestHandlerWaitReportsRewoundGeneration(t *testing.T) {
+	t.Parallel()
+	tc := newTestHandlerContext(t)
+	tc.start(t, 1)
+
+	res, err := tc.handler.Wait(tc.ctx, &fcpb.ConcurrencyServiceWaitRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         tc.key.key,
+		Generation:  1,
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceWaitResponse{}, res)
 }
 
 func TestHandlerWaitLongPollTimeoutReturnsRequestGeneration(t *testing.T) {

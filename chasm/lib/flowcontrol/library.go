@@ -4,6 +4,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/namespace"
 	"google.golang.org/grpc"
 )
 
@@ -34,6 +35,10 @@ func (l *library) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*concurrency.Component](
 			"concurrency_limiter",
+			// A speculative config increase can start a staged wake before any caller commits.
+			chasm.WithSpeculativeOptions(func(*namespace.Namespace) chasm.SpeculativeOptions {
+				return chasm.SpeculativeOptions{EnableTasks: true}
+			}),
 			// chasm.WithBusinessIDAlias("ConcurrencyLimiterId"), // TODO(fc): enable visibility?
 		),
 	}

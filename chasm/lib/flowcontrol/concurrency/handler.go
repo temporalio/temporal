@@ -2,6 +2,7 @@ package concurrency
 
 import (
 	"context"
+	"errors"
 	"hash/maphash"
 	"sync"
 	"time"
@@ -41,6 +42,13 @@ type batchRes struct {
 	res *fcpb.ConcurrencyServiceBatchResponse
 	err error
 }
+
+// advisoryWaitResponse returns a snapshot from PollComponent without satisfying its monotonic predicate.
+type advisoryWaitResponse struct {
+	response *fcpb.ConcurrencyServiceWaitResponse
+}
+
+func (*advisoryWaitResponse) Error() string { return "return advisory wait response" }
 
 type waiterEntry struct {
 	// Waiter priority
@@ -127,7 +135,7 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 	}
 
 	prevStoredAvailable := c.availableSlots()
-	prevEffectiveAvailable := c.effectiveAvailableSlots(now)
+	prevEffectiveAvailable := c.effectiveAvailableSlots(now, c.Config.GetConcurrentTasks())
 
 	// expire old reservations
 	c.expire(now)
@@ -215,13 +223,13 @@ func (h *Handler) applyBatch(
 		// only Reserve needs UpdateWithStart, other calls can assume it exists
 		needStart = needStart || len(it.req.GetReserveSlots()) > 0
 
-		// Commit and Release must be durable, Reserve and cancel may be speculative
+		// Commit and Release must be durable. Config changes can piggyback on a durable update.
 		canSpeculate = canSpeculate && len(it.req.GetCommitSlots()) == 0 && len(it.req.GetReleaseSlots()) == 0
 	}
 
 	opts := make([]chasm.TransitionOption, 0, 2)
 	if canSpeculate {
-		opts = append(opts, chasm.WithSpeculative()) // note: not implemented yet
+		opts = append(opts, chasm.WithSpeculative())
 	}
 
 	creq := chasmReq{
@@ -328,7 +336,7 @@ func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequ
 	h.registerWaiter(k, req.WakePriority, req.RequestedWakeTokens)
 	defer h.unregisterWaiter(k, req.WakePriority, req.RequestedWakeTokens)
 
-	// loop to do internal retries with increased generation
+	// Retry after observing a newer generation.
 	for {
 		// CHASM requires that PollComponent be monotonic: if it returns true at some state,
 		// then it should return true at future states. Our predicate is "is state.wake_up_to
@@ -344,11 +352,28 @@ func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequ
 				BusinessID:  req.Key,
 			}),
 			func(c *Component, cctx chasm.Context, req *fcpb.ConcurrencyServiceWaitRequest) (*fcpb.ConcurrencyServiceWaitResponse, bool, error) {
-				generation, tokens, ready := c.poll(cctx.Now(c), req.Generation, req.WakePriority, req.RequestedWakeTokens)
+				if req.GetGeneration() > c.GetGeneration() {
+					// Eviction can roll back a speculative generation. Tell matching to poll
+					// with the current generation.
+					res := &fcpb.ConcurrencyServiceWaitResponse{Generation: c.GetGeneration()}
+					return nil, false, &advisoryWaitResponse{response: res}
+				}
+				var configUpdate *taskqueuepb.ConcurrencyLimit
+				if c.hasNewConfig(req.GetConfigUpdate(), req.GetConfigUpdateVersion()) {
+					// TODO(fc): Make config decreases immediately durable.
+					configUpdate = req.GetConfigUpdate()
+				}
+				generation, tokens, ready := c.poll(cctx.Now(c), req.GetGeneration(), req.GetWakePriority(), req.GetRequestedWakeTokens(), configUpdate)
 				if !ready {
 					return nil, false, nil
 				}
-				return &fcpb.ConcurrencyServiceWaitResponse{Generation: generation, WakeTokens: tokens}, true, nil
+				res := &fcpb.ConcurrencyServiceWaitResponse{Generation: generation, WakeTokens: tokens}
+				if configUpdate != nil && tokens > 0 {
+					// Another request can apply the config and take the slots before a
+					// waiting poll re-evaluates. This wake is advisory.
+					return nil, false, &advisoryWaitResponse{response: res}
+				}
+				return res, true, nil
 			},
 			req,
 		)
@@ -357,6 +382,9 @@ func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequ
 			err = context.DeadlineExceeded
 		}
 		if err != nil {
+			if advisory, ok := errors.AsType[*advisoryWaitResponse](err); ok {
+				return advisory.response, nil
+			}
 			if common.IsContextDeadlineExceededErr(err) {
 				// timed out without becoming ready
 				return &fcpb.ConcurrencyServiceWaitResponse{Generation: req.Generation}, nil

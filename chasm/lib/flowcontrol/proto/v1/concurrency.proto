@@ -106,6 +106,10 @@ message ConcurrencyServiceWaitRequest {
   // How many queues are known to be waiting for this limiter. The server may take this into
   // account when staging wakes. If this is missing, 1 is assumed.
   int32 requested_wake_tokens = 5;
+  // Latest limiter config known to the caller, if any.
+  temporal.api.taskqueue.v1.ConcurrencyLimit config_update = 6;
+  // Version of config_update. The server only applies newer versions.
+  int64 config_update_version = 7;
 }
 
 message ConcurrencyServiceWaitResponse {

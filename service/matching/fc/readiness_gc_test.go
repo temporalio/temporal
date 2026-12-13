@@ -103,7 +103,7 @@ func TestCanceledWaitRetainsPinUntilExit(t *testing.T) {
 	lim := r.getConcurrencyLimiter(ns, "key")
 	lim.tokens = 0
 	cb := &testCallback{}
-	_, err := lim.check(cb, 0)
+	_, err := lim.check(cb, 0, nil, 0)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	lim.unpin()
 	<-started

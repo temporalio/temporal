@@ -84,7 +84,7 @@ func TestPoll_OldGeneration(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 1, 200, 1)
+	generation, tokens, ready := limiter.poll(time.Now(), 1, 200, 1, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Zero(t, tokens)
@@ -99,7 +99,7 @@ func TestPoll_FutureGeneration(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 3, 200, 1)
+	generation, tokens, ready := limiter.poll(time.Now(), 3, 200, 1, nil)
 
 	require.Zero(t, generation)
 	require.Zero(t, tokens)
@@ -115,7 +115,7 @@ func TestPoll_WakeAllReturnsAvailableCapacity(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 3)
+	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 3, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Equal(t, int32(2), tokens)
@@ -130,7 +130,7 @@ func TestPoll_WakeTokensCappedByRequest(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1)
+	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Equal(t, int32(1), tokens)
@@ -145,7 +145,7 @@ func TestPoll_WaitsUntilWakeStateAdvances(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1)
+	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1, nil)
 
 	require.Zero(t, generation)
 	require.Zero(t, tokens)
@@ -162,7 +162,7 @@ func TestPoll_ExpiredReservationWakesWithoutTransition(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(now, 2, 200, 1)
+	generation, tokens, ready := limiter.poll(now, 2, 200, 1, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Equal(t, int32(1), tokens)
@@ -179,7 +179,7 @@ func TestPoll_UnexpiredReservationKeepsWaiterBlocked(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(now, 2, 200, 1)
+	generation, tokens, ready := limiter.poll(now, 2, 200, 1, nil)
 
 	require.Zero(t, generation)
 	require.Zero(t, tokens)
@@ -195,7 +195,7 @@ func TestPoll_WokenGenerationStaysReadyAfterCapacityConsumed(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1)
+	generation, tokens, ready := limiter.poll(time.Now(), 2, 200, 1, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Zero(t, tokens)
@@ -264,7 +264,7 @@ func TestPoll_SelectedWaiter(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(now, 2, 50, 3)
+	generation, tokens, ready := limiter.poll(now, 2, 50, 3, nil)
 
 	require.Equal(t, int64(2), generation)
 	require.Equal(t, int32(2), tokens)
@@ -280,7 +280,7 @@ func TestPoll_UnselectedWaiter(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(now, 2, 200, 1)
+	generation, tokens, ready := limiter.poll(now, 2, 200, 1, nil)
 
 	require.Zero(t, generation)
 	require.Zero(t, tokens)
@@ -297,7 +297,7 @@ func TestPoll_ExpirationDoesNotBypassStagingWithStoredCapacity(t *testing.T) {
 	}}
 	before := common.CloneProto(limiter.ConcurrencyState)
 
-	generation, tokens, ready := limiter.poll(now, 2, 200, 2)
+	generation, tokens, ready := limiter.poll(now, 2, 200, 2, nil)
 
 	require.Zero(t, generation)
 	require.Zero(t, tokens)

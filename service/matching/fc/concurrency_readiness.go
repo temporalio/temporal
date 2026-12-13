@@ -32,10 +32,14 @@ type concurrencyState struct {
 	// a token in check, we record the sequence number, so that in cancelCheck, we can avoid
 	// returning a token if tokens has been superseded since check.
 	tokensSeq int64
+	// The newest config seen in Check also needs to reach the service when no task can Reserve.
+	configUpdate        *taskqueuepb.ConcurrencyLimit
+	configUpdateVersion int64
 	// invariant: {len(waiters) > 0} == {Wait goroutine is running} == {goroCancel != nil}
 	// (for now, until we add suspension)
-	goroCancel         context.CancelFunc
-	waiterWakePriority wakePriority // wake priority in use by current call
+	goroCancel          context.CancelFunc
+	waiterWakePriority  wakePriority // wake priority in use by current call
+	waiterConfigVersion int64        // config version in use by current call
 	// The slots hint is the latest limiter state reported by the concurrency service, either
 	// directly or passed on by another partition. Unlike tokens, it doesn't include Wait
 	// responses, which are wake signals for this node only, or tokens taken locally since. This
@@ -76,8 +80,17 @@ func (rs *readinessShard) getConcurrencyLimiter(nsID namespace.ID, key string) *
 
 // check takes a check token if available. It returns the sequence of the token taken, to be
 // passed to cancelCheck.
-func (cs *concurrencyState) check(cb ReadinessCallback, pri wakePriority) (tokensSeq int64, err error) {
+func (cs *concurrencyState) check(
+	cb ReadinessCallback,
+	pri wakePriority,
+	configUpdate *taskqueuepb.ConcurrencyLimit,
+	configUpdateVersion int64,
+) (tokensSeq int64, err error) {
 	err = cs.rs.update(cs, notifyAsync, func() error {
+		if configUpdate != nil && configUpdateVersion > cs.configUpdateVersion {
+			cs.configUpdate = configUpdate
+			cs.configUpdateVersion = configUpdateVersion
+		}
 		if cs.tokens == 0 {
 			cs.rs.addEdgeLocked(cs, cb, pri)
 			return ErrConcurrencyBlocked
@@ -193,9 +206,17 @@ func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyM
 
 // reportWaitResponse updates cached state from a Wait response. Wake tokens are a signal to
 // this node only, so they don't update the slots hint that we pass on to other partitions.
-func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, mode notifyMode) {
+func (cs *concurrencyState) reportWaitResponse(ctx context.Context, requestedGen, gen int64, wakeTokens int32, mode notifyMode) {
 	_ = cs.rs.update(cs, mode, func() error {
-		cs.updateTokensLocked(gen, wakeTokens)
+		if ctx.Err() == nil {
+			// History can lose a speculative generation on eviction. Only reset if
+			// this Wait was sent for the generation we're still tracking.
+			if gen < requestedGen && cs.generation == requestedGen && wakeTokens == 0 {
+				cs.generation = gen
+				cs.hasSlotsHint = false
+			}
+			cs.updateTokensLocked(gen, wakeTokens)
+		}
 		return nil
 	})
 }
@@ -234,8 +255,10 @@ func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
 
 	haveWaiters := len(rsu.waiters) > 0
 
-	// if we have an outstanding call but wake priority decreased, cancel it and start a new one
-	if cs.goroCancel != nil && haveWaiters && betterWakePriority(rsu.waiters[0].pri, cs.waiterWakePriority) {
+	// Restart an outstanding Wait if another waiter has higher priority or the config changed.
+	if cs.goroCancel != nil && haveWaiters &&
+		(betterWakePriority(rsu.waiters[0].pri, cs.waiterWakePriority) ||
+			cs.configUpdateVersion > cs.waiterConfigVersion) {
 		cs.goroCancel()
 		cs.goroCancel = nil
 	}
@@ -256,28 +279,33 @@ func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
 		"",
 	))
 	ctx, cs.goroCancel = context.WithCancel(ctx)
-	cs.waiterWakePriority = rsu.waiters[0].pri // set here so we have a not-stale value before callWait runs
+	// set these here so we have a not-stale value before callWait runs
+	cs.waiterWakePriority = rsu.waiters[0].pri
+	cs.waiterConfigVersion = cs.configUpdateVersion
 	// Wait result will be reported back through reportWaitResponse
 	cs.pins++
 	go cs.callWait(ctx)
 }
 
-func (cs *concurrencyState) makeWaitRequest() *fcpb.ConcurrencyServiceWaitRequest {
+func (cs *concurrencyState) makeWaitRequest(ctx context.Context) *fcpb.ConcurrencyServiceWaitRequest {
 	cs.rs.lock.Lock()
 	defer cs.rs.lock.Unlock()
 
 	waiters := cs.rs.fwd[cs]
-	if len(waiters) == 0 {
+	if len(waiters) == 0 || ctx.Err() != nil {
 		return nil
 	}
 
 	cs.waiterWakePriority = waiters[0].pri
+	cs.waiterConfigVersion = cs.configUpdateVersion
 	return &fcpb.ConcurrencyServiceWaitRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
 		Generation:          cs.generation,
 		WakePriority:        int64(cs.waiterWakePriority),
 		RequestedWakeTokens: int32(len(waiters)),
+		ConfigUpdate:        cs.configUpdate,
+		ConfigUpdateVersion: cs.waiterConfigVersion,
 	}
 }
 
@@ -290,7 +318,7 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 	retrier := backoff.NewRetrier(policy, clock.NewRealTimeSource())
 
 	for ctx.Err() == nil {
-		req := cs.makeWaitRequest()
+		req := cs.makeWaitRequest(ctx)
 		if req == nil {
 			// maybe race with canceling context
 			_ = util.InterruptibleSleep(ctx, retrier.NextBackOff(nil))
@@ -311,7 +339,7 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 		}
 		retrier.Reset()
 
-		cs.reportWaitResponse(res.Generation, res.WakeTokens, notifySync)
+		cs.reportWaitResponse(ctx, req.GetGeneration(), res.GetGeneration(), res.GetWakeTokens(), notifySync)
 		// note: If we have satisfied all our waiters, then ctx
 		// will be canceled before we continue this loop.
 	}

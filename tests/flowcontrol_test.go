@@ -97,7 +97,7 @@ func (s *flowControlTestSuite) TestActivityTaskConcurrencyLimit() {
 	)
 	tv := testvars.New(s.T())
 	taskQueue := tv.TaskQueue().GetName()
-	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, flowControlConcurrencyLimit)
 	s.scheduleWorkflowActivities(env, tv, flowControlTaskCount, time.Minute, nil)
 
 	tracker := newConcurrencyTracker(flowControlTaskCount)
@@ -112,13 +112,43 @@ func (s *flowControlTestSuite) TestActivityTaskConcurrencyLimit() {
 	s.waitAndVerifyConcurrency(tracker)
 }
 
+func (s *flowControlTestSuite) TestActivityConcurrencyLimitIncreaseWakesBlockedDispatch() {
+	env := s.newFlowControlEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+	)
+	tv := testvars.New(s.T())
+	taskQueue := tv.TaskQueue().GetName()
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, 1)
+	s.scheduleWorkflowActivities(env, tv, 2, time.Minute, nil)
+
+	pollActivity := func() *workflowservice.PollActivityTaskQueueResponse {
+		ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
+		defer cancel()
+		task, err := env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: tv.TaskQueue(),
+			Identity:  tv.WorkerIdentity(),
+		})
+		s.NoError(err)
+		s.NotEmpty(task.GetTaskToken())
+		return task
+	}
+
+	first := pollActivity()
+	// The first task keeps the only slot until the new limit takes effect.
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, 2)
+	second := pollActivity()
+	s.NotEqual(first.GetActivityId(), second.GetActivityId())
+}
+
 func (s *flowControlTestSuite) TestActivityTimeoutReleasesSlots() {
 	const activityCount = int(flowControlConcurrencyLimit * 2)
 
 	env := s.newFlowControlEnv()
 	tv := testvars.New(s.T())
 	taskQueue := tv.TaskQueue().GetName()
-	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, flowControlConcurrencyLimit)
 	s.scheduleWorkflowActivities(env, tv, activityCount, time.Second, nil)
 
 	activitiesStarted := atomic.Int32{}
@@ -145,7 +175,7 @@ func (s *flowControlTestSuite) TestActivityRetriesReleaseAttemptSlots() {
 	)
 	tv := testvars.New(s.T())
 	taskQueue := tv.TaskQueue().GetName()
-	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, flowControlConcurrencyLimit)
 	s.scheduleWorkflowActivities(env, tv, flowControlTaskCount, time.Minute, s.retryPolicy())
 
 	tracker := newConcurrencyTracker(flowControlTaskCount)
@@ -168,7 +198,7 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningActivitySlots() {
 	env := s.newFlowControlEnv()
 	tv := testvars.New(s.T())
 	taskQueue := tv.TaskQueue().GetName()
-	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	s.setConcurrencyLimit(env, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, flowControlConcurrencyLimit)
 
 	activityType := tv.ActivityType().GetName()
 	activitiesStarted := atomic.Int32{}
@@ -286,13 +316,14 @@ func (s *flowControlTestSuite) setConcurrencyLimit(
 	env *testcore.TestEnv,
 	taskQueue string,
 	taskQueueType enumspb.TaskQueueType,
+	limit int32,
 ) {
 	_, err := env.FrontendClient().UpdateTaskQueueConfig(s.Context(), &workflowservice.UpdateTaskQueueConfigRequest{
 		Namespace:     env.Namespace().String(),
 		TaskQueue:     taskQueue,
 		TaskQueueType: taskQueueType,
 		UpdateQueueConcurrencyLimit: &workflowservice.UpdateTaskQueueConfigRequest_ConcurrencyLimitUpdate{
-			ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: flowControlConcurrencyLimit},
+			ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: limit},
 			Reason:           "functional test",
 		},
 	})

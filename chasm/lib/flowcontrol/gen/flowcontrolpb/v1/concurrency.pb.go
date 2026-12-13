@@ -338,6 +338,10 @@ type ConcurrencyServiceWaitRequest struct {
 	// How many queues are known to be waiting for this limiter. The server may take this into
 	// account when staging wakes. If this is missing, 1 is assumed.
 	RequestedWakeTokens int32 `protobuf:"varint,5,opt,name=requested_wake_tokens,json=requestedWakeTokens,proto3" json:"requested_wake_tokens,omitempty"`
+	// Latest limiter config known to the caller, if any.
+	ConfigUpdate *v1.ConcurrencyLimit `protobuf:"bytes,6,opt,name=config_update,json=configUpdate,proto3" json:"config_update,omitempty"`
+	// Version of config_update. The server only applies newer versions.
+	ConfigUpdateVersion int64 `protobuf:"varint,7,opt,name=config_update_version,json=configUpdateVersion,proto3" json:"config_update_version,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -403,6 +407,20 @@ func (x *ConcurrencyServiceWaitRequest) GetWakePriority() int64 {
 func (x *ConcurrencyServiceWaitRequest) GetRequestedWakeTokens() int32 {
 	if x != nil {
 		return x.RequestedWakeTokens
+	}
+	return 0
+}
+
+func (x *ConcurrencyServiceWaitRequest) GetConfigUpdate() *v1.ConcurrencyLimit {
+	if x != nil {
+		return x.ConfigUpdate
+	}
+	return nil
+}
+
+func (x *ConcurrencyServiceWaitRequest) GetConfigUpdateVersion() int64 {
+	if x != nil {
+		return x.ConfigUpdateVersion
 	}
 	return 0
 }
@@ -564,7 +582,7 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"generation\x120\n" +
 	"\x14available_slots_hint\x18\x02 \x01(\x05R\x12availableSlotsHint\x12'\n" +
 	"\x0freserve_success\x18\x03 \x03(\bR\x0ereserveSuccess\x12%\n" +
-	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\"\xcd\x01\n" +
+	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\"\xd3\x02\n" +
 	"\x1dConcurrencyServiceWaitRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x1e\n" +
@@ -572,7 +590,9 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"generation\x18\x03 \x01(\x03R\n" +
 	"generation\x12#\n" +
 	"\rwake_priority\x18\x04 \x01(\x03R\fwakePriority\x122\n" +
-	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\"a\n" +
+	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\x12P\n" +
+	"\rconfig_update\x18\x06 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\fconfigUpdate\x122\n" +
+	"\x15config_update_version\x18\a \x01(\x03R\x13configUpdateVersion\"a\n" +
 	"\x1eConcurrencyServiceWaitResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
@@ -610,16 +630,17 @@ var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_depIdx
 	6, // 0: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
 	5, // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.slots:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
 	6, // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.config_update:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
-	7, // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
-	1, // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
-	3, // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
-	2, // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
-	4, // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
-	6, // [6:8] is the sub-list for method output_type
-	4, // [4:6] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	6, // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest.config_update:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
+	7, // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
+	1, // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
+	3, // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
+	2, // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
+	4, // 8: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
+	7, // [7:9] is the sub-list for method output_type
+	5, // [5:7] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_init() }
