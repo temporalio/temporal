@@ -104,7 +104,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.validator,
 		s.logger,
 		s.metricsHandler,
-		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness),
+		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false)),
 		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
 		func() bool { return true },
@@ -985,7 +985,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(childPartition, &mockUserDataManager{}, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
+			newFCManager(childPartition, &mockUserDataManager{}, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil },
 		)
 		tm.Start()
@@ -1058,7 +1058,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(child, &mockUserDataManager{}, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
+			newFCManager(child, &mockUserDataManager{}, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)

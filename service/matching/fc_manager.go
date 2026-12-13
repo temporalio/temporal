@@ -37,13 +37,15 @@ func newFCManager(
 	userDataManager userDataManager,
 	rateLimitManager *rateLimitManager,
 	readiness *fc.Readiness,
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn,
 ) *fcManager {
 	m := &fcManager{
-		partition:        partition,
-		userDataManager:  userDataManager,
-		rateLimitManager: rateLimitManager,
-		readiness:        readiness,
-		nsID:             namespace.ID(partition.NamespaceId()),
+		partition:                partition,
+		userDataManager:          userDataManager,
+		rateLimitManager:         rateLimitManager,
+		readiness:                readiness,
+		concurrencyLimitsEnabled: concurrencyLimitsEnabled,
+		nsID:                     namespace.ID(partition.NamespaceId()),
 	}
 	m.wholeQueueConcurrencyKey = m.wholeQueueConcurrencyLimiterKey()
 	m.localKey = m.localLimiterKey()
@@ -127,7 +129,7 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	if tqType == enumspb.TASK_QUEUE_TYPE_ACTIVITY &&
 		// TODO(fc): relax this check for GetComponentRef when we support SAA
 		task.event != nil && len(task.event.GetData().GetComponentRef()) == 0 &&
-		m.concurrencyLimitsEnabled != nil && m.concurrencyLimitsEnabled() {
+		m.concurrencyLimitsEnabled() {
 		userData, _, err := m.userDataManager.GetUserData()
 		if err != nil {
 			return nil, err
