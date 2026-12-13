@@ -295,7 +295,7 @@ func TestNexusCallbackHeaderPolicy(t *testing.T) {
 			}
 			require.Len(t, recordings, 1)
 			require.Equal(t, int64(1), recordings[0].Value)
-			require.Equal(t, "ns", recordings[0].Tags["namespace"])
+			require.NotContains(t, recordings[0].Tags, "namespace")
 			require.Equal(t, fmt.Sprint(tc.reject), recordings[0].Tags["rejected"])
 			require.Equal(t, tc.wantPath, recordings[0].Tags["delivery_path"])
 		})

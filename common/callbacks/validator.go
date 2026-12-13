@@ -249,7 +249,6 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 			deliveryPath = "system"
 		}
 		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
-			metrics.NamespaceTag(namespaceName),
 			metrics.StringTag("delivery_path", deliveryPath),
 			metrics.StringTag("rejected", fmt.Sprint(rejected)),
 		)
