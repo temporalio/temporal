@@ -44,7 +44,7 @@ func (ct *concurrencyTx) getSlotID() string {
 
 func (ct *concurrencyTx) check(cb ReadinessCallback) error {
 	var err error
-	ct.checkSeq, err = ct.cs.check(cb, ct.pri)
+	ct.checkSeq, err = ct.cs.check(cb, ct.pri, ct.configUpdate, ct.configUpdateVersion)
 	return err
 }
 

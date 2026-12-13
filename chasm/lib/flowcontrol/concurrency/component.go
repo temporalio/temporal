@@ -55,7 +55,7 @@ func (c *Component) availableSlots() int32 {
 }
 
 // effectiveAvailableSlots is called from PollComponent and should not modify the state.
-func (c *Component) effectiveAvailableSlots(now time.Time) int32 {
+func (c *Component) effectiveAvailableSlots(now time.Time, limit int32) int32 {
 	// like c.expire(now) + c.availableSlots(), but without modifying state
 	nowSec := now.Unix()
 	usedSlots := int32(0)
@@ -64,7 +64,7 @@ func (c *Component) effectiveAvailableSlots(now time.Time) int32 {
 			usedSlots++
 		}
 	}
-	return max(0, c.Config.ConcurrentTasks-usedSlots)
+	return max(0, limit-usedSlots)
 }
 
 func (c *Component) incrementGeneration() {
@@ -75,8 +75,12 @@ func (c *Component) incrementGeneration() {
 	c.WakeStage = 0
 }
 
+func (c *Component) hasNewConfig(config *taskqueuepb.ConcurrencyLimit, version int64) bool {
+	return config != nil && version > c.ConfigVersion
+}
+
 func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version int64) {
-	if config != nil && version > c.ConfigVersion {
+	if c.hasNewConfig(config, version) {
 		c.Config = config
 		c.ConfigVersion = version
 	}
@@ -123,7 +127,7 @@ func (c *Component) release(slotID string) {
 }
 
 // poll is called from PollComponent and should not modify the state.
-func (c *Component) poll(now time.Time, reqGeneration int64, reqWakePriority int64, reqTokens int32) (int64, int32, bool) {
+func (c *Component) poll(now time.Time, reqGeneration int64, reqWakePriority int64, reqTokens int32, configUpdate *taskqueuepb.ConcurrencyLimit) (int64, int32, bool) {
 	if reqGeneration < c.Generation {
 		return c.Generation, 0, true // old generation, try again with current
 	} else if reqGeneration > c.Generation {
@@ -132,12 +136,20 @@ func (c *Component) poll(now time.Time, reqGeneration int64, reqWakePriority int
 
 	wake := c.WakeAll || reqWakePriority <= c.WakeUpTo
 	storedAvailable := c.availableSlots()
-	effectiveAvailable := min(c.effectiveAvailableSlots(now), reqTokens)
-	freedByExpiration := storedAvailable == 0 && effectiveAvailable > 0
+	limit := c.Config.GetConcurrentTasks()
+	if configUpdate != nil {
+		limit = configUpdate.GetConcurrentTasks()
+	}
+	effectiveAvailable := min(c.effectiveAvailableSlots(now, limit), reqTokens)
+	if configUpdate != nil && effectiveAvailable == 0 {
+		// The wake state may still reflect the old, higher limit.
+		return 0, 0, false
+	}
+	freedWithoutTransition := storedAvailable == 0 && effectiveAvailable > 0
 
-	if wake || freedByExpiration {
-		// If this waiter is woken, we can return. Also if slots were freed by expiration: we
-		// won't get a state transition to set WakeUpTo/WakeAll, so we just return here.
+	if wake || freedWithoutTransition {
+		// Expiration and config previews can make slots available without a state transition
+		// to set WakeUpTo/WakeAll.
 		return c.Generation, effectiveAvailable, true
 	}
 

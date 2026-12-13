@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -61,10 +62,10 @@ func TestConcurrencyWaitWakesHighestPriority(t *testing.T) {
 		highPriority := makeWakePriority(1, age)
 		lowPriority := makeWakePriority(2, age)
 
-		_, err := lim.check(high, highPriority)
+		_, err := lim.check(high, highPriority, nil, 0)
 		require.ErrorIs(t, err, ErrConcurrencyBlocked)
 		first := await.Rcv(t, calls)
-		_, err = lim.check(low, lowPriority)
+		_, err = lim.check(low, lowPriority, nil, 0)
 		require.ErrorIs(t, err, ErrConcurrencyBlocked)
 		// A long poll can time out with zero tokens. The next request should include both waiters.
 		await.Snd(t, first.reply, concurrencyWaitResult{resp: &fcpb.ConcurrencyServiceWaitResponse{Generation: 7}})
@@ -85,13 +86,37 @@ func TestConcurrencyWaitWakesHighestPriority(t *testing.T) {
 	})
 }
 
+func TestConcurrencyWaitRetriesAfterGenerationRewinds(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, lim, calls := newWaitingConcurrencyLimiter()
+		defer r.Stop()
+		defer lim.unpin()
+		lim.reportSlotsHint(7, 0, notifySync)
+		require.NotNil(t, lim.getSlotsHint())
+		ready := make(chan struct{}, 1)
+		_, err := lim.check(&testCallback{onReady: func() { ready <- struct{}{} }}, 1, nil, 0)
+		require.ErrorIs(t, err, ErrConcurrencyBlocked)
+
+		first := await.Rcv(t, calls)
+		require.EqualValues(t, 7, first.req.GetGeneration())
+		await.Snd(t, first.reply, concurrencyWaitResult{resp: &fcpb.ConcurrencyServiceWaitResponse{Generation: 6}})
+
+		retry := await.Rcv(t, calls)
+		require.EqualValues(t, 6, retry.req.GetGeneration())
+		require.Nil(t, lim.getSlotsHint())
+		await.Snd(t, retry.reply, concurrencyWaitResult{resp: &fcpb.ConcurrencyServiceWaitResponse{Generation: 6, WakeTokens: 1}})
+		await.Rcv(t, ready)
+	})
+}
+
 func TestConcurrencyWaitCancelsWhenLastCallbackIsRemoved(t *testing.T) {
 	t.Parallel()
 	r, lim, calls := newWaitingConcurrencyLimiter()
 	t.Cleanup(r.Stop)
 	defer lim.unpin()
 	cb := &testCallback{}
-	_, err := lim.check(cb, 1)
+	_, err := lim.check(cb, 1, nil, 0)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	call := await.Rcv(t, calls)
 
@@ -104,7 +129,7 @@ func TestConcurrencyWaitCancelsOnReadinessStop(t *testing.T) {
 	r, lim, calls := newWaitingConcurrencyLimiter()
 	t.Cleanup(r.Stop)
 	defer lim.unpin()
-	_, err := lim.check(&testCallback{}, 1)
+	_, err := lim.check(&testCallback{}, 1, nil, 0)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	call := await.Rcv(t, calls)
 
@@ -120,12 +145,12 @@ func TestConcurrencyWaitRestartsForHigherPriority(t *testing.T) {
 	age := time.Unix(100, 0)
 	highPriority := makeWakePriority(1, age)
 	lowPriority := makeWakePriority(2, age)
-	_, err := lim.check(&testCallback{}, lowPriority)
+	_, err := lim.check(&testCallback{}, lowPriority, nil, 0)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	first := await.Rcv(t, calls)
 	require.EqualValues(t, lowPriority, first.req.WakePriority)
 
-	_, err = lim.check(&testCallback{}, highPriority)
+	_, err = lim.check(&testCallback{}, highPriority, nil, 0)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	require.ErrorIs(t, first.ctx.Err(), context.Canceled)
 	replacement := await.Rcv(t, calls)
@@ -168,16 +193,39 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 	})
 }
 
+func TestConcurrencyWaitRestartsForNewConfig(t *testing.T) {
+	t.Parallel()
+	r, lim, calls := newWaitingConcurrencyLimiter()
+	t.Cleanup(r.Stop)
+	defer lim.unpin()
+
+	cb := &testCallback{}
+	task := newConcurrencyTestTask()
+	task.limiters[0].Config = &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 0}
+	task.limiters[0].ConfigVersion = 1
+	require.ErrorIs(t, r.NewTx(testNsID, task, cb).Check(), ErrConcurrencyBlocked)
+	first := await.Rcv(t, calls)
+	require.EqualValues(t, 1, first.req.GetConfigUpdateVersion())
+
+	task.limiters[0].Config = &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 1}
+	task.limiters[0].ConfigVersion = 2
+	require.ErrorIs(t, r.NewTx(testNsID, task, cb).Check(), ErrConcurrencyBlocked)
+	require.ErrorIs(t, first.ctx.Err(), context.Canceled)
+	replacement := await.Rcv(t, calls)
+	require.EqualValues(t, 2, replacement.req.GetConfigUpdateVersion())
+	require.EqualValues(t, 1, replacement.req.GetConfigUpdate().GetConcurrentTasks())
+}
+
 func TestConcurrencyWaitRetriesTransientError(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		r, lim, calls := newWaitingConcurrencyLimiter()
 		defer r.Stop()
 		defer lim.unpin()
-		_, err := lim.check(&testCallback{}, 1)
+		_, err := lim.check(&testCallback{}, 1, &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 3}, 9)
 		require.ErrorIs(t, err, ErrConcurrencyBlocked)
 		first := await.Rcv(t, calls)
-		await.Snd(t, first.reply, concurrencyWaitResult{err: serviceerror.NewUnavailable("try again")})
+		await.Snd(t, first.reply, concurrencyWaitResult{err: serviceerror.NewDeadlineExceeded("wait timed out")})
 		synctest.Wait()
 		select {
 		case <-calls:
@@ -187,5 +235,7 @@ func TestConcurrencyWaitRetriesTransientError(t *testing.T) {
 
 		retry := await.Rcv(t, calls)
 		protorequire.ProtoEqual(t, first.req, retry.req)
+		require.EqualValues(t, 9, retry.req.GetConfigUpdateVersion())
+		require.EqualValues(t, 3, retry.req.GetConfigUpdate().GetConcurrentTasks())
 	})
 }

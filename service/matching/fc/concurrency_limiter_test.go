@@ -264,7 +264,7 @@ func newConcurrencyTestTask() *testTask {
 func setTokens(r *Readiness, gen int64, tokens int32) {
 	cs := r.getConcurrencyLimiter(testNsID, testConKey)
 	defer cs.unpin()
-	cs.reportWaitResponse(gen, tokens, notifySync)
+	cs.reportWaitResponse(context.Background(), 0, gen, tokens, notifySync)
 }
 
 func getTokens(r *Readiness) int32 {
