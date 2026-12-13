@@ -7,8 +7,6 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	"go.temporal.io/server/common/cache"
-	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
@@ -20,7 +18,6 @@ type (
 		userDataManager userDataManager       // User data manager to fetch user data for task queue configurations.
 		config          *taskQueueConfig      // Dynamic configuration for task queues set by system.
 		taskQueueType   enumspb.TaskQueueType // Task queue type
-		timeSource      clock.TimeSource
 
 		// Sources of the effective RPS.
 		workerRPS                   *float64 // RPS set by worker at the time of polling, if available.
@@ -32,12 +29,12 @@ type (
 
 		// Derived from the above sources.
 		effectiveRPS    float64                 // Min of api/worker set RPS and system defaults. Always reflects the per-partition wise task queue RPS.
-		systemRPS       float64                 // Min of partition level dispatch rates times the number of read partitions.
 		rateLimitSource enumspb.RateLimitSource // Source of the rate limit, can be set via API, worker or system default.
 		// Derived from the `defaultTaskDispatchRPS`.
 		// Fairness tasks rate limiter.
-		wholeQueueLimit simplelimiter.Params
-		wholeQueueReady simplelimiter.Ready
+		// This is a pointer so that fcManager can store it in fc.Limiter.Config (an `any`) on
+		// every task without allocating. The Params immutable; replace the pointer instead.
+		wholeQueueLimit *simplelimiter.Params
 		// Rate limiter for individual fairness keys.
 		// Note that we currently have only one limit for all keys, which is scaled by the key's
 		// weight. If we do this, we can assume that all keys are either at or below their rate
@@ -46,15 +43,10 @@ type (
 		// limits. This isn't true in situations where weights have changed in between writing and
 		// reading. We'll handle that situation better in the future.
 		perKeyLimit     simplelimiter.Params
-		perKeyReady     cache.Cache
-		perKeyOverrides fairnessWeightOverrides // TODO(fairness): get this from config
+		perKeyOverrides fairnessWeightOverrides
 		cancels         []func()
 		// Set before Start. Called outside mu when effective limiter parameters change.
 		onRateLimitChanged func()
-
-		// Flow control tasks can retain this snapshot after the rate configuration changes.
-		// TODO(fc): Store only the immutable snapshot once PR X removes the legacy matcher callers.
-		wholeQueueLimitSnapshot *simplelimiter.Params
 	}
 )
 
@@ -77,8 +69,6 @@ func newRateLimitManager(
 		userDataManager: userDataManager,
 		config:          config,
 		taskQueueType:   taskQueueType,
-		perKeyReady:     cache.New(config.FairnessKeyRateLimitCacheSize(), nil),
-		timeSource:      clock.NewRealTimeSource(),
 	}
 }
 
@@ -135,7 +125,6 @@ func (r *rateLimitManager) setNumReadPartitions(val int) {
 // - Else if a worker-level RPS is configured, effectiveRPS = min(system default RPS, worker-configured RPS)
 // - Otherwise, fall back to the system default RPS from dynamic config.
 func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
-
 	var (
 		effectiveRPS    = math.Inf(1)
 		rateLimitSource enumspb.RateLimitSource
@@ -145,7 +134,6 @@ func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
 		r.adminNsRate,
 		r.adminTqRate,
 	)
-	r.systemRPS = systemRPS
 	fraction := r.config.RateLimitFraction()
 	switch {
 	case r.apiConfigRPS != nil:
@@ -156,11 +144,11 @@ func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
 		rateLimitSource = enumspb.RATE_LIMIT_SOURCE_WORKER
 	}
 
-	if effectiveRPS < r.systemRPS {
+	if effectiveRPS < systemRPS {
 		r.effectiveRPS = effectiveRPS
 		r.rateLimitSource = rateLimitSource
 	} else {
-		r.effectiveRPS = r.systemRPS
+		r.effectiveRPS = systemRPS
 		r.rateLimitSource = enumspb.RATE_LIMIT_SOURCE_SYSTEM
 	}
 }
@@ -208,14 +196,12 @@ func (r *rateLimitManager) GetEffectiveRPSAndSource() (float64, enumspb.RateLimi
 	return r.effectiveRPS * float64(r.numReadPartitions), r.rateLimitSource
 }
 
-// GetWholeQueueLimit returns an immutable snapshot of the current whole-queue limit.
+// GetWholeQueueLimit returns the current whole-queue limit. The returned value must not be
+// modified. It may be nil before Start.
 func (r *rateLimitManager) GetWholeQueueLimit() *simplelimiter.Params {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.wholeQueueLimitSnapshot == nil || *r.wholeQueueLimitSnapshot != r.wholeQueueLimit {
-		r.wholeQueueLimitSnapshot = new(r.wholeQueueLimit)
-	}
-	return r.wholeQueueLimitSnapshot
+	return r.wholeQueueLimit
 }
 
 func (r *rateLimitManager) GetPerKeyLimit(pri *commonpb.Priority) simplelimiter.Params {
@@ -276,12 +262,9 @@ func (r *rateLimitManager) trySetRPSFromUserDataLocked() {
 // UpdateSimpleRateLimit updates the overall queue rate limits for the simpleRateLimiter implementation
 func (r *rateLimitManager) updateSimpleRateLimitWithBurstLocked(burstDuration time.Duration) {
 	newRPS := r.effectiveRPS
-	r.wholeQueueLimit = simplelimiter.MakeParams(newRPS, burstDuration)
-
-	// Clip to handle the case where we have increased from a zero or very low limit and had
-	// ready times in the far future.
-	now := r.timeSource.Now().UnixNano()
-	r.wholeQueueReady = r.wholeQueueReady.Clip(r.wholeQueueLimit, now, maxTokens)
+	if p := simplelimiter.MakeParams(newRPS, burstDuration); r.wholeQueueLimit == nil || p != *r.wholeQueueLimit {
+		r.wholeQueueLimit = &p
+	}
 }
 
 // UpdatePerKeySimpleRateLimit updates the per-key rate limit for the simpleRateLimit implementation
@@ -298,116 +281,11 @@ func (r *rateLimitManager) updatePerKeySimpleRateLimitWithBurstLocked(burstDurat
 		return
 	}
 	r.perKeyLimit = slp
-
-	// Clip to handle the case where we have increased from a zero or very low limit and had
-	// ready times in the far future.
-	var updates map[string]simplelimiter.Ready
-	now := r.timeSource.Now().UnixNano()
-	it := r.perKeyReady.Iterator()
-	for it.HasNext() {
-		e := it.Next()
-		sl := e.Value().(simplelimiter.Ready) //nolint:revive
-		if clipped := sl.Clip(r.perKeyLimit, now, maxTokens); clipped != sl {
-			if updates == nil {
-				updates = make(map[string]simplelimiter.Ready)
-			}
-			updates[e.Key().(string)] = clipped
-		}
-	}
-	it.Close()
-
-	// This messes up the LRU order, but we can't avoid that here without adding new
-	// functionality to Cache.
-	for key, clipped := range updates {
-		r.perKeyReady.Put(key, clipped)
-	}
 }
 
 // clearPerKeyRateLimitsLocked removes all fairness per-key rate limits.
 func (r *rateLimitManager) clearPerKeyRateLimitsLocked() {
-	r.perKeyReady = cache.New(r.config.FairnessKeyRateLimitCacheSize(), nil)
-	r.perKeyLimit = simplelimiter.NoLimit()
-}
-
-// rateLimitState returns the whole-queue ready time and whether a per-key limit is in effect.
-func (r *rateLimitManager) rateLimitState() (wholeQueueReady simplelimiter.Ready, perKeyLimited bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.wholeQueueReady, r.perKeyLimit.Limited()
-}
-
-func (r *rateLimitManager) readyTimeForTask(task *internalTask) simplelimiter.Ready {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// TODO(pri): after we have task-specific ready time, we can re-enable this
-	// if task.isForwarded() {
-	// 	// don't count any rate limit for forwarded tasks, it was counted on the child
-	// 	return 0
-	// }
-	ready := r.wholeQueueReady
-
-	if r.perKeyLimit.Limited() {
-		key := task.getPriority().GetFairnessKey()
-		if v := r.perKeyReady.Get(key); v != nil {
-			ready = max(ready, v.(simplelimiter.Ready))
-		}
-	}
-
-	return ready
-}
-
-func (r *rateLimitManager) consumeTokens(now int64, task *internalTask, tokens int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if task.isForwarded() {
-		// don't count any rate limit for forwarded tasks, it was counted on the child
-		return
-	}
-
-	r.wholeQueueReady = r.wholeQueueReady.Consume(r.wholeQueueLimit, now, tokens)
-
-	if r.perKeyLimit.Limited() {
-		pri := task.getPriority()
-		key := pri.GetFairnessKey()
-		weight := getEffectiveWeight(r.perKeyOverrides, pri)
-		p := r.perKeyLimit.DivideInterval(weight) // scale by weight
-		var sl simplelimiter.Ready
-		if v := r.perKeyReady.Get(key); v != nil {
-			sl = v.(simplelimiter.Ready) // nolint:revive
-		}
-		r.perKeyReady.Put(key, sl.Consume(p, now, tokens))
-	}
-}
-
-func (r *rateLimitManager) grantTokens(
-	priority *commonpb.Priority,
-	requested int32,
-) int32 {
-	now := r.timeSource.Now()
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	nowNanos := now.UnixNano()
-	granted := min(requested, r.wholeQueueReady.Available(r.wholeQueueLimit, nowNanos))
-	if r.perKeyLimit.Limited() {
-		key := priority.GetFairnessKey()
-		var ready simplelimiter.Ready
-		if value := r.perKeyReady.Get(key); value != nil {
-			ready = value.(simplelimiter.Ready) // nolint:revive
-		}
-		params := r.perKeyLimit.DivideInterval(getEffectiveWeight(r.perKeyOverrides, priority))
-		granted = min(granted, ready.Available(params, nowNanos))
-		if granted == 0 {
-			return 0
-		}
-		r.perKeyReady.Put(key, ready.Consume(params, nowNanos, int64(granted)))
-	}
-
-	if granted > 0 {
-		r.wholeQueueReady = r.wholeQueueReady.Consume(r.wholeQueueLimit, nowNanos, int64(granted))
-	}
-	return granted
+	r.perKeyLimit = simplelimiter.Params{}
 }
 
 // GetFairnessWeightOverrides returns the current fairness weight overrides.

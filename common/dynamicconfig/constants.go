@@ -1870,11 +1870,6 @@ stride instead of starting them all at the ack level. This spreads low-weight ke
 in pass-space so they don't clump at the front after a counter reset (e.g. partition
 movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new keys.`,
 	)
-	MatchingFairnessKeyRateLimitCacheSize = NewTaskQueueIntSetting(
-		"matching.fairnessKeyRateLimitCacheSize",
-		2000,
-		"Cache size for fairness key rate limits.",
-	)
 	MatchingMaxFairnessKeyWeightOverrides = NewTaskQueueIntSetting(
 		"matching.maxFairnessKeyWeightOverrides",
 		1000,
