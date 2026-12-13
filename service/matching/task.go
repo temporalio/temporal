@@ -10,6 +10,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
@@ -301,34 +302,37 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	return pri, createTime
 }
 
-// SlotOwner implements fc.fcTask interface. The kind is set only when it's known: a standalone
-// activity carries a CHASM component ref, and a workflow activity comes from an activity task
-// queue. Anything else is recorded with SLOT_OWNER_KIND_UNSPECIFIED and its IDs.
-func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
+// SlotOwner implements fc.fcTask interface. A task with a CHASM component ref (e.g. a standalone
+// activity) is owned by that component. Otherwise an activity or workflow task is owned by its
+// workflow's scheduled event. Other tasks return nil: nobody could interpret their IDs.
+func (task *internalTask) SlotOwner() *flowcontrolspb.SlotOwner {
 	if task.event == nil {
 		return nil
 	}
 	data := task.event.Data
 	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
-		var ref persistencespb.ChasmComponentRef
+		ref := &persistencespb.ChasmComponentRef{}
 		if err := ref.Unmarshal(refBytes); err != nil {
 			return nil
 		}
-		return &taskqueuespb.SlotOwner{
-			BusinessId: ref.GetBusinessId(),
-			RunId:      ref.GetRunId(),
-			Kind:       enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
-		}
+		// The namespace is the limiter's, so don't store it in every slot. Keeping the rest of the
+		// ref, including the component path, also covers activities inside CHASM workflows in the
+		// future. TestSlotOwnerComponentRefFields flags new ref fields, so we can decide whether
+		// they're worth storing.
+		ref.NamespaceId = ""
+		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_Component{Component: ref}}
 	}
-	kind := enumsspb.SLOT_OWNER_KIND_UNSPECIFIED
-	if task.queueType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
-		kind = enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY
-	}
-	return &taskqueuespb.SlotOwner{
-		BusinessId:       data.GetWorkflowId(),
-		RunId:            data.GetRunId(),
-		ScheduledEventId: data.GetScheduledEventId(),
-		Kind:             kind,
+	switch task.queueType {
+	case enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW:
+		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
+			WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{
+				WorkflowId:       data.GetWorkflowId(),
+				RunId:            data.GetRunId(),
+				ScheduledEventId: data.GetScheduledEventId(),
+			},
+		}}
+	default:
+		return nil
 	}
 }
 
