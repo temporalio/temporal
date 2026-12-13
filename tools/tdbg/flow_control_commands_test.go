@@ -13,8 +13,8 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 )
 
@@ -82,10 +82,9 @@ func (s *flowControlCommandTestSuite) TestDescribeConcurrencyLimiter() {
 		return limiterState(2, &flowcontrolspb.ConcurrencyLimiterDescription_Slot{
 			SlotId:    "slot-a",
 			Committed: true,
-			Owner: &flowcontrolspb.SlotOwner{
-				BusinessId: "owner-wf", RunId: "owner-run", ScheduledEventId: 5,
-				Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
-			},
+			Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
+				WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "owner-wf", RunId: "owner-run", ScheduledEventId: 5},
+			}},
 		}), nil
 	}
 
@@ -151,23 +150,33 @@ func TestDescribeSlotsForPrompt(t *testing.T) {
 		{
 			SlotId:    "activity",
 			Committed: true,
-			Owner: &flowcontrolspb.SlotOwner{
-				BusinessId: "wf", RunId: "run", ScheduledEventId: 5, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
-			},
+			Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
+				WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5},
+			}},
 		},
 		{
 			SlotId:    "saa",
 			Committed: true,
-			Owner: &flowcontrolspb.SlotOwner{
-				BusinessId: "act", RunId: "act-run", Kind: enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
-			},
+			Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_Component{
+				Component: &persistencespb.ChasmComponentRef{BusinessId: "act", RunId: "act-run", ArchetypeId: 7},
+			}},
+		},
+		{
+			SlotId:    "nested",
+			Committed: true,
+			Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_Component{
+				Component: &persistencespb.ChasmComponentRef{
+					BusinessId: "wf", RunId: "run", ArchetypeId: 8, ComponentPath: []string{"activities", "a"},
+				},
+			}},
 		},
 		{SlotId: "unowned", Committed: true},
 	}
 	require.Equal(t,
-		"  activity (workflow activity: workflow wf, run run, scheduled event 5)\n"+
-			"  saa (standalone activity: activity act, run act-run)\n"+
+		"  activity (workflow wf, run run, scheduled event 5)\n"+
+			"  saa (CHASM execution act, run act-run, archetype 7)\n"+
+			"  nested (CHASM execution wf, run run, archetype 8, component activities/a)\n"+
 			"  unowned\n"+
 			"  missing",
-		describeSlotsForPrompt(slots, []string{"activity", "saa", "unowned", "missing"}))
+		describeSlotsForPrompt(slots, []string{"activity", "saa", "nested", "unowned", "missing"}))
 }

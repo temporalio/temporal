@@ -7,7 +7,6 @@ import (
 
 	"github.com/urfave/cli/v2"
 	"go.temporal.io/server/api/adminservice/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 )
 
@@ -130,14 +129,17 @@ func describeSlotsForPrompt(slots []*flowcontrolspb.ConcurrencyLimiterDescriptio
 }
 
 func formatSlotOwner(owner *flowcontrolspb.SlotOwner) string {
-	switch owner.GetKind() {
-	case enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY:
-		return fmt.Sprintf("workflow activity: workflow %s, run %s, scheduled event %d",
-			owner.GetBusinessId(), owner.GetRunId(), owner.GetScheduledEventId())
-	case enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY:
-		return fmt.Sprintf("standalone activity: activity %s, run %s", owner.GetBusinessId(), owner.GetRunId())
-	default:
-		return fmt.Sprintf("%s: id %s, run %s, event %d",
-			owner.GetKind(), owner.GetBusinessId(), owner.GetRunId(), owner.GetScheduledEventId())
+	if ev := owner.GetWorkflowEvent(); ev != nil {
+		return fmt.Sprintf("workflow %s, run %s, scheduled event %d",
+			ev.GetWorkflowId(), ev.GetRunId(), ev.GetScheduledEventId())
 	}
+	if ref := owner.GetComponent(); ref != nil {
+		s := fmt.Sprintf("CHASM execution %s, run %s, archetype %d",
+			ref.GetBusinessId(), ref.GetRunId(), ref.GetArchetypeId())
+		if path := ref.GetComponentPath(); len(path) > 0 {
+			s += ", component " + strings.Join(path, "/")
+		}
+		return s
+	}
+	return "unknown"
 }
