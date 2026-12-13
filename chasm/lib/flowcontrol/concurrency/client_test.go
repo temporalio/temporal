@@ -12,10 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/streambatcher"
+	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/grpc"
 )
 
@@ -331,15 +332,15 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 		clock.NewRealTimeSource(),
 		nil,
 	)
-	ownerA := &taskqueuespb.SlotOwner{BusinessId: "wf-a"}
-	ownerC := &taskqueuespb.SlotOwner{BusinessId: "wf-c"}
+	ownerA := workflowEventOwner("wf-a", "run-a", 1)
+	ownerC := workflowEventOwner("wf-c", "run-c", 3)
 	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA},
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerA},
 		}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
+			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerC},
 		}},
 	})
 	for _, r := range results {
@@ -347,10 +348,10 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 	}
 	require.Equal(t, []string{"a", "b", "c", "d"}, sent.GetReserveSlots())
 	require.Len(t, sent.GetReserveSlotOwners(), 4)
-	require.Equal(t, "wf-a", sent.GetReserveSlotOwners()[0].GetBusinessId())
-	require.Empty(t, sent.GetReserveSlotOwners()[1].GetBusinessId())
-	require.Equal(t, "wf-c", sent.GetReserveSlotOwners()[2].GetBusinessId())
-	require.Empty(t, sent.GetReserveSlotOwners()[3].GetBusinessId())
+	protorequire.ProtoEqual(t, ownerA, sent.GetReserveSlotOwners()[0])
+	require.Nil(t, sent.GetReserveSlotOwners()[1].GetOwner())
+	protorequire.ProtoEqual(t, ownerC, sent.GetReserveSlotOwners()[2])
+	require.Nil(t, sent.GetReserveSlotOwners()[3].GetOwner())
 }
 
 func TestBatchingClientOmitsOwnersWhenNoneSet(t *testing.T) {

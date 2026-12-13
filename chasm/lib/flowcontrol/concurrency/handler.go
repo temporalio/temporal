@@ -9,7 +9,7 @@ import (
 	"github.com/tidwall/btree"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
@@ -19,7 +19,6 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/streambatcher"
-	"google.golang.org/protobuf/proto"
 )
 
 type batchKey struct {
@@ -165,9 +164,9 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 	for i, it := range creq.items {
 		owners := it.req.GetReserveSlotOwners()
 		for j, slotID := range it.req.GetReserveSlots() {
-			var owner *taskqueuespb.SlotOwner
-			if j < len(owners) && proto.Size(owners[j]) > 0 {
-				owner = owners[j] // empty owners are padding from client-side batching
+			var owner *flowcontrolspb.SlotOwner
+			if j < len(owners) && owners[j].GetOwner() != nil {
+				owner = owners[j] // owners with nothing set are padding from client-side batching
 			}
 			success := c.reserve(slotID, owner, now, creq.reserveTimeout)
 			ress[i].ReserveSuccess = append(ress[i].ReserveSuccess, success)

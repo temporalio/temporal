@@ -5,7 +5,7 @@ import (
 	"slices"
 
 	"go.temporal.io/api/serviceerror"
-	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/contextutil"
@@ -111,7 +111,7 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		req.ReserveSlots = make([]string, 0, reserveCount)
 	}
 	if hasOwners {
-		req.ReserveSlotOwners = make([]*taskqueuespb.SlotOwner, 0, reserveCount)
+		req.ReserveSlotOwners = make([]*flowcontrolspb.SlotOwner, 0, reserveCount)
 	}
 	if cancelCount > 0 {
 		req.CancelReservationSlots = make([]string, 0, cancelCount)
@@ -177,13 +177,13 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 // appendReserveOwners appends one owner per reserve slot in req. Owners pair with reserve_slots
 // by index, so slots without an owner get an empty one to keep merged lists aligned; the server
 // ignores empty owners.
-func appendReserveOwners(dst []*taskqueuespb.SlotOwner, req *fcpb.ConcurrencyServiceBatchRequest) []*taskqueuespb.SlotOwner {
+func appendReserveOwners(dst []*flowcontrolspb.SlotOwner, req *fcpb.ConcurrencyServiceBatchRequest) []*flowcontrolspb.SlotOwner {
 	owners := req.GetReserveSlotOwners()
 	for j := range req.GetReserveSlots() {
 		if j < len(owners) && owners[j] != nil {
 			dst = append(dst, owners[j])
 		} else {
-			dst = append(dst, &taskqueuespb.SlotOwner{})
+			dst = append(dst, &flowcontrolspb.SlotOwner{})
 		}
 	}
 	return dst
