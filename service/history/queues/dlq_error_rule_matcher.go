@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/testhooks"
 )
 
 // DLQErrorRuleMatcher shares a snapshot of the configured rules across a history host's queues.
@@ -28,12 +29,13 @@ type dlqErrorRule struct {
 }
 
 // Subscribe loads the initial rules and subscribes to updates until canceled.
-func (m *DLQErrorRuleMatcher) Subscribe(dc *dynamicconfig.Collection, logger log.Logger) func() {
+func (m *DLQErrorRuleMatcher) Subscribe(dc *dynamicconfig.Collection, logger log.Logger, testHooks testhooks.TestHooks) func() {
 	initialized := make(chan struct{})
 	initial, cancel := dynamicconfig.HistoryTaskDLQErrorRules.Subscribe(dc)(func(rules []dynamicconfig.TaskDLQErrorRule) {
 		// A config update can arrive before Subscribe's initial value has been published.
 		<-initialized
 		m.update(rules, logger)
+		testhooks.Call(testHooks, testhooks.HistoryDLQErrorRulesPublished, testhooks.GlobalScope)
 	})
 	m.update(initial, logger)
 	close(initialized)

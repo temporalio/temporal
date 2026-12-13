@@ -515,12 +515,28 @@ func (s *DLQSuite) TestDLQErrorRules() {
 	s.Empty(s.readVisibilityDLQTasks(env))
 	s.Empty(targetMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()))
 
+	rulesPublished := make(chan struct{}, 1)
+	env.InjectHook(testhooks.NewHook(testhooks.HistoryDLQErrorRulesPublished, func() {
+		select {
+		case rulesPublished <- struct{}{}:
+		default:
+		}
+	}))
+	awaitRulesPublished := func() {
+		select {
+		case <-rulesPublished:
+		case <-s.Context().Done():
+			s.FailNow("history did not publish the updated DLQ error rules")
+		}
+	}
+
 	deleteRule := env.OverrideDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules, []dynamicconfig.TaskDLQErrorRule{{
 		ErrorPattern: `^Workflow is busy\.$`,
 		Namespaces:   []string{env.Namespace().String()},
 		MinAttempts:  minAttempts,
 		ExpiryTime:   time.Now().Add(time.Hour),
 	}})
+	awaitRulesPublished()
 
 	otherNSClient, err := sdkclient.Dial(sdkclient.Options{
 		HostPort:  env.FrontendGRPCAddress(),
@@ -564,6 +580,7 @@ func (s *DLQSuite) TestDLQErrorRules() {
 	})
 
 	deleteRule()
+	awaitRulesPublished()
 	runUntilTransferPasses(afterRulePrefix)
 
 	transferRunIDs := make(map[string]bool)

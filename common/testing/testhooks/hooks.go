@@ -48,6 +48,7 @@ var (
 	// test stack for one namespace. Production builds always report it as unset.
 	HistoryPassiveReplicationTest       = testxhooks.NewKey[HistoryPassiveReplicationTestHook, namespace.ID]()
 	HistoryDLQTaskDeleteInterceptor     = testxhooks.NewGlobalKey[func(context.Context, *historyservice.DeleteDLQTasksRequest, func(context.Context, *historyservice.DeleteDLQTasksRequest) (*historyservice.DeleteDLQTasksResponse, error)) (*historyservice.DeleteDLQTasksResponse, error)]()
+	HistoryDLQErrorRulesPublished       = testxhooks.NewGlobalKey[func()]()
 	NamespaceReplicationTaskInterceptor = testxhooks.NewKey[func(context.Context, *replicationspb.NamespaceTaskAttributes, func() error) error, namespace.Name]()
 	// NamespaceReplicationBeforeLocalCommit injects a test failure after the
 	// metadata write succeeds but before the CHASM component commit begins.

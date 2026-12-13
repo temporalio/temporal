@@ -125,11 +125,12 @@ func dlqErrorRuleMatcherProvider(
 	lc fx.Lifecycle,
 	dc *dynamicconfig.Collection,
 	logger log.SnTaggedLogger,
+	testHooks testhooks.TestHooks,
 ) *queues.DLQErrorRuleMatcher {
 	matcher := &queues.DLQErrorRuleMatcher{}
 	var cancel func()
 	lc.Append(fx.StartStopHook(
-		func() { cancel = matcher.Subscribe(dc, logger) },
+		func() { cancel = matcher.Subscribe(dc, logger, testHooks) },
 		func() { cancel() },
 	))
 	return matcher

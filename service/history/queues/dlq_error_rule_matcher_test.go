@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/mock/gomock"
 )
 
@@ -30,7 +31,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	logger := log.NewMockLogger(gomock.NewController(t))
 	logger.EXPECT().Warn("Ignoring invalid DLQ error rules", gomock.Any(), gomock.Any())
 	matcher := &DLQErrorRuleMatcher{}
-	t.Cleanup(matcher.Subscribe(collection, logger))
+	t.Cleanup(matcher.Subscribe(collection, logger, testhooks.NewTestHooks()))
 	satisfies := func(dlqErrorRule) bool { return true }
 	taskMatches := func(message, want string) bool {
 		name, ok := matcher.findMatch(message, satisfies)
