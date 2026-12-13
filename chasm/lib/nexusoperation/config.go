@@ -186,8 +186,7 @@ Rejections are counted via the nexus_header_prefix_usage metric with rejected=tr
 var EncodeUserHeadersForWorkerTargets = dynamicconfig.NewGlobalBoolSetting(
 	"nexusoperation.encodeUserHeadersForWorkerTargets",
 	false,
-	`Encode user Nexus headers under reserved Temporal HTTP header names for worker targets. Enable only after all
-handler frontends can decode the format. External Nexus endpoints continue to receive plain headers.`,
+	`Encode user Nexus headers under reserved Temporal HTTP header names for worker targets.`,
 )
 
 // convertHeaderPrefixes lower-cases the configured header prefixes and drops empty ones, which would otherwise match
