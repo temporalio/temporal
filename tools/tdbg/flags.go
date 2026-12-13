@@ -51,6 +51,8 @@ var (
 	FlagJobToken                   = "job-token"
 	FlagReason                     = "reason"
 	FlagYes                        = "yes"
+	FlagLimiterKey                 = "key"
+	FlagSlotID                     = "slot-id"
 	FlagMore                       = "more"
 	FlagMinEventVersion            = "min-event-version"
 	FlagMaxEventVersion            = "max-event-version"
