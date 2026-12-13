@@ -693,7 +693,7 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 }
 
 func (e *executableImpl) matchDLQErrorRules(err error) error {
-	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(e, err.Error())
+	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(e, err)
 	if !ok {
 		return nil
 	}

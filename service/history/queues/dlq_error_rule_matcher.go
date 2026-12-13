@@ -86,7 +86,7 @@ func (m *DLQErrorRuleMatcher) update(rules []dynamicconfig.TaskDLQErrorRule, log
 	m.rules.Store(&snapshot)
 }
 
-func (m *DLQErrorRuleMatcher) findMatch(e *executableImpl, errMsg string) (string, bool) {
+func (m *DLQErrorRuleMatcher) findMatch(e *executableImpl, err error) (string, bool) {
 	if m == nil {
 		return "", false
 	}
@@ -94,6 +94,7 @@ func (m *DLQErrorRuleMatcher) findMatch(e *executableImpl, errMsg string) (strin
 	if rules == nil {
 		return "", false
 	}
+	errMsg := err.Error()
 	for i := range *rules {
 		rule := &(*rules)[i]
 		if rule.errorPatternRegexp == nil {

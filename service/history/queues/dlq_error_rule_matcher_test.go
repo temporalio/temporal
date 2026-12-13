@@ -1,6 +1,7 @@
 package queues
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -37,10 +38,10 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	timeSource.Update(expiry.Add(-time.Hour))
 	executable := &executableImpl{timeSource: timeSource}
 	taskMatches := func(message, want string) bool {
-		name, ok := matcher.findMatch(executable, message)
+		name, ok := matcher.findMatch(executable, errors.New(message))
 		return ok && name == want
 	}
-	name, matched := matcher.findMatch(executable, "busy")
+	name, matched := matcher.findMatch(executable, errors.New("busy"))
 	require.True(t, matched)
 	require.Equal(t, firstRule, name)
 
@@ -49,7 +50,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	})
 	t.Cleanup(removeUpdated)
 	await.RequireTrue(t, func() bool { return taskMatches("unavailable", firstRule) })
-	_, matched = matcher.findMatch(executable, "busy")
+	_, matched = matcher.findMatch(executable, errors.New("busy"))
 	require.False(t, matched)
 
 	removeInvalid := client.OverrideSetting(setting, []dynamicconfig.TaskDLQErrorRule{
@@ -58,7 +59,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	})
 	t.Cleanup(removeInvalid)
 	await.RequireTrue(t, func() bool {
-		_, matched := matcher.findMatch(executable, "unavailable")
+		_, matched := matcher.findMatch(executable, errors.New("unavailable"))
 		return !matched
 	})
 	removeInvalid()
@@ -67,7 +68,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	removeEmpty := client.OverrideSetting(setting, []dynamicconfig.TaskDLQErrorRule{})
 	t.Cleanup(removeEmpty)
 	await.RequireTrue(t, func() bool {
-		_, matched := matcher.findMatch(executable, "unavailable")
+		_, matched := matcher.findMatch(executable, errors.New("unavailable"))
 		return !matched
 	})
 }
