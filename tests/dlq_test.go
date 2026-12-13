@@ -411,16 +411,19 @@ func (s *DLQSuite) TestListQueues() {
 
 // TestDLQErrorRules covers the rule "DLQ tasks of one namespace that fail with the busy workflow error for at least
 // MinAttempts attempts". Each non-target group breaks exactly one of those conditions and must stay out of the DLQ.
+// Workflows that would match the rule run before it is configured and after it is deleted, and must stay out too.
 func (s *DLQSuite) TestDLQErrorRules() {
 	const (
-		minAttempts    = 2
-		overAttempts   = minAttempts + 2
-		underAttempts  = minAttempts - 1
-		numPerGroup    = 3
-		targetPrefix   = "dlq-rule-target-"
-		fewerPrefix    = "dlq-rule-fewer-attempts-"
-		otherErrPrefix = "dlq-rule-other-error-"
-		otherNSPrefix  = "dlq-rule-other-namespace-"
+		minAttempts      = 2
+		overAttempts     = minAttempts + 2
+		underAttempts    = minAttempts - 1
+		numPerGroup      = 3
+		targetPrefix     = "dlq-rule-target-"
+		fewerPrefix      = "dlq-rule-fewer-attempts-"
+		otherErrPrefix   = "dlq-rule-other-error-"
+		otherNSPrefix    = "dlq-rule-other-namespace-"
+		beforeRulePrefix = "dlq-rule-before-rule-"
+		afterRulePrefix  = "dlq-rule-after-rule-"
 	)
 	busyErr := &serviceerror.ResourceExhausted{
 		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
@@ -462,7 +465,8 @@ func (s *DLQSuite) TestDLQErrorRules() {
 				injected = busyErr
 			case strings.HasPrefix(id, otherErrPrefix) && mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
 				injected = otherErr
-			case strings.HasPrefix(id, otherNSPrefix) && mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
+			case (strings.HasPrefix(id, otherNSPrefix) || strings.HasPrefix(id, beforeRulePrefix) || strings.HasPrefix(id, afterRulePrefix)) &&
+				mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
 				injected = busyErr
 			default:
 			}
@@ -483,14 +487,40 @@ func (s *DLQSuite) TestDLQErrorRules() {
 		// Keep the unexpected-error limit (70 by default) out of the way so only the rule can DLQ a task.
 		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts, 1000),
 	)
-	env.OverrideDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules, []dynamicconfig.TaskDLQErrorRule{{
+	targetMetrics := env.StartNamespaceMetricCapture()
+	otherNSMetrics := env.StartNamespaceMetricCaptureFor(env.ExternalNamespace().String())
+
+	runUntilTransferPasses := func(prefix string) {
+		var ids []string
+		var runs []sdkclient.WorkflowRun
+		for i := range numPerGroup {
+			run := s.executeWorkflow(env, prefix+env.Tv().WithWorkflowIDNumber(i).WorkflowID())
+			ids = append(ids, run.GetID())
+			runs = append(runs, run)
+		}
+		for _, run := range runs {
+			s.validateWorkflowRun(env, run)
+		}
+		s.Await(func(s *DLQSuite) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, id := range ids {
+				s.True(transferPassed[id], "transfer task of %s has not succeeded", id)
+			}
+		})
+	}
+
+	runUntilTransferPasses(beforeRulePrefix)
+	s.Empty(s.readDLQTasks(env))
+	s.Empty(s.readVisibilityDLQTasks(env))
+	s.Empty(targetMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()))
+
+	deleteRule := env.OverrideDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules, []dynamicconfig.TaskDLQErrorRule{{
 		ErrorPattern: `^Workflow is busy\.$`,
 		Namespaces:   []string{env.Namespace().String()},
 		MinAttempts:  minAttempts,
 		ExpiryTime:   time.Now().Add(time.Hour),
 	}})
-	targetMetrics := env.StartNamespaceMetricCapture()
-	otherNSMetrics := env.StartNamespaceMetricCaptureFor(env.ExternalNamespace().String())
 
 	otherNSClient, err := sdkclient.Dial(sdkclient.Options{
 		HostPort:  env.FrontendGRPCAddress(),
@@ -533,6 +563,9 @@ func (s *DLQSuite) TestDLQErrorRules() {
 		s.Len(s.readVisibilityDLQTasks(env), numPerGroup)
 	})
 
+	deleteRule()
+	runUntilTransferPasses(afterRulePrefix)
+
 	transferRunIDs := make(map[string]bool)
 	for _, task := range s.readDLQTasks(env) {
 		s.Equal(enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK, task.Payload.GetTaskType())
@@ -560,7 +593,8 @@ func (s *DLQSuite) TestDLQErrorRules() {
 		case strings.HasPrefix(id, fewerPrefix):
 			s.LessOrEqual(byKind[transferExecutor], underAttempts, "transfer attempts of %s", id)
 			s.LessOrEqual(byKind[visibilityExecutor], underAttempts, "visibility attempts of %s", id)
-		case strings.HasPrefix(id, otherErrPrefix), strings.HasPrefix(id, otherNSPrefix):
+		case strings.HasPrefix(id, otherErrPrefix), strings.HasPrefix(id, otherNSPrefix),
+			strings.HasPrefix(id, beforeRulePrefix), strings.HasPrefix(id, afterRulePrefix):
 			s.Equal(overAttempts, byKind[transferExecutor], "transfer attempts of %s", id)
 		default:
 		}
