@@ -530,6 +530,7 @@ func (h *nexusHandler) forwardStartOperation(
 	options nexus.StartOperationOptions,
 	oc *operationContext,
 ) (nexus.HandlerStartOperationResult[any], error) {
+	removeDecodedUserHeadersForForwarding(options.Header, oc.originalRequestHeaders)
 	options.Header[interceptor.DCRedirectionAPIHeaderName] = "true"
 	options.Header[interceptor.DCRedirectionSourceCellHeaderName] = h.clusterMetadata.GetCurrentClusterName()
 
@@ -623,6 +624,7 @@ func (h *nexusHandler) forwardCancelOperation(
 	options nexus.CancelOperationOptions,
 	oc *operationContext,
 ) error {
+	removeDecodedUserHeadersForForwarding(options.Header, oc.originalRequestHeaders)
 	options.Header[interceptor.DCRedirectionAPIHeaderName] = "true"
 	options.Header[interceptor.DCRedirectionSourceCellHeaderName] = h.clusterMetadata.GetCurrentClusterName()
 
@@ -738,18 +740,19 @@ func (f *forwardingHttpHeaderWrapper) Do(req *http.Request) (*http.Response, err
 
 func copyOriginalNexusHeadersForForwarding(forwarded, original http.Header) {
 	for key, values := range original {
-		if len(values) == 0 || strings.HasPrefix(strings.ToLower(key), nexusrpc.TemporalUserHeaderPrefix) {
+		if len(values) == 0 {
 			continue
 		}
 		if forwarded.Get(key) == "" {
 			forwarded.Set(key, values[0])
 		}
 	}
-	for key, values := range original {
-		if len(values) == 0 || !strings.HasPrefix(strings.ToLower(key), nexusrpc.TemporalUserHeaderPrefix) {
-			continue
+}
+
+func removeDecodedUserHeadersForForwarding(header nexus.Header, original http.Header) {
+	for key := range original {
+		if strings.HasPrefix(strings.ToLower(key), nexusrpc.TemporalUserHeaderPrefix) {
+			delete(header, strings.ToLower(key[len(nexusrpc.TemporalUserHeaderPrefix):]))
 		}
-		forwarded.Del(key[len(nexusrpc.TemporalUserHeaderPrefix):])
-		forwarded.Set(key, values[0])
 	}
 }
