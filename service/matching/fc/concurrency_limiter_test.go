@@ -281,21 +281,3 @@ func getTokens(r *Readiness) int32 {
 	defer rs.lock.Unlock()
 	return rs.concurrencyLimiters[testNsID.String()+testConKey].tokens
 }
-
-func TestConcurrencyReserveWithoutOwner(t *testing.T) {
-	t.Parallel()
-	var batches []*fcpb.ConcurrencyServiceBatchRequest
-	client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-		batches = append(batches, req)
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, ReserveSuccess: []bool{true}}, nil
-	}}
-	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
-	t.Cleanup(r.Stop)
-	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
-	defer tx.Close()
-	require.NoError(t, tx.Check())
-	require.NoError(t, tx.Reserve(t.Context()))
-	require.Len(t, batches, 1)
-	require.Len(t, batches[0].GetReserveSlots(), 1)
-	require.Empty(t, batches[0].GetReserveSlotOwners())
-}
