@@ -56,12 +56,12 @@ type ValidatorConfig struct {
 	MaxIDLengthLimit         dynamicconfig.IntPropertyFn // All ID types use the same global setting.
 
 	// Nexus-variant limits.
-	URLMaxLength       dynamicconfig.IntPropertyFnWithNamespaceFilter
-	HeaderMaxSize      dynamicconfig.IntPropertyFnWithNamespaceFilter
-	EndpointRules      dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
-	RejectNexusHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	MetricsHandler     metrics.Handler
-	Logger             log.Logger
+	URLMaxLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
+	HeaderMaxSize            dynamicconfig.IntPropertyFnWithNamespaceFilter
+	EndpointRules            dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
+	RejectNexusSystemHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	MetricsHandler           metrics.Handler
+	Logger                   log.Logger
 
 	// NexusHandler-variant limits.
 	MaxServiceNameLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -88,8 +88,8 @@ func (vc *ValidatorConfig) Validate() error {
 	if vc.EndpointRules == nil {
 		missingFields = append(missingFields, "EndpointRules")
 	}
-	if vc.RejectNexusHeaders == nil {
-		missingFields = append(missingFields, "RejectNexusHeaders")
+	if vc.RejectNexusSystemHeaders == nil {
+		missingFields = append(missingFields, "RejectNexusSystemHeaders")
 	}
 	if vc.MetricsHandler == nil {
 		missingFields = append(missingFields, "MetricsHandler")
@@ -243,7 +243,7 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 		userHeaderKeys = append(userHeaderKeys, key)
 	}
 	if len(userHeaderKeys) > 0 {
-		rejected := v.config.RejectNexusHeaders(namespaceName)
+		rejected := rawURL == commonnexus.SystemCallbackURL && v.config.RejectNexusSystemHeaders(namespaceName)
 		deliveryPath := "outbound"
 		if rawURL == commonnexus.SystemCallbackURL {
 			deliveryPath = "system"

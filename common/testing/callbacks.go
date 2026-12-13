@@ -26,7 +26,7 @@ func NewCallbacksValidatorConfig() callbacks.ValidatorConfig {
 		URLMaxLength:                     func(string) int { return 1000 },
 		HeaderMaxSize:                    func(string) int { return 4096 },
 		EndpointRules:                    func(string) callbacks.AddressMatchRules { return allowAllAddresses },
-		RejectNexusHeaders:               func(string) bool { return false },
+		RejectNexusSystemHeaders:         func(string) bool { return false },
 		MetricsHandler:                   metrics.NoopMetricsHandler,
 		Logger:                           log.NewNoopLogger(),
 		MaxServiceNameLength:             func(string) int { return 100 },

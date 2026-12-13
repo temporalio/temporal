@@ -1252,10 +1252,10 @@ token and are checked again by the receiving cluster.`,
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
 	)
-	FrontendRejectNexusCallbackHeaders = NewNamespaceBoolSetting(
-		"frontend.rejectNexusCallbackHeaders",
+	FrontendRejectNexusSystemCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusSystemCallbackHeaders",
 		false,
-		`Reject new Nexus completion callbacks with user headers. Temporal-Callback-Token, nexus-operation-token, nexus-operation-id, and internal CHASM callbacks are exempt.`,
+		`Reject new temporal://system Nexus completion callbacks with user headers. This setting does not reject external callback headers. Temporal-Callback-Token, nexus-operation-token, and nexus-operation-id are exempt.`,
 	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",

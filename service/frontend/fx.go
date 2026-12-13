@@ -1083,7 +1083,7 @@ func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry n
 		MaxIDLengthLimit:                 dynamicconfig.MaxIDLengthLimit.Get(dc),
 		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
 		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
-		RejectNexusHeaders:               dynamicconfig.FrontendRejectNexusCallbackHeaders.Get(dc),
+		RejectNexusSystemHeaders:         dynamicconfig.FrontendRejectNexusSystemCallbackHeaders.Get(dc),
 		MetricsHandler:                   metricsHandler,
 		Logger:                           logger,
 		EndpointRules:                    chasmcallback.AllowedAddresses.Get(dc),
