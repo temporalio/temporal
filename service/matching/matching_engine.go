@@ -4597,19 +4597,15 @@ func (e *matchingEngineImpl) UpdateTaskQueueConfig(
 		return nil, err
 	}
 	taskQueueType := request.UpdateTaskqueueConfig.GetTaskQueueType()
-	if limit := request.GetUpdateTaskqueueConfig().GetUpdateQueueConcurrencyLimit().GetConcurrencyLimit(); limit != nil {
+	if lim := request.GetUpdateTaskqueueConfig().GetUpdateQueueConcurrencyLimit().GetConcurrencyLimit(); lim != nil {
 		if taskQueueType != enumspb.TASK_QUEUE_TYPE_ACTIVITY {
-			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits can only be set on activity task queues.")
-		}
-		ns, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(request.GetNamespaceId()))
-		if err != nil {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits can only be set on activity task queues")
+		} else if ns, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(request.GetNamespaceId())); err != nil {
 			return nil, err
-		}
-		if !e.config.EnableTaskQueueConcurrencyLimits(ns.String()) {
-			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits are disabled for this namespace.")
-		}
-		if maxLimit := e.config.MaxTaskQueueConcurrencyLimit(ns.String()); limit.GetConcurrentTasks() < 0 || int(limit.GetConcurrentTasks()) > maxLimit {
-			return nil, serviceerror.NewInvalidArgumentf("Task queue concurrency limit must be between 0 and %d.", maxLimit)
+		} else if !e.config.EnableTaskQueueConcurrencyLimits(ns.String()) {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits are disabled for this namespace")
+		} else if maxLimit := e.config.MaxTaskQueueConcurrencyLimit(ns.String()); lim.GetConcurrentTasks() < 0 || int(lim.GetConcurrentTasks()) > maxLimit {
+			return nil, serviceerror.NewInvalidArgumentf("Task queue concurrency limit must be between 0 and %d", maxLimit)
 		}
 	}
 	// Get the partition manager for the root workflow partition of the task queue family.

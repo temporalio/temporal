@@ -4,13 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
@@ -24,7 +24,7 @@ type fcManager struct {
 	userDataManager          userDataManager
 	rateLimitManager         *rateLimitManager
 	readiness                *fc.Readiness
-	concurrencyLimitsEnabled func() bool
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn
 
 	// cached values
 	nsID                     namespace.ID
@@ -123,8 +123,9 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	var cfg *taskqueuepb.TaskQueueConfig
 	var cfgVersion int64
 	tqType := m.partition.TaskType()
-	// Workflow activities have the History release path for these slots.
+	// TODO(fc): relax this check for tqType when we support workflow tasks
 	if tqType == enumspb.TASK_QUEUE_TYPE_ACTIVITY &&
+		// TODO(fc): relax this check for GetComponentRef when we support SAA
 		task.event != nil && len(task.event.GetData().GetComponentRef()) == 0 &&
 		m.concurrencyLimitsEnabled != nil && m.concurrencyLimitsEnabled() {
 		userData, _, err := m.userDataManager.GetUserData()
@@ -223,8 +224,7 @@ func (m *fcManager) localLimiterKey() string {
 	}
 	name := m.partition.TaskQueue().Name()
 	// Prefix the queue name with its length so slashes in queue names and fairness keys cannot collide.
-	return "lim/" + strconv.Itoa(int(m.partition.TaskType())) + "/" + strconv.Itoa(partition) + "/" +
-		strconv.Itoa(len(name)) + "/" + name
+	return fmt.Sprintf("lim/%d/%d/%d/%s", m.partition.TaskType(), partition, len(name), name)
 }
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
