@@ -14,23 +14,20 @@ type concurrencyTx struct {
 	slotID              string // generated lazily, use getSlotID
 	configUpdate        *taskqueuepb.ConcurrencyLimit
 	configUpdateVersion int64
-	pri                 wakePriority
 	checkSeq            int64
-	task                fcTask // for SlotOwner, built only when we reserve
+	task                fcTask // for priority and SlotOwner
 }
 
 func newConcurrencyTx(
 	cs *concurrencyState,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
-	pri wakePriority,
 	task fcTask,
 ) *concurrencyTx {
 	return &concurrencyTx{
 		cs:                  cs,
 		configUpdate:        configUpdate,
 		configUpdateVersion: configUpdateVersion,
-		pri:                 pri,
 		task:                task,
 	}
 }
@@ -47,7 +44,7 @@ func (ct *concurrencyTx) getSlotID() string {
 
 func (ct *concurrencyTx) check(cb ReadinessCallback) error {
 	var err error
-	ct.checkSeq, err = ct.cs.check(cb, ct.pri)
+	ct.checkSeq, err = ct.cs.check(cb, makeWakePriority(ct.task.PriorityAndAge()))
 	return err
 }
 
