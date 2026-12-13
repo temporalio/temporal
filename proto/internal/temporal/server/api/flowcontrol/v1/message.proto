@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package temporal.server.api.flowcontrol.v1;
+
+import "temporal/server/api/persistence/v1/chasm.proto";
+
+option go_package = "go.temporal.io/server/api/flowcontrol/v1;flowcontrol";
+
+// SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
+// back to its holder and reconciled against the holder's state. Stored once per slot in the
+// limiter's state, which is rewritten on every change. The namespace is the limiter's.
+message SlotOwner {
+  oneof owner {
+    // A task of a workflow in classic mutable state: an activity or a workflow task.
+    WorkflowEventOwner workflow_event = 1;
+    // A CHASM component, e.g. a standalone activity. This is the ref the task carries, with
+    // namespace_id cleared. Its execution_versioned_transition is from when the task was
+    // created, so it differs between attempts; compare the other fields to tell owners apart.
+    temporal.server.api.persistence.v1.ChasmComponentRef component = 2;
+  }
+}
+
+// WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.
+message WorkflowEventOwner {
+  string workflow_id = 1;
+  string run_id = 2;
+  // The activity's or workflow task's scheduled event.
+  int64 scheduled_event_id = 3;
+}

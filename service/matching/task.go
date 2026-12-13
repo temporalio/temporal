@@ -6,9 +6,11 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
@@ -87,6 +89,9 @@ type (
 		// After construction, limiters should only be accessed under matcherData lock.
 		limiters []fc.Limiter
 		fcTx     *fc.Tx
+		// queueType is the type of the task queue this task is dispatched from, set with the
+		// limiters. Used to say which kind of task holds a concurrency slot.
+		queueType enumspb.TaskQueueType
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
@@ -295,6 +300,40 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
+}
+
+// SlotOwner implements fc.fcTask interface. A task with a CHASM component ref (e.g. a standalone
+// activity) is owned by that component. Otherwise an activity or workflow task is owned by its
+// workflow's scheduled event. Other tasks return nil: nobody could interpret their IDs.
+func (task *internalTask) SlotOwner() *flowcontrolspb.SlotOwner {
+	if task.event == nil {
+		return nil
+	}
+	data := task.event.Data
+	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
+		ref := &persistencespb.ChasmComponentRef{}
+		if err := ref.Unmarshal(refBytes); err != nil {
+			return nil
+		}
+		// The namespace is the limiter's, so don't store it in every slot. Keeping the rest of the
+		// ref, including the component path, also covers activities inside CHASM workflows in the
+		// future. TestSlotOwnerComponentRefFields flags new ref fields, so we can decide whether
+		// they're worth storing.
+		ref.NamespaceId = ""
+		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_Component{Component: ref}}
+	}
+	switch task.queueType {
+	case enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW:
+		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
+			WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{
+				WorkflowId:       data.GetWorkflowId(),
+				RunId:            data.GetRunId(),
+				ScheduledEventId: data.GetScheduledEventId(),
+			},
+		}}
+	default:
+		return nil
+	}
 }
 
 func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {

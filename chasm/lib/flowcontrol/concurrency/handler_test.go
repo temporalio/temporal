@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
@@ -676,6 +677,53 @@ func TestUpdateFnPreservesPerRequestResults(t *testing.T) {
 	require.Equal(t, []bool{true, false}, ress[1].ReserveSuccess)
 	require.Equal(t, int64(1), ress[0].Generation)
 	require.Equal(t, int64(1), ress[1].Generation)
+}
+
+func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
+	now := time.Now().UTC()
+	c := newTestComponent(5)
+	ownerA := workflowEventOwner("wf-a", "run-a", 1)
+	ownerB := workflowEventOwner("wf-b", "run-b", 2)
+	ownerC := workflowEventOwner("wf-c", "run-c", 3)
+
+	_, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a", "b"},
+			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerA, ownerB},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			// owners list shorter than slots: "d" gets no owner
+			ReserveSlots:      []string{"c", "d"},
+			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerC},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"e"},
+		}},
+	}})
+	require.NoError(t, err)
+
+	owners := map[string]*flowcontrolspb.SlotOwner{}
+	for _, slot := range c.GetSlots() {
+		owners[slot.GetSlotId()] = slot.GetOwner()
+	}
+	require.Len(t, owners, 5)
+	protorequire.ProtoEqual(t, ownerA, owners["a"])
+	protorequire.ProtoEqual(t, ownerB, owners["b"])
+	protorequire.ProtoEqual(t, ownerC, owners["c"])
+	require.Nil(t, owners["d"])
+	require.Nil(t, owners["e"])
+}
+
+func TestUpdateFnIgnoresEmptyOwnerPadding(t *testing.T) {
+	c := newTestComponent(2)
+	_, err := testUpdateFn(c, newTestMutableContext(time.Now().UTC()), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a"},
+			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{{}},
+		}},
+	}})
+	require.NoError(t, err)
+	require.Nil(t, c.GetSlots()[0].GetOwner())
 }
 
 func TestUpdateFnCancelAndReleaseFreeCapacityBeforeReserve(t *testing.T) {

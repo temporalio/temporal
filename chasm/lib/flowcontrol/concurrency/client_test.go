@@ -12,9 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/streambatcher"
+	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/grpc"
 )
 
@@ -313,4 +315,62 @@ func TestBatchingClientDoesNotCombineDifferentLimiters(t *testing.T) {
 		"namespace/second",
 		"other-namespace/first",
 	}, gotKeys)
+}
+
+func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
+	var sent *fcpb.ConcurrencyServiceBatchRequest
+	client := NewBatchingClient(
+		&testClient{batch: func(
+			_ context.Context,
+			req *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			sent = req
+			return &fcpb.ConcurrencyServiceBatchResponse{ReserveSuccess: make([]bool, len(req.ReserveSlots))}, nil
+		}},
+		streambatcher.BatcherOptions{MaxItems: 10, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: time.Minute},
+		clock.NewRealTimeSource(),
+		nil,
+	)
+	ownerA := workflowEventOwner("wf-a", "run-a", 1)
+	ownerC := workflowEventOwner("wf-c", "run-c", 3)
+	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerA},
+		}},
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerC},
+		}},
+	})
+	for _, r := range results {
+		require.NoError(t, r.err)
+	}
+	require.Equal(t, []string{"a", "b", "c", "d"}, sent.GetReserveSlots())
+	require.Len(t, sent.GetReserveSlotOwners(), 4)
+	protorequire.ProtoEqual(t, ownerA, sent.GetReserveSlotOwners()[0])
+	require.Nil(t, sent.GetReserveSlotOwners()[1].GetOwner())
+	protorequire.ProtoEqual(t, ownerC, sent.GetReserveSlotOwners()[2])
+	require.Nil(t, sent.GetReserveSlotOwners()[3].GetOwner())
+}
+
+func TestBatchingClientOmitsOwnersWhenNoneSet(t *testing.T) {
+	var sent *fcpb.ConcurrencyServiceBatchRequest
+	client := NewBatchingClient(
+		&testClient{batch: func(
+			_ context.Context,
+			req *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			sent = req
+			return &fcpb.ConcurrencyServiceBatchResponse{ReserveSuccess: make([]bool, len(req.ReserveSlots))}, nil
+		}},
+		streambatcher.BatcherOptions{MaxItems: 10, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: time.Minute},
+		clock.NewRealTimeSource(),
+		nil,
+	)
+	client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"a"}}},
+	})
+	require.Nil(t, sent.GetReserveSlotOwners())
 }
