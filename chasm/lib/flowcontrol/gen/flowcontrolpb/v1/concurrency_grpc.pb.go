@@ -20,8 +20,9 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	ConcurrencyService_Batch_FullMethodName = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Batch"
-	ConcurrencyService_Wait_FullMethodName  = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Wait"
+	ConcurrencyService_Batch_FullMethodName    = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Batch"
+	ConcurrencyService_Wait_FullMethodName     = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Wait"
+	ConcurrencyService_Describe_FullMethodName = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Describe"
 )
 
 // ConcurrencyServiceClient is the client API for ConcurrencyService service.
@@ -45,6 +46,10 @@ type ConcurrencyServiceClient interface {
 	Batch(ctx context.Context, in *ConcurrencyServiceBatchRequest, opts ...grpc.CallOption) (*ConcurrencyServiceBatchResponse, error)
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(ctx context.Context, in *ConcurrencyServiceWaitRequest, opts ...grpc.CallOption) (*ConcurrencyServiceWaitResponse, error)
+	// Describe returns the current state of one limiter. It's read-only, but it takes the same
+	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+	// admin API calls it with a background caller type, so history takes the lock at low priority.
+	Describe(ctx context.Context, in *ConcurrencyServiceDescribeRequest, opts ...grpc.CallOption) (*ConcurrencyServiceDescribeResponse, error)
 }
 
 type concurrencyServiceClient struct {
@@ -73,6 +78,15 @@ func (c *concurrencyServiceClient) Wait(ctx context.Context, in *ConcurrencyServ
 	return out, nil
 }
 
+func (c *concurrencyServiceClient) Describe(ctx context.Context, in *ConcurrencyServiceDescribeRequest, opts ...grpc.CallOption) (*ConcurrencyServiceDescribeResponse, error) {
+	out := new(ConcurrencyServiceDescribeResponse)
+	err := c.cc.Invoke(ctx, ConcurrencyService_Describe_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConcurrencyServiceServer is the server API for ConcurrencyService service.
 // All implementations must embed UnimplementedConcurrencyServiceServer
 // for forward compatibility
@@ -94,6 +108,10 @@ type ConcurrencyServiceServer interface {
 	Batch(context.Context, *ConcurrencyServiceBatchRequest) (*ConcurrencyServiceBatchResponse, error)
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(context.Context, *ConcurrencyServiceWaitRequest) (*ConcurrencyServiceWaitResponse, error)
+	// Describe returns the current state of one limiter. It's read-only, but it takes the same
+	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+	// admin API calls it with a background caller type, so history takes the lock at low priority.
+	Describe(context.Context, *ConcurrencyServiceDescribeRequest) (*ConcurrencyServiceDescribeResponse, error)
 	mustEmbedUnimplementedConcurrencyServiceServer()
 }
 
@@ -106,6 +124,9 @@ func (UnimplementedConcurrencyServiceServer) Batch(context.Context, *Concurrency
 }
 func (UnimplementedConcurrencyServiceServer) Wait(context.Context, *ConcurrencyServiceWaitRequest) (*ConcurrencyServiceWaitResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Wait not implemented")
+}
+func (UnimplementedConcurrencyServiceServer) Describe(context.Context, *ConcurrencyServiceDescribeRequest) (*ConcurrencyServiceDescribeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Describe not implemented")
 }
 func (UnimplementedConcurrencyServiceServer) mustEmbedUnimplementedConcurrencyServiceServer() {}
 
@@ -156,6 +177,24 @@ func _ConcurrencyService_Wait_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConcurrencyService_Describe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConcurrencyServiceDescribeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConcurrencyServiceServer).Describe(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConcurrencyService_Describe_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConcurrencyServiceServer).Describe(ctx, req.(*ConcurrencyServiceDescribeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConcurrencyService_ServiceDesc is the grpc.ServiceDesc for ConcurrencyService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -170,6 +209,10 @@ var ConcurrencyService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Wait",
 			Handler:    _ConcurrencyService_Wait_Handler,
+		},
+		{
+			MethodName: "Describe",
+			Handler:    _ConcurrencyService_Describe_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

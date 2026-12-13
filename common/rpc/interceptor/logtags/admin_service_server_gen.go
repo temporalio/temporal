@@ -60,6 +60,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.DescribeClusterResponse:
 		return nil
+	case *adminservice.DescribeConcurrencyLimiterRequest:
+		return nil
+	case *adminservice.DescribeConcurrencyLimiterResponse:
+		return nil
 	case *adminservice.DescribeDLQJobRequest:
 		return nil
 	case *adminservice.DescribeDLQJobResponse:
@@ -218,6 +222,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 			tag.WorkflowRunID(r.GetExecution().GetRunId()),
 		}
 	case *adminservice.RefreshWorkflowTasksResponse:
+		return nil
+	case *adminservice.ReleaseConcurrencySlotsRequest:
+		return nil
+	case *adminservice.ReleaseConcurrencySlotsResponse:
 		return nil
 	case *adminservice.RemoveRemoteClusterRequest:
 		return nil

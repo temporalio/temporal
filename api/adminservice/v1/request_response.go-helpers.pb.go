@@ -3520,6 +3520,154 @@ func (this *ForceUnloadTaskQueuePartitionResponse) Equal(that interface{}) bool 
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type DescribeConcurrencyLimiterRequest to the protobuf v3 wire format
+func (val *DescribeConcurrencyLimiterRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DescribeConcurrencyLimiterRequest from the protobuf v3 wire format
+func (val *DescribeConcurrencyLimiterRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DescribeConcurrencyLimiterRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DescribeConcurrencyLimiterRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DescribeConcurrencyLimiterRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DescribeConcurrencyLimiterRequest
+	switch t := that.(type) {
+	case *DescribeConcurrencyLimiterRequest:
+		that1 = t
+	case DescribeConcurrencyLimiterRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type DescribeConcurrencyLimiterResponse to the protobuf v3 wire format
+func (val *DescribeConcurrencyLimiterResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DescribeConcurrencyLimiterResponse from the protobuf v3 wire format
+func (val *DescribeConcurrencyLimiterResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DescribeConcurrencyLimiterResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DescribeConcurrencyLimiterResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DescribeConcurrencyLimiterResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DescribeConcurrencyLimiterResponse
+	switch t := that.(type) {
+	case *DescribeConcurrencyLimiterResponse:
+		that1 = t
+	case DescribeConcurrencyLimiterResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type ReleaseConcurrencySlotsRequest to the protobuf v3 wire format
+func (val *ReleaseConcurrencySlotsRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ReleaseConcurrencySlotsRequest from the protobuf v3 wire format
+func (val *ReleaseConcurrencySlotsRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ReleaseConcurrencySlotsRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ReleaseConcurrencySlotsRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ReleaseConcurrencySlotsRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ReleaseConcurrencySlotsRequest
+	switch t := that.(type) {
+	case *ReleaseConcurrencySlotsRequest:
+		that1 = t
+	case ReleaseConcurrencySlotsRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type ReleaseConcurrencySlotsResponse to the protobuf v3 wire format
+func (val *ReleaseConcurrencySlotsResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ReleaseConcurrencySlotsResponse from the protobuf v3 wire format
+func (val *ReleaseConcurrencySlotsResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ReleaseConcurrencySlotsResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ReleaseConcurrencySlotsResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ReleaseConcurrencySlotsResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ReleaseConcurrencySlotsResponse
+	switch t := that.(type) {
+	case *ReleaseConcurrencySlotsResponse:
+		that1 = t
+	case ReleaseConcurrencySlotsResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type GetTaskQueueUserDataRequest to the protobuf v3 wire format
 func (val *GetTaskQueueUserDataRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
