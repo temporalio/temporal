@@ -231,11 +231,13 @@ func (h *Handler) applyBatch(
 		getWakeLevel:   func(wantTokens int32) (int64, bool) { return h.getWakeLevel(key, wantTokens) },
 	}
 
-	ctxs := make([]context.Context, len(items))
-	for i, it := range items {
-		ctxs[i] = it.ctx
-	}
-	batchCtx, cancel := contextutil.WithLatestDeadline(ctxs...)
+	batchCtx, cancel := contextutil.WithLatestDeadline(func(yield func(context.Context) bool) {
+		for _, it := range items {
+			if !yield(it.ctx) {
+				return
+			}
+		}
+	})
 	defer cancel()
 
 	if needStart {

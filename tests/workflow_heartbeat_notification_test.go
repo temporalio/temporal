@@ -176,7 +176,7 @@ func (s *WorkflowHeartbeatNotificationSuite) receiveNotification(
 	resp, request := s.pollNotification(env, tv, background)
 	s.respondNotification(env, tv, resp.GetTaskToken(), &workerpb.WorkflowHeartbeatNotificationResult{
 		Outcome: workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_ACCEPTED,
-	})
+	}, "outcome_accepted")
 	return request
 }
 
@@ -203,6 +203,7 @@ func (s *WorkflowHeartbeatNotificationSuite) respondNotification(
 	tv *testvars.TestVars,
 	taskToken []byte,
 	result *workerpb.WorkflowHeartbeatNotificationResult,
+	expectedResult string,
 ) {
 	capture := env.StartNamespaceMetricCapture()
 	data, err := proto.Marshal(&workerservicepb.ExecuteCommandsResponse{Results: []*workerpb.WorkerCommandResult{{
@@ -226,7 +227,7 @@ func (s *WorkflowHeartbeatNotificationSuite) respondNotification(
 	s.Await(func(s *WorkflowHeartbeatNotificationSuite) {
 		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
 		s.Len(results, 1)
-		s.Equal(workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(result.GetOutcome())], results[0].Tags["result"])
+		s.Equal(expectedResult, results[0].Tags["result"])
 	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 }
 
@@ -423,27 +424,41 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterRepeatedHeartb
 
 // #scenario-13: A delayed notification gets a token mismatch after the worker switches tasks.
 func (s *WorkflowHeartbeatNotificationSuite) TestStaleNotificationAfterHeartbeat() {
-	env := s.newEnv()
-	tv := env.Tv()
-	start := s.startWorkflow(env, tv, false)
-	task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
-	s.signal(env, tv, start.GetRunId())
-	currentTask := s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
-		ForceCreateNewWorkflowTask: true,
-		ReturnNewWorkflowTask:      true,
-	}).GetWorkflowTask()
-	s.NotEmpty(currentTask.GetTaskToken())
-	s.NotEqual(task.GetTaskToken(), currentTask.GetTaskToken())
+	for _, tc := range []struct {
+		name                string
+		hasCurrentTaskToken bool
+		expectedResult      string
+	}{
+		{name: "no current task", expectedResult: "outcome_mismatch_empty_token"},
+		{name: "different task", hasCurrentTaskToken: true, expectedResult: "outcome_mismatch_different_token"},
+	} {
+		s.Run(tc.name, func(s *WorkflowHeartbeatNotificationSuite) {
+			env := s.newEnv()
+			tv := env.Tv()
+			start := s.startWorkflow(env, tv, false)
+			task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
+			s.signal(env, tv, start.GetRunId())
+			currentTask := s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+				ForceCreateNewWorkflowTask: true,
+				ReturnNewWorkflowTask:      true,
+			}).GetWorkflowTask()
+			s.NotEmpty(currentTask.GetTaskToken())
+			s.NotEqual(task.GetTaskToken(), currentTask.GetTaskToken())
 
-	response, notification := s.pollNotification(env, tv, nil)
-	s.requireNotificationToken(notification, tv, start.GetRunId(), task.GetTaskToken())
-	s.respondNotification(env, tv, response.GetTaskToken(), &workerpb.WorkflowHeartbeatNotificationResult{
-		Outcome:          workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH,
-		CurrentTaskToken: currentTask.GetTaskToken(),
-	})
+			response, notification := s.pollNotification(env, tv, nil)
+			s.requireNotificationToken(notification, tv, start.GetRunId(), task.GetTaskToken())
+			result := &workerpb.WorkflowHeartbeatNotificationResult{
+				Outcome: workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH,
+			}
+			if tc.hasCurrentTaskToken {
+				result.CurrentTaskToken = currentTask.GetTaskToken()
+			}
+			s.respondNotification(env, tv, response.GetTaskToken(), result, tc.expectedResult)
 
-	s.signal(env, tv, start.GetRunId())
-	s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), currentTask.GetTaskToken())
+			s.signal(env, tv, start.GetRunId())
+			s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), currentTask.GetTaskToken())
+		})
+	}
 }
 
 // TestUpdateAdmissionNotifiesHeldWorkflowTask covers the Update admission path, which skips persistence.

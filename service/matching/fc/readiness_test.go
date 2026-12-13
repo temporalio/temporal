@@ -33,10 +33,13 @@ func (s *readinessSuite) newReadiness() *Readiness {
 }
 
 type testLimiter struct {
+	limiterStateBase
 	rs        *readinessShard
 	wakeCount int
 	onSync    func(*readinessSyncUpdate)
 }
+
+func (*testLimiter) droppableLocked(gcParameters) bool { return false }
 
 func (l *testLimiter) syncLocked(update *readinessSyncUpdate) {
 	if l.onSync != nil {
@@ -56,7 +59,7 @@ func (cb *testCallback) OnReady() {
 }
 
 func (s *readinessSuite) newLimiter(r *Readiness, ns namespace.ID) *testLimiter {
-	return &testLimiter{rs: r.getShard(ns)}
+	return &testLimiter{rs: r.getShard(ns), limiterStateBase: limiterStateBase{pins: 1}}
 }
 
 func (s *readinessSuite) newCallback(notifications chan<- string, name string) *testCallback {
@@ -106,7 +109,7 @@ func (s *readinessSuite) TestRepeatedRegistrationNotifiesOnce() {
 	s.requireNotifications(notifications)
 }
 
-func (s *readinessSuite) TestRegistrationUpdatesPriority() {
+func (s *readinessSuite) TestRegistrationKeepsBestPriority() {
 	r := s.newReadiness()
 	limiter := s.newLimiter(r, "namespace")
 	notifications := make(chan string, 8)
@@ -114,6 +117,7 @@ func (s *readinessSuite) TestRegistrationUpdatesPriority() {
 	s.register(limiter, first, 20)
 	s.register(limiter, second, 10)
 	s.register(limiter, first, 5)
+	s.register(limiter, first, 15)
 
 	s.wake(limiter, 1)
 	s.requireNotifications(notifications, "first")

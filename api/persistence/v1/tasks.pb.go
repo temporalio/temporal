@@ -105,9 +105,13 @@ type TaskInfo struct {
 	Stamp    int32         `protobuf:"varint,9,opt,name=stamp,proto3" json:"stamp,omitempty"`
 	Priority *v12.Priority `protobuf:"bytes,10,opt,name=priority,proto3" json:"priority,omitempty"`
 	// Reference to any chasm component associated with this task
-	ComponentRef  []byte `protobuf:"bytes,11,opt,name=component_ref,json=componentRef,proto3" json:"component_ref,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ComponentRef []byte `protobuf:"bytes,11,opt,name=component_ref,json=componentRef,proto3" json:"component_ref,omitempty"`
+	// The session directive the task was added with. A spooled task keeps it so that, when the task is read back, Matching
+	// knows whether it belongs to a workflow bound to a session worker. Unset means no session, or a task spooled by an
+	// older Matching; such a task is treated as an ordinary sticky task.
+	SessionDirective *v11.TaskSessionDirective `protobuf:"bytes,12,opt,name=session_directive,json=sessionDirective,proto3" json:"session_directive,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *TaskInfo) Reset() {
@@ -213,6 +217,13 @@ func (x *TaskInfo) GetPriority() *v12.Priority {
 func (x *TaskInfo) GetComponentRef() []byte {
 	if x != nil {
 		return x.ComponentRef
+	}
+	return nil
+}
+
+func (x *TaskInfo) GetSessionDirective() *v11.TaskSessionDirective {
+	if x != nil {
+		return x.SessionDirective
 	}
 	return nil
 }
@@ -776,7 +787,7 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x11AllocatedTaskInfo\x12@\n" +
 	"\x04data\x18\x01 \x01(\v2,.temporal.server.api.persistence.v1.TaskInfoR\x04data\x12\x1b\n" +
 	"\ttask_pass\x18\x03 \x01(\x03R\btaskPass\x12\x17\n" +
-	"\atask_id\x18\x02 \x01(\x03R\x06taskId\"\xac\x04\n" +
+	"\atask_id\x18\x02 \x01(\x03R\x06taskId\"\x91\x05\n" +
 	"\bTaskInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -792,7 +803,8 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x05stamp\x18\t \x01(\x05R\x05stamp\x12<\n" +
 	"\bpriority\x18\n" +
 	" \x01(\v2 .temporal.api.common.v1.PriorityR\bpriority\x12#\n" +
-	"\rcomponent_ref\x18\v \x01(\fR\fcomponentRef\"\x83\x06\n" +
+	"\rcomponent_ref\x18\v \x01(\fR\fcomponentRef\x12c\n" +
+	"\x11session_directive\x18\f \x01(\v26.temporal.server.api.taskqueue.v1.TaskSessionDirectiveR\x10sessionDirective\"\x83\x06\n" +
 	"\rTaskQueueInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12A\n" +
@@ -863,10 +875,11 @@ var file_temporal_server_api_persistence_v1_tasks_proto_goTypes = []any{
 	(*v1.VectorClock)(nil),             // 10: temporal.server.api.clock.v1.VectorClock
 	(*v11.TaskVersionDirective)(nil),   // 11: temporal.server.api.taskqueue.v1.TaskVersionDirective
 	(*v12.Priority)(nil),               // 12: temporal.api.common.v1.Priority
-	(v13.TaskQueueType)(0),             // 13: temporal.api.enums.v1.TaskQueueType
-	(v13.TaskQueueKind)(0),             // 14: temporal.api.enums.v1.TaskQueueKind
-	(*v11.FairLevel)(nil),              // 15: temporal.server.api.taskqueue.v1.FairLevel
-	(*anypb.Any)(nil),                  // 16: google.protobuf.Any
+	(*v11.TaskSessionDirective)(nil),   // 13: temporal.server.api.taskqueue.v1.TaskSessionDirective
+	(v13.TaskQueueType)(0),             // 14: temporal.api.enums.v1.TaskQueueType
+	(v13.TaskQueueKind)(0),             // 15: temporal.api.enums.v1.TaskQueueKind
+	(*v11.FairLevel)(nil),              // 16: temporal.server.api.taskqueue.v1.FairLevel
+	(*anypb.Any)(nil),                  // 17: google.protobuf.Any
 }
 var file_temporal_server_api_persistence_v1_tasks_proto_depIdxs = []int32{
 	1,  // 0: temporal.server.api.persistence.v1.AllocatedTaskInfo.data:type_name -> temporal.server.api.persistence.v1.TaskInfo
@@ -875,23 +888,24 @@ var file_temporal_server_api_persistence_v1_tasks_proto_depIdxs = []int32{
 	10, // 3: temporal.server.api.persistence.v1.TaskInfo.clock:type_name -> temporal.server.api.clock.v1.VectorClock
 	11, // 4: temporal.server.api.persistence.v1.TaskInfo.version_directive:type_name -> temporal.server.api.taskqueue.v1.TaskVersionDirective
 	12, // 5: temporal.server.api.persistence.v1.TaskInfo.priority:type_name -> temporal.api.common.v1.Priority
-	13, // 6: temporal.server.api.persistence.v1.TaskQueueInfo.task_type:type_name -> temporal.api.enums.v1.TaskQueueType
-	14, // 7: temporal.server.api.persistence.v1.TaskQueueInfo.kind:type_name -> temporal.api.enums.v1.TaskQueueKind
-	9,  // 8: temporal.server.api.persistence.v1.TaskQueueInfo.expiry_time:type_name -> google.protobuf.Timestamp
-	9,  // 9: temporal.server.api.persistence.v1.TaskQueueInfo.last_update_time:type_name -> google.protobuf.Timestamp
-	4,  // 10: temporal.server.api.persistence.v1.TaskQueueInfo.subqueues:type_name -> temporal.server.api.persistence.v1.SubqueueInfo
-	7,  // 11: temporal.server.api.persistence.v1.TaskQueueInfo.partition_scale_state:type_name -> temporal.server.api.persistence.v1.PartitionScaleState
-	3,  // 12: temporal.server.api.persistence.v1.TaskQueueInfo.exclusive_worker_assignment:type_name -> temporal.server.api.persistence.v1.ExclusiveWorkerAssignment
-	6,  // 13: temporal.server.api.persistence.v1.SubqueueInfo.key:type_name -> temporal.server.api.persistence.v1.SubqueueKey
-	15, // 14: temporal.server.api.persistence.v1.SubqueueInfo.fair_ack_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
-	15, // 15: temporal.server.api.persistence.v1.SubqueueInfo.fair_max_read_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
-	5,  // 16: temporal.server.api.persistence.v1.SubqueueInfo.top_k_fairness_counts:type_name -> temporal.server.api.persistence.v1.FairnessKeyCount
-	16, // 17: temporal.server.api.persistence.v1.PartitionScaleState.private_scaler_state:type_name -> google.protobuf.Any
-	18, // [18:18] is the sub-list for method output_type
-	18, // [18:18] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	13, // 6: temporal.server.api.persistence.v1.TaskInfo.session_directive:type_name -> temporal.server.api.taskqueue.v1.TaskSessionDirective
+	14, // 7: temporal.server.api.persistence.v1.TaskQueueInfo.task_type:type_name -> temporal.api.enums.v1.TaskQueueType
+	15, // 8: temporal.server.api.persistence.v1.TaskQueueInfo.kind:type_name -> temporal.api.enums.v1.TaskQueueKind
+	9,  // 9: temporal.server.api.persistence.v1.TaskQueueInfo.expiry_time:type_name -> google.protobuf.Timestamp
+	9,  // 10: temporal.server.api.persistence.v1.TaskQueueInfo.last_update_time:type_name -> google.protobuf.Timestamp
+	4,  // 11: temporal.server.api.persistence.v1.TaskQueueInfo.subqueues:type_name -> temporal.server.api.persistence.v1.SubqueueInfo
+	7,  // 12: temporal.server.api.persistence.v1.TaskQueueInfo.partition_scale_state:type_name -> temporal.server.api.persistence.v1.PartitionScaleState
+	3,  // 13: temporal.server.api.persistence.v1.TaskQueueInfo.exclusive_worker_assignment:type_name -> temporal.server.api.persistence.v1.ExclusiveWorkerAssignment
+	6,  // 14: temporal.server.api.persistence.v1.SubqueueInfo.key:type_name -> temporal.server.api.persistence.v1.SubqueueKey
+	16, // 15: temporal.server.api.persistence.v1.SubqueueInfo.fair_ack_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
+	16, // 16: temporal.server.api.persistence.v1.SubqueueInfo.fair_max_read_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
+	5,  // 17: temporal.server.api.persistence.v1.SubqueueInfo.top_k_fairness_counts:type_name -> temporal.server.api.persistence.v1.FairnessKeyCount
+	17, // 18: temporal.server.api.persistence.v1.PartitionScaleState.private_scaler_state:type_name -> google.protobuf.Any
+	19, // [19:19] is the sub-list for method output_type
+	19, // [19:19] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_persistence_v1_tasks_proto_init() }

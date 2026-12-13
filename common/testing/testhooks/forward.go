@@ -1,7 +1,13 @@
-// TODO: Remove this forwarding file once all callers use go.temporal.io/testx/testhooks.
+// TODO: Remove this forwarding file once all callers use go.temporal.io/testx/failpoint/testonlyfailpoint.
 package testhooks
 
-import testxhooks "go.temporal.io/testx/testhooks"
+import (
+	"go.temporal.io/testx/failpoint"
+	testxhooks "go.temporal.io/testx/failpoint/testonlyfailpoint"
+)
+
+// Enabled is true when test hooks exist: wrap work that only a hook needs in `if Enabled { ... }`.
+const Enabled = testxhooks.Enabled
 
 // TestHooks is the registry of active test hooks used by the server.
 // It should be obtained through Fx and used with [Get] and [Set].
@@ -19,6 +25,10 @@ func NewHook[T any, S any](key Key[T, S], value T) Hook {
 
 func NewTestHooks() TestHooks {
 	return testxhooks.NewTestHooks()
+}
+
+func NewTestHooksOn(registry *failpoint.Registry) TestHooks {
+	return testxhooks.NewTestHooksOn(registry)
 }
 
 // Get gets the value of a test hook from the registry.

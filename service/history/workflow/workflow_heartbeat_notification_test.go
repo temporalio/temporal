@@ -213,21 +213,19 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 		{
 			name:           "worker accepted",
 			resp:           whnWorkerResponse(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_ACCEPTED, nil),
-			expectedResult: "OUTCOME_ACCEPTED",
+			expectedResult: "outcome_accepted",
 		},
 		{
 			name:           "task token mismatch",
 			resp:           whnWorkerResponse(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH, []byte("current-token")),
-			expectedResult: "OUTCOME_TASK_TOKEN_MISMATCH",
+			expectedResult: "outcome_mismatch_different_token",
 			expectedLog:    "WHN: Workflow heartbeat notification task token mismatch",
 			expectedLevel:  "info",
 		},
 		{
 			name:           "no current task",
 			resp:           whnWorkerResponse(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH, nil),
-			expectedResult: "OUTCOME_TASK_TOKEN_MISMATCH",
-			expectedLog:    "WHN: Workflow heartbeat notification task token mismatch",
-			expectedLevel:  "info",
+			expectedResult: "outcome_mismatch_empty_token",
 		},
 		{
 			name: "empty synchronous response",
@@ -390,6 +388,8 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": signaled}, latencies[0].Tags)
 			if tc.expectedLog != "" {
 				require.Equal(t, logEntry{message: tc.expectedLog, level: tc.expectedLevel}, await.Rcv(t, logs))
+			} else {
+				require.Empty(t, logs)
 			}
 		})
 	}

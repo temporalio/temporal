@@ -64,6 +64,11 @@ type ScheduleTestEnv struct {
 
 func newScheduleEnv(t *testing.T, opts ...testcore.TestOption) *ScheduleTestEnv {
 	t.Helper()
+	// CHASM creation is on by default; these tests opt into V2 via the experiment
+	// header, so pin V1 creation unless the caller overrides it.
+	opts = append([]testcore.TestOption{
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerCreation, false),
+	}, opts...)
 	opts = append(opts, testcore.WithDynamicConfig(dynamicconfig.FrontendAllowedExperiments, []string{"*"}))
 	env := testcore.NewEnv(t, opts...)
 	t.Cleanup(func() {

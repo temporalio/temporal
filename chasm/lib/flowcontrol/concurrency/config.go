@@ -7,6 +7,8 @@ import (
 	"go.temporal.io/server/common/streambatcher"
 )
 
+// TODO(fc): make batcher options namespace-level settings?
+
 var defaultServerBatcherOptions = streambatcher.BatcherOptions{
 	MaxItems:      100,
 	MinDelay:      5 * time.Millisecond,
@@ -14,10 +16,30 @@ var defaultServerBatcherOptions = streambatcher.BatcherOptions{
 	IdleTime:      time.Minute,
 	ClearInterval: time.Hour,
 }
+
 var ServerBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
 	"flowcontrol.concurrency.serverBatcher",
 	defaultServerBatcherOptions,
 	`Batcher options for concurrency limiter requests on server. Requires server restart.`,
+)
+
+var defaultClientBatcherOptions = streambatcher.BatcherOptions{
+	MaxItems:      50,
+	MinDelay:      5 * time.Millisecond,
+	MaxDelay:      10 * time.Millisecond,
+	IdleTime:      time.Minute,
+	ClearInterval: time.Hour,
+}
+
+var MatchingClientBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
+	"flowcontrol.concurrency.matchingClientBatcher",
+	defaultClientBatcherOptions,
+	`Batcher options for concurrency limiter requests from matching. Requires server restart.`,
+)
+var HistoryClientBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
+	"flowcontrol.concurrency.historyClientBatcher",
+	defaultClientBatcherOptions,
+	`Batcher options for concurrency limiter releases from history transfer queue/CHASM activities. Requires server restart.`,
 )
 
 type WaitLongPollOptions struct {

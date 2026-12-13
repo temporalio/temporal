@@ -2,6 +2,7 @@ package fc
 
 import (
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -18,7 +19,7 @@ const maxLocalLimiterTokens = 1
 var ErrLocalLimiterBlocked = serviceerror.NewFailedPrecondition("blocked by local limiter")
 
 type localLimiterState struct {
-	rs *readinessShard
+	limiterStateBase
 
 	params simplelimiter.Params
 	lim    simplelimiter.Ready
@@ -37,13 +38,15 @@ func (rs *readinessShard) getLocalLimiter(nsID namespace.ID, key string) *localL
 
 	mapkey := nsID.String() + key
 	if lls, ok := rs.localLimiters[mapkey]; ok {
+		rs.pinLocked(lls)
 		return lls
 	}
 	lls := &localLimiterState{
-		rs:     rs,
-		params: simplelimiter.NoLimit(),
+		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID)), limiterType: uint16(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT)},
+		params:           simplelimiter.NoLimit(),
 	}
 	rs.localLimiters[mapkey] = lls
+	rs.created++
 	return lls
 }
 
@@ -96,7 +99,9 @@ func (lls *localLimiterState) syncLocked(rsu *readinessSyncUpdate) {
 
 	if len(rsu.waiters) == 0 {
 		if lls.tmr != nil {
-			lls.tmr.Stop()
+			if lls.tmr.Stop() {
+				lls.pins--
+			}
 			lls.tmr = nil
 		}
 		return
@@ -104,12 +109,28 @@ func (lls *localLimiterState) syncLocked(rsu *readinessSyncUpdate) {
 
 	delay := lim.Delay(now)
 	if lls.tmr != nil {
-		lls.tmr.Reset(delay)
+		if !lls.tmr.Reset(delay) {
+			lls.pins++
+		}
 	} else {
+		lls.pins++
 		lls.tmr = lls.rs.r.timeSource.AfterFunc(delay, lls.onTimer)
 	}
 }
 
 func (lls *localLimiterState) onTimer() {
+	defer lls.unpin()
 	_ = lls.rs.update(lls, notifySync, func() error { return nil })
+}
+
+func (lls *localLimiterState) droppableLocked(params gcParameters) bool {
+	// A localLimiterState is droppable if it would be initialized in the same effective state
+	// that it's in now. That's trivially true if it's completely blocked (Never) or has no
+	// limit (!Limited). For a positive non-infinite limit, it would be initialized with a full
+	// burst allowed, so return true if a full burst would be allowed right now.
+	return lls.params.Never() || !lls.params.Limited() || lls.lim.Delay(params.now.UnixNano()) <= -lls.params.Burst
+}
+
+func (lls *localLimiterState) unpin() {
+	lls.rs.unpin(lls)
 }

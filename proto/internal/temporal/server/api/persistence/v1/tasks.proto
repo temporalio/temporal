@@ -34,6 +34,10 @@ message TaskInfo {
   temporal.api.common.v1.Priority priority = 10;
   // Reference to any chasm component associated with this task
   bytes component_ref = 11;
+  // The session directive the task was added with. A spooled task keeps it so that, when the task is read back, Matching
+  // knows whether it belongs to a workflow bound to a session worker. Unset means no session, or a task spooled by an
+  // older Matching; such a task is treated as an ordinary sticky task.
+  temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 12;
 }
 
 // task_queue column

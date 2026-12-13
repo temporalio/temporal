@@ -447,6 +447,35 @@ func (env *VersioningTestEnv) unsetCurrentDeployment(s parallelsuite.Scope, tv *
 	env.waitForDeploymentDataPropagation(s, tv, versionStatusDraining, false, tqTypeWf)
 }
 
+// setTaskQueueRouting sets the Current version of tv's task queue to current (unversioned when nil), ramping to
+// ramping at 100% when it is not nil, and registers the other versions, for workflow and activity tasks.
+func (env *VersioningTestEnv) setTaskQueueRouting(s parallelsuite.Scope, tv *testvars.TestVars, revision int64, current, ramping *testvars.TestVars, others ...*testvars.TestVars) {
+	routingConfig := &deploymentpb.RoutingConfig{CurrentVersionChangedTime: timestamp.TimePtr(time.Now()), RevisionNumber: revision}
+	versions := map[string]*deploymentspb.WorkerDeploymentVersionData{}
+	for _, other := range others {
+		versions[other.BuildID()] = &deploymentspb.WorkerDeploymentVersionData{Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING}
+	}
+	if current != nil {
+		routingConfig.CurrentDeploymentVersion = current.ExternalDeploymentVersion()
+		versions[current.BuildID()] = &deploymentspb.WorkerDeploymentVersionData{Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}
+	}
+	if ramping != nil {
+		routingConfig.RampingDeploymentVersion = ramping.ExternalDeploymentVersion()
+		routingConfig.RampingVersionPercentage = 100
+		routingConfig.RampingVersionChangedTime = timestamp.TimePtr(time.Now())
+		routingConfig.RampingVersionPercentageChangedTime = timestamp.TimePtr(time.Now())
+		versions[ramping.BuildID()] = &deploymentspb.WorkerDeploymentVersionData{Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING}
+	}
+	env.syncTaskQueueDeploymentDataWithRoutingConfig(s, tv, routingConfig, versions, nil, tqTypeWf, tqTypeAct)
+	// Wait on the new Current and ramping versions themselves: tv may be the version that just stopped being Current.
+	if current != nil {
+		env.waitForDeploymentDataPropagation(s, current, versionStatusCurrent, false, tqTypeWf, tqTypeAct)
+	}
+	if ramping != nil {
+		env.waitForDeploymentDataPropagation(s, ramping, versionStatusRamping, false, tqTypeWf, tqTypeAct)
+	}
+}
+
 func (env *VersioningTestEnv) setRampingDeployment(
 	s parallelsuite.Scope,
 	tv *testvars.TestVars,

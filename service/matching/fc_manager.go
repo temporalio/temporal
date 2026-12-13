@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 
@@ -10,6 +11,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/server/service/matching/simplelimiter"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -18,7 +20,8 @@ type fcManager struct {
 	rateLimitManager *rateLimitManager
 	readiness        *fc.Readiness
 
-	// cached limiter keys
+	// cached values
+	nsID     namespace.ID
 	localKey string
 }
 
@@ -31,9 +34,38 @@ func newFCManager(
 		partition:        partition,
 		rateLimitManager: rateLimitManager,
 		readiness:        readiness,
+		nsID:             namespace.ID(partition.NamespaceId()),
 	}
 	m.localKey = m.localLimiterKey()
 	return m
+}
+
+// TaskReady checks if a task is ready to dispatch using the flow control system, using only
+// local information at this phase. On error (not ready), cb will be registered to get a
+// callback when it may be ready. On success, a flow control transaction will be registered on
+// task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
+// control protocol should be followed (see fc.Readiness.NewTx).
+func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
+	tx := m.readiness.NewTx(m.nsID, task, cb)
+
+	var err error
+	if task.isForwarded() {
+		// The partition that forwarded this task already did Check, so we shouldn't Check
+		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
+		// back to the forwarding partition.
+		err = tx.SkipCheck()
+	} else {
+		err = tx.Check()
+	}
+	if err != nil {
+		tx = nil // avoid holding reference to closed tx and limiter state
+	}
+	task.fcTx = tx // attach to task so we can use it in matching engine
+	return err
+}
+
+func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
+	m.readiness.CancelAllCallbacks(m.nsID, cb)
 }
 
 func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {
@@ -59,11 +91,10 @@ func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int3
 			return 0
 		}
 	}
-	nsID := namespace.ID(m.partition.NamespaceId())
 	// TODO(fc): Consider: optimize this to Check a batch at once instead of once at a time?
 	granted := int32(0)
 	for ; granted < requested; granted++ {
-		tx := m.readiness.NewTx(nsID, task, nil)
+		tx := m.readiness.NewTx(m.nsID, task, nil)
 		if err := tx.Check(); err != nil {
 			break
 		}
@@ -79,18 +110,17 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
 	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
 	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).
-	limiters = m.updateLocalRateLimiter(limiters)
+	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
 	return limiters, nil
 }
 
-func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter) []fc.Limiter {
+func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
 	lim := fc.Limiter{
 		Type:   enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT,
 		Key:    m.localKey,
 		Source: fc.LimiterSourceConfig,
 	}
-	wholeQueueLimit := m.rateLimitManager.GetWholeQueueLimit()
 	if wholeQueueLimit == nil || !wholeQueueLimit.Limited() && !wholeQueueLimit.Never() {
 		// currently there is always some whole queue limit (after Start), so this is unreachable
 		return m.removeLimiter(lim, limiters)
@@ -155,4 +185,13 @@ func (m *fcManager) localLimiterKey() string {
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
 	return "fk" + m.localKey + "/" + fkey
+}
+
+func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
+	switch {
+	case errors.Is(err, fc.ErrLocalLimiterBlocked):
+		return syncMatchRateLimited
+	default:
+		return syncMatchUnspecified
+	}
 }
