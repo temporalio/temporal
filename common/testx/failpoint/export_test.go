@@ -14,9 +14,6 @@ func UndeclaredSwitch(name string) Switch {
 	return Switch{keyBase{name: name}}
 }
 
-// MaxScopes is the number of counters that a key and a rule keep, one for each scope.
-var MaxScopes = maxScopes
-
 // Cutoffs returns the cutoffs that the fire probability and weights make on the draw grid.
 var Cutoffs = cutoffs
 
