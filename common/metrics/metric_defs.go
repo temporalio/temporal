@@ -950,6 +950,10 @@ var (
 		"task_terminal_failures",
 		WithDescription("The number of times a history task failed with a terminal failure, causing it to be sent to the DLQ."),
 	)
+	TaskDLQErrorRuleMatches = NewCounterDef(
+		"task_dlq_error_rule_matches",
+		WithDescription("The number of history task processing errors that matched a rule in history.TaskDLQErrorRules and caused the task to be marked as terminally failed."),
+	)
 	TaskDLQFailures = NewCounterDef(
 		"task_dlq_failures",
 		WithDescription("The number of times we failed to send a history task to the DLQ."),
