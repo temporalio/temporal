@@ -234,13 +234,15 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 	if internal {
 		return v.validateInternalCallback(namespaceName, cb)
 	}
-	userHeaderCount := len(lowerCaseHeaders)
-	if rawURL == commonnexus.SystemCallbackURL {
-		if _, ok := lowerCaseHeaders[strings.ToLower(commonnexus.CallbackTokenHeader)]; ok {
-			userHeaderCount--
+	var userHeaderKeys []string
+	for key := range lowerCaseHeaders {
+		// nexus-operation-id is used by older workflow operation handlers.
+		if key == strings.ToLower(commonnexus.CallbackTokenHeader) || key == nexus.HeaderOperationToken || key == "nexus-operation-id" {
+			continue
 		}
+		userHeaderKeys = append(userHeaderKeys, key)
 	}
-	if userHeaderCount > 0 {
+	if len(userHeaderKeys) > 0 {
 		rejected := v.config.RejectNexusHeaders(namespaceName)
 		deliveryPath := "outbound"
 		if rawURL == commonnexus.SystemCallbackURL {
@@ -251,15 +253,15 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 			metrics.StringTag("delivery_path", deliveryPath),
 			metrics.StringTag("rejected", fmt.Sprint(rejected)),
 		)
-		v.config.Logger.Info("Nexus callback with user headers attached",
-			tag.WorkflowNamespace(namespaceName),
-			tag.NexusStageHandlerInbound,
-			tag.String("delivery_path", deliveryPath),
-			tag.Int("header_count", userHeaderCount),
-			tag.Bool("rejected", rejected),
-		)
 		if rejected {
-			return serviceerror.NewInvalidArgument("nexus callback headers are not allowed")
+			v.config.Logger.Info("Nexus callback with user headers rejected",
+				tag.WorkflowNamespace(namespaceName),
+				tag.NexusStageHandlerInbound,
+				tag.String("delivery_path", deliveryPath),
+				tag.Int("header_count", len(userHeaderKeys)),
+			)
+			slices.Sort(userHeaderKeys)
+			return serviceerror.NewInvalidArgumentf("nexus callback headers are not allowed: %s", strings.Join(userHeaderKeys, ", "))
 		}
 	}
 	return nil

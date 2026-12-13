@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	nexussdk "github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -258,7 +259,12 @@ func TestNexusCallbackHeaderPolicy(t *testing.T) {
 		{name: "reject headers", headers: map[string]string{"X-Token": "secret"}, reject: true, wantErr: "nexus callback headers are not allowed", wantMetric: true, wantPath: "outbound"},
 		{name: "allow headerless callback", reject: true},
 		{name: "allow standard system token", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token"}, reject: true},
+		{name: "allow workflow SDK headers", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token", "nexus-operation-id": "operation-id"}, reject: true},
+		{name: "allow activity SDK headers", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token"}, reject: true},
+		{name: "allow standard token on external callback", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token"}, reject: true},
+		{name: "allow SDK headers on external callback", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token"}, reject: true},
 		{name: "reject extra system header", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantErr: "nexus callback headers are not allowed", wantMetric: true, wantPath: "system"},
+		{name: "reject extra external header", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantErr: "x-auth", wantMetric: true, wantPath: "outbound"},
 		{name: "exclude internal callback", url: chasm.NexusCompletionHandlerURL, headers: map[string]string{nexus.CallbackTokenHeader: "invalid"}, reject: true, wantErr: "invalid internal callback component reference"},
 	}
 	for _, tc := range cases {
