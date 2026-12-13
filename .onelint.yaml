@@ -1,11 +1,11 @@
-version: 0.30.0
+version: 0.32.0
 
 sources:
-  lintx: github.com/temporalio/lintx@v1.6.0
+  canon: github.com/temporalio/canon@v1.8.0
   parallelsuitelint: ./common/testx/parallelsuitelint
 
 extends:
-  - lintx/presets/go
+  - canon/standard-go
 
 exclude:
   - "/api*"
@@ -13,28 +13,36 @@ exclude:
   - "/.git"
 
 formatters:
+  # The Makefile formats the internal and CHASM protos separately.
+  canon/buf-format: false
+  canon/buildifier: false
+  canon/shfmt: false
   golangci-lint:
     # Keep the existing gci and goimports formatting rules.
-    gofumpt: false # onelint:override lintx/go
+    gofumpt: false # onelint:override canon/standard-go
     goimports: true
-  # The Makefile formats the internal and CHASM protos separately.
-  lintx/buf-format: false
-  lintx/buildifier: false
-  lintx/shfmt: false
 
 linters:
+  canon/actionlint: true
+  # The Makefile lints compiled proto descriptors.
+  canon/buf-lint: false
+  canon/hadolint: false
+  # The standalone shell-check target checks *.sh files.
+  canon/shellcheck: false
   golangci-lint:
     checks:
+      # Temporal does not use the canon style checks.
+      canon/style: false # onelint:override canon/standard-go
       depguard:
         settings:
           rules:
             onelint:
               deny:
                 # Keep Temporal's diagnostic for the disallowed UUID package.
-                - pkg: github.com/pborman/uuid # onelint:override lintx/go
+                - pkg: github.com/pborman/uuid # onelint:override canon/standard-go
                   desc: "Importing github.com/pborman/uuid is disallowed; use github.com/google/uuid instead"
       # These checks are outside Temporal's enabled golangci-lint set.
-      durationcheck: false # onelint:override lintx/go
+      durationcheck: false # onelint:override canon/standard-go
       errortype/analyzer:
         analyzers:
           errortype:
@@ -43,7 +51,7 @@ linters:
               - /common/testx/**
       forbidigo:
         # Temporal forbids assert.AnError along with the other assert usages.
-        exclude: # onelint:replace lintx/go
+        exclude: # onelint:replace canon/standard-go
           - path: "*.go"
             text: "time.Sleep"
           - path: "!*_test.go"
@@ -95,7 +103,7 @@ linters:
         settings:
           forbid:
             # The Temporal pattern also matches calls with a printed argument list.
-            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)$' # onelint:override lintx/go
+            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)$' # onelint:override canon/standard-go
               remove: true
             - pattern: time.Sleep
               msg: "Please use await.Require / s.Await unless there's no better option"
@@ -114,14 +122,14 @@ linters:
             - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)(\(|$)'
               msg: "Use await.Require / s.Await for assertion conditions, or await.RequireTrue / s.AwaitTrue for bool predicates, instead of testify Eventually helpers"
             # Point to both assertion packages used by Temporal tests.
-            - pattern: 'assert\.\w+' # onelint:override lintx/go
+            - pattern: 'assert\.\w+' # onelint:override canon/standard-go
               msg: "Use require.X / protorequire.X instead of assert.X / protoassert.X — assert doesn't stop the test on failure."
             - pattern: 'temporalproto\.DeepEqual'
               msg: "temporalproto.DeepEqual treats any two values of the same plain struct type as equal. Use protorequire.DeepEqual (or protodiff.Equal) instead."
             - pattern: '\bActiveInCluster\b'
               msg: "ActiveInCluster is not businessID-aware. For any decision tied to a workflow / businessID, use ns.ActiveClusterName(routingKey) instead. For genuine namespace-level checks (no workflow context), suppress with //nolint:forbidigo // <justification>."
       # Temporal has no gocheckcompilerdirectives check.
-      gocheckcompilerdirectives: false # onelint:override lintx/go
+      gocheckcompilerdirectives: false # onelint:override canon/standard-go
       importas:
         settings:
           # Enforce the aliases below.
@@ -138,13 +146,9 @@ linters:
             - pkg: go.temporal.io/server/api/(\w+)/v1
               alias: ${1}spb
       # Temporal has no ineffassign check.
-      ineffassign: false # onelint:override lintx/go
-      # Temporal has no googlestyle check.
-      lintx/googlestyle: false # onelint:override lintx/go
-      # Temporal has no repoconventions check.
-      lintx/repoconventions: false # onelint:override lintx/go
+      ineffassign: false # onelint:override canon/standard-go
       # Temporal has no nilerr check.
-      nilerr: false # onelint:override lintx/go
+      nilerr: false # onelint:override canon/standard-go
       parallelsuitelint/golangci:
         analyzers:
           parallelsuitelint:
@@ -194,29 +198,24 @@ linters:
           - path: /tests/**/*.go
             text: "ST1003: should not use underscores in Go names; (func|method) "
       # Temporal has no unused check.
-      unused: false # onelint:override lintx/go
+      unused: false # onelint:override canon/standard-go
       # The standalone workflowcheck target checks the system workflow packages.
-      workflowcheck/analyzer: false # onelint:override lintx/go
+      workflowcheck/analyzer: false # onelint:override canon/standard-go
     new-only: true
-  lintx/actionlint: true
-  # The Makefile lints compiled proto descriptors.
-  lintx/buf-lint: false
-  lintx/hadolint: false
-  # The standalone shell-check target checks *.sh files.
-  lintx/shellcheck: false
-  onelint/tools/gofix:
+  onelint/gofix:
     settings:
       # embedlit is disabled because it rewrites large parts of the codebase.
       disable:
         - embedlit
   # go mod tidy remains a separate target.
-  onelint/tools/gomodtidy: false
+  onelint/gomodtidy: false
 
 languages:
   go:
     build-tags: [disable_grpc_modules, test_dep]
     modules:
       common/testx: true
+      common/testx/failpointlint: true
       common/testx/parallelsuitelint: true
       tests/mixedbrain: false
 
