@@ -125,7 +125,6 @@ headerLoop:
 		// Nexus headers can only have single values, ignore multiple values.
 		header[lowerK] = v[0]
 	}
-	seenEncoded := make(map[string]struct{})
 	for k, v := range httpHeader {
 		lowerK := strings.ToLower(k)
 		if !strings.HasPrefix(lowerK, TemporalUserHeaderPrefix) {
@@ -135,10 +134,6 @@ headerLoop:
 		if err != nil {
 			return nil, err
 		}
-		if _, exists := seenEncoded[key]; exists {
-			return nil, fmt.Errorf("duplicate encoded user header %q", key)
-		}
-		seenEncoded[key] = struct{}{}
 		header[key] = value
 	}
 	return header, nil

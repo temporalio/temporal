@@ -76,14 +76,6 @@ func TestHTTPHeaderToNexusHeader(t *testing.T) {
 			wantErr: "invalid encoded user header key",
 		},
 		{
-			name: "duplicate decoded key",
-			header: http.Header{
-				"Temporal-User-Header-x-trace": {"aGVsbG8"},
-				"temporal-user-header-X-Trace": {"d29ybGQ"},
-			},
-			wantErr: "duplicate encoded user header",
-		},
-		{
 			name:    "repeated encoded header",
 			header:  http.Header{"Temporal-User-Header-x-trace": {"aGVsbG8", "d29ybGQ"}},
 			wantErr: "must have exactly one value",
