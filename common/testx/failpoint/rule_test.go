@@ -1218,40 +1218,14 @@ func (s *rulesSuite) TestScope() {
 	}
 	key := scopeSwitch
 
-	s.Run("every scope has its own counter and the same sequence", func(s *rulesSuite) {
+	s.Run("the executions of all scopes continue one sequence", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(5, rule)
 		want := sequence(s.newRulesRegistry(5, rule), key, 24)
-		s.Equal(want, sequence(registry, key, 24, tenant.Is("acme")))
-		s.Equal(want, sequence(registry, key, 24, tenant.Is("globex")))
-		s.Equal(want, sequence(registry, key, 24))
+		got := sequence(registry, key, 8, tenant.Is("acme")) +
+			sequence(registry, key, 8, tenant.Is("globex")) +
+			sequence(registry, key, 8)
+		s.Equal(want, got)
 	})
-
-	for _, tc := range []struct {
-		name  string
-		scope failpoint.Scope
-	}{
-		{
-			name:  "scope order does not change the counter",
-			scope: failpoint.Scope{region.Is("eu"), tenant.Is("acme")},
-		},
-		{
-			name: "scope order does not change the counter with more than four values",
-			scope: failpoint.Scope{
-				region.Is("eu"), region.Is("us"), tenant.Is("acme"), tenant.Is("globex"), tenant.Is("initech"),
-			},
-		},
-	} {
-		s.Run(tc.name, func(s *rulesSuite) {
-			reversed := slices.Clone(tc.scope)
-			slices.Reverse(reversed)
-			wantReversed := slices.Clone(reversed)
-			want := sequence(s.newRulesRegistry(5, rule), key, 24, tc.scope...)
-			registry := s.newRulesRegistry(5, rule)
-			first := sequence(registry, key, 10, tc.scope...)
-			s.Equal(want, first+sequence(registry, key, 14, reversed...))
-			s.Equal(wantReversed, reversed)
-		})
-	}
 
 	s.Run("a scope matcher limits the rule", func(s *rulesSuite) {
 		scoped := rule
@@ -1547,71 +1521,6 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	}
 }
 
-// Past the cap, new scopes share one counter, so the decisions of any of them are those of a single scope
-// that runs all their executions in turn.
-func (s *rulesSuite) TestScopesBeyondTheCapShareOneCounter() {
-	rule := failpoint.Rule{
-		Key:                   "scope.a",
-		ActivationProbability: 1,
-		FireProbability:       0.5,
-		Faults:                []failpoint.Fault{{}},
-	}
-	registry := s.newRulesRegistry(9, rule)
-	for i := range failpoint.MaxScopes {
-		scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("early-%d", i)))
-	}
-
-	reference := s.newRulesRegistry(9, rule)
-	for i := range 200 {
-		s.Equal(scopeSwitch.Trip(reference, tenant.Is("only")), scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("late-%d", i))), "execution %d", i+1)
-	}
-}
-
-// Scopes that find one slot left under the cap must not all get a counter of their own: one gets it
-// and the others share the overflow counter, so the executions that they number are those of one
-// dedicated counter and of one shared by two scopes, whatever the order they arrive in.
-func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
-	const executions = 40
-	rule := failpoint.Rule{
-		Key:                   "scope.a",
-		ActivationProbability: 1,
-		FireProbability:       0.5,
-		Faults:                []failpoint.Fault{{}},
-	}
-	tripped := func(registry *failpoint.Registry, scope string, n int) int {
-		count := 0
-		for range n {
-			if scopeSwitch.Trip(registry, tenant.Is(scope)) {
-				count++
-			}
-		}
-		return count
-	}
-	reference := s.newRulesRegistry(9, rule)
-	one, two := tripped(reference, "only", executions), tripped(s.newRulesRegistry(9, rule), "only", 2*executions)
-	s.NotEqual(2*one, two, "the seed must tell one counter of 2n executions from two of n")
-	want := one + two
-
-	for round := range 20 {
-		registry := s.newRulesRegistry(9, rule)
-		for i := range failpoint.MaxScopes - 1 {
-			scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("early-%d", i)))
-		}
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		counts := make([]int, 3)
-		for i := range counts {
-			wg.Go(func() {
-				<-start
-				counts[i] = tripped(registry, fmt.Sprintf("late-%d", i), executions)
-			})
-		}
-		close(start)
-		s.Join(&wg)
-		s.Equal(want, counts[0]+counts[1]+counts[2], "round %d", round)
-	}
-}
-
 // Two switch faults decide as one fault with the same fire probability.
 func (s *rulesSuite) TestSwitchFireDrawsIgnoreFaultWeights() {
 	rule := func(faults ...failpoint.Fault) failpoint.Rule {
@@ -1661,7 +1570,9 @@ func (s *rulesSuite) TestDelayDraws() {
 		for _, d := range []time.Duration{0, 1, 2, 3} {
 			s.Contains(want, d)
 		}
-		s.Equal(want, run(registry, errorRuleKey, 64, tenant.Is("acme")))
+		// A scope continues the sequence of the rule instead of starting its own.
+		continued := s.newRulesRegistry(42, rule)
+		s.Equal(want, append(run(continued, errorRuleKey, 32), run(continued, errorRuleKey, 32, tenant.Is("acme"))...))
 		s.NotEqual(want, run(registry, testFault, 64))
 		s.NotEqual(want, run(s.newRulesRegistry(43, rule), errorRuleKey, 64))
 
