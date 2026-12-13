@@ -3,6 +3,7 @@ package dynamicconfig_test
 import (
 	"errors"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,6 +174,11 @@ func (s *collectionSuite) TestGetDurationProperty() {
 	s.Equal(33*time.Hour, value())
 	s.client.SetValue(testGetDurationPropertyKey, float32(33.5))
 	s.Equal(33*time.Second+500*time.Millisecond, value())
+	for _, overflowing := range []any{int64(18_446_744_074), uint64(18_446_744_074), float64(18_446_744_074), math.NaN()} {
+		s.Require().ErrorContains(setting.Validate(overflowing), "invalid duration", "value %v", overflowing)
+		s.client.SetValue(testGetDurationPropertyKey, overflowing)
+		s.Equal(time.Second, value(), "value %v", overflowing)
+	}
 }
 
 func (s *collectionSuite) TestGetDurationPropertyFilteredByNamespace() {

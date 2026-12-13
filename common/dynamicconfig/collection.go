@@ -659,12 +659,23 @@ func convertDuration(val any) (time.Duration, error) {
 		return d, nil
 	}
 	// treat numeric values as seconds
-	if ival, err := convertInt(val); err == nil {
-		return time.Duration(ival) * time.Second, nil
-	} else if fval, err := convertFloat(val); err == nil {
-		return time.Duration(fval * float64(time.Second)), nil
+	var seconds string
+	switch v := val.(type) {
+	case float32:
+		seconds = strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case float64:
+		seconds = strconv.FormatFloat(v, 'f', -1, 64)
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		seconds = fmt.Sprint(v)
+	default:
+		return 0, errors.New("value not convertible to Duration")
 	}
-	return 0, errors.New("value not convertible to Duration")
+	// ParseDuration rejects values that overflow time.Duration.
+	d, err := time.ParseDuration(seconds + "s")
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse duration: %v", err)
+	}
+	return d, nil
 }
 
 func convertString(val any) (string, error) {
