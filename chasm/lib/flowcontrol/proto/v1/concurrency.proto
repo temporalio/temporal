@@ -5,8 +5,8 @@ package temporal.server.chasm.lib.flowcontrol.proto.v1;
 import "google/protobuf/timestamp.proto";
 import "temporal/api/taskqueue/v1/message.proto";
 import "temporal/server/api/common/v1/api_category.proto";
-import "temporal/server/api/taskqueue/v1/message.proto";
 import "temporal/server/api/routing/v1/extension.proto";
+import "temporal/server/api/taskqueue/v1/message.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/flowcontrol/gen/fcpb;fcpb";
 
