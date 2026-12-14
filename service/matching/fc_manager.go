@@ -83,16 +83,14 @@ func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error
 	if err != nil {
 		m.recordBlocked(task, tx, err)
 		tx = nil // avoid holding reference to closed tx and limiter state
-	} else {
-		m.recordUnblocked(task)
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
 	return err
 }
 
 // recordBlocked notes when and why a task was first blocked. Nothing is emitted until the task
-// passes its check, so a sync-match attempt that's spooled to the backlog after being blocked
-// isn't counted along with the backlog task it becomes.
+// is dispatched (see recordDispatched), so a sync-match attempt that's spooled to the backlog
+// after being blocked isn't counted along with the backlog task it becomes.
 func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx, err error) {
 	if task.fcBlockedBy != 0 {
 		return
@@ -106,7 +104,11 @@ func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx, err error) {
 	task.fcBlockedAtMs = uint32(m.readiness.Now().UnixMilli())
 }
 
-func (m *fcManager) recordUnblocked(task *internalTask) {
+// recordDispatched records how long a dispatched task was delayed by flow control, if it was
+// blocked. It's called once the task is dispatched, not when it passes Check: a task that passes
+// Check can still fail to dispatch (e.g. a concurrency Reserve fails), go back to the matcher, and
+// be blocked again, and that should count as one delayed dispatch.
+func (m *fcManager) recordDispatched(task *internalTask) {
 	if task.fcBlockedBy == 0 {
 		return
 	}

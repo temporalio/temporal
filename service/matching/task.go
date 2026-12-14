@@ -79,8 +79,10 @@ type (
 		// fcBlockedBy is the enumsspb.LimiterType that first blocked this task in flow control,
 		// or zero if the task isn't blocked. fcBlockedByFairnessKey is true if that limiter was
 		// a per-fairness-key limiter, and fcBlockedAtMs is when, as truncated unix milliseconds.
-		// Only the difference between two such times is meaningful. They're accessed under
-		// matcherData lock, and are sized to also pack into this padding.
+		// Only the difference between two such times is meaningful. They're set under
+		// matcherData lock, read when the task is dispatched (after it's left the matcher), and
+		// kept if the dispatch fails and the task goes back to the matcher. They're sized to also
+		// pack into this padding.
 		fcBlockedBy            uint8
 		fcBlockedByFairnessKey bool
 		fcBlockedAtMs          uint32
