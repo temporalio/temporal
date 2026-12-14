@@ -5,7 +5,6 @@ import (
 
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/client"
-	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -33,9 +32,9 @@ type outboundQueueFactoryParams struct {
 	fx.In
 
 	QueueFactoryBaseParams
-	ClientBean         client.Bean
-	CircuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
-	MatchingClient     resource.MatchingClient
+	ClientBean     client.Bean
+	HostScheduler  *outboundHostScheduler
+	MatchingClient resource.MatchingClient
 }
 
 type groupLimiter struct {
@@ -79,34 +78,81 @@ func (l groupLimiter) Concurrency() int {
 type outboundQueueFactory struct {
 	outboundQueueFactoryParams
 	hostReaderRateLimiter quotas.RequestRateLimiter
-	// Shared scheduler across all shards in the host.
-	hostScheduler queues.Scheduler
 }
 
-func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
+type outboundHostScheduler struct {
+	*ctasks.GroupByScheduler[tasks.TaskGroupNamespaceIDAndDestination, queues.Executable]
+}
+
+func newOutboundHostScheduler(params QueueFactoryBaseParams, breakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool) *outboundHostScheduler {
 	metricsHandler := getOutbountQueueProcessorMetricsHandler(params.MetricsHandler)
 
-	rateLimiterPool := collection.NewOnceMap(
-		func(key tasks.TaskGroupNamespaceIDAndDestination) quotas.RateLimiter {
-			return quotas.NewDefaultOutgoingRateLimiter(func() float64 {
-				// This is intentionally not failing the function in case of error. The task
-				// scheduler doesn't expect errors to happen, and modifying to handle errors
-				// would make it unnecessarily complex. Also, in this case, if the namespace
-				// registry fails to get the name, then the task itself will fail when it is
-				// processed and tries to get the namespace name.
+	grouper := queues.GrouperStateMachineNamespaceIDAndDestination{}
+	groups := ctasks.NewGroupByScheduler(
+		ctasks.GroupBySchedulerOptions[
+			tasks.TaskGroupNamespaceIDAndDestination,
+			queues.Executable,
+		]{
+			Logger: params.Logger,
+			KeyFn: func(e queues.Executable) tasks.TaskGroupNamespaceIDAndDestination {
+				return grouper.KeyTyped(e.GetTask())
+			},
+			RunnableFactory: func(e queues.Executable) ctasks.Runnable {
+				key := grouper.KeyTyped(e.GetTask())
 				nsName := getNamespaceNameOrDefault(
 					params.NamespaceRegistry,
 					key.NamespaceID,
-					"",
+					key.NamespaceID,
 					metricsHandler,
 				)
-				return params.Config.OutboundQueueHostSchedulerMaxTaskRPS(nsName, key.Destination)
-			})
+				taggedMetricsHandler := metricsHandler.WithTags(
+					metrics.NamespaceTag(nsName),
+					metrics.DestinationTag(key.Destination),
+				)
+				return ctasks.RunnableTask{
+					Task: queues.NewCircuitBreakerExecutable(e, breakerPool.Get(key), taggedMetricsHandler),
+				}
+			},
+			SchedulerFactory: func(
+				key tasks.TaskGroupNamespaceIDAndDestination,
+			) ctasks.RunnableScheduler {
+				nsName := getNamespaceNameOrDefault(
+					params.NamespaceRegistry,
+					key.NamespaceID,
+					key.NamespaceID,
+					metricsHandler,
+				)
+				groupMetrics := metricsHandler.WithTags(metrics.NamespaceTag(nsName), metrics.DestinationTag(key.Destination))
+				limiter := quotas.NewDefaultOutgoingRateLimiter(func() float64 {
+					name := getNamespaceNameOrDefault(params.NamespaceRegistry, key.NamespaceID, "", metricsHandler)
+					return params.Config.OutboundQueueHostSchedulerMaxTaskRPS(name, key.Destination)
+				})
+				return ctasks.RateLimitedRunnableScheduler{
+					RunnableScheduler: ctasks.NewDynamicWorkerPoolScheduler(groupLimiter{
+						key:               key,
+						namespaceRegistry: params.NamespaceRegistry,
+						metricsHandler:    metricsHandler,
+						bufferSize:        params.Config.OutboundQueueGroupLimiterBufferSize,
+						concurrency:       params.Config.OutboundQueueGroupLimiterConcurrency,
+					}, groupMetrics),
+					Limiter:        limiter,
+					MetricsHandler: groupMetrics,
+				}
+			},
 		},
 	)
+	return &outboundHostScheduler{groups}
+}
 
-	grouper := queues.GrouperStateMachineNamespaceIDAndDestination{}
-	f := &outboundQueueFactory{
+func (*outboundHostScheduler) TaskChannelKeyFn() queues.TaskChannelKeyFn {
+	// The durable rescheduler groups by namespace and priority.
+	return func(e queues.Executable) queues.TaskChannelKey {
+		return queues.TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
+	}
+}
+
+func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
+	return &outboundQueueFactory{
 		outboundQueueFactoryParams: params,
 		hostReaderRateLimiter: queues.NewReaderPriorityRateLimiter(
 			NewHostRateLimiterRateFn(
@@ -116,83 +162,17 @@ func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
 			),
 			int64(params.Config.OutboundQueueMaxReaderCount()),
 		),
-		hostScheduler: &queues.CommonSchedulerWrapper{
-			Scheduler: ctasks.NewGroupByScheduler(
-				ctasks.GroupBySchedulerOptions[
-					tasks.TaskGroupNamespaceIDAndDestination,
-					queues.Executable,
-				]{
-					Logger: params.Logger,
-					KeyFn: func(e queues.Executable) tasks.TaskGroupNamespaceIDAndDestination {
-						return grouper.KeyTyped(e.GetTask())
-					},
-					RunnableFactory: func(e queues.Executable) ctasks.Runnable {
-						key := grouper.KeyTyped(e.GetTask())
-						nsName := getNamespaceNameOrDefault(
-							params.NamespaceRegistry,
-							key.NamespaceID,
-							key.NamespaceID,
-							metricsHandler,
-						)
-						taggedMetricsHandler := metricsHandler.WithTags(
-							metrics.NamespaceTag(nsName),
-							metrics.DestinationTag(key.Destination),
-						)
-						return ctasks.NewRateLimitedTaskRunnableFromTask(
-							ctasks.RunnableTask{
-								Task: queues.NewCircuitBreakerExecutable(
-									e,
-									params.CircuitBreakerPool.Get(key),
-									taggedMetricsHandler,
-								),
-							},
-							rateLimiterPool.Get(key),
-							taggedMetricsHandler,
-						)
-					},
-					SchedulerFactory: func(
-						key tasks.TaskGroupNamespaceIDAndDestination,
-					) ctasks.RunnableScheduler {
-						nsName := getNamespaceNameOrDefault(
-							params.NamespaceRegistry,
-							key.NamespaceID,
-							key.NamespaceID,
-							metricsHandler,
-						)
-						return ctasks.NewDynamicWorkerPoolScheduler(
-							groupLimiter{
-								key:               key,
-								namespaceRegistry: params.NamespaceRegistry,
-								metricsHandler:    metricsHandler,
-								bufferSize:        params.Config.OutboundQueueGroupLimiterBufferSize,
-								concurrency:       params.Config.OutboundQueueGroupLimiterConcurrency,
-							},
-							metricsHandler.WithTags(
-								metrics.NamespaceTag(nsName),
-								metrics.DestinationTag(key.Destination),
-							),
-						)
-					},
-				},
-			),
-			TaskKeyFn: func(e queues.Executable) queues.TaskChannelKey {
-				// This key is used by the rescheduler and does not support destinations.
-				// Destination is intentionally ignored here.
-				return queues.TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
-			},
-		},
 	}
-	return f
 }
 
 // Start implements QueueFactory.
 func (f *outboundQueueFactory) Start() {
-	f.hostScheduler.Start()
+	f.HostScheduler.Start()
 }
 
 // Stop implements QueueFactory.
 func (f *outboundQueueFactory) Stop() {
-	f.hostScheduler.Stop()
+	f.HostScheduler.Stop()
 }
 
 func (f *outboundQueueFactory) CreateQueue(
@@ -204,7 +184,7 @@ func (f *outboundQueueFactory) CreateQueue(
 	currentClusterName := f.ClusterMetadata.GetCurrentClusterName()
 
 	scheduler := queues.NewRateLimitedScheduler(
-		f.hostScheduler,
+		f.HostScheduler,
 		queues.RateLimitedSchedulerOptions{
 			Enabled:          f.Config.TaskSchedulerEnableRateLimiter,
 			EnableShadowMode: f.Config.TaskSchedulerEnableRateLimiterShadowMode,

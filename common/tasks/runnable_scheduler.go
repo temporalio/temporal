@@ -45,18 +45,19 @@ type RateLimitedTaskRunnable struct {
 	metricsHandler metrics.Handler
 }
 
-// NewRateLimitedTaskRunnableFromTask creates a [NewRateLimitedTaskRunnable] from a [Task] and a [rate.Limiter].
-func NewRateLimitedTaskRunnableFromTask(
-	task Task,
-	limiter quotas.RateLimiter,
-	metricsHandler metrics.Handler,
-) RateLimitedTaskRunnable {
-	return RateLimitedTaskRunnable{
-		Runnable: RunnableTask{task},
-		Limiter:  limiter,
+// RateLimitedRunnableScheduler applies a shared rate limit before each runnable starts.
+type RateLimitedRunnableScheduler struct {
+	RunnableScheduler
+	Limiter        quotas.RateLimiter
+	MetricsHandler metrics.Handler
+}
 
-		metricsHandler: metricsHandler,
-	}
+func (s RateLimitedRunnableScheduler) TrySubmit(work Runnable) bool {
+	return s.RunnableScheduler.TrySubmit(RateLimitedTaskRunnable{
+		Runnable:       work,
+		Limiter:        s.Limiter,
+		metricsHandler: s.MetricsHandler,
+	})
 }
 
 // Run the embedded [Runnable], applying the rate limiter.

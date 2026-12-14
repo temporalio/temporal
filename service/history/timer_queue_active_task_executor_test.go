@@ -3114,7 +3114,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndResc
 
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{}, nil),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{}, nil),
 		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
 	)
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
@@ -3135,7 +3135,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow(
 
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 			Decision: chasm.TransitionDecision{PersistNow: true},
 		}, nil),
 		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
@@ -3149,7 +3149,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow(
 
 func captureChasmSideEffects(executor *timerQueueActiveTaskExecutor) func() {
 	var jobs []ctasks.Runnable
-	executor.submitSideEffect = func(job ctasks.Runnable) bool {
+	executor.submitSideEffect = func(_ tasks.TaskGroupNamespaceIDAndDestination, job ctasks.Runnable) bool {
 		jobs = append(jobs, job)
 		return true
 	}
@@ -3173,7 +3173,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_RunsPureA
 
 	sideEffectTask := chasm.SpeculativeTask{}
 	gomock.InOrder(
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 			Decision:        chasm.TransitionDecision{NotifyPollers: true},
 			SideEffectTasks: []chasm.SpeculativeTask{sideEffectTask},
 		}, nil),
@@ -3205,7 +3205,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_FailedWak
 	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
 	ms.EXPECT().ChasmTree().Return(tree)
 	ms.EXPECT().Now().Return(s.now)
-	tree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+	tree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 		SideEffectTasks: []chasm.SpeculativeTask{{}},
 	}, nil)
 	scheduleErr := errors.New("failed to schedule next wake-up")
@@ -3229,7 +3229,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_RequeuesF
 
 	sideEffectTask := chasm.SpeculativeTask{}
 	gomock.InOrder(
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 			SideEffectTasks: []chasm.SpeculativeTask{sideEffectTask},
 		}, nil),
 		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
@@ -3263,7 +3263,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_DropsSide
 			wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
 			s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
 
-			chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 				SideEffectTasks: []chasm.SpeculativeTask{{}},
 			}, nil)
 			chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil)
@@ -3296,7 +3296,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_DropsFail
 	)
 	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(2)
 
-	chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+	chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 		SideEffectTasks: []chasm.SpeculativeTask{{}},
 	}, nil)
 	chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil)
@@ -3348,12 +3348,12 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PureWakeupW
 		}).Times(2)
 	wakeupHandled := make(chan struct{})
 	gomock.InOrder(
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 			SideEffectTasks: make([]chasm.SpeculativeTask, 3),
 		}, nil),
 		chasmTree.EXPECT().DeferSpeculativeTask(gomock.Any(), s.now.Add(chasmSpeculativeTaskRetryDelay)).Return(true),
 		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 16).Return(chasm.MemoryWakeupResult{
 			Decision: chasm.TransitionDecision{NotifyPollers: true},
 		}, nil),
 		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),

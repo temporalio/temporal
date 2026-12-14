@@ -49,7 +49,7 @@ import (
 type (
 	timerQueueActiveTaskExecutor struct {
 		*timerQueueTaskExecutorBase
-		submitSideEffect   func(ctasks.Runnable) bool
+		submitSideEffect   func(tasks.TaskGroupNamespaceIDAndDestination, ctasks.Runnable) bool
 		circuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 	}
 )
@@ -1169,8 +1169,9 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 
 // chasmWakeupCompletion signals the wake-up's outcome after it releases the execution lock.
 type chasmWakeupCompletion struct {
-	released chan struct{}
-	ready    bool
+	// side effect waits on releaes before starting
+	released          chan struct{}
+	canRunSideEffects bool
 }
 
 type chasmSideEffectWork struct {
@@ -1194,7 +1195,7 @@ func (w *chasmSideEffectWork) Run(poolCtx context.Context) {
 	case <-w.completion.released:
 	}
 	shardCtx := taskExecutor.shardContext.GetLifecycleContext()
-	if !w.completion.ready || shardCtx.Err() != nil || poolCtx.Err() != nil {
+	if !w.completion.canRunSideEffects || shardCtx.Err() != nil || poolCtx.Err() != nil {
 		return
 	}
 	taskCtx, cancel := context.WithCancel(headers.SetCallerInfo(poolCtx, w.caller))
@@ -1346,7 +1347,7 @@ func (t *timerQueueActiveTaskExecutor) runChasmMemoryWakeup(
 		return err
 	}
 	if completion != nil {
-		completion.ready = true
+		completion.canRunSideEffects = true
 	}
 	return nil
 }
@@ -1367,7 +1368,7 @@ func (t *timerQueueActiveTaskExecutor) submitChasmSideEffects(
 	caller := headers.GetCallerInfo(ctx)
 	for _, task := range sideEffects {
 		work := &chasmSideEffectWork{executor: t, completion: completion, tree: tree, wakeup: wakeup, task: task, caller: caller}
-		if !t.submitSideEffect(work) {
+		if !t.submitSideEffect(task.OutboundKey(wakeup.NamespaceID), work) {
 			tree.DeferSpeculativeTask(task, now.Add(chasmSpeculativeTaskRetryDelay))
 		}
 	}

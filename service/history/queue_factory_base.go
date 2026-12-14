@@ -102,6 +102,7 @@ var QueueModule = fx.Options(
 			Group:  QueueFactoryFxGroup,
 			Target: NewMemoryScheduledQueueFactory,
 		},
+		newOutboundHostScheduler,
 		getOptionalQueueFactories,
 	),
 	fx.Invoke(QueueFactoryLifetimeHooks),

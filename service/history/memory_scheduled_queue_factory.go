@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
+	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/fx"
 )
@@ -34,6 +35,7 @@ type (
 		TracerProvider    trace.TracerProvider
 		Logger            log.SnTaggedLogger
 
+		OutboundScheduler  *outboundHostScheduler
 		CircuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		ExecutorWrapper    queues.ExecutorWrapper `optional:"true"`
 	}
@@ -42,6 +44,7 @@ type (
 		workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task]
 		chasmTimerScheduler          ctasks.Scheduler[ctasks.Task]
 		sideEffectPool               ctasks.RunnableScheduler
+		outboundScheduler            *outboundHostScheduler
 		circuitBreakerPool           *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		priorityAssigner             queues.PriorityAssigner
 
@@ -105,6 +108,7 @@ func NewMemoryScheduledQueueFactory(
 			params.ClusterMetadata.GetCurrentClusterName(),
 		),
 		circuitBreakerPool: params.CircuitBreakerPool,
+		outboundScheduler:  params.OutboundScheduler,
 		namespaceRegistry:  params.NamespaceRegistry,
 		clusterMetadata:    params.ClusterMetadata,
 		workflowCache:      params.WorkflowCache,
@@ -147,7 +151,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.chasmEngine,
 	)
 	timerExecutor.circuitBreakerPool = f.circuitBreakerPool
-	timerExecutor.submitSideEffect = f.sideEffectPool.TrySubmit
+	timerExecutor.submitSideEffect = f.trySubmitSideEffect
 	var speculativeTaskExecutor queues.Executor = timerExecutor
 	if f.executorWrapper != nil {
 		speculativeTaskExecutor = f.executorWrapper.Wrap(speculativeTaskExecutor)
@@ -166,4 +170,11 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.tracer,
 		f.logger,
 	)
+}
+
+func (f *memoryScheduledQueueFactory) trySubmitSideEffect(key tasks.TaskGroupNamespaceIDAndDestination, work ctasks.Runnable) bool {
+	if key.Destination != "" {
+		return f.outboundScheduler.TrySubmitRunnable(key, work)
+	}
+	return f.sideEffectPool.TrySubmit(work)
 }
