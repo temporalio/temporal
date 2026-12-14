@@ -1507,30 +1507,6 @@ var (
 		"fairness_key_count_estimate",
 		WithDescription("Estimated number of distinct fairness keys recently used in a physical task queue partition (max across priority levels)"),
 	)
-	FlowControlBlockedLatency = NewTimerDef(
-		"flow_control_blocked_latency",
-		WithDescription("Time from when flow control first blocked a task, while a compatible poller was waiting, until the task was dispatched. Recorded at dispatch and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control: a task that passes its check but fails to dispatch (for example, a concurrency reservation fails) and is blocked again is recorded once. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and blocking is only detected at the head of a priority level. Exception: a blocked task that is forwarded and then dropped by the parent partition is recorded, because the parent reports a dropped forwarded task as a successful match; task_dispatch_latency has always counted these as dispatched too."),
-	)
-	FlowControlCacheEntries = NewGaugeDef(
-		"flow_control_cache_entries",
-		WithDescription("Limiters held in the matching flow control readiness cache on this host, by limiter_type."),
-	)
-	FlowControlCacheWaitingEntries = NewGaugeDef(
-		"flow_control_cache_waiting_entries",
-		WithDescription("Limiters in the matching flow control readiness cache on this host that at least one blocked task queue is waiting on."),
-	)
-	FlowControlWaitingQueues = NewGaugeDef(
-		"flow_control_waiting_queues",
-		WithDescription("Physical task queues on this host waiting for at least one flow control limiter to become ready."),
-	)
-	FlowControlCacheInserts = NewCounterDef(
-		"flow_control_cache_inserts",
-		WithDescription("Limiters added to the matching flow control readiness cache on this host."),
-	)
-	FlowControlCacheEvictions = NewCounterDef(
-		"flow_control_cache_evictions",
-		WithDescription("Idle limiters removed from the matching flow control readiness cache on this host by cleanup."),
-	)
 	NonRetryableTasks = NewCounterDef(
 		"non_retryable_tasks",
 		WithDescription("The number of non-retryable matching tasks which are dropped due to specific errors"),
@@ -1647,7 +1623,31 @@ var (
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
 
 	// Flow control
-	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
+	FlowControlCommitFailed   = NewCounterDef("fc_commit_failed")
+	FlowControlBlockedLatency = NewTimerDef(
+		"fc_blocked_latency",
+		WithDescription("Time from when flow control first blocked a task, while a compatible poller was waiting, until the task was dispatched. Recorded at dispatch and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control: a task that passes its check but fails to dispatch (for example, a concurrency reservation fails) and is blocked again is recorded once. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and blocking is only detected at the head of a priority level. Exception: a blocked task that is forwarded and then dropped by the parent partition is recorded, because the parent reports a dropped forwarded task as a successful match; task_dispatch_latency has always counted these as dispatched too."),
+	)
+	FlowControlLimiters = NewGaugeDef(
+		"fc_limiters",
+		WithDescription("Limiters held in the matching flow control readiness cache on this host, by limiter_type."),
+	)
+	FlowControlWaitingLimiters = NewGaugeDef(
+		"fc_waiting_limiters",
+		WithDescription("Limiters in the matching flow control readiness cache on this host that at least one blocked task queue is waiting on."),
+	)
+	FlowControlWaitingQueues = NewGaugeDef(
+		"fc_waiting_queues",
+		WithDescription("Physical task queues on this host waiting for at least one flow control limiter to become ready."),
+	)
+	FlowControlInserts = NewCounterDef(
+		"fc_inserts",
+		WithDescription("Limiters added to the matching flow control readiness cache on this host."),
+	)
+	FlowControlEvictions = NewCounterDef(
+		"fc_evictions",
+		WithDescription("Idle limiters removed from the matching flow control readiness cache on this host by cleanup."),
+	)
 
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")

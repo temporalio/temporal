@@ -51,18 +51,18 @@ func (r *Readiness) cleanupPass(state *cleanupState) time.Duration {
 		rs.lock.Unlock()
 	}
 	if created > 0 {
-		metrics.FlowControlCacheInserts.With(r.metricsHandler).Record(int64(created))
+		metrics.FlowControlInserts.With(r.metricsHandler).Record(int64(created))
 	}
 	if dropped > 0 {
-		metrics.FlowControlCacheEvictions.With(r.metricsHandler).Record(int64(dropped))
+		metrics.FlowControlEvictions.With(r.metricsHandler).Record(int64(dropped))
 	}
 	if emitGauges {
 		state.nextGauges = now.Add(opts.IdleInterval)
-		metrics.FlowControlCacheEntries.With(r.metricsHandler).Record(
+		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
 			float64(concurrencyLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
-		metrics.FlowControlCacheEntries.With(r.metricsHandler).Record(
+		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
 			float64(localLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
-		metrics.FlowControlCacheWaitingEntries.With(r.metricsHandler).Record(float64(waitingLimiters))
+		metrics.FlowControlWaitingLimiters.With(r.metricsHandler).Record(float64(waitingLimiters))
 		metrics.FlowControlWaitingQueues.With(r.metricsHandler).Record(float64(waitingQueues))
 	}
 
