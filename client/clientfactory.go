@@ -161,7 +161,7 @@ func (cf *rpcClientFactory) NewRemoteFrontendClientWithTimeout(
 	timeout time.Duration,
 	longPollTimeout time.Duration,
 ) (grpc.ClientConnInterface, workflowservice.WorkflowServiceClient) {
-	connection := cf.rpcFactory.CreateRemoteFrontendGRPCConnection(rpcAddress)
+	connection := cf.rpcFactory.CreateRemoteFrontendGRPCConnectionPool(rpcAddress)
 	client := workflowservice.NewWorkflowServiceClient(connection)
 	return connection, cf.newFrontendClient(client, timeout, longPollTimeout)
 }
