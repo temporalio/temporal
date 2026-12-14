@@ -676,6 +676,7 @@ const (
 	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
 	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
 	DroppedTaskReasonInvalid                    = "invalid"
+	DroppedTaskReasonFlowControlCommitFailed    = "fc_commit"
 )
 
 var (
@@ -949,6 +950,10 @@ var (
 	TaskTerminalFailures = NewCounterDef(
 		"task_terminal_failures",
 		WithDescription("The number of times a history task failed with a terminal failure, causing it to be sent to the DLQ."),
+	)
+	TaskDLQErrorRuleMatches = NewCounterDef(
+		"task_dlq_error_rule_matches",
+		WithDescription("The number of history task processing errors that matched a rule in history.TaskDLQErrorRules and caused the task to be marked as terminally failed."),
 	)
 	TaskDLQFailures = NewCounterDef(
 		"task_dlq_failures",
@@ -1607,6 +1612,9 @@ var (
 				"user data replication, which prevents task dispatch to workers on this version."),
 	)
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
+
+	// Flow control
+	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
 
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")

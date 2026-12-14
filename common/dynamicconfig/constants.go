@@ -1441,6 +1441,13 @@ Default is 0, means, namespace will be deleted immediately.`,
 		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
 	)
+	MatchingMaxLoadedSingleSessionQueuesGlobal = NewGlobalIntSetting(
+		"matching.maxLoadedSingleSessionQueuesGlobal",
+		1000,
+		`Cluster-wide maximum number of loaded single-session sticky partitions per namespace.
+Each matching node enforces the limit divided by the number of matching nodes, rounded down.
+A non-positive value disables enforcement.`,
+	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
 		"matching.persistenceMaxQPS",
 		3000,
@@ -1872,6 +1879,16 @@ movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new
 		"matching.maxFairnessKeyWeightOverrides",
 		1000,
 		"Maximum number of fairness key weight overrides that can be configured for a task queue at a time.",
+	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
 	)
 	MatchingEnableWorkerPluginMetrics = NewGlobalBoolSetting(
 		"matching.enableWorkerPluginMetrics",
@@ -3318,11 +3335,11 @@ a low priority workflow lock before subsequent stream sender conversion attempts
 		`HistoryTaskDLQInternalErrors causes history task processing to send tasks failing with serviceerror.Internal to
 the dlq (or will drop them if not enabled)`,
 	)
-	HistoryTaskDLQErrorPattern = NewGlobalStringSetting(
-		"history.TaskDLQErrorPattern",
-		"",
-		`HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
-that task will be sent to DLQ.`,
+	HistoryTaskDLQErrorRules = NewGlobalTypedSettingWithConverter(
+		"history.TaskDLQErrorRules",
+		ConvertTaskDLQErrorRules,
+		nil,
+		`HistoryTaskDLQErrorRules is a list of rules. A task whose processing error matches any rule is sent to DLQ.`,
 	)
 
 	MaxLocalParentWorkflowVerificationDuration = NewGlobalDurationSetting(
