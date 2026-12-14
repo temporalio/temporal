@@ -98,7 +98,7 @@ func newTransferQueueTaskExecutorBase(
 }
 
 // addActivityTask pushes an activity task to Matching. When Matching reports the sticky queue's worker unavailable:
-//   - a single-session workflow is not unbound here: the error is returned and the task retried (see the TODO below).
+//   - a single-session workflow is not unbound here: the transfer task is dropped (see the TODO below).
 //   - a workflow bound to a multi-session worker is unbound on the active cluster, and its session activities wait for a
 //     session worker; a standby cluster cannot change the workflow, so it returns the error.
 //   - any other task goes to the activity's normal queue.
@@ -118,8 +118,9 @@ func addActivityTask(
 	switch {
 	case workflow.IsSingleSessionDirective(directive):
 		// TODO (Shivam): Matching reports an unversioned single-session worker unavailable once its task queue becomes
-		// versioned, so this task is retried forever. Handle it with versioning and sessions (MTC-934).
-		return nil, err
+		// versioned. This scenario is not supported right now so we drop the task to avoid a poison pill in the transfer queue.
+		// Handle it with versioning and sessions (MTC-934).
+		return nil, nil
 	case workflow.IsMultiSessionDirective(directive):
 		if transactionPolicy == historyi.TransactionPolicyPassive {
 			// A standby cluster cannot change the workflow.
