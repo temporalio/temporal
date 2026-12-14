@@ -257,3 +257,110 @@ func RemovePayloadHandler(
 		State: state,
 	}, nil
 }
+
+type (
+	StartNexusCallerRequest struct {
+		NamespaceID namespace.ID
+		CallerID    string
+	}
+
+	StartNexusCallerResponse struct {
+		RunID string
+	}
+
+	ScheduleNexusCallerOperationRequest struct {
+		NamespaceID namespace.ID
+		CallerID    string
+		// Key identifies the Operation within the caller.
+		Key       string
+		Service   string
+		Operation string
+		// RequestID is the Operation's request ID, sent to the handler with every start attempt.
+		RequestID string
+		Input     *commonpb.Payload
+		// ScheduleToCloseTimeout bounds the Operation, including retries. Zero means no timeout.
+		ScheduleToCloseTimeout time.Duration
+	}
+
+	RequestCancelNexusCallerOperationRequest struct {
+		NamespaceID namespace.ID
+		CallerID    string
+		Key         string
+		RequestID   string
+	}
+
+	DescribeNexusCallerRequest struct {
+		NamespaceID namespace.ID
+		CallerID    string
+	}
+)
+
+func nexusCallerRef(namespaceID namespace.ID, callerID string) chasm.ComponentRef {
+	return chasm.NewComponentRef[*NexusCaller](chasm.ExecutionKey{
+		NamespaceID: namespaceID.String(),
+		BusinessID:  callerID,
+	})
+}
+
+// StartNexusCallerHandler starts a NexusCaller execution.
+func StartNexusCallerHandler(
+	ctx context.Context,
+	request StartNexusCallerRequest,
+) (StartNexusCallerResponse, error) {
+	result, err := chasm.StartExecution(
+		ctx,
+		chasm.ExecutionKey{
+			NamespaceID: request.NamespaceID.String(),
+			BusinessID:  request.CallerID,
+		},
+		func(chasm.MutableContext, any) (*NexusCaller, error) {
+			return newNexusCaller(), nil
+		},
+		nil,
+	)
+	if err != nil {
+		return StartNexusCallerResponse{}, err
+	}
+	return StartNexusCallerResponse{RunID: result.ExecutionKey.RunID}, nil
+}
+
+// ScheduleNexusCallerOperationHandler schedules a __temporal_system Nexus Operation owned by the caller.
+func ScheduleNexusCallerOperationHandler(
+	ctx context.Context,
+	request ScheduleNexusCallerOperationRequest,
+) (*testspb.TestNexusCaller, error) {
+	state, _, err := chasm.UpdateComponent(
+		ctx,
+		nexusCallerRef(request.NamespaceID, request.CallerID),
+		(*NexusCaller).ScheduleOperation,
+		request,
+	)
+	return state, err
+}
+
+// RequestCancelNexusCallerOperationHandler requests Nexus cancellation of one of the caller's Operations.
+func RequestCancelNexusCallerOperationHandler(
+	ctx context.Context,
+	request RequestCancelNexusCallerOperationRequest,
+) (*testspb.TestNexusCaller, error) {
+	state, _, err := chasm.UpdateComponent(
+		ctx,
+		nexusCallerRef(request.NamespaceID, request.CallerID),
+		(*NexusCaller).RequestCancelOperation,
+		request,
+	)
+	return state, err
+}
+
+// DescribeNexusCallerHandler returns what the caller recorded about each of its Operations.
+func DescribeNexusCallerHandler(
+	ctx context.Context,
+	request DescribeNexusCallerRequest,
+) (*testspb.TestNexusCaller, error) {
+	return chasm.ReadComponent(
+		ctx,
+		nexusCallerRef(request.NamespaceID, request.CallerID),
+		(*NexusCaller).Describe,
+		request,
+	)
+}

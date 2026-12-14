@@ -37,6 +37,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -99,6 +100,51 @@ func (s *ChasmSuite) TestNewPayloadStore() {
 		},
 	)
 	s.NoError(err)
+}
+
+// TestNexusCallerSystemOperation verifies the NexusCaller test component: it schedules a __temporal_system Nexus
+// Operation owned by a CHASM component rather than a workflow, and records the outcome the handler returns.
+func (s *ChasmSuite) TestNexusCallerSystemOperation() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+	callerID := tv.Any().String()
+
+	_, err := tests.StartNexusCallerHandler(cenv.chasmCtx, tests.StartNexusCallerRequest{
+		NamespaceID: cenv.NamespaceID(),
+		CallerID:    callerID,
+	})
+	s.NoError(err)
+
+	_, err = tests.ScheduleNexusCallerOperationHandler(cenv.chasmCtx, tests.ScheduleNexusCallerOperationRequest{
+		NamespaceID: cenv.NamespaceID(),
+		CallerID:    callerID,
+		Key:         "op",
+		Service:     "TestService",
+		Operation:   tests.TestOperation.Name(),
+		RequestID:   tv.RequestID(),
+		Input:       testcore.MustToPayload(s.T(), "Temporal"),
+	})
+	s.NoError(err)
+
+	s.Await(func(s *ChasmSuite) {
+		state, err := tests.DescribeNexusCallerHandler(cenv.chasmCtx, tests.DescribeNexusCallerRequest{
+			NamespaceID: cenv.NamespaceID(),
+			CallerID:    callerID,
+		})
+		s.NoError(err)
+		s.Equal(testspb.TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED, state.GetOperations()["op"].GetStatus())
+	}, await.Timeout(chasmTestTimeout))
+
+	state, err := tests.DescribeNexusCallerHandler(cenv.chasmCtx, tests.DescribeNexusCallerRequest{
+		NamespaceID: cenv.NamespaceID(),
+		CallerID:    callerID,
+	})
+	s.NoError(err)
+	result := state.GetOperations()["op"].GetResult()
+	s.Equal("binary/protobuf", string(result.GetMetadata()["encoding"]))
+	var blob commonpb.DataBlob
+	s.NoError(proto.Unmarshal(result.GetData(), &blob))
+	s.Equal("Hello, Temporal", string(blob.GetData()))
 }
 
 func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
