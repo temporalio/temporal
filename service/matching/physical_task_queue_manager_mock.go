@@ -369,6 +369,20 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) SetupDraining() *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetupDraining", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).SetupDraining))
 }
 
+// SkipReadBypass mocks base method.
+func (m *MockphysicalTaskQueueManager) SkipReadBypass() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SkipReadBypass")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// SkipReadBypass indicates an expected call of SkipReadBypass.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) SkipReadBypass() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SkipReadBypass", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).SkipReadBypass))
+}
+
 // SpoolTask mocks base method.
 func (m *MockphysicalTaskQueueManager) SpoolTask(taskInfo *persistence.TaskInfo) error {
 	m.ctrl.T.Helper()

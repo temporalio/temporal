@@ -1066,6 +1066,15 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSkipSyncMatchFailpoint() {
 	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
 }
 
+func (s *PhysicalTaskQueueManagerTestSuite) TestSkipReadBypassFailpoint() {
+	fpRegistry := failpoint.NewRegistry()
+	s.tqMgr.partitionMgr.engine.failpointRegistry = fpRegistry
+	s.False(s.tqMgr.SkipReadBypass())
+
+	failpointtest.Inject(s.T(), fpRegistry, SkipReadBypass).On()
+	s.True(s.tqMgr.SkipReadBypass())
+}
+
 // useSignalsV2ForPollerScaling sets matching.useSignalsV2ForPollerScaling for the manager under
 // test and removes the decision rate limit so every call yields a decision.
 func (s *PhysicalTaskQueueManagerTestSuite) useSignalsV2ForPollerScaling(enabled bool) {

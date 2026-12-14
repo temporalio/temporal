@@ -123,6 +123,8 @@ var (
 
 	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
 		"Skips sync match optimization, always sends tasks through backlog")
+	SkipReadBypass = failpoint.NewSwitch("matching.skipReadBypass",
+		"Skips read bypass optimization, always reads tasks from persistence")
 )
 
 func newPhysicalTaskQueueManager(
@@ -703,6 +705,14 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 	}
 
 	return c.matcher.Offer(ctx, task)
+}
+
+// SkipReadBypass reports whether the readers should read tasks that were just written from
+// persistence, instead of adding them to the matcher directly.
+func (c *physicalTaskQueueManagerImpl) SkipReadBypass() bool {
+	registry := c.partitionMgr.engine.failpointRegistry
+	return registry != nil &&
+		SkipReadBypass.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...)
 }
 
 func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(

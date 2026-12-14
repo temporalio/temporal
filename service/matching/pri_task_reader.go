@@ -425,7 +425,9 @@ func (tr *priTaskReader) signalNewTasks(resp subqueueCreateTasksResponse) {
 			_, found := tr.outstandingTasks.Get(t.TaskId)
 			softassert.That(tr.logger, !found, "newly-written task already present in outstanding tasks")
 			return found
-		})
+		}) &&
+		// Checked last, so the failpoint only fires when the tasks would have been added directly.
+		!tr.backlogMgr.pqMgr.SkipReadBypass()
 
 	if !canAddDirect {
 		tr.lock.Unlock()

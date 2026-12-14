@@ -124,6 +124,7 @@ func newBacklogCountTestReader(t *testing.T, batchSize int, initialCount int64) 
 	queue := newUnversionedRootQueueKey(namespaceID, "test-queue", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	pqMgr := NewMockphysicalTaskQueueManager(gomock.NewController(t))
 	pqMgr.EXPECT().AddSpooledTask(gomock.Any()).Return(nil).AnyTimes()
+	pqMgr.EXPECT().SkipReadBypass().Return(false).AnyTimes()
 	blm := &fairBacklogManagerImpl{
 		pqMgr:  pqMgr,
 		config: newTaskQueueConfig(queue.Partition().TaskQueue(), config, matchingTestNamespace),

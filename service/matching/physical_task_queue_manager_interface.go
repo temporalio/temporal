@@ -44,6 +44,9 @@ type (
 		// SpoolTask spools a task to persistence to be matched asynchronously when a poller is available.
 		SpoolTask(taskInfo *persistencespb.TaskInfo) error
 		AddSpooledTask(task *internalTask) error
+		// SkipReadBypass reports whether the readers should read tasks that were just written from
+		// persistence, instead of adding them to the matcher directly.
+		SkipReadBypass() bool
 		AddSpooledTaskToMatcher(task *internalTask) error
 		UserDataChanged()
 		RefreshLimiters()

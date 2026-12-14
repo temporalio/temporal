@@ -404,6 +404,15 @@ func (tr *fairTaskReader) retryAddAfterError(task *internalTask) {
 }
 
 func (tr *fairTaskReader) wroteNewTasks(tasks []*persistencespb.AllocatedTaskInfo) {
+	tr.lock.Lock()
+	if tr.atEnd && tr.backlogMgr.pqMgr.SkipReadBypass() {
+		// Treat the queue as not all in memory, so that the new tasks are read from persistence
+		// instead of being added to the matcher directly.
+		tr.atEnd = false
+		tr.maybeReadTasksLocked()
+	}
+	tr.lock.Unlock()
+
 	tr.mergeTasks(tasks, mergeWrite)
 }
 

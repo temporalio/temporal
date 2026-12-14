@@ -58,6 +58,9 @@ type BacklogManagerTestSuite struct {
 
 	capturedTasksLock  sync.Mutex
 	capturedTasksSlice []*internalTask
+
+	// skipReadBypass is the answer of ptqMgr.SkipReadBypass.
+	skipReadBypass atomic.Bool
 }
 
 func TestBacklogManager_Pri_Suite(t *testing.T) {
@@ -102,6 +105,8 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 	s.ptqMgr.EXPECT().StartScaleManager(gomock.Any(), gomock.Any()).AnyTimes()
 	// New task queues assume the other table may have tasks (to allow migration), so draining gets set up.
 	s.ptqMgr.EXPECT().SetupDraining().AnyTimes()
+	s.skipReadBypass.Store(false)
+	s.ptqMgr.EXPECT().SkipReadBypass().DoAndReturn(s.skipReadBypass.Load).AnyTimes()
 
 	var ctx context.Context
 	ctx, s.cancelCtx = context.WithCancel(context.Background())
@@ -1321,6 +1326,78 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 	s.T().Logf("reads %d, writes %d", s.taskMgr.getGetTasksCount(qkey), s.taskMgr.getCreateTaskBatchCount(qkey))
 	elapsed := time.Since(start)
 	s.T().Logf("processed %d tasks, %.3f/s", processed.Load(), float64(processed.Load())/elapsed.Seconds())
+}
+
+// With the skipReadBypass failpoint, signalNewTasks leaves the written task to be read from
+// persistence instead of adding it to the matcher directly.
+func (s *BacklogManagerTestSuite) TestPriReaderSignalsLoadWhenBypassSkipped() {
+	if s.fairness {
+		s.T().Skip("only for the priority task reader")
+	}
+	s.setupToCaptureTasks()
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	s.skipReadBypass.Store(true)
+	tr.signalNewTasks(s.createTasksAt(blm, start+1))
+
+	s.Zero(s.capturedTasksLen())
+	readLevel, _ := tr.getLevels()
+	s.Equal(start, readLevel)
+	select {
+	case <-tr.notifyC:
+	default:
+		s.Fail("expected a signal to read the task from persistence")
+	}
+}
+
+// With the skipReadBypass failpoint, a write no longer keeps the fair reader at the end of the
+// queue, so the new task is read from persistence instead of being added to the matcher directly.
+func (s *BacklogManagerTestSuite) TestFairReaderReadsWrittenTaskWhenBypassSkipped() {
+	if !s.fairness {
+		s.T().Skip("only for the fair task reader")
+	}
+	s.setupToCaptureTasks()
+	tr := s.initFairReaderAtEnd()
+	// A pending backoff keeps the reader from reading, so the test sees only the decision.
+	tr.backoffTimer = time.NewTimer(time.Hour)
+	defer tr.backoffTimer.Stop()
+	tasks := newBacklogCountTestTasks(2)
+
+	tr.wroteNewTasks(tasks[:1])
+	s.Require().Equal(1, s.capturedTasksLen(), "without the failpoint the task is added directly")
+
+	s.skipReadBypass.Store(true)
+	tr.wroteNewTasks(tasks[1:])
+	s.Equal(1, s.capturedTasksLen())
+	tr.lock.Lock()
+	defer tr.lock.Unlock()
+	s.False(tr.atEnd)
+}
+
+// initFairReaderAtEnd starts the backlog manager and returns a reader of ours, at the end of the
+// queue. The manager's own reader just reads the empty queue and goes idle, so it does not race
+// with the merges the test makes by hand.
+func (s *BacklogManagerTestSuite) initFairReaderAtEnd() *fairTaskReader {
+	qkey := s.ptqMgr.QueueKey()
+	_, err := s.taskMgr.CreateTaskQueue(context.Background(), &persistence.CreateTaskQueueRequest{
+		RangeID: 1,
+		TaskQueueInfo: &persistencespb.TaskQueueInfo{
+			NamespaceId: qkey.NamespaceId(),
+			Name:        qkey.PersistenceName(),
+			TaskType:    qkey.TaskType(),
+		},
+	})
+	s.Require().NoError(err)
+	blm := s.blm.(*fairBacklogManagerImpl)
+	s.blm.Start()
+	// Our reader's ack level can move past the real one's; skip the final ack-level write on Stop
+	// so it isn't flagged as moving backwards.
+	s.T().Cleanup(func() { blm.skipFinalUpdate.Store(true); blm.Stop() })
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	tr := newFairTaskReader(blm, subqueueZero, fairLevel{})
+	tr.mergeTasks(nil, mergeReadToEnd)
+	return tr
 }
 
 // TestFairReaderReMergeOfCompletedWriteKeepsReadLevel reproduces the write/read race that
