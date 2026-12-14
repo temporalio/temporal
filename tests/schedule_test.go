@@ -6101,14 +6101,14 @@ func (suite *ScheduleSuite) TestUpdateScheduleBlobSizeLimit(chasmEnabled bool) {
 
 // TestScheduleCreationDefaultsToCHASM verifies that, with no dynamic config
 // overrides or experiment header, CreateSchedule lands on the CHASM scheduler.
-func (s *ScheduleCHASMSuite) TestScheduleCreationDefaultsToCHASM() {
-	t := s.T()
+func (suite *ScheduleCHASMSuite) TestScheduleCreationDefaultsToCHASM() {
+	t := suite.T()
 	// Bypass newScheduleEnv, which pins V1 creation.
 	env := testcore.NewEnv(t)
 	nsName := env.Namespace().String()
 	sid := testcore.RandomizeStr("sched-default-chasm")
 
-	_, err := env.FrontendClient().CreateSchedule(s.Context(), &workflowservice.CreateScheduleRequest{
+	_, err := env.FrontendClient().CreateSchedule(suite.Context(), &workflowservice.CreateScheduleRequest{
 		Namespace:  nsName,
 		ScheduleId: sid,
 		Schedule: &schedulepb.Schedule{
@@ -6130,15 +6130,15 @@ func (s *ScheduleCHASMSuite) TestScheduleCreationDefaultsToCHASM() {
 	})
 	require.NoError(t, err)
 
-	s.Await(func(s *ScheduleCHASMSuite) {
+	suite.Await(func(s *ScheduleCHASMSuite) {
 		_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(s.Context(), &schedulerpb.DescribeScheduleRequest{
 			NamespaceId:     env.NamespaceID().String(),
 			FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
 		})
 		s.NoError(err)
-	}, await.Timeout(15*time.Second), await.PollFixed(250*time.Millisecond), await.Messagef("schedule %q should be created on CHASM by default", sid))
+	}, 15*time.Second, 250*time.Millisecond)
 
-	_, err = env.FrontendClient().DeleteSchedule(s.Context(), &workflowservice.DeleteScheduleRequest{
+	_, err = env.FrontendClient().DeleteSchedule(suite.Context(), &workflowservice.DeleteScheduleRequest{
 		Namespace:  nsName,
 		ScheduleId: sid,
 	})
