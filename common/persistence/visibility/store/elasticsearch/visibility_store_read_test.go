@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1483,14 +1484,15 @@ func (s *ESVisibilitySuite) TestGetWorkflowExecution() {
 func (s *ESVisibilitySuite) TestProcessPageToken() {
 	closeTime := time.Now().UTC()
 	startTime := closeTime.Add(-1 * time.Minute)
+	runID := "random-run-id"
 	// A fresh query per use: processPageToken mutates the query in place, so sharing one
 	// instance between the input and the expectation would make the comparison vacuous.
 	baseQuery := func() *boolQuery {
 		return newBoolQuery().
 			Filter(elastic.NewTermQuery(sadefs.NamespaceID, testNamespace.String()))
 	}
-	// Pagination clauses appended for a page token at closeTime/startTime.
-	paginationClauses := []elastic.Query{
+	// Pagination clauses appended for a legacy page token at closeTime/startTime.
+	legacyPaginationClauses := []elastic.Query{
 		elastic.NewBoolQuery().Filter(
 			elastic.NewRangeQuery(sadefs.CloseTime).Lt(closeTime.Format(paginationDatetimeFormat)),
 		),
@@ -1499,6 +1501,15 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
 		),
 	}
+	// Pagination clauses appended for a page token at closeTime/startTime/runID.
+	paginationClauses := append(
+		slices.Clone(legacyPaginationClauses),
+		elastic.NewBoolQuery().Filter(
+			elastic.NewTermQuery(sadefs.CloseTime, closeTime.Format(paginationDatetimeFormat)),
+			elastic.NewTermQuery(sadefs.StartTime, startTime.Format(paginationDatetimeFormat)),
+			elastic.NewRangeQuery(sadefs.RunID).Lt(runID),
+		),
+	)
 	// A query whose top level is a disjunction, e.g. `WorkflowId = "a" OR WorkflowId = "b"`,
 	// converts to a bool query that already carries `should` clauses.
 	orQuery := func() *boolQuery {
@@ -1509,6 +1520,16 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			)
 	}
 	defaultSorterPageToken := func() *visibilityPageToken {
+		return &visibilityPageToken{
+			SearchAfter: []any{
+				json.Number(fmt.Sprintf("%d", closeTime.UnixNano())),
+				json.Number(fmt.Sprintf("%d", startTime.UnixNano())),
+				runID,
+			},
+		}
+	}
+	// A page token issued before RunId was added to the default sorter.
+	legacyPageToken := func() *visibilityPageToken {
 		return &visibilityPageToken{
 			SearchAfter: []any{
 				json.Number(fmt.Sprintf("%d", closeTime.UnixNano())),
@@ -1528,7 +1549,9 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 		pageToken      *visibilityPageToken
 		resSearchAfter []any
 		resQuery       elastic.Query
-		resError       error
+		// resSorter is the sorter after processPageToken; nil means sorter is unchanged.
+		resSorter []elastic.Sorter
+		resError  error
 	}{
 		{
 			name:             "nil page token",
@@ -1561,6 +1584,16 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			resError:         serviceerror.NewInvalidArgument("invalid page token for given sort fields: expected 1 fields, got 2"),
 		},
 		{
+			name:             "page token doesn't match default sorter size",
+			manualPagination: true,
+			sorter:           defaultSorter,
+			query:            baseQuery(),
+			pageToken:        &visibilityPageToken{SearchAfter: []any{json.Number("1")}},
+			resSearchAfter:   nil,
+			resQuery:         baseQuery(),
+			resError:         serviceerror.NewInvalidArgument("invalid page token for given sort fields: expected 3 fields, got 1"),
+		},
+		{
 			name:             "not using default sorter",
 			manualPagination: false,
 			sorter:           docSorter,
@@ -1589,6 +1622,47 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			resSearchAfter:   nil,
 			resQuery:         baseQuery().Should(paginationClauses...),
 			resError:         nil,
+		},
+		{
+			// A legacy token is resumed from its two values. Executions tied with the
+			// last row on both times are skipped once, as before the upgrade, and the
+			// next page token has all three values.
+			name:             "legacy page token with manual pagination",
+			manualPagination: true,
+			sorter:           defaultSorter,
+			query:            baseQuery(),
+			pageToken:        legacyPageToken(),
+			resSearchAfter:   nil,
+			resQuery:         baseQuery().Should(legacyPaginationClauses...),
+			resError:         nil,
+		},
+		{
+			// search_after needs one value per sort field, so a legacy token is
+			// resumed with the legacy sorter.
+			name:             "legacy page token without manual pagination",
+			manualPagination: false,
+			sorter:           defaultSorter,
+			query:            baseQuery(),
+			pageToken:        legacyPageToken(),
+			resSearchAfter:   legacyPageToken().SearchAfter,
+			resQuery:         baseQuery(),
+			resSorter:        legacyDefaultSorter,
+			resError:         nil,
+		},
+		{
+			// A two-value token is only legacy for the default sorter.
+			name:             "two-value page token with custom sorter",
+			manualPagination: true,
+			sorter: []elastic.Sorter{
+				elastic.NewFieldSort(sadefs.WorkflowID).Asc().Missing("_last"),
+				elastic.NewFieldSort(sadefs.RunID).Desc(),
+				elastic.NewFieldSort(sadefs.StartTime).Desc(),
+			},
+			query:          baseQuery(),
+			pageToken:      legacyPageToken(),
+			resSearchAfter: nil,
+			resQuery:       baseQuery(),
+			resError:       serviceerror.NewInvalidArgument("invalid page token for given sort fields: expected 3 fields, got 2"),
 		},
 		{
 			// A request with no namespace and no query converts to a nil (match-all)
@@ -1681,6 +1755,11 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			err := visibilityStore.processPageToken(params, tc.pageToken, testNamespace)
 			s.Equal(tc.resSearchAfter, params.SearchAfter)
 			s.Equal(tc.resQuery, params.Query)
+			resSorter := tc.resSorter
+			if resSorter == nil {
+				resSorter = tc.sorter
+			}
+			s.Equal(resSorter, params.Sorter)
 			s.Equal(tc.resError, err)
 		})
 	}

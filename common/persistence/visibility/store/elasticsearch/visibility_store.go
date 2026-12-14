@@ -102,27 +102,22 @@ var (
 	// Default sorter uses the sorting order defined in the index template.
 	// It is indirectly built so buildPaginationQuery can have access to
 	// the field names to build the page query from the token.
+	// RunId is a unique tiebreaker: without it, manual pagination skips executions that
+	// tie on both CloseTime and StartTime at a page boundary.
 	defaultSorterFields = []fieldSort{
 		{sadefs.CloseTime, true, true},
 		{sadefs.StartTime, true, true},
+		{sadefs.RunID, true, true},
 	}
 
-	defaultSorter = func() []elastic.Sorter {
-		ret := make([]elastic.Sorter, 0, len(defaultSorterFields))
-		for _, item := range defaultSorterFields {
-			fs := elastic.NewFieldSort(item.name)
-			if item.desc {
-				fs.Desc()
-			}
-			if item.missing_first {
-				fs.Missing("_first")
-			} else {
-				fs.Missing("_last")
-			}
-			ret = append(ret, fs)
-		}
-		return ret
-	}()
+	defaultSorter = newSorter(defaultSorterFields)
+
+	// Page tokens issued before RunId was added to the default sorter have only
+	// CloseTime and StartTime values. They are still accepted so that pagination
+	// in progress during an upgrade does not fail.
+	legacyDefaultSorterFields = defaultSorterFields[:2]
+
+	legacyDefaultSorter = newSorter(legacyDefaultSorterFields)
 
 	docSorter = []elastic.Sorter{
 		elastic.SortByDoc{},
@@ -706,16 +701,26 @@ func (s *VisibilityStore) processPageToken(
 	if len(pageToken.SearchAfter) == 0 {
 		return nil
 	}
-	if len(pageToken.SearchAfter) != len(params.Sorter) {
+	usesDefaultSorter := isDefaultSorter(params.Sorter)
+	legacyToken := usesDefaultSorter && len(pageToken.SearchAfter) == len(legacyDefaultSorterFields)
+	if !legacyToken && len(pageToken.SearchAfter) != len(params.Sorter) {
 		return serviceerror.NewInvalidArgumentf(
 			"invalid page token for given sort fields: expected %d fields, got %d",
 			len(params.Sorter),
 			len(pageToken.SearchAfter),
 		)
 	}
-	if !s.enableManualPagination(namespaceName.String()) || !isDefaultSorter(params.Sorter) {
+	if !s.enableManualPagination(namespaceName.String()) || !usesDefaultSorter {
+		if legacyToken {
+			// search_after needs one value per sort field.
+			params.Sorter = legacyDefaultSorter
+		}
 		params.SearchAfter = pageToken.SearchAfter
 		return nil
+	}
+	sorterFields := defaultSorterFields
+	if legacyToken {
+		sorterFields = legacyDefaultSorterFields
 	}
 
 	if params.Query == nil {
@@ -739,7 +744,7 @@ func (s *VisibilityStore) processPageToken(
 	}
 
 	// Build a pagination search query for default sorter.
-	shouldQueries, err := buildPaginationQuery(defaultSorterFields, pageToken.SearchAfter, saTypeMap)
+	shouldQueries, err := buildPaginationQuery(sorterFields, pageToken.SearchAfter, saTypeMap)
 	if err != nil {
 		return err
 	}
@@ -1347,6 +1352,23 @@ func shortErrorMessage(err error) string {
 		return msg
 	}
 	return err.Error()
+}
+
+func newSorter(fields []fieldSort) []elastic.Sorter {
+	ret := make([]elastic.Sorter, 0, len(fields))
+	for _, item := range fields {
+		fs := elastic.NewFieldSort(item.name)
+		if item.desc {
+			fs.Desc()
+		}
+		if item.missing_first {
+			fs.Missing("_first")
+		} else {
+			fs.Missing("_last")
+		}
+		ret = append(ret, fs)
+	}
+	return ret
 }
 
 func isDefaultSorter(sorter []elastic.Sorter) bool {

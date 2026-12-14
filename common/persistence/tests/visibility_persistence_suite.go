@@ -2,7 +2,9 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -1219,7 +1221,7 @@ func (s *VisibilityPersistenceSuite) TestAdvancedVisibilityPagination() {
 
 	for pageSize := 1; pageSize <= 5; pageSize++ {
 		executions := make(map[string]*workflowpb.WorkflowExecutionInfo)
-		for _, e := range s.listWithPagination(testNamespaceUUID, 5) {
+		for _, e := range s.listWithPagination(testNamespaceUUID, pageSize) {
 			executions[e.GetExecution().GetWorkflowId()] = e
 		}
 
@@ -1240,6 +1242,96 @@ func (s *VisibilityPersistenceSuite) TestAdvancedVisibilityPagination() {
 		}
 		s.Empty(executions, "Unexpected executions returned from list method")
 	}
+}
+
+// TestAdvancedVisibilityPaginationTiedTimes checks that List returns every execution when
+// executions tie on both CloseTime and StartTime across a page boundary.
+func (s *VisibilityPersistenceSuite) TestAdvancedVisibilityPaginationTiedTimes() {
+	testNamespaceUUID := namespace.ID(uuid.NewString())
+	const (
+		groups    = 12
+		groupSize = 5
+		// Not a multiple of groupSize, so most page boundaries fall inside a group.
+		pageSize = 7
+	)
+
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	expected := make(map[string]struct{})
+	var writes []func() error
+	for g := range groups {
+		startTime := baseTime.Add(time.Duration(g) * time.Second)
+		closeTime := startTime.Add(time.Minute)
+		for i := range groupSize {
+			s.taskID++
+			base := &manager.VisibilityRequestBase{
+				NamespaceID: testNamespaceUUID,
+				Execution: &commonpb.WorkflowExecution{
+					WorkflowId: fmt.Sprintf("tied-times-%d-%d", g, i),
+					RunId:      uuid.NewString(),
+				},
+				WorkflowTypeName: "visibility-workflow",
+				StartTime:        startTime,
+				ExecutionTime:    startTime,
+				Status:           enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				TaskQueue:        "test-queue",
+				TaskID:           s.taskID,
+			}
+			expected[base.Execution.GetRunId()] = struct{}{}
+			// Leave the first group running: running executions tie on StartTime alone.
+			if g == 0 {
+				writes = append(writes, func() error {
+					return s.VisibilityMgr.RecordWorkflowExecutionStarted(s.ctx, &manager.RecordWorkflowExecutionStartedRequest{
+						VisibilityRequestBase: base,
+					})
+				})
+				continue
+			}
+			base.Status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+			writes = append(writes, func() error {
+				return s.VisibilityMgr.RecordWorkflowExecutionClosed(s.ctx, &manager.RecordWorkflowExecutionClosedRequest{
+					VisibilityRequestBase: base,
+					CloseTime:             closeTime,
+					ExecutionDuration:     time.Minute,
+					HistoryLength:         5,
+				})
+			})
+		}
+	}
+	// Elasticsearch acks each write only after a bulk flush, about once a second, so
+	// writing the records one at a time would outlast the test's context.
+	errs := make([]error, len(writes))
+	var wg sync.WaitGroup
+	for i, write := range writes {
+		wg.Go(func() { errs[i] = write() })
+	}
+	wg.Wait()
+	s.NoError(errors.Join(errs...))
+
+	s.assertCountWorkflowExecutions(
+		&manager.CountWorkflowExecutionsRequest{
+			NamespaceID: testNamespaceUUID,
+			Query:       "ExecutionStatus = 'Completed'",
+		},
+		func(t require.TestingT, resp *manager.CountWorkflowExecutionsResponse, err error) {
+			require.NoError(t, err)
+			require.Equal(t, int64((groups-1)*groupSize), resp.Count)
+		},
+	)
+	s.assertCountWorkflowExecutions(
+		&manager.CountWorkflowExecutionsRequest{NamespaceID: testNamespaceUUID},
+		func(t require.TestingT, resp *manager.CountWorkflowExecutionsResponse, err error) {
+			require.NoError(t, err)
+			require.Equal(t, int64(groups*groupSize), resp.Count)
+		},
+	)
+
+	actual := make(map[string]struct{})
+	for _, e := range s.listWithPagination(testNamespaceUUID, pageSize) {
+		runID := e.GetExecution().GetRunId()
+		s.NotContains(actual, runID, "execution returned twice")
+		actual[runID] = struct{}{}
+	}
+	s.Equal(expected, actual)
 }
 
 func (s *VisibilityPersistenceSuite) TestCountWorkflowExecutions() {
