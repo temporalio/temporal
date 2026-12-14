@@ -14,6 +14,12 @@ import "temporal/server/api/enums/v1/task.proto";
 
 option go_package = "go.temporal.io/server/api/taskqueue/v1;taskqueue";
 
+// TaskSessionDirective describes the workflow session placement associated with a task.
+message TaskSessionDirective {
+  // Whether the workflow is assigned to an exclusive worker, even if matching has not recorded that assignment yet.
+  bool is_exclusive_worker_assigned = 2;
+}
+
 // TaskVersionDirective controls how matching should direct a task.
 message TaskVersionDirective {
   // Default (if build_id is not present) is "unversioned":
@@ -213,4 +219,19 @@ message LimiterRef {
   string key = 2;
   // Identifier for the reserved or committed slot. Empty for limiters that don't allocate slots.
   string slot_id = 3;
+}
+
+// LimiterHint carries a matching node's latest knowledge of a flow control limiter's state, so
+// that it can be shared with other partitions along a forwarding chain.
+message LimiterHint {
+  temporal.server.api.enums.v1.LimiterType limiter_type = 1;
+  string key = 2;
+  int64 generation = 3;
+  int32 available_slots_hint = 4;
+}
+
+// LimiterHints is passed back from a parent partition to a child partition in a grpc trailer
+// on task forwarding rpcs.
+message LimiterHints {
+  repeated LimiterHint hints = 1;
 }

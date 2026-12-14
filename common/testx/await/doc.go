@@ -3,7 +3,7 @@
 //
 // Its polling assertions replace testify's Eventually, EventuallyWithT, and
 // their formatted variants. By default, they enforce a 10s timeout for each
-// await attempt.
+// await attempt. Use [Messagef] to add a formatted message to the timeout failure.
 //
 // Improvements over testify's eventually functions:
 //

@@ -4,11 +4,9 @@ import (
 	"context"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
-	"github.com/stretchr/testify/require"
 	callbackpb "go.temporal.io/api/callback/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -22,7 +20,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexustest"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -69,13 +66,13 @@ func (s *NexusStandaloneCallbacksTestSuite) awaitCallbackInfo(
 	s.T().Helper()
 
 	var cbInfo *callbackpb.CallbackInfo
-	await.Require(s.Context(), s.T(), func(c *await.T) {
-		cbs := env.describeNexusOperation(c.Context(), c, operationID).GetCompletionCallbacks()
-		require.Len(c, cbs, 1)
+	s.Await(func(s *NexusStandaloneCallbacksTestSuite) {
+		cbs := env.describeNexusOperation(s.Context(), s.AssertionT(), operationID).GetCompletionCallbacks()
+		s.Len(cbs, 1)
 		cbInfo = cbs[0].GetInfo()
-		require.NotNil(c, cbInfo)
-		require.Equal(c, wantState, cbInfo.GetState())
-	}, 10*time.Second, 100*time.Millisecond)
+		s.NotNil(cbInfo)
+		s.Equal(wantState, cbInfo.GetState())
+	})
 	return cbInfo
 }
 
@@ -115,7 +112,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 				OperationId: operationID,
 				RunId:       startResp.GetRunId(),
 			})
-			s.Require().Len(completion.Links, 1)
+			s.Len(completion.Links, 1)
 			s.Equal(wantLink.URL.String(), completion.Links[0].URL.String())
 			s.Equal(wantLink.Type, completion.Links[0].Type)
 			// Unblock CompleteOperation so it returns 200 OK to the callback library.
@@ -166,9 +163,9 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			s.Equal(nexus.OperationStateFailed, completion.State)
 			s.False(completion.StartTime.IsZero())
 			s.False(completion.CloseTime.IsZero())
-			s.Require().NotNil(completion.Error)
+			s.NotNil(completion.Error)
 			var failureErr *nexus.FailureError
-			s.Require().ErrorAs(completion.Error.Cause, &failureErr)
+			s.ErrorAs(completion.Error.Cause, &failureErr)
 			// The handler's error is wrapped as an OperationError whose cause carries the original
 			// message, which is how a Nexus operation failure round-trips through a completion.
 			tFailure, convErr := commonnexus.NexusFailureToTemporalFailure(failureErr.Failure)
@@ -307,7 +304,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			cbInfo.GetCallback().GetLinks())
 
 		gotLinks := s.Rcv(inboundLinks)
-		s.Require().Len(gotLinks, 1)
+		s.Len(gotLinks, 1)
 		gotCallbackLink, err := commonnexus.ConvertNexusLinkToLinkCallback(commonnexus.ConvertLinksFromProto(gotLinks)[0])
 		s.NoError(err)
 		protorequire.ProtoEqual(s.T(), &commonpb.Link_Callback{
@@ -378,7 +375,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 		s.Equal(startResp.GetRunId(), attachResp.GetRunId())
 
 		callbackInfos := env.describeNexusOperation(ctx, s.T(), operationID).GetCompletionCallbacks()
-		s.Require().Len(callbackInfos, 2)
+		s.Len(callbackInfos, 2)
 		s.Equal("http://localhost/cb1", callbackInfos[0].GetInfo().GetCallback().GetNexus().GetUrl())
 		s.Equal("http://localhost/cb2", callbackInfos[1].GetInfo().GetCallback().GetNexus().GetUrl())
 		s.Equal(enumspb.CALLBACK_STATE_STANDBY, callbackInfos[0].GetInfo().GetState())
@@ -452,7 +449,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 		s.Equal("first-request", alreadyStartedErr.StartRequestId)
 
 		callbackInfos := env.describeNexusOperation(ctx, s.T(), operationID).GetCompletionCallbacks()
-		s.Require().Len(callbackInfos, 1)
+		s.Len(callbackInfos, 1)
 		s.Equal("http://localhost/cb1", callbackInfos[0].GetInfo().GetCallback().GetNexus().GetUrl())
 	})
 
@@ -496,7 +493,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 		s.NotEqual(startResp.GetRunId(), attachResp.GetRunId())
 
 		callbackInfos := env.describeNexusOperation(ctx, s.T(), operationID).GetCompletionCallbacks()
-		s.Require().Len(callbackInfos, 1)
+		s.Len(callbackInfos, 1)
 		s.Equal("http://localhost/cb2", callbackInfos[0].GetInfo().GetCallback().GetNexus().GetUrl())
 	})
 

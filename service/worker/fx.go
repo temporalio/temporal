@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
@@ -37,6 +38,7 @@ import (
 	"go.temporal.io/server/service/worker/dlq"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/migration"
+	"go.temporal.io/server/service/worker/restorenamespace"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.uber.org/fx"
@@ -47,6 +49,7 @@ var Module = fx.Options(
 	migration.Module,
 	resource.Module,
 	deletenamespace.Module,
+	restorenamespace.Module,
 	chasmscheduler.Module,
 	callback.Module,
 	namespacereplication.Module,
@@ -57,6 +60,7 @@ var Module = fx.Options(
 	dlq.Module,
 	dummy.Module,
 	fx.Provide(schedulerpb.NewSchedulerServiceLayeredClient),
+	fx.Provide(links.ValidatorProvider),
 	fx.Provide(
 		func(c resource.HistoryClient) dlq.HistoryClient {
 			return c

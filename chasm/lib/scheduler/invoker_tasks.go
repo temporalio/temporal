@@ -433,8 +433,9 @@ func (h *InvokerExecuteTaskHandler) startWorkflows(
 				logger.Info("failed to start workflow", tag.Error(err))
 
 				// Don't count "already started" for the error metric or retry, as it is most likely
-				// due to misconfiguration.
-				if !isAlreadyStartedError(err) {
+				// due to misconfiguration. Don't count "busy workflow" either, as it is usually caused
+				// by the user's overlapping backfills or triggers and is retried.
+				if !isAlreadyStartedError(err) && !isBusyWorkflowError(err) {
 					metricsWithTag.Counter(metrics.ScheduleActionErrors.Name()).Record(1)
 				}
 
@@ -713,15 +714,16 @@ func (h *InvokerExecuteTaskHandler) startWorkflow(
 	if !tracksCompletionResult {
 		continuedFailure = nil
 	}
-	// Always attach callbacks so StartWorkflowExecution requests remain compatible
-	// across mixed server versions. ALLOW_ALL callbacks become harmless late deliveries
-	// after their starts move to start-only history.
-	callback, err := chasm.GenerateNexusCallback(schedulerRef, start.RequestId, h.config.EncodeInternalTokenWithEnvelope(scheduler.Namespace))
-	if err != nil {
-		return err
+	var callbacks []*commonpb.Callback
+	if tracksCompletionResult {
+		callback, err := chasm.GenerateNexusCallback(schedulerRef, start.RequestId, h.config.EncodeInternalTokenWithEnvelope(scheduler.Namespace))
+		if err != nil {
+			return err
+		}
+		callbacks = []*commonpb.Callback{callback}
 	}
 	request := &workflowservice.StartWorkflowExecutionRequest{
-		CompletionCallbacks:          []*commonpb.Callback{callback},
+		CompletionCallbacks:          callbacks,
 		Header:                       requestSpec.Header,
 		Identity:                     scheduler.identity(),
 		Input:                        requestSpec.Input,
@@ -763,7 +765,7 @@ func (h *InvokerExecuteTaskHandler) startWorkflow(
 	// BufferedStarts in recordExecuteResult.
 	start.RunId = result.RunId
 	start.StartTime = timestamppb.New(actualStartTime)
-	start.HasCallback = true
+	start.HasCallback = tracksCompletionResult
 
 	// Record time taken from action eligible to workflow started.
 	if !start.Manual && !timeSkippingConfig.GetEnabled() {
@@ -828,6 +830,11 @@ func (h *InvokerExecuteTaskHandler) getRateLimiterPermission() (delay time.Durat
 func isAlreadyStartedError(err error) bool {
 	var expectedErr *serviceerror.WorkflowExecutionAlreadyStarted
 	return errors.As(err, &expectedErr)
+}
+
+func isBusyWorkflowError(err error) bool {
+	expectedErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err)
+	return ok && expectedErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW
 }
 
 func isRateLimitedError(err error) (time.Duration, bool) {

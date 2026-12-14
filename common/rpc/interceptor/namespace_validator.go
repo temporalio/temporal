@@ -2,6 +2,7 @@ package interceptor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -47,6 +48,9 @@ var (
 	allowedNamespaceStatesPerAPI = map[string][]enumspb.NamespaceState{
 		api.WorkflowServicePrefix + "StartWorkflowExecution":           {enumspb.NAMESPACE_STATE_REGISTERED},
 		api.WorkflowServicePrefix + "SignalWithStartWorkflowExecution": {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "ExecuteMultiOperation":            {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "StartActivityExecution":           {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "StartNexusOperationExecution":     {enumspb.NAMESPACE_STATE_REGISTERED},
 		api.OperatorServicePrefix + "DeleteNamespace":                  {enumspb.NAMESPACE_STATE_REGISTERED, enumspb.NAMESPACE_STATE_DEPRECATED, enumspb.NAMESPACE_STATE_DELETED, enumspb.NAMESPACE_STATE_SOFT_DELETED},
 		// SOFT_DELETED makes retries idempotent.
 		api.OperatorServicePrefix + "SoftDeleteNamespace": {enumspb.NAMESPACE_STATE_REGISTERED, enumspb.NAMESPACE_STATE_SOFT_DELETED},
@@ -372,6 +376,22 @@ func (ni *NamespaceValidatorInterceptor) extractNamespaceFromRequest(req any) (*
 	case *adminservice.DescribeHistoryHostRequest:
 		// Special case for DescribeHistoryHost API which should run regardless of namespace state.
 		return nil, nil
+	case *adminservice.DeleteWorkflowExecutionRequest:
+		if !namespaceName.IsEmpty() {
+			return ni.namespaceRegistry.GetNamespace(namespaceName)
+		}
+		namespaceID := namespace.ID(request.GetNamespaceId())
+		if namespaceID.IsEmpty() {
+			return nil, errNamespaceNotSet
+		}
+		// Look up the namespace so that a request by ID goes through the same checks as one by name,
+		// including the handover check. A deleted namespace has no record to check, but its leftover
+		// data can still be deleted, so let the request through.
+		namespaceEntry, err := ni.namespaceRegistry.GetNamespaceByID(namespaceID)
+		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+			return nil, nil
+		}
+		return namespaceEntry, err
 	case *adminservice.AddSearchAttributesRequest,
 		*adminservice.RemoveSearchAttributesRequest,
 		*adminservice.GetSearchAttributesRequest,
@@ -391,6 +411,15 @@ func (ni *NamespaceValidatorInterceptor) extractNamespaceFromRequest(req any) (*
 			return ni.namespaceRegistry.GetNamespace(namespaceName)
 		}
 		return nil, nil
+	case *adminservice.StartAdminBatchOperationRequest:
+		// The admin handler validates all-namespaces requests without a namespace lookup.
+		if request.GetAllNamespaces() {
+			return nil, nil
+		}
+		if namespaceName.IsEmpty() {
+			return nil, errNamespaceNotSet
+		}
+		return ni.namespaceRegistry.GetNamespace(namespaceName)
 	default:
 		// All other APIs.
 		if namespaceName.IsEmpty() {

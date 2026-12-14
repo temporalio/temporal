@@ -281,6 +281,51 @@ func TestCassandraTaskQueueUserDataSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
+func TestCassandraTaskQueueUserDataConflictVersion(t *testing.T) {
+	t.Parallel()
+
+	testData, tearDown := setUpCassandraTest(t)
+	defer tearDown()
+	taskStore, err := testData.Factory.NewTaskStore()
+	require.NoError(t, err)
+	taskManager := persistence.NewTaskManager(taskStore, serialization.NewSerializer())
+	namespaceID := uuid.NewString()
+	initial := &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{}}
+	require.NoError(t, taskManager.UpdateTaskQueueUserData(t.Context(), &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: namespaceID,
+		Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+			"conflicting": {UserData: initial},
+			"other":       {UserData: initial},
+		},
+	}))
+
+	const missingVersion = int64(-1)
+	conflictVersion, otherVersion := missingVersion, missingVersion
+	var conflicting, otherApplied bool
+	err = taskManager.UpdateTaskQueueUserData(t.Context(), &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: namespaceID,
+		Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+			"conflicting": {
+				UserData:        &persistencespb.VersionedTaskQueueUserData{Version: 2, Data: initial.GetData()},
+				Conflicting:     &conflicting,
+				ConflictVersion: &conflictVersion,
+			},
+			"other": {
+				UserData:        &persistencespb.VersionedTaskQueueUserData{Version: 1, Data: initial.GetData()},
+				Applied:         &otherApplied,
+				ConflictVersion: &otherVersion,
+			},
+		},
+	})
+
+	var conflict *persistence.ConditionFailedError
+	require.ErrorAs(t, err, &conflict)
+	require.True(t, conflicting)
+	require.Equal(t, int64(1), conflictVersion)
+	require.False(t, otherApplied)
+	require.Equal(t, missingVersion, otherVersion)
+}
+
 func TestCassandraHistoryV2Persistence(t *testing.T) {
 	t.Parallel()
 	s := new(persistencetests.HistoryV2PersistenceSuite)

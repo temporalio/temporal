@@ -10,6 +10,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -87,6 +88,7 @@ func (b *EventFactory) CreateWorkflowExecutionStartedEvent(
 		TimeSkippingConfig:                  req.GetTimeSkippingConfig(),
 		TimeSkippingStatePropagation:        request.GetTimeSkippingStatePropagation(),
 		PropagatedNexusSerializationContext: req.GetPropagatedNexusSerializationContext(),
+		InheritedSessionInfo:                request.GetInheritedSessionInfo(),
 	}
 
 	parentInfo := request.ParentExecutionInfo
@@ -133,6 +135,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 	buildIdRedirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
 	targetWorkerDeploymentVersionChanged bool,
+	sessionInfo *sessionpb.SessionInfo,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, startTime)
 	event.Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
@@ -147,6 +150,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 			BuildIdRedirectCounter:      buildIdRedirectCounter,
 
 			TargetWorkerDeploymentVersionChanged: targetWorkerDeploymentVersionChanged,
+			SessionInfo:                          sessionInfo,
 		},
 	}
 	return event
@@ -248,6 +252,7 @@ func (b *EventFactory) CreateActivityTaskScheduledEvent(
 			RetryPolicy:                  command.RetryPolicy,
 			UseWorkflowBuildId:           command.UseWorkflowBuildId,
 			Priority:                     command.Priority,
+			SessionOptions:               command.SessionOptions,
 		},
 	}
 	return event
@@ -1110,6 +1115,11 @@ func (b *EventFactory) CreateWorkflowExecutionTimeSkippingTransitionedEvent(
 		DisabledAfterFastForward: triggeredDisable,
 	}
 	if !targetTime.IsZero() {
+		// The selected target may become due before the event is created.
+		// Clamp it to the event time so applying the event cannot subtract skipped time.
+		if targetTime.Before(event.GetEventTime().AsTime()) {
+			targetTime = event.GetEventTime().AsTime()
+		}
 		transitionedAttr.TargetTime = timestamppb.New(targetTime.UTC())
 	}
 	event.Attributes = &historypb.HistoryEvent_WorkflowExecutionTimeSkippingTransitionedEventAttributes{

@@ -59,6 +59,17 @@ func clonePayloadMap(source map[string]*commonpb.Payload) map[string]*commonpb.P
 	return target
 }
 
+func newRequestIDInfo(eventType enumspb.EventType, eventID int64) *workflowpb.RequestIdInfo {
+	info := &workflowpb.RequestIdInfo{
+		EventType: eventType,
+		Buffered:  eventID == common.BufferedEventID,
+	}
+	if !info.Buffered {
+		info.EventId = eventID
+	}
+	return info
+}
+
 func Invoke(
 	ctx context.Context,
 	req *historyservice.DescribeWorkflowExecutionRequest,
@@ -173,14 +184,10 @@ func Invoke(
 	}
 
 	for requestID, requestIDInfo := range mutableState.GetExecutionState().GetRequestIds() {
-		info := &workflowpb.RequestIdInfo{
-			EventType: requestIDInfo.EventType,
-			Buffered:  requestIDInfo.EventId == common.BufferedEventID,
-		}
-		if !info.Buffered {
-			info.EventId = requestIDInfo.EventId
-		}
-		result.WorkflowExtendedInfo.RequestIdInfos[requestID] = info
+		result.WorkflowExtendedInfo.RequestIdInfos[requestID] = newRequestIDInfo(
+			requestIDInfo.EventType,
+			requestIDInfo.EventId,
+		)
 	}
 
 	if executionInfo.ParentRunId != "" {
@@ -286,6 +293,7 @@ func Invoke(
 			executionInfo,
 			executionState,
 			shard.GetLogger(),
+			result.WorkflowExtendedInfo.RequestIdInfos,
 		)
 		if err != nil {
 			return nil, err
@@ -295,15 +303,10 @@ func Invoke(
 		if wf.IncomingSignals != nil {
 			for requestID, incomingSignalDataField := range wf.IncomingSignals {
 				incomingSignalData := incomingSignalDataField.Get(chasmCtx)
-				buffered := incomingSignalData.EventId == common.BufferedEventID
-				info := &workflowpb.RequestIdInfo{
-					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
-					Buffered:  buffered,
-				}
-				if !buffered {
-					info.EventId = incomingSignalData.EventId
-				}
-				result.WorkflowExtendedInfo.RequestIdInfos[requestID] = info
+				result.WorkflowExtendedInfo.RequestIdInfos[requestID] = newRequestIDInfo(
+					enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+					incomingSignalData.EventId,
+				)
 			}
 			if n := len(wf.IncomingSignals); n > 0 {
 				metrics.DescribeWorkflowSignalBacklinksCount.With(
@@ -491,7 +494,8 @@ func buildCallbackInfosFromHSM(
 	return result, nil
 }
 
-// buildCallbackInfosFromChasm reads callbacks from the CHASM workflow component and converts them to API format.
+// buildCallbackInfosFromChasm converts CHASM callbacks to API format and collects request ID
+// references from their owning Updates.
 // TODO(long-nt-tran): move this to chasm/lib/workflow/workflow.go to be within the CHASM workflow context.
 func buildCallbackInfosFromChasm(
 	namespaceID namespace.ID,
@@ -500,6 +504,7 @@ func buildCallbackInfosFromChasm(
 	executionInfo *persistencespb.WorkflowExecutionInfo,
 	executionState *persistencespb.WorkflowExecutionState,
 	logger log.Logger,
+	requestIDInfos map[string]*workflowpb.RequestIdInfo,
 ) ([]*workflowpb.CallbackInfo, error) {
 	result := make([]*workflowpb.CallbackInfo, 0, len(wf.Callbacks))
 	for _, field := range wf.Callbacks {
@@ -525,11 +530,25 @@ func buildCallbackInfosFromChasm(
 		}
 		result = append(result, callbackInfo)
 	}
-	// Collect update callbacks
 	for updateID, ufield := range wf.Updates {
-		updates := ufield.Get(chasmCtx)
+		update := ufield.Get(chasmCtx)
 
-		for _, ucfield := range updates.Callbacks {
+		for requestID, reference := range update.GetCallbackAttachmentEventReferences() {
+			// A framework placeholder has no history event. Let a valid Update reference fill
+			// that entry, while preserving event-backed legacy entries and prior Update references.
+			if existing, exists := requestIDInfos[requestID]; exists &&
+				(existing.GetEventType() != enumspb.EVENT_TYPE_UNSPECIFIED ||
+					executionState.GetRequestIds()[requestID].GetAttachTime() == nil) {
+				continue
+			}
+			eventType, eventID := reference.GetEventType(), reference.GetEventId()
+			if eventType == enumspb.EVENT_TYPE_UNSPECIFIED || (eventID < common.FirstEventID && eventID != common.BufferedEventID) {
+				continue
+			}
+			requestIDInfos[requestID] = newRequestIDInfo(eventType, eventID)
+		}
+
+		for _, ucfield := range update.Callbacks {
 			callback := ucfield.Get(chasmCtx)
 
 			trigger := &workflowpb.CallbackInfo_Trigger{

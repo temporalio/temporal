@@ -12,8 +12,22 @@ import (
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/contextutil"
+	commonlinks "go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+var (
+	businessIDReusePolicyMap = map[enumspb.NexusOperationIdReusePolicy]chasm.BusinessIDReusePolicy{
+		enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE:             chasm.BusinessIDReusePolicyAllowDuplicate,
+		enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY: chasm.BusinessIDReusePolicyAllowDuplicateFailedOnly,
+		enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_REJECT_DUPLICATE:            chasm.BusinessIDReusePolicyRejectDuplicate,
+	}
+
+	businessIDConflictPolicyMap = map[enumspb.NexusOperationIdConflictPolicy]chasm.BusinessIDConflictPolicy{
+		enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_FAIL:         chasm.BusinessIDConflictPolicyFail,
+		enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING: chasm.BusinessIDConflictPolicyUseExisting,
+	}
 )
 
 type handler struct {
@@ -21,14 +35,14 @@ type handler struct {
 
 	config            *Config
 	callbackValidator callbacks.Validator
-	linkValidator     *linkValidator
+	linkValidator     commonlinks.Validator
 	logger            log.Logger
 }
 
 func newHandler(
 	config *Config,
 	callbackValidator callbacks.Validator,
-	linkValidator *linkValidator,
+	linkValidator commonlinks.Validator,
 	logger log.Logger,
 ) *handler {
 	return &handler{
@@ -48,6 +62,11 @@ func (h *handler) StartNexusOperation(
 
 	frontendReq := req.GetFrontendRequest()
 
+	reusePolicy, conflictPolicy, err := businessIDPolicies(frontendReq)
+	if err != nil {
+		return nil, err
+	}
+
 	executionKey := chasm.ExecutionKey{
 		NamespaceID: req.GetNamespaceId(),
 		BusinessID:  frontendReq.GetOperationId(),
@@ -57,10 +76,7 @@ func (h *handler) StartNexusOperation(
 	}
 	startOpts := []chasm.TransitionOption{
 		chasm.WithRequestID(frontendReq.GetRequestId()),
-		chasm.WithBusinessIDPolicy(
-			idReusePolicyFromProto(frontendReq.GetIdReusePolicy()),
-			idConflictPolicyFromProto(frontendReq.GetIdConflictPolicy()),
-		),
+		chasm.WithBusinessIDPolicy(reusePolicy, conflictPolicy),
 	}
 
 	cbs := frontendReq.GetCompletionCallbacks()
@@ -334,22 +350,17 @@ func (h *handler) DeleteNexusOperation(
 
 	return &nexusoperationpb.DeleteNexusOperationResponse{}, nil
 }
-func idReusePolicyFromProto(p enumspb.NexusOperationIdReusePolicy) chasm.BusinessIDReusePolicy {
-	switch p {
-	case enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY:
-		return chasm.BusinessIDReusePolicyAllowDuplicateFailedOnly
-	case enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_REJECT_DUPLICATE:
-		return chasm.BusinessIDReusePolicyRejectDuplicate
-	default:
-		return chasm.BusinessIDReusePolicyAllowDuplicate
-	}
-}
 
-func idConflictPolicyFromProto(p enumspb.NexusOperationIdConflictPolicy) chasm.BusinessIDConflictPolicy {
-	switch p {
-	case enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING:
-		return chasm.BusinessIDConflictPolicyUseExisting
-	default:
-		return chasm.BusinessIDConflictPolicyFail
+func businessIDPolicies(request *workflowservice.StartNexusOperationExecutionRequest) (chasm.BusinessIDReusePolicy, chasm.BusinessIDConflictPolicy, error) {
+	reusePolicy, ok := businessIDReusePolicyMap[request.GetIdReusePolicy()]
+	if !ok {
+		return 0, 0, serviceerror.NewInvalidArgumentf("unsupported ID reuse policy: %v", request.GetIdReusePolicy())
 	}
+
+	conflictPolicy, ok := businessIDConflictPolicyMap[request.GetIdConflictPolicy()]
+	if !ok {
+		return 0, 0, serviceerror.NewInvalidArgumentf("unsupported ID conflict policy: %v", request.GetIdConflictPolicy())
+	}
+
+	return reusePolicy, conflictPolicy, nil
 }

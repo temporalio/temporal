@@ -4,6 +4,7 @@ package ndc
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -736,7 +737,7 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 	}
 
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespace.ID(executionInfo.NamespaceId), executionInfo.WorkflowId, executionState.RunId, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespace.ID(executionInfo.NamespaceId), executionInfo.WorkflowId, executionState.RunId, archetypeID, newBranchToken, retErr)
 	}()
 
 	if mutation != nil {
@@ -764,6 +765,10 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 		),
 	)
 	if errors.Is(err, consts.ErrDuplicate) {
+		// CreateWorkflow returns ErrDuplicate when the run is already current, before it persists anything.
+		// The existing run references the branch of an earlier attempt. The branch created above has a new
+		// branch ID, so no execution references it.
+		r.deleteDuplicateFirstSyncBranch(ctx, executionInfo, executionState, newBranchToken)
 		return true, nil
 	}
 	if err == nil && captureMutableState != nil {
@@ -771,6 +776,32 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 	}
 
 	return false, err
+}
+
+func (r *WorkflowStateReplicatorImpl) deleteDuplicateFirstSyncBranch(
+	ctx context.Context,
+	executionInfo *persistencespb.WorkflowExecutionInfo,
+	executionState *persistencespb.WorkflowExecutionState,
+	branchToken []byte,
+) {
+	if len(branchToken) == 0 {
+		return
+	}
+	err := r.executionMgr.DeleteHistoryBranch(ctx, &persistence.DeleteHistoryBranchRequest{
+		ShardID:     r.shardContext.GetShardID(),
+		BranchToken: branchToken,
+	})
+	if err != nil {
+		metrics.ReplicationOrphanedHistoryBranch.With(r.shardContext.GetMetricsHandler()).Record(1)
+		r.emitReplicationError(ctx, wideevents.ReplicationLifecyclePayload{
+			TaskType:    wideevents.ReplTaskSyncVersionedTransition,
+			NamespaceID: executionInfo.GetNamespaceId(),
+			WorkflowID:  executionInfo.GetWorkflowId(),
+			RunID:       executionState.GetRunId(),
+		}, "", wideevents.ReplOperationHistoryBranchCleanup, "Failed to delete history branch of duplicate first replication task; branch may be orphaned", err, map[string]any{
+			"branch_token": base64.StdEncoding.EncodeToString(branchToken),
+		})
+	}
 }
 
 func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithNewRun(
@@ -926,7 +957,7 @@ func (r *WorkflowStateReplicatorImpl) getFirstHistoryEventsBatch(
 	return [][]*historypb.HistoryEvent{historyEvents}, nil
 }
 
-func (r *WorkflowStateReplicatorImpl) deleteNewBranchWhenError(
+func (r *WorkflowStateReplicatorImpl) recordOrphanedBranchOnError(
 	ctx context.Context,
 	namespaceID namespace.ID,
 	workflowID string,
@@ -1015,7 +1046,7 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 		false,
 	)
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
 	}()
 	if err != nil {
 		return err
@@ -1192,7 +1223,7 @@ func (r *WorkflowStateReplicatorImpl) applySnapshotWhenWorkflowExist(
 		false,
 	)
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
 	}()
 	if err != nil {
 		return err
@@ -2038,17 +2069,27 @@ func (r *WorkflowStateReplicatorImpl) backfillHistory(
 		}()
 	}
 
-	// Get the last batch node id to check if the history data is already in DB.
+	// Source branch IDs can refer to a losing history locally after conflict resolution.
+	// Only reuse existing batches if they belong to the source's version history.
 	localHistoryIterator := collection.NewPagingIterator(r.getHistoryFromLocalPaginationFn(
 		ctx,
 		backfillBranchToken,
 		lastEventItem.EventId,
 	))
 	var lastBatchNodeID int64
+	localHistoryMismatch := false
+LocalHistoryLoop:
 	for localHistoryIterator.HasNext() {
 		localHistoryBatch, err := localHistoryIterator.Next()
 		switch err.(type) {
 		case nil:
+			for _, event := range localHistoryBatch.GetEvents() {
+				version, err := versionhistory.GetVersionHistoryEventVersion(currentVersionHistory, event.GetEventId())
+				if err != nil || version != event.GetVersion() {
+					localHistoryMismatch = true
+					break LocalHistoryLoop
+				}
+			}
 			if len(localHistoryBatch.GetEvents()) > 0 {
 				lastBatchNodeID = localHistoryBatch.GetEvents()[0].GetEventId()
 			}
@@ -2056,6 +2097,18 @@ func (r *WorkflowStateReplicatorImpl) backfillHistory(
 		default:
 			return err
 		}
+	}
+	if localHistoryMismatch {
+		// Preserve the existing branch for other runs and copy the complete source
+		// history into an independent branch without source ancestors.
+		backfillBranchToken, err = r.shardContext.GetExecutionManager().GetHistoryBranchUtil().NewHistoryBranch(
+			namespaceID.String(), workflowID, runID, branchInfo.GetTreeId(), nil, nil,
+			0, 0, 0,
+		)
+		if err != nil {
+			return err
+		}
+		lastBatchNodeID = 0
 	}
 
 	remoteHistoryIterator := collection.NewPagingIterator(r.getHistoryFromRemotePaginationFn(

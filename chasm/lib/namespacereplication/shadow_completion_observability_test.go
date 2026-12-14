@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/chasm"
@@ -100,7 +100,7 @@ func TestShadowEndToEndAndCompletion(t *testing.T) {
 			require.Len(t, events.records, 3)
 			details := peerEventDetails(t, events.records[2])
 			var phase string
-			events.records[2].WalkAttributes(func(kv otellog.KeyValue) bool {
+			events.records[2].WalkAttributes(func(kv attribute.KeyValue) bool {
 				if kv.Key == "phase" {
 					phase = kv.Value.AsString()
 				}

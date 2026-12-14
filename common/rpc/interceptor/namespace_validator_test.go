@@ -210,6 +210,45 @@ func (s *namespaceValidatorSuite) Test_StateValidationIntercept_StatusFromNamesp
 			method:      api.WorkflowServicePrefix + "SignalWithStartWorkflowExecution",
 			req:         &workflowservice.SignalWithStartWorkflowExecutionRequest{Namespace: "test-namespace"},
 		},
+		// ExecuteMultiOperation
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "ExecuteMultiOperation",
+			req:         &workflowservice.ExecuteMultiOperationRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "ExecuteMultiOperation",
+			req:         &workflowservice.ExecuteMultiOperationRequest{Namespace: "test-namespace"},
+		},
+		// StartActivityExecution
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "StartActivityExecution",
+			req:         &workflowservice.StartActivityExecutionRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "StartActivityExecution",
+			req:         &workflowservice.StartActivityExecutionRequest{Namespace: "test-namespace"},
+		},
+		// StartNexusOperationExecution
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "StartNexusOperationExecution",
+			req:         &workflowservice.StartNexusOperationExecutionRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "StartNexusOperationExecution",
+			req:         &workflowservice.StartNexusOperationExecutionRequest{Namespace: "test-namespace"},
+		},
 		// DeleteNamespace
 		{
 			state:       enumspb.NAMESPACE_STATE_REGISTERED,
@@ -792,6 +831,84 @@ func (s *namespaceValidatorSuite) Test_StateValidationIntercept_TokenNamespaceEn
 	}
 }
 
+func TestNexusResponseTokenNamespaceEnforcement(t *testing.T) {
+	t.Parallel()
+
+	namespaces := map[namespace.Name]*namespace.Namespace{}
+	for _, name := range []namespace.Name{"namespace-a", "namespace-b"} {
+		namespaces[name] = namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{Id: name.String() + "-id", Name: name.String(), State: enumspb.NAMESPACE_STATE_REGISTERED},
+			nil,
+			"active",
+		)
+	}
+
+	methods := []struct {
+		name    string
+		apiName string
+		request func(namespace.Name, []byte) any
+	}{
+		{"completed", "RespondNexusTaskCompleted", func(name namespace.Name, token []byte) any {
+			return &workflowservice.RespondNexusTaskCompletedRequest{Namespace: name.String(), TaskToken: token}
+		}},
+		{"failed", "RespondNexusTaskFailed", func(name namespace.Name, token []byte) any {
+			return &workflowservice.RespondNexusTaskFailedRequest{Namespace: name.String(), TaskToken: token}
+		}},
+	}
+	cases := []struct {
+		name         string
+		requestName  namespace.Name
+		tokenName    namespace.Name
+		wantMismatch bool
+	}{
+		{"same namespace a", "namespace-a", "namespace-a", false},
+		{"token namespace differs from request", "namespace-a", "namespace-b", true},
+		{"same namespace b", "namespace-b", "namespace-b", false},
+	}
+
+	for _, method := range methods {
+		for _, tc := range cases {
+			t.Run(method.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				controller := gomock.NewController(t)
+				registry := namespace.NewMockRegistry(controller)
+				requestNS := namespaces[tc.requestName]
+				tokenNS := namespaces[tc.tokenName]
+				registry.EXPECT().GetNamespaceByID(tokenNS.ID()).Return(tokenNS, nil)
+				registry.EXPECT().GetNamespace(requestNS.Name()).Return(requestNS, nil)
+
+				token, err := tasktoken.NewSerializer().SerializeNexusTaskToken(&tokenspb.NexusTask{
+					NamespaceId: tokenNS.ID().String(),
+					TaskQueue:   "task-queue",
+					TaskId:      "test-task-id",
+				})
+				require.NoError(t, err)
+
+				validator := NewNamespaceValidatorInterceptor(
+					registry,
+					dynamicconfig.GetBoolPropertyFn(true),
+					dynamicconfig.GetIntPropertyFn(100),
+					nil,
+				)
+				handlerCalled := false
+				_, err = validator.StateValidationIntercept(context.Background(), method.request(tc.requestName, token),
+					&grpc.UnaryServerInfo{FullMethod: api.WorkflowServicePrefix + method.apiName},
+					func(context.Context, any) (any, error) {
+						handlerCalled = true
+						return struct{}{}, nil
+					})
+				if tc.wantMismatch {
+					require.ErrorIs(t, err, errTaskTokenNamespaceMismatch)
+					require.False(t, handlerCalled)
+				} else {
+					require.NoError(t, err)
+					require.True(t, handlerCalled)
+				}
+			})
+		}
+	}
+}
+
 func (s *namespaceValidatorSuite) Test_Intercept_DescribeHistoryHostRequests() {
 	// it's just a list of requests
 	testCases := []struct {
@@ -1138,6 +1255,76 @@ func (s *namespaceValidatorSuite) Test_Intercept_AdminVisibilityRequests_Namespa
 	}
 }
 
+func (s *namespaceValidatorSuite) TestInterceptAdminDeleteWorkflowExecution() {
+	newNamespace := func(replicationState enumspb.ReplicationState) *namespace.Namespace {
+		detail := &persistencespb.NamespaceDetail{
+			Config:            &persistencespb.NamespaceConfig{},
+			ReplicationConfig: &persistencespb.NamespaceReplicationConfig{State: replicationState},
+			Info:              &persistencespb.NamespaceInfo{State: enumspb.NAMESPACE_STATE_REGISTERED},
+		}
+		ns, err := namespace.FromPersistentState(detail, namespace.NewDefaultReplicationResolverFactory()(detail))
+		s.Require().NoError(err)
+		return ns
+	}
+
+	unavailableErr := serviceerror.NewUnavailable("registry")
+	testCases := []struct {
+		name        string
+		ns          *namespace.Namespace
+		registryErr error
+		wantErr     error
+	}{
+		{
+			name: "ID is validated against the registry",
+			ns:   newNamespace(enumspb.REPLICATION_STATE_NORMAL),
+		},
+		{
+			name:    "ID in handover is rejected",
+			ns:      newNamespace(enumspb.REPLICATION_STATE_HANDOVER),
+			wantErr: common.ErrNamespaceHandover,
+		},
+		{
+			// The namespace record may be gone, and the data it left behind is what is being cleaned up.
+			name:        "ID with no namespace record is allowed",
+			registryErr: serviceerror.NewNamespaceNotFound("test-namespace"),
+		},
+		{
+			name:        "ID lookup failure other than not found is returned",
+			registryErr: unavailableErr,
+			wantErr:     unavailableErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.mockRegistry.EXPECT().GetNamespaceByID(namespace.ID("test-namespace-id")).Return(tc.ns, tc.registryErr)
+
+			nvi := NewNamespaceValidatorInterceptor(
+				s.mockRegistry,
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetIntPropertyFn(100),
+				nil,
+			)
+			serverInfo := &grpc.UnaryServerInfo{
+				FullMethod: api.AdminServicePrefix + "DeleteWorkflowExecution",
+			}
+
+			handlerCalled := false
+			_, err := nvi.StateValidationIntercept(
+				context.Background(),
+				&adminservice.DeleteWorkflowExecutionRequest{NamespaceId: "test-namespace-id"},
+				serverInfo,
+				func(ctx context.Context, req any) (any, error) {
+					handlerCalled = true
+					return nil, nil
+				},
+			)
+			s.Require().Equal(tc.wantErr, err)
+			s.Require().Equal(tc.wantErr == nil, handlerCalled)
+		})
+	}
+}
+
 func (s *namespaceValidatorSuite) Test_StateValidationIntercept_LifecycleRequestsByID() {
 	testCases := []struct {
 		method string
@@ -1193,4 +1380,62 @@ func (s *namespaceValidatorSuite) Test_StateValidationIntercept_LifecycleRequest
 			return nil, nil
 		})
 	s.ErrorIs(err, errBothNamespaceIDAndNameSet)
+}
+
+// TestInterceptStartAdminBatchOperation verifies that all-namespaces refreshes bypass namespace
+// lookup, while other admin batches require a namespace.
+func (s *namespaceValidatorSuite) TestInterceptStartAdminBatchOperation() {
+	testCases := []struct {
+		name    string
+		req     *adminservice.StartAdminBatchOperationRequest
+		wantErr error
+	}{
+		{
+			name: "all namespaces without namespace",
+			req: &adminservice.StartAdminBatchOperationRequest{
+				AllNamespaces: true,
+				Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+					RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+				},
+			},
+		},
+		{
+			name: "all namespaces with a namespace that is not checked",
+			req: &adminservice.StartAdminBatchOperationRequest{
+				Namespace:     "not-registered",
+				AllNamespaces: true,
+				Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+					RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+				},
+			},
+		},
+		{name: "neither namespace nor all namespaces", req: &adminservice.StartAdminBatchOperationRequest{}, wantErr: errNamespaceNotSet},
+	}
+	for _, testCase := range testCases {
+		s.Run(testCase.name, func() {
+			nvi := NewNamespaceValidatorInterceptor(
+				s.mockRegistry,
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetIntPropertyFn(100),
+				nil,
+			)
+			handlerCalled := false
+			_, err := nvi.StateValidationIntercept(
+				context.Background(),
+				testCase.req,
+				&grpc.UnaryServerInfo{FullMethod: api.AdminServicePrefix + "StartAdminBatchOperation"},
+				func(context.Context, any) (any, error) {
+					handlerCalled = true
+					return nil, nil
+				},
+			)
+			if testCase.wantErr != nil {
+				s.Require().ErrorIs(err, testCase.wantErr)
+				s.Require().False(handlerCalled)
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().True(handlerCalled)
+		})
+	}
 }

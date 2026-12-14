@@ -60,6 +60,7 @@ import (
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
@@ -272,33 +273,51 @@ func (s *engineSuite) TearDownTest() {
 }
 
 func (s *engineSuite) TestGetMutableStateSync() {
-	ctx := context.Background()
+	for _, exclusiveWorker := range []bool{false, true} {
+		name := "ordinary"
+		if exclusiveWorker {
+			name = "exclusive worker"
+		}
+		s.Run(name, func() {
+			ctx := s.T().Context()
+			execution := commonpb.WorkflowExecution{
+				WorkflowId: s.T().Name(),
+				RunId:      tests.RunID,
+			}
+			taskqueue := "testTaskQueue"
+			identity := "testIdentity"
 
-	execution := commonpb.WorkflowExecution{
-		WorkflowId: "test-get-workflow-execution-event-id",
-		RunId:      tests.RunID,
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
+				execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
+			wt := addWorkflowTaskScheduledEvent(ms)
+			addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
+			var expectedSessionState *persistencespb.SessionState
+			if exclusiveWorker {
+				expectedSessionState = &persistencespb.SessionState{ExclusiveWorker: true}
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
+			}
+			wfMs := workflow.TestCloneToProto(ctx, ms)
+			gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
+
+			request := &historyservice.GetMutableStateRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				Execution:   &execution,
+			}
+			response, err := s.historyEngine.GetMutableState(ctx, request)
+			s.Require().NoError(err)
+			s.Equal(int64(4), response.GetNextEventId())
+			s.Equal(tests.RunID, response.GetFirstExecutionRunId())
+			protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			if exclusiveWorker {
+				response.GetSessionState().ExclusiveWorker = false
+				response, err = s.historyEngine.GetMutableState(ctx, request)
+				s.Require().NoError(err)
+				protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			}
+		})
 	}
-	taskqueue := "testTaskQueue"
-	identity := "testIdentity"
-
-	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
-		execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-	addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
-	wt := addWorkflowTaskScheduledEvent(ms)
-	addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-	// right now the next event ID is 4
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
-
-	// test get the next event ID instantly
-	response, err := s.historyEngine.GetMutableState(ctx, &historyservice.GetMutableStateRequest{
-		NamespaceId: tests.NamespaceID.String(),
-		Execution:   &execution,
-	})
-	s.Nil(err)
-	s.Equal(int64(4), response.GetNextEventId())
-	s.Equal(tests.RunID, response.GetFirstExecutionRunId())
 }
 
 func (s *engineSuite) TestGetMutableState_IntestRunID() {
@@ -711,6 +730,86 @@ func (s *engineSuite) TestQueryWorkflow_DirectlyThroughMatching() {
 	contextTaskQueue, ok := contextutil.ContextMetadataGet(ctx, contextutil.MetadataKeyWorkflowTaskQueue)
 	s.True(ok, "context task queue must be set")
 	s.Equal(taskqueue, contextTaskQueue)
+}
+
+/*
+TestSessionQuery tests queries for a workflow bound to worker S, exclusively or not:
+1. Load the persisted workflow binding and issue a query with a caller deadline.
+2. Send exactly one query to sticky queue S while preserving that deadline.
+3. Return the result or Matching error without changing the workflow. Only when a multi-session S is dead is the query
+retried on the normal queue, still without unbinding the workflow.
+*/
+func (s *engineSuite) TestSessionQuery() {
+	s.historyEngine.matchingClient = s.mockMatchingClient
+	s.historyEngine.rawMatchingClient = s.mockMatchingClient
+	for _, exclusive := range []bool{true, false} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "success"},
+			{name: "worker unavailable", err: &serviceerrors.StickyWorkerUnavailable{}},
+			{name: "deadline", err: context.DeadlineExceeded},
+			{name: "cancelled", err: context.Canceled},
+			{name: "internal", err: serviceerror.NewInternal("failure")},
+		} {
+			s.Run(fmt.Sprintf("exclusive=%t/%s", exclusive, tc.name), func() {
+				t := s.T()
+				execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
+				ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, tests.LocalNamespaceEntry,
+					execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+				addWorkflowExecutionStartedEvent(ms, execution, "wType", "foo", payloads.EncodeString("input"),
+					100*time.Second, 50*time.Second, 200*time.Second, "worker")
+				wt := addWorkflowTaskScheduledEvent(ms)
+				started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
+				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
+				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
+				// The workflow is never updated: a failed query does not unbind it, even when it falls back to the normal queue.
+				fallsBack := !exclusive && common.IsStickyWorkerUnavailable(tc.err)
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
+
+				ctx, cancel := context.WithTimeout(contextutil.WithMetadataContext(t.Context()), time.Minute)
+				defer cancel()
+				expectedResult := payloads.EncodeBytes([]byte{1, 2, 3})
+				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(callCtx context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+						require.NoError(t, callCtx.Err())
+						require.Equal(t, "S", req.GetTaskQueue().GetName())
+						require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, req.GetTaskQueue().GetKind())
+						deadline, ok := callCtx.Deadline()
+						require.True(t, ok)
+						callerDeadline, _ := ctx.Deadline()
+						require.Equal(t, callerDeadline, deadline)
+						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, tc.err
+					}).Times(1)
+				if fallsBack {
+					s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+							require.Equal(t, "foo", req.GetTaskQueue().GetName())
+							require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, req.GetTaskQueue().GetKind())
+							require.Nil(t, req.GetSessionDirective())
+							return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, nil
+						}).Times(1)
+				}
+				response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
+					NamespaceId: tests.NamespaceID.String(),
+					Request: &workflowservice.QueryWorkflowRequest{
+						Execution: execution,
+						Query:     &querypb.WorkflowQuery{},
+					},
+				})
+				if fallsBack || tc.err == nil {
+					require.NoError(t, err)
+					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
+				} else {
+					require.ErrorIs(t, err, tc.err)
+					require.Nil(t, response)
+				}
+			})
+		}
+	}
 }
 
 func (s *engineSuite) TestQueryWorkflow_WorkflowTaskDispatch_Timeout() {
@@ -6891,6 +6990,8 @@ func addWorkflowTaskStartedEventWithRequestID(ms historyi.MutableState, schedule
 		false,
 		nil,
 		0,
+		"",
+		nil,
 	)
 
 	return event

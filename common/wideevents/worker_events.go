@@ -1,8 +1,6 @@
 package wideevents
 
-import (
-	"go.opentelemetry.io/otel/log"
-)
+import "go.opentelemetry.io/otel/attribute"
 
 // Worker events are split into config and metrics because they have different
 // lifecycles: config is static per worker, metrics change continuously.
@@ -40,28 +38,28 @@ type WorkerConfigPayload struct {
 
 func (p WorkerConfigPayload) EventName() string { return WorkerConfigEventName }
 
-func (p WorkerConfigPayload) Attributes() []log.KeyValue {
-	attrs := []log.KeyValue{
-		log.String("namespace", p.Namespace),
-		log.String("task_queue", p.TaskQueue),
-		log.String("worker_instance_key", p.WorkerInstanceKey),
-		log.String("worker_identity", p.WorkerIdentity),
-		log.String("start_time", p.StartTime),
-		log.String("sdk_name", p.SdkName),
-		log.String("sdk_version", p.SdkVersion),
-		log.String("deployment_name", p.DeploymentName),
-		log.String("build_id", p.BuildID),
+func (p WorkerConfigPayload) Attributes() []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("namespace", p.Namespace),
+		attribute.String("task_queue", p.TaskQueue),
+		attribute.String("worker_instance_key", p.WorkerInstanceKey),
+		attribute.String("worker_identity", p.WorkerIdentity),
+		attribute.String("start_time", p.StartTime),
+		attribute.String("sdk_name", p.SdkName),
+		attribute.String("sdk_version", p.SdkVersion),
+		attribute.String("deployment_name", p.DeploymentName),
+		attribute.String("build_id", p.BuildID),
 		stringMapAttr("runtimes", p.Runtimes),
 		stringMapAttr("hosting_environments", p.HostingEnvironments),
-		log.String("os", p.OS),
-		log.String("os_version", p.OSVersion),
-		log.String("architecture", p.Architecture),
-		log.String("libc", p.Libc),
+		attribute.String("os", p.OS),
+		attribute.String("os_version", p.OSVersion),
+		attribute.String("architecture", p.Architecture),
+		attribute.String("libc", p.Libc),
 		stringMapAttr("plugins", p.Plugins),
 		stringSliceAttr("drivers", p.Drivers),
-		log.Bool("workflow_poller_autoscaling", p.WorkflowPollerAutoscaling),
-		log.Bool("activity_poller_autoscaling", p.ActivityPollerAutoscaling),
-		log.Bool("nexus_poller_autoscaling", p.NexusPollerAutoscaling),
+		attribute.Bool("workflow_poller_autoscaling", p.WorkflowPollerAutoscaling),
+		attribute.Bool("activity_poller_autoscaling", p.ActivityPollerAutoscaling),
+		attribute.Bool("nexus_poller_autoscaling", p.NexusPollerAutoscaling),
 	}
 	if len(p.Details) > 0 {
 		attrs = append(attrs, jsonAttr("details", p.Details))
@@ -89,10 +87,10 @@ type WorkerTaskTypeStats struct {
 
 // appendAttributes adds one attribute per reported stat, prefixed with the
 // task type (e.g. workflow_used_slots).
-func (s WorkerTaskTypeStats) appendAttributes(attrs []log.KeyValue, taskType string) []log.KeyValue {
+func (s WorkerTaskTypeStats) appendAttributes(attrs []attribute.KeyValue, taskType string) []attribute.KeyValue {
 	appendStat := func(name string, v *int32) {
 		if v != nil {
-			attrs = append(attrs, log.Int64(taskType+"_"+name, int64(*v)))
+			attrs = append(attrs, attribute.Int64(taskType+"_"+name, int64(*v)))
 		}
 	}
 	appendStat("total_slots", s.TotalSlots)
@@ -129,20 +127,20 @@ type WorkerMetricsPayload struct {
 
 func (p WorkerMetricsPayload) EventName() string { return WorkerMetricsEventName }
 
-func (p WorkerMetricsPayload) Attributes() []log.KeyValue {
-	attrs := []log.KeyValue{
-		log.String("namespace", p.Namespace),
-		log.String("task_queue", p.TaskQueue),
-		log.String("worker_instance_key", p.WorkerInstanceKey),
+func (p WorkerMetricsPayload) Attributes() []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("namespace", p.Namespace),
+		attribute.String("task_queue", p.TaskQueue),
+		attribute.String("worker_instance_key", p.WorkerInstanceKey),
 	}
 	attrs = p.Workflow.appendAttributes(attrs, "workflow")
 	attrs = p.Activity.appendAttributes(attrs, "activity")
 	attrs = p.Nexus.appendAttributes(attrs, "nexus")
 	attrs = p.LocalActivity.appendAttributes(attrs, "local_activity")
 	attrs = append(attrs,
-		log.Int64("sticky_cache_size", int64(p.StickyCacheSize)),
-		log.Int64("sticky_cache_hit", int64(p.StickyCacheHit)),
-		log.Int64("sticky_cache_miss", int64(p.StickyCacheMiss)),
+		attribute.Int64("sticky_cache_size", int64(p.StickyCacheSize)),
+		attribute.Int64("sticky_cache_hit", int64(p.StickyCacheHit)),
+		attribute.Int64("sticky_cache_miss", int64(p.StickyCacheMiss)),
 	)
 	if len(p.Details) > 0 {
 		attrs = append(attrs, jsonAttr("details", p.Details))
