@@ -2609,7 +2609,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 		mockMutableState,
 		sourceVersionHistories,
 		nil,
-		false)
+		false, "")
 	s.NoError(err)
 	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
 	s.Empty(collected.payloads)
