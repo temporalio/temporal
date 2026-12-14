@@ -126,14 +126,17 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		// TODO(fc): if this item's context is already canceled, then we should omit its
 		// Reserve/Commit requests, since the client won't get the response and they'll
 		// just time out. Cancel/Release are still worth doing for canceled clients.
-		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
 		// Owners pair with reserve_slots by index. Drop extra owners and pad with empty ones
 		// (which the server ignores) to keep the next item's owners lined up with its slots.
+		slots := item.req.GetReserveSlots()
 		owners := item.req.GetReserveSlotOwners()
-		req.ReserveSlotOwners = append(req.ReserveSlotOwners, owners[:min(len(owners), len(item.req.GetReserveSlots()))]...)
-		for len(req.ReserveSlotOwners) < len(req.ReserveSlots) {
-			req.ReserveSlotOwners = append(req.ReserveSlotOwners, &taskqueuespb.SlotOwner{})
+		owners = owners[:min(len(owners), len(slots))]       // drop
+		owners = slices.Grow(owners, len(slots)-len(owners)) // pad
+		for len(owners) < len(slots) {
+			owners = append(owners, &taskqueuespb.SlotOwner{})
 		}
+		req.ReserveSlots = append(req.ReserveSlots, slots...)
+		req.ReserveSlotOwners = append(req.ReserveSlotOwners, owners...)
 		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
 		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
 		req.ReleaseSlots = append(req.ReleaseSlots, item.req.GetReleaseSlots()...)
