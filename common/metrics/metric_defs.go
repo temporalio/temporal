@@ -1511,24 +1511,24 @@ var (
 		"flow_control_blocked_latency",
 		WithDescription("Time a task spent blocked by flow control while a compatible poller was waiting, recorded when the task passes its flow control check and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and only time spent blocked at the head of a priority level is measured."),
 	)
-	FlowControlReadinessLimiters = NewGaugeDef(
-		"flow_control_readiness_limiters",
+	FlowControlCacheEntries = NewGaugeDef(
+		"flow_control_cache_entries",
 		WithDescription("Limiters held in the matching flow control readiness cache on this host, by limiter_type."),
 	)
-	FlowControlReadinessWaitingLimiters = NewGaugeDef(
-		"flow_control_readiness_waiting_limiters",
+	FlowControlCacheWaitingEntries = NewGaugeDef(
+		"flow_control_cache_waiting_entries",
 		WithDescription("Limiters in the matching flow control readiness cache on this host that at least one blocked task queue is waiting on."),
 	)
-	FlowControlReadinessWaitingQueues = NewGaugeDef(
-		"flow_control_readiness_waiting_queues",
+	FlowControlWaitingQueues = NewGaugeDef(
+		"flow_control_waiting_queues",
 		WithDescription("Physical task queues on this host waiting for at least one flow control limiter to become ready."),
 	)
-	FlowControlReadinessLimitersCreated = NewCounterDef(
-		"flow_control_readiness_limiters_created",
+	FlowControlCacheInserts = NewCounterDef(
+		"flow_control_cache_inserts",
 		WithDescription("Limiters added to the matching flow control readiness cache on this host."),
 	)
-	FlowControlReadinessLimitersDropped = NewCounterDef(
-		"flow_control_readiness_limiters_dropped",
+	FlowControlCacheEvictions = NewCounterDef(
+		"flow_control_cache_evictions",
 		WithDescription("Idle limiters removed from the matching flow control readiness cache on this host by cleanup."),
 	)
 	NonRetryableTasks = NewCounterDef(

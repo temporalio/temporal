@@ -51,19 +51,19 @@ func (r *Readiness) cleanupPass(state *cleanupState) time.Duration {
 		rs.lock.Unlock()
 	}
 	if created > 0 {
-		metrics.FlowControlReadinessLimitersCreated.With(r.metricsHandler).Record(int64(created))
+		metrics.FlowControlCacheInserts.With(r.metricsHandler).Record(int64(created))
 	}
 	if dropped > 0 {
-		metrics.FlowControlReadinessLimitersDropped.With(r.metricsHandler).Record(int64(dropped))
+		metrics.FlowControlCacheEvictions.With(r.metricsHandler).Record(int64(dropped))
 	}
 	if emitGauges {
 		state.nextGauges = now.Add(opts.IdleInterval)
-		metrics.FlowControlReadinessLimiters.With(r.metricsHandler).Record(
+		metrics.FlowControlCacheEntries.With(r.metricsHandler).Record(
 			float64(concurrencyLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
-		metrics.FlowControlReadinessLimiters.With(r.metricsHandler).Record(
+		metrics.FlowControlCacheEntries.With(r.metricsHandler).Record(
 			float64(localLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
-		metrics.FlowControlReadinessWaitingLimiters.With(r.metricsHandler).Record(float64(waitingLimiters))
-		metrics.FlowControlReadinessWaitingQueues.With(r.metricsHandler).Record(float64(waitingQueues))
+		metrics.FlowControlCacheWaitingEntries.With(r.metricsHandler).Record(float64(waitingLimiters))
+		metrics.FlowControlWaitingQueues.With(r.metricsHandler).Record(float64(waitingQueues))
 	}
 
 	// Keep at most one traversal's worth of work, even after a large allocation burst.

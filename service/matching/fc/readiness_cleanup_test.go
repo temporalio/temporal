@@ -38,14 +38,14 @@ func TestCleanupPassRecordsCacheMetrics(t *testing.T) {
 	r.cleanupPass(&state)
 	handler.StopCapture(first)
 	snap := first.Snapshot()
-	requireRecorded(t, snap, metrics.FlowControlReadinessLimiters.Name(), float64(2),
+	requireRecorded(t, snap, metrics.FlowControlCacheEntries.Name(), float64(2),
 		metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
-	requireRecorded(t, snap, metrics.FlowControlReadinessLimiters.Name(), float64(0),
+	requireRecorded(t, snap, metrics.FlowControlCacheEntries.Name(), float64(0),
 		metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
-	requireRecorded(t, snap, metrics.FlowControlReadinessWaitingLimiters.Name(), float64(1))
-	requireRecorded(t, snap, metrics.FlowControlReadinessWaitingQueues.Name(), float64(1))
-	requireRecorded(t, snap, metrics.FlowControlReadinessLimitersCreated.Name(), int64(2))
-	require.Empty(t, snap[metrics.FlowControlReadinessLimitersDropped.Name()])
+	requireRecorded(t, snap, metrics.FlowControlCacheWaitingEntries.Name(), float64(1))
+	requireRecorded(t, snap, metrics.FlowControlWaitingQueues.Name(), float64(1))
+	requireRecorded(t, snap, metrics.FlowControlCacheInserts.Name(), int64(2))
+	require.Empty(t, snap[metrics.FlowControlCacheEvictions.Name()])
 
 	// The first pass dropped the idle limiter, which is counted on the next pass. That pass is
 	// within the idle interval, so it doesn't record gauges again.
@@ -53,8 +53,8 @@ func TestCleanupPassRecordsCacheMetrics(t *testing.T) {
 	r.cleanupPass(&state)
 	handler.StopCapture(second)
 	snap = second.Snapshot()
-	requireRecorded(t, snap, metrics.FlowControlReadinessLimitersDropped.Name(), int64(1))
-	require.Empty(t, snap[metrics.FlowControlReadinessLimiters.Name()])
+	requireRecorded(t, snap, metrics.FlowControlCacheEvictions.Name(), int64(1))
+	require.Empty(t, snap[metrics.FlowControlCacheEntries.Name()])
 }
 
 func requireRecorded(t *testing.T, snap metricstest.CaptureSnapshot, name string, want any, tags ...metrics.Tag) {
