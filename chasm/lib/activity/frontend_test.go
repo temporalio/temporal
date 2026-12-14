@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -262,5 +263,54 @@ func TestEagerStartFallback(t *testing.T) {
 		req, err := newHandler(true).validateAndPopulateStartRequest(context.Background(), req, "test-namespace-id")
 		require.NoError(t, err)
 		require.False(t, req.GetRequestEagerExecution())
+	})
+}
+
+// TestStartRequestValidator covers the validator on its own, as callers other than the frontend handler use it.
+func TestStartRequestValidator(t *testing.T) {
+	t.Parallel()
+
+	v := startRequestValidator{
+		config: &Config{
+			BlobSizeLimitError:         defaultBlobSizeLimitError,
+			BlobSizeLimitWarn:          defaultBlobSizeLimitWarn,
+			MaxIDLengthLimit:           func() int { return defaultMaxIDLengthLimit },
+			DefaultActivityRetryPolicy: getDefaultRetrySettings,
+			MaxUserMetadataDetailsSize: defaultMaxUserMetadataDetailsSize,
+			MaxUserMetadataSummarySize: defaultMaxUserMetadataSummarySize,
+		},
+		linkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
+		logger:        log.NewNoopLogger(),
+	}
+	newRequest := func() *workflowservice.StartActivityExecutionRequest {
+		return &workflowservice.StartActivityExecutionRequest{
+			Namespace:           "test-namespace",
+			ActivityId:          "test-activity",
+			ActivityType:        &commonpb.ActivityType{Name: "test-type"},
+			TaskQueue:           &taskqueuepb.TaskQueue{Name: "test-queue"},
+			StartToCloseTimeout: durationpb.New(time.Minute),
+			RequestId:           "test-request-id",
+		}
+	}
+
+	t.Run("returns a normalized clone", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest()
+		got, err := v.validateAndPopulate(t.Context(), req)
+		require.NoError(t, err)
+		require.NotSame(t, req, got)
+		require.Equal(t, "test-request-id", got.GetRequestId())
+		require.NotNil(t, got.GetRetryPolicy())
+		// The input is left as the caller sent it.
+		require.Nil(t, req.GetRetryPolicy())
+	})
+
+	t.Run("rejects an invalid request", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest()
+		req.ActivityType = nil
+		_, err := v.validateAndPopulate(t.Context(), req)
+		var invalidArgument *serviceerror.InvalidArgument
+		require.ErrorAs(t, err, &invalidArgument)
 	})
 }
