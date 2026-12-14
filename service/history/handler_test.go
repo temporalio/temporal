@@ -476,8 +476,9 @@ func TestStartNexusOperation_SystemNexusEndpointPayloadMetadataFlag(t *testing.T
 	require.NoError(t, err)
 
 	h := Handler{
-		logger:       log.NewNoopLogger(),
-		nexusHandler: nexusHandler,
+		logger:            log.NewNoopLogger(),
+		nexusHandler:      nexusHandler,
+		namespaceRegistry: newLocalNamespaceRegistry(t),
 	}
 
 	testCases := []struct {
@@ -491,6 +492,7 @@ func TestStartNexusOperation_SystemNexusEndpointPayloadMetadataFlag(t *testing.T
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := h.StartNexusOperation(context.Background(), &historyservice.StartNexusOperationRequest{
+				NamespaceId: tests.NamespaceID.String(),
 				Request: &nexuspb.StartOperationRequest{
 					Service:   "TestService",
 					Operation: tc.operation,
@@ -517,13 +519,15 @@ func TestStartNexusOperation_SystemNexusEndpointRejectsNonProtoResponse(t *testi
 	require.NoError(t, err)
 
 	h := Handler{
-		logger:       log.NewNoopLogger(),
-		nexusHandler: nexusHandler,
+		logger:            log.NewNoopLogger(),
+		nexusHandler:      nexusHandler,
+		namespaceRegistry: newLocalNamespaceRegistry(t),
 	}
 
 	// TestOperationStringOutput returns a string, which the data converter encodes as JSON
 	// instead of protobuf. The System Nexus Endpoint only accepts protobuf-encoded responses.
 	resp, err := h.StartNexusOperation(context.Background(), &historyservice.StartNexusOperationRequest{
+		NamespaceId: tests.NamespaceID.String(),
 		Request: &nexuspb.StartOperationRequest{
 			Service:   "TestService",
 			Operation: "TestOperationStringOutput",
@@ -536,6 +540,110 @@ func TestStartNexusOperation_SystemNexusEndpointRejectsNonProtoResponse(t *testi
 	var failedPrecondition *serviceerror.FailedPrecondition
 	require.ErrorAs(t, err, &failedPrecondition)
 	require.ErrorContains(t, err, "system payload must be encoded as binary/protobuf but got json/plain")
+}
+
+// newLocalNamespaceRegistry returns a namespace registry that resolves the test namespace ID.
+func newLocalNamespaceRegistry(t *testing.T) namespace.Registry {
+	namespaceRegistry := namespace.NewMockRegistry(gomock.NewController(t))
+	namespaceRegistry.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
+	return namespaceRegistry
+}
+
+// namespaceCapturingOperation is an asynchronous system Nexus operation whose handlers record the namespace they find
+// in their context.
+type namespaceCapturingOperation struct {
+	nexus.UnimplementedOperation[string, string]
+	startedNamespace  *namespace.Namespace
+	canceledNamespace *namespace.Namespace
+}
+
+func (o *namespaceCapturingOperation) Name() string { return "CaptureNamespace" }
+
+func (o *namespaceCapturingOperation) Start(
+	ctx context.Context,
+	_ string,
+	_ nexus.StartOperationOptions,
+) (nexus.HandlerStartOperationResult[string], error) {
+	ns, ok := chasm.NexusOperationNamespace(ctx)
+	if !ok {
+		return nil, errors.New("namespace not in context")
+	}
+	o.startedNamespace = ns
+	return &nexus.HandlerStartOperationResultAsync{OperationToken: "token"}, nil
+}
+
+func (o *namespaceCapturingOperation) Cancel(ctx context.Context, _ string, _ nexus.CancelOperationOptions) error {
+	ns, ok := chasm.NexusOperationNamespace(ctx)
+	if !ok {
+		return errors.New("namespace not in context")
+	}
+	o.canceledNamespace = ns
+	return nil
+}
+
+func TestNexusOperation_PassesNamespaceToHandler(t *testing.T) {
+	op := &namespaceCapturingOperation{}
+	service := nexus.NewService("CaptureService")
+	service.MustRegister(op)
+	registry := nexus.NewServiceRegistry()
+	registry.MustRegister(service)
+	nexusHandler, err := registry.NewHandler()
+	require.NoError(t, err)
+
+	namespaceRegistry := namespace.NewMockRegistry(gomock.NewController(t))
+	namespaceRegistry.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
+	namespaceRegistry.EXPECT().GetNamespaceByID(namespace.ID("unknown")).Return(nil, serviceerror.NewNamespaceNotFound("unknown")).AnyTimes()
+	h := Handler{
+		logger:            log.NewNoopLogger(),
+		nexusHandler:      nexusHandler,
+		namespaceRegistry: namespaceRegistry,
+	}
+	newStartRequest := func(namespaceID namespace.ID) *historyservice.StartNexusOperationRequest {
+		return &historyservice.StartNexusOperationRequest{
+			NamespaceId: namespaceID.String(),
+			Request: &nexuspb.StartOperationRequest{
+				Service:   "CaptureService",
+				Operation: op.Name(),
+				RequestId: "request-id",
+				Payload:   payload.EncodeString("input"),
+			},
+		}
+	}
+	newCancelRequest := func(namespaceID namespace.ID) *historyservice.CancelNexusOperationRequest {
+		return &historyservice.CancelNexusOperationRequest{
+			NamespaceId: namespaceID.String(),
+			Request: &nexuspb.CancelOperationRequest{
+				Service:        "CaptureService",
+				Operation:      op.Name(),
+				OperationToken: "token",
+			},
+		}
+	}
+
+	t.Run("start", func(t *testing.T) {
+		_, err := h.StartNexusOperation(context.Background(), newStartRequest(tests.NamespaceID))
+		require.NoError(t, err)
+		require.Equal(t, tests.LocalNamespaceEntry, op.startedNamespace)
+
+		// An unknown namespace is rejected before the handler runs.
+		op.startedNamespace = nil
+		_, err = h.StartNexusOperation(context.Background(), newStartRequest("unknown"))
+		var notFound *serviceerror.NamespaceNotFound
+		require.ErrorAs(t, err, &notFound)
+		require.Nil(t, op.startedNamespace)
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		_, err := h.CancelNexusOperation(context.Background(), newCancelRequest(tests.NamespaceID))
+		require.NoError(t, err)
+		require.Equal(t, tests.LocalNamespaceEntry, op.canceledNamespace)
+
+		op.canceledNamespace = nil
+		_, err = h.CancelNexusOperation(context.Background(), newCancelRequest("unknown"))
+		var notFound *serviceerror.NamespaceNotFound
+		require.ErrorAs(t, err, &notFound)
+		require.Nil(t, op.canceledNamespace)
+	})
 }
 
 func TestRecordWorkflowTaskStarted_Clock(t *testing.T) {
