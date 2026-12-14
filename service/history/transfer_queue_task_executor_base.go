@@ -120,7 +120,7 @@ func addActivityTask(
 		// TODO (Shivam): Matching reports an unversioned single-session worker unavailable once its task queue becomes
 		// versioned. This scenario is not supported right now so we drop the task to avoid a poison pill in the transfer queue.
 		// Handle it with versioning and sessions (MTC-934).
-		return nil, nil
+		return &matchingservice.AddActivityTaskResponse{}, nil
 	case workflow.IsMultiSessionDirective(directive):
 		if transactionPolicy == historyi.TransactionPolicyPassive {
 			// A standby cluster cannot change the workflow.

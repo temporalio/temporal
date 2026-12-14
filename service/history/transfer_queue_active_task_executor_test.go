@@ -360,7 +360,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success()
 		{name: "workflow-session activity", session: true},
 		{name: "single-session activity", session: true, bound: true},
 		{name: "workflow-session activity whose bound worker is gone", session: true, workerGone: true},
-		{name: "single-session activity reported unavailable is retried, not redirected", session: true, bound: true, workerGone: true},
+		{name: "single-session activity reported unavailable is dropped", session: true, bound: true, workerGone: true},
 	} {
 		s.Run(tc.name, func() {
 			execution := &commonpb.WorkflowExecution{
@@ -451,11 +451,10 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success()
 			}
 
 			resp := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
+			s.Require().NoError(resp.ExecutionErr)
 			if tc.workerGone && tc.bound {
-				s.ErrorAs(resp.ExecutionErr, new(*serviceerrors.StickyWorkerUnavailable))
 				return
 			}
-			s.Require().NoError(resp.ExecutionErr)
 			if tc.workerGone {
 				s.Require().NotNil(mutation)
 				s.Nil(mutation.ExecutionInfo.GetSessionState())

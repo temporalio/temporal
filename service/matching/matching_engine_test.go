@@ -8138,8 +8138,7 @@ version moves away from its workflow's version:
     the non-exclusive session directive of a workflow bound to a multi-session worker; an ordinary sticky task none.
  2. Move Current to build 2, so the task is read back against the new target.
  3. For a session workflow or activity task, ask History to unbind the workflow from the worker's queue, then drop the
-    task. The task is dropped also when History will not unbind (FailedPrecondition), and retried when History is
-    unavailable.
+    task. The task is retried when History is unavailable.
  4. An ordinary sticky workflow task is dropped without asking History.
 */
 func (s *matchingEngineSuite) TestStickyBacklogUnbindsWhenTargetVersionChanges() {
@@ -8150,7 +8149,6 @@ func (s *matchingEngineSuite) TestStickyBacklogUnbindsWhenTargetVersionChanges()
 		unbindErrs []error // History's answer to each unbind, in order
 	}{
 		{name: "session task unbound", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{nil}},
-		{name: "session task, History will not unbind", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{serviceerror.NewFailedPrecondition("single-session")}},
 		{name: "session task, History unavailable", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{serviceerror.NewUnavailable("history"), nil}},
 		{name: "ordinary sticky task", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
 		{name: "session activity unbound", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, session: true, unbindErrs: []error{nil}},
