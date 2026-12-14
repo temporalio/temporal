@@ -262,6 +262,7 @@ func (s *calendarSuite) TestCalendarDSTStartInRepeatedHourButNotEnd() {
 
 // Expected times are in UTC because a repeated wall clock time has no unique time.Date form.
 func TestCalendarNextAcrossTransitions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		cron  string
@@ -350,7 +351,8 @@ func TestCalendarNextAcrossTransitions(t *testing.T) {
 			},
 		},
 		{
-			// ZoneBounds returns an end before its receiver on 2040-12-31.
+			// ZoneBounds can return an end before t on the last day of a leap year.
+			// https://github.com/golang/go/issues/81583
 			name:  "last day of leap year",
 			cron:  "CRON_TZ=Europe/Berlin 0 0 1 1 *",
 			start: time.Date(2040, time.December, 30, 0, 0, 0, 0, time.UTC),
@@ -360,6 +362,7 @@ func TestCalendarNextAcrossTransitions(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			scs, _, tzName, err := parseCronString(tc.cron)
 			require.NoError(t, err)
 			tz, err := time.LoadLocation(tzName)
@@ -378,6 +381,7 @@ func TestCalendarNextAcrossTransitions(t *testing.T) {
 
 // Every time that next returns matches the calendar, and next skips no time that matches.
 func TestCalendarNextAgreesWithMatches(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		tzName     string
@@ -430,6 +434,7 @@ func TestCalendarNextAgreesWithMatches(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tz, err := time.LoadLocation(tc.tzName)
 			require.NoError(t, err)
 			scs, err := parseCalendarToStructured(&schedulepb.CalendarSpec{Minute: "*/15", Hour: "*"})

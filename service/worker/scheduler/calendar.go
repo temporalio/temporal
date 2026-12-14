@@ -113,10 +113,14 @@ func (cc *compiledCalendar) matches(ts time.Time) bool {
 // Returns the earliest time that matches this calendar spec that is after the given time.
 // All times are considered to have 1 second resolution.
 func (cc *compiledCalendar) next(ts time.Time) time.Time {
-	// The UTC offset is constant between two transitions of the time zone, so each wall
-	// clock time occurs exactly once at that offset. Each period between transitions is
-	// searched at its own offset. A wall clock time that a transition skips is never
-	// returned. A wall clock time that a transition repeats is returned once per period.
+	const maxUTCOffset = 24 * time.Hour
+	earliest := cc.nextAtOffset(ts.Add(-maxUTCOffset), 0)
+	if earliest.IsZero() {
+		return time.Time{}
+	}
+	if lower := earliest.Add(-maxUTCOffset); lower.After(ts) {
+		ts = lower
+	}
 	for period := ts.In(cc.tz); period.Year() <= maxCalendarYear; {
 		_, offset := period.Zone()
 		next := cc.nextAtOffset(ts, time.Duration(offset)*time.Second)
@@ -125,26 +129,20 @@ func (cc *compiledCalendar) next(ts time.Time) time.Time {
 			return next
 		}
 		if !end.After(period) {
-			// ZoneBounds treats every year as 365 days long when the period lasts until the
-			// end of the year. On the last day of a leap year it returns the start of that
-			// day. The offset does not change before the start of the next day in UTC.
+			// ZoneBounds can return an end before t on the last day of a leap year.
+			// https://github.com/golang/go/issues/81583, fixed in Go 1.27.5.
 			end = period.Truncate(24 * time.Hour).Add(24 * time.Hour)
 		}
 		if !next.IsZero() && next.Before(end) {
 			return next
 		}
-		// The first second of the following period is a candidate.
 		ts, period = end.Add(-time.Second), end.In(cc.tz)
 	}
 	return time.Time{}
 }
 
-// Returns the earliest time after the given time whose wall clock time at the given UTC
-// offset matches this calendar spec.
-//
 //revive:disable-next-line:cognitive-complexity
 func (cc *compiledCalendar) nextAtOffset(ts time.Time, offset time.Duration) time.Time {
-	// A UTC time shifted by the offset has the wall clock fields of that offset.
 	ts = ts.UTC().Add(offset)
 
 	// get ymdhms from ts
