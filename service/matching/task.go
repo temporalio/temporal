@@ -52,12 +52,15 @@ type (
 	// TODO(pri): after deprecating classic matcher, we can consolidate backlogCountHint
 	// and removeFromMatcher into a single *physicalTaskQueueManager field.
 	internalTask struct {
-		event            *genericTaskInfo // non-nil for activity or workflow task that's locally generated
-		query            *queryTaskInfo   // non-nil for a query task that's locally sync matched
-		nexus            *nexusTaskInfo   // non-nil for a nexus task that's locally sync matched
-		started          *startedTaskInfo // non-nil for a task received from a parent partition which is already started
-		namespace        namespace.Name
-		source           enumsspb.TaskSource
+		event     *genericTaskInfo // non-nil for activity or workflow task that's locally generated
+		query     *queryTaskInfo   // non-nil for a query task that's locally sync matched
+		nexus     *nexusTaskInfo   // non-nil for a nexus task that's locally sync matched
+		started   *startedTaskInfo // non-nil for a task received from a parent partition which is already started
+		namespace namespace.Name
+		source    enumsspb.TaskSource
+		// queueType is the type of the task queue this task is dispatched from, set with the
+		// limiters. Used to say which kind of task holds a concurrency slot.
+		queueType        enumspb.TaskQueueType
 		responseC        chan taskResponse // non-nil only where there is a caller waiting for response (sync match)
 		backlogCountHint func() int64
 		// forwardInfo contains information about forward source partition and versioning decisions made by it
@@ -89,9 +92,6 @@ type (
 		// After construction, limiters should only be accessed under matcherData lock.
 		limiters []fc.Limiter
 		fcTx     *fc.Tx
-		// queueType is the type of the task queue this task is dispatched from, set with the
-		// limiters. Used to say which kind of task holds a concurrency slot.
-		queueType enumspb.TaskQueueType
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
