@@ -1880,6 +1880,16 @@ movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new
 		1000,
 		"Maximum number of fairness key weight overrides that can be configured for a task queue at a time.",
 	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
+	)
 	MatchingEnableWorkerPluginMetrics = NewGlobalBoolSetting(
 		"matching.enableWorkerPluginMetrics",
 		false,

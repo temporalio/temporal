@@ -2,12 +2,15 @@ package matching
 
 import (
 	"errors"
+	"fmt"
 	"slices"
-	"strconv"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
@@ -17,26 +20,34 @@ import (
 )
 
 type fcManager struct {
-	partition        tqid.Partition
-	rateLimitManager *rateLimitManager
-	readiness        *fc.Readiness
+	partition                tqid.Partition
+	userDataManager          userDataManager
+	rateLimitManager         *rateLimitManager
+	readiness                *fc.Readiness
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn
 
 	// cached values
-	nsID     namespace.ID
-	localKey string
+	nsID                     namespace.ID
+	wholeQueueConcurrencyKey string
+	localKey                 string
 }
 
 func newFCManager(
 	partition tqid.Partition,
+	userDataManager userDataManager,
 	rateLimitManager *rateLimitManager,
 	readiness *fc.Readiness,
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn,
 ) *fcManager {
 	m := &fcManager{
-		partition:        partition,
-		rateLimitManager: rateLimitManager,
-		readiness:        readiness,
-		nsID:             namespace.ID(partition.NamespaceId()),
+		partition:                partition,
+		userDataManager:          userDataManager,
+		rateLimitManager:         rateLimitManager,
+		readiness:                readiness,
+		concurrencyLimitsEnabled: concurrencyLimitsEnabled,
+		nsID:                     namespace.ID(partition.NamespaceId()),
 	}
+	m.wholeQueueConcurrencyKey = m.wholeQueueConcurrencyLimiterKey()
 	m.localKey = m.localLimiterKey()
 	return m
 }
@@ -111,9 +122,39 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
 	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
 	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).
+	var cfg *taskqueuepb.TaskQueueConfig
+	var cfgVersion int64
+	tqType := m.partition.TaskType()
+	// TODO(fc): relax this check for tqType when we support workflow tasks
+	if tqType == enumspb.TASK_QUEUE_TYPE_ACTIVITY &&
+		// TODO(fc): relax this check for GetComponentRef when we support SAA
+		task.event != nil && len(task.event.GetData().GetComponentRef()) == 0 &&
+		m.concurrencyLimitsEnabled() {
+		userData, _, err := m.userDataManager.GetUserData()
+		if err != nil {
+			return nil, err
+		}
+		cfg = userData.GetData().GetPerType()[int32(tqType)].GetConfig()
+		cfgVersion = userData.GetVersion()
+	}
+	limiters = m.updateWholeQueueConcurrencyLimiter(cfg, cfgVersion, limiters)
 	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
 	return limiters, nil
+}
+
+func (m *fcManager) updateWholeQueueConcurrencyLimiter(cfg *taskqueuepb.TaskQueueConfig, cfgVersion int64, limiters []fc.Limiter) []fc.Limiter {
+	lim := fc.Limiter{
+		Type:   enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:    m.wholeQueueConcurrencyKey,
+		Source: fc.LimiterSourceConfig,
+	}
+	if limit := cfg.GetQueueConcurrencyLimit().GetConcurrencyLimit(); limit != nil {
+		lim.Config = limit
+		lim.ConfigVersion = cfgVersion
+		return m.addOrUpdateLimiter(lim, limiters)
+	}
+	return m.removeLimiter(lim, limiters)
 }
 
 func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
@@ -173,6 +214,11 @@ func (*fcManager) removeLimiter(oldLim fc.Limiter, limiters []fc.Limiter) []fc.L
 	return slices.DeleteFunc(limiters, match)
 }
 
+func (m *fcManager) wholeQueueConcurrencyLimiterKey() string {
+	// the "/0" at the end is for future extension for sharding limiters
+	return fmt.Sprintf("wholequeue/%s/%d/0", m.partition.TaskQueue().Name(), m.partition.TaskType())
+}
+
 func (m *fcManager) localLimiterKey() string {
 	partition := 0
 	if normal, ok := m.partition.(*tqid.NormalPartition); ok {
@@ -180,8 +226,7 @@ func (m *fcManager) localLimiterKey() string {
 	}
 	name := m.partition.TaskQueue().Name()
 	// Prefix the queue name with its length so slashes in queue names and fairness keys cannot collide.
-	return "lim/" + strconv.Itoa(int(m.partition.TaskType())) + "/" + strconv.Itoa(partition) + "/" +
-		strconv.Itoa(len(name)) + "/" + name
+	return fmt.Sprintf("lim/%d/%d/%d/%s", m.partition.TaskType(), partition, len(name), name)
 }
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
@@ -198,6 +243,8 @@ func isFlowControlBlocked(err error) bool {
 
 func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
 	switch {
+	case errors.Is(err, fc.ErrConcurrencyBlocked):
+		return syncMatchConcurrencyLimited
 	case errors.Is(err, fc.ErrLocalLimiterBlocked):
 		return syncMatchRateLimited
 	default:

@@ -95,7 +95,8 @@ type (
 		initCtx            context.Context
 		initCancel         func()
 
-		cancelFairnessSub func()
+		cancelFairnessSub          func()
+		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
@@ -147,8 +148,10 @@ func newTaskQueuePartitionManager(
 	)
 	fcManager := newFCManager(
 		partition,
+		userDataManager,
 		rateLimitManager,
 		e.fcReadiness,
+		func() bool { return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String()) },
 	)
 
 	factories := e.taskHookFactories
@@ -277,6 +280,11 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
 	pm.rateLimitManager.Start()
+	if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		_, pm.cancelConcurrencyLimitsSub = pm.engine.config.EnableTaskQueueConcurrencyLimitsSub(pm.ns.Name().String(), func(bool) {
+			pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+		})
+	}
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -297,6 +305,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
 	}
 	pm.scaleManager.Stop()
 
