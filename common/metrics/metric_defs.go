@@ -1509,7 +1509,7 @@ var (
 	)
 	FlowControlBlockedLatency = NewTimerDef(
 		"flow_control_blocked_latency",
-		WithDescription("Time from when flow control first blocked a task, while a compatible poller was waiting, until the task was dispatched. Recorded at dispatch and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control: a task that passes its check but fails to dispatch (for example, a concurrency reservation fails) and is blocked again is recorded once. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and blocking is only detected at the head of a priority level."),
+		WithDescription("Time from when flow control first blocked a task, while a compatible poller was waiting, until the task was dispatched. Recorded at dispatch and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control: a task that passes its check but fails to dispatch (for example, a concurrency reservation fails) and is blocked again is recorded once. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and blocking is only detected at the head of a priority level. Exception: a blocked task that is forwarded and then dropped by the parent partition is recorded, because the parent reports a dropped forwarded task as a successful match; task_dispatch_latency has always counted these as dispatched too."),
 	)
 	FlowControlCacheEntries = NewGaugeDef(
 		"flow_control_cache_entries",
