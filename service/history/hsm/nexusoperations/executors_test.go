@@ -1539,16 +1539,20 @@ func TestProcessCancelationTask_SystemEndpoint(t *testing.T) {
 				return mockHistoryClient
 			},
 			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
-				endpointProcessor := createTestNexusEndpointProcessor(
-					&chasm.NexusOperationProcessorResult{
-						RoutingKey: mockNexusOperationRoutingKey{shardID: 1},
+				// The input is processed only to route the cancellation, and the processor is told so.
+				serviceProcessor := chasm.NewNexusServiceProcessor("service")
+				serviceProcessor.MustRegisterOperation("operation", chasm.NewRegisterableNexusOperationProcessor(&testOperationProcessor{
+					result: &chasm.NexusOperationProcessorResult{RoutingKey: mockNexusOperationRoutingKey{shardID: 1}},
+					checkContext: func(ctx chasm.NexusOperationProcessorContext) error {
+						if !ctx.ForCancellation {
+							return errors.New("input not processed for a cancellation")
+						}
+						return nil
 					},
-					nil,
-				)
-				registry := &chasm.Registry{
-					NexusEndpointProcessor: endpointProcessor,
-				}
-				return registry
+				}))
+				endpointProcessor := chasm.NewNexusEndpointProcessor()
+				endpointProcessor.MustRegisterServiceProcessor(serviceProcessor)
+				return &chasm.Registry{NexusEndpointProcessor: endpointProcessor}
 			},
 			expectedMetricOutcome: "successful",
 			checkOutcome: func(t *testing.T, c nexusoperations.Cancelation) {

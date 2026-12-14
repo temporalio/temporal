@@ -298,6 +298,7 @@ func (i *invocationSystem) Cancel(
 		Namespace: i.ns,
 		RequestID: args.requestID,
 		// Links are not needed for cancellation.
+		ForCancellation: true,
 	}, args.service, args.operation, args.payload)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errOpProcessorFailed, err)
