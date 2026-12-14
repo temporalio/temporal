@@ -65,7 +65,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	t.Cleanup(r.Stop)
 	task := newConcurrencyTestTask()
 	owner := &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-		WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5},
+		WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5},
 	}}
 	task.owner = owner
 	tx := r.NewTx(testNsID, task, nil)

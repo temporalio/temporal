@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -311,21 +312,17 @@ func (task *internalTask) SlotOwner() *flowcontrolspb.SlotOwner {
 	}
 	data := task.event.Data
 	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
-		ref := &persistencespb.ChasmComponentRef{}
-		if err := ref.Unmarshal(refBytes); err != nil {
+		// The namespace is the limiter's, so don't store it in every slot.
+		stripped, err := chasm.StripComponentRefNamespace(refBytes)
+		if err != nil {
 			return nil
 		}
-		// The namespace is the limiter's, so don't store it in every slot. Keeping the rest of the
-		// ref, including the component path, also covers activities inside CHASM workflows in the
-		// future. TestSlotOwnerComponentRefFields flags new ref fields, so we can decide whether
-		// they're worth storing.
-		ref.NamespaceId = ""
-		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_Component{Component: ref}}
+		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_ComponentRef{ComponentRef: stripped}}
 	}
 	switch task.queueType {
 	case enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW:
 		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-			WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{
+			WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{
 				WorkflowId:       data.GetWorkflowId(),
 				RunId:            data.GetRunId(),
 				ScheduledEventId: data.GetScheduledEventId(),

@@ -331,6 +331,6 @@ func TestPoll_ExpirationDoesNotBypassStagingWithStoredCapacity(t *testing.T) {
 
 func workflowEventOwner(workflowID, runID string, scheduledEventID int64) *flowcontrolspb.SlotOwner {
 	return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-		WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: workflowID, RunId: runID, ScheduledEventId: scheduledEventID},
+		WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: workflowID, RunId: runID, ScheduledEventId: scheduledEventID},
 	}}
 }

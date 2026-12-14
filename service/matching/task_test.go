@@ -11,6 +11,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -117,7 +118,7 @@ func TestTaskSlotOwner(t *testing.T) {
 	for _, qt := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW} {
 		task.queueType = qt
 		protorequire.ProtoEqual(t, &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-			WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
+			WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
 		}}, task.SlotOwner())
 	}
 
@@ -137,10 +138,15 @@ func TestTaskSlotOwner(t *testing.T) {
 	task = newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
 		Data: &persistencespb.TaskInfo{ComponentRef: refBytes},
 	}, nil)
-	ref.NamespaceId = ""
-	protorequire.ProtoEqual(t, &flowcontrolspb.SlotOwner{
-		Owner: &flowcontrolspb.SlotOwner_Component{Component: ref},
-	}, task.SlotOwner())
+	owner := task.SlotOwner()
+	restored, err := chasm.RestoreComponentRefNamespace(owner.GetComponentRef(), "ns")
+	require.NoError(t, err)
+	restoredRef := &persistencespb.ChasmComponentRef{}
+	require.NoError(t, restoredRef.Unmarshal(restored))
+	protorequire.ProtoEqual(t, ref, restoredRef)
+	stripped := &persistencespb.ChasmComponentRef{}
+	require.NoError(t, stripped.Unmarshal(owner.GetComponentRef()))
+	require.Empty(t, stripped.GetNamespaceId())
 
 	// a malformed ref gives no owner rather than a wrong one
 	task.event.Data.ComponentRef = []byte{0xff}
