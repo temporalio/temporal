@@ -81,7 +81,7 @@ backend = "go:github.com/rhysd/actionlint/cmd/actionlint"
 specifiers = ["1.7.7"]
 
 [[tools."go:github.com/temporalio/onelint"]]
-version = "0.35.0"
+version = "0.36.0"
 backend = "go:github.com/temporalio/onelint"
 specifiers = ["0.35.0"]
 
