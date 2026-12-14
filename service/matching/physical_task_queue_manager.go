@@ -122,7 +122,7 @@ var (
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
 	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
-		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
+		"Skips sync match optimization, always sends tasks through backlog")
 )
 
 func newPhysicalTaskQueueManager(

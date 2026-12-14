@@ -39,6 +39,8 @@ import (
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1033,6 +1035,35 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTa
 	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
 	s.Zero(addRate, "a forwarded task is not an add on this partition")
 	s.Zero(syncMatchRate, "a forwarded task must not count toward the sync match rate")
+}
+
+// With the failpoint on, a task does not match a waiting poller. With it off, it does.
+func (s *PhysicalTaskQueueManagerTestSuite) TestSkipSyncMatchFailpoint() {
+	fpRegistry := failpoint.NewRegistry()
+	s.tqMgr.partitionMgr.engine.failpointRegistry = fpRegistry
+	skip := failpointtest.Inject(s.T(), fpRegistry, SkipSyncMatch).On()
+
+	// A poller is waiting.
+	ctx := s.T().Context()
+	poller, pollResult := runOneShotPoller(ctx, s.T(), s.tqMgr, makePollMetadata(rpsInf))
+	defer poller.Cancel()
+	newTask := func() *internalTask {
+		return newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
+			CreateTime: timestamppb.New(time.Now()),
+		}, nil, 0, nil)
+	}
+
+	// With the failpoint, the task does not match.
+	outcome, _, err := s.tqMgr.TrySyncMatch(ctx, newTask())
+	s.Require().NoError(err)
+	s.Require().Equal(syncMatchNoPoller, outcome)
+
+	// Without it, the task matches the poller.
+	skip.Disable()
+	outcome, _, err = s.tqMgr.TrySyncMatch(ctx, newTask())
+	s.Require().NoError(err)
+	s.Require().Equal(syncMatchSuccess, outcome)
+	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
 }
 
 // useSignalsV2ForPollerScaling sets matching.useSignalsV2ForPollerScaling for the manager under
