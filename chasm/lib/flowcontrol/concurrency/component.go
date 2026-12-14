@@ -5,8 +5,10 @@ import (
 	"time"
 
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -82,7 +84,8 @@ func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version i
 	}
 }
 
-func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration) bool {
+// reserve reserves slotID, recording owner (which may be nil) if the slot is newly reserved.
+func (c *Component) reserve(slotID string, owner *taskqueuespb.SlotOwner, now time.Time, timeout time.Duration) bool {
 	if c.find(slotID) >= 0 {
 		return true // already reserved or committed, accept
 	}
@@ -94,6 +97,7 @@ func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration)
 		Committed: false,
 		// Truncate is okay because expire adds a second anyway.
 		Expires: timestamppb.New(now.Add(timeout).Truncate(time.Second)),
+		Owner:   common.CloneProto(owner), // don't alias the request
 	})
 	return true
 }
