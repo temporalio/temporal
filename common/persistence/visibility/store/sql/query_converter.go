@@ -22,8 +22,9 @@ const (
 )
 
 var (
-	// strings.Replacer takes a sequence of old to new replacements
-	escapeCharMap = []string{
+	// defaultStringEscaper escapes string values the way MySQL expects them in a single-quoted
+	// string literal. Plugins with different string literal rules must implement buildStringLiteralIf.
+	defaultStringEscaper = strings.NewReplacer(
 		"'", "''",
 		"\"", "\\\"",
 		"\b", "\\b",
@@ -31,7 +32,7 @@ var (
 		"\r", "\\r",
 		"\t", "\\t",
 		"\\", "\\\\",
-	}
+	)
 
 	defaultLikeEscapeExpr = query.NewUnsafeSQLString(string(defaultLikeEscapeChar))
 )
@@ -66,6 +67,11 @@ type (
 			operator string,
 			col *query.SAColumn,
 		) (sqlparser.Expr, error)
+	}
+
+	buildStringLiteralIf interface {
+		// BuildStringLiteral returns the string literal to be inlined in the query for the value.
+		BuildStringLiteral(value string) *query.UnsafeSQLString
 	}
 )
 
@@ -262,6 +268,13 @@ func (c *SQLQueryConverter) ConvertIsExpr(
 	}, nil
 }
 
+func (c *SQLQueryConverter) buildStringLiteral(value string) *query.UnsafeSQLString {
+	if customBuilder, ok := c.VisibilityQueryConverter.(buildStringLiteralIf); ok {
+		return customBuilder.BuildStringLiteral(value)
+	}
+	return query.NewUnsafeSQLString(defaultStringEscaper.Replace(value))
+}
+
 func (c *SQLQueryConverter) buildValueExpr(name string, value any) (sqlparser.Expr, error) {
 	switch v := value.(type) {
 	case string:
@@ -273,8 +286,7 @@ func (c *SQLQueryConverter) buildValueExpr(name string, value any) (sqlparser.Ex
 		}
 
 		// escape strings for safety
-		replacer := strings.NewReplacer(escapeCharMap...)
-		return query.NewUnsafeSQLString(replacer.Replace(v)), nil
+		return c.buildStringLiteral(v), nil
 	case int64:
 		return sqlparser.NewIntVal([]byte(strconv.FormatInt(v, 10))), nil
 	case float64:

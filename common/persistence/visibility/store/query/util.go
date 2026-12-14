@@ -17,6 +17,9 @@ type (
 	UnsafeSQLString struct {
 		sqlparser.Expr
 		Val string
+		// Prefix is written before the opening quote of the string literal, eg: "E" for a
+		// PostgreSQL escape string literal.
+		Prefix string
 	}
 
 	ColumnName struct {
@@ -58,7 +61,7 @@ var (
 )
 
 func (node *UnsafeSQLString) Format(buf *sqlparser.TrackedBuffer) {
-	buf.Myprintf("'%s'", node.Val)
+	buf.Myprintf("%s'%s'", node.Prefix, node.Val)
 }
 
 func (node *ColumnName) Format(buf *sqlparser.TrackedBuffer) {

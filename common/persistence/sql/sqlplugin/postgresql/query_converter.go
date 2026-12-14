@@ -11,7 +11,14 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 )
 
-var maxDatetime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+var (
+	maxDatetime = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
+	escapeStringLiteralEscaper = strings.NewReplacer(
+		"'", "''",
+		"\\", "\\\\",
+	)
+)
 
 const (
 	jsonBuildArrayFuncName = "jsonb_build_array"
@@ -41,6 +48,20 @@ var _ sqlplugin.VisibilityQueryConverter = (*queryConverter)(nil)
 
 func (c *queryConverter) GetDatetimeFormat() string {
 	return "2006-01-02 15:04:05.999999"
+}
+
+// BuildStringLiteral returns a string literal for the value that is interpreted the same way
+// regardless of the standard_conforming_strings setting. Backslashes are only treated as escape
+// characters in standard string literals ('...') if standard_conforming_strings is off, so values
+// containing backslashes are written as escape string literals (E'...'), where backslashes are
+// always escape characters.
+func (c *queryConverter) BuildStringLiteral(value string) *query.UnsafeSQLString {
+	if !strings.Contains(value, `\`) {
+		return query.NewUnsafeSQLString(strings.ReplaceAll(value, "'", "''"))
+	}
+	literal := query.NewUnsafeSQLString(escapeStringLiteralEscaper.Replace(value))
+	literal.Prefix = "E"
+	return literal
 }
 
 func (c *queryConverter) GetCoalesceCloseTimeExpr() sqlparser.Expr {
