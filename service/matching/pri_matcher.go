@@ -400,12 +400,10 @@ func unbindDropsTask(err error) bool {
 	return err == nil || common.IsNotFoundError(err) || namespaceGone
 }
 
-// unbindStopsDrain reports whether History will not release the task's workflow here: it is bound to a single-session
-// worker, whose queue is never drained, or this cluster is standby for it.
+// unbindStopsDrain reports whether History will not release the task's workflow here: this cluster is standby for it.
 func unbindStopsDrain(err error) bool {
-	_, singleSessionBinding := errors.AsType[*serviceerror.FailedPrecondition](err)
 	_, notActive := errors.AsType[*serviceerror.NamespaceNotActive](err)
-	return singleSessionBinding || notActive
+	return notActive
 }
 
 func (tm *priTaskMatcher) forwardPolls(

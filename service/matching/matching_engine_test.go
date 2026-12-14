@@ -8528,7 +8528,6 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 		name      string
 		unbindErr error
 	}{
-		{name: "single-session binding stops the drain", unbindErr: serviceerror.NewFailedPrecondition("single-session")},
 		{name: "standby cluster stops the drain", unbindErr: serviceerror.NewNamespaceNotActive("ns", "standby", "active")},
 	} {
 		s.Run(tc.name, func() {
