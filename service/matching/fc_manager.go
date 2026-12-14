@@ -9,6 +9,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -185,6 +186,14 @@ func (m *fcManager) localLimiterKey() string {
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
 	return "fk" + m.localKey + "/" + fkey
+}
+
+// isFlowControlBlocked returns true if err is a Reserve failure from a concurrency limiter. A
+// task that fails Reserve should go back to the matcher: the Reserve response already updated
+// the readiness cache, so it will block in Check until the limiter has slots again.
+func isFlowControlBlocked(err error) bool {
+	_, ok := errors.AsType[*serviceerrors.FlowControlBlocked](err)
+	return ok
 }
 
 func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
