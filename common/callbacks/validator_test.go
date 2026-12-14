@@ -254,18 +254,18 @@ func TestNexusCallbackHeaderPolicy(t *testing.T) {
 		wantRejected bool
 		wantErr      string
 		wantMetric   bool
-		wantPath     string
+		wantURLType  string
 	}{
-		{name: "observe external headers", headers: map[string]string{"X-Token": "secret"}, wantMetric: true, wantPath: "outbound"},
-		{name: "observe system headers", url: nexus.SystemCallbackURL, headers: map[string]string{"X-Token": "secret"}, wantMetric: true, wantPath: "system"},
+		{name: "observe HTTP headers", headers: map[string]string{"X-Token": "secret"}, wantMetric: true, wantURLType: "http"},
+		{name: "observe system headers", url: nexus.SystemCallbackURL, headers: map[string]string{"X-Token": "secret"}, wantMetric: true, wantURLType: "system"},
 		{name: "allow headerless callback", reject: true},
 		{name: "allow standard system token", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token"}, reject: true},
 		{name: "allow workflow SDK headers", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token", "nexus-operation-id": "operation-id"}, reject: true},
 		{name: "allow activity SDK headers", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token"}, reject: true},
 		{name: "allow standard token on external callback", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token"}, reject: true},
 		{name: "allow SDK headers on external callback", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token", nexussdk.HeaderOperationToken: "operation-token"}, reject: true},
-		{name: "reject extra system header", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantRejected: true, wantErr: "nexus callback headers are not allowed", wantMetric: true, wantPath: "system"},
-		{name: "allow extra external header", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantMetric: true, wantPath: "outbound"},
+		{name: "reject extra system header", url: nexus.SystemCallbackURL, headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantRejected: true, wantErr: "nexus callback headers are not allowed", wantMetric: true, wantURLType: "system"},
+		{name: "allow extra HTTP header", url: "https://example.com/callback", headers: map[string]string{nexus.CallbackTokenHeader: "token", "X-Auth": "secret"}, reject: true, wantMetric: true, wantURLType: "http"},
 		{name: "exclude internal callback", url: chasm.NexusCompletionHandlerURL, headers: map[string]string{nexus.CallbackTokenHeader: "invalid"}, reject: true, wantErr: "invalid internal callback component reference"},
 	}
 	for _, tc := range cases {
@@ -298,7 +298,7 @@ func TestNexusCallbackHeaderPolicy(t *testing.T) {
 			require.Equal(t, int64(1), recordings[0].Value)
 			require.NotContains(t, recordings[0].Tags, "namespace")
 			require.Equal(t, fmt.Sprint(tc.wantRejected), recordings[0].Tags["rejected"])
-			require.Equal(t, tc.wantPath, recordings[0].Tags["delivery_path"])
+			require.Equal(t, tc.wantURLType, recordings[0].Tags["callback_url_type"])
 		})
 	}
 }

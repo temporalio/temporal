@@ -244,19 +244,19 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 	}
 	if len(userHeaderKeys) > 0 {
 		rejected := rawURL == commonnexus.SystemCallbackURL && v.config.RejectNexusSystemHeaders(namespaceName)
-		deliveryPath := "outbound"
+		callbackURLType := "http"
 		if rawURL == commonnexus.SystemCallbackURL {
-			deliveryPath = "system"
+			callbackURLType = "system"
 		}
 		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
-			metrics.StringTag("delivery_path", deliveryPath),
+			metrics.StringTag("callback_url_type", callbackURLType),
 			metrics.StringTag("rejected", fmt.Sprint(rejected)),
 		)
 		if rejected {
 			v.config.Logger.Info("Nexus callback with user headers rejected",
 				tag.WorkflowNamespace(namespaceName),
 				tag.NexusStageHandlerInbound,
-				tag.String("delivery_path", deliveryPath),
+				tag.String("callback_url_type", callbackURLType),
 				tag.Int("header_count", len(userHeaderKeys)),
 			)
 			slices.Sort(userHeaderKeys)
