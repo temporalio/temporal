@@ -105,7 +105,7 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
-		true,
+		false,
 		`VisibilityAllowList is the config to allow list of values for regular types`,
 	)
 	SuppressErrorSetSystemSearchAttribute = NewNamespaceBoolSetting(
