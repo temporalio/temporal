@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/streambatcher"
@@ -336,11 +336,11 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 	ownerC := workflowEventOwner("wf-c", "run-c", 3)
 	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerA},
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA},
 		}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerC},
+			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
 		}},
 	})
 	for _, r := range results {

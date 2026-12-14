@@ -235,3 +235,24 @@ message LimiterHint {
 message LimiterHints {
   repeated LimiterHint hints = 1;
 }
+
+// SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
+// back to its holder and reconciled against the holder's state. Stored once per slot in the
+// limiter's state, which is rewritten on every change. The namespace is the limiter's.
+message SlotOwner {
+  oneof owner {
+    // A task of a workflow in classic mutable state: an activity or a workflow task.
+    WorkflowEventOwner workflow_event = 1;
+    // A CHASM component, e.g. a standalone activity: the serialized component ref the task
+    // carries, with the namespace ID stripped by chasm.StripComponentRefNamespace. It's opaque
+    // outside CHASM; use chasm.RestoreComponentRefNamespace to get a usable ref back.
+    bytes component_ref = 2;
+  }
+  // WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.
+  message WorkflowEventOwner {
+    string workflow_id = 1;
+    string run_id = 2;
+    // The activity's or workflow task's scheduled event.
+    int64 scheduled_event_id = 3;
+  }
+}

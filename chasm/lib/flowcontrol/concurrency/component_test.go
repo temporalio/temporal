@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -329,8 +329,8 @@ func TestPoll_ExpirationDoesNotBypassStagingWithStoredCapacity(t *testing.T) {
 	protorequire.ProtoEqual(t, before, limiter.ConcurrencyState)
 }
 
-func workflowEventOwner(workflowID, runID string, scheduledEventID int64) *flowcontrolspb.SlotOwner {
-	return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-		WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: workflowID, RunId: runID, ScheduledEventId: scheduledEventID},
+func workflowEventOwner(workflowID, runID string, scheduledEventID int64) *taskqueuespb.SlotOwner {
+	return &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
+		WorkflowEvent: &taskqueuespb.SlotOwner_WorkflowEventOwner{WorkflowId: workflowID, RunId: runID, ScheduledEventId: scheduledEventID},
 	}}
 }

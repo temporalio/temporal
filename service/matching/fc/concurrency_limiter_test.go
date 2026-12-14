@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
@@ -64,8 +63,8 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
 	task := newConcurrencyTestTask()
-	owner := &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-		WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5},
+	owner := &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
+		WorkflowEvent: &taskqueuespb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5},
 	}}
 	task.owner = owner
 	tx := r.NewTx(testNsID, task, nil)

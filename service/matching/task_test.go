@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -117,8 +117,8 @@ func TestTaskSlotOwner(t *testing.T) {
 	}, nil)
 	for _, qt := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW} {
 		task.queueType = qt
-		protorequire.ProtoEqual(t, &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-			WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
+		protorequire.ProtoEqual(t, &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
+			WorkflowEvent: &taskqueuespb.SlotOwner_WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
 		}}, task.SlotOwner())
 	}
 

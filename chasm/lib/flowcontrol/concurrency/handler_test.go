@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
@@ -689,12 +689,12 @@ func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
 	_, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots:      []string{"a", "b"},
-			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerA, ownerB},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA, ownerB},
 		}},
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			// owners list shorter than slots: "d" gets no owner
 			ReserveSlots:      []string{"c", "d"},
-			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{ownerC},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
 		}},
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots: []string{"e"},
@@ -702,7 +702,7 @@ func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	owners := map[string]*flowcontrolspb.SlotOwner{}
+	owners := map[string]*taskqueuespb.SlotOwner{}
 	for _, slot := range c.GetSlots() {
 		owners[slot.GetSlotId()] = slot.GetOwner()
 	}
@@ -719,7 +719,7 @@ func TestUpdateFnIgnoresEmptyOwnerPadding(t *testing.T) {
 	_, err := testUpdateFn(c, newTestMutableContext(time.Now().UTC()), chasmReq{items: []batchReq{
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots:      []string{"a"},
-			ReserveSlotOwners: []*flowcontrolspb.SlotOwner{{}},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{{}},
 		}},
 	}})
 	require.NoError(t, err)

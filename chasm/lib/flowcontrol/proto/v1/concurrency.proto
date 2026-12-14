@@ -5,7 +5,7 @@ package temporal.server.chasm.lib.flowcontrol.proto.v1;
 import "google/protobuf/timestamp.proto";
 import "temporal/api/taskqueue/v1/message.proto";
 import "temporal/server/api/common/v1/api_category.proto";
-import "temporal/server/api/flowcontrol/v1/message.proto";
+import "temporal/server/api/taskqueue/v1/message.proto";
 import "temporal/server/api/routing/v1/extension.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/flowcontrol/gen/fcpb;fcpb";
@@ -40,7 +40,7 @@ message ConcurrencyState {
     google.protobuf.Timestamp expires = 3;
     // Task holding this slot, if the caller provided one. Used to find the holder of a slot
     // during debugging, and for reconciliation against the holder's state.
-    temporal.server.api.flowcontrol.v1.SlotOwner owner = 4;
+    temporal.server.api.taskqueue.v1.SlotOwner owner = 4;
   }
 }
 
@@ -74,7 +74,7 @@ message ConcurrencyServiceBatchRequest {
   // Owners for reserve_slots, by index: the owner at index i is recorded on reserve_slots[i]
   // when that slot is newly reserved. Optional: slots past the end of this list get no owner,
   // and extra owners are ignored.
-  repeated temporal.server.api.flowcontrol.v1.SlotOwner reserve_slot_owners = 9;
+  repeated temporal.server.api.taskqueue.v1.SlotOwner reserve_slot_owners = 9;
 }
 
 message ConcurrencyServiceBatchResponse {

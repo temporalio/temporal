@@ -10,7 +10,6 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
@@ -306,7 +305,7 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 // SlotOwner implements fc.fcTask interface. A task with a CHASM component ref (e.g. a standalone
 // activity) is owned by that component. Otherwise an activity or workflow task is owned by its
 // workflow's scheduled event. Other tasks return nil: nobody could interpret their IDs.
-func (task *internalTask) SlotOwner() *flowcontrolspb.SlotOwner {
+func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
 	if task.event == nil {
 		return nil
 	}
@@ -317,12 +316,12 @@ func (task *internalTask) SlotOwner() *flowcontrolspb.SlotOwner {
 		if err != nil {
 			return nil
 		}
-		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_ComponentRef{ComponentRef: stripped}}
+		return &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_ComponentRef{ComponentRef: stripped}}
 	}
 	switch task.queueType {
 	case enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW:
-		return &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{
-			WorkflowEvent: &flowcontrolspb.SlotOwner_WorkflowEventOwner{
+		return &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
+			WorkflowEvent: &taskqueuespb.SlotOwner_WorkflowEventOwner{
 				WorkflowId:       data.GetWorkflowId(),
 				RunId:            data.GetRunId(),
 				ScheduledEventId: data.GetScheduledEventId(),
