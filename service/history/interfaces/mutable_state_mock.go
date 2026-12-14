@@ -1750,20 +1750,6 @@ func (mr *MockMutableStateMockRecorder) BindExclusiveWorker(stableIdentity any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindExclusiveWorker", reflect.TypeOf((*MockMutableState)(nil).BindExclusiveWorker), stableIdentity)
 }
 
-// CanClearExclusiveBinding mocks base method.
-func (m *MockMutableState) CanClearExclusiveBinding() bool {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CanClearExclusiveBinding")
-	ret0, _ := ret[0].(bool)
-	return ret0
-}
-
-// CanClearExclusiveBinding indicates an expected call of CanClearExclusiveBinding.
-func (mr *MockMutableStateMockRecorder) CanClearExclusiveBinding() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CanClearExclusiveBinding", reflect.TypeOf((*MockMutableState)(nil).CanClearExclusiveBinding))
-}
-
 // ChasmEnabled mocks base method.
 func (m *MockMutableState) ChasmEnabled() bool {
 	m.ctrl.T.Helper()

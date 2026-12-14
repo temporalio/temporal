@@ -4454,7 +4454,8 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 //   - no session directive: an ordinary sticky worker is gone if it has not polled the queue recently.
 //   - multi-session binding: the worker is alive if it polled the queue recently, or if it still appears in the worker
 //     heartbeat registry; otherwise History unbinds the workflow for a task, and answers a query from the normal queue.
-//   - exclusive binding: never checked; its tasks and queries wait for their worker.
+//   - exclusive binding: never checked; only its queries reach here, and they wait for their worker. AddWorkflowTask
+//     checks an exclusive binding's tasks against the queue's assigned workflow instead.
 func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
 	switch {
 	case sessionDirective == nil:
@@ -4464,7 +4465,7 @@ func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueueP
 		}
 		return nil
 	case sessionDirective.GetIsExclusiveWorkerAssigned():
-		// Exclusive workers
+		// Exclusive workers: only queries
 		return nil
 	default:
 		// Multi-session workers

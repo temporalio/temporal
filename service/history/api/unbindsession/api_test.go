@@ -51,7 +51,6 @@ func TestUnbindSession(t *testing.T) {
 			ms := historyi.NewMockMutableState(gomock.NewController(t))
 			ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 			ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-			ms.EXPECT().HasExclusiveBinding().Return(false)
 			ms.EXPECT().UpdateWorkerBinding(nil, "").Return(true, nil)
 			ms.EXPECT().HasPendingSessionActivities().Return(tc.pendingSessionActivity)
 
@@ -63,41 +62,10 @@ func TestUnbindSession(t *testing.T) {
 		})
 	}
 
-	// A single-session binding is only unbound while it can be cleared: before the workflow completes a workflow task.
-	for _, tc := range []struct {
-		name      string
-		completed bool
-	}{
-		{name: "single-session binding after a completed workflow task", completed: true},
-		{name: "single-session binding before a completed workflow task"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ms := historyi.NewMockMutableState(gomock.NewController(t))
-			ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
-			ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-			ms.EXPECT().HasExclusiveBinding().Return(true)
-			ms.EXPECT().CanClearExclusiveBinding().Return(!tc.completed)
-			if !tc.completed {
-				ms.EXPECT().UpdateWorkerBinding(nil, "").Return(true, nil)
-				ms.EXPECT().HasPendingSessionActivities().Return(false)
-			}
-
-			action, err := unbindSession(ms, drainedQueue)
-			if tc.completed {
-				var failedPrecondition *serviceerror.FailedPrecondition
-				require.ErrorAs(t, err, &failedPrecondition)
-				return
-			}
-			require.NoError(t, err)
-			require.False(t, action.Noop)
-		})
-	}
-
 	t.Run("unbind fails", func(t *testing.T) {
 		ms := historyi.NewMockMutableState(gomock.NewController(t))
 		ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 		ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-		ms.EXPECT().HasExclusiveBinding().Return(false)
 		ms.EXPECT().UpdateWorkerBinding(nil, "").Return(false, errors.New("reschedule failed"))
 
 		_, err := unbindSession(ms, drainedQueue)

@@ -42,9 +42,8 @@ import (
 
 // StickyClearReason is why a caller clears the workflow's sticky queue. It decides whether a binding to a multi-session
 // worker is released. A workflow not bound to a session worker is always cleared. A binding to a single-session worker
-// is released only before the workflow completes its first workflow task, when Matching refuses the workflow's task:
-// Matching failed to persist the worker's assignment after History bound the workflow, or the worker's version is no
-// longer current.
+// is released only when Matching refuses the workflow's task: the worker is assigned to another workflow, or it is no
+// longer on the workflow's target version (to be handled with versioning and sessions, MTC-934).
 type StickyClearReason int
 
 const (
@@ -288,9 +287,6 @@ type (
 		HasPendingSessionActivities() bool
 		// HasExclusiveBinding reports whether the workflow is bound to a single-session worker.
 		HasExclusiveBinding() bool
-		// CanClearExclusiveBinding reports whether the workflow's single-session binding may be cleared: only before the
-		// workflow completes its first workflow task.
-		CanClearExclusiveBinding() bool
 		// SessionInfo returns the workflow's binding in the shape recorded on history events, or nil if it is not bound.
 		SessionInfo() *sessionpb.SessionInfo
 		// ApplySessionInfo sets the workflow's binding from a replayed history event.

@@ -8882,6 +8882,8 @@ func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 	require.Equal(t, tv.WorkflowID(), pm.ExclusiveWorkerWorkflowID(), "A's task assigns S to A")
 	require.ErrorAs(t, addTask(other.WorkflowExecution()), new(*serviceerrors.StickyWorkerUnavailable))
 
+	// A single-session poll checks this node's share of the namespace's single-session queue limit.
+	s.mockServiceResolver.EXPECT().MemberCount().Return(1).AnyTimes()
 	var started []string
 	s.mockHistoryClient.EXPECT().RecordWorkflowTaskStarted(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, request *historyservice.RecordWorkflowTaskStartedRequest, _ ...grpc.CallOption) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
