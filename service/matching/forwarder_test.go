@@ -63,7 +63,8 @@ func (t *ForwarderTestSuite) TestForwardTaskError() {
 	task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
 		Data: &persistencespb.TaskInfo{},
 	}, nil)
-	t.Equal(tqid.ErrNoParent, t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Equal(tqid.ErrNoParent, err)
 }
 
 func (t *ForwarderTestSuite) TestForwardWorkflowTask() {
@@ -78,7 +79,8 @@ func (t *ForwarderTestSuite) TestForwardWorkflowTask() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -108,7 +110,8 @@ func (t *ForwarderTestSuite) TestForwardWorkflowTask_WithBuildId() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskForSyncMatch(taskInfo.Data, nil, 0, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -136,7 +139,8 @@ func (t *ForwarderTestSuite) TestForwardActivityTask() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -164,7 +168,8 @@ func (t *ForwarderTestSuite) TestForwardActivityTask_WithBuildId() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())

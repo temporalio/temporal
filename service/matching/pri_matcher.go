@@ -270,7 +270,9 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 	}
 
 	// normal wf/activity task
-	err := tm.fwdr.ForwardTask(ctx, task)
+	hints, err := tm.fwdr.ForwardTask(ctx, task)
+	// apply hints before rollback, so we don't return a check token on top of fresh state
+	task.fcTx.ApplyHints(hints)
 	task.finishForward(nil, err)
 
 	return false, err

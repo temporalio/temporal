@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,12 +11,16 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -250,4 +255,33 @@ func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
 	default:
 		return syncMatchUnspecified
 	}
+}
+
+// The "-bin" suffix instructs grpc to base64-encode the value, so we can use binary.
+const limiterHintsTrailerName = "fchints-bin"
+
+// setLimiterHintsTrailer sends hints back to a partition that forwarded a task to us.
+func setLimiterHintsTrailer(ctx context.Context, hints []*taskqueuespb.LimiterHint) error {
+	if len(hints) == 0 {
+		return nil
+	}
+	b, err := proto.Marshal(&taskqueuespb.LimiterHints{Hints: hints})
+	if err != nil {
+		return err
+	}
+	return grpc.SetTrailer(ctx, metadata.Pairs(limiterHintsTrailerName, string(b)))
+}
+
+// getLimiterHintsFromTrailer parses hints from a trailer received from a forwarding rpc.
+// Hints are advisory, so malformed hints are treated as absent.
+func getLimiterHintsFromTrailer(trailer metadata.MD) []*taskqueuespb.LimiterHint {
+	vals := trailer.Get(limiterHintsTrailerName)
+	if len(vals) == 0 {
+		return nil
+	}
+	var hints taskqueuespb.LimiterHints
+	if err := proto.Unmarshal([]byte(vals[0]), &hints); err != nil {
+		return nil
+	}
+	return hints.GetHints()
 }
