@@ -1,0 +1,51 @@
+name: Sundial lookup benchmarks
+on:
+  push:
+    branches: [alex/sundial-bench-771ea09]
+permissions:
+  contents: read
+  checks: write
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: temporalio/temporal
+          ref: 771ea091c64a8bdd87aee5d804eddbd19363effd
+          persist-credentials: false
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca
+        with:
+          install_args: go
+          cache_save_post: false
+          minimum_release_age: 14d
+      - name: Benchmark compiled schedule lookups
+        id: benchmark
+        shell: bash
+        run: |
+          go version
+          go test -tags test_dep ./service/worker/scheduler -run '^$' -bench '^BenchmarkCHASMNext$' -benchmem -benchtime=200ms -count=3 | tee benchmark-output.txt
+      - name: Record results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
+        shell: bash
+        run: |
+          if [[ ! -f benchmark-output.txt ]]; then
+            exit 0
+          fi
+          {
+            printf 'Temporal commit `%s`\n\n```text\n' '771ea091c64a8bdd87aee5d804eddbd19363effd'
+            cat benchmark-output.txt
+            printf '\n```\n'
+          } > benchmark-summary.md
+          cat benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
+          conclusion=failure
+          if [[ "$BENCHMARK_OUTCOME" == success ]]; then
+            conclusion=success
+          fi
+          jq -n --arg sha "$GITHUB_SHA" --arg conclusion "$conclusion" --rawfile summary benchmark-summary.md \
+            '{name:"Sundial benchmark results",head_sha:$sha,status:"completed",conclusion:$conclusion,output:{title:"Compiled schedule lookup benchmarks",summary:$summary}}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input -
