@@ -1,11 +1,10 @@
-version: 0.34.0
+version: 0.35.0
 
-golangci-lint-version: 2.14.0
-
-allowed-programs: [actionlint]
+allow:
+  programs: [actionlint]
 
 sources:
-  canon: github.com/temporalio/canon@v1.9.0#h1:9W3J/vr/QjMADmIvmgBEjFu6eUUAvoj24yBxtBOcL0c=
+  canon: github.com/temporalio/canon@v1.10.0#h1:AGkddCOXTtSaDhmvDgFqM/5P4oSjcqDbofY1VscBIb4=
   failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
@@ -223,6 +222,7 @@ targets:
   default:
     languages:
       go:
+        golangci-lint: 2.14.0
         build-tags: [disable_grpc_modules, test_dep]
         modules:
           common/testx: true
