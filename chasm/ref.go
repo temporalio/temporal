@@ -177,32 +177,6 @@ func DeserializeComponentRef(data []byte) (ComponentRef, error) {
 	return ref, nil
 }
 
-// StripComponentRefNamespace returns serialized component ref bytes with the namespace ID removed,
-// for storing a ref where the namespace is already known, e.g. in a slot of a flow control limiter
-// that belongs to that namespace. The result is not a valid ref until
-// [RestoreComponentRefNamespace] puts a namespace ID back.
-func StripComponentRefNamespace(data []byte) ([]byte, error) {
-	return setComponentRefNamespace(data, "")
-}
-
-// RestoreComponentRefNamespace returns serialized component ref bytes produced by
-// [StripComponentRefNamespace] with namespaceID put back, so they can be used as a ref again.
-func RestoreComponentRefNamespace(data []byte, namespaceID string) ([]byte, error) {
-	return setComponentRefNamespace(data, namespaceID)
-}
-
-func setComponentRefNamespace(data []byte, namespaceID string) ([]byte, error) {
-	if len(data) == 0 {
-		return nil, ErrInvalidComponentRef
-	}
-	var pRef persistencespb.ChasmComponentRef
-	if err := pRef.Unmarshal(data); err != nil {
-		return nil, ErrMalformedComponentRef
-	}
-	pRef.NamespaceId = namespaceID
-	return pRef.Marshal()
-}
-
 // ProtoRefToComponentRef converts a persistence ChasmComponentRef reference to a
 // ComponentRef. This is useful for situations where the protobuf ComponentRef has
 // already been deserialized as part of an enclosing message.

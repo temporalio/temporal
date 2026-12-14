@@ -115,40 +115,6 @@ func (s *componentRefSuite) TestSerializeDeserialize() {
 	s.Equal(ref.componentPath, deserializedRef.componentPath)
 }
 
-func (s *componentRefSuite) TestStripRestoreComponentRefNamespace() {
-	_, err := StripComponentRefNamespace(nil)
-	s.ErrorIs(err, ErrInvalidComponentRef)
-	_, err = StripComponentRefNamespace([]byte("not a ref"))
-	s.ErrorIs(err, ErrMalformedComponentRef)
-
-	executionKey := ExecutionKey{
-		NamespaceID: primitives.NewUUID().String(),
-		BusinessID:  primitives.NewUUID().String(),
-		RunID:       primitives.NewUUID().String(),
-	}
-	ref := ComponentRef{
-		ExecutionKey:    executionKey,
-		executionGoType: reflect.TypeFor[*TestComponent](),
-		componentPath:   []string{primitives.NewUUID().String()},
-	}
-	serializedRef, err := ref.Serialize(s.registry)
-	s.NoError(err)
-
-	stripped, err := StripComponentRefNamespace(serializedRef)
-	s.NoError(err)
-	s.Less(len(stripped), len(serializedRef))
-	// Without a namespace it isn't a valid ref.
-	_, err = DeserializeComponentRef(stripped)
-	s.ErrorIs(err, ErrInvalidComponentRef)
-
-	restored, err := RestoreComponentRefNamespace(stripped, executionKey.NamespaceID)
-	s.NoError(err)
-	restoredRef, err := DeserializeComponentRef(restored)
-	s.NoError(err)
-	s.Equal(executionKey, restoredRef.ExecutionKey)
-	s.Equal(ref.componentPath, restoredRef.componentPath)
-}
-
 func (s *componentRefSuite) TestForConsistencyLevel() {
 	newRef := func() ComponentRef {
 		return ComponentRef{

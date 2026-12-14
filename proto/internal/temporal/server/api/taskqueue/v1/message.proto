@@ -244,8 +244,9 @@ message SlotOwner {
     // A task of a workflow in classic mutable state: an activity or a workflow task.
     WorkflowEventOwner workflow_event = 1;
     // A CHASM component, e.g. a standalone activity: the serialized component ref the task
-    // carries, with the namespace ID stripped by chasm.StripComponentRefNamespace. It's opaque
-    // outside CHASM; use chasm.RestoreComponentRefNamespace to get a usable ref back.
+    // carries, with the namespace ID stripped by concurrency.StripComponentRefNamespace
+    // (chasm/lib/flowcontrol/concurrency). It's opaque; use
+    // concurrency.RestoreComponentRefNamespace to get a usable ref back.
     bytes component_ref = 2;
   }
   // WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.

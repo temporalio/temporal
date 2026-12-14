@@ -11,7 +11,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -139,7 +139,7 @@ func TestTaskSlotOwner(t *testing.T) {
 		Data: &persistencespb.TaskInfo{ComponentRef: refBytes},
 	}, nil)
 	owner := task.SlotOwner()
-	restored, err := chasm.RestoreComponentRefNamespace(owner.GetComponentRef(), "ns")
+	restored, err := concurrency.RestoreComponentRefNamespace(owner.GetComponentRef(), "ns")
 	require.NoError(t, err)
 	restoredRef := &persistencespb.ChasmComponentRef{}
 	require.NoError(t, restoredRef.Unmarshal(restored))
