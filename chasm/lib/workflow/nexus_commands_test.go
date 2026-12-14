@@ -48,6 +48,7 @@ type testContext struct {
 	cancelHandler   CommandHandler
 	history         *historypb.History
 	registry        *Registry
+	nexusProcessor  *chasm.NexusEndpointProcessor
 	metricsCapture  *metricstest.Capture
 }
 
@@ -156,6 +157,7 @@ func newTestContext(t *testing.T, cfg *nexusoperation.Config, workflowID ...stri
 		scheduleHandler: scheduleHandler,
 		cancelHandler:   cancelHandler,
 		registry:        wfreg,
+		nexusProcessor:  nexusProcessor,
 		metricsCapture:  metricsCapture,
 	}
 }
@@ -795,6 +797,38 @@ func TestHandleScheduleCommand(t *testing.T) {
 		require.Contains(t, failWFTErr.Message, "not found")
 		require.Empty(t, tcx.history.Events)
 	})
+
+	t.Run("__temporal_system endpoint rejects internal-only operations", func(t *testing.T) {
+		tcx := newTestContext(t, defaultConfig)
+		sp := chasm.NewNexusServiceProcessor("service")
+		sp.MustRegisterOperation("op", chasm.NewRegisterableNexusOperationProcessor(
+			internalOnlyTestProcessor{}, chasm.WithInternalCallersOnly()))
+		tcx.nexusProcessor.MustRegisterServiceProcessor(sp)
+
+		err := tcx.scheduleHandler(tcx.chasmCtx, tcx.wf, commandValidator{maxPayloadSize: 1}, &commandpb.Command{
+			Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+				ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+					Endpoint:  commonnexus.SystemEndpoint,
+					Service:   "service",
+					Operation: "op",
+				},
+			},
+		}, CommandHandlerOptions{WorkflowTaskCompletedEventID: 1})
+		var failWFTErr FailWorkflowTaskError
+		require.ErrorAs(t, err, &failWFTErr)
+		require.False(t, failWFTErr.TerminateWorkflow)
+		require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES, failWFTErr.Cause)
+		require.Contains(t, failWFTErr.Message, "can't be called from a workflow")
+		require.Empty(t, tcx.history.Events)
+	})
+}
+
+// internalOnlyTestProcessor accepts any input. Registered with chasm.WithInternalCallersOnly, it is never reached
+// from a workflow command.
+type internalOnlyTestProcessor struct{}
+
+func (internalOnlyTestProcessor) ProcessInput(chasm.NexusOperationProcessorContext, string) (*chasm.NexusOperationProcessorResult, error) {
+	return &chasm.NexusOperationProcessorResult{}, nil
 }
 
 func TestHandleCancelCommand(t *testing.T) {

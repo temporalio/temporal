@@ -493,6 +493,28 @@ func TestHandleScheduleCommand(t *testing.T) {
 		require.Empty(t, tcx.history.Events)
 	})
 
+	t.Run("__temporal_system endpoint rejects internal-only operations", func(t *testing.T) {
+		cfg := *defaultConfig
+		cfg.MaxServiceNameLength = dynamicconfig.GetIntPropertyFnFilteredByNamespace(100)
+		cfg.MaxOperationNameLength = dynamicconfig.GetIntPropertyFnFilteredByNamespace(100)
+		tcx := newTestContext(t, &cfg)
+		err := tcx.scheduleHandler(context.Background(), tcx.ms, commandValidator{maxPayloadSize: 1}, 1, &commandpb.Command{
+			Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+				ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+					Endpoint:  commonnexus.SystemEndpoint,
+					Service:   "TestService",
+					Operation: testlib.TestInternalOperation.Name(),
+				},
+			},
+		})
+		var failWFTErr chasmworkflow.FailWorkflowTaskError
+		require.ErrorAs(t, err, &failWFTErr)
+		require.False(t, failWFTErr.TerminateWorkflow)
+		require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES, failWFTErr.Cause)
+		require.Contains(t, failWFTErr.Message, "can't be called from a workflow")
+		require.Empty(t, tcx.history.Events)
+	})
+
 	timeoutCases := []struct {
 		name               string
 		workflowRunTimeout *durationpb.Duration

@@ -76,6 +76,19 @@ type NexusOperationProcessor[I any] interface {
 // and invocation within a service processor.
 type RegisterableNexusOperationProcessor struct {
 	processInput func(ctx NexusOperationProcessorContext, input *commonpb.Payload) (*NexusOperationProcessorResult, error)
+	// internalCallersOnly is true if only server components may call the operation.
+	internalCallersOnly bool
+}
+
+// NexusOperationProcessorOption configures a [RegisterableNexusOperationProcessor].
+type NexusOperationProcessorOption func(*RegisterableNexusOperationProcessor)
+
+// WithInternalCallersOnly restricts the operation to callers within the server, e.g. a CHASM component that
+// schedules the operation itself. Workflows can't schedule it.
+func WithInternalCallersOnly() NexusOperationProcessorOption {
+	return func(p *RegisterableNexusOperationProcessor) {
+		p.internalCallersOnly = true
+	}
 }
 
 func nexusOperationProcessorAdapter[I any](processor NexusOperationProcessor[I]) func(ctx NexusOperationProcessorContext, input *commonpb.Payload) (*NexusOperationProcessorResult, error) {
@@ -104,10 +117,17 @@ func nexusOperationProcessorAdapter[I any](processor NexusOperationProcessor[I])
 }
 
 // NewRegisterableNexusOperationProcessor wraps a typed NexusOperationProcessor and returns a registerable adapter.
-func NewRegisterableNexusOperationProcessor[I any](op NexusOperationProcessor[I]) RegisterableNexusOperationProcessor {
-	return RegisterableNexusOperationProcessor{
+func NewRegisterableNexusOperationProcessor[I any](
+	op NexusOperationProcessor[I],
+	opts ...NexusOperationProcessorOption,
+) RegisterableNexusOperationProcessor {
+	p := RegisterableNexusOperationProcessor{
 		processInput: nexusOperationProcessorAdapter(op),
 	}
+	for _, opt := range opts {
+		opt(&p)
+	}
+	return p
 }
 
 // NexusServiceProcessor handles input processing for operations within a specific Nexus service.
@@ -198,4 +218,15 @@ func (p *NexusEndpointProcessor) ProcessInput(ctx NexusOperationProcessorContext
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "service %q not found", service)
 	}
 	return serviceProcessor.ProcessInput(ctx, operation, input)
+}
+
+// CheckWorkflowCall returns a BadRequest handler error if workflows can't schedule the operation, see
+// [WithInternalCallersOnly]. Unknown operations are reported by ProcessInput.
+func (p *NexusEndpointProcessor) CheckWorkflowCall(service, operation string) error {
+	if serviceProcessor, ok := p.serviceProcessors[service]; ok {
+		if serviceProcessor.operations[operation].internalCallersOnly {
+			return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "operation %q of service %q can't be called from a workflow", operation, service)
+		}
+	}
+	return nil
 }

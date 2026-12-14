@@ -66,12 +66,15 @@ func (ch *commandHandler) HandleScheduleCommand(
 				Message: fmt.Sprintf("ScheduleNexusOperationCommandAttributes.NexusHeader must be empty when using %s endpoint", commonnexus.SystemEndpoint),
 			}
 		}
-		// Run ProcessInput for validation.
-		_, err := ch.nexusProcessor.ProcessInput(chasm.NexusOperationProcessorContext{
-			Namespace: ns,
-			RequestID: requestID,
-			// Links are not needed for validation.
-		}, attrs.Service, attrs.Operation, attrs.Input)
+		// Reject internal-only operations, then run ProcessInput for validation.
+		err := ch.nexusProcessor.CheckWorkflowCall(attrs.Service, attrs.Operation)
+		if err == nil {
+			_, err = ch.nexusProcessor.ProcessInput(chasm.NexusOperationProcessorContext{
+				Namespace: ns,
+				RequestID: requestID,
+				// Links are not needed for validation.
+			}, attrs.Service, attrs.Operation, attrs.Input)
+		}
 		if err != nil {
 			_, isNotFound := errors.AsType[*serviceerror.NotFound](err)
 			_, isInvalidArgument := errors.AsType[*serviceerror.InvalidArgument](err)
