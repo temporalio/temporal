@@ -123,10 +123,10 @@ message BackfillerState {
   // High water mark.
   google.protobuf.Timestamp last_processed_time = 7;
 
-  // Number of successfully committed BackfillerTask executions. Starts at zero
-  // and advances after each execution; used as the retry-policy attempt for
-  // backoff. Unlike TaskStamp, it does not identify a particular scheduled
-  // task.
+  // Number of committed BackfillerTask executions. It starts at zero and
+  // advances after every execution, whether the execution made progress or
+  // found the buffer full. Unlike TaskStamp, it does not identify a particular
+  // scheduled task.
   int64 attempt = 8;
 
   // Monotonic stamp shared with the currently scheduled BackfillerTask. It is
@@ -134,6 +134,11 @@ message BackfillerState {
   // scheduled, making tasks with older stamps stale. It is not advanced when a
   // task fails or completes the Backfiller.
   int64 task_stamp = 9;
+
+  // Number of consecutive BackfillerTask executions that found the buffer full
+  // and made no progress. It is the retry-policy attempt for backoff. It
+  // resets to zero when an execution makes progress.
+  int64 blocked_attempt = 10;
 }
 
 // CHASM scheduler retains the payload data for the last completed workflow. Both

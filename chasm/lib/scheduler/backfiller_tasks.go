@@ -116,6 +116,7 @@ func (b *BackfillerTaskHandler) Execute(
 		// backfiller doesn't drop actions - it will retry after backoff.
 		logger.Debug("Buffer full, backing off backfill",
 			tag.String("backfill-id", backfiller.GetBackfillId()))
+		backfiller.BlockedAttempt++
 		b.rescheduleBackfill(ctx, backfiller)
 		return nil
 	}
@@ -155,6 +156,7 @@ func (b *BackfillerTaskHandler) Execute(
 
 	// Otherwise, update watermark and reschedule.
 	backfiller.LastProcessedTime = timestamppb.New(result.LastProcessedTime)
+	backfiller.BlockedAttempt = 0
 	b.rescheduleBackfill(ctx, backfiller)
 
 	return nil
@@ -222,9 +224,7 @@ func hasRecordedProgress(lastProcessed *timestamppb.Timestamp) bool {
 
 // backoffDelay returns the amount of delay that should be added when retrying.
 func (b *BackfillerTaskHandler) backoffDelay(backfiller *Backfiller) time.Duration {
-	// Increment GetAttempt here early, to avoid needing to increment
-	// backfiller.Attempt wherever backoffDelay's result is needed.
-	return b.config.RetryPolicy().ComputeNextDelay(0, int(backfiller.GetAttempt()+1), nil)
+	return b.config.RetryPolicy().ComputeNextDelay(0, int(backfiller.GetBlockedAttempt()+1), nil)
 }
 
 // processTrigger processes a Backfiller's TriggerImmediatelyRequest.

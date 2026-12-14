@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/metrics"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -22,6 +23,7 @@ type backfillTestCase struct {
 	ExpectedComplete          bool // asserts the Backfiller is deleted
 	ExpectedLastProcessedTime time.Time
 	ExpectedAttempt           int
+	ExpectedBlockedAttempt    int
 
 	ValidateInvoker    func(t *testing.T, invoker *scheduler.Invoker)
 	ValidateBackfiller func(t *testing.T, backfiller *scheduler.Backfiller)
@@ -70,6 +72,7 @@ func runBackfillTestCase(t *testing.T, env *testEnv, c *backfillTestCase) {
 		// TODO - check the continuation pure task exists once CHASM offers task generation test hooks.
 
 		require.Equal(t, int64(c.ExpectedAttempt), backfiller.GetAttempt())
+		require.Equal(t, int64(c.ExpectedBlockedAttempt), backfiller.GetBlockedAttempt())
 		require.Equal(t, c.ExpectedLastProcessedTime.UTC(), backfiller.GetLastProcessedTime().AsTime())
 	}
 
@@ -121,6 +124,7 @@ func TestBackfillTask_TriggerImmediateFullBuffer(t *testing.T) {
 		ExpectedComplete:          false,
 		ExpectedLastProcessedTime: now,
 		ExpectedAttempt:           1,
+		ExpectedBlockedAttempt:    1,
 	})
 }
 
@@ -199,6 +203,7 @@ func TestBackfillTask_BufferCompletelyFull(t *testing.T) {
 		ExpectedBufferedStarts: 1000,
 		ExpectedComplete:       false,
 		ExpectedAttempt:        1,
+		ExpectedBlockedAttempt: 1,
 		// No progress is recorded, so the unset watermark surfaces as the Unix epoch through AsTime().
 		ExpectedLastProcessedTime: time.Unix(0, 0),
 	})
@@ -225,6 +230,7 @@ func TestBackfillTask_PartialFill(t *testing.T) {
 
 	require.False(t, backfiller.GetLastProcessedTime().AsTime().IsZero())
 	require.Equal(t, int64(1), backfiller.GetAttempt())
+	require.Zero(t, backfiller.GetBlockedAttempt())
 
 	ctx = env.MutableContext()
 	schedComponent, err = env.Node.Component(ctx, chasm.ComponentRef{})
@@ -247,6 +253,76 @@ func TestBackfillTask_PartialFill(t *testing.T) {
 	require.NoError(t, env.CloseTransaction())
 
 	require.Equal(t, int64(2), backfiller.GetAttempt())
+	require.Zero(t, backfiller.GetBlockedAttempt())
+}
+
+type recordingRetryPolicy struct {
+	attempts []int
+}
+
+func (p *recordingRetryPolicy) ComputeNextDelay(_ time.Duration, numAttempts int, _ error) time.Duration {
+	p.attempts = append(p.attempts, numAttempts)
+	return time.Second
+}
+
+func TestBackfillBackoffResetsAfterProgress(t *testing.T) {
+	env := newTestEnv(t)
+	startTime := env.TimeSource.Now()
+	request := &schedulepb.BackfillRequest{
+		StartTime:     timestamppb.New(startTime),
+		EndTime:       timestamppb.New(startTime.Add(1000 * defaultInterval)),
+		OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+	}
+
+	policy := &recordingRetryPolicy{}
+	config := defaultConfig()
+	config.RetryPolicy = func() backoff.RetryPolicy { return policy }
+	handler := scheduler.NewBackfillerTaskHandler(scheduler.BackfillerTaskHandlerOptions{
+		Config:         config,
+		MetricsHandler: metrics.NoopMetricsHandler,
+		BaseLogger:     env.Logger,
+		SpecProcessor:  env.SpecProcessor,
+	})
+
+	ctx := env.MutableContext()
+	schedComponent, err := env.Node.Component(ctx, chasm.ComponentRef{})
+	require.NoError(t, err)
+	sched := schedComponent.(*scheduler.Scheduler)
+	invoker := sched.Invoker.Get(ctx)
+	for range scheduler.DefaultTweakables.MaxBufferSize {
+		invoker.BufferedStarts = append(invoker.BufferedStarts, &schedulespb.BufferedStart{})
+	}
+	backfiller := sched.NewRangeBackfiller(ctx, request)
+
+	execute := func(t *testing.T) {
+		task := &schedulerpb.BackfillerTask{Stamp: backfiller.GetTaskStamp()}
+		require.NoError(t, handler.Execute(ctx, backfiller, chasm.TaskAttributes{}, task))
+	}
+
+	t.Run("first round with a full buffer is blocked", func(t *testing.T) {
+		// The immediate pure task executes automatically during CloseTransaction().
+		require.NoError(t, env.CloseTransaction())
+		ctx = env.MutableContext()
+
+		require.Equal(t, int64(1), backfiller.GetBlockedAttempt())
+	})
+
+	t.Run("second round with a full buffer backs off further", func(t *testing.T) {
+		execute(t)
+
+		require.Equal(t, int64(2), backfiller.GetBlockedAttempt())
+		require.Equal(t, []int{3}, policy.attempts)
+	})
+
+	t.Run("round that makes progress resets the backoff", func(t *testing.T) {
+		invoker.BufferedStarts = nil
+		execute(t)
+
+		require.Zero(t, backfiller.GetBlockedAttempt())
+		require.NotNil(t, backfiller.GetLastProcessedTime())
+		require.Equal(t, int64(3), backfiller.GetAttempt())
+		require.Equal(t, []int{3, 1}, policy.attempts)
+	})
 }
 
 // A stall bumps Attempt without writing a watermark, so resume must key on the watermark, not Attempt.
