@@ -391,6 +391,13 @@ operator API calls (highest priority). Should be >0.0 and <= 1.0 (defaults to 20
 		false,
 		`enableInternodeClientKeepAlive is the config to enable keep alive for inter-node connections on client side.`,
 	)
+	GRPCServerDeadlineResetDelay = NewGlobalDurationSetting(
+		"system.grpcServerDeadlineResetDelay",
+		0,
+		`GRPCServerDeadlineResetDelay delays the stream reset gRPC servers send when grpc-timeout expires, so
+handlers that return in time send their own status instead of a reset that proxies report as Unavailable.
+Zero disables it.`,
+	)
 
 	PersistenceQPSBurstRatio = NewGlobalFloatSetting(
 		"system.persistenceQPSBurstRatio",
