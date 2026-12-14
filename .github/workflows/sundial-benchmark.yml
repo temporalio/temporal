@@ -21,18 +21,21 @@ jobs:
           gh run view 49344227892 --job 151847522265 --log-failed > lint.log
           python3 - <<'PY' > ci-diagnosis.md
           import re
-          pattern = re.compile(r'--- FAIL|^FAIL(?:\s|$)|panic:|fatal error:|Ginkgo ran|\[FAIL\]|^#+.*error|Error Trace:|Error:|\((?:gocritic|gofumpt|gofmt|gocyclo|revive|staticcheck|unused|nilaway|testifylint|gci|modernize|govet|paralleltest|depguard|lll|cyclop|funlen|nestif|goimports|perfsprint|copyloopvar)\)|exit status|signal:|out of memory|[\w./-]+\.go:\d+:\d+:', re.I)
-          for name in ('unit', 'functional', 'lint'):
+          for name in ('unit', 'functional'):
               print('### ' + name)
-              print('```text')
+              print('\x60\x60\x60text'.encode().decode('unicode_escape'))
               lines = []
               for line in open(name + '.log', errors='replace'):
-                  line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line)
+                  line = re.sub(r'(\x1b|\^\[)\[[0-9;]*[A-Za-z]', '', line)
                   line = re.sub(r'^.*?\t\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ', '', line.rstrip())
-                  if pattern.search(line) and line not in lines:
-                      lines.append(line[:500])
-              print('\n'.join((lines[:28] + lines[-12:]) if len(lines) > 40 else lines))
-              print('```')
+                  lines.append(line.strip())
+              keep = set()
+              for i, line in enumerate(lines):
+                  if re.search(r'^=== (?:FAIL|Failed)|^--- FAIL|spec_test.go:46|admin_test.go:172|storage usage changed by rebuild|^FAIL(?:\s|$)|panic: test timed out|^Error Trace:|^Test:', line) and 'SKIP' not in line:
+                      keep.update(range(max(0, i-2), min(i+8, len(lines))))
+              for i in sorted(keep)[:100]:
+                  print(lines[i][:550])
+              print('\x60\x60\x60'.encode().decode('unicode_escape'))
           PY
           jq -n --arg sha "$GITHUB_SHA" --rawfile summary ci-diagnosis.md \
             '{name:"Sundial CI failure excerpts",head_sha:$sha,status:"completed",conclusion:"success",output:{title:"Failed-step diagnostics from PR 13911",summary:$summary}}' |
