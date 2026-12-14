@@ -6183,14 +6183,6 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateAcceptedEvent(
 	if err := ms.ApplyWorkflowExecutionUpdateAcceptedEvent(event); err != nil {
 		return nil, err
 	}
-	// Add links from Nexus callbacks to the event.
-	callbacksLinks := make([]*commonpb.Link, 0)
-	for _, cb := range acceptedRequest.GetCompletionCallbacks() {
-		if cb.GetNexus() != nil {
-			callbacksLinks = append(callbacksLinks, cb.GetLinks()...)
-		}
-	}
-	event.Links = callbacksLinks
 	return event, nil
 }
 
