@@ -1009,7 +1009,8 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 	newRunInfo := versionedTransition.GetNewRunInfo()
 	if newRunInfo.GetEventBatch() != nil &&
 		mutation.GetStateMutation().GetExecutionInfo().GetCloseTime() != nil &&
-		localMutableState.IsCurrentWorkflowGuaranteed() {
+		localMutableState.IsCurrentWorkflowGuaranteed() &&
+		r.shardContext.GetConfig().EnableReplicationContinueAsNewHistoryBatching() {
 		continueAsNewRunID = newRunInfo.GetRunId()
 	}
 	newBranchToken, err := r.bringLocalEventsUpToSourceCurrentBranch(
@@ -1564,6 +1565,64 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 	)
 
 	prevTxnID := localMutableState.GetExecutionInfo().LastFirstEventTxnId
+	var closingBatch []*historypb.HistoryEvent
+	appendBatch := func(nodeID int64, blob *commonpb.DataBlob, events []*historypb.HistoryEvent, allowDeferral bool) error {
+		for _, event := range events {
+			if err := eventsConsecutiveCheck(event.GetEventId(), event.GetVersion()); err != nil {
+				return err
+			}
+			localMutableState.AddReapplyCandidateEvent(event)
+			r.addEventToCache(localMutableState.GetWorkflowKey(), event)
+		}
+		if r.shouldRateLimitHistoryAppend(ctx, nsName) {
+			if err := r.persistenceRateLimiter.Wait(ctx, quotaRequest); err != nil {
+				return err
+			}
+		}
+		if allowDeferral && deferClosingBatch && len(events) != 0 && nodeID == events[0].GetEventId() {
+			lastEvent := events[len(events)-1]
+			if lastEvent.GetEventId() == endEventID &&
+				lastEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId() == continueAsNewRunID {
+				// The update transaction will append this batch and account for its history size.
+				closingBatch = events
+				return nil
+			}
+		}
+
+		txnID, err := r.shardContext.GenerateTaskID()
+		if err != nil {
+			return err
+		}
+		_, err = r.shardContext.AppendRawHistoryEvents(ctx, &persistence.AppendRawHistoryNodesRequest{
+			IsNewBranch:       isNewBranch,
+			BranchToken:       versionHistoryToAppend.BranchToken,
+			History:           blob,
+			PrevTransactionID: prevTxnID,
+			TransactionID:     txnID,
+			NodeID:            nodeID,
+			Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID.String(), workflowID, runID),
+		})
+		if err != nil {
+			return err
+		}
+		prevTxnID = txnID
+		isNewBranch = false
+
+		localMutableState.GetExecutionInfo().ExecutionStats.HistorySize += int64(len(blob.GetData()))
+		if r.shardContext.GetConfig().ExternalPayloadsEnabled(nsName) {
+			externalPayloadSize, externalPayloadCount, err := workflow.CalculateExternalPayloadSize(
+				events,
+				metrics.NoopMetricsHandler, // Don't record metrics since those are not new uploads.
+			)
+			if err != nil {
+				return err
+			}
+			localMutableState.AddExternalPayloadSize(externalPayloadSize)
+			localMutableState.AddExternalPayloadCount(externalPayloadCount)
+		}
+		return nil
+	}
+
 	fetchFromRemoteAndAppend := func(
 		startID, // exclusive
 		startVersion,
@@ -1585,145 +1644,45 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 			if err != nil {
 				return err
 			}
-
-			txnID, err := r.shardContext.GenerateTaskID()
-			if err != nil {
-				return err
-			}
 			events, err := r.historySerializer.DeserializeEvents(historyBlob.rawHistory)
 			if err != nil {
 				return err
 			}
-			for _, event := range events {
-				err := eventsConsecutiveCheck(event.EventId, event.Version)
-				if err != nil {
-					return err
-				}
-				localMutableState.AddReapplyCandidateEvent(event)
-				r.addEventToCache(localMutableState.GetWorkflowKey(), event)
-			}
-			if r.shouldRateLimitHistoryAppend(ctx, nsName) {
-				if err := r.persistenceRateLimiter.Wait(ctx, quotaRequest); err != nil {
-					return err
-				}
-			}
-
-			_, err = r.shardContext.AppendRawHistoryEvents(ctx, &persistence.AppendRawHistoryNodesRequest{
-				IsNewBranch:       isNewBranch,
-				BranchToken:       versionHistoryToAppend.BranchToken,
-				History:           historyBlob.rawHistory,
-				PrevTransactionID: prevTxnID,
-				TransactionID:     txnID,
-				NodeID:            historyBlob.nodeID,
-				Info: persistence.BuildHistoryGarbageCleanupInfo(
-					namespaceID.String(),
-					workflowID,
-					runID,
-				),
-			})
-			if err != nil {
+			if err := appendBatch(historyBlob.nodeID, historyBlob.rawHistory, events, endID == endEventID+1); err != nil {
 				return err
-			}
-			prevTxnID = txnID
-			isNewBranch = false
-
-			localMutableState.GetExecutionInfo().ExecutionStats.HistorySize += int64(len(historyBlob.rawHistory.Data))
-			if r.shardContext.GetConfig().ExternalPayloadsEnabled(nsName) {
-				externalPayloadSize, externalPayloadCount, err := workflow.CalculateExternalPayloadSize(
-					events,
-					metrics.NoopMetricsHandler, // don't record metrics since those are not new uploads
-				)
-				if err != nil {
-					return err
-				}
-				localMutableState.AddExternalPayloadSize(externalPayloadSize)
-				localMutableState.AddExternalPayloadCount(externalPayloadCount)
 			}
 		}
 		return nil
 	}
-	// Fill the gap between local last event and request's first event
-	if len(historyEvents) > 0 && historyEvents[0][0].EventId > startEventID+1 {
-		err := fetchFromRemoteAndAppend(localLastItem.EventId, localLastItem.Version, historyEvents[0][0].EventId, historyEvents[0][0].Version)
-		if err != nil {
+
+	// Fill the gap between local history and the request's first event.
+	if len(historyEvents) > 0 && historyEvents[0][0].GetEventId() > startEventID+1 {
+		firstEvent := historyEvents[0][0]
+		if err := fetchFromRemoteAndAppend(startEventID, startEventVersion, firstEvent.GetEventId(), firstEvent.GetVersion()); err != nil {
 			return newBranchToken, err
 		}
-		startEventID = historyEvents[0][0].EventId - 1
+		startEventID = firstEvent.GetEventId() - 1
 		startEventVersion, err = versionhistory.GetVersionHistoryEventVersion(sourceVersionHistory, startEventID)
 		if err != nil {
 			return newBranchToken, err
 		}
 	}
 
-	// Add events from the request.
-	var closingBatch []*historypb.HistoryEvent
 	for i, events := range historyEvents {
-		if events[0].EventId <= startEventID {
+		firstEventID := events[0].GetEventId()
+		if firstEventID <= startEventID {
 			continue
 		}
-		for _, event := range events {
-			err := eventsConsecutiveCheck(event.EventId, event.Version)
-			if err != nil {
-				return newBranchToken, err
-			}
-			localMutableState.AddReapplyCandidateEvent(event)
-			r.addEventToCache(localMutableState.GetWorkflowKey(), event)
-		}
-		if r.shouldRateLimitHistoryAppend(ctx, nsName) {
-			if err := r.persistenceRateLimiter.Wait(ctx, quotaRequest); err != nil {
-				return newBranchToken, err
-			}
+		if err := appendBatch(firstEventID, eventBlobs[i], events, i == len(historyEvents)-1); err != nil {
+			return newBranchToken, err
 		}
 		lastEvent := events[len(events)-1]
-		if deferClosingBatch &&
-			i == len(historyEvents)-1 && lastEvent.GetEventId() == endEventID &&
-			lastEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId() == continueAsNewRunID {
-			// The update transaction will append this batch and account for its history size.
-			closingBatch = events
-			startEventID = endEventID
-			break
-		}
-		txnID, err := r.shardContext.GenerateTaskID()
-		if err != nil {
-			return newBranchToken, err
-		}
-		_, err = r.shardContext.AppendRawHistoryEvents(ctx, &persistence.AppendRawHistoryNodesRequest{
-			IsNewBranch:       isNewBranch,
-			BranchToken:       versionHistoryToAppend.BranchToken,
-			History:           eventBlobs[i],
-			PrevTransactionID: prevTxnID,
-			TransactionID:     txnID,
-			NodeID:            events[0].EventId,
-			Info: persistence.BuildHistoryGarbageCleanupInfo(
-				namespaceID.String(),
-				workflowID,
-				runID,
-			),
-		})
-		if err != nil {
-			return newBranchToken, err
-		}
-		prevTxnID = txnID
-		isNewBranch = false
 		startEventID = lastEvent.GetEventId()
 		startEventVersion = lastEvent.GetVersion()
-		localMutableState.GetExecutionInfo().ExecutionStats.HistorySize += int64(len(eventBlobs[i].Data))
-		if r.shardContext.GetConfig().ExternalPayloadsEnabled(localMutableState.GetNamespaceEntry().Name().String()) {
-			externalPayloadSize, externalPayloadCount, err := workflow.CalculateExternalPayloadSize(
-				events,
-				metrics.NoopMetricsHandler, // don't record metrics since those are not new uploads
-			)
-			if err != nil {
-				return newBranchToken, err
-			}
-			localMutableState.AddExternalPayloadSize(externalPayloadSize)
-			localMutableState.AddExternalPayloadCount(externalPayloadCount)
-		}
 	}
-	// add more events if there is any
+	// Fetch any history beyond the batches supplied in the request.
 	if startEventID < endEventID {
-		err = fetchFromRemoteAndAppend(startEventID, startEventVersion, endEventID+1, endEventVersion)
-		if err != nil {
+		if err := fetchFromRemoteAndAppend(startEventID, startEventVersion, endEventID+1, endEventVersion); err != nil {
 			return newBranchToken, err
 		}
 	}

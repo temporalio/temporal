@@ -1487,17 +1487,27 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 		}
 	}
 
-	var passiveStates [2][2]*persistencespb.WorkflowMutableState
+	testCases := []struct {
+		name    string
+		enabled bool
+		fetched bool
+	}{
+		{name: "standalone append", fetched: true},
+		{name: "batched from artifact", enabled: true},
+		{name: "batched from backfill", enabled: true, fetched: true},
+	}
+	passiveStates := make([][2]*persistencespb.WorkflowMutableState, len(testCases))
 	baseVars := testvars.New(s.T())
-	for i, mode := range []string{"batched", "standalone append"} {
-		s.Run(mode, func() {
+	for i, testCase := range testCases {
+		s.Run(testCase.name, func() {
 			t := s.T()
 			ctx := testcore.NewContext(t.Context())
 			// Keep workflow type and serialized identifier lengths equal across both cases.
 			tv := baseVars.WithWorkflowIDNumber(i + 1).WithTaskQueueNumber(i + 1)
 			active, passive := s.clusters[0], s.clusters[1]
-			batched := i == 0
+			t.Cleanup(passive.OverrideDynamicConfig(t, dynamicconfig.EnableReplicationContinueAsNewHistoryBatching, testCase.enabled))
 			observed := make(chan continuedAsNewTransaction, 1)
+			artifactHasHistory := make(chan bool, 1)
 			t.Cleanup(passive.InjectHook(t, testhooks.NewHook[testhooks.HistoryPassiveReplicationTestHook](
 				testhooks.HistoryPassiveReplicationTest, &continueAsNewTransactionObserver{
 					workflowID: tv.WorkflowID(), committed: observed,
@@ -1507,11 +1517,15 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 				testhooks.HistoryReplicationTaskConversionInterceptor,
 				func(task tasks.Task, convert func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error) {
 					result, err := convert()
-					if !batched && task.GetWorkflowID() == tv.WorkflowID() {
-						artifact := result.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
-						if artifact.GetNewRunInfo() != nil {
+					artifact := result.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
+					if task.GetWorkflowID() == tv.WorkflowID() && artifact.GetNewRunInfo() != nil {
+						if testCase.fetched {
 							// Make the passive fetch the closing batch using the normal history RPC.
 							artifact.EventBatches = nil
+						}
+						select {
+						case artifactHasHistory <- len(artifact.GetEventBatches()) > 0:
+						default:
 						}
 					}
 					return result, err
@@ -1555,9 +1569,10 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 			})
 			require.NoError(t, err)
 			transaction := await.Rcv(t, observed)
+			require.Equal(t, !testCase.fetched, await.Rcv(t, artifactHasHistory))
 			require.Equal(t, 1, transaction.newBatches)
 			expectedOldBatches := 0
-			if batched {
+			if testCase.enabled {
 				expectedOldBatches = 1
 			}
 			require.Equal(t, expectedOldBatches, transaction.oldBatches)
@@ -1592,7 +1607,7 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 				txnIDs := passiveHistory.TransactionIDs
 				require.NotEmpty(t, txnIDs)
 				require.Equal(t, txnIDs[len(txnIDs)-1], passiveMS.GetExecutionInfo().GetLastFirstEventTxnId())
-				if j == 0 && batched {
+				if j == 0 && testCase.enabled {
 					require.GreaterOrEqual(t, len(txnIDs), 2)
 					require.Equal(t, txnIDs[len(txnIDs)-2], transaction.oldPrevTxnID)
 					require.Equal(t, txnIDs[len(txnIDs)-1], transaction.oldTxnID)
@@ -1607,22 +1622,24 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 	// The two workflow chains have different generated identifiers and timestamps.
 	// The active/passive comparison above verifies close time and byte accounting
 	// for each run against its own source.
-	for run := range passiveStates[0] {
-		protorequire.DeepEqual(s.T(), passiveStates[0][run], passiveStates[1][run],
-			protocmp.IgnoreMessages(&timestamppb.Timestamp{}),
-			protocmp.IgnoreFields(&persistencespb.WorkflowExecutionInfo{},
-				"workflow_id", "task_queue", "root_workflow_id", "root_run_id",
-				"first_execution_run_id", "original_execution_run_id", "successor_run_id", "new_execution_run_id",
-				"last_first_event_txn_id", "last_running_clock", "task_generation_shard_clock_timestamp",
-				"close_transfer_task_id", "close_visibility_task_id",
-			),
-			protocmp.IgnoreFields(&persistencespb.WorkflowExecutionState{},
-				"run_id", "first_execution_run_id", "create_request_id", "request_ids",
-			),
-			protocmp.IgnoreFields(&persistencespb.ExecutionStats{}, "history_size", "storage_usage"),
-			protocmp.IgnoreFields(&historyspb.VersionHistory{}, "branch_token"),
-			protocmp.IgnoreFields(&workflowpb.ResetPointInfo{}, "run_id"),
-		)
+	for _, batchedStates := range passiveStates[1:] {
+		for run, state := range batchedStates {
+			protorequire.DeepEqual(s.T(), passiveStates[0][run], state,
+				protocmp.IgnoreMessages(&timestamppb.Timestamp{}),
+				protocmp.IgnoreFields(&persistencespb.WorkflowExecutionInfo{},
+					"workflow_id", "task_queue", "root_workflow_id", "root_run_id",
+					"first_execution_run_id", "original_execution_run_id", "successor_run_id", "new_execution_run_id",
+					"last_first_event_txn_id", "last_running_clock", "task_generation_shard_clock_timestamp",
+					"close_transfer_task_id", "close_visibility_task_id",
+				),
+				protocmp.IgnoreFields(&persistencespb.WorkflowExecutionState{},
+					"run_id", "first_execution_run_id", "create_request_id", "request_ids",
+				),
+				protocmp.IgnoreFields(&persistencespb.ExecutionStats{}, "history_size", "storage_usage"),
+				protocmp.IgnoreFields(&historyspb.VersionHistory{}, "branch_token"),
+				protocmp.IgnoreFields(&workflowpb.ResetPointInfo{}, "run_id"),
+			)
+		}
 	}
 }
 
