@@ -95,7 +95,8 @@ type (
 		initCtx            context.Context
 		initCancel         func()
 
-		cancelFairnessSub func()
+		cancelFairnessSub          func()
+		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
@@ -147,8 +148,10 @@ func newTaskQueuePartitionManager(
 	)
 	fcManager := newFCManager(
 		partition,
+		userDataManager,
 		rateLimitManager,
 		e.fcReadiness,
+		func() bool { return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String()) },
 	)
 
 	factories := e.taskHookFactories
@@ -277,6 +280,11 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
 	pm.rateLimitManager.Start()
+	if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		_, pm.cancelConcurrencyLimitsSub = pm.engine.config.EnableTaskQueueConcurrencyLimitsSub(pm.ns.Name().String(), func(bool) {
+			pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+		})
+	}
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -297,6 +305,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
 	}
 	pm.scaleManager.Stop()
 
@@ -440,6 +451,14 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 	}
 }
 
+// sendLimiterHintsTrailer passes flow control hints for a forwarded task back to the partition
+// that forwarded it. Call only after TrySyncMatch returns, when nothing else is using task.fcTx.
+func (pm *taskQueuePartitionManagerImpl) sendLimiterHintsTrailer(ctx context.Context, task *internalTask) {
+	if err := setLimiterHintsTrailer(ctx, task.fcTx.Hints()); err != nil {
+		pm.throttledLogger.Debug("error setting limiter hints trailer", tag.Error(err))
+	}
+}
+
 func (pm *taskQueuePartitionManagerImpl) GetRateLimitManager() *rateLimitManager {
 	return pm.rateLimitManager
 }
@@ -535,6 +554,11 @@ reredirectTask:
 	if isActive {
 		outcome, forwardedForSyncMatch, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
 		syncMatched = outcome == syncMatchSuccess
+
+		if params.forwardInfo != nil {
+			pm.sendLimiterHintsTrailer(ctx, syncMatchTask)
+		}
+
 		if syncMatched && !pm.shouldBacklogSyncMatchTaskOnError(err) {
 			// Only fire hooks and record the add for non-forwarded tasks. Forwarded tasks already
 			// had both done on the child partition that originally received the task.

@@ -43,6 +43,8 @@ const (
 	syncMatchNoPoller
 	// A poller was available but rate limiting blocked the match.
 	syncMatchRateLimited
+	// A poller was available but all tasks were blocked by concurrency limits.
+	syncMatchConcurrencyLimited
 )
 
 type taskForwarderType int32
