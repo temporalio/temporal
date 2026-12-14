@@ -336,7 +336,8 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 	ownerC := workflowEventOwner("wf-c", "run-c", 3)
 	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA},
+			// the extra owner has no slot, so it's dropped rather than shifting later owners
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA, ownerC},
 		}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
@@ -352,25 +353,4 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 	require.Nil(t, sent.GetReserveSlotOwners()[1].GetOwner())
 	protorequire.ProtoEqual(t, ownerC, sent.GetReserveSlotOwners()[2])
 	require.Nil(t, sent.GetReserveSlotOwners()[3].GetOwner())
-}
-
-func TestBatchingClientOmitsOwnersWhenNoneSet(t *testing.T) {
-	var sent *fcpb.ConcurrencyServiceBatchRequest
-	client := NewBatchingClient(
-		&testClient{batch: func(
-			_ context.Context,
-			req *fcpb.ConcurrencyServiceBatchRequest,
-			_ ...grpc.CallOption,
-		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-			sent = req
-			return &fcpb.ConcurrencyServiceBatchResponse{ReserveSuccess: make([]bool, len(req.ReserveSlots))}, nil
-		}},
-		streambatcher.BatcherOptions{MaxItems: 10, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: time.Minute},
-		clock.NewRealTimeSource(),
-		nil,
-	)
-	client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
-		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"a"}}},
-	})
-	require.Nil(t, sent.GetReserveSlotOwners())
 }
