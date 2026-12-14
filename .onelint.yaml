@@ -1,12 +1,16 @@
-version: 0.32.0
+version: 0.34.0
+
+golangci-lint-version: 2.14.0
+
+allowed-programs: [actionlint]
 
 sources:
-  canon: github.com/temporalio/canon@v1.8.0
+  canon: github.com/temporalio/canon@v1.9.0#h1:9W3J/vr/QjMADmIvmgBEjFu6eUUAvoj24yBxtBOcL0c=
   failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
 extends:
-  - canon/standard-go
+  - canon/default-go
 
 exclude:
   - "/api*"
@@ -20,7 +24,7 @@ formatters:
   canon/shfmt: false
   golangci-lint:
     # Keep the existing gci and goimports formatting rules.
-    gofumpt: false # onelint:override canon/standard-go
+    gofumpt: false # onelint:override
     goimports: true
 
 linters:
@@ -33,17 +37,17 @@ linters:
   golangci-lint:
     checks:
       # Temporal does not use the canon style checks.
-      canon/style: false # onelint:override canon/standard-go
+      canon/style: false # onelint:override
       depguard:
         settings:
           rules:
             onelint:
               deny:
                 # Keep Temporal's diagnostic for the disallowed UUID package.
-                - pkg: github.com/pborman/uuid # onelint:override canon/standard-go
+                - pkg: github.com/pborman/uuid # onelint:override
                   desc: "Importing github.com/pborman/uuid is disallowed; use github.com/google/uuid instead"
       # These checks are outside Temporal's enabled golangci-lint set.
-      durationcheck: false # onelint:override canon/standard-go
+      durationcheck: false # onelint:override
       errortype/analyzer:
         analyzers:
           errortype:
@@ -56,7 +60,7 @@ linters:
         plugin: true
       forbidigo:
         # Temporal forbids assert.AnError along with the other assert usages.
-        exclude: # onelint:replace canon/standard-go
+        exclude: # onelint:replace
           - path: "*.go"
             text: "time.Sleep"
           - path: "!*_test.go"
@@ -108,8 +112,8 @@ linters:
         settings:
           forbid:
             # The Temporal pattern also matches calls with a printed argument list.
-            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)$' # onelint:override canon/standard-go
-              remove: true
+            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)$' # onelint:remove
+              msg: use await.Require or s.Await from go.temporal.io/testx instead of testify's Eventually helpers
             - pattern: time.Sleep
               msg: "Please use await.Require / s.Await unless there's no better option"
             - pattern: "^panic$"
@@ -127,14 +131,14 @@ linters:
             - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)(\(|$)'
               msg: "Use await.Require / s.Await for assertion conditions, or await.RequireTrue / s.AwaitTrue for bool predicates, instead of testify Eventually helpers"
             # Point to both assertion packages used by Temporal tests.
-            - pattern: 'assert\.\w+' # onelint:override canon/standard-go
+            - pattern: 'assert\.\w+' # onelint:override
               msg: "Use require.X / protorequire.X instead of assert.X / protoassert.X — assert doesn't stop the test on failure."
             - pattern: 'temporalproto\.DeepEqual'
               msg: "temporalproto.DeepEqual treats any two values of the same plain struct type as equal. Use protorequire.DeepEqual (or protodiff.Equal) instead."
             - pattern: '\bActiveInCluster\b'
               msg: "ActiveInCluster is not businessID-aware. For any decision tied to a workflow / businessID, use ns.ActiveClusterName(routingKey) instead. For genuine namespace-level checks (no workflow context), suppress with //nolint:forbidigo // <justification>."
       # Temporal has no gocheckcompilerdirectives check.
-      gocheckcompilerdirectives: false # onelint:override canon/standard-go
+      gocheckcompilerdirectives: false # onelint:override
       importas:
         settings:
           # Enforce the aliases below.
@@ -151,9 +155,9 @@ linters:
             - pkg: go.temporal.io/server/api/(\w+)/v1
               alias: ${1}spb
       # Temporal has no ineffassign check.
-      ineffassign: false # onelint:override canon/standard-go
+      ineffassign: false # onelint:override
       # Temporal has no nilerr check.
-      nilerr: false # onelint:override canon/standard-go
+      nilerr: false # onelint:override
       parallelsuitelint/golangci:
         analyzers:
           parallelsuitelint:
@@ -203,9 +207,9 @@ linters:
           - path: /tests/**/*.go
             text: "ST1003: should not use underscores in Go names; (func|method) "
       # Temporal has no unused check.
-      unused: false # onelint:override canon/standard-go
+      unused: false # onelint:override
       # The standalone workflowcheck target checks the system workflow packages.
-      workflowcheck/analyzer: false # onelint:override canon/standard-go
+      workflowcheck/analyzer: false # onelint:override
     new-only: true
   onelint/gofix:
     settings:
@@ -215,16 +219,17 @@ linters:
   # go mod tidy remains a separate target.
   onelint/gomodtidy: false
 
-languages:
-  go:
-    build-tags: [disable_grpc_modules, test_dep]
-    modules:
-      common/testx: true
-      common/testx/failpointlint: true
-      common/testx/parallelsuitelint: true
-      tests/mixedbrain: false
-
 targets:
+  default:
+    languages:
+      go:
+        build-tags: [disable_grpc_modules, test_dep]
+        modules:
+          common/testx: true
+          common/testx/failpointlint: true
+          common/testx/parallelsuitelint: true
+          tests/mixedbrain: false
   untagged:
-    go:
-      build-tags: []
+    languages:
+      go:
+        build-tags: []
