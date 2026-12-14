@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -63,6 +64,11 @@ type (
 
 	visibilityPageToken struct {
 		SearchAfter []any
+		// RunIDTiebreaker is the RunId of the last row for the default sorter, whose
+		// SearchAfter holds only CloseTime and StartTime. Servers from before RunId was added
+		// to the default sorter reject a default-sorter SearchAfter of any other length, and
+		// they ignore this field, so they can still resume from these tokens.
+		RunIDTiebreaker any `json:",omitempty"`
 		// QueryTime is the reference time used to resolve NOW() in the query. It is set on the
 		// first page so that all pages of the same query use the same time.
 		QueryTime *time.Time
@@ -113,8 +119,8 @@ var (
 	defaultSorter = newSorter(defaultSorterFields)
 
 	// Page tokens issued before RunId was added to the default sorter have only
-	// CloseTime and StartTime values. They are still accepted so that pagination
-	// in progress during an upgrade does not fail.
+	// CloseTime and StartTime values and no RunIDTiebreaker. They are still accepted so
+	// that pagination in progress during an upgrade does not fail.
 	legacyDefaultSorterFields = defaultSorterFields[:2]
 
 	legacyDefaultSorter = newSorter(legacyDefaultSorterFields)
@@ -402,7 +408,7 @@ func (s *VisibilityStore) ListWorkflowExecutions(
 		)
 	}
 
-	return s.GetListWorkflowExecutionsResponse(searchResult, request.PageSize, nil, p.QueryTime)
+	return s.GetListWorkflowExecutionsResponse(searchResult, request.PageSize, nil, p.QueryTime, p.Sorter)
 }
 
 func (s *VisibilityStore) ListChasmExecutions(
@@ -447,7 +453,7 @@ func (s *VisibilityStore) ListChasmExecutions(
 		)
 	}
 
-	return s.GetListWorkflowExecutionsResponse(searchResult, int(request.PageSize), chasmMapper, p.QueryTime)
+	return s.GetListWorkflowExecutionsResponse(searchResult, int(request.PageSize), chasmMapper, p.QueryTime, p.Sorter)
 }
 
 func (s *VisibilityStore) CountChasmExecutions(
@@ -701,13 +707,19 @@ func (s *VisibilityStore) processPageToken(
 	if len(pageToken.SearchAfter) == 0 {
 		return nil
 	}
+	searchAfter := pageToken.SearchAfter
 	usesDefaultSorter := isDefaultSorter(params.Sorter)
-	legacyToken := usesDefaultSorter && len(pageToken.SearchAfter) == len(legacyDefaultSorterFields)
-	if !legacyToken && len(pageToken.SearchAfter) != len(params.Sorter) {
+	if usesDefaultSorter && pageToken.RunIDTiebreaker != nil {
+		searchAfter = append(slices.Clone(searchAfter), pageToken.RunIDTiebreaker)
+	}
+	// A token without RunIDTiebreaker may come from a server that predates RunId in the
+	// default sorter.
+	legacyToken := usesDefaultSorter && len(searchAfter) == len(legacyDefaultSorterFields)
+	if !legacyToken && len(searchAfter) != len(params.Sorter) {
 		return serviceerror.NewInvalidArgumentf(
 			"invalid page token for given sort fields: expected %d fields, got %d",
 			len(params.Sorter),
-			len(pageToken.SearchAfter),
+			len(searchAfter),
 		)
 	}
 	if !s.enableManualPagination(namespaceName.String()) || !usesDefaultSorter {
@@ -715,7 +727,7 @@ func (s *VisibilityStore) processPageToken(
 			// search_after needs one value per sort field.
 			params.Sorter = legacyDefaultSorter
 		}
-		params.SearchAfter = pageToken.SearchAfter
+		params.SearchAfter = searchAfter
 		return nil
 	}
 	sorterFields := defaultSorterFields
@@ -744,7 +756,7 @@ func (s *VisibilityStore) processPageToken(
 	}
 
 	// Build a pagination search query for default sorter.
-	shouldQueries, err := buildPaginationQuery(sorterFields, pageToken.SearchAfter, saTypeMap)
+	shouldQueries, err := buildPaginationQuery(sorterFields, searchAfter, saTypeMap)
 	if err != nil {
 		return err
 	}
@@ -870,6 +882,7 @@ func (s *VisibilityStore) GetListWorkflowExecutionsResponse(
 	pageSize int,
 	chasmMapper *chasm.VisibilitySearchAttributesMapper,
 	queryTime time.Time,
+	sorter []elastic.Sorter,
 ) (*store.InternalListExecutionsResponse, error) {
 	if searchResult.Hits == nil || len(searchResult.Hits.Hits) == 0 {
 		return &store.InternalListExecutionsResponse{}, nil
@@ -894,10 +907,23 @@ func (s *VisibilityStore) GetListWorkflowExecutionsResponse(
 	}
 
 	if len(searchResult.Hits.Hits) == pageSize { // this means the response might not the last page
-		response.NextPageToken, err = s.serializePageToken(&visibilityPageToken{
+		token := &visibilityPageToken{
 			SearchAfter: lastHitSort,
 			QueryTime:   &queryTime,
-		})
+		}
+		if isDefaultSorter(sorter) {
+			if len(lastHitSort) != len(defaultSorterFields) {
+				return nil, serviceerror.NewInternalf(
+					"unexpected sort values: expected %d fields, got %d",
+					len(defaultSorterFields),
+					len(lastHitSort),
+				)
+			}
+			n := len(legacyDefaultSorterFields)
+			token.SearchAfter = lastHitSort[:n]
+			token.RunIDTiebreaker = lastHitSort[n]
+		}
+		response.NextPageToken, err = s.serializePageToken(token)
 		if err != nil {
 			return nil, err
 		}
@@ -1614,7 +1640,7 @@ func (s *VisibilityStore) AdminListExecutions(
 		)
 	}
 
-	return s.GetListWorkflowExecutionsResponse(searchResult, int(request.GetPageSize()), nil, p.QueryTime)
+	return s.GetListWorkflowExecutionsResponse(searchResult, int(request.GetPageSize()), nil, p.QueryTime, p.Sorter)
 }
 
 // AdminCountExecutions implements [store.AdminVisibilityStore].

@@ -1,6 +1,7 @@
 package elasticsearch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -551,7 +552,7 @@ func (s *ESVisibilitySuite) TestGetListWorkflowExecutionsResponse() {
 			TotalHits: &elastic.TotalHits{},
 		}}
 	queryTime := time.Date(2026, 3, 31, 17, 0, 0, 0, time.UTC)
-	resp, err := s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime)
+	resp, err := s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime, nil)
 	s.NoError(err)
 	s.Equal(0, len(resp.NextPageToken))
 	s.Equal(0, len(resp.Executions))
@@ -574,7 +575,7 @@ func (s *ESVisibilitySuite) TestGetListWorkflowExecutionsResponse() {
 	}
 	searchResult.Hits.Hits = []*elastic.SearchHit{searchHit}
 	searchResult.Hits.TotalHits.Value = 1
-	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime)
+	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime, nil)
 	s.NoError(err)
 	serializedToken, _ := s.visibilityStore.serializePageToken(&visibilityPageToken{
 		SearchAfter: []any{1547596872371234567, "e481009e-14b3-45ae-91af-dce6e2a88365"},
@@ -584,7 +585,7 @@ func (s *ESVisibilitySuite) TestGetListWorkflowExecutionsResponse() {
 	s.Equal(1, len(resp.Executions))
 
 	// test page size > number of results
-	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 2, nil, queryTime)
+	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 2, nil, queryTime, nil)
 	s.NoError(err)
 	s.Empty(resp.NextPageToken)
 	s.Equal(1, len(resp.Executions))
@@ -595,7 +596,7 @@ func (s *ESVisibilitySuite) TestGetListWorkflowExecutionsResponse() {
 		searchResult.Hits.Hits = append(searchResult.Hits.Hits, searchHit)
 	}
 	numOfHits := len(searchResult.Hits.Hits)
-	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, numOfHits, nil, queryTime)
+	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, numOfHits, nil, queryTime, nil)
 	s.NoError(err)
 	s.Equal(numOfHits, len(resp.Executions))
 	nextPageToken, err := s.visibilityStore.deserializePageToken(resp.NextPageToken)
@@ -606,10 +607,23 @@ func (s *ESVisibilitySuite) TestGetListWorkflowExecutionsResponse() {
 	s.Equal("e481009e-14b3-45ae-91af-dce6e2a88365", nextPageToken.SearchAfter[1])
 	s.Equal(&queryTime, nextPageToken.QueryTime)
 	// test page size > number of results
-	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, numOfHits+1, nil, queryTime)
+	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, numOfHits+1, nil, queryTime, nil)
 	s.NoError(err)
 	s.Empty(resp.NextPageToken)
 	s.Equal(numOfHits, len(resp.Executions))
+
+	// test that the default sorter keeps the RunId out of SearchAfter
+	runID := "e481009e-14b3-45ae-91af-dce6e2a88365"
+	searchResult.Hits.Hits = []*elastic.SearchHit{{
+		Source: source,
+		Sort:   []any{json.Number("1547596872371234567"), json.Number("1547596872371234000"), runID},
+	}}
+	resp, err = s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime, defaultSorter)
+	s.NoError(err)
+	nextPageToken, err = s.visibilityStore.deserializePageToken(resp.NextPageToken)
+	s.NoError(err)
+	s.Equal([]any{json.Number("1547596872371234567"), json.Number("1547596872371234000")}, nextPageToken.SearchAfter)
+	s.Equal(runID, nextPageToken.RunIDTiebreaker)
 }
 
 func (s *ESVisibilitySuite) TestDeserializePageToken() {
@@ -1524,9 +1538,15 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			SearchAfter: []any{
 				json.Number(fmt.Sprintf("%d", closeTime.UnixNano())),
 				json.Number(fmt.Sprintf("%d", startTime.UnixNano())),
-				runID,
 			},
+			RunIDTiebreaker: runID,
 		}
+	}
+	// The search_after a defaultSorterPageToken resumes from.
+	defaultSearchAfter := []any{
+		json.Number(fmt.Sprintf("%d", closeTime.UnixNano())),
+		json.Number(fmt.Sprintf("%d", startTime.UnixNano())),
+		runID,
 	}
 	// A page token issued before RunId was added to the default sorter.
 	legacyPageToken := func() *visibilityPageToken {
@@ -1609,7 +1629,7 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			sorter:           defaultSorter,
 			query:            baseQuery(),
 			pageToken:        defaultSorterPageToken(),
-			resSearchAfter:   defaultSorterPageToken().SearchAfter,
+			resSearchAfter:   defaultSearchAfter,
 			resQuery:         baseQuery(),
 			resError:         nil,
 		},
@@ -1685,7 +1705,7 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			sorter:           defaultSorter,
 			query:            nil,
 			pageToken:        defaultSorterPageToken(),
-			resSearchAfter:   defaultSorterPageToken().SearchAfter,
+			resSearchAfter:   defaultSearchAfter,
 			resQuery:         nil,
 			resError:         nil,
 		},
@@ -1713,7 +1733,7 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			sorter:           defaultSorter,
 			query:            orQuery(),
 			pageToken:        defaultSorterPageToken(),
-			resSearchAfter:   defaultSorterPageToken().SearchAfter,
+			resSearchAfter:   defaultSearchAfter,
 			resQuery:         orQuery(),
 			resError:         nil,
 		},
@@ -1761,6 +1781,104 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 			}
 			s.Equal(resSorter, params.Sorter)
 			s.Equal(tc.resError, err)
+		})
+	}
+}
+
+// TestPageTokenMixedVersions pages through a List with the default sorter, alternating between
+// servers from before RunId was added to the default sorter and current servers, as happens
+// during a rollout or after a revert. Neither may reject the other's page token.
+func (s *ESVisibilitySuite) TestPageTokenMixedVersions() {
+	// oldPageToken and oldResumeFromPageToken copy the page token and the default-sorter
+	// checks of a server from before RunId was added to the default sorter.
+	type oldPageToken struct {
+		SearchAfter []any
+		QueryTime   *time.Time
+	}
+	oldResumeFromPageToken := func(data []byte) error {
+		var token *oldPageToken
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(&token); err != nil {
+			return err
+		}
+		if len(token.SearchAfter) != len(legacyDefaultSorterFields) {
+			return serviceerror.NewInvalidArgumentf(
+				"invalid page token for given sort fields: expected %d fields, got %d",
+				len(legacyDefaultSorterFields),
+				len(token.SearchAfter),
+			)
+		}
+		_, err := buildPaginationQuery(legacyDefaultSorterFields, token.SearchAfter, searchattribute.TestEsNameTypeMap())
+		return err
+	}
+
+	queryTime := time.Now().UTC()
+	closeTime := queryTime.Add(-1 * time.Minute)
+	startTime := closeTime.Add(-1 * time.Minute)
+	runID := "e481009e-14b3-45ae-91af-dce6e2a88365"
+	source := json.RawMessage(`{"ExecutionStatus": "Completed",
+		"NamespaceId": "bfd5c907-f899-4baf-a7b2-2ab85e623ebd",
+		"RunId": "e481009e-14b3-45ae-91af-dce6e2a88365",
+		"WorkflowId": "wid",
+		"WorkflowType": "wtype"}`)
+	newPage := func() []byte {
+		searchResult := &elastic.SearchResult{Hits: &elastic.SearchHits{
+			TotalHits: &elastic.TotalHits{Value: 1},
+			Hits: []*elastic.SearchHit{{
+				Source: source,
+				Sort: []any{
+					json.Number(fmt.Sprintf("%d", closeTime.UnixNano())),
+					json.Number(fmt.Sprintf("%d", startTime.UnixNano())),
+					runID,
+				},
+			}},
+		}}
+		resp, err := s.visibilityStore.GetListWorkflowExecutionsResponse(searchResult, 1, nil, queryTime, defaultSorter)
+		s.NoError(err)
+		s.NotEmpty(resp.NextPageToken)
+		return resp.NextPageToken
+	}
+	oldPage := func() []byte {
+		data, err := json.Marshal(&oldPageToken{
+			SearchAfter: []any{closeTime.UnixNano(), startTime.UnixNano()},
+			QueryTime:   &queryTime,
+		})
+		s.NoError(err)
+		return data
+	}
+
+	for _, manualPagination := range []bool{true, false} {
+		s.Run(fmt.Sprintf("manual pagination %t", manualPagination), func() {
+			s.visibilityStore.enableManualPagination = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(manualPagination)
+			newResumeFromPageToken := func(data []byte) *client.SearchParameters {
+				token, err := s.visibilityStore.deserializePageToken(data)
+				s.NoError(err)
+				params := &client.SearchParameters{Query: newBoolQuery(), Sorter: defaultSorter}
+				s.NoError(s.visibilityStore.processPageToken(params, token, testNamespace))
+				return params
+			}
+
+			// A token from a current server resumes on an old server.
+			s.NoError(oldResumeFromPageToken(newPage()))
+
+			// A token from an old server resumes on a current server with the old sort.
+			params := newResumeFromPageToken(oldPage())
+			if manualPagination {
+				s.Len(params.Query.(*boolQuery).shouldClauses, len(legacyDefaultSorterFields))
+			} else {
+				s.Equal(legacyDefaultSorter, params.Sorter)
+				s.Len(params.SearchAfter, len(legacyDefaultSorterFields))
+			}
+
+			// A token from a current server resumes on a current server with RunId.
+			params = newResumeFromPageToken(newPage())
+			if manualPagination {
+				s.Len(params.Query.(*boolQuery).shouldClauses, len(defaultSorterFields))
+			} else {
+				s.Equal(defaultSorter, params.Sorter)
+				s.Equal(runID, params.SearchAfter[len(params.SearchAfter)-1])
+			}
 		})
 	}
 }
