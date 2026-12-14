@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	schedulepb "go.temporal.io/api/schedule/v1"
+	"go.temporal.io/server/chasm/lib/scheduler/spec"
 	"go.temporal.io/server/common/dynamicconfig"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"pgregory.net/rapid"
@@ -277,9 +278,9 @@ func (s *calendarSuite) TestMakeMatcher() {
 		s.NoError(err)
 		var m func(int) bool
 		if max < 63 {
-			m = makeBitMatcher(ranges)
+			m = spec.NewBitMatcher(ranges)
 		} else {
-			m = makeYearMatcher(ranges)
+			m = spec.NewYearMatcher(ranges)
 		}
 		for _, e := range expected {
 			if e >= 0 {
@@ -453,9 +454,9 @@ func TestMatchersEquivalentForValidRanges(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			want, m := prePRMakeBitMatcher(tc.ranges), makeBitMatcher(tc.ranges)
+			want, m := prePRMakeBitMatcher(tc.ranges), spec.NewBitMatcher(tc.ranges)
 			if tc.isYearly {
-				want, m = prePRMakeYearMatcher(tc.ranges), makeYearMatcher(tc.ranges)
+				want, m = prePRMakeYearMatcher(tc.ranges), spec.NewYearMatcher(tc.ranges)
 			}
 			for v := tc.lo; v <= tc.hi; v++ {
 				require.Equal(t, want(v), m(v), "value %d", v)
@@ -494,10 +495,10 @@ func TestMatchersBoundedForInvalidRanges(t *testing.T) {
 			ranges := []*schedulepb.Range{tc.r}
 			var matchers []func([]*schedulepb.Range) func(int) bool
 			if tc.only != yearOnly {
-				matchers = append(matchers, makeBitMatcher)
+				matchers = append(matchers, spec.NewBitMatcher)
 			}
 			if tc.only != bitOnly {
-				matchers = append(matchers, makeYearMatcher)
+				matchers = append(matchers, spec.NewYearMatcher)
 			}
 			for _, mk := range matchers {
 				var m func(int) bool
@@ -565,7 +566,7 @@ func TestExcludeYearStillApplies(t *testing.T) {
 func TestYearMatcherDropsInt16Wraparound(t *testing.T) {
 	ranges := []*schedulepb.Range{{Start: math.MaxUint16 + 1 + 2030}}
 	require.True(t, prePRMakeYearMatcher(ranges)(2030))
-	require.False(t, makeYearMatcher(ranges)(2030))
+	require.False(t, spec.NewYearMatcher(ranges)(2030))
 }
 
 func allocDuring(f func()) uint64 {
@@ -651,7 +652,7 @@ func TestPropertyBitMatcherMatchesOracle(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		ranges := genInvalidRanges().Draw(t, "ranges")
 		var m func(int) bool
-		runBounded(t, func() { m = makeBitMatcher(ranges) })
+		runBounded(t, func() { m = spec.NewBitMatcher(ranges) })
 		for v := -2; v <= 66; v++ {
 			want := v >= 0 && v <= 63 && oracleInRanges(ranges, int64(v), true)
 			require.Equal(t, want, m(v), "value %d", v)
@@ -663,7 +664,7 @@ func TestPropertyYearMatcherMatchesOracle(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		ranges := genInvalidRanges().Draw(t, "ranges")
 		var m func(int) bool
-		runBounded(t, func() { m = makeYearMatcher(ranges) })
+		runBounded(t, func() { m = spec.NewYearMatcher(ranges) })
 
 		probes := rapid.SliceOfN(genInt32(), 0, 20).Draw(t, "probes")
 		for v := int32(minCalendarYear - 10); v <= maxCalendarYear+10; v++ {
@@ -707,7 +708,7 @@ func TestPropertyMatchersEquivalentToPrePR(t *testing.T) {
 		}
 		rapid.Check(t, func(t *rapid.T) {
 			ranges := genRanges(0, 0, 200, 200, 70).Draw(t, "ranges")
-			check(t, prePRMakeBitMatcher(ranges), makeBitMatcher(ranges), probes)
+			check(t, prePRMakeBitMatcher(ranges), spec.NewBitMatcher(ranges), probes)
 		})
 	})
 	t.Run("year", func(t *testing.T) {
@@ -723,9 +724,31 @@ func TestPropertyMatchersEquivalentToPrePR(t *testing.T) {
 					probes = append(probes, v)
 				}
 			}
-			check(t, prePRMakeYearMatcher(ranges), makeYearMatcher(ranges), probes)
+			check(t, prePRMakeYearMatcher(ranges), spec.NewYearMatcher(ranges), probes)
 		})
 	})
+}
+
+func TestCalendarStepBounds(t *testing.T) {
+	t.Parallel()
+	ranges, err := makeRange("*/2147483647", "Second", "", 0, 59, parseModeInt)
+	require.NoError(t, err)
+	require.Len(t, ranges, 1)
+	require.EqualValues(t, math.MaxInt32, ranges[0].GetStep())
+
+	// Narrowing these steps to int32 would produce a negative number,
+	// the default step (zero), or a different positive step, respectively.
+	for _, step := range []string{"2147483648", "4294967296", "4294967298"} {
+		field := "*/" + step
+		for _, input := range []*schedulepb.ScheduleSpec{
+			{CronString: []string{field + " * * * *"}},
+			{Calendar: []*schedulepb.CalendarSpec{{Second: field}}},
+			{ExcludeCalendar: []*schedulepb.CalendarSpec{{Second: field}}}, //nolint:staticcheck // Legacy input.
+		} {
+			_, _, err := canonicalizeSpec(input)
+			require.Error(t, err, "accepted %v", input)
+		}
+	}
 }
 
 var invalidNumStrings = []string{
@@ -786,7 +809,7 @@ func genCalendarSpec() *rapid.Generator[*schedulepb.CalendarSpec] {
 
 // An exclude string must never produce a range the include path would reject.
 func TestPropertyExcludeCalendarStringPassesIncludeValidation(t *testing.T) {
-	t.Skip("pre-existing: makeRange truncates the parsed step to int32")
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		cal := genCalendarSpec().Draw(t, "cal")
 		// Deprecated but still accepted from clients.
@@ -794,13 +817,13 @@ func TestPropertyExcludeCalendarStringPassesIncludeValidation(t *testing.T) {
 		if err != nil {
 			return
 		}
-		require.NoError(t, ValidateStructuredCalendar(spec.ExcludeStructuredCalendar[0]), "parsed %v", spec.ExcludeStructuredCalendar[0])
+		require.NoError(t, ValidateStructuredCalendar(spec.GetExcludeStructuredCalendar()[0]), "parsed %v", spec.GetExcludeStructuredCalendar()[0])
 	})
 }
 
 // A step the parser accepts must be stored as that step, not truncated to int32.
 func TestPropertyCalendarStringStepFidelity(t *testing.T) {
-	t.Skip("pre-existing: makeRange truncates the parsed step to int32")
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		lo := rapid.IntRange(0, 59).Draw(t, "lo")
 		hi := rapid.IntRange(lo, 59).Draw(t, "hi")
@@ -813,11 +836,13 @@ func TestPropertyCalendarStringStepFidelity(t *testing.T) {
 		s := strconv.Itoa(lo) + "-" + strconv.Itoa(hi) + "/" + strconv.FormatInt(step, 10)
 
 		ranges, err := makeRange(s, "Second", "0", 0, 59, parseModeInt)
-		if err != nil {
+		if step > math.MaxInt32 {
+			require.Error(t, err, "accepted %q", s)
 			return
 		}
+		require.NoError(t, err, "rejected %q", s)
 		require.Len(t, ranges, 1)
-		got := int64(ranges[0].Step)
+		got := int64(ranges[0].GetStep())
 		if got == 0 {
 			got = 1
 		}

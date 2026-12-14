@@ -1,6 +1,7 @@
 package scheduler_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func TestSentinelHandler_DescribeSchedule(t *testing.T) {
 
 func TestSentinelHandler_ListScheduleMatchingTimes(t *testing.T) {
 	runSentinelHandlerTestCase(t, func(sentinel *scheduler.Scheduler, ctx chasm.MutableContext, specBuilder *legacyscheduler.SpecBuilder) error {
-		_, err := sentinel.ListMatchingTimes(ctx, &schedulerpb.ListScheduleMatchingTimesRequest{
+		_, err := sentinel.ListMatchingTimes(t.Context(), &schedulerpb.ListScheduleMatchingTimesRequest{
 			NamespaceId: namespaceID,
 			FrontendRequest: &workflowservice.ListScheduleMatchingTimesRequest{
 				Namespace:  namespace,
@@ -268,4 +269,27 @@ func TestHandler_UpdateSchedule_DedupsRequestID(t *testing.T) {
 	require.NoError(t, update("update-1"))
 
 	require.ErrorIs(t, update("update-2"), scheduler.ErrConflictTokenMismatch)
+}
+
+func TestListMatchingTimesCanceled(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t)
+	ctx := chasm.NewMutableContext(t.Context(), env.Node)
+	sched, err := scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, defaultSchedule(), nil)
+	require.NoError(t, err)
+	req := &schedulerpb.ListScheduleMatchingTimesRequest{
+		FrontendRequest: &workflowservice.ListScheduleMatchingTimesRequest{
+			StartTime: &timestamppb.Timestamp{},
+			EndTime:   &timestamppb.Timestamp{Seconds: 86400},
+		},
+	}
+	for _, budget := range []int{-1, 1} {
+		builder := newLegacySpecBuilder(0, 0).WithSearchBudget(func() int { return budget })
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := sched.ListMatchingTimes(canceled, req, builder)
+		require.ErrorIs(t, err, context.Canceled)
+		_, err = sched.ListMatchingTimes(t.Context(), req, builder)
+		require.NoError(t, err)
+	}
 }

@@ -389,3 +389,49 @@ func TestProcessTimeRange_ComputeLimitWarning(t *testing.T) {
 	recorded := capture.Snapshot()[metrics.ScheduleComputeLimitWarning.Name()]
 	require.Len(t, recorded, 2, "expected the warn counter to fire on both the active and paused paths")
 }
+
+func TestBackfillResumesAfterSlicedLookup(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(6500 * time.Millisecond)
+	run := func(cursor time.Time, budget int, manual bool, limit int) *scheduler.ProcessedTimeRange {
+		t.Helper()
+		env := newTestEnv(t)
+		ctx := chasm.NewMutableContext(context.Background(), env.Node)
+		schedule := defaultSchedule()
+		schedule.Spec = &schedulepb.ScheduleSpec{
+			CronString: []string{"@every 1s"},
+			Jitter:     durationpb.New(400 * time.Millisecond),
+		}
+		sched, err := scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, schedule, nil)
+		require.NoError(t, err)
+		sched.Info.UpdateTime = timestamppb.New(start)
+		builder := newLegacySpecBuilder(0, 0).WithSearchBudget(func() int { return budget })
+		processor := scheduler.NewSpecProcessor(
+			&scheduler.Config{
+				Tweakables: func(string) scheduler.Tweakables { return scheduler.DefaultTweakables },
+			},
+			metrics.NoopMetricsHandler, log.NewTestLogger(), builder,
+		)
+		result, err := processor.ProcessTimeRange(
+			sched, cursor, end, enumspb.SCHEDULE_OVERLAP_POLICY_UNSPECIFIED,
+			sched.WorkflowID(), "backfill", manual, &limit,
+		)
+		require.NoError(t, err)
+		return result
+	}
+
+	full := run(start, -1, true, 10)
+	require.Len(t, full.BufferedStarts, 6)
+	first := run(start, 1, true, 10)
+	require.Equal(t, full.BufferedStarts[:1], first.BufferedStarts)
+	require.Equal(t, first.LastActionTime, first.NextWakeupTime)
+	rest := run(first.LastActionTime, -1, true, 10)
+	require.Equal(t, full.BufferedStarts[1:], rest.BufferedStarts)
+	require.Equal(t, full.NextWakeupTime, rest.NextWakeupTime)
+
+	live := run(start, 1, false, 2)
+	require.Len(t, live.BufferedStarts, 2)
+	require.EqualValues(t, 4, live.DroppedCount)
+	require.Equal(t, full.NextWakeupTime, live.NextWakeupTime)
+}

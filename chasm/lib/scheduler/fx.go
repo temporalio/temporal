@@ -21,7 +21,8 @@ var Module = fx.Module(
 		return legacyscheduler.NewSpecBuilder(
 			dynamicconfig.SchedulerSpecWarnIterations.Get(dc),
 			dynamicconfig.SchedulerSpecMaxIterations.Get(dc),
-		)
+		).
+			WithSearchBudget(dynamicconfig.SchedulerSpecSearchBudget.Get(dc))
 	}),
 	fx.Provide(NewSpecProcessor),
 	fx.Provide(func(impl *SpecProcessorImpl) SpecProcessor { return impl }),

@@ -39,7 +39,8 @@ func (s *specSuite) SetupTest() {
 
 func (s *specSuite) checkSequenceRaw(spec *schedulepb.ScheduleSpec, start time.Time, seq ...time.Time) {
 	s.T().Helper()
-	cs, err := s.specBuilder.NewCompiledSpec(spec)
+	// rawNextTime reads the legacy calculator's compiled calendars.
+	cs, err := s.specBuilder.compile(spec, false)
 	s.NoError(err)
 	for _, exp := range seq {
 		next := cs.rawNextTime(start)

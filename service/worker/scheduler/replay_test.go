@@ -78,7 +78,7 @@ func TestReplays(t *testing.T) {
 // decisions (next times, cache-completed) live in SideEffect / MutableSideEffect markers, so
 // replay returns the recorded values rather than recomputing them against the new limits.
 // Each history is replayed twice: once with the "original" (effectively disabled) bound, then
-// again with a much lower bound simulating an operator lowering SchedulerSpecMaxIterations.
+// again with the optimized calculator enabled and a lower SchedulerSpecMaxIterations.
 //
 // testdata/replay_compute_limit_exceeded.json.gz is the fixture that makes this meaningful (not
 // a no-op): it is a V1 schedule whose spec actually tripped the hard limit while it was set to
@@ -109,11 +109,12 @@ func TestReplaysWithDynamicConfigChange(t *testing.T) {
 
 	// replayWith registers a scheduler workflow whose SpecBuilder reports the given hard bound,
 	// then replays a fresh copy of the history against it.
-	replayWith := func(maxIterations int, filename string) error {
+	replayWith := func(maxIterations, budget int, filename string) error {
 		b := scheduler.NewSpecBuilder(
 			func() int { return scheduler.DefaultWarnIterations },
 			func() int { return maxIterations },
-		)
+		).
+			WithSearchBudget(func() int { return budget })
 		replayer := worker.NewWorkflowReplayer()
 		replayer.RegisterWorkflowWithOptions(
 			scheduler.SchedulerWorkflowWithSpecBuilder(b),
@@ -126,12 +127,12 @@ func TestReplaysWithDynamicConfigChange(t *testing.T) {
 		logger.Info("Replaying", "file", filename)
 
 		// Original config: hard limit effectively disabled.
-		require.NoError(t, replayWith(math.MaxInt, filename),
+		require.NoError(t, replayWith(math.MaxInt, -1, filename),
 			"replay with original config should succeed: %s", filename)
 
 		// Simulated dynamic-config change: a much lower hard limit. Replay must still be
 		// deterministic because the recorded next times come from SideEffect markers.
-		require.NoError(t, replayWith(1000, filename),
+		require.NoError(t, replayWith(1000, 1, filename),
 			"replay after a dynamic-config change should still be deterministic: %s", filename)
 	}
 }

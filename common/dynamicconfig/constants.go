@@ -4084,7 +4084,16 @@ close to or more than the workflow task timeout)`,
 		2*7*24*60*60,
 		`SchedulerSpecMaxIterations is the hard bound on how many excluded candidate times the
 scheduler evaluates while searching for a schedule's next action time before giving up with an
-error and stopping the schedule.`,
+error and stopping the schedule. A nonpositive value disables this limit for both calculators.`,
+	)
+	SchedulerSpecSearchBudget = NewGlobalIntSetting(
+		"scheduler.specSearchBudget",
+		0,
+		`Controls the next-time calculator. Zero uses the optimized calculator without yielding.
+A positive value sets the number of evaluator checkpoints between CPU yields and lets
+CHASM backfills commit after an expensive match. A negative value selects the legacy calculator.
+V1 records the calculator selection in workflow history. CHASM samples it when acquiring
+a compiled spec. SchedulerSpecMaxIterations still applies across the entire lookup.`,
 	)
 	SchedulerSpecWarnIterations = NewGlobalIntSetting(
 		"scheduler.specWarnIterations",
