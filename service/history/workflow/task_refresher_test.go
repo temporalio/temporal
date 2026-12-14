@@ -133,6 +133,32 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksPreservesChasmProjection() 
 	s.Equal(int32(TimerTaskStatusCreated), chasmInfo.GetTimerTaskStatus())
 }
 
+func (s *taskRefresherSuite) TestRefreshActivityTasksPreservesActivityOwners() {
+	ms := historyi.NewMockMutableState(s.controller)
+	chasmInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123}
+	legacyInfo := &persistencespb.ActivityInfo{ScheduledEventId: 456}
+	owner := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}).AnyTimes()
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: chasmInfo, 456: legacyInfo}).AnyTimes()
+	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
+	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil).AnyTimes()
+	ms.EXPECT().GetActivityScheduledEvent(gomock.Any(), int64(456)).Return(&historypb.HistoryEvent{
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{}},
+	}, nil)
+	tree := historyi.NewMockChasmTree(s.controller)
+	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
+	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(&chasmactivity.Activity{}, nil)
+	ms.EXPECT().UpdateActivityTaskStatusWithTimerHeartbeat(int64(456), gomock.Any(), gomock.Any()).Return(nil)
+	s.mockTaskGenerator.EXPECT().GenerateActivityTasks(int64(456)).Return(nil)
+
+	s.True(owner.HasActivity(123), "the CHASM activity must have a CHASM owner before refresh")
+	s.False(owner.HasActivity(456), "the mutable-state activity must not have a CHASM owner before refresh")
+	s.NoError(s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition))
+	s.True(owner.HasActivity(123), "task refresh must preserve the CHASM activity owner")
+	s.False(owner.HasActivity(456), "task refresh must preserve the mutable-state activity owner")
+}
+
 func (s *taskRefresherSuite) TestRefreshActivityTasksPropagatesOwnerLookupError() {
 	ms := historyi.NewMockMutableState(s.controller)
 	lookupErr := errors.New("owner lookup failed")
