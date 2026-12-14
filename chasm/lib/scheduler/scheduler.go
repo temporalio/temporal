@@ -387,20 +387,13 @@ func (s *Scheduler) IsExecutionSkippable(ctx chasm.Context) bool {
 		return false
 	}
 
-	// Pending Invoker work.
-	invoker := s.Invoker.Get(ctx)
-	if len(invoker.GetCancelWorkflows()) > 0 || len(invoker.GetTerminateWorkflows()) > 0 {
+	if s.Invoker.Get(ctx).hasOutstandingWork() {
 		return false
-	}
-	for _, start := range invoker.GetBufferedStarts() {
-		if start.GetCompleted() == nil {
-			return false
-		}
 	}
 
 	// Generator readiness.
-	lastProcessedTime := s.Generator.Get(ctx).GetLastProcessedTime()
-	return lastProcessedTime != nil && !lastProcessedTime.AsTime().Before(s.Info.GetUpdateTime().AsTime())
+	generator := s.Generator.Get(ctx)
+	return generator.GetLastProcessedTime() != nil && !generator.taskWatermark().Before(s.Info.GetUpdateTime().AsTime())
 }
 
 func (s *Scheduler) ContextMetadata(_ chasm.Context) map[string]string {
@@ -752,7 +745,8 @@ func (s *Scheduler) Describe(
 		// Populated asynchronously by the GeneratorTask; may be nil before it first runs.
 		// Compute here without storing back, since Describe must stay read-only.
 		var err error
-		if futureActionTimes, err = generator.computeFutureActionTimes(ctx, specBuilder); err != nil {
+		after := util.MaxTime(ctx.Now(generator), s.Info.GetUpdateTime().AsTime(), generator.GetLastProcessedTime().AsTime())
+		if futureActionTimes, err = generator.computeFutureActionTimes(ctx, specBuilder, after); err != nil {
 			ctx.Logger().Warn("failed to compute future action times for DescribeSchedule", tag.Error(err))
 		}
 	}

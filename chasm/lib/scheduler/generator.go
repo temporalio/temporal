@@ -44,6 +44,12 @@ func newGeneratorWithState(ctx chasm.MutableContext, state *schedulerpb.Generato
 	return generator
 }
 
+// taskWatermark includes action progress for schedules written before the
+// generator tracked task executions separately.
+func (g *Generator) taskWatermark() time.Time {
+	return util.MaxTime(g.GetLastProcessedTime().AsTime(), g.GetLastProcessedTaskTime().AsTime())
+}
+
 // Generate immediately kicks off a new GeneratorTask. Used after updating the
 // schedule specification.
 func (g *Generator) Generate(ctx chasm.MutableContext) {
@@ -69,7 +75,7 @@ func (g *Generator) UpdateFutureActionTimes(
 	ctx chasm.MutableContext,
 	specBuilder *scheduler.SpecBuilder,
 ) {
-	futureTimes, err := g.computeFutureActionTimes(ctx, specBuilder)
+	futureTimes, err := g.computeFutureActionTimes(ctx, specBuilder, g.GetLastProcessedTime().AsTime())
 	if err != nil {
 		g.getOrCreateEventLog(ctx).LogEvent(ctx,
 			fmt.Sprintf("failed to update future action times: %v", err.Error()))
@@ -84,6 +90,7 @@ func (g *Generator) UpdateFutureActionTimes(
 func (g *Generator) computeFutureActionTimes(
 	ctx chasm.Context,
 	specBuilder *scheduler.SpecBuilder,
+	after time.Time,
 ) ([]*timestamppb.Timestamp, error) {
 	sched := g.Scheduler.Get(ctx)
 	spec, err := sched.getCompiledSpec(specBuilder)
@@ -97,18 +104,14 @@ func (g *Generator) computeFutureActionTimes(
 	}
 
 	futureTimes := make([]*timestamppb.Timestamp, 0, count)
-	// Start from max(now, updateTime, lastProcessedTime) to ensure we skip times
-	// before the last update and times already processed (or skipped) by the
-	// generator's high water mark.
-	t := util.MaxTime(ctx.Now(g), sched.Info.GetUpdateTime().AsTime(), g.GetLastProcessedTime().AsTime())
 	for len(futureTimes) < count {
-		res, err := spec.GetNextTime(sched.jitterSeed(), t)
+		res, err := spec.GetNextTime(sched.jitterSeed(), after)
 		if err != nil || res.Next.IsZero() {
 			// Over-excluded spec (limit) or end of schedule: return a partial list.
 			break
 		}
-		t = res.Next
-		futureTimes = append(futureTimes, timestamppb.New(t))
+		after = res.Next
+		futureTimes = append(futureTimes, timestamppb.New(after))
 	}
 
 	return futureTimes, nil

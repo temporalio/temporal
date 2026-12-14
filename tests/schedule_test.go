@@ -757,6 +757,73 @@ func (s *ScheduleCHASMSuite) TestTimeSkippingFeatureDisabledWhileWorkflowRuns() 
 	}, await.Timeout(awaitTimeout))
 }
 
+func (s *ScheduleCHASMSuite) TestUpdateDuringJitterRefreshesForecastAndStartsWorkflow() {
+	t := s.T()
+	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
+	ctx := chasmContextFactory(testcontext.For(t))
+	tv := testvars.New(t)
+	sid, wid, wt := testcore.RandomizeStr("jitter-update"), tv.WorkflowID(), tv.WorkflowType().Name
+	var runs atomic.Int32
+	env.registerCountingWorkflow(wt, &runs)
+	sched := &schedulepb.Schedule{
+		Spec:   intervalSpec(noOpInterval),
+		Action: env.startWorkflowAction(wid, wt),
+	}
+	sched.Spec.StartTime = timestamppb.New(time.Now().Add(24 * time.Hour))
+	env.createSchedule(ctx, t, sid, sched)
+	describe := &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace().String(), ScheduleId: sid}
+	initial, err := env.FrontendClient().DescribeSchedule(ctx, describe)
+	require.NoError(t, err)
+	require.NotEmpty(t, initial.Info.FutureActionTimes)
+
+	// Pick a nominal second with enough jitter to observe the post-update forecast.
+	// The old spec starts tomorrow, so its cached forecast cannot pass the assertion.
+	nominal := time.Now().UTC().Truncate(time.Second).Add(time.Second)
+	builder := scheduler.NewSpecBuilder(func() int { return 0 }, func() int { return 0 })
+	var pending scheduler.GetNextTimeResult
+	for range 60 {
+		sched.Spec = intervalSpec(time.Minute)
+		sched.Spec.Interval[0].Phase = durationpb.New(time.Duration(nominal.Unix()%60) * time.Second)
+		sched.Spec.Jitter = durationpb.New(20 * time.Second)
+		compiled, err := builder.NewCompiledSpec(sched.Spec)
+		require.NoError(t, err)
+		pending, err = compiled.GetNextTime(env.NamespaceID().String()+"-"+sid, nominal.Add(-time.Second))
+		require.NoError(t, err)
+		if pending.Next.Sub(nominal) >= 10*time.Second {
+			break
+		}
+		nominal = nominal.Add(time.Second)
+	}
+	require.Equal(t, nominal, pending.Nominal)
+	require.GreaterOrEqual(t, pending.Next.Sub(nominal), 10*time.Second)
+	await.RequireTrue(t, func() bool { return time.Now().After(nominal) }, await.Timeout(awaitTimeout))
+	_, err = env.FrontendClient().UpdateSchedule(ctx, &workflowservice.UpdateScheduleRequest{
+		Namespace: env.Namespace().String(), ScheduleId: sid, Schedule: sched, RequestId: tv.RequestID(),
+	})
+	require.NoError(t, err)
+
+	await.Require(ctx, t, func(t *await.T) {
+		resp, err := env.FrontendClient().DescribeSchedule(t.Context(), describe)
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Info.FutureActionTimes)
+		require.Equal(t, pending.Next, resp.Info.FutureActionTimes[0].AsTime())
+		require.True(t, time.Now().Before(pending.Next))
+	}, await.Timeout(awaitTimeout))
+
+	expectedID := wid + "-" + nominal.Format(time.RFC3339)
+	await.Require(ctx, t, func(t *await.T) {
+		resp, err := env.FrontendClient().DescribeSchedule(t.Context(), describe)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.Info.ActionCount)
+		require.Len(t, resp.Info.RecentActions, 1)
+		action := resp.Info.RecentActions[0]
+		require.Equal(t, expectedID, action.StartWorkflowResult.GetWorkflowId())
+		require.Equal(t, pending.Next, action.ScheduleTime.AsTime())
+	}, await.Timeout(awaitTimeout))
+	require.NoError(t, env.SdkClient().GetWorkflow(ctx, expectedID, "").Get(ctx, nil))
+	require.EqualValues(t, 1, runs.Load())
+}
+
 func (s *ScheduleCHASMSuite) TestDescribeCatchupWindowAfterCreateAndUpdate() {
 	t := s.T()
 	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
