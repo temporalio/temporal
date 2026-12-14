@@ -64,7 +64,9 @@ import (
 	servertemporal "go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -814,13 +816,31 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 				require.Len(t, standby.GetPendingActivities(), 1)
 				require.False(t, standby.GetPendingActivities()[0].GetHandedOff(), "a request to standby must not advance the activity")
 			}
+			standbyTaskRecorder := s.clusters[1].GetHistoryTaskRecorder()
+			require.NotNil(t, standbyTaskRecorder)
+			priorTransfers := len(standbyTaskRecorder.GetAllRecordedTasks()[tasks.CategoryTransfer])
 			s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
+			if tc.handedOff {
+				_, err = s.clusters[1].AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
+					NamespaceId: namespaceID, Execution: describe.GetExecution(), ArchetypeId: chasm.WorkflowArchetypeID,
+				})
+				require.NoError(t, err)
+				for _, record := range standbyTaskRecorder.GetAllRecordedTasks()[tasks.CategoryTransfer][priorTransfers:] {
+					if record.WorkflowID != tv.WorkflowID() || record.RunID != started.GetRunId() {
+						continue
+					}
+					if task, ok := record.Task.(*tasks.ChasmTask); ok {
+						require.NotEqual(t, chasm.GenerateTypeID(chasm.FullyQualifiedName("activity", "dispatch")), task.Info.GetTypeId(), "failover and task refresh must not redispatch a handed-off activity")
+					}
+				}
+			}
 			newActiveState, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, persistedRequest)
 			require.NoError(t, err)
 			require.Equal(t, activeTimers, timerSchedules(t, newActiveState.State.ChasmNodes), "failover must preserve logical timer deadlines")
 			after, err := s.clusters[1].FrontendClient().DescribeWorkflowExecution(ctx, describe)
 			require.NoError(t, err)
 			require.Len(t, after.GetPendingActivities(), 1)
+			require.Equal(t, before.GetPendingActivities()[0].GetHandedOff(), after.GetPendingActivities()[0].GetHandedOff(), "failover must preserve the handoff state")
 			protorequire.ProtoEqual(t, before.GetPendingActivities()[0].GetActivityOptions().GetHandoffOptions(), after.GetPendingActivities()[0].GetActivityOptions().GetHandoffOptions())
 			protorequire.ProtoEqual(t, before.GetPendingActivities()[0].GetHandoffTime(), after.GetPendingActivities()[0].GetHandoffTime())
 			protorequire.ProtoEqual(t, before.GetPendingActivities()[0].GetHeartbeatDetails(), after.GetPendingActivities()[0].GetHeartbeatDetails())
@@ -967,6 +987,98 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestScheduledActivityDispatchA
 	require.NotEmpty(t, token.GetComponentRef())
 	_, err = s.clusters[1].FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
 	require.NoError(t, err)
+}
+
+func (s *WorkflowActivityHandoffReplicationSuite) TestInvalidatedDispatchBeforeFailover() {
+	t := s.T()
+	ctx := testcontext.For(t, testcontext.WithTimeout(90*time.Second))
+	for _, cluster := range s.clusters {
+		cluster.OverrideDynamicConfig(t, dynamicconfig.WorkflowPauseEnabled, true)
+	}
+	ns := s.createGlobalNamespace()
+	tv := testvars.New(t)
+	client := s.clusters[0].FrontendClient()
+	namespaceInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
+	started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+				StartToCloseTimeout: durationpb.New(time.Hour), ScheduleToCloseTimeout: durationpb.New(2 * time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	captured := make(chan *historyservice.RecordActivityTaskStartedRequest, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var intercepted atomic.Bool
+	removeFault := s.clusters[0].Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+		grpcfaults.Scope{NamespaceID: namespace.ID(namespaceInfo.GetNamespaceInfo().GetId())},
+		func(ctx context.Context, _ string, req any) *grpcfaults.Outcome {
+			start, ok := req.(*historyservice.RecordActivityTaskStartedRequest)
+			if !ok || start.GetWorkflowExecution().GetWorkflowId() != tv.WorkflowID() || !intercepted.CompareAndSwap(false, true) {
+				return nil
+			}
+			captured <- common.CloneProto(start)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+	defer removeFault()
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		_, _ = client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: tv.TaskQueue()})
+	}()
+	stale := await.Rcv(t, captured)
+	_, err = client.PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseWorkflowExecution(ctx, &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	persistedRequest := &persistence.GetWorkflowExecutionRequest{
+		ShardID:     common.WorkflowIDToHistoryShard(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID(), s.numHistoryShards),
+		NamespaceID: namespaceInfo.GetNamespaceInfo().GetId(), WorkflowID: tv.WorkflowID(), RunID: started.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+	}
+	active, err := s.clusters[0].ExecutionManager().GetWorkflowExecution(ctx, persistedRequest)
+	require.NoError(t, err)
+	var activityPath string
+	for encoded := range active.State.ChasmNodes {
+		path, err := chasm.DefaultPathEncoder.Decode(encoded)
+		require.NoError(t, err)
+		if len(path) > 1 && path[0] == "Activities" {
+			activityPath = encoded
+		}
+	}
+	require.NotEmpty(t, activityPath)
+	await.Require(ctx, t, func(t *await.T) {
+		standby, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(t.Context(), persistedRequest)
+		require.NoError(t, err)
+		protorequire.ProtoEqual(t, active.State.ChasmNodes[activityPath], standby.State.ChasmNodes[activityPath])
+	}, 15*time.Second, 100*time.Millisecond)
+	s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
+	_, err = s.clusters[1].HistoryClient().RecordActivityTaskStarted(ctx, stale)
+	require.ErrorContains(t, err, "activity attempt stamp mismatch")
+	cancelPoll()
+	releaseOnce.Do(func() { close(release) })
+	<-pollDone
 }
 
 func (s *WorkflowActivityHandoffReplicationSuite) TestMixedOwnerFailover() {
@@ -1313,6 +1425,180 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 			_, err = s.clusters[1].FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
 				Namespace: ns, TaskToken: retryTask.GetTaskToken(),
 			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyBeforeFailover() {
+	for _, tc := range []struct {
+		name         string
+		afterHandoff bool
+	}{
+		{name: "handoff retry"},
+		{name: "activity retry", afterHandoff: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := testcontext.For(t, testcontext.WithTimeout(145*time.Second))
+			ns := s.createGlobalNamespace()
+			tv := testvars.New(t)
+			client := s.clusters[0].FrontendClient()
+			workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
+			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+			})
+			require.NoError(t, err)
+			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: ns, TaskQueue: workflowQueue, Identity: tv.WorkerIdentity(),
+			})
+			require.NoError(t, err)
+			longRetry := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumInterval: durationpb.New(time.Hour), MaximumAttempts: 3}
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: ns, TaskToken: workflowTask.GetTaskToken(), Identity: tv.WorkerIdentity(),
+				Commands: []*commandpb.Command{{
+					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+							ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+							StartToCloseTimeout: durationpb.New(3 * time.Hour), RetryPolicy: longRetry,
+							HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: common.CloneProto(longRetry)},
+						},
+					},
+				}},
+			})
+			require.NoError(t, err)
+			task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, task.GetTaskToken())
+			if tc.afterHandoff {
+				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
+				require.NoError(t, err)
+			}
+			_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+				Namespace: ns, TaskToken: task.GetTaskToken(),
+				Failure: &failurepb.Failure{Message: "retry before failover", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+					ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
+				}},
+			})
+			require.NoError(t, err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+			describe := &workflowservice.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution}
+			original, err := client.DescribeWorkflowExecution(ctx, describe)
+			require.NoError(t, err)
+			require.Len(t, original.GetPendingActivities(), 1)
+			require.Equal(t, time.Hour, original.GetPendingActivities()[0].GetCurrentRetryInterval().AsDuration())
+			require.NotNil(t, original.GetPendingActivities()[0].GetNextAttemptScheduleTime())
+			fastRetry := &commonpb.RetryPolicy{InitialInterval: durationpb.New(45 * time.Second), MaximumInterval: durationpb.New(45 * time.Second), MaximumAttempts: 3}
+			updated := &activitypb.ActivityOptions{RetryPolicy: fastRetry}
+			mask := "retry_policy"
+			if !tc.afterHandoff {
+				updated = &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: fastRetry}}
+				mask = "handoff_options"
+			}
+			updateResponse, err := client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
+				Namespace: ns, Execution: execution, Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: tv.ActivityID()},
+				ActivityOptions: updated, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{mask}},
+			})
+			require.NoError(t, err)
+			policy := func(options *activitypb.ActivityOptions) *commonpb.RetryPolicy {
+				if tc.afterHandoff {
+					return options.GetRetryPolicy()
+				}
+				return options.GetHandoffOptions().GetRetryPolicy()
+			}
+			expectedPolicy := policy(updateResponse.GetActivityOptions())
+			require.Equal(t, 45*time.Second, expectedPolicy.GetInitialInterval().AsDuration())
+			before, err := client.DescribeWorkflowExecution(ctx, describe)
+			require.NoError(t, err)
+			require.Len(t, before.GetPendingActivities(), 1)
+			pending := before.GetPendingActivities()[0]
+			require.Equal(t, 45*time.Second, pending.GetCurrentRetryInterval().AsDuration())
+			require.NotNil(t, pending.GetNextAttemptScheduleTime())
+			require.True(t, pending.GetNextAttemptScheduleTime().AsTime().Before(original.GetPendingActivities()[0].GetNextAttemptScheduleTime().AsTime()))
+			await.Require(ctx, t, func(t *await.T) {
+				standbyCtx := metadata.AppendToOutgoingContext(t.Context(), interceptor.DCRedirectionContextHeaderName, "false")
+				replicated, err := s.clusters[1].FrontendClient().DescribeWorkflowExecution(standbyCtx, describe)
+				require.NoError(t, err)
+				require.Len(t, replicated.GetPendingActivities(), 1)
+				protorequire.ProtoEqual(t, expectedPolicy, policy(replicated.GetPendingActivities()[0].GetActivityOptions()))
+				protorequire.ProtoEqual(t, pending.GetCurrentRetryInterval(), replicated.GetPendingActivities()[0].GetCurrentRetryInterval())
+				protorequire.ProtoEqual(t, pending.GetNextAttemptScheduleTime(), replicated.GetPendingActivities()[0].GetNextAttemptScheduleTime())
+			}, 15*time.Second, 100*time.Millisecond)
+			s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
+			client = s.clusters[1].FrontendClient()
+			after, err := client.DescribeWorkflowExecution(ctx, describe)
+			require.NoError(t, err)
+			require.Len(t, after.GetPendingActivities(), 1)
+			protorequire.ProtoEqual(t, expectedPolicy, policy(after.GetPendingActivities()[0].GetActivityOptions()))
+			protorequire.ProtoEqual(t, pending.GetCurrentRetryInterval(), after.GetPendingActivities()[0].GetCurrentRetryInterval())
+			protorequire.ProtoEqual(t, pending.GetNextAttemptScheduleTime(), after.GetPendingActivities()[0].GetNextAttemptScheduleTime())
+			_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
+			require.ErrorAs(t, err, new(*serviceerror.NotFound))
+			if !tc.afterHandoff {
+				// The clusters and test share a host clock. Stop one second before the deadline.
+				earlyDeadline := pending.GetNextAttemptScheduleTime().AsTime().Add(-time.Second)
+				require.True(t, time.Now().Before(earlyDeadline))
+				earlyCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				type pollResult struct {
+					task *workflowservice.PollActivityTaskQueueResponse
+					err  error
+				}
+				results := make(chan pollResult, 1)
+				poll := func() {
+					go func() {
+						task, err := client.PollActivityTaskQueue(earlyCtx, &workflowservice.PollActivityTaskQueueRequest{
+							Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+						})
+						results <- pollResult{task: task, err: err}
+					}()
+				}
+				poll()
+				timer := time.NewTimer(time.Until(earlyDeadline))
+				defer timer.Stop()
+			pollEarly:
+				for {
+					select {
+					case result := <-results:
+						require.NoError(t, result.err)
+						require.Empty(t, result.task.GetTaskToken(), "handoff retry was dispatched before its revised deadline")
+						poll()
+					case <-timer.C:
+						cancel()
+						result := await.Rcv(t, results)
+						if result.err != nil {
+							require.True(t, common.IsContextCanceledErr(result.err) || status.Code(result.err) == codes.Canceled, "poll failed: %v", result.err)
+						}
+						require.Empty(t, result.task.GetTaskToken(), "handoff retry was dispatched before its revised deadline")
+						break pollEarly
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+				}
+			}
+			retryTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, retryTask.GetTaskToken())
+			if tc.afterHandoff {
+				require.NotNil(t, retryTask.GetStartedTime())
+				require.False(t, retryTask.GetStartedTime().AsTime().Before(pending.GetNextAttemptScheduleTime().AsTime()))
+			}
+			retryToken, err := tasktoken.NewSerializer().Deserialize(retryTask.GetTaskToken())
+			require.NoError(t, err)
+			require.NotEmpty(t, retryToken.GetComponentRef())
+			if tc.afterHandoff {
+				require.EqualValues(t, 2, retryTask.GetAttempt())
+				require.EqualValues(t, 1, retryTask.GetHandoffAttempt())
+			} else {
+				require.EqualValues(t, 1, retryTask.GetAttempt())
+				require.EqualValues(t, 2, retryTask.GetHandoffAttempt())
+			}
+			_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: retryTask.GetTaskToken()})
 			require.NoError(t, err)
 		})
 	}

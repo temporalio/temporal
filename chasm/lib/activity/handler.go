@@ -691,7 +691,7 @@ func (h *handler) RespondActivityTaskHandoff(
 
 	namespaceName := ns.Name().String()
 	if token.GetWorkflowId() != "" {
-		if !h.config.WorkflowActivityHandoffEnabled(namespaceName) {
+		if len(token.GetComponentRef()) == 0 && !h.config.WorkflowActivityHandoffEnabled(namespaceName) {
 			return nil, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
 		}
 	} else if !h.config.Enabled(namespaceName) || !h.config.StandaloneHandoffEnabled(namespaceName) {

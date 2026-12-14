@@ -1217,6 +1217,27 @@ func (s *activityParityTestSuite) TestTerminalRetryState() {
 // Handoff lifecycle tests use raw task RPCs so they do not depend on SDK handoff support.
 // Typed raw workflow commands let WFA cases run before SDK scheduling support is available.
 func (s *activityParityTestSuite) TestHandoff() {
+	s.Run("WorkflowActivityWithHandoffDisabled", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		options := &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(time.Hour)}
+		a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, []model.Event{model.Poll})
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+		require.NoError(t, a.rpc(t, model.Handoff))
+		first := a.handoffInfo(t)
+		require.True(t, first.handedOff)
+		require.NotNil(t, first.handoffTime)
+		_, err := env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+			ActivityId: a.activityID, ActivityOptions: &activitypb.ActivityOptions{},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove-after-handoff",
+		})
+		require.NoError(t, err)
+		require.Nil(t, a.handoffInfo(t).options)
+		require.NoError(t, a.rpc(t, model.Handoff))
+		protorequire.ProtoEqual(t, first.handoffTime, a.handoffInfo(t).handoffTime)
+		require.NoError(t, a.rpc(t, model.Complete))
+	})
 	// Presence changes preserve the current task token and phase. Original options remain restorable.
 	s.Run("LiveOptions", func(s *activityParityTestSuite) {
 		s.Run("SharedLifecycle", func(s *activityParityTestSuite) {
