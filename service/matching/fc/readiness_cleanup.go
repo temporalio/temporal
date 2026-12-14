@@ -25,58 +25,68 @@ func (r *Readiness) cleanupLoop(ctx context.Context) error {
 	return nil
 }
 
+// cleanupStats accumulates counts across readiness shards during a cleanup pass.
+type cleanupStats struct {
+	created, dropped                                                   uint64
+	gcCandidates                                                       int
+	concurrencyLimiters, localLimiters, waitingLimiters, waitingQueues int
+}
+
+// collectStats adds this shard's counts to stats and resets its created and dropped counters.
+// Cache sizes are only added if withSizes is true.
+func (rs *readinessShard) collectStats(stats *cleanupStats, withSizes bool) {
+	rs.lock.Lock()
+	defer rs.lock.Unlock()
+	stats.created += rs.created
+	rs.created = 0
+	stats.dropped += rs.dropped
+	rs.dropped = 0
+	stats.gcCandidates += rs.gcList.len
+	if withSizes {
+		stats.concurrencyLimiters += len(rs.concurrencyLimiters)
+		stats.localLimiters += len(rs.localLimiters)
+		stats.waitingLimiters += len(rs.fwd)
+		stats.waitingQueues += len(rs.rev)
+	}
+}
+
 func (r *Readiness) cleanupPass(state *cleanupState) time.Duration {
 	opts := r.config.cleanup()
 	params := r.gcParameters()
 	now := params.now
 	// Busy passes can run every few milliseconds, so emit gauges at most once per idle interval.
 	emitGauges := !now.Before(state.nextGauges)
-	var created, dropped uint64
-	var gcCandidates int
-	var concurrencyLimiters, localLimiters, waitingLimiters, waitingQueues int
+	var stats cleanupStats
 	for i := range r.shards {
-		rs := &r.shards[i]
-		rs.lock.Lock()
-		created += rs.created
-		rs.created = 0
-		dropped += rs.dropped
-		rs.dropped = 0
-		gcCandidates += rs.gcList.len
-		if emitGauges {
-			concurrencyLimiters += len(rs.concurrencyLimiters)
-			localLimiters += len(rs.localLimiters)
-			waitingLimiters += len(rs.fwd)
-			waitingQueues += len(rs.rev)
-		}
-		rs.lock.Unlock()
+		r.shards[i].collectStats(&stats, emitGauges)
 	}
-	if created > 0 {
-		metrics.FlowControlInserts.With(r.metricsHandler).Record(int64(created))
+	if stats.created > 0 {
+		metrics.FlowControlInserts.With(r.metricsHandler).Record(int64(stats.created))
 	}
-	if dropped > 0 {
-		metrics.FlowControlEvictions.With(r.metricsHandler).Record(int64(dropped))
+	if stats.dropped > 0 {
+		metrics.FlowControlEvictions.With(r.metricsHandler).Record(int64(stats.dropped))
 	}
 	if emitGauges {
 		state.nextGauges = now.Add(opts.IdleInterval)
 		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
-			float64(concurrencyLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
+			float64(stats.concurrencyLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
 		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
-			float64(localLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
-		metrics.FlowControlWaitingLimiters.With(r.metricsHandler).Record(float64(waitingLimiters))
-		metrics.FlowControlWaitingQueues.With(r.metricsHandler).Record(float64(waitingQueues))
+			float64(stats.localLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
+		metrics.FlowControlWaitingLimiters.With(r.metricsHandler).Record(float64(stats.waitingLimiters))
+		metrics.FlowControlWaitingQueues.With(r.metricsHandler).Record(float64(stats.waitingQueues))
 	}
 
 	// Keep at most one traversal's worth of work, even after a large allocation burst.
-	maxCredits := max(gcCandidates, opts.BatchSize)
+	maxCredits := max(stats.gcCandidates, opts.BatchSize)
 	state.credits = min(state.credits, maxCredits)
-	allocations := int(min(created, uint64(maxCredits)))
+	allocations := int(min(stats.created, uint64(maxCredits)))
 	if opts.ScansPerCreation > 0 && allocations > (maxCredits-state.credits)/opts.ScansPerCreation {
 		state.credits = maxCredits
 	} else {
 		state.credits = min(maxCredits, state.credits+opts.ScansPerCreation*allocations)
 	}
 	if !now.Before(state.nextSweep) {
-		state.credits = max(state.credits, gcCandidates)
+		state.credits = max(state.credits, stats.gcCandidates)
 		state.nextSweep = now.Add(opts.SweepInterval)
 	}
 
