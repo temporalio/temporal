@@ -22,8 +22,8 @@ import (
 
 // withTestConflictEvents installs a collector regardless of config, so call-site tests can inspect
 // what a commit would emit.
-func withTestConflictEvents(ctx context.Context) (context.Context, *conflictEvents) {
-	events := &conflictEvents{}
+func withTestConflictEvents(ctx context.Context, shardContext historyi.ShardContext) (context.Context, *conflictEvents) {
+	events := &conflictEvents{shardContext: shardContext}
 	return context.WithValue(ctx, conflictEventsContextKey{}, events), events
 }
 
@@ -101,8 +101,8 @@ func TestConflictEvents_Disabled(t *testing.T) {
 	require.Equal(t, ctx, eventsCtx)
 	require.Nil(t, conflictEventsFor(eventsCtx))
 	// No state is read without a collector.
-	addRunSupersededEvent(eventsCtx, shardContext, nil, nil, wideevents.ConflictResolutionOutcomeZombie)
-	events.flush(shardContext, nil)
+	addRunSupersededEvent(eventsCtx, nil, nil, wideevents.ConflictResolutionOutcomeZombie)
+	events.flush(nil)
 }
 
 func TestConflictEvents_EmittedOnlyOnCommit(t *testing.T) {
@@ -117,13 +117,13 @@ func TestConflictEvents_EmittedOnlyOnCommit(t *testing.T) {
 	nestedCtx, nested := withConflictEvents(ctx, shardContext, "")
 	require.Same(t, events, nested, "an installed collector is reused")
 
-	addRunSupersededEvent(nestedCtx, shardContext, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
-	events.flush(shardContext, errors.New("commit failed"))
+	addRunSupersededEvent(nestedCtx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+	events.flush(errors.New("commit failed"))
 	require.Empty(t, capture.records)
 	require.Empty(t, events.payloads, "a failed commit drops the events")
 
-	addRunSupersededEvent(nestedCtx, shardContext, winner, loser, wideevents.ConflictResolutionOutcomeTerminated)
-	events.flush(shardContext, nil)
+	addRunSupersededEvent(nestedCtx, winner, loser, wideevents.ConflictResolutionOutcomeTerminated)
+	events.flush(nil)
 	require.Len(t, capture.records, 1)
 	require.Empty(t, events.payloads)
 
@@ -152,9 +152,9 @@ func TestConflictEvents_Discard(t *testing.T) {
 	winner, loser := newSupersedeTestWorkflows(controller)
 
 	ctx, events := withConflictEvents(t.Context(), shardContext, wideevents.ReplTaskBackfillHistoryEvents)
-	addRunSupersededEvent(ctx, shardContext, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+	addRunSupersededEvent(ctx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
 	conflictEventsFor(ctx).discard()
-	events.flush(shardContext, nil)
+	events.flush(nil)
 	require.Empty(t, capture.records, "discarded events are not emitted by a later commit")
 
 	// Without a collector there is nothing to discard.
@@ -184,8 +184,8 @@ func TestConflictEvents_ArchetypeDetail(t *testing.T) {
 			mutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 			expectArchetype(controller, mutableState, tc.archetypeID)
 
-			ctx, events := withTestConflictEvents(t.Context())
-			events.add(ctx, shardContext, mutableState, wideevents.ConflictResolutionPhaseRunSuperseded, map[string]any{})
+			ctx, events := withTestConflictEvents(t.Context(), shardContext)
+			events.add(ctx, mutableState, wideevents.ConflictResolutionPhaseRunSuperseded, map[string]any{})
 			require.Len(t, events.payloads, 1)
 			archetype, ok := events.payloads[0].Details["archetype"]
 			if tc.expected == "" {
@@ -195,4 +195,21 @@ func TestConflictEvents_ArchetypeDetail(t *testing.T) {
 			require.Equal(t, tc.expected, archetype)
 		})
 	}
+}
+
+func TestConflictEvents_DiscardRun(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	shardContext := newConflictEventsTestShard(t, controller, true, nil)
+	winner, loser := newSupersedeTestWorkflows(controller)
+
+	ctx, events := withTestConflictEvents(t.Context(), shardContext)
+	addRunSupersededEvent(ctx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+	addRunSupersededEvent(ctx, loser, winner, wideevents.ConflictResolutionOutcomeZombie)
+	events.discardRun("loser-run-id")
+	require.Len(t, events.payloads, 1)
+	require.Equal(t, "winner-run-id", events.payloads[0].RunID)
+
+	// Without a collector there is nothing to discard.
+	conflictEventsFor(t.Context()).discardRun("loser-run-id")
 }

@@ -133,7 +133,7 @@ func (s *branchMgrSuite) TestCreateNewBranch() {
 			}, nil
 		})
 
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx, events := withTestConflictEvents(context.Background(), s.mockShard)
 	newIndex, err := s.nDCBranchMgr.createNewBranch(ctx, baseBranchToken, baseBranchLCAEventID, newVersionHistory)
 	s.NoError(err)
 	s.Equal(int32(1), newIndex)
@@ -179,7 +179,7 @@ func (s *branchMgrSuite) TestCreateNewBranch_AtBaseBranchTip_NoEvent() {
 		&persistence.ForkHistoryBranchResponse{NewBranchToken: []byte("some random new branch token")}, nil,
 	)
 
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx, events := withTestConflictEvents(context.Background(), s.mockShard)
 	newIndex, err := s.nDCBranchMgr.createNewBranch(ctx, baseBranchToken, 50, newVersionHistory)
 	s.NoError(err)
 	s.Equal(int32(1), newIndex)

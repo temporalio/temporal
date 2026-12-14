@@ -276,6 +276,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsCurrent(
 // nil current for a running target: it would report the target as suppressed without zombifying it.
 // Everywhere else, call targetWorkflow.SuppressBy(currentWorkflow, metricsHandler) directly.
 func suppressTargetPolicy(
+	ctx context.Context,
 	targetWorkflow Workflow,
 	currentWorkflow Workflow,
 	metricsHandler metrics.Handler,
@@ -283,7 +284,7 @@ func suppressTargetPolicy(
 	if currentWorkflow == nil {
 		return historyi.TransactionPolicyPassive, nil
 	}
-	return targetWorkflow.SuppressBy(currentWorkflow, metricsHandler)
+	return targetWorkflow.SuppressBy(ctx, currentWorkflow, metricsHandler)
 }
 
 // suppressNewWorkflowPolicy suppresses the carried new run (continue-as-new/cron/retry successor) by
@@ -297,12 +298,13 @@ func suppressTargetPolicy(
 // it bypass-current. On the passive apply path the successor is always remote-active, so zombie
 // (never terminate) is the correct suppression, matching SuppressBy's remote-active branch.
 func suppressNewWorkflowPolicy(
+	ctx context.Context,
 	newWorkflow Workflow,
 	currentWorkflow Workflow,
 	metricsHandler metrics.Handler,
 ) (historyi.TransactionPolicy, error) {
 	if currentWorkflow != nil {
-		return newWorkflow.SuppressBy(currentWorkflow, metricsHandler)
+		return newWorkflow.SuppressBy(ctx, currentWorkflow, metricsHandler)
 	}
 	newMutableState := newWorkflow.GetMutableState()
 	if newMutableState.IsWorkflowExecutionRunning() {
@@ -327,10 +329,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsZombie(
 ) error {
 
 	metricsHandler := r.shardContext.GetMetricsHandler()
-	emitEvents := conflictEventsFor(ctx) != nil
-	targetWasRunning := emitEvents && targetWorkflow.GetMutableState().IsWorkflowExecutionRunning()
-	newWasRunning := false
-	targetPolicy, err := suppressTargetPolicy(targetWorkflow, currentWorkflow, metricsHandler)
+	targetPolicy, err := suppressTargetPolicy(ctx, targetWorkflow, currentWorkflow, metricsHandler)
 	if err != nil {
 		return err
 	}
@@ -344,8 +343,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsZombie(
 	if newWorkflow != nil {
 		// currentWorkflow is nil on the deleted-current-run (orphan) path; suppressNewWorkflowPolicy
 		// handles that by parking the successor as a zombie instead of suppressing against a current.
-		newWasRunning = emitEvents && newWorkflow.GetMutableState().IsWorkflowExecutionRunning()
-		newWorkflowPolicy, err := suppressNewWorkflowPolicy(newWorkflow, currentWorkflow, metricsHandler)
+		newWorkflowPolicy, err := suppressNewWorkflowPolicy(ctx, newWorkflow, currentWorkflow, metricsHandler)
 		if err != nil {
 			return err
 		}
@@ -368,8 +366,8 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsZombie(
 			return err
 		}
 		if newWorkflowExists {
-			// new workflow already exists, do not create again; nor is it suppressed here
-			newWasRunning = false
+			// new workflow already exists, do not create again; nor is its suppression committed here
+			conflictEventsFor(ctx).discardRun(newExecutionState.RunId)
 			newContext = nil
 			newMutableState = nil
 			newTransactionPolicy = nil
@@ -382,7 +380,6 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsZombie(
 	}
 
 	if currentWorkflow != nil {
-		addZombieSupersededEvents(ctx, r.shardContext, currentWorkflow, targetWorkflow, targetWasRunning, newWorkflow, newWasRunning)
 		// release lock on current workflow, since current cluster maybe the active cluster
 		//  and events maybe reapplied to current workflow
 		currentWorkflow.GetReleaseFn()(nil)
@@ -410,9 +407,9 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 	var err error
 	resetWorkflowPolicy := historyi.TransactionPolicyPassive
 	currentWorkflowPolicy := historyi.TransactionPolicyPassive
-	currentWasRunning := currentWorkflow.GetMutableState().IsWorkflowExecutionRunning()
-	if currentWasRunning {
+	if currentWorkflow.GetMutableState().IsWorkflowExecutionRunning() {
 		currentWorkflowPolicy, err = currentWorkflow.SuppressBy(
+			ctx,
 			targetWorkflow,
 			r.shardContext.GetMetricsHandler(),
 		)
@@ -434,14 +431,6 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 			return err
 		}
 		newWorkflowPolicy = historyi.TransactionPolicyPassive.Ptr()
-	}
-	if currentWasRunning {
-		// The run that becomes current is the target's successor when it has one.
-		winner := targetWorkflow
-		if newWorkflow != nil {
-			winner = newWorkflow
-		}
-		addRunSupersededEvent(ctx, r.shardContext, winner, currentWorkflow, supersedeOutcome(currentWorkflowPolicy))
 	}
 
 	return targetWorkflow.GetContext().ConflictResolveWorkflowExecution(
@@ -500,10 +489,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsZombie(
 ) error {
 
 	metricsHandler := r.shardContext.GetMetricsHandler()
-	emitEvents := conflictEventsFor(ctx) != nil
-	targetWasRunning := emitEvents && targetWorkflow.GetMutableState().IsWorkflowExecutionRunning()
-	newWasRunning := false
-	targetWorkflowPolicy, err := suppressTargetPolicy(targetWorkflow, currentWorkflow, metricsHandler)
+	targetWorkflowPolicy, err := suppressTargetPolicy(ctx, targetWorkflow, currentWorkflow, metricsHandler)
 	if err != nil {
 		return err
 	}
@@ -517,8 +503,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsZombie(
 	if newWorkflow != nil {
 		// currentWorkflow is nil on the deleted-current-run (orphan) path; suppressNewWorkflowPolicy
 		// handles that by parking the successor as a zombie instead of suppressing against a current.
-		newWasRunning = emitEvents && newWorkflow.GetMutableState().IsWorkflowExecutionRunning()
-		newWorkflowPolicy, err = suppressNewWorkflowPolicy(newWorkflow, currentWorkflow, metricsHandler)
+		newWorkflowPolicy, err = suppressNewWorkflowPolicy(ctx, newWorkflow, currentWorkflow, metricsHandler)
 		if err != nil {
 			return err
 		}
@@ -541,8 +526,8 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsZombie(
 			return err
 		}
 		if newWorkflowExists {
-			// new workflow already exists, do not create again; nor is it suppressed here
-			newWasRunning = false
+			// new workflow already exists, do not create again; nor is its suppression committed here
+			conflictEventsFor(ctx).discardRun(newExecutionState.RunId)
 			newContext = nil
 			newMutableState = nil
 		} else {
@@ -553,7 +538,6 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsZombie(
 	}
 
 	if currentWorkflow != nil {
-		addZombieSupersededEvents(ctx, r.shardContext, currentWorkflow, targetWorkflow, targetWasRunning, newWorkflow, newWasRunning)
 		// release lock on current workflow, since current cluster maybe the active cluster
 		//  and events maybe reapplied to current workflow
 		currentWorkflow.GetReleaseFn()(nil)

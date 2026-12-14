@@ -192,7 +192,7 @@ func (r *transactionMgrImpl) CreateWorkflow(
 ) (retError error) {
 
 	conflictEvents := conflictEventsFor(ctx)
-	defer func() { conflictEvents.flush(r.shardContext, retError) }()
+	defer func() { conflictEvents.flush(retError) }()
 	return r.createMgr.dispatchForNewWorkflow(
 		ctx,
 		archetypeID,
@@ -209,7 +209,7 @@ func (r *transactionMgrImpl) UpdateWorkflow(
 ) (retError error) {
 
 	conflictEvents := conflictEventsFor(ctx)
-	defer func() { conflictEvents.flush(r.shardContext, retError) }()
+	defer func() { conflictEvents.flush(retError) }()
 	return r.updateMgr.dispatchForExistingWorkflow(
 		ctx,
 		isWorkflowRebuilt,
@@ -226,7 +226,7 @@ func (r *transactionMgrImpl) BackfillWorkflow(
 ) (retError error) {
 
 	conflictEvents := conflictEventsFor(ctx)
-	defer func() { conflictEvents.flush(r.shardContext, retError) }()
+	defer func() { conflictEvents.flush(retError) }()
 	defer func() {
 		if rec := recover(); rec != nil {
 			targetWorkflow.GetReleaseFn()(errPanic)

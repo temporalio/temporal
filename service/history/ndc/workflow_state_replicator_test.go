@@ -2528,7 +2528,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		NewBranchToken: forkedBranchToken,
 	}, nil)
 	mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).Times(1)
-	ctx, collected := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background(), s.workflowStateReplicator.shardContext)
 	newRunBranch, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),
@@ -2598,7 +2598,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 		TransactionIDs: []int64{12, 17},
 	}, nil).AnyTimes()
 
-	ctx, collected := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background(), s.workflowStateReplicator.shardContext)
 	_, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),
@@ -2796,7 +2796,7 @@ func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
 
-	ctx, collected := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background(), s.workflowStateReplicator.shardContext)
 	_, err = s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),

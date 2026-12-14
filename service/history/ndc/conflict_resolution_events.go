@@ -3,6 +3,7 @@ package ndc
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
@@ -21,8 +22,9 @@ import (
 type conflictEventsContextKey struct{}
 
 type conflictEvents struct {
-	taskType string
-	payloads []wideevents.ReplicationLifecyclePayload
+	shardContext historyi.ShardContext
+	taskType     string
+	payloads     []wideevents.ReplicationLifecyclePayload
 }
 
 // withConflictEvents returns ctx with a collector, reusing one a caller already installed. When the
@@ -38,7 +40,7 @@ func withConflictEvents(
 	if !shardContext.GetConfig().EmitConflictResolutionEvents() {
 		return ctx, nil
 	}
-	events := &conflictEvents{taskType: taskType}
+	events := &conflictEvents{shardContext: shardContext, taskType: taskType}
 	return context.WithValue(ctx, conflictEventsContextKey{}, events), events
 }
 
@@ -49,8 +51,18 @@ func (e *conflictEvents) discard() {
 	}
 }
 
+// discardRun drops the collected events about runID, for a run whose changes are not committed.
+func (e *conflictEvents) discardRun(runID string) {
+	if e == nil {
+		return
+	}
+	e.payloads = slices.DeleteFunc(e.payloads, func(payload wideevents.ReplicationLifecyclePayload) bool {
+		return payload.RunID == runID
+	})
+}
+
 // flush emits the collected events if the commit succeeded, and drops them either way.
-func (e *conflictEvents) flush(shardContext historyi.ShardContext, err error) {
+func (e *conflictEvents) flush(err error) {
 	if e == nil {
 		return
 	}
@@ -60,7 +72,7 @@ func (e *conflictEvents) flush(shardContext historyi.ShardContext, err error) {
 		return
 	}
 	for _, payload := range payloads {
-		wideevents.Emit(shardContext.GetEventLogger(), payload)
+		wideevents.Emit(e.shardContext.GetEventLogger(), payload)
 	}
 }
 
@@ -75,7 +87,6 @@ func conflictEventsFor(ctx context.Context) *conflictEvents {
 
 func (e *conflictEvents) add(
 	ctx context.Context,
-	shardContext historyi.ShardContext,
 	mutableState historyi.MutableState,
 	phase string,
 	details map[string]any,
@@ -90,13 +101,13 @@ func (e *conflictEvents) add(
 	details["event_type"] = wideevents.ConflictResolutionEventType
 	details["phase"] = phase
 	// Non-workflow archetypes carry their business ID as the workflow ID; name the archetype.
-	if name, ok := shardContext.ChasmRegistry().ArchetypeDisplayName(mutableState.ChasmTree().ArchetypeID()); ok {
+	if name, ok := e.shardContext.ChasmRegistry().ArchetypeDisplayName(mutableState.ChasmTree().ArchetypeID()); ok {
 		details["archetype"] = name
 	}
 	payload := wideevents.ReplicationLifecyclePayload{
 		Phase:         wideevents.ReplicationApplied,
 		TaskType:      e.taskType,
-		Shard:         shardContext.GetShardID(),
+		Shard:         e.shardContext.GetShardID(),
 		NamespaceID:   executionInfo.GetNamespaceId(),
 		WorkflowID:    executionInfo.GetWorkflowId(),
 		RunID:         executionState.GetRunId(),
@@ -119,7 +130,6 @@ func (e *conflictEvents) add(
 // The branch holds incoming events that diverge from the local history; it is not current yet.
 func addBranchCreatedEvent(
 	ctx context.Context,
-	shardContext historyi.ShardContext,
 	mutableState historyi.MutableState,
 	baseBranchToken []byte,
 	forkItem *historyspb.VersionHistoryItem,
@@ -149,7 +159,7 @@ func addBranchCreatedEvent(
 	if current, err := versionhistory.GetCurrentVersionHistory(versionHistories); err == nil {
 		addLastItemDetails(details, "current_branch", current)
 	}
-	events.add(ctx, shardContext, mutableState, wideevents.ConflictResolutionPhaseBranchCreated, details)
+	events.add(ctx, mutableState, wideevents.ConflictResolutionPhaseBranchCreated, details)
 }
 
 // addBranchSwitchedEvent records that the current branch moved from one branch to another, so the
@@ -158,7 +168,6 @@ func addBranchCreatedEvent(
 // moved off; they are orphaned if initiated off to.
 func addBranchSwitchedEvent(
 	ctx context.Context,
-	shardContext historyi.ShardContext,
 	mutableState historyi.MutableState,
 	from *historyspb.VersionHistory,
 	fromIndex int32,
@@ -189,14 +198,13 @@ func addBranchSwitchedEvent(
 	}
 	addLastItemDetails(details, "from_branch", from)
 	addLastItemDetails(details, "to_branch", to)
-	events.add(ctx, shardContext, mutableState, wideevents.ConflictResolutionPhaseBranchSwitched, details)
+	events.add(ctx, mutableState, wideevents.ConflictResolutionPhaseBranchSwitched, details)
 }
 
 // addRunSupersededEvent records that winner superseded loser: suppression terminated loser or
 // turned it into a zombie. The event is about loser, the run whose state changed.
 func addRunSupersededEvent(
 	ctx context.Context,
-	shardContext historyi.ShardContext,
 	winner Workflow,
 	loser Workflow,
 	outcome string,
@@ -209,15 +217,7 @@ func addRunSupersededEvent(
 		"superseding_run_id": winner.GetMutableState().GetExecutionState().GetRunId(),
 		"outcome":            outcome,
 	}
-	events.add(ctx, shardContext, loser.GetMutableState(), wideevents.ConflictResolutionPhaseRunSuperseded, details)
-}
-
-// supersedeOutcome maps the policy suppression chose for a running loser to what happened to it.
-func supersedeOutcome(policy historyi.TransactionPolicy) string {
-	if policy == historyi.TransactionPolicyActive {
-		return wideevents.ConflictResolutionOutcomeTerminated
-	}
-	return wideevents.ConflictResolutionOutcomeZombie
+	events.add(ctx, loser.GetMutableState(), wideevents.ConflictResolutionPhaseRunSuperseded, details)
 }
 
 func addLastItemDetails(details map[string]any, prefix string, versionHistory *historyspb.VersionHistory) {
@@ -252,23 +252,4 @@ func terminatedByVersionConflict(ctx context.Context, mutableState historyi.Muta
 		return false
 	}
 	return event.GetWorkflowExecutionTerminatedEventAttributes().GetReason() == common.FailureReasonWorkflowTerminationDueToVersionConflict
-}
-
-// addZombieSupersededEvents records the target run and its successor that suppression just turned
-// into zombies because the current run wins. Runs that were not running were not superseded here.
-func addZombieSupersededEvents(
-	ctx context.Context,
-	shardContext historyi.ShardContext,
-	currentWorkflow Workflow,
-	targetWorkflow Workflow,
-	targetWasRunning bool,
-	newWorkflow Workflow,
-	newWasRunning bool,
-) {
-	if targetWasRunning {
-		addRunSupersededEvent(ctx, shardContext, currentWorkflow, targetWorkflow, wideevents.ConflictResolutionOutcomeZombie)
-	}
-	if newWorkflow != nil && newWasRunning {
-		addRunSupersededEvent(ctx, shardContext, currentWorkflow, newWorkflow, wideevents.ConflictResolutionOutcomeZombie)
-	}
 }

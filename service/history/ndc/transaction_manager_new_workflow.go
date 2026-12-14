@@ -216,9 +216,8 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	targetWorkflow Workflow,
 ) error {
 
-	emitEvents := conflictEventsFor(ctx) != nil
-	targetWasRunning := emitEvents && targetWorkflow.GetMutableState().IsWorkflowExecutionRunning()
 	targetWorkflowPolicy, err := targetWorkflow.SuppressBy(
+		ctx,
 		currentWorkflow,
 		r.shardContext.GetMetricsHandler(),
 	)
@@ -228,11 +227,9 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	if !r.bypassVersionSemanticsCheck && targetWorkflowPolicy != historyi.TransactionPolicyPassive {
 		return serviceerror.NewInternal("transactionMgrForNewWorkflow createAsZombie encountered target workflow policy not being passive")
 	}
-	if targetWasRunning {
-		addRunSupersededEvent(ctx, r.shardContext, currentWorkflow, targetWorkflow, supersedeOutcome(targetWorkflowPolicy))
-	} else if emitEvents && terminatedByVersionConflict(ctx, targetWorkflow.GetMutableState()) {
-		// Superseded on the cluster that wrote it, before it arrived here.
-		addRunSupersededEvent(ctx, r.shardContext, currentWorkflow, targetWorkflow, wideevents.ConflictResolutionOutcomeTerminatedBySource)
+	// Superseded on the cluster that wrote it before it arrived here, so SuppressBy had nothing to end.
+	if conflictEventsFor(ctx) != nil && terminatedByVersionConflict(ctx, targetWorkflow.GetMutableState()) {
+		addRunSupersededEvent(ctx, currentWorkflow, targetWorkflow, wideevents.ConflictResolutionOutcomeTerminatedBySource)
 	}
 
 	// release lock on current workflow, since current cluster maybe the active cluster
@@ -365,9 +362,8 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) suppressCurrentAndCreateAsCurrent(
 	targetWorkflow Workflow,
 ) error {
 
-	currentWasRunning := conflictEventsFor(ctx) != nil &&
-		currentWorkflow.GetMutableState().IsWorkflowExecutionRunning()
 	currentWorkflowPolicy, err := currentWorkflow.SuppressBy(
+		ctx,
 		targetWorkflow,
 		r.shardContext.GetMetricsHandler(),
 	)
@@ -376,9 +372,6 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) suppressCurrentAndCreateAsCurrent(
 	}
 	if err := targetWorkflow.Revive(ctx, r.taskRefresher); err != nil {
 		return err
-	}
-	if currentWasRunning {
-		addRunSupersededEvent(ctx, r.shardContext, targetWorkflow, currentWorkflow, supersedeOutcome(currentWorkflowPolicy))
 	}
 
 	return currentWorkflow.GetContext().UpdateWorkflowExecutionWithNew(
