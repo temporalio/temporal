@@ -1217,6 +1217,27 @@ func (s *activityParityTestSuite) TestTerminalRetryState() {
 // Handoff lifecycle tests use raw task RPCs so they do not depend on SDK handoff support.
 // Typed raw workflow commands let WFA cases run before SDK scheduling support is available.
 func (s *activityParityTestSuite) TestHandoff() {
+	s.Run("WorkflowActivityWithoutOptionsWhenEnabled", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		a := newWFADriver(t, env, activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}).driveTrace(t, []model.Event{model.Poll})
+		_, err := env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+			ActivityId: a.activityID, ActivityOptions: &activitypb.ActivityOptions{},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove-before-handoff",
+		})
+		require.NoError(t, err)
+		require.NoError(t, a.rpc(t, model.Handoff))
+		require.NoError(t, a.rpc(t, model.Complete))
+	})
+	s.Run("StandaloneActivityWithWfaHandoffDisabled", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+		a := newSAADriver(t, env, activityConfig{}).driveTrace(t, []model.Event{model.Poll})
+		require.NoError(t, a.rpc(t, model.Handoff))
+		require.NoError(t, a.rpc(t, model.Complete))
+	})
 	s.Run("WorkflowActivityWithHandoffDisabled", func(s *activityParityTestSuite) {
 		t := s.T()
 		env := newActivityParityEnv(t)

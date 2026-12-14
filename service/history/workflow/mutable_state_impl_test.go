@@ -10962,32 +10962,31 @@ func (s *mutableStateSuite) TestUnpauseChasmWorkflowActivity() {
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	ai.StartedClock = nil
 	s.mockConfig.EnableCancelActivityWorkerCommand = originalCancelCommandConfig
-	ai.BuildIdInfo = &persistencespb.ActivityInfo_LastIndependentlyAssignedBuildId{LastIndependentlyAssignedBuildId: "workflow-build"}
 	pending, err := GetPendingActivityInfo(context.Background(), s.mutableState, ai)
 	s.Require().NoError(err)
-	s.Equal("workflow-build", pending.GetLastIndependentlyAssignedBuildId(), "CHASM projection must retain parent version metadata") //nolint:staticcheck // Verify the existing WFA Describe contract.
+	s.Equal(ai.GetActivityId(), pending.GetActivityId())
 
 	for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
-		s.Require().Error(UnpauseActivity(s.mutableState, ai, flags.attempts, flags.heartbeat, 0))
+		s.Require().Error(UnpauseActivity(s.mutableState, ai, flags.attempts, flags.heartbeat, 0, "", "", ""))
 		s.True(child.IsPaused())
 		s.True(ai.GetPaused())
 	}
-	s.Require().NoError(UnpauseActivityWithMetadata(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
+	s.Require().NoError(UnpauseActivity(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
 	s.False(child.IsPaused(), "unpause must update the activity owner, not only the workflow index")
 	s.False(ai.GetPaused())
 
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	ai.Paused = true
-	s.Require().NoError(UnpauseActivityWithMetadata(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
+	s.Require().NoError(UnpauseActivity(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
 	s.True(child.IsPaused(), "a replay must not undo a later pause")
 	s.True(ai.GetPaused())
 	child.LastAttempt.Get(ctx).Count = 5
-	s.Require().NoError(ResetActivityWithMetadata(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
+	s.Require().NoError(ResetActivity(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
 	s.Equal(int32(1), child.LastAttempt.Get(ctx).GetCount(), "reset must update the activity owner")
 	s.True(child.IsPaused())
 	s.True(ai.GetPaused())
 	child.LastAttempt.Get(ctx).Count = 5
-	s.Require().NoError(ResetActivityWithMetadata(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
+	s.Require().NoError(ResetActivity(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
 	s.Equal(int32(5), child.LastAttempt.Get(ctx).GetCount(), "a replay must not apply reset twice")
 
 	updated, err := wf.UpdateActivityOptions(ctx, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{

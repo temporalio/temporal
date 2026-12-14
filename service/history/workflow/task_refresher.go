@@ -387,7 +387,8 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 	pendingActivityInfos := mutableState.GetPendingActivityInfos()
 	var chasmWorkflow *chasmworkflow.Workflow
 	var chasmContext chasm.Context
-	if len(pendingActivityInfos) > 0 && mutableState.ChasmEnabled() {
+	checkChasmOwnership := len(pendingActivityInfos) > 0 && mutableState.ChasmEnabled()
+	if checkChasmOwnership {
 		var err error
 		chasmWorkflow, chasmContext, err = mutableState.ChasmWorkflowComponentReadOnly(ctx)
 		if err != nil {
@@ -409,6 +410,20 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 			minVersionedTransition,
 		) < 0 {
 			continue
+		}
+
+		if checkChasmOwnership {
+			event, err := mutableState.GetActivityScheduledEvent(ctx, activityInfo.GetScheduledEventId())
+			if err != nil {
+				return err
+			}
+			attributes := event.GetActivityTaskScheduledEventAttributes()
+			if attributes == nil {
+				return serviceerror.NewInternalf("invalid scheduled event for workflow activity: %d", activityInfo.GetScheduledEventId())
+			}
+			if attributes.GetHandoffOptions() != nil {
+				return serviceerror.NewInternalf("workflow activity component missing during recovery: %d", activityInfo.GetScheduledEventId())
+			}
 		}
 
 		if transitionhistory.Compare(minVersionedTransition, EmptyVersionedTransition) == 0 { // Full refresh

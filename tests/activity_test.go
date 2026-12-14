@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/rand"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,20 +41,24 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/persistence/serialization"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/tasks"
+	servertemporal "go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -241,6 +246,194 @@ func (s *ActivityTestSuite) TestHandoffActivityRejectsTimeSkipping() {
 		require.NotNil(t, failure)
 		require.Contains(t, failure.GetFailure().GetMessage(), "time skipping")
 	})
+}
+
+// warmHistoryCapture simulates a persistence layer that restores offloaded history before forking.
+// It does not exercise the Cloud tiered-storage implementation.
+type warmHistoryCapture struct {
+	armed          atomic.Bool
+	reads          atomic.Int64
+	workflowID     string
+	runID          string
+	hotToken       []byte
+	warmToken      []byte
+	history        []*historypb.History
+	transactionIDs []int64
+	manager        chan *warmHistoryManager
+}
+
+type warmHistoryFactory struct {
+	persistenceclient.Factory
+	capture *warmHistoryCapture
+}
+
+func (f *warmHistoryFactory) NewExecutionManager() (persistence.ExecutionManager, error) {
+	manager, err := f.Factory.NewExecutionManager()
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &warmHistoryManager{ExecutionManager: manager, capture: f.capture}
+	select {
+	case f.capture.manager <- wrapped:
+	default:
+	}
+	return wrapped, nil
+}
+
+type warmHistoryManager struct {
+	persistence.ExecutionManager
+	capture *warmHistoryCapture
+}
+
+func (m *warmHistoryManager) GetWorkflowExecution(ctx context.Context, request *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+	response, err := m.ExecutionManager.GetWorkflowExecution(ctx, request)
+	if err != nil || !m.capture.armed.Load() || request.WorkflowID != m.capture.workflowID || request.RunID != m.capture.runID {
+		return response, err
+	}
+	response.State = proto.CloneOf(response.State)
+	versions := response.State.GetExecutionInfo().GetVersionHistories()
+	versions.GetHistories()[versions.GetCurrentVersionHistoryIndex()].BranchToken = append([]byte(nil), m.capture.warmToken...)
+	return response, nil
+}
+
+func (m *warmHistoryManager) ForkHistoryBranch(ctx context.Context, request *persistence.ForkHistoryBranchRequest) (*persistence.ForkHistoryBranchResponse, error) {
+	if !m.capture.armed.Load() || !bytes.Equal(request.ForkBranchToken, m.capture.warmToken) {
+		return m.ExecutionManager.ForkHistoryBranch(ctx, request)
+	}
+	m.capture.reads.Add(1)
+	var previous int64
+	for i, batch := range m.capture.history {
+		txn := m.capture.transactionIDs[i]
+		_, err := m.AppendHistoryNodes(ctx, &persistence.AppendHistoryNodesRequest{
+			ShardID: request.ShardID, IsNewBranch: i == 0, Info: request.Info, BranchToken: m.capture.hotToken,
+			Events: batch.GetEvents(), PrevTransactionID: previous, TransactionID: txn,
+		})
+		if err != nil {
+			return nil, err
+		}
+		previous = txn
+	}
+	fork := *request
+	fork.ForkBranchToken = m.capture.hotToken
+	response, err := m.ExecutionManager.ForkHistoryBranch(ctx, &fork)
+	if err != nil {
+		return nil, err
+	}
+	response.BaseBranchToken = m.capture.hotToken
+	return response, nil
+}
+
+func TestResetChasmActivityWithSimulatedTieredHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	capture := &warmHistoryCapture{manager: make(chan *warmHistoryManager, 1)}
+	provider := func(p persistenceclient.NewFactoryParams) persistenceclient.Factory {
+		base := servertemporal.PersistenceFactoryProvider()(p)
+		if p.ServiceName != primitives.HistoryService {
+			return base
+		}
+		return &warmHistoryFactory{Factory: base, capture: capture}
+	}
+	cluster, err := testcore.NewTestClusterFactory().NewCluster(t, &testcore.TestClusterConfig{
+		HistoryConfig: testcore.HistoryConfig{NumHistoryShards: 1},
+		WorkerConfig:  testcore.WorkerConfig{DisableWorker: true},
+		DynamicConfigOverrides: map[dynamicconfig.Key]any{
+			dynamicconfig.EnableChasm.Key():                    true,
+			dynamicconfig.EnableTransitionHistory.Key():        true,
+			dynamicconfig.WorkflowActivityHandoffEnabled.Key(): true,
+		},
+		AdditionalServerOptions: []servertemporal.ServerOption{servertemporal.WithPersistenceFactoryProvider(provider)},
+	}, log.NewNoopLogger())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cluster.TearDownCluster()) }()
+	client := cluster.FrontendClient()
+	ns := "warm-reset-" + uuid.NewString()
+	_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	require.NoError(t, err)
+	await.Require(ctx, t, func(t *await.T) {
+		_, err := client.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+		require.NoError(t, err)
+	}, 10*time.Second, 200*time.Millisecond)
+	workflowID := "warm-reset-" + uuid.NewString()
+	workflowQueue := &taskqueuepb.TaskQueue{Name: workflowID + "-workflow"}
+	activityQueue := &taskqueuepb.TaskQueue{Name: workflowID + "-activity"}
+	started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: workflowID, WorkflowType: &commonpb.WorkflowType{Name: "warm-reset"},
+		TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()}
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId: "chasm", ActivityType: &commonpb.ActivityType{Name: "chasm"}, TaskQueue: activityQueue,
+				StartToCloseTimeout: durationpb.New(time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, SignalName: "reset", RequestId: uuid.NewString()})
+	require.NoError(t, err)
+	wft, err = client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: ns, TaskToken: wft.GetTaskToken()})
+	require.NoError(t, err)
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
+	require.NoError(t, err)
+	var resetPoint, scheduledEventID int64
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+		}
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+			scheduledEventID = event.GetEventId()
+		}
+	}
+	require.Positive(t, scheduledEventID)
+	require.Greater(t, resetPoint, scheduledEventID)
+	_, err = client.TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, Reason: "test warm reset"})
+	require.NoError(t, err)
+	state, err := cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
+	require.NoError(t, err)
+	versions := state.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories()
+	capture.hotToken = append([]byte(nil), versions.GetHistories()[versions.GetCurrentVersionHistoryIndex()].GetBranchToken()...)
+	// Append an unknown protobuf field to distinguish the warm token while keeping it parseable.
+	capture.warmToken = append(append([]byte(nil), capture.hotToken...), 0x98, 0x06, 0x01)
+	manager := await.Rcv(t, capture.manager)
+	read, err := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{ShardID: 1, BranchToken: capture.hotToken, MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100})
+	require.NoError(t, err)
+	require.Empty(t, read.NextPageToken)
+	require.NotEmpty(t, read.History)
+	capture.history, capture.transactionIDs = read.History, read.TransactionIDs
+	require.Len(t, capture.transactionIDs, len(capture.history))
+	require.NoError(t, manager.DeleteHistoryBranch(ctx, &persistence.DeleteHistoryBranchRequest{ShardID: 1, BranchToken: capture.hotToken}))
+	remaining, readErr := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{ShardID: 1, BranchToken: capture.hotToken, MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100})
+	if readErr != nil {
+		require.ErrorAs(t, readErr, new(*serviceerror.NotFound))
+	} else {
+		require.Empty(t, remaining.History)
+	}
+	capture.workflowID, capture.runID = workflowID, started.GetRunId()
+	capture.armed.Store(true)
+	_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
+	require.NoError(t, err)
+	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, RequestId: uuid.NewString(), WorkflowTaskFinishEventId: resetPoint, Reason: "test simulated tiered history"})
+	require.NoError(t, err)
+	require.Positive(t, capture.reads.Load(), "reset must retrieve history from the simulated warm tier")
+	task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: activityQueue})
+	require.NoError(t, err)
+	require.Equal(t, reset.GetRunId(), task.GetWorkflowExecution().GetRunId())
+	require.NotNil(t, task.GetHandoffOptions())
+	token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
+	require.NoError(t, err)
+	require.NotEmpty(t, token.GetComponentRef(), "reset must reconstruct the CHASM owner")
+	_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
+	require.NoError(t, err)
+	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
+	require.NoError(t, err)
 }
 
 func (s *ActivityTestSuite) TestResetBeforeEmbeddedActivitySchedule() {
@@ -607,6 +800,7 @@ func (s *ActivityTestSuite) TestResetWithDeferredActivityStart() {
 					starts++
 				case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
 					completions++
+				default:
 				}
 			}
 			require.Equal(t, 1, starts)
@@ -4265,6 +4459,180 @@ func TestWorkflowUnpausePreservesActivityResetJitter(t *testing.T) {
 				return
 			}
 			require.Empty(t, task.GetTaskToken(), "Worker must not pick up Workflow Activity before its reset dispatch time")
+		})
+	}
+}
+
+type corruptRefreshCapture struct {
+	armed        atomic.Bool
+	loaded       atomic.Bool
+	legacyWrites atomic.Int64
+	workflowID   string
+	runID        string
+	scheduledID  int64
+	missing      bool
+	rootOnly     bool
+}
+
+type corruptRefreshFactory struct {
+	persistenceclient.Factory
+	capture *corruptRefreshCapture
+}
+
+func (f *corruptRefreshFactory) NewExecutionManager() (persistence.ExecutionManager, error) {
+	manager, err := f.Factory.NewExecutionManager()
+	if err != nil {
+		return nil, err
+	}
+	return &corruptRefreshManager{ExecutionManager: manager, capture: f.capture}, nil
+}
+
+type corruptRefreshManager struct {
+	persistence.ExecutionManager
+	capture *corruptRefreshCapture
+}
+
+// GetWorkflowExecution injects corruption on reload without modifying the persisted row.
+func (m *corruptRefreshManager) GetWorkflowExecution(ctx context.Context, request *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+	response, err := m.ExecutionManager.GetWorkflowExecution(ctx, request)
+	if err != nil || !m.capture.armed.Load() || request.WorkflowID != m.capture.workflowID || request.RunID != m.capture.runID {
+		return response, err
+	}
+	response.State = proto.CloneOf(response.State)
+	for encoded, node := range response.State.ChasmNodes {
+		path, decodeErr := chasm.DefaultPathEncoder.Decode(encoded)
+		if decodeErr == nil && len(path) >= 2 && path[0] == "Activities" && path[1] == strconv.FormatInt(m.capture.scheduledID, 10) {
+			if m.capture.missing && (!m.capture.rootOnly || len(path) == 2) {
+				delete(response.State.ChasmNodes, encoded)
+			} else if !m.capture.missing && len(path) == 2 {
+				node.GetMetadata().GetComponentAttributes().TypeId = ^uint32(0)
+			}
+			if len(path) == 2 {
+				m.capture.loaded.Store(true)
+			}
+		}
+	}
+	return response, nil
+}
+
+func (m *corruptRefreshManager) recordLegacyTasks(workflowID string, batch map[tasks.Category][]tasks.Task) {
+	if !m.capture.armed.Load() || workflowID != m.capture.workflowID {
+		return
+	}
+	for _, task := range batch[tasks.CategoryTransfer] {
+		if activityTask, ok := task.(*tasks.ActivityTask); ok && activityTask.ScheduledEventID == m.capture.scheduledID {
+			m.capture.legacyWrites.Add(1)
+		}
+	}
+	for _, task := range batch[tasks.CategoryTimer] {
+		if retry, ok := task.(*tasks.ActivityRetryTimerTask); ok && retry.EventID == m.capture.scheduledID {
+			m.capture.legacyWrites.Add(1)
+		}
+	}
+}
+
+func (m *corruptRefreshManager) UpdateWorkflowExecution(ctx context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+	response, err := m.ExecutionManager.UpdateWorkflowExecution(ctx, request)
+	if err == nil {
+		m.recordLegacyTasks(request.UpdateWorkflowMutation.ExecutionInfo.GetWorkflowId(), request.UpdateWorkflowMutation.Tasks)
+	}
+	return response, err
+}
+
+func (m *corruptRefreshManager) AddHistoryTasks(ctx context.Context, request *persistence.AddHistoryTasksRequest) error {
+	err := m.ExecutionManager.AddHistoryTasks(ctx, request)
+	if err == nil {
+		m.recordLegacyTasks(request.WorkflowID, request.Tasks)
+	}
+	return err
+}
+
+func TestTaskRefreshRejectsInvalidChasmActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		missing  bool
+		rootOnly bool
+	}{{name: "missing", missing: true}, {name: "missing-component-only", missing: true, rootOnly: true}, {name: "corrupt"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			capture := &corruptRefreshCapture{missing: tc.missing, rootOnly: tc.rootOnly}
+			provider := func(p persistenceclient.NewFactoryParams) persistenceclient.Factory {
+				base := servertemporal.PersistenceFactoryProvider()(p)
+				if p.ServiceName != primitives.HistoryService {
+					return base
+				}
+				return &corruptRefreshFactory{Factory: base, capture: capture}
+			}
+			cluster, err := testcore.NewTestClusterFactory().NewCluster(t, &testcore.TestClusterConfig{
+				HistoryConfig: testcore.HistoryConfig{NumHistoryShards: 1},
+				WorkerConfig:  testcore.WorkerConfig{DisableWorker: true},
+				DynamicConfigOverrides: map[dynamicconfig.Key]any{
+					dynamicconfig.EnableChasm.Key():                    true,
+					dynamicconfig.EnableTransitionHistory.Key():        true,
+					dynamicconfig.WorkflowActivityHandoffEnabled.Key(): true,
+				},
+				AdditionalServerOptions: []servertemporal.ServerOption{servertemporal.WithPersistenceFactoryProvider(provider)},
+			}, log.NewNoopLogger())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cluster.TearDownCluster()) }()
+			client := cluster.FrontendClient()
+			ns := "corrupt-refresh-" + uuid.NewString()
+			_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+			require.NoError(t, err)
+			await.Require(ctx, t, func(t *await.T) {
+				_, err := client.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+				require.NoError(t, err)
+			}, 10*time.Second, 200*time.Millisecond)
+			workflowID := "corrupt-refresh-" + uuid.NewString()
+			workflowQueue := &taskqueuepb.TaskQueue{Name: workflowID + "-workflow"}
+			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: ns, WorkflowId: workflowID, WorkflowType: &commonpb.WorkflowType{Name: "corrupt-refresh"},
+				TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+			})
+			require.NoError(t, err)
+			wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
+			require.NoError(t, err)
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
+					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId: "chasm", ActivityType: &commonpb.ActivityType{Name: "chasm"},
+						TaskQueue:           &taskqueuepb.TaskQueue{Name: workflowID + "-activity"},
+						StartToCloseTimeout: durationpb.New(time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
+					}},
+				}},
+			})
+			require.NoError(t, err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()}
+			history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
+			require.NoError(t, err)
+			for _, event := range history.GetHistory().GetEvents() {
+				if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+					capture.scheduledID = event.GetEventId()
+				}
+			}
+			require.Positive(t, capture.scheduledID)
+			state, err := cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
+			require.NoError(t, err)
+			require.Contains(t, state.GetDatabaseMutableState().GetChasmNodes(), "Activities#"+strconv.FormatInt(capture.scheduledID, 10))
+			nsInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+			require.NoError(t, err)
+			capture.workflowID, capture.runID = workflowID, started.GetRunId()
+			capture.armed.Store(true)
+			_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
+			require.NoError(t, err)
+			_, err = cluster.AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
+				NamespaceId: nsInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
+			})
+			require.True(t, capture.loaded.Load(), "the refresh must read the damaged child")
+			require.Zero(t, capture.legacyWrites.Load(), "refresh must not create legacy dispatch or retry tasks for the CHASM activity; refresh error: %v", err)
+			require.ErrorAs(t, err, new(*serviceerror.Internal))
+			if tc.missing {
+				require.ErrorContains(t, err, "workflow activity component missing during recovery")
+			} else {
+				require.ErrorContains(t, err, "load workflow activity for recovery")
+			}
 		})
 	}
 }

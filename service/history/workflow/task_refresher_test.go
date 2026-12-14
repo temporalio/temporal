@@ -108,6 +108,9 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksPreservesChasmProjection() 
 	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
 	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
 	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil).AnyTimes()
+	ms.EXPECT().GetActivityScheduledEvent(gomock.Any(), int64(456)).Return(&historypb.HistoryEvent{
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{}},
+	}, nil).AnyTimes()
 	tree := historyi.NewMockChasmTree(s.controller)
 	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
 	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(&chasmactivity.Activity{}, nil).AnyTimes()
@@ -151,6 +154,46 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsMissingChasmChild() 
 	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil)
 	ms.EXPECT().ChasmTree().Return(tree)
 	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(nil, serviceerror.NewNotFound("component not found"))
+	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
+	s.ErrorAs(err, new(*serviceerror.Internal))
+}
+
+func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsMissingChildFromScheduledEvent() {
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}).AnyTimes()
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: {ScheduledEventId: 123, StartedEventId: 124}}).AnyTimes()
+	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
+	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(&chasmworkflow.Workflow{}, nil, nil).AnyTimes()
+	ms.EXPECT().GetActivityScheduledEvent(gomock.Any(), int64(123)).Return(&historypb.HistoryEvent{
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+			HandoffOptions: &activitypb.HandoffOptions{},
+		}},
+	}, nil).AnyTimes()
+	ms.EXPECT().UpdateActivityTaskStatusWithTimerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
+	s.ErrorAs(err, new(*serviceerror.Internal))
+}
+
+func (s *taskRefresherSuite) TestRefreshActivityTasksPropagatesScheduledEventLookupError() {
+	ms := historyi.NewMockMutableState(s.controller)
+	lookupErr := errors.New("scheduled event lookup failed")
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING})
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: {ScheduledEventId: 123}})
+	ms.EXPECT().ChasmEnabled().Return(true)
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(&chasmworkflow.Workflow{}, nil, nil)
+	ms.EXPECT().GetActivityScheduledEvent(gomock.Any(), int64(123)).Return(nil, lookupErr)
+	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
+	s.ErrorIs(err, lookupErr)
+}
+
+func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsInvalidScheduledEvent() {
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING})
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: {ScheduledEventId: 123}})
+	ms.EXPECT().ChasmEnabled().Return(true)
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(&chasmworkflow.Workflow{}, nil, nil)
+	ms.EXPECT().GetActivityScheduledEvent(gomock.Any(), int64(123)).Return(&historypb.HistoryEvent{}, nil)
 	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
 	s.ErrorAs(err, new(*serviceerror.Internal))
 }

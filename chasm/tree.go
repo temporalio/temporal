@@ -4363,6 +4363,9 @@ func (n *Node) ComponentByPath(
 		return nil, err
 	}
 
+	if node.value == nil {
+		return nil, errComponentNotFound
+	}
 	componentValue, ok := node.value.(Component)
 	if !ok {
 		return nil, softassert.UnexpectedInternalErr(
