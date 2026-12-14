@@ -74,7 +74,7 @@ func (x *SlotOwner) GetOwner() isSlotOwner_Owner {
 	return nil
 }
 
-func (x *SlotOwner) GetWorkflowEvent() *WorkflowEventOwner {
+func (x *SlotOwner) GetWorkflowEvent() *SlotOwner_WorkflowEventOwner {
 	if x != nil {
 		if x, ok := x.Owner.(*SlotOwner_WorkflowEvent); ok {
 			return x.WorkflowEvent
@@ -98,7 +98,7 @@ type isSlotOwner_Owner interface {
 
 type SlotOwner_WorkflowEvent struct {
 	// A task of a workflow in classic mutable state: an activity or a workflow task.
-	WorkflowEvent *WorkflowEventOwner `protobuf:"bytes,1,opt,name=workflow_event,json=workflowEvent,proto3,oneof"`
+	WorkflowEvent *SlotOwner_WorkflowEventOwner `protobuf:"bytes,1,opt,name=workflow_event,json=workflowEvent,proto3,oneof"`
 }
 
 type SlotOwner_Component struct {
@@ -113,7 +113,7 @@ func (*SlotOwner_WorkflowEvent) isSlotOwner_Owner() {}
 func (*SlotOwner_Component) isSlotOwner_Owner() {}
 
 // WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.
-type WorkflowEventOwner struct {
+type SlotOwner_WorkflowEventOwner struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	WorkflowId string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
 	RunId      string                 `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -123,20 +123,20 @@ type WorkflowEventOwner struct {
 	sizeCache        protoimpl.SizeCache
 }
 
-func (x *WorkflowEventOwner) Reset() {
-	*x = WorkflowEventOwner{}
+func (x *SlotOwner_WorkflowEventOwner) Reset() {
+	*x = SlotOwner_WorkflowEventOwner{}
 	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *WorkflowEventOwner) String() string {
+func (x *SlotOwner_WorkflowEventOwner) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*WorkflowEventOwner) ProtoMessage() {}
+func (*SlotOwner_WorkflowEventOwner) ProtoMessage() {}
 
-func (x *WorkflowEventOwner) ProtoReflect() protoreflect.Message {
+func (x *SlotOwner_WorkflowEventOwner) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -148,26 +148,26 @@ func (x *WorkflowEventOwner) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use WorkflowEventOwner.ProtoReflect.Descriptor instead.
-func (*WorkflowEventOwner) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP(), []int{1}
+// Deprecated: Use SlotOwner_WorkflowEventOwner.ProtoReflect.Descriptor instead.
+func (*SlotOwner_WorkflowEventOwner) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP(), []int{0, 0}
 }
 
-func (x *WorkflowEventOwner) GetWorkflowId() string {
+func (x *SlotOwner_WorkflowEventOwner) GetWorkflowId() string {
 	if x != nil {
 		return x.WorkflowId
 	}
 	return ""
 }
 
-func (x *WorkflowEventOwner) GetRunId() string {
+func (x *SlotOwner_WorkflowEventOwner) GetRunId() string {
 	if x != nil {
 		return x.RunId
 	}
 	return ""
 }
 
-func (x *WorkflowEventOwner) GetScheduledEventId() int64 {
+func (x *SlotOwner_WorkflowEventOwner) GetScheduledEventId() int64 {
 	if x != nil {
 		return x.ScheduledEventId
 	}
@@ -178,16 +178,16 @@ var File_temporal_server_api_flowcontrol_v1_message_proto protoreflect.FileDescr
 
 const file_temporal_server_api_flowcontrol_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"0temporal/server/api/flowcontrol/v1/message.proto\x12\"temporal.server.api.flowcontrol.v1\x1a.temporal/server/api/persistence/v1/chasm.proto\"\xcc\x01\n" +
-	"\tSlotOwner\x12_\n" +
-	"\x0eworkflow_event\x18\x01 \x01(\v26.temporal.server.api.flowcontrol.v1.WorkflowEventOwnerH\x00R\rworkflowEvent\x12U\n" +
-	"\tcomponent\x18\x02 \x01(\v25.temporal.server.api.persistence.v1.ChasmComponentRefH\x00R\tcomponentB\a\n" +
-	"\x05owner\"z\n" +
+	"0temporal/server/api/flowcontrol/v1/message.proto\x12\"temporal.server.api.flowcontrol.v1\x1a.temporal/server/api/persistence/v1/chasm.proto\"\xd2\x02\n" +
+	"\tSlotOwner\x12i\n" +
+	"\x0eworkflow_event\x18\x01 \x01(\v2@.temporal.server.api.flowcontrol.v1.SlotOwner.WorkflowEventOwnerH\x00R\rworkflowEvent\x12U\n" +
+	"\tcomponent\x18\x02 \x01(\v25.temporal.server.api.persistence.v1.ChasmComponentRefH\x00R\tcomponent\x1az\n" +
 	"\x12WorkflowEventOwner\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12,\n" +
-	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventIdB6Z4go.temporal.io/server/api/flowcontrol/v1;flowcontrolb\x06proto3"
+	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventIdB\a\n" +
+	"\x05ownerB6Z4go.temporal.io/server/api/flowcontrol/v1;flowcontrolb\x06proto3"
 
 var (
 	file_temporal_server_api_flowcontrol_v1_message_proto_rawDescOnce sync.Once
@@ -203,12 +203,12 @@ func file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP() []byte 
 
 var file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_temporal_server_api_flowcontrol_v1_message_proto_goTypes = []any{
-	(*SlotOwner)(nil),            // 0: temporal.server.api.flowcontrol.v1.SlotOwner
-	(*WorkflowEventOwner)(nil),   // 1: temporal.server.api.flowcontrol.v1.WorkflowEventOwner
-	(*v1.ChasmComponentRef)(nil), // 2: temporal.server.api.persistence.v1.ChasmComponentRef
+	(*SlotOwner)(nil),                    // 0: temporal.server.api.flowcontrol.v1.SlotOwner
+	(*SlotOwner_WorkflowEventOwner)(nil), // 1: temporal.server.api.flowcontrol.v1.SlotOwner.WorkflowEventOwner
+	(*v1.ChasmComponentRef)(nil),         // 2: temporal.server.api.persistence.v1.ChasmComponentRef
 }
 var file_temporal_server_api_flowcontrol_v1_message_proto_depIdxs = []int32{
-	1, // 0: temporal.server.api.flowcontrol.v1.SlotOwner.workflow_event:type_name -> temporal.server.api.flowcontrol.v1.WorkflowEventOwner
+	1, // 0: temporal.server.api.flowcontrol.v1.SlotOwner.workflow_event:type_name -> temporal.server.api.flowcontrol.v1.SlotOwner.WorkflowEventOwner
 	2, // 1: temporal.server.api.flowcontrol.v1.SlotOwner.component:type_name -> temporal.server.api.persistence.v1.ChasmComponentRef
 	2, // [2:2] is the sub-list for method output_type
 	2, // [2:2] is the sub-list for method input_type

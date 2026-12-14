@@ -18,12 +18,11 @@ message SlotOwner {
     // created, so it differs between attempts; compare the other fields to tell owners apart.
     temporal.server.api.persistence.v1.ChasmComponentRef component = 2;
   }
-}
-
-// WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.
-message WorkflowEventOwner {
-  string workflow_id = 1;
-  string run_id = 2;
-  // The activity's or workflow task's scheduled event.
-  int64 scheduled_event_id = 3;
+  // WorkflowEventOwner identifies a task of a workflow run by the event that scheduled it.
+  message WorkflowEventOwner {
+    string workflow_id = 1;
+    string run_id = 2;
+    // The activity's or workflow task's scheduled event.
+    int64 scheduled_event_id = 3;
+  }
 }
