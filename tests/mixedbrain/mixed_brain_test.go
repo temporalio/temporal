@@ -130,18 +130,10 @@ func TestMixedBrain(t *testing.T) {
 	runID := fmt.Sprintf("mixed-brain-%d", time.Now().Unix())
 
 	t.Run("start current server", func(st *testing.T) {
-		currentDynamicConfig := map[string]any{
-			// TODO: remove this override once v1.32.4 is tagged. Mixed Brain pairs main with the
-			// latest v1.32.* tag, and v1.32.3 predates the CreateSchedule cross-path sentinel fix
-			// (#13735), so main's default V2 (CHASM) schedule creation fails cross-version retries
-			// against it. Pin main to V1 creation so both servers use the same create path.
-			"history.enableCHASMSchedulerCreation": false,
-		}
 		// Server processes use the parent t so their context survives this sub-test.
 		currentSrv, currentLogFile = startDevServer(t, "current", currentLog, devserver.Options{
-			SourceDir:           sourceRoot(),
-			Persistence:         persistence,
-			DynamicConfigValues: currentDynamicConfig,
+			SourceDir:   sourceRoot(),
+			Persistence: persistence,
 		})
 
 		var err error
