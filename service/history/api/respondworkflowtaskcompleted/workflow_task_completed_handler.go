@@ -494,6 +494,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 				attr,
 				executionInfo.WorkflowRunTimeout,
 				executionInfo.TaskQueue,
+				handler.mutableState.HasExclusiveBinding(),
 			)
 		},
 	); err != nil || handler.stopProcessing {

@@ -10,8 +10,10 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -106,7 +108,7 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
-		true,
+		false,
 		`VisibilityAllowList is the config to allow list of values for regular types`,
 	)
 	SuppressErrorSetSystemSearchAttribute = NewNamespaceBoolSetting(
@@ -1250,6 +1252,11 @@ token and are checked again by the receiving cluster.`,
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
 	)
+	FrontendRejectNexusSystemCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusSystemCallbackHeaders",
+		false,
+		`Reject new temporal://system Nexus completion callbacks with user headers. This setting does not reject external callback headers. Temporal-Callback-Token, nexus-operation-token, and nexus-operation-id are exempt.`,
+	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",
 		32,
@@ -1436,8 +1443,15 @@ Default is 0, means, namespace will be deleted immediately.`,
 	MatchingNamespaceRPS = NewNamespaceIntSetting(
 		"matching.namespaceRPS",
 		0,
-		`MatchingNamespaceRPS is namespace rate limit per second for each matching host. 
+		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
+	)
+	MatchingMaxLoadedSingleSessionQueuesGlobal = NewGlobalIntSetting(
+		"matching.maxLoadedSingleSessionQueuesGlobal",
+		1000,
+		`Cluster-wide maximum number of loaded single-session sticky partitions per namespace.
+Each matching node enforces the limit divided by the number of matching nodes, rounded down.
+A non-positive value disables enforcement.`,
 	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
 		"matching.persistenceMaxQPS",
@@ -1871,6 +1885,16 @@ movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new
 		1000,
 		"Maximum number of fairness key weight overrides that can be configured for a task queue at a time.",
 	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
+	)
 	MatchingEnableWorkerPluginMetrics = NewGlobalBoolSetting(
 		"matching.enableWorkerPluginMetrics",
 		false,
@@ -2036,7 +2060,7 @@ replaces a page token's branch token when it identifies the current branch but h
 	HistoryNamespaceRPS = NewNamespaceIntSetting(
 		"history.namespaceRPS",
 		0,
-		`HistoryNamespaceRPS is namespace rate limit per second for each history host. 
+		`HistoryNamespaceRPS is namespace rate limit per second for each history host.
 If value less or equal to 0, will fall back to HistoryRPS`,
 	)
 	HistoryPersistenceMaxQPS = NewGlobalIntSetting(
@@ -3316,11 +3340,11 @@ a low priority workflow lock before subsequent stream sender conversion attempts
 		`HistoryTaskDLQInternalErrors causes history task processing to send tasks failing with serviceerror.Internal to
 the dlq (or will drop them if not enabled)`,
 	)
-	HistoryTaskDLQErrorPattern = NewGlobalStringSetting(
-		"history.TaskDLQErrorPattern",
-		"",
-		`HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
-that task will be sent to DLQ.`,
+	HistoryTaskDLQErrorRules = NewGlobalTypedSettingWithConverter(
+		"history.TaskDLQErrorRules",
+		ConvertTaskDLQErrorRules,
+		nil,
+		`HistoryTaskDLQErrorRules is a list of rules. A task whose processing error matches any rule is sent to DLQ.`,
 	)
 
 	MaxLocalParentWorkflowVerificationDuration = NewGlobalDurationSetting(
@@ -3355,6 +3379,11 @@ that task will be sent to DLQ.`,
 		`ReplicationLowPriorityTaskParallelism is the number of executions' low priority replication tasks that can be processed in parallel`,
 	)
 
+	EnableReplicationContinueAsNewHistoryBatching = NewGlobalBoolSetting(
+		"history.enableReplicationContinueAsNewHistoryBatching",
+		false,
+		`EnableReplicationContinueAsNewHistoryBatching writes the current run's closing history batch together with the successor's opening batch during state-based replication.`,
+	)
 	EnableReplicationTaskBatching = NewGlobalBoolSetting(
 		"history.EnableReplicationTaskBatching",
 		false,
@@ -3557,7 +3586,7 @@ also accepted and applies to all appends. An invalid value disables the rate lim
 		true,
 		`If true, the run created by ResetWorkflowExecution is tagged with the reset request's ID, so a retry
 with the same request ID returns the existing reset run instead of creating another one. If false, the
-reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old 
+reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old
 behavior, and will be removed in the future.`,
 	)
 	EnableSignalWithStartRequestIDDeduplication = NewNamespaceBoolSetting(
@@ -4000,7 +4029,7 @@ When enabled, the scavenger will delete completed workflow execution data that a
 		"worker.adminBatcherGlobalRPS",
 		0,
 		`AdminBatcherGlobalRPS controls the rps of all admin batch operations across all worker hosts.
-The configured value will be divided by the number of worker hosts to get the per host rps limit. 
+The configured value will be divided by the number of worker hosts to get the per host rps limit.
 0 means no global limit and each host will use AdminBatcherHostRPS.`,
 	)
 	WorkerParentCloseMaxConcurrentActivityExecutionSize = NewGlobalIntSetting(
@@ -4215,5 +4244,22 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"system.timeSkippingMaxAccumulatedDuration",
 		10*365*24*time.Hour,
 		"TimeSkippingMaxAccumulatedDuration caps the total time skipped by an execution.",
+	)
+
+	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
+		"testing.failpointRules",
+		func(value any) (failpoint.RuleSetSpec, error) {
+			spec, err := failpoint.DecodeRules(value)
+			if err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			return spec, nil
+		},
+		failpoint.RuleSetSpec{},
+		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
+A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

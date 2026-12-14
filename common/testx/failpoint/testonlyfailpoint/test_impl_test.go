@@ -1,11 +1,12 @@
 //go:build test_dep
 
-package testhooks
+package testonlyfailpoint
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/failpoint"
 )
 
 type scopeID string
@@ -173,4 +174,33 @@ func TestHookScopes(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, 42, value)
 	})
+}
+
+func TestHooksOnRegistry(t *testing.T) {
+	scope := scopeID("scope1")
+
+	t.Run("hooks on the same registry are shared", func(t *testing.T) {
+		registry := failpoint.NewRegistry()
+		t.Cleanup(Set(NewTestHooksOn(registry), intKey, 7, scope))
+
+		value, ok := Get(NewTestHooksOn(registry), intKey, scope)
+		require.True(t, ok)
+		require.Equal(t, 7, value)
+	})
+
+	t.Run("hooks on different registries are isolated", func(t *testing.T) {
+		t.Cleanup(Set(NewTestHooksOn(failpoint.NewRegistry()), intKey, 7, scope))
+
+		_, ok := Get(NewTestHooksOn(failpoint.NewRegistry()), intKey, scope)
+		require.False(t, ok)
+	})
+
+	t.Run("a nil registry has no hooks", func(t *testing.T) {
+		_, ok := Get(NewTestHooksOn(nil), intKey, scope)
+		require.False(t, ok)
+	})
+}
+
+func TestEnabled(t *testing.T) {
+	require.True(t, Enabled)
 }

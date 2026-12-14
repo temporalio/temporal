@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -35,6 +36,16 @@ type concurrencyState struct {
 	// (for now, until we add suspension)
 	goroCancel         context.CancelFunc
 	waiterWakePriority wakePriority // wake priority in use by current call
+	// The slots hint is the latest limiter state reported by the concurrency service, either
+	// directly or passed on by another partition. Unlike tokens, it doesn't include Wait
+	// responses, which are wake signals for this node only, or tokens taken locally since. This
+	// is what we pass on to other partitions.
+	// TODO(fc): generation is not enough to really exclude stale hints, it only updates when
+	// slots goes to zero. we could use a server-side "hintSeq" that has more granularity than
+	// generation.
+	slotsHintGeneration int64
+	slotsHint           int32
+	hasSlotsHint        bool
 }
 
 func (r *Readiness) getConcurrencyLimiter(nsID namespace.ID, key string) *concurrencyState {
@@ -96,17 +107,22 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 func (cs *concurrencyState) reserve(
 	ctx context.Context,
 	slotID string,
+	owner *taskqueuespb.SlotOwner,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 ) error {
 	// TODO(fc): consider doing this from history to make invalid tasks cheaper to invalidate
-	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+	req := &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
 		ReserveSlots:        []string{slotID},
 		ConfigUpdate:        configUpdate,
 		ConfigUpdateVersion: configUpdateVersion,
-	})
+	}
+	if owner != nil {
+		req.ReserveSlotOwners = []*taskqueuespb.SlotOwner{owner}
+	}
+	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -155,7 +171,8 @@ func (cs *concurrencyState) cancelReserve(ctx context.Context, slotID string) {
 	}()
 }
 
-// reportConcurrencySlotsHint is the BatchingClient's HintHandler.
+// reportConcurrencySlotsHint is the BatchingClient's HintHandler. Callers of Batch hold pins on
+// the limiter, so we don't need to create it if it's missing.
 func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int64, slots int32) {
 	rs := r.getShard(namespace.ID(namespaceID))
 	rs.lock.Lock()
@@ -166,9 +183,15 @@ func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int6
 	}
 }
 
+// reportSlotsHint updates cached state from available slots reported by the concurrency
+// service, either directly or passed on by another partition.
 func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyMode) {
 	_ = cs.rs.update(cs, mode, func() error {
-		cs.updateTokensLocked(gen, slots)
+		if cs.updateTokensLocked(gen, slots) {
+			cs.slotsHintGeneration = gen
+			cs.slotsHint = slots
+			cs.hasSlotsHint = true
+		}
 		return nil
 	})
 }
@@ -183,10 +206,6 @@ func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, mode
 }
 
 // updateTokensLocked returns false if gen is older than our current state.
-//
-// TODO(fc): generation is not enough to really exclude stale hints, it only updates when
-// slots goes to zero. we could use a server-side "hintSeq" that has more granularity than
-// generation.
 func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
 	if gen < cs.generation || tokens < 0 {
 		return false
@@ -195,6 +214,22 @@ func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
 	cs.tokens = tokens
 	cs.tokensSeq++
 	return true
+}
+
+// getSlotsHint returns the slots hint to pass on to other partitions, or nil if we don't have
+// one.
+func (cs *concurrencyState) getSlotsHint() *taskqueuespb.LimiterHint {
+	cs.rs.lock.Lock()
+	defer cs.rs.lock.Unlock()
+	if !cs.hasSlotsHint {
+		return nil
+	}
+	return &taskqueuespb.LimiterHint{
+		LimiterType:        enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:                cs.limiterKey(),
+		Generation:         cs.slotsHintGeneration,
+		AvailableSlotsHint: cs.slotsHint,
+	}
 }
 
 func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {

@@ -635,3 +635,53 @@ func TestSpeculativeDispatchFallsBackWhenStickyWorkerUnavailable(t *testing.T) {
 	_, err := u.OnSuccess(context.Background())
 	require.ErrorIs(t, err, namespaceErr)
 }
+
+/*
+TestSpeculativeDispatchUnbindsSessionWorkflowWhenWorkerUnavailable tests speculative dispatch for a workflow bound to a
+single-session or multi-session worker:
+ 1. Dispatch the task to the bound worker's sticky queue S and return StickyWorkerUnavailable from Matching.
+ 2. Unbind the workflow instead of retrying on the normal queue: the unbind looks up the workflow's namespace, whose
+    injected error stops it, so the task is not dispatched again.
+ 3. Reach the later namespace lookup, whose injected error confirms dispatch continued past the failed unbind.
+*/
+func TestSpeculativeDispatchUnbindsSessionWorkflowWhenWorkerUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		sessionState *persistencespb.SessionState
+	}{
+		{name: "single-session", sessionState: &persistencespb.SessionState{ExclusiveWorker: true}},
+		{name: "multi-session", sessionState: &persistencespb.SessionState{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			client := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+			shard := historyi.NewMockShardContext(ctrl)
+			registry := namespace.NewMockRegistry(ctrl)
+			namespaceErr := serviceerror.NewNamespaceNotFound("namespace")
+			wfKey := definition.NewWorkflowKey(namespace.NewID().String(), "workflow", "run")
+			var lookups []namespace.ID
+			registry.EXPECT().GetNamespaceByID(gomock.Any()).DoAndReturn(func(id namespace.ID) (*namespace.Namespace, error) {
+				lookups = append(lookups, id)
+				return nil, namespaceErr
+			}).Times(2)
+			shard.EXPECT().GetNamespaceRegistry().Return(registry).AnyTimes()
+			shard.EXPECT().NewVectorClock().Return(&clockspb.VectorClock{}, nil).AnyTimes()
+			shard.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *matchingservice.AddWorkflowTaskRequest, _ ...grpc.CallOption) (*matchingservice.AddWorkflowTaskResponse, error) {
+					require.Equal(t, "S", req.GetTaskQueue().GetName())
+					return nil, &serviceerrors.StickyWorkerUnavailable{}
+				})
+			u := &Updater{
+				req: createUpdateRequest("update"), shardCtx: shard, matchingClient: client, wfKey: wfKey,
+				scheduledEventID: 5, taskQueue: &taskqueuepb.TaskQueue{Name: "S", Kind: enumspb.TASK_QUEUE_KIND_STICKY},
+				normalTaskQueueName: "foo", sessionState: tc.sessionState,
+			}
+			_, err := u.OnSuccess(context.Background())
+			require.ErrorIs(t, err, namespaceErr)
+			require.Equal(t, []namespace.ID{namespace.ID(wfKey.NamespaceID), ""}, lookups, "the unbind looks up the workflow's namespace first")
+		})
+	}
+}

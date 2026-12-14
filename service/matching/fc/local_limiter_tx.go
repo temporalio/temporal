@@ -40,6 +40,13 @@ func (llt *localLimiterTx) close() {
 	llt.lls.unpin()
 }
 
+func (llt *localLimiterTx) hint() *taskqueuespb.LimiterHint {
+	return nil // local limiters are not shared across partitions
+}
+
+func (llt *localLimiterTx) applyHint(*taskqueuespb.LimiterHint) {
+}
+
 func (llt *localLimiterTx) ref() *taskqueuespb.LimiterRef {
 	return nil
 }
