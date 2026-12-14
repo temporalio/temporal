@@ -5406,7 +5406,7 @@ func (m *createWorkflowExecutionRequestMatcher) String() string {
 
 /*
 TestRecordWorkflowTaskStartedBindsMultiSessionWorker tests a workflow task start by a session worker, after one
-completed workflow task. Every case runs for a multi-session worker; the single-session cases repeat them for a
+completed workflow task, or on the first one for a single-session acquisition. Every case runs for a multi-session worker; the single-session cases repeat them for a
 single-session worker whose stable identity is the same queue name:
  1. Start from the normal queue for an unbound workflow, or for one bound to worker X; or start from the worker's own
     sticky queue for a workflow bound to it.
@@ -5460,9 +5460,13 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.mockEventsCache, tests.LocalNamespaceEntry,
 				we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
 			addWorkflowExecutionStartedEvent(ms, we, "wType", tl, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, "identity")
-			first := addWorkflowTaskScheduledEvent(ms)
-			started := addWorkflowTaskStartedEvent(ms, first.ScheduledEventID, tl, "identity")
-			addWorkflowTaskCompletedEvent(&s.Suite, ms, first.ScheduledEventID, started.GetEventId(), "identity")
+			var started *historypb.HistoryEvent
+			// A single-session worker acquires a workflow only on its first workflow task.
+			if !tc.single || tc.boundTo != "" {
+				first := addWorkflowTaskScheduledEvent(ms)
+				started = addWorkflowTaskStartedEvent(ms, first.ScheduledEventID, tl, "identity")
+				addWorkflowTaskCompletedEvent(&s.Suite, ms, first.ScheduledEventID, started.GetEventId(), "identity")
+			}
 			if tc.boundTo != "" {
 				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: tc.single}
 				ms.GetExecutionInfo().StickyTaskQueue = tc.boundTo

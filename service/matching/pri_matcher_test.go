@@ -107,8 +107,8 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		newFCManager(partition, rateLimitManager, readiness),
 		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
-		func() bool { return true },
-		func() error { return nil },
+		func() string { return "workflow" },
+		func(string) error { return nil },
 	)
 }
 
@@ -986,7 +986,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler,
 			newFCManager(childPartition, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
-			func() bool { return true }, func() error { return nil },
+			func() string { return "workflow" }, func(string) error { return nil },
 		)
 		tm.Start()
 		defer tm.Stop()
@@ -1059,7 +1059,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
 			s.logger, metrics.NoopMetricsHandler,
 			newFCManager(child, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
-			func() bool { return true }, func() error { return nil })
+			func() string { return "workflow" }, func(string) error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)
 		addTasks := func(firstID int64) {
@@ -1119,7 +1119,7 @@ func (s *PriMatcherSuite) TestSingleSessionStickyPollSkipsPriorityForwarder() {
 			}).AnyTimes()
 		tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
 		tm.partition = testMatcherTaskQueue.StickyPartition("session")
-		tm.isExclusiveWorkerAssigned = func() bool { return true }
+		tm.exclusiveWorkerWorkflowID = func() string { return "workflow" }
 		defer tm.Stop()
 		tm.UpdateRemotePriorityBacklogs(remotePriorityBacklogSet{
 			{partition: 2, priority: tm.config.DefaultPriorityKey}: {},
@@ -1207,7 +1207,7 @@ TestSingleSessionAcquisitionPoll checks the initial acquisition request:
  1. Forward an unassigned session's poll to the normal queue with its original metadata and deadline.
  2. Persist assignment only when the forwarded poll returns a workflow task.
  3. Verify success, empty response, NoWait, RPC failure, and assignment failure without mutating caller metadata. A failed
-    assignment write still returns the acquired task.
+    assignment write drops the acquired task: the worker is only handed a persisted assignment.
 */
 func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 	for _, tc := range []struct {
@@ -1235,10 +1235,12 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 			tm.partition = testMatcherTaskQueue.StickyPartition("session")
 			defer tm.Stop()
 			var assigned atomic.Bool
-			tm.isExclusiveWorkerAssigned = assigned.Load
+			tm.exclusiveWorkerWorkflowID = assignedWorkflowID(&assigned)
 			assignmentCalls := 0
-			tm.assignExclusiveWorker = func() error {
+			var assignedID string
+			tm.assignExclusiveWorker = func(workflowID string) error {
 				assignmentCalls++
+				assignedID = workflowID
 				if tc.assignmentErr != nil {
 					return tc.assignmentErr
 				}
@@ -1254,7 +1256,10 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 				workerControlTaskQueue: tv.Any().String(),
 				conditions:             &matchingservice.PollConditions{NoWait: tc.noWait},
 			}
-			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{
+				TaskToken:         []byte("token"),
+				WorkflowExecution: tv.WorkflowExecution(),
+			}
 			if tc.empty {
 				response.TaskToken = nil
 			}
@@ -1283,8 +1288,10 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 				require.ErrorIs(t, err, tc.forwardErr)
 			case tc.empty:
 				require.ErrorIs(t, err, errNoTasks)
+			case tc.assignmentErr != nil:
+				require.ErrorIs(t, err, tc.assignmentErr)
+				require.Nil(t, task)
 			default:
-				// A failed assignment write still returns the task, which History already started for this worker.
 				require.NoError(t, err)
 				require.Same(t, response, task.pollWorkflowTaskQueueResponse())
 			}
@@ -1292,6 +1299,7 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 				require.Zero(t, assignmentCalls)
 			} else {
 				require.Equal(t, 1, assignmentCalls)
+				require.Equal(t, tv.WorkflowID(), assignedID)
 			}
 			require.Equal(t, !tc.empty && tc.forwardErr == nil && tc.assignmentErr == nil, assigned.Load())
 			require.False(t, metadata.isSingleSessionAcquisitionInProgress(), "acquisition must not mutate caller metadata")
@@ -1341,7 +1349,7 @@ func (s *PriMatcherSuite) TestSingleSessionConcurrentAcquisition() {
 				tm.partition = testMatcherTaskQueue.StickyPartition("session")
 				defer tm.Stop()
 				var assigned atomic.Bool
-				tm.isExclusiveWorkerAssigned = assigned.Load
+				tm.exclusiveWorkerWorkflowID = assignedWorkflowID(&assigned)
 				metadata := &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
 					Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tm.partition.RpcName()},
@@ -1389,7 +1397,7 @@ func (s *PriMatcherSuite) TestSingleSessionConcurrentAcquisition() {
 						})
 				}
 				var assignmentCalls atomic.Int32
-				tm.assignExclusiveWorker = func() error {
+				tm.assignExclusiveWorker = func(string) error {
 					if tc.persistBlocked {
 						if err := block(ctx); err != nil {
 							return err
@@ -1436,8 +1444,8 @@ func (s *PriMatcherSuite) TestSingleSessionConcurrentAcquisition() {
 				other := s.newTestMatcher(ctx, testMatcherOpts{client: client})
 				other.partition = testMatcherTaskQueue.StickyPartition("other-session")
 				defer other.Stop()
-				other.isExclusiveWorkerAssigned = func() bool { return false }
-				other.assignExclusiveWorker = func() error { return nil }
+				other.exclusiveWorkerWorkflowID = func() string { return "" }
+				other.assignExclusiveWorker = func(string) error { return nil }
 				client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).Return(response, nil)
 				task, err = other.Poll(ctx, &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
 					Admission: &sessionpb.WorkerSessionOptions_SingleSession{
@@ -1511,8 +1519,8 @@ func (s *PriMatcherSuite) TestSingleSessionEmptyAcquisitionCanRetry() {
 	tm.partition = testMatcherTaskQueue.StickyPartition("session")
 	defer tm.Stop()
 	var assigned atomic.Bool
-	tm.isExclusiveWorkerAssigned = assigned.Load
-	tm.assignExclusiveWorker = func() error {
+	tm.exclusiveWorkerWorkflowID = assignedWorkflowID(&assigned)
+	tm.assignExclusiveWorker = func(string) error {
 		assigned.Store(true)
 		return nil
 	}
@@ -1559,8 +1567,8 @@ func (s *PriMatcherSuite) TestSingleSessionWaitingPollContext() {
 				tm.partition = testMatcherTaskQueue.StickyPartition("session")
 				defer tm.Stop()
 				var assigned atomic.Bool
-				tm.isExclusiveWorkerAssigned = assigned.Load
-				tm.assignExclusiveWorker = func() error {
+				tm.exclusiveWorkerWorkflowID = assignedWorkflowID(&assigned)
+				tm.assignExclusiveWorker = func(string) error {
 					assigned.Store(true)
 					return nil
 				}
@@ -1704,5 +1712,15 @@ func (s *PriMatcherSuite) testValidatorBatchBypassesFlowControl(rate float64, va
 	}
 	if valid {
 		s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
+	}
+}
+
+// assignedWorkflowID reports a test workflow as the acquired workflow once assigned is set.
+func assignedWorkflowID(assigned *atomic.Bool) func() string {
+	return func() string {
+		if assigned.Load() {
+			return "workflow"
+		}
+		return ""
 	}
 }
