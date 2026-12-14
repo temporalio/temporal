@@ -1464,7 +1464,9 @@ pollLoop:
 		if err = task.fcTx.Commit(ctx); err != nil {
 			// TODO(fc): consider fast recovery protocol
 			e.flowControlCommitFailed(task, taskQueueName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, err)
-			// we must drop the task here!
+			// We should drop the task here! (RecordStarted already succeeded, so matching
+			// can't retry it, and also shouldn't dispatch it without a committed slot. The
+			// activity will be retried by history after its start-to-close/heartbeat timeout.)
 			task.finish(dropReasonFlowControlCommitFailed)
 			continue pollLoop
 		}
