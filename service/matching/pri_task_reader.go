@@ -348,8 +348,8 @@ func (tr *priTaskReader) addErrorBehavior(task *internalTask, err error) dropRea
 		if sessionDirective.GetIsExclusiveWorkerAssigned() {
 			// A pinned single-session workflow's task is never refused, and auto-upgrade is not supported on single-session
 			// workers. An unversioned single-session workflow's task is refused once its task queue gets a Current version.
-			// TODO (Shivam): such a task is dropped, and the workflow waits until its run times out; handle exclusive
-			// bindings on versioned task queues (MTC-934).
+			// TODO (Shivam): such a backlogged task is dropped and the workflow stays bound when its task queue goes from
+			// unversioned to versioned. Handle it with versioning and sessions (MTC-934).
 			tr.throttledLogger.Warn("dropping a spooled task of a workflow bound to a single-session worker that the sticky queue refused")
 			return dropReasonStickyWorkerUnavailable // drop the task
 		}
