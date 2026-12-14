@@ -18,11 +18,13 @@ func TestContextWithSchedulerPrincipal(t *testing.T) {
 		name         string
 		endpointName string
 		principal    *commonpb.Principal
+		propagate    bool
 		expected     *commonpb.Principal
 	}{
-		{name: "replaces the principal in ctx", endpointName: "endpoint", principal: scheduler, expected: scheduler},
-		{name: "no recorded principal clears the principal in ctx", endpointName: "endpoint"},
-		{name: "system endpoint gets no principal", endpointName: SystemEndpoint, principal: scheduler},
+		{name: "replaces the principal in ctx", endpointName: "endpoint", principal: scheduler, propagate: true, expected: scheduler},
+		{name: "no recorded principal clears the principal in ctx", endpointName: "endpoint", propagate: true},
+		{name: "propagation disabled clears the principal in ctx", endpointName: "endpoint", principal: scheduler, propagate: false},
+		{name: "system endpoint gets no principal", endpointName: SystemEndpoint, principal: scheduler, propagate: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -31,7 +33,7 @@ func TestContextWithSchedulerPrincipal(t *testing.T) {
 			ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(headers.ClientNameHeaderName, "sdk"))
 			ctx = headers.SetPrincipal(ctx, &commonpb.Principal{Type: "users", Name: "task-caller", AuthContext: []byte("task-id")})
 			ctx = headers.Propagate(ctx)
-			ctx = ContextWithSchedulerPrincipal(ctx, tt.endpointName, tt.principal)
+			ctx = ContextWithSchedulerPrincipal(ctx, tt.endpointName, tt.principal, tt.propagate)
 			protorequire.ProtoEqual(t, tt.expected, headers.GetPrincipal(ctx))
 
 			outgoing, ok := metadata.FromOutgoingContext(headers.Propagate(ctx))

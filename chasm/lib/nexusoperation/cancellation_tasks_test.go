@@ -72,10 +72,11 @@ func newCancellationTaskTestEnv(
 	handler := &cancellationInvocationTaskHandler{
 		nexusTaskHandlerBase: nexusTaskHandlerBase{
 			config: &Config{
-				EnablePrincipalPropagation: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
-				StateAccessBuffer:          dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
-				MinOutboundRequestTimeout:  dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-				UseNewFailureWireFormat:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				EnablePrincipalPropagation:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				EnableNexusEndpointNameFallback: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				StateAccessBuffer:               dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
+				MinOutboundRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+				UseNewFailureWireFormat:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 				RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
 					backoff.NewExponentialRetryPolicy(time.Second),
 				),
@@ -307,7 +308,7 @@ func TestCancellationLoadArgs_StandaloneFallsBackToRequestData(t *testing.T) {
 
 	args, err := cancellation.loadArgs(&chasm.MockContext{
 		HandleNow: func(chasm.Component) time.Time { return now },
-	}, false)
+	}, nil)
 	require.NoError(t, err)
 	protorequire.ProtoEqual(t, input, args.payload)
 	require.NotSame(t, &headers, &args.headers) // Confirm we make a copy.

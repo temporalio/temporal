@@ -795,11 +795,9 @@ func TestOperationLoadsSchedulerPrincipal(t *testing.T) {
 		for _, scope := range []struct {
 			name       string
 			standalone bool
-			propagate  bool
 		}{
 			{name: "workflow"},
-			{name: "standalone with propagation", standalone: true, propagate: true},
-			{name: "standalone without propagation", standalone: true},
+			{name: "standalone", standalone: true},
 		} {
 			t.Run(tc.name+"/"+scope.name, func(t *testing.T) {
 				t.Parallel()
@@ -820,17 +818,13 @@ func TestOperationLoadsSchedulerPrincipal(t *testing.T) {
 				cancellation := newCancellation(&nexusoperationpb.CancellationState{})
 				cancellation.Operation = chasm.NewMockParentPtr(op)
 
-				start, err := op.loadStartArgs(ctx, scope.propagate)
+				start, err := op.loadStartArgs(ctx, nil)
 				require.NoError(t, err)
-				cancel, err := cancellation.loadArgs(ctx, scope.propagate)
+				cancel, err := cancellation.loadArgs(ctx, nil)
 				require.NoError(t, err)
-				expected := tc.principal
-				if scope.standalone && !scope.propagate {
-					expected = nil
-				}
-				protorequire.ProtoEqual(t, expected, start.principal)
-				protorequire.ProtoEqual(t, expected, cancel.principal)
-				if expected != nil {
+				protorequire.ProtoEqual(t, tc.principal, start.principal)
+				protorequire.ProtoEqual(t, tc.principal, cancel.principal)
+				if tc.principal != nil {
 					require.NotSame(t, tc.principal, start.principal)
 					require.NotSame(t, tc.principal, cancel.principal)
 				}

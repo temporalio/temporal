@@ -150,7 +150,7 @@ func (b *nexusTaskHandlerBase) lookupEndpoint(ctx context.Context, ns *namespace
 	entry, err := b.endpointRegistry.GetByID(ctx, endpointID)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			if b.config == nil || b.config.EnableNexusEndpointNameFallback == nil || b.config.EnableNexusEndpointNameFallback(ns.Name().String()) {
+			if b.config.EnableNexusEndpointNameFallback(ns.Name().String()) {
 				// Endpoint was not found by ID, fall back to name lookup.
 				return b.endpointRegistry.GetByName(ctx, ns.ID(), endpointName)
 			}

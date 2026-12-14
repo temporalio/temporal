@@ -1064,7 +1064,8 @@ EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history. Requires EnablePrincipalHeader.`,
+workflow history, recorded on standalone Nexus operations, and propagated on outbound Nexus operation
+invocations. Requires EnablePrincipalHeader.`,
 	)
 	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enableStandaloneActivityPrincipalPropagation",

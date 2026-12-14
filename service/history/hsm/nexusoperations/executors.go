@@ -259,7 +259,12 @@ func (e taskExecutor) executeInvocationTask(ctx context.Context, env hsm.Environ
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		e.Config.EnablePrincipalPropagation(ns.Name().String()),
+	)
 	callCtx, cancel := context.WithTimeout(invocationCtx, callTimeout)
 	defer cancel()
 	// Set this value on the parent context so that our custom HTTP caller can mutate it since we cannot access response headers directly.
@@ -786,7 +791,12 @@ func (e taskExecutor) executeCancelationTask(ctx context.Context, env hsm.Enviro
 		callTimeout = min(callTimeout, args.scheduleToCloseTimeout-elapsedSinceScheduled)
 		timeoutType = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
 	}
-	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		e.Config.EnablePrincipalPropagation(ns.Name().String()),
+	)
 	callCtx, cancel := context.WithTimeout(invocationCtx, callTimeout)
 	defer cancel()
 
@@ -925,6 +935,7 @@ func (e taskExecutor) loadArgsForCancelation(ctx context.Context, env hsm.Enviro
 		if err != nil {
 			return err
 		}
+		// Cancellations carry the principal that scheduled the operation (not the canceller).
 		args.principal = common.CloneProto(event.GetPrincipal())
 		if attrs := event.GetNexusOperationScheduledEventAttributes(); attrs != nil {
 			args.headers = maps.Clone(attrs.GetNexusHeader())
@@ -1018,7 +1029,7 @@ func (e taskExecutor) lookupEndpoint(ctx context.Context, namespaceID namespace.
 	entry, err := e.EndpointRegistry.GetByID(ctx, endpointID)
 	if err != nil {
 		if errors.As(err, new(*serviceerror.NotFound)) {
-			if e.Config == nil || e.Config.EnableNexusEndpointNameFallback == nil || e.Config.EnableNexusEndpointNameFallback(namespaceName.String()) {
+			if e.Config.EnableNexusEndpointNameFallback(namespaceName.String()) {
 				return e.EndpointRegistry.GetByName(ctx, namespaceID, endpointName)
 			}
 		}

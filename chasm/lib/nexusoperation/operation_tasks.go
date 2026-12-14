@@ -78,8 +78,7 @@ func (h *operationInvocationTaskHandler) Execute(
 		return serviceerror.NewNotFoundf("failed to get namespace by ID: %v", err)
 	}
 
-	propagateStandalonePrincipal := h.config.EnablePrincipalPropagation(ns.Name().String())
-	args, err := chasm.ReadComponent(ctx, opRef, (*Operation).loadStartArgs, propagateStandalonePrincipal)
+	args, err := chasm.ReadComponent(ctx, opRef, (*Operation).loadStartArgs, nil)
 	if err != nil {
 		return err
 	}
@@ -144,7 +143,12 @@ func (h *operationInvocationTaskHandler) Execute(
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
 	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 

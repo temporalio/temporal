@@ -94,7 +94,7 @@ func (c *Cancellation) onFailed(ctx chasm.MutableContext, failure *failurepb.Fai
 // loadArgs loads the cancel arguments from the cancellation and its parent operation.
 func (c *Cancellation) loadArgs(
 	ctx chasm.Context,
-	propagateStandalonePrincipal bool,
+	_ chasm.NoValue,
 ) (cancelArgs, error) {
 	op := c.Operation.Get(ctx)
 
@@ -110,9 +110,9 @@ func (c *Cancellation) loadArgs(
 		invocationData = InvocationData{
 			Input:  requestData.GetInput(),
 			Header: requestData.GetNexusHeader(),
-		}
-		if propagateStandalonePrincipal {
-			invocationData.Principal = ctx.ExecutionInfo().StartedByPrincipal
+			// Cancellations carry the principal that scheduled the operation (not the canceller),
+			// matching workflow-backed operations which read the principal from NexusOperationScheduled.
+			Principal: ctx.ExecutionInfo().StartedByPrincipal,
 		}
 	}
 

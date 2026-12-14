@@ -82,13 +82,13 @@ type libraryParams struct {
 
 func newLibrary(params libraryParams) *Library {
 	return &Library{
-		config:                                     params.Config,
-		metricTagConfig:                            MetricTagConfiguration.Get(params.DynamicConfig),
-		destinationBlocked:                         params.DestinationBlocked,
-		destinationThrottled:                       params.DestinationThrottled,
-		handler:                                    params.Handler,
-		operationBackoffTaskHandler:                params.OperationBackoffTaskHandler,
-		operationInvocationTaskHandler:             params.OperationInvocationTaskHandler,
+		config:                         params.Config,
+		metricTagConfig:                MetricTagConfiguration.Get(params.DynamicConfig),
+		destinationBlocked:             params.DestinationBlocked,
+		destinationThrottled:           params.DestinationThrottled,
+		handler:                        params.Handler,
+		operationBackoffTaskHandler:    params.OperationBackoffTaskHandler,
+		operationInvocationTaskHandler: params.OperationInvocationTaskHandler,
 		operationScheduleToCloseTimeoutTaskHandler: params.OperationScheduleToCloseTimeoutTaskHandler,
 		operationScheduleToStartTimeoutTaskHandler: params.OperationScheduleToStartTimeoutTaskHandler,
 		operationStartToCloseTimeoutTaskHandler:    params.OperationStartToCloseTimeoutTaskHandler,

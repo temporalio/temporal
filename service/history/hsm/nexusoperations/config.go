@@ -170,6 +170,7 @@ type Config struct {
 	CallbackURLTemplate                  dynamicconfig.StringPropertyFn
 	UseNewFailureWireFormat              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableNexusEndpointNameFallback      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnablePrincipalPropagation           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	RecordCancelRequestCompletionEvents  dynamicconfig.BoolPropertyFn
 	MetricTagConfig                      dynamicconfig.TypedPropertyFn[chasmnexus.NexusMetricTagConfig]
 	RetryPolicy                          func() backoff.RetryPolicy
@@ -194,6 +195,7 @@ func ConfigProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		CallbackURLTemplate:                 CallbackURLTemplate.Get(dc),
 		UseNewFailureWireFormat:             chasmnexus.UseNewFailureWireFormat.Get(dc),
 		EnableNexusEndpointNameFallback:     chasmnexus.EnableNexusEndpointNameFallback.Get(dc),
+		EnablePrincipalPropagation:          dynamicconfig.EnablePrincipalPropagation.Get(dc),
 		RecordCancelRequestCompletionEvents: RecordCancelRequestCompletionEvents.Get(dc),
 		MetricTagConfig:                     MetricTagConfiguration.Get(dc),
 		RetryPolicy: func() backoff.RetryPolicy {

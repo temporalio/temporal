@@ -66,9 +66,9 @@ func GetValues(ctx context.Context, headerNames ...string) []string {
 	return headerValues
 }
 
-// Propagate propagates version headers from incoming context to outgoing context.
-// It copies all headers to outgoing context only if they are exist in incoming context
-// and doesn't exist in outgoing context already. The principal headers are copied only if
+// Propagate propagates headers from incoming context to outgoing context.
+// It copies all headers to outgoing context only if they exist in incoming context
+// and don't already exist in outgoing context. The principal headers are copied only if
 // none of them exist in outgoing context, so a principal is never assembled from two identities.
 func Propagate(ctx context.Context) context.Context {
 	headersToAppend := make([]string, 0, len(propagateHeaders)*2)

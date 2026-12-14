@@ -89,13 +89,14 @@ func newInvocationTaskTestEnv(
 	handler := &operationInvocationTaskHandler{
 		nexusTaskHandlerBase: nexusTaskHandlerBase{
 			config: &Config{
-				EnablePrincipalPropagation: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
-				StateAccessBuffer:          dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
-				MaxOperationTokenLength:    dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
-				MinOutboundRequestTimeout:  dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-				PayloadSizeLimit:           dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
-				CallbackURLTemplate:        dynamicconfig.GetTypedPropertyFn(callbackTmpl),
-				UseNewFailureWireFormat:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				EnablePrincipalPropagation:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				EnableNexusEndpointNameFallback: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				StateAccessBuffer:               dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
+				MaxOperationTokenLength:         dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
+				MinOutboundRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+				PayloadSizeLimit:                dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
+				CallbackURLTemplate:             dynamicconfig.GetTypedPropertyFn(callbackTmpl),
+				UseNewFailureWireFormat:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 				RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
 					backoff.NewExponentialRetryPolicy(time.Second),
 				),
@@ -1480,12 +1481,29 @@ func TestInvocationUsesSchedulerPrincipal(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name      string
-		principal *commonpb.Principal
+		name               string
+		principal          *commonpb.Principal
+		propagationEnabled bool
+		wantPrincipal      *commonpb.Principal
 	}{
-		{name: "no recorded principal"},
-		{name: "legacy principal", principal: &commonpb.Principal{Type: "users", Name: "scheduler"}},
-		{name: "with auth context", principal: &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}},
+		{name: "no recorded principal", propagationEnabled: true},
+		{
+			name:               "legacy principal",
+			principal:          &commonpb.Principal{Type: "users", Name: "scheduler"},
+			propagationEnabled: true,
+			wantPrincipal:      &commonpb.Principal{Type: "users", Name: "scheduler"},
+		},
+		{
+			name:               "with auth context",
+			principal:          &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+			propagationEnabled: true,
+			wantPrincipal:      &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+		},
+		{
+			name:               "propagation disabled drops recorded principal",
+			principal:          &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+			propagationEnabled: false,
+		},
 	} {
 		for _, cancel := range []bool{false, true} {
 			method := "start"
@@ -1509,12 +1527,12 @@ func TestInvocationUsesSchedulerPrincipal(t *testing.T) {
 				}
 				provider := func(ctx context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
 					clientCalls++
-					protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(ctx))
+					protorequire.ProtoEqual(t, tc.wantPrincipal, headers.GetPrincipal(ctx))
 					return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
 						BaseURL: "http://endpoint", Service: service, Serializer: commonnexus.PayloadSerializer,
 						HTTPCaller: func(request *http.Request) (*http.Response, error) {
 							httpCalls++
-							protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(request.Context()))
+							protorequire.ProtoEqual(t, tc.wantPrincipal, headers.GetPrincipal(request.Context()))
 							require.Empty(t, request.Header.Get(headers.PrincipalTypeHeaderName))
 							require.Empty(t, request.Header.Get(headers.PrincipalNameHeaderName))
 							require.Empty(t, request.Header.Get(headers.PrincipalAuthContextHeaderName))
@@ -1536,6 +1554,7 @@ func TestInvocationUsesSchedulerPrincipal(t *testing.T) {
 				if cancel {
 					cancellation := newCancellation(&nexusoperationpb.CancellationState{Status: nexusoperationpb.CANCELLATION_STATUS_SCHEDULED, Attempt: 1})
 					env := newCancellationTaskTestEnv(t, op, cancellation, data, registry, provider, metrics.NoopMetricsHandler, time.Hour)
+					env.handler.config.EnablePrincipalPropagation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.propagationEnabled)
 					env.setupReadComponent()
 					env.setupUpdateComponent()
 					ref := chasm.NewComponentRef[*Cancellation](chasm.ExecutionKey{NamespaceID: "ns-id"})
@@ -1545,6 +1564,7 @@ func TestInvocationUsesSchedulerPrincipal(t *testing.T) {
 				} else {
 					op.Status = nexusoperationpb.OPERATION_STATUS_SCHEDULED
 					env := newInvocationTaskTestEnv(t, op, data, registry, provider, metrics.NoopMetricsHandler, time.Hour)
+					env.handler.config.EnablePrincipalPropagation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.propagationEnabled)
 					env.setupReadComponent()
 					env.setupUpdateComponent()
 					ref := chasm.NewComponentRef[*Operation](chasm.ExecutionKey{NamespaceID: "ns-id"})
@@ -1600,6 +1620,7 @@ func TestSystemEndpointInvocationOmitsSchedulerPrincipal(t *testing.T) {
 				chasmRegistry.NexusEndpointProcessor.MustRegisterServiceProcessor(serviceProc)
 				cancellation := newCancellation(&nexusoperationpb.CancellationState{Status: nexusoperationpb.CANCELLATION_STATUS_SCHEDULED, Attempt: 1})
 				env := newCancellationTaskTestEnv(t, op, cancellation, data, nexustest.FakeEndpointRegistry{}, nil, metrics.NoopMetricsHandler, time.Hour)
+				env.handler.config.EnablePrincipalPropagation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 				historyClient := historyservicemock.NewMockHistoryServiceClient(env.ctrl)
 				historyClient.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(ctx context.Context, _ *historyservice.CancelNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.CancelNexusOperationResponse, error) {
@@ -1619,6 +1640,7 @@ func TestSystemEndpointInvocationOmitsSchedulerPrincipal(t *testing.T) {
 				chasmRegistry.NexusEndpointProcessor.MustRegisterServiceProcessor(serviceProc)
 				op.Status = nexusoperationpb.OPERATION_STATUS_SCHEDULED
 				env := newInvocationTaskTestEnv(t, op, data, nexustest.FakeEndpointRegistry{}, nil, metrics.NoopMetricsHandler, time.Hour)
+				env.handler.config.EnablePrincipalPropagation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 				historyClient := historyservicemock.NewMockHistoryServiceClient(env.ctrl)
 				historyClient.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 					func(ctx context.Context, _ *historyservice.StartNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {

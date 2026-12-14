@@ -353,7 +353,7 @@ func (o *Operation) HandleNexusCompletion(
 // loadStartArgs is a ReadComponent callback that loads the start arguments from the operation.
 func (o *Operation) loadStartArgs(
 	ctx chasm.Context,
-	propagateStandalonePrincipal bool,
+	_ chasm.NoValue,
 ) (startArgs, error) {
 	var (
 		invocationData InvocationData
@@ -386,9 +386,7 @@ func (o *Operation) loadStartArgs(
 					RunId:       ctx.ExecutionKey().RunID,
 				}),
 			},
-		}
-		if propagateStandalonePrincipal {
-			invocationData.Principal = ctx.ExecutionInfo().StartedByPrincipal
+			Principal: ctx.ExecutionInfo().StartedByPrincipal,
 		}
 	}
 

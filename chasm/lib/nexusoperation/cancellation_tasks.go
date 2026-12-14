@@ -108,8 +108,7 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		return serviceerror.NewNotFoundf("failed to get namespace by ID: %v", err)
 	}
 
-	propagateStandalonePrincipal := h.config.EnablePrincipalPropagation(ns.Name().String())
-	args, err := chasm.ReadComponent(ctx, cancelRef, (*Cancellation).loadArgs, propagateStandalonePrincipal)
+	args, err := chasm.ReadComponent(ctx, cancelRef, (*Cancellation).loadArgs, nil)
 	if err != nil {
 		return err
 	}
@@ -140,7 +139,12 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		}
 	}
 
-	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
 	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 

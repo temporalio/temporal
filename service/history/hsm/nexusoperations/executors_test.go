@@ -779,12 +779,14 @@ func TestProcessInvocationTask(t *testing.T) {
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
 				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
-					RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(tc.requestTimeout),
-					MaxOperationTokenLength: dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
-					MinRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-					PayloadSizeLimit:        dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
-					CallbackURLTemplate:     dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
-					UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					RequestTimeout:                  dynamicconfig.GetDurationPropertyFnFilteredByDestination(tc.requestTimeout),
+					MaxOperationTokenLength:         dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
+					MinRequestTimeout:               dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+					PayloadSizeLimit:                dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
+					CallbackURLTemplate:             dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
+					UseNewFailureWireFormat:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					EnableNexusEndpointNameFallback: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					EnablePrincipalPropagation:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 					RetryPolicy: func() backoff.RetryPolicy {
 						return backoff.NewExponentialRetryPolicy(time.Second)
 					},
@@ -1416,6 +1418,8 @@ func TestProcessCancelationTask(t *testing.T) {
 					MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
 					RecordCancelRequestCompletionEvents: dynamicconfig.GetBoolPropertyFn(true),
 					UseNewFailureWireFormat:             dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!tc.disableNewFailureWireFormat),
+					EnableNexusEndpointNameFallback:     dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					EnablePrincipalPropagation:          dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 					RetryPolicy: func() backoff.RetryPolicy {
 						return backoff.NewExponentialRetryPolicy(time.Second)
 					},
@@ -1494,8 +1498,10 @@ func TestProcessCancelationTask_OperationCompleted(t *testing.T) {
 	require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
 		LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 		Config: &nexusoperations.Config{
-			RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
-			UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+			RequestTimeout:                  dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
+			UseNewFailureWireFormat:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+			EnableNexusEndpointNameFallback: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+			EnablePrincipalPropagation:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 			RetryPolicy: func() backoff.RetryPolicy {
 				return backoff.NewExponentialRetryPolicy(time.Second)
 			},
@@ -1706,6 +1712,7 @@ func TestProcessCancelationTask_SystemEndpoint(t *testing.T) {
 					RequestTimeout:                      dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
 					MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
 					RecordCancelRequestCompletionEvents: dynamicconfig.GetBoolPropertyFn(true),
+					EnablePrincipalPropagation:          dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 					NumHistoryShards:                    4,
 					RetryPolicy: func() backoff.RetryPolicy {
 						return backoff.NewExponentialRetryPolicy(time.Second)
@@ -2128,13 +2135,14 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
 				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
-					RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
-					MinRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-					PayloadSizeLimit:        dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
-					MaxOperationTokenLength: dynamicconfig.GetIntPropertyFnFilteredByNamespace(1000),
-					CallbackURLTemplate:     dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
-					UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
-					NumHistoryShards:        4,
+					RequestTimeout:             dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
+					MinRequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+					PayloadSizeLimit:           dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
+					MaxOperationTokenLength:    dynamicconfig.GetIntPropertyFnFilteredByNamespace(1000),
+					CallbackURLTemplate:        dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
+					UseNewFailureWireFormat:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+					EnablePrincipalPropagation: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+					NumHistoryShards:           4,
 					RetryPolicy: func() backoff.RetryPolicy {
 						return backoff.NewExponentialRetryPolicy(time.Second)
 					},
@@ -2244,6 +2252,7 @@ func TestCallerRPSLimitRetriesInQueue(t *testing.T) {
 						MaxOperationTokenLength:              dynamicconfig.GetIntPropertyFnFilteredByNamespace(100),
 						PayloadSizeLimit:                     dynamicconfig.GetIntPropertyFnFilteredByNamespace(1024),
 						UseNewFailureWireFormat:              dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+						EnablePrincipalPropagation:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 						RecordCancelRequestCompletionEvents:  dynamicconfig.GetBoolPropertyFn(true),
 						RetryPolicy:                          func() backoff.RetryPolicy { return backoff.NewExponentialRetryPolicy(time.Second) },
 						EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(tc.outboundEnabled),
@@ -2327,12 +2336,32 @@ func TestInvocationSchedulerPrincipal(t *testing.T) {
 			t.Parallel()
 
 			for _, tc := range []struct {
-				name      string
-				principal *commonpb.Principal
+				name               string
+				principal          *commonpb.Principal
+				propagationEnabled bool
+				wantPrincipal      *commonpb.Principal
 			}{
-				{name: "with auth context", principal: &commonpb.Principal{Type: "service-account", Name: "scheduler", AuthContext: []byte("scheduler-id")}},
-				{name: "legacy principal", principal: &commonpb.Principal{Type: "service-account", Name: "scheduler"}},
-				{name: "no principal"},
+				{
+					name:               "with auth context",
+					principal:          &commonpb.Principal{Type: "service-account", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+					propagationEnabled: true,
+					wantPrincipal:      &commonpb.Principal{Type: "service-account", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+				},
+				{
+					name:               "legacy principal",
+					principal:          &commonpb.Principal{Type: "service-account", Name: "scheduler"},
+					propagationEnabled: true,
+					wantPrincipal:      &commonpb.Principal{Type: "service-account", Name: "scheduler"},
+				},
+				{
+					name:               "no principal",
+					propagationEnabled: true,
+				},
+				{
+					name:               "propagation disabled drops recorded principal",
+					principal:          &commonpb.Principal{Type: "service-account", Name: "scheduler", AuthContext: []byte("scheduler-id")},
+					propagationEnabled: false,
+				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
@@ -2374,6 +2403,8 @@ func TestInvocationSchedulerPrincipal(t *testing.T) {
 							MinRequestTimeout:                    dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
 							CallbackURLTemplate:                  dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
 							UseNewFailureWireFormat:              dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+							EnableNexusEndpointNameFallback:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+							EnablePrincipalPropagation:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.propagationEnabled),
 							RecordCancelRequestCompletionEvents:  dynamicconfig.GetBoolPropertyFn(true),
 							EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
 							RetryPolicy: func() backoff.RetryPolicy {
@@ -2397,14 +2428,14 @@ func TestInvocationSchedulerPrincipal(t *testing.T) {
 						},
 						ClientProvider: func(ctx context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
 							clientCalls++
-							protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(ctx))
+							protorequire.ProtoEqual(t, tc.wantPrincipal, headers.GetPrincipal(ctx))
 							return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
 								BaseURL:    "http://localhost",
 								Service:    service,
 								Serializer: commonnexus.PayloadSerializer,
 								HTTPCaller: func(req *http.Request) (*http.Response, error) {
 									httpCalls++
-									protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(req.Context()))
+									protorequire.ProtoEqual(t, tc.wantPrincipal, headers.GetPrincipal(req.Context()))
 									return nil, errors.New("transport unavailable")
 								},
 							})
@@ -2521,6 +2552,7 @@ func TestSystemEndpointInvocationOmitsSchedulerPrincipal(t *testing.T) {
 					MinRequestTimeout:                    dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
 					CallbackURLTemplate:                  dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
 					UseNewFailureWireFormat:              dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					EnablePrincipalPropagation:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 					RecordCancelRequestCompletionEvents:  dynamicconfig.GetBoolPropertyFn(true),
 					NumHistoryShards:                     4,
 					MaxOperationTokenLength:              dynamicconfig.GetIntPropertyFnFilteredByNamespace(1000),
@@ -2652,6 +2684,7 @@ func TestExecutors_EnableEndpointNameFallback(t *testing.T) {
 							checkedNamespace = nsName
 							return fallbackEnabled
 						},
+						EnablePrincipalPropagation:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 						EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
 						RetryPolicy: func() backoff.RetryPolicy {
 							return backoff.NewExponentialRetryPolicy(time.Second)
