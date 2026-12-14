@@ -13,11 +13,13 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -33,6 +35,8 @@ import (
 	"go.temporal.io/server/service/matching/fc"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -104,7 +108,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.validator,
 		s.logger,
 		s.metricsHandler,
-		newFCManager(partition, rateLimitManager, readiness),
+		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false)),
 		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
 		func() bool { return true },
@@ -282,6 +286,124 @@ func (s *PriMatcherSuite) TestValidatorDrop_SetsDropReason() {
 	}
 }
 
+// testConcurrencyClient blocks in Wait. Batch should not be called, since a child partition
+// doesn't reserve or commit tasks that it forwards.
+type testConcurrencyClient struct {
+	fcpb.ConcurrencyServiceClient
+}
+
+func (c *testConcurrencyClient) Batch(
+	context.Context,
+	*fcpb.ConcurrencyServiceBatchRequest,
+	...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+	return nil, errors.New("unexpected Batch call")
+}
+
+func (c *testConcurrencyClient) Wait(
+	ctx context.Context,
+	_ *fcpb.ConcurrencyServiceWaitRequest,
+	_ ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceWaitResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestForwardTaskAppliesLimiterHints verifies that when forwarding fails, the child partition
+// applies the flow control hints returned by the parent before rolling back its check, so that
+// it stops forwarding tasks that the parent has no slots for.
+func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		tq := tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		childPartition := tq.NormalPartition(1)
+		cfg := newTaskQueueConfig(tq, NewConfig(dynamicconfig.NewNoopCollection()), "nsname")
+
+		userDataManager := &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+						Config: &taskqueuepb.TaskQueueConfig{
+							QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{
+								ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 5},
+							},
+						},
+					},
+				},
+			},
+		}}
+		ts := clock.NewRealTimeSource()
+		rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		rateLimitManager.Start()
+		defer rateLimitManager.Stop()
+		readiness := fc.NewReadiness(ts, &testConcurrencyClient{}, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+		defer readiness.Stop()
+		fcManager := newFCManager(childPartition, userDataManager, rateLimitManager, readiness, func() bool { return true })
+
+		// parent has no slots available
+		hints, err := proto.Marshal(&taskqueuespb.LimiterHints{Hints: []*taskqueuespb.LimiterHint{{
+			LimiterType:        enumsspb.LIMITER_TYPE_CONCURRENCY,
+			Key:                fcManager.wholeQueueConcurrencyLimiterKey(),
+			Generation:         2,
+			AvailableSlotsHint: 0,
+		}}})
+		require.NoError(t, err)
+		mockClient := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+		mockClient.EXPECT().
+			AddActivityTask(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ *matchingservice.AddActivityTaskRequest, opts ...grpc.CallOption) (*matchingservice.AddActivityTaskResponse, error) {
+				for _, opt := range opts {
+					if trailerOpt, ok := opt.(grpc.TrailerCallOption); ok {
+						*trailerOpt.TrailerAddr = metadata.Pairs(limiterHintsTrailerName, string(hints))
+					}
+				}
+				return nil, errRemoteSyncMatchFailed
+			}).
+			Times(1)
+
+		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(childPartition), mockClient, testhooks.TestHooks{})
+		require.NoError(t, err)
+
+		tm := newPriTaskMatcher(
+			ctx,
+			cfg,
+			childPartition,
+			fwdr,
+			mockClient,
+			nil, // no validator needed on child
+			s.logger,
+			metrics.NoopMetricsHandler,
+			fcManager,
+			func(syncMatchOutcome) {},
+			func() {},
+			func() bool { return true },
+			func() error { return nil },
+		)
+		tm.Start()
+		defer tm.Stop()
+		synctest.Wait()
+
+		offer := func() syncMatchOutcome {
+			task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
+			cfg.setDefaultPriority(task)
+			outcome, _, err := tm.Offer(ctx, task)
+			require.NoError(t, err)
+			return outcome
+		}
+
+		// Takes the optimistic initial token and forwards. The parent rejects it and says there
+		// are no slots.
+		require.Equal(t, syncMatchNoPoller, offer())
+		synctest.Wait()
+
+		// The hint superseded our check token, so rollback didn't return it, and we don't
+		// forward again.
+		require.Equal(t, syncMatchConcurrencyLimited, offer())
+	})
+}
+
 func newTestBacklogTask(age time.Duration, completionFunc func(*internalTask, taskResponse)) *internalTask {
 	task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
 		TaskId: 1,
@@ -353,8 +475,8 @@ func (s *PriMatcherSuite) TestChildRefundsAndRetriesBacklogAfterRemoteSyncMatchF
 		rate.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 		gomock.InOrder(
-			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any()).Return(nil, errRemoteSyncMatchFailed),
-			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any()).Return(&matchingservice.AddWorkflowTaskResponse{}, nil),
+			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, errRemoteSyncMatchFailed),
+			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(&matchingservice.AddWorkflowTaskResponse{}, nil),
 		)
 
 		queue := NewMockphysicalTaskQueueManager(controller)
@@ -985,7 +1107,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(childPartition, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
+			newFCManager(childPartition, &mockUserDataManager{}, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil },
 		)
 		tm.Start()
@@ -1058,7 +1180,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(child, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
+			newFCManager(child, &mockUserDataManager{}, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)

@@ -95,7 +95,8 @@ type (
 		initCtx            context.Context
 		initCancel         func()
 
-		cancelFairnessSub func()
+		cancelFairnessSub          func()
+		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
@@ -147,8 +148,10 @@ func newTaskQueuePartitionManager(
 	)
 	fcManager := newFCManager(
 		partition,
+		userDataManager,
 		rateLimitManager,
 		e.fcReadiness,
+		func() bool { return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String()) },
 	)
 
 	factories := e.taskHookFactories
@@ -277,6 +280,11 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
 	pm.rateLimitManager.Start()
+	if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		_, pm.cancelConcurrencyLimitsSub = pm.engine.config.EnableTaskQueueConcurrencyLimitsSub(pm.ns.Name().String(), func(bool) {
+			pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+		})
+	}
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -297,6 +305,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
 	}
 	pm.scaleManager.Stop()
 
@@ -440,6 +451,14 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 	}
 }
 
+// sendLimiterHintsTrailer passes flow control hints for a forwarded task back to the partition
+// that forwarded it. Call only after TrySyncMatch returns, when nothing else is using task.fcTx.
+func (pm *taskQueuePartitionManagerImpl) sendLimiterHintsTrailer(ctx context.Context, task *internalTask) {
+	if err := setLimiterHintsTrailer(ctx, task.fcTx.Hints()); err != nil {
+		pm.throttledLogger.Debug("error setting limiter hints trailer", tag.Error(err))
+	}
+}
+
 func (pm *taskQueuePartitionManagerImpl) GetRateLimitManager() *rateLimitManager {
 	return pm.rateLimitManager
 }
@@ -535,6 +554,11 @@ reredirectTask:
 	if isActive {
 		outcome, forwardedForSyncMatch, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
 		syncMatched = outcome == syncMatchSuccess
+
+		if params.forwardInfo != nil {
+			pm.sendLimiterHintsTrailer(ctx, syncMatchTask)
+		}
+
 		if syncMatched && !pm.shouldBacklogSyncMatchTaskOnError(err) {
 			// Only fire hooks and record the add for non-forwarded tasks. Forwarded tasks already
 			// had both done on the child partition that originally received the task.
@@ -832,6 +856,10 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	outcome syncMatchOutcome,
 	sessionDirective *taskqueuespb.TaskSessionDirective,
 ) {
+	if len(pm.taskHooks) == 0 {
+		return
+	}
+	loadedSingleSessionQueues := pm.engine.EstimateLoadedSingleSessionQueues(pm.Namespace().ID())
 	var singleSessionOptions hooks.SingleSessionOptions
 	if sessionDirective.GetIsExclusiveWorkerAssigned() {
 		// A single-session worker's sticky queue is named after its stable identity.
@@ -840,20 +868,22 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	for _, l := range pm.taskHooks {
 		hookOutcome := syncMatchOutcomeToHook(outcome)
 		l.ProcessTaskAdd(ctx, &hooks.TaskAddHookDetails{
-			DeploymentVersion:    worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
-			IsSyncMatch:          hookOutcome == hooks.SyncMatchOutcomeSuccess,
-			SyncMatchOutcome:     hookOutcome,
-			SingleSessionOptions: singleSessionOptions,
+			DeploymentVersion:         worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
+			IsSyncMatch:               hookOutcome == hooks.SyncMatchOutcomeSuccess,
+			SyncMatchOutcome:          hookOutcome,
+			SingleSessionOptions:      singleSessionOptions,
+			LoadedSingleSessionQueues: loadedSingleSessionQueues,
 		})
 	}
 }
 
 func (pm *taskQueuePartitionManagerImpl) shouldBacklogSyncMatchTaskOnError(err error) bool {
-	var resourceExhaustedErr *serviceerror.ResourceExhausted
-	if err != nil && errors.As(err, &resourceExhaustedErr) {
+	if resourceExhaustedErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err); ok {
 		if resourceExhaustedErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW {
 			return true
 		}
+	} else if _, ok := errors.AsType[*serviceerrors.FlowControlBlocked](err); ok {
+		return true
 	}
 	return false
 }

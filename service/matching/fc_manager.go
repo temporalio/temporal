@@ -1,41 +1,58 @@
 package matching
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
-	"strconv"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fcManager struct {
-	partition        tqid.Partition
-	rateLimitManager *rateLimitManager
-	readiness        *fc.Readiness
+	partition                tqid.Partition
+	userDataManager          userDataManager
+	rateLimitManager         *rateLimitManager
+	readiness                *fc.Readiness
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn
 
 	// cached values
-	nsID     namespace.ID
-	localKey string
+	nsID                     namespace.ID
+	wholeQueueConcurrencyKey string
+	localKey                 string
 }
 
 func newFCManager(
 	partition tqid.Partition,
+	userDataManager userDataManager,
 	rateLimitManager *rateLimitManager,
 	readiness *fc.Readiness,
+	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn,
 ) *fcManager {
 	m := &fcManager{
-		partition:        partition,
-		rateLimitManager: rateLimitManager,
-		readiness:        readiness,
-		nsID:             namespace.ID(partition.NamespaceId()),
+		partition:                partition,
+		userDataManager:          userDataManager,
+		rateLimitManager:         rateLimitManager,
+		readiness:                readiness,
+		concurrencyLimitsEnabled: concurrencyLimitsEnabled,
+		nsID:                     namespace.ID(partition.NamespaceId()),
 	}
+	m.wholeQueueConcurrencyKey = m.wholeQueueConcurrencyLimiterKey()
 	m.localKey = m.localLimiterKey()
 	return m
 }
@@ -110,9 +127,39 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
 	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
 	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).
+	var cfg *taskqueuepb.TaskQueueConfig
+	var cfgVersion int64
+	tqType := m.partition.TaskType()
+	// TODO(fc): relax this check for tqType when we support workflow tasks
+	if tqType == enumspb.TASK_QUEUE_TYPE_ACTIVITY &&
+		// TODO(fc): relax this check for GetComponentRef when we support SAA
+		task.event != nil && len(task.event.GetData().GetComponentRef()) == 0 &&
+		m.concurrencyLimitsEnabled() {
+		userData, _, err := m.userDataManager.GetUserData()
+		if err != nil {
+			return nil, err
+		}
+		cfg = userData.GetData().GetPerType()[int32(tqType)].GetConfig()
+		cfgVersion = userData.GetVersion()
+	}
+	limiters = m.updateWholeQueueConcurrencyLimiter(cfg, cfgVersion, limiters)
 	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
 	return limiters, nil
+}
+
+func (m *fcManager) updateWholeQueueConcurrencyLimiter(cfg *taskqueuepb.TaskQueueConfig, cfgVersion int64, limiters []fc.Limiter) []fc.Limiter {
+	lim := fc.Limiter{
+		Type:   enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:    m.wholeQueueConcurrencyKey,
+		Source: fc.LimiterSourceConfig,
+	}
+	if limit := cfg.GetQueueConcurrencyLimit().GetConcurrencyLimit(); limit != nil {
+		lim.Config = limit
+		lim.ConfigVersion = cfgVersion
+		return m.addOrUpdateLimiter(lim, limiters)
+	}
+	return m.removeLimiter(lim, limiters)
 }
 
 func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
@@ -172,6 +219,11 @@ func (*fcManager) removeLimiter(oldLim fc.Limiter, limiters []fc.Limiter) []fc.L
 	return slices.DeleteFunc(limiters, match)
 }
 
+func (m *fcManager) wholeQueueConcurrencyLimiterKey() string {
+	// the "/0" at the end is for future extension for sharding limiters
+	return fmt.Sprintf("wholequeue/%s/%d/0", m.partition.TaskQueue().Name(), m.partition.TaskType())
+}
+
 func (m *fcManager) localLimiterKey() string {
 	partition := 0
 	if normal, ok := m.partition.(*tqid.NormalPartition); ok {
@@ -179,19 +231,57 @@ func (m *fcManager) localLimiterKey() string {
 	}
 	name := m.partition.TaskQueue().Name()
 	// Prefix the queue name with its length so slashes in queue names and fairness keys cannot collide.
-	return "lim/" + strconv.Itoa(int(m.partition.TaskType())) + "/" + strconv.Itoa(partition) + "/" +
-		strconv.Itoa(len(name)) + "/" + name
+	return fmt.Sprintf("lim/%d/%d/%d/%s", m.partition.TaskType(), partition, len(name), name)
 }
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
 	return "fk" + m.localKey + "/" + fkey
 }
 
+// isFlowControlBlocked returns true if err is a Reserve failure from a concurrency limiter. A
+// task that fails Reserve should go back to the matcher: the Reserve response already updated
+// the readiness cache, so it will block in Check until the limiter has slots again.
+func isFlowControlBlocked(err error) bool {
+	_, ok := errors.AsType[*serviceerrors.FlowControlBlocked](err)
+	return ok
+}
+
 func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
 	switch {
+	case errors.Is(err, fc.ErrConcurrencyBlocked):
+		return syncMatchConcurrencyLimited
 	case errors.Is(err, fc.ErrLocalLimiterBlocked):
 		return syncMatchRateLimited
 	default:
 		return syncMatchUnspecified
 	}
+}
+
+// The "-bin" suffix instructs grpc to base64-encode the value, so we can use binary.
+const limiterHintsTrailerName = "fchints-bin"
+
+// setLimiterHintsTrailer sends hints back to a partition that forwarded a task to us.
+func setLimiterHintsTrailer(ctx context.Context, hints []*taskqueuespb.LimiterHint) error {
+	if len(hints) == 0 {
+		return nil
+	}
+	b, err := proto.Marshal(&taskqueuespb.LimiterHints{Hints: hints})
+	if err != nil {
+		return err
+	}
+	return grpc.SetTrailer(ctx, metadata.Pairs(limiterHintsTrailerName, string(b)))
+}
+
+// getLimiterHintsFromTrailer parses hints from a trailer received from a forwarding rpc.
+// Hints are advisory, so malformed hints are treated as absent.
+func getLimiterHintsFromTrailer(trailer metadata.MD) []*taskqueuespb.LimiterHint {
+	vals := trailer.Get(limiterHintsTrailerName)
+	if len(vals) == 0 {
+		return nil
+	}
+	var hints taskqueuespb.LimiterHints
+	if err := proto.Unmarshal([]byte(vals[0]), &hints); err != nil {
+		return nil
+	}
+	return hints.GetHints()
 }
