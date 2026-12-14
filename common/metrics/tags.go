@@ -602,8 +602,15 @@ func LimiterTypeTag(value enumsspb.LimiterType) Tag {
 	return Tag{Key: limiterType, Value: value.String()}
 }
 
-// LimiterScopeTag returns a tag for what a flow control limiter applies to, e.g. a whole task
-// queue or one fairness key.
+// Values for LimiterScopeTag. Keyed limiters (e.g. per fairness key) aren't broken down
+// further, since their keys can be arbitrary.
+const (
+	LimiterScopeWholeQueue = "whole_queue"
+	LimiterScopeKeyed      = "keyed"
+)
+
+// LimiterScopeTag returns a tag for what a flow control limiter applies to: LimiterScopeWholeQueue
+// or LimiterScopeKeyed.
 func LimiterScopeTag(value string) Tag {
 	return Tag{Key: limiterScope, Value: value}
 }

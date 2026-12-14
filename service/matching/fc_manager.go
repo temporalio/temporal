@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -100,7 +99,7 @@ func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx) {
 		return
 	}
 	task.fcBlockedBy = uint8(limiterType)
-	task.fcBlockedByFairnessKey = strings.HasPrefix(key, m.localLimiterFairnessKey(""))
+	task.fcBlockedByKeyed = key != m.wholeQueueConcurrencyKey && key != m.localKey
 	task.fcBlockedAtMs = uint32(m.readiness.Now().UnixMilli())
 }
 
@@ -112,9 +111,9 @@ func (m *fcManager) recordDispatched(task *internalTask) {
 	if task.fcBlockedBy == 0 {
 		return
 	}
-	scope := "queue"
-	if task.fcBlockedByFairnessKey {
-		scope = "fairness_key"
+	scope := metrics.LimiterScopeWholeQueue
+	if task.fcBlockedByKeyed {
+		scope = metrics.LimiterScopeKeyed
 	}
 	// Unsigned subtraction stays correct when the truncated timestamp wraps.
 	blockedMs := uint32(m.readiness.Now().UnixMilli()) - task.fcBlockedAtMs

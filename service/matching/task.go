@@ -77,15 +77,16 @@ type (
 		// but lives here so it packs into the padding next to redirectedFromBacklog.
 		queued bool
 		// fcBlockedBy is the enumsspb.LimiterType that first blocked this task in flow control,
-		// or zero if the task isn't blocked. fcBlockedByFairnessKey is true if that limiter was
-		// a per-fairness-key limiter, and fcBlockedAtMs is when, as truncated unix milliseconds.
+		// or zero if the task isn't blocked. fcBlockedByKeyed is true if that limiter was a keyed
+		// limiter (e.g. per fairness key) rather than a whole-queue one, and fcBlockedAtMs is
+		// when, as truncated unix milliseconds.
 		// Only the difference between two such times is meaningful. They're set under
 		// matcherData lock, read when the task is dispatched (after it's left the matcher), and
 		// kept if the dispatch fails and the task goes back to the matcher. They're sized to also
 		// pack into this padding.
-		fcBlockedBy            uint8
-		fcBlockedByFairnessKey bool
-		fcBlockedAtMs          uint32
+		fcBlockedBy      uint8
+		fcBlockedByKeyed bool
+		fcBlockedAtMs    uint32
 		// pollerScalingDecision is assigned when the queue has advice to give to the poller about whether
 		// it should adjust its poller count
 		pollerScalingDecision *taskqueuepb.PollerScalingDecision

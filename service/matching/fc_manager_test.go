@@ -312,7 +312,7 @@ func TestBlockedLatencyRecordedWhenUnblocked(t *testing.T) {
 	require.Len(t, latency, 1)
 	require.Equal(t, time.Second, latency[0].Value)
 	require.Equal(t, enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT.String(), latency[0].Tags["limiter_type"])
-	require.Equal(t, "queue", latency[0].Tags["limiter_scope"])
+	require.Equal(t, metrics.LimiterScopeWholeQueue, latency[0].Tags["limiter_scope"])
 }
 
 // A task can pass Check, fail its concurrency Reserve, go back to the matcher, and be blocked
@@ -372,7 +372,7 @@ func TestBlockedLatencyRecordedOncePerDispatch(t *testing.T) {
 	require.Len(t, latency, 1)
 	require.Equal(t, 2*time.Second, latency[0].Value)
 	require.Equal(t, enumsspb.LIMITER_TYPE_CONCURRENCY.String(), latency[0].Tags["limiter_type"])
-	require.Equal(t, "queue", latency[0].Tags["limiter_scope"])
+	require.Equal(t, metrics.LimiterScopeWholeQueue, latency[0].Tags["limiter_scope"])
 }
 
 func TestBlockedLatencyFairnessKeyScope(t *testing.T) {
@@ -394,7 +394,7 @@ func TestBlockedLatencyFairnessKeyScope(t *testing.T) {
 	md.fcManager.recordDispatched(t2)
 	latency := capture.Snapshot()[metrics.FlowControlBlockedLatency.Name()]
 	require.Len(t, latency, 1)
-	require.Equal(t, "fairness_key", latency[0].Tags["limiter_scope"])
+	require.Equal(t, metrics.LimiterScopeKeyed, latency[0].Tags["limiter_scope"])
 }
 
 func TestBlockedSyncMatchAttemptNotRecorded(t *testing.T) {
