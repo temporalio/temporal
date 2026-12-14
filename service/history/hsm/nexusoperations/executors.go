@@ -1234,6 +1234,7 @@ func (e taskExecutor) startOnHistoryService(
 		Links:     []nexus.Link{args.nexusLink},
 		// Indicate that the input payload can be overwritten with defaults populated.
 		ReserializeInputPayload: true,
+		MaxOperationTokenLength: new(e.Config.MaxOperationTokenLength(ns.Name().String())),
 	}, args.service, args.operation, args.payload)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errOpProcessorFailed, err)

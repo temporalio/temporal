@@ -23,6 +23,11 @@ type NexusOperationProcessorContext struct {
 	// A boolean indicating whether the operation processor framework should re-serialize the input and store it in the
 	// [NexusOperationProcessorResult.ReserializedInputPayload] field. Processor implementations may mutate the input regardless.
 	ReserializeInputPayload bool
+	// MaxOperationTokenLength is the length of the longest operation token the caller accepts when it starts an
+	// operation, or nil if no limit is known. Zero is a limit: the caller then accepts no token. The caller fails a
+	// start whose token is longer, after the handler ran, so a processor whose handler would exceed it can reject the
+	// start before it has side effects.
+	MaxOperationTokenLength *int
 }
 
 // NexusOperationRoutingKey determines which history shard should process a Nexus operation.

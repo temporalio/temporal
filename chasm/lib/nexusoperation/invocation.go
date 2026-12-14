@@ -229,6 +229,7 @@ func (i *invocationSystem) Start(
 		RequestID:               args.requestID,
 		Links:                   args.nexusLinks,
 		ReserializeInputPayload: true,
+		MaxOperationTokenLength: new(i.config.MaxOperationTokenLength(i.ns.Name().String())),
 	}, args.service, args.operation, args.payload)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errOpProcessorFailed, err)

@@ -1801,9 +1801,16 @@ type testOperationProcessorInput struct {
 type testOperationProcessor struct {
 	result *chasm.NexusOperationProcessorResult
 	err    error
+	// checkContext, if set, checks the context the processor is called with.
+	checkContext func(chasm.NexusOperationProcessorContext) error
 }
 
 func (t *testOperationProcessor) ProcessInput(ctx chasm.NexusOperationProcessorContext, input *testOperationProcessorInput) (*chasm.NexusOperationProcessorResult, error) {
+	if t.checkContext != nil {
+		if err := t.checkContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	// Mutate the input to verify that the mutated input is passed to the history service.
 	input.Value = "processed:" + input.Value
 	return t.result, t.err
@@ -1867,17 +1874,20 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 				return mockHistoryClient
 			},
 			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
-				endpointProcessor := createTestNexusEndpointProcessor(
-					&chasm.NexusOperationProcessorResult{
-						RoutingKey: mockNexusOperationRoutingKey{shardID: 1},
+				// The processor is told the caller's operation token limit.
+				serviceProcessor := chasm.NewNexusServiceProcessor("service")
+				serviceProcessor.MustRegisterOperation("operation", chasm.NewRegisterableNexusOperationProcessor(&testOperationProcessor{
+					result: &chasm.NexusOperationProcessorResult{RoutingKey: mockNexusOperationRoutingKey{shardID: 1}},
+					checkContext: func(ctx chasm.NexusOperationProcessorContext) error {
+						if ctx.MaxOperationTokenLength == nil || *ctx.MaxOperationTokenLength != 1000 {
+							return fmt.Errorf("MaxOperationTokenLength is %v, want 1000", ctx.MaxOperationTokenLength)
+						}
+						return nil
 					},
-					nil,
-				)
-
-				registry := &chasm.Registry{
-					NexusEndpointProcessor: endpointProcessor,
-				}
-				return registry
+				}))
+				endpointProcessor := chasm.NewNexusEndpointProcessor()
+				endpointProcessor.MustRegisterServiceProcessor(serviceProcessor)
+				return &chasm.Registry{NexusEndpointProcessor: endpointProcessor}
 			},
 			expectedMetricOutcome: "pending",
 			checkOutcome: func(t *testing.T, op nexusoperations.Operation, events []*historypb.HistoryEvent) {

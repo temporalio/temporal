@@ -988,13 +988,17 @@ func TestScheduleToCloseTimeoutTaskHandler_Execute(t *testing.T) {
 	require.Empty(t, ctx.Tasks)
 }
 
-// testStartProcessor implements chasm.NexusOperationProcessor[string] for system endpoint start tests.
+// testStartProcessor implements chasm.NexusOperationProcessor[string] for system endpoint start tests. It checks that
+// it's told the caller's operation token limit, which the tests set to 1000.
 type testStartProcessor struct{}
 
 func (p *testStartProcessor) ProcessInput(
-	_ chasm.NexusOperationProcessorContext,
+	ctx chasm.NexusOperationProcessorContext,
 	_ string,
 ) (*chasm.NexusOperationProcessorResult, error) {
+	if ctx.MaxOperationTokenLength == nil || *ctx.MaxOperationTokenLength != 1000 {
+		return nil, fmt.Errorf("MaxOperationTokenLength is %v, want 1000", ctx.MaxOperationTokenLength)
+	}
 	return &chasm.NexusOperationProcessorResult{
 		RoutingKey: chasm.NexusOperationRoutingKeyRandom{},
 	}, nil
