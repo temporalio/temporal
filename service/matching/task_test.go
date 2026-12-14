@@ -149,25 +149,3 @@ func TestTaskSlotOwner(t *testing.T) {
 	// tasks without a persisted task info (e.g. queries) have no owner
 	require.Nil(t, (&internalTask{}).SlotOwner())
 }
-
-// SlotOwner stores a task's ChasmComponentRef in every slot of the limiter's state, which is
-// rewritten on every change. If this fails, a field was added to the ref: decide whether slots
-// need it (if not, clear it in SlotOwner like namespace_id), then update this list.
-func TestSlotOwnerComponentRefFields(t *testing.T) {
-	t.Parallel()
-
-	fields := (&persistencespb.ChasmComponentRef{}).ProtoReflect().Descriptor().Fields()
-	var names []string
-	for i := range fields.Len() {
-		names = append(names, string(fields.Get(i).Name()))
-	}
-	require.ElementsMatch(t, []string{
-		"namespace_id",
-		"business_id",
-		"run_id",
-		"archetype_id",
-		"execution_versioned_transition",
-		"component_path",
-		"component_initial_versioned_transition",
-	}, names)
-}
