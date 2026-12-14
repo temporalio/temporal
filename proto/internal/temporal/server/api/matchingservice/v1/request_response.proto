@@ -363,6 +363,9 @@ message DescribeVersionedTaskQueuesRequest {
 
 message DescribeVersionedTaskQueuesResponse {
   repeated VersionTaskQueue version_task_queues = 1;
+  // Estimated number of loaded single-session sticky partitions across matching for the namespace.
+  // Only set when the request includes task queues.
+  int64 loaded_single_session_queues = 2;
   // (-- api-linter: core::0123::resource-annotation=disabled --)
   message VersionTaskQueue {
     string name = 1;
