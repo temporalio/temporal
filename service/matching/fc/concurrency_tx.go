@@ -83,6 +83,10 @@ func (ct *concurrencyTx) applyHint(hint *taskqueuespb.LimiterHint) {
 	ct.cs.reportSlotsHint(hint.GetGeneration(), hint.GetAvailableSlotsHint(), notifyAsync)
 }
 
+func (ct *concurrencyTx) limiterStateBase() *limiterStateBase {
+	return ct.cs.base()
+}
+
 func (ct *concurrencyTx) ref() *taskqueuespb.LimiterRef {
 	return &taskqueuespb.LimiterRef{
 		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,

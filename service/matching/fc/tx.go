@@ -108,6 +108,8 @@ type limiterTx interface {
 	hint() *taskqueuespb.LimiterHint
 	applyHint(*taskqueuespb.LimiterHint)
 	ref() *taskqueuespb.LimiterRef
+	// limiterStateBase returns the cached limiter state this tx uses, or nil.
+	limiterStateBase() *limiterStateBase
 }
 
 // txEntry is the part of a Tx for one limiter.
@@ -177,14 +179,11 @@ func (tx *Tx) BlockedLimiterKey() string {
 	if tx == nil || tx.blockedIdx < 0 {
 		return ""
 	}
-	switch lim := tx.limiters[tx.blockedIdx].limiterTx.(type) {
-	case *concurrencyTx:
-		return lim.cs.limiterKey()
-	case *localLimiterTx:
-		return lim.lls.limiterKey()
-	default:
+	b := tx.limiters[tx.blockedIdx].limiterStateBase()
+	if b == nil {
 		return ""
 	}
+	return b.limiterKey()
 }
 
 // SkipCheck moves all limiters to the checked state without checking or consuming local
@@ -366,4 +365,5 @@ func (noopLimiterTx) cancelReserve(context.Context)       {}
 func (noopLimiterTx) close()                              {}
 func (noopLimiterTx) hint() *taskqueuespb.LimiterHint     { return nil }
 func (noopLimiterTx) applyHint(*taskqueuespb.LimiterHint) {}
+func (noopLimiterTx) limiterStateBase() *limiterStateBase { return nil }
 func (noopLimiterTx) ref() *taskqueuespb.LimiterRef       { return nil }
