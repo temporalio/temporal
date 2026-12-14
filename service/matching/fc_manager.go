@@ -81,7 +81,7 @@ func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error
 		err = tx.Check()
 	}
 	if err != nil {
-		m.recordBlocked(task, tx, err)
+		m.recordBlocked(task, tx)
 		tx = nil // avoid holding reference to closed tx and limiter state
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
@@ -91,16 +91,16 @@ func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error
 // recordBlocked notes when and why a task was first blocked. Nothing is emitted until the task
 // is dispatched (see recordDispatched), so a sync-match attempt that's spooled to the backlog
 // after being blocked isn't counted along with the backlog task it becomes.
-func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx, err error) {
+func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx) {
 	if task.fcBlockedBy != 0 {
 		return
 	}
-	limiterType := limiterErrorToLimiterType(err)
+	limiterType, key := tx.BlockedLimiter()
 	if limiterType == enumsspb.LIMITER_TYPE_UNSPECIFIED {
 		return
 	}
 	task.fcBlockedBy = uint8(limiterType)
-	task.fcBlockedByFairnessKey = strings.HasPrefix(tx.BlockedLimiterKey(), m.localLimiterFairnessKey(""))
+	task.fcBlockedByFairnessKey = strings.HasPrefix(key, m.localLimiterFairnessKey(""))
 	task.fcBlockedAtMs = uint32(m.readiness.Now().UnixMilli())
 }
 
@@ -290,17 +290,6 @@ func (m *fcManager) localLimiterFairnessKey(fkey string) string {
 func isFlowControlBlocked(err error) bool {
 	_, ok := errors.AsType[*serviceerrors.FlowControlBlocked](err)
 	return ok
-}
-
-func limiterErrorToLimiterType(err error) enumsspb.LimiterType {
-	switch {
-	case errors.Is(err, fc.ErrConcurrencyBlocked):
-		return enumsspb.LIMITER_TYPE_CONCURRENCY
-	case errors.Is(err, fc.ErrLocalLimiterBlocked):
-		return enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT
-	default:
-		return enumsspb.LIMITER_TYPE_UNSPECIFIED
-	}
 }
 
 func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {

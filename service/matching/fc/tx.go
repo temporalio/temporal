@@ -173,17 +173,18 @@ func (tx *Tx) Check() (retErr error) {
 	return nil
 }
 
-// BlockedLimiterKey returns the key of the limiter that made Check fail, or "" if Check
-// didn't fail because of a limiter. It's still valid after Check closes the Tx.
-func (tx *Tx) BlockedLimiterKey() string {
+// BlockedLimiter returns the type and key of the limiter that made Check fail, or
+// LIMITER_TYPE_UNSPECIFIED and "" if Check didn't fail because of a limiter. It's still valid
+// after Check closes the Tx.
+func (tx *Tx) BlockedLimiter() (enumsspb.LimiterType, string) {
 	if tx == nil || tx.blockedIdx < 0 {
-		return ""
+		return enumsspb.LIMITER_TYPE_UNSPECIFIED, ""
 	}
 	b := tx.limiters[tx.blockedIdx].limiterStateBase()
 	if b == nil {
-		return ""
+		return enumsspb.LIMITER_TYPE_UNSPECIFIED, ""
 	}
-	return b.limiterKey()
+	return enumsspb.LimiterType(b.limiterType), b.limiterKey()
 }
 
 // SkipCheck moves all limiters to the checked state without checking or consuming local
