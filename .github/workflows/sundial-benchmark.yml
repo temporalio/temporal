@@ -1,42 +1,51 @@
-name: Sundial CI diagnosis
+name: Scheduler focused validation
 on:
   push:
     branches: [alex/sundial-bench-771ea09]
 permissions:
-  actions: read
+  contents: read
   checks: write
 jobs:
-  diagnosis:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  benchmark:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     steps:
-      - name: Read failed-step diagnostics
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: temporalio/temporal
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: temporalio/temporal
+          ref: 5f480dbc3c7530293126fba47516ca07112ac947
+          persist-credentials: false
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca
+        with:
+          install_args: go
+          cache_save_post: false
+          minimum_release_age: 14d
+      - name: Run scheduler and timezone tests
+        id: benchmark
         shell: bash
         run: |
-          gh run view 49344227926 --job 151849435824 --log-failed > unit.log
-          gh run view 49344227926 --job 151849436534 --log-failed > functional.log
-          gh run view 49344227892 --job 151847522265 --log-failed > lint.log
-          python3 - <<'PY' > ci-diagnosis.md
-          import re
-          for name in ('unit', 'functional'):
-              print('### ' + name)
-              print('\x60\x60\x60text'.encode().decode('unicode_escape'))
-              lines = []
-              for line in open(name + '.log', errors='replace'):
-                  line = re.sub(r'(\x1b|\^\[)\[[0-9;]*[A-Za-z]', '', line)
-                  line = re.sub(r'^.*?\t\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ', '', line.rstrip())
-                  lines.append(line.strip())
-              keep = set()
-              for i, line in enumerate(lines):
-                  if re.search(r'^=== (?:FAIL|Failed)|^--- FAIL|spec_test.go:46|admin_test.go:172|storage usage changed by rebuild|^FAIL(?:\s|$)|panic: test timed out|^Error Trace:|^Test:', line) and 'SKIP' not in line:
-                      keep.update(range(max(0, i-2), min(i+8, len(lines))))
-              for i in sorted(keep)[:100]:
-                  print(lines[i][:550])
-              print('\x60\x60\x60'.encode().decode('unicode_escape'))
-          PY
-          jq -n --arg sha "$GITHUB_SHA" --rawfile summary ci-diagnosis.md \
-            '{name:"Sundial CI failure excerpts",head_sha:$sha,status:"completed",conclusion:"success",output:{title:"Failed-step diagnostics from PR 13911",summary:$summary}}' |
+          go version
+          go test -tags test_dep,oracle ./service/worker/scheduler ./chasm/lib/scheduler/spec | tee benchmark-output.txt
+      - name: Record results
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
+        shell: bash
+        run: |
+          if [[ ! -f benchmark-output.txt ]]; then
+            exit 0
+          fi
+          {
+            printf 'Temporal commit `%s`\n\n```text\n' '5f480dbc3c7530293126fba47516ca07112ac947'
+            cat benchmark-output.txt
+            printf '\n```\n'
+          } > benchmark-summary.md
+          cat benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
+          conclusion=failure
+          if [[ "$BENCHMARK_OUTCOME" == success ]]; then
+            conclusion=success
+          fi
+          jq -n --arg sha "$GITHUB_SHA" --arg conclusion "$conclusion" --rawfile summary benchmark-summary.md \
+            '{name:"Scheduler focused test results",head_sha:$sha,status:"completed",conclusion:$conclusion,output:{title:"Scheduler and timezone tests",summary:$summary}}' |
             gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input -
