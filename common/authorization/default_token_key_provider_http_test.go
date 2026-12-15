@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/testx/await"
 )
 
 const httpTestWait = 2 * time.Second
@@ -66,8 +68,8 @@ func TestKeyProvider_CloseDoesNotBlockOnInFlightRefresh(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 
 	provider := NewDefaultTokenKeyProvider(newTestKeyProviderConfig(server.URL, 50*time.Millisecond), log.NewNoopLogger())
-	require.Eventually(t, func() bool { return requests.Load() >= 2 }, httpTestWait, 10*time.Millisecond,
-		"refresh request should have been issued")
+	await.RequireTrue(t, func() bool { return requests.Load() >= 2 },
+		await.Timeout(httpTestWait), await.Messagef("refresh request should have been issued"))
 
 	closed := make(chan struct{})
 	go func() {
@@ -82,31 +84,46 @@ func TestKeyProvider_CloseDoesNotBlockOnInFlightRefresh(t *testing.T) {
 	}
 }
 
-// A 5xx response with a JSON body decodes into an empty key set. It must be rejected instead of
-// replacing the keys that were loaded successfully.
+// A non-200 response is rejected and the keys loaded earlier are kept. Without the status check, a
+// JSON error body decodes into an empty key set that replaces the working keys.
 func TestKeyProvider_ErrorStatusKeepsExistingKeys(t *testing.T) {
-	var fail atomic.Bool
-	body := newTestJWKS(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if fail.Load() {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"message":"Service Unavailable"}`))
-			return
-		}
-		_, _ = w.Write(body)
-	}))
-	t.Cleanup(server.Close)
+	testCases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "503 with JSON body", status: http.StatusServiceUnavailable, body: `{"message":"Service Unavailable"}`},
+		{name: "404 with JSON body", status: http.StatusNotFound, body: `{"error":"not found"}`},
+		{name: "500 with empty body", status: http.StatusInternalServerError},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var fail atomic.Bool
+			body := newTestJWKS(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if fail.Load() {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				_, _ = w.Write(body)
+			}))
+			t.Cleanup(server.Close)
 
-	provider := NewDefaultTokenKeyProvider(newTestKeyProviderConfig(server.URL, 0), log.NewNoopLogger())
-	_, err := provider.RsaKey("RS256", "key-1")
-	require.NoError(t, err, "key should be loaded from the healthy endpoint")
+			provider := NewDefaultTokenKeyProvider(newTestKeyProviderConfig(server.URL, 0), log.NewNoopLogger())
+			t.Cleanup(provider.Close)
+			key, err := provider.RsaKey("RS256", "key-1")
+			require.NoError(t, err)
 
-	fail.Store(true)
-	refreshErr := provider.updateKeys()
+			fail.Store(true)
+			err = provider.updateKeys()
+			require.EqualError(t, err, fmt.Sprintf("unexpected HTTP status %d from %s", tc.status, server.URL))
 
-	_, err = provider.RsaKey("RS256", "key-1")
-	require.NoError(t, err, "a 503 response must not discard the previously loaded key (updateKeys err: %v)", refreshErr)
+			keyAfterRefresh, err := provider.RsaKey("RS256", "key-1")
+			require.NoError(t, err)
+			require.Same(t, key, keyAfterRefresh)
+		})
+	}
 }
 
 func TestKeyProvider_LoadsKeysOverHTTP(t *testing.T) {
@@ -121,17 +138,4 @@ func TestKeyProvider_LoadsKeysOverHTTP(t *testing.T) {
 
 	_, err := provider.RsaKey("RS256", "key-1")
 	require.NoError(t, err)
-}
-
-func TestKeyProvider_ErrorStatusIsReported(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(server.Close)
-
-	provider := NewDefaultTokenKeyProvider(newTestKeyProviderConfig(server.URL, 0), log.NewNoopLogger())
-	t.Cleanup(provider.Close)
-
-	err := provider.updateKeys()
-	require.ErrorContains(t, err, "unexpected HTTP status 500")
 }

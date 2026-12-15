@@ -217,7 +217,7 @@ func (a *defaultTokenKeyProvider) openURI(uri string) (io.ReadCloser, error) {
 	// key set, which would replace the working keys and make every token fail validation.
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("unexpected HTTP status %d from %s", resp.StatusCode, u.Host)
+		return nil, fmt.Errorf("unexpected HTTP status %d from %s", resp.StatusCode, uri)
 	}
 	return resp.Body, nil
 }
