@@ -28,7 +28,7 @@ var (
 			Message: injectedBy + "serviceerror.ResourceExhausted",
 		},
 	)
-	_ = failpoint.DeclareError(
+	ErrRuleUnavailable = failpoint.DeclareError(
 		"persistence.Unavailable",
 		serviceerror.NewUnavailable(injectedBy+"serviceerror.Unavailable"),
 	)
