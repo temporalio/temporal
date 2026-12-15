@@ -1,9 +1,11 @@
+// Package failpointgrpc injects faults into gRPC servers.
+// A server stream checks the registry on each message, so registrations and rules installed
+// after the stream opens can affect subsequent messages.
 package failpointgrpc
 
 import (
 	"context"
-	"errors"
-	"io"
+	"sync/atomic"
 
 	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc"
@@ -12,7 +14,7 @@ import (
 // The wrappers of the messages of a gRPC server stream. stream.send.before fires before a message is
 // sent and an error drops it, and stream.send.after fires after it was sent. stream.recv.before fires
 // before the stream waits for a message and stream.recv.after fires after one arrived, where an error
-// replaces what the handler sees; a clean end of the stream is not a message and is never replaced.
+// replaces what the handler sees. A failed receive or a clean end of the stream skips the after key.
 // Both get the message as their request. The scope of a send is that of the message. The scope of a
 // receive before the message arrived is that of no message, and after it is that of the message.
 var (
@@ -31,15 +33,8 @@ func StreamServerInterceptor(
 		return nil
 	}
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if !registry.Configured() {
-			return handler(srv, stream)
-		}
-		scoped := stream
-		if scope != nil {
-			scoped = newScopedServerStream(stream, info.FullMethod, scope)
-		}
 		return handler(srv, &faultStream{
-			ServerStream: scoped,
+			ServerStream: stream,
 			ctx:          stream.Context(),
 			registry:     registry,
 			method:       info.FullMethod,
@@ -54,6 +49,20 @@ type faultStream struct {
 	registry *failpoint.Registry
 	method   string
 	scope    func(method string, message any) failpoint.Scope
+
+	// messageContext holds the stream context with the scope of the last message received
+	// with a configured registry.
+	messageContext atomic.Pointer[context.Context]
+}
+
+func (s *faultStream) Context() context.Context {
+	if s.scope == nil {
+		return s.ServerStream.Context()
+	}
+	if ctx := s.messageContext.Load(); ctx != nil {
+		return *ctx
+	}
+	return s.ctx
 }
 
 func (s *faultStream) scopeOf(message any) failpoint.Scope {
@@ -64,24 +73,30 @@ func (s *faultStream) scopeOf(message any) failpoint.Scope {
 }
 
 func (s *faultStream) SendMsg(message any) error {
+	if !s.registry.Configured() {
+		return s.ServerStream.SendMsg(message)
+	}
 	return StreamSend.Do(s.ctx, s.registry, message, func() error {
 		return s.ServerStream.SendMsg(message)
 	}, s.scopeOf(message)...)
 }
 
 func (s *faultStream) RecvMsg(message any) error {
-	// The message is empty until the receive fills it in, so the key before the receive has no message
-	// to scope by.
+	if !s.registry.Configured() {
+		return s.ServerStream.RecvMsg(message)
+	}
+	// The receive has yet to fill the destination, so the before key has no message to scope by.
 	if fault := StreamRecv.Before().FailWith(s.ctx, s.registry, message, s.scopeOf(nil)...); fault != nil {
 		return fault
 	}
-	err := s.ServerStream.RecvMsg(message)
-	if errors.Is(err, io.EOF) {
+	if err := s.ServerStream.RecvMsg(message); err != nil {
 		return err
 	}
-	result := failpoint.Result[struct{}]{Request: message, Err: err}
-	if fault := StreamRecv.After().FailWith(s.ctx, s.registry, result, s.scopeOf(message)...); fault != nil {
-		return fault
+	messageScope := s.scopeOf(message)
+	// Stamp the scope on the stream context after a successful receive.
+	if s.scope != nil {
+		ctx := failpoint.WithScope(s.ServerStream.Context(), messageScope...)
+		s.messageContext.Store(&ctx)
 	}
-	return err
+	return StreamRecv.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message}, messageScope...)
 }

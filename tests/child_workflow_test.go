@@ -29,12 +29,10 @@ import (
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
-	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1329,10 +1327,8 @@ func (s *ChildWorkflowSuite) TestStartChildWorkflow_CrossRunRequestIDDedup() {
 			var releaseChildClose atomic.Bool
 			childCloseHeld := make(chan struct{})
 			var childCloseHeldOnce sync.Once
-			recordChildCompleted := failpointtest.Scoped(
-				failpointscope.Endpoint.Matches(historyservice.HistoryService_RecordChildExecutionCompleted_FullMethodName),
-			)
-			env.InjectFailpoint(grpcfaults.Call.Before(), recordChildCompleted).CallWith(func(_ context.Context, _ *historyservice.RecordChildExecutionCompletedRequest) error {
+			recordChildCompleted := testcore.OnEndpoint(historyservice.HistoryService_RecordChildExecutionCompleted_FullMethodName)
+			env.InjectFailpoint(grpcfaults.UnaryCall.Before(), recordChildCompleted).CallWith(func(_ context.Context, _ *historyservice.RecordChildExecutionCompletedRequest) error {
 				if releaseChildClose.Load() {
 					return nil
 				}
@@ -1347,10 +1343,8 @@ func (s *ChildWorkflowSuite) TestStartChildWorkflow_CrossRunRequestIDDedup() {
 			supersededCh := make(chan supersede, 1)
 			childCloseErrCh := make(chan error, 1)
 			var firstChildStart atomic.Bool
-			startChild := failpointtest.Scoped(
-				failpointscope.Endpoint.Matches(historyservice.HistoryService_StartWorkflowExecution_FullMethodName),
-			)
-			env.InjectFailpoint(grpcfaults.Call.After(), startChild).CallWith(func(_ context.Context, result grpcfaults.Result) error {
+			startChild := testcore.OnEndpoint(historyservice.HistoryService_StartWorkflowExecution_FullMethodName)
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), startChild).CallWith(func(_ context.Context, result grpcfaults.Result) error {
 				r := result.Request.(*historyservice.StartWorkflowExecutionRequest)
 				if r.GetParentExecutionInfo() == nil || result.Err != nil || !firstChildStart.CompareAndSwap(false, true) {
 					return nil
@@ -1379,7 +1373,7 @@ func (s *ChildWorkflowSuite) TestStartChildWorkflow_CrossRunRequestIDDedup() {
 				}
 				return serviceerror.NewUnavailable("lost start child response")
 			})
-			env.InjectFailpoint(grpcfaults.Call.After(), recordChildCompleted).CallWith(func(_ context.Context, result grpcfaults.Result) error {
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), recordChildCompleted).CallWith(func(_ context.Context, result grpcfaults.Result) error {
 				select {
 				case childCloseErrCh <- result.Err:
 				default:

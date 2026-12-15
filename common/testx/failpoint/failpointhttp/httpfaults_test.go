@@ -89,6 +89,39 @@ func (s *wrapSuite) TestResponseFaultClosesBodyAndReplacesResult() {
 	s.True(body.closed)
 }
 
+func (s *wrapSuite) TestResponseBodyOwnership() {
+	for _, tc := range []struct {
+		name       string
+		panicAfter bool
+	}{
+		{name: "returned response"},
+		{name: "after panic", panicAfter: true},
+	} {
+		s.Run(tc.name, func(s *wrapSuite) {
+			registry := failpoint.NewRegistry()
+			after := failpointtest.Inject(s.T(), registry, failpointhttp.Call.After())
+			body := &trackingBody{}
+			original := &http.Response{Body: body}
+			wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+				return original, nil
+			})
+			if tc.panicAfter {
+				after.Call(func(context.Context) error {
+					panic("after")
+				})
+				s.PanicsWithValue("after", func() { _, _ = wrapped(s.request()) })
+				s.True(body.closed)
+				return
+			}
+			after.Return(nil)
+			resp, err := wrapped(s.request())
+			s.NoError(err)
+			s.Same(original, resp)
+			s.False(body.closed)
+		})
+	}
+}
+
 func (s *wrapSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult() {
 	original := &http.Response{StatusCode: http.StatusOK}
 	callErr := errors.New("call")
@@ -145,4 +178,13 @@ func (s *wrapSuite) TestOriginalScopeUsedForBothStages() {
 	})(req)
 	s.ErrorIs(err, injectedErr)
 	s.Equal(1, calls)
+}
+
+func (s *wrapSuite) TestSetStatus() {
+	resp := &http.Response{}
+
+	failpointhttp.SetStatus(resp, http.StatusServiceUnavailable)
+
+	s.Equal(http.StatusServiceUnavailable, resp.StatusCode)
+	s.Equal("503 Service Unavailable", resp.Status)
 }

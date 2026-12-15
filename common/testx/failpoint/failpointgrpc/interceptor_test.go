@@ -31,7 +31,7 @@ func (s *interceptorSuite) TestRequestFaultSkipsHandler() {
 	injectedErr := errors.New("injected")
 	req := new("request")
 	requestCtx := s.Context()
-	failpointtest.Inject(s.T(), registry, failpointgrpc.Call.Before()).CallWith(func(ctx context.Context, arg *string) error {
+	failpointtest.Inject(s.T(), registry, failpointgrpc.UnaryCall.Before()).CallWith(func(ctx context.Context, arg *string) error {
 		s.Same(requestCtx, ctx)
 		s.Same(req, arg)
 		return injectedErr
@@ -52,7 +52,7 @@ func (s *interceptorSuite) TestResponseFaultReplacesHandlerResult() {
 	handlerErr := errors.New("handler")
 	injectedErr := errors.New("injected")
 	requestCtx := s.Context()
-	failpointtest.Inject(s.T(), registry, failpointgrpc.Call.After()).CallWith(func(ctx context.Context, result failpointgrpc.Result) error {
+	failpointtest.Inject(s.T(), registry, failpointgrpc.UnaryCall.After()).CallWith(func(ctx context.Context, result failpointgrpc.Result) error {
 		s.Same(requestCtx, ctx)
 		s.Equal(failpointgrpc.Result{Request: "request", Response: "response", Err: handlerErr}, result)
 		return injectedErr
@@ -77,7 +77,7 @@ func (s *interceptorSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult(
 }
 
 func (s *interceptorSuite) TestDeadlineInterruptsFault() {
-	for _, key := range []failpoint.FaultKey{failpointgrpc.Call.Before(), failpointgrpc.Call.After()} {
+	for _, key := range []failpoint.FaultKey{failpointgrpc.UnaryCall.Before(), failpointgrpc.UnaryCall.After()} {
 		s.Run(key.Name(), func(s *interceptorSuite) {
 			s.Synctest(func(s *interceptorSuite) {
 				registry := failpoint.NewRegistry()
@@ -101,8 +101,8 @@ func (s *interceptorSuite) TestScopeUsedForBothStages() {
 	req := new("request")
 	tenant := failpoint.NewDimension("tenant")
 	scoped := failpointtest.Scoped(tenant.Matches("target"))
-	failpointtest.Inject(s.T(), registry, failpointgrpc.Call.Before(), scoped).Return(nil)
-	failpointtest.Inject(s.T(), registry, failpointgrpc.Call.After(), scoped).Return(nil)
+	failpointtest.Inject(s.T(), registry, failpointgrpc.UnaryCall.Before(), scoped).Return(nil)
+	failpointtest.Inject(s.T(), registry, failpointgrpc.UnaryCall.After(), scoped).Return(nil)
 
 	calls := 0
 	intercept := failpointgrpc.UnaryServerInterceptor(registry, func(fullMethod string, request any) failpoint.Scope {

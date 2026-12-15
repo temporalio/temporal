@@ -3,6 +3,7 @@ package failpointhttp
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"go.temporal.io/testx/failpoint"
@@ -16,6 +17,12 @@ var Call = failpoint.NewWrapper("http.call", "an outbound HTTP call")
 // are assignable to it.
 type Caller = func(*http.Request) (*http.Response, error)
 
+// SetStatus sets the status code of resp and the status text that net/http gives that code.
+func SetStatus(resp *http.Response, code int) {
+	resp.StatusCode = code
+	resp.Status = fmt.Sprintf("%d %s", code, http.StatusText(code))
+}
+
 // Result is the argument supplied to callbacks on the after key. Its request is the *http.Request.
 type Result = failpoint.Result[*http.Response]
 
@@ -28,11 +35,12 @@ func NewWrapper(registry *failpoint.Registry, scope func(*http.Request) failpoin
 	return Wrapper{registry: registry, scope: scope}
 }
 
+// Wrap applies faults before and after inner. A wrapper without a registry returns inner as is.
 func (w Wrapper) Wrap(inner Caller) Caller {
 	if w.registry == nil {
 		return inner
 	}
-	return func(req *http.Request) (*http.Response, error) {
+	return func(req *http.Request) (resp *http.Response, err error) {
 		if !w.registry.Configured() {
 			return inner(req)
 		}
@@ -43,17 +51,19 @@ func (w Wrapper) Wrap(inner Caller) Caller {
 			scope = w.scope(req)
 		}
 		var original *http.Response
-		resp, err := Call.Wrap(ctx, w.registry, req, func() (*http.Response, error) {
+		defer func() {
+			if original == nil || original.Body == nil || original == resp {
+				return
+			}
+			// A fault after the call discarded the response, so the original is never read.
+			if closeErr := original.Body.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+		return Call.Wrap(ctx, w.registry, req, func() (*http.Response, error) {
 			var callErr error
 			original, callErr = inner(req)
 			return original, callErr
 		}, scope...)
-		if resp != original && original != nil && original.Body != nil {
-			// A fault after the call replaced the response, so the original is never read.
-			if closeErr := original.Body.Close(); closeErr != nil {
-				err = errors.Join(err, closeErr)
-			}
-		}
-		return resp, err
 	}
 }

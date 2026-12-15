@@ -51,7 +51,6 @@ import (
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -60,7 +59,6 @@ import (
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
-	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -824,7 +822,7 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 
 	// The first request fails before it reaches the handler. The retry succeeds.
 	var attempts atomic.Int32
-	env.InjectFailpoint(httpfaults.Call.Before(), failpointtest.Scoped(failpointscope.Endpoint.Matches("POST /service/operation"))).
+	env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation")).
 		Call(func(context.Context) error {
 			if attempts.Add(1) == 1 {
 				return errors.New("simulated transport failure")
@@ -3452,7 +3450,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 			return nil
 		},
 	}
-	env.InjectFailpoint(httpfaults.Call.After(), failpointtest.Scoped(failpointscope.Endpoint.Matches("POST /service/operation/cancel"))).
+	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /service/operation/cancel")).
 		CallWith(func(_ context.Context, result httpfaults.Result) error {
 			if result.Response != nil && result.Err == nil {
 				responseHeld <- result.Response.StatusCode
