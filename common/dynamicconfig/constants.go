@@ -1289,10 +1289,8 @@ Links embedded in completion callbacks are not included; they count toward callb
 	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
 		"frontend.omitBatchOperationExecutionsInMemo",
 		false,
-		`FrontendOmitBatchOperationExecutionsInMemo stops StartBatchOperation from copying the explicit
-execution list into the batch memo; only the count is recorded, and Describe reads the list from the
-workflow input. When off, the list is also copied into the memo if it fits, for frontends older than
-this release, which read it only from the memo. Enable once no older frontend remains.`,
+		`FrontendOmitBatchOperationExecutionsInMemo stops copying a batch's explicit execution list into its memo.
+Keep it off while older frontends, which read the list from the memo, may serve DescribeBatchOperation.`,
 	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",

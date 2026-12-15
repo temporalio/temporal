@@ -6238,7 +6238,7 @@ func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 
 // batchMemoStatsHeadroom is the memo space left for the stats the batch workflow
 // upserts on completion; history terminates the workflow if that upsert exceeds
-// the memo size limit.
+// the memo size limit. The stats entry is at most about 120 bytes.
 const batchMemoStatsHeadroom = 256
 
 // addBatchOperationExecutionsMemo copies the explicit target list into the memo
