@@ -1302,6 +1302,9 @@ func (d *namespaceHandler) createResponse(
 	replicationConfig *persistencespb.NamespaceReplicationConfig,
 ) (*namespacepb.NamespaceInfo, *namespacepb.NamespaceConfig, *replicationpb.NamespaceReplicationConfig, []*replicationpb.FailoverStatus) {
 	numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute := d.config.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute(info.Name)
+	updateCallbacksEnabled := d.config.EnableChasm(info.Name) &&
+		d.config.EnableCHASMCallbacks(info.Name) &&
+		d.config.EnableWorkflowUpdateCallbacks(info.Name)
 
 	// Config settings for standalone Nexus operations.
 	sanoEnabled := d.config.EnableChasm(info.Name) && d.config.StandaloneNexusOperationsEnabled(info.Name)
@@ -1332,7 +1335,7 @@ func (d *namespaceHandler) createResponse(
 			StandaloneNexusOperationNexusHandlerCallbacks: sanoEnabled && slices.Contains(sanoCallbackKinds, callbacks.KindNexusHandler),
 			WorkerPollCompleteOnShutdown:                  d.config.EnableCancelWorkerPollsOnShutdown(info.Name),
 			WorkerCommands:                                d.config.WorkerCommandsEnabled(info.Name),
-			WorkflowUpdateCallbacks:                       d.config.EnableWorkflowUpdateCallbacks(info.Name),
+			WorkflowUpdateCallbacks:                       updateCallbacksEnabled,
 			PollerAutoscaling:                             true,
 			PollerAutoscalingAutoEnroll:                   d.config.PollerAutoscalingAutoEnroll(info.Name),
 			WorkflowTaskCompletionPagination:              d.config.EnableWorkflowTaskCompletionPagination(info.Name),

@@ -108,7 +108,7 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
-		true,
+		false,
 		`VisibilityAllowList is the config to allow list of values for regular types`,
 	)
 	SuppressErrorSetSystemSearchAttribute = NewNamespaceBoolSetting(
@@ -1251,6 +1251,11 @@ token and are checked again by the receiving cluster.`,
 		"frontend.callbackHeaderMaxLength",
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
+	)
+	FrontendRejectNexusSystemCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusSystemCallbackHeaders",
+		false,
+		`Reject new temporal://system Nexus completion callbacks with user headers. This setting does not reject external callback headers. Temporal-Callback-Token, nexus-operation-token, and nexus-operation-id are exempt.`,
 	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",
@@ -3374,6 +3379,11 @@ the dlq (or will drop them if not enabled)`,
 		`ReplicationLowPriorityTaskParallelism is the number of executions' low priority replication tasks that can be processed in parallel`,
 	)
 
+	EnableReplicationContinueAsNewHistoryBatching = NewGlobalBoolSetting(
+		"history.enableReplicationContinueAsNewHistoryBatching",
+		false,
+		`EnableReplicationContinueAsNewHistoryBatching writes the current run's closing history batch together with the successor's opening batch during state-based replication.`,
+	)
 	EnableReplicationTaskBatching = NewGlobalBoolSetting(
 		"history.EnableReplicationTaskBatching",
 		false,

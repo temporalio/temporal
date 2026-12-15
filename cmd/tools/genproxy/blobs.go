@@ -121,6 +121,7 @@ var ignoredBytes = map[protoreflect.FullName]string{
 	"temporal.server.api.persistence.v1.ReplicationTaskInfo.branch_token":                          branchToken,
 	"temporal.server.api.persistence.v1.ReplicationTaskInfo.new_run_branch_token":                  branchToken,
 	"temporal.server.api.persistence.v1.TimerTaskInfo.branch_token":                                branchToken,
+	"temporal.server.api.taskqueue.v1.SlotOwner.component_ref":                                     componentRef,
 	"temporal.server.api.persistence.v1.TaskInfo.component_ref":                                    componentRef,
 	"temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.component_ref":               componentRef,
 	"temporal.server.api.deployment.v1.CreateRequestIDQueryResponse.conflict_token":                deploymentConflictToken,

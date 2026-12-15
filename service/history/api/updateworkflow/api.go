@@ -468,11 +468,8 @@ func (u *Updater) OnSuccess(
 
 		if common.IsStickyWorkerUnavailable(err) {
 			switch sessionDirective := workflow.TaskSessionDirective(u.sessionState, u.taskQueue); {
-			case workflow.IsSingleSessionDirective(sessionDirective):
-				// A single-session workflow never leaves its worker: the task's schedule-to-start timeout reschedules it
-				// there (see the error handling below).
-			case workflow.IsMultiSessionDirective(sessionDirective):
-				// The bound multi-session worker is dead: unbind now, as for any other task. That write turns this
+			case workflow.IsSingleSessionDirective(sessionDirective), workflow.IsMultiSessionDirective(sessionDirective):
+				// The bound worker can't take the task: unbind now, as for any other task. That write turns this
 				// speculative task into a normal one, so it stays in history even if the update is rejected; it then
 				// goes to the normal queue, where a session worker binds the workflow.
 				err = unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{

@@ -1954,7 +1954,7 @@ var (
 	)
 	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
 		"workflow_unbound_from_session_worker",
-		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+		WithDescription("Workflows released from their session worker, by the session admission mode of the worker: a dead multi-session worker, or a single-session worker that Matching reports unavailable. Their pending work waits for the next bind."),
 	)
 	SessionQueryFallbackCounter = NewCounterDef(
 		"session_query_fallback",

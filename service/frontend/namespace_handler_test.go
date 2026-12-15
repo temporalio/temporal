@@ -38,6 +38,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -819,6 +820,58 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Require().NoError(err)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+}
+
+func TestDescribeNamespaceWorkflowUpdateCallbacks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                   string
+		chasmEnabled           bool
+		chasmCallbacksEnabled  bool
+		updateCallbacksEnabled bool
+		expected               bool
+	}{
+		{name: "all disabled"},
+		{name: "only CHASM enabled", chasmEnabled: true},
+		{name: "only CHASM callbacks enabled", chasmCallbacksEnabled: true},
+		{name: "only Update callbacks enabled", updateCallbacksEnabled: true},
+		{name: "CHASM disabled", chasmCallbacksEnabled: true, updateCallbacksEnabled: true},
+		{name: "CHASM callbacks disabled", chasmEnabled: true, updateCallbacksEnabled: true},
+		{name: "Update callbacks disabled", chasmEnabled: true, chasmCallbacksEnabled: true},
+		{name: "all enabled", chasmEnabled: true, chasmCallbacksEnabled: true, updateCallbacksEnabled: true, expected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tv := testvars.New(t)
+			collection := dc.NewCollection(dc.StaticClient{
+				dc.EnableChasm.Key():                   tc.chasmEnabled,
+				dc.EnableCHASMCallbacks.Key():          tc.chasmCallbacksEnabled,
+				dc.EnableWorkflowUpdateCallbacks.Key(): tc.updateCallbacksEnabled,
+			}, log.NewNoopLogger())
+			metadataMgr := persistence.NewMockMetadataManager(gomock.NewController(t))
+			metadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{
+				Name: tv.NamespaceName().String(),
+			}).Return(&persistence.GetNamespaceResponse{
+				Namespace: &persistencespb.NamespaceDetail{
+					Info:              &persistencespb.NamespaceInfo{Name: tv.NamespaceName().String()},
+					Config:            &persistencespb.NamespaceConfig{},
+					ReplicationConfig: &persistencespb.NamespaceReplicationConfig{},
+				},
+			}, nil)
+			handler := &namespaceHandler{
+				metadataMgr: metadataMgr,
+				config:      NewConfig(collection, 1024),
+			}
+
+			resp, err := handler.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{
+				Namespace: tv.NamespaceName().String(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetWorkflowUpdateCallbacks())
+		})
+	}
 }
 
 func (s *namespaceHandlerCommonSuite) TestRegisterNamespace_WithOneCluster() {
