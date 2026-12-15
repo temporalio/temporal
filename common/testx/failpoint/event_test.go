@@ -82,6 +82,21 @@ func (s *eventSuite) TestRegisteredCallbackEvents() {
 	s.Equal([]failpoint.Event{failpoint.Fire{KeyName: testFault.Name(), Action: failpoint.ActionCall}}, rec.take())
 }
 
+func (s *eventSuite) TestRegisteredPanicEvent() {
+	registry, fp := registryWithFailpoint(testFault)
+	rec := &recorder{}
+	registry.OnEvent(func(ctx context.Context, event failpoint.Event) {
+		rec.record(s.Context(), event)
+		// The handler can take the failpoint lock before the captured action panics.
+		fp.Disable()
+	})
+	fp.Panic(errBoom)
+
+	s.PanicsWithValue(errBoom, func() { _ = testFault.Fail(s.Context(), registry) })
+	s.Equal([]failpoint.Event{failpoint.Fire{KeyName: testFault.Name(), Action: failpoint.ActionPanic}}, rec.take())
+	s.NoError(testFault.Fail(s.Context(), registry))
+}
+
 func (s *eventSuite) TestNilHandlerPanics() {
 	s.Panics(func() { failpoint.NewRegistry().OnEvent(nil) })
 }

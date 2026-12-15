@@ -2,6 +2,7 @@ package failpoint
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -37,6 +38,92 @@ type KeyOption func(*keyInfo)
 // registers fires it as any other.
 func ExactOnly(info *keyInfo) {
 	info.exactOnly = true
+}
+
+// KeyClass distinguishes keys declared with ExactOnly.
+type KeyClass uint8
+
+const (
+	// KeyClassWildcard is the default class for keys eligible for wildcard rules.
+	KeyClassWildcard KeyClass = iota
+	KeyClassExactOnly
+)
+
+func (c KeyClass) String() string {
+	if c == KeyClassExactOnly {
+		return "ExactOnly"
+	}
+	return "Wildcard"
+}
+
+// KeyKind distinguishes declared switches from fault keys.
+type KeyKind keyKind
+
+const (
+	KeyKindSwitch = KeyKind(kindSwitch)
+	KeyKindFault  = KeyKind(kindFault)
+)
+
+func (k KeyKind) String() string {
+	switch k {
+	case KeyKindSwitch:
+		return "switch"
+	case KeyKindFault:
+		return "fault"
+	default:
+		return "unknown"
+	}
+}
+
+// KeyInfo describes a declared key.
+type KeyInfo struct {
+	Name        string
+	Description string
+	Class       KeyClass
+	Kind        KeyKind
+	// Switch is set for KeyKindSwitch and zero otherwise.
+	Switch Switch
+	// Fault is set for KeyKindFault and zero otherwise.
+	Fault FaultKey
+}
+
+// Keys returns the declared keys sorted by name.
+func Keys() []KeyInfo {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	keys := make([]KeyInfo, 0, len(declaredKeys))
+	for _, name := range slices.Sorted(maps.Keys(declaredKeys)) {
+		if info := declaredKeys[name]; info.kind != kindWrapper {
+			keys = append(keys, info.public(name))
+		}
+	}
+	return keys
+}
+
+// LookupKey returns the declaration and typed key for name.
+func LookupKey(name string) (KeyInfo, bool) {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	info, ok := declaredKeys[name]
+	if !ok {
+		return KeyInfo{}, false
+	}
+	return info.public(name), true
+}
+
+func (info keyInfo) public(name string) KeyInfo {
+	key := KeyInfo{Name: name, Description: info.description, Kind: KeyKind(info.kind)}
+	if info.exactOnly {
+		key.Class = KeyClassExactOnly
+	}
+	switch info.kind {
+	case kindSwitch:
+		key.Switch = Switch{keyBase{name: name, description: info.description}}
+	case kindFault:
+		key.Fault = FaultKey{keyBase{name: name, description: info.description}}
+	default:
+	}
+	return key
 }
 
 func declare(name, description string, kind keyKind, opts []KeyOption) {
