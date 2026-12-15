@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -350,7 +351,8 @@ func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverC
 	s.InEpsilon(float64(rps)/4, wholeQueue, 1e-9)
 	s.InEpsilon(float64(rps)/4, perKey, 1e-9)
 
-	rlm.SetScaledNumReadPartitions(8)
+	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 8})
+	rlm.PartitionScaleChanged()
 	wholeQueue, perKey = perPartition()
 	s.InEpsilon(float64(rps)/8, wholeQueue, 1e-9)
 	s.InEpsilon(float64(rps)/8, perKey, 1e-9)
@@ -364,11 +366,68 @@ func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverC
 	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	s.Equal(8, rlm.GetNumReadPartitionsForTesting())
 
-	rlm.SetScaledNumReadPartitions(0)
+	// invalid scale info (write > read) falls back to dynamic config
+	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 16})
+	rlm.PartitionScaleChanged()
 	s.Equal(2, rlm.GetNumReadPartitionsForTesting())
 	wholeQueue, perKey = perPartition()
 	s.InEpsilon(float64(rps)/2, wholeQueue, 1e-9)
 	s.InEpsilon(float64(rps)/2, perKey, 1e-9)
+
+	udm.setPartitionScale(nil)
+	rlm.PartitionScaleChanged()
+	s.Equal(2, rlm.GetNumReadPartitionsForTesting())
+}
+
+// TestFractionScaling_FairnessKeyRateLimitDefault_FollowsFractionChanges verifies that the per-key
+// default picks up a new fraction on the next recompute, like the whole-queue limit does.
+func (s *RateLimitManagerSuite) TestFractionScaling_FairnessKeyRateLimitDefault_FollowsFractionChanges() {
+	const rps = float32(100)
+	fraction := 1.0
+	cfg := NewConfig(dynamicconfig.NewNoopCollection())
+	cfg.RateLimitFractionProvider = TaskQueueRateLimitFractionProviderFunc(
+		func(namespace.Name, string, enumspb.TaskQueueType) float64 { return fraction },
+	)
+	config := newTaskQueueConfig(
+		tqid.UnsafeTaskQueueFamily("test-ns", "test-tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		cfg, "test-ns",
+	)
+	udm := &mockUserDataManager{
+		data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+						Config: &taskqueuepb.TaskQueueConfig{
+							QueueRateLimit: &taskqueuepb.RateLimitConfig{
+								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
+							},
+							FairnessKeysRateLimitDefault: &taskqueuepb.RateLimitConfig{
+								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	rlm := newRateLimitManager(udm, config, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	rlm.Start()
+	defer rlm.Stop()
+	rlm.UserDataChanged()
+	numPartitions := float64(rlm.GetNumReadPartitionsForTesting())
+
+	perKey, ok := rlm.GetFairnessKeyRateLimitDefaultForTesting()
+	s.True(ok)
+	s.InEpsilon(float64(rps)/numPartitions, perKey, 1e-9)
+
+	// The fraction isn't subscribed to; any recompute (here, a poll) picks it up.
+	fraction = 0.5
+	rlm.InjectWorkerRPS(nil)
+	perKey, ok = rlm.GetFairnessKeyRateLimitDefaultForTesting()
+	s.True(ok)
+	s.InEpsilon(float64(rps)*0.5/numPartitions, perKey, 1e-9)
+	wholeQueue, _ := rlm.GetEffectiveRPSAndSource()
+	s.InEpsilon(float64(rps)*0.5, wholeQueue, 1e-9)
 }
 
 // TestFractionScaling_ZeroFraction verifies that a zero fraction (fully drained) reduces
@@ -430,8 +489,9 @@ func TestUserDataRateLimitChangeDoesNotNotify(t *testing.T) {
 
 func TestRateLimitChangeNotifications(t *testing.T) {
 	t.Parallel()
+	udm := &mockUserDataManager{}
 	r := &rateLimitManager{
-		userDataManager: &mockUserDataManager{},
+		userDataManager: udm,
 		timeSource:      clock.NewEventTimeSource().Update(time.Now()),
 		config:          &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }, FairnessKeyRateLimitCacheSize: func() int { return 100 }},
 		adminNsRate:     100, adminTqRate: 100, configNumReadPartitions: 1, numReadPartitions: 1,
@@ -446,6 +506,14 @@ func TestRateLimitChangeNotifications(t *testing.T) {
 	workerRate := func(rate float64) *pollMetadata {
 		return &pollMetadata{taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rate)}}
 	}
+	scaledReadPartitions := func(read int32) {
+		var scale *taskqueuespb.PartitionScaleInfo
+		if read > 0 {
+			scale = &taskqueuespb.PartitionScaleInfo{Read: read, Write: read}
+		}
+		udm.setPartitionScale(scale)
+		r.PartitionScaleChanged()
+	}
 	for _, tc := range []struct {
 		name   string
 		update func()
@@ -458,10 +526,10 @@ func TestRateLimitChangeNotifications(t *testing.T) {
 		{"task queue cap", func() { r.setAdminTqRate(4) }, 4},
 		{"partition count unchanged effective rate", func() { r.setNumReadPartitions(2) }, 4},
 		{"partition count reduces rate", func() { r.setNumReadPartitions(4) }, 5},
-		{"scaled partition count reduces rate", func() { r.SetScaledNumReadPartitions(5) }, 6},
-		{"same scaled partition count", func() { r.SetScaledNumReadPartitions(5) }, 6},
+		{"scaled partition count reduces rate", func() { scaledReadPartitions(5) }, 6},
+		{"same scaled partition count", func() { scaledReadPartitions(5) }, 6},
 		{"config partition count hidden by scaled count", func() { r.setNumReadPartitions(8) }, 6},
-		{"scaled partition count cleared", func() { r.SetScaledNumReadPartitions(0) }, 7},
+		{"scaled partition count cleared", func() { scaledReadPartitions(0) }, 7},
 		{"worker removes rate", func() { r.InjectWorkerRPS(nil) }, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

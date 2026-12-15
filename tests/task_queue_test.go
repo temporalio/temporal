@@ -260,19 +260,14 @@ func (s *TaskQueueSuite) configureRateLimitAndLaunchWorkflows(
 }
 
 // TestTaskQueueAPIRateLimitOverridesWorkerLimit tests that the API rate limit overrides the worker rate limit.
-// It sets the API rate limit on a task queue to 5 RPS (below the worker's 50 RPS) and then launches 25 activities.
-// The limiter allows a burst of apiRPS+1 tasks, then spaces the rest 1/apiRPS apart, which bounds the span
-// from below. Latency can only lengthen the span, so the upper bound is loose.
+// It sets the API rate limit on a task queue to 5 RPS (below the worker's 50 RPS) and then launches 25 activities,
+// which must take at least as long as 5 RPS allows.
 func (s *TaskQueueSuite) TestTaskQueueAPIRateLimitOverridesWorkerLimit() {
 	const (
-		apiRPS    = 5.0
-		taskCount = 25
-		// Tasks dispatched without waiting: matching allows a 1s burst (apiRPS tasks) on top of
-		// the first task. They don't count toward the throttled span.
-		burst             = int(apiRPS) + 1
+		apiRPS            = 5.0
+		taskCount         = 25
 		activityTaskQueue = "RateLimitTest"
 	)
-	minSpan := time.Duration(float64(taskCount-burst) / apiRPS * float64(time.Second))
 	env := s.newTestEnv(
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
@@ -311,11 +306,7 @@ func (s *TaskQueueSuite) TestTaskQueueAPIRateLimitOverridesWorkerLimit() {
 	s.True(common.AwaitWaitGroup(&wg, drainTimeout), "timeout waiting for activities to complete")
 	s.Len(runTimes, taskCount)
 
-	totalGap := runTimes[len(runTimes)-1].Sub(runTimes[0])
-	s.T().Logf("Time taken for activities to run is %v vs minimum %v", totalGap, minSpan)
-	// Allow some slack below the minimum for jitter between dispatch and the worker recording the run time.
-	s.GreaterOrEqual(totalGap, minSpan-500*time.Millisecond, "Activity run time too short — API rate limit override not taking effect over the worker rate limit")
-	s.LessOrEqual(totalGap, 2*minSpan+2*time.Second, "Activity run time too long — API rate limit override not enforced as expected")
+	s.requireRateLimitedSpan("activities under the API rate limit", runTimes[len(runTimes)-1].Sub(runTimes[0]), taskCount, apiRPS)
 }
 
 // TestTaskQueueAPIRateLimitZero ensures that when the API rate limit is set to 0,
@@ -565,7 +556,6 @@ func (s *TaskQueueSuite) TestWholeQueueLimit_TighterThanPerKeyDefault_IsEnforced
 		wholeQueueRPS = 10.0 // tighter
 		perKeyRPS     = 50.0 // looser than whole queue, should not bind
 		tasksPerKey   = 30
-		buffer        = 3 * time.Second // CI jitter
 	)
 	fairnessKeysWithWeight := map[string]float32{"A": 1.0, "B": 1.0, "C": 1.0}
 	tv := testvars.New(s.T())
@@ -591,27 +581,16 @@ func (s *TaskQueueSuite) TestWholeQueueLimit_TighterThanPerKeyDefault_IsEnforced
 
 	_, allTimes := s.runActivitiesWithPriorities(env, tv, fairnessKeysWithWeight, tasksPerKey)
 
-	// Measure overall throughput after initial burst, which should be limited by wholeQueueRPS.
-	start := allTimes[0]
-	end := allTimes[len(allTimes)-1]
-
-	expected := time.Duration(float64(tasksPerKey*len(fairnessKeysWithWeight))/wholeQueueRPS) * time.Second
-	actual := end.Sub(start)
-
-	s.T().Logf("Time taken for tasks across fairness keys to drain is %v vs expected %v", actual, expected)
-	s.GreaterOrEqual(actual, expected-buffer,
-		"whole-queue RPS violated: actual %v < expected %v (-%v buffer)", actual, expected, buffer)
-
-	s.LessOrEqual(actual, expected+buffer,
-		"too slow overall: actual %v > expected %v (+%v buffer)", actual, expected, buffer)
+	// Overall throughput should be limited by wholeQueueRPS.
+	s.requireRateLimitedSpan("tasks across fairness keys", allTimes[len(allTimes)-1].Sub(allTimes[0]),
+		tasksPerKey*len(fairnessKeysWithWeight), wholeQueueRPS)
 }
 
 func (s *TaskQueueSuite) TestPerKeyRateLimit_Default_IsEnforcedAcrossThreeKeys() {
 	const (
 		perKeyRPS     = 5.0
-		wholeQueueRPS = 1000.0 // tighter
+		wholeQueueRPS = 1000.0 // looser than per key, should not bind
 		tasksPerKey   = 30
-		buffer        = 3 * time.Second // relax for CI jitter
 	)
 	fairnessKeysWithWeight := map[string]float32{"A": 1.0, "B": 1.0, "C": 1.0}
 
@@ -641,20 +620,7 @@ func (s *TaskQueueSuite) TestPerKeyRateLimit_Default_IsEnforcedAcrossThreeKeys()
 	for key := range fairnessKeysWithWeight {
 		times := perKeyTimes[key]
 		s.Len(times, tasksPerKey, "unexpected count for key %s", key)
-
-		start := times[0]
-		end := times[len(times)-1]
-
-		expected := time.Duration(float64(tasksPerKey)/perKeyRPS) * time.Second
-		actual := end.Sub(start)
-
-		s.T().Logf("Time taken for fairness key %s to drain : %v vs expected %v", key, actual, expected)
-		s.GreaterOrEqual(actual, expected-buffer,
-			"per-key RPS violated for key %s: actual %v < expected %v (-%v buffer)",
-			key, actual, expected)
-
-		s.LessOrEqual(actual, expected+buffer,
-			"too slow for key %s: actual %v > expected %v (+%v buffer)", key, actual, expected, buffer)
+		s.requireRateLimitedSpan("fairness key "+key, times[len(times)-1].Sub(times[0]), tasksPerKey, perKeyRPS)
 	}
 }
 
@@ -663,7 +629,6 @@ func (s *TaskQueueSuite) TestPerKeyRateLimit_WeightOverride_IsEnforcedAcrossThre
 		perKeyRPS     = 5.0    // base per-key limit
 		wholeQueueRPS = 1000.0 // keep high so only per-key gates
 		tasksPerKey   = 30
-		buffer        = 3 * time.Second
 	)
 
 	// Fairness key overrides take precedence over default.
@@ -694,26 +659,18 @@ func (s *TaskQueueSuite) TestPerKeyRateLimit_WeightOverride_IsEnforcedAcrossThre
 
 	perKeyTimes, _ := s.runActivitiesWithPriorities(env, tv, fairnessKeysWithWeight, tasksPerKey)
 
+	spans := make(map[string]time.Duration, len(fairnessWeightOverrides))
 	for key, fairnessWeightOverride := range fairnessWeightOverrides {
 		times := perKeyTimes[key]
 		s.Len(times, tasksPerKey, "unexpected count for key %s", key)
-
-		start := times[0]
-		end := times[len(times)-1]
-
-		expected := time.Duration(float64(tasksPerKey)/(perKeyRPS*float64(fairnessWeightOverride))) * time.Second
-		actual := end.Sub(start)
-
-		s.T().Logf("Time taken for fairness key %s with weight %v to drain : %v vs expected %v",
-			key, fairnessWeightOverride, actual, expected)
-		s.GreaterOrEqual(actual, expected-buffer,
-			"per-key RPS violated for key %s with weight %v: actual %v < expected %v (-%v buffer)",
-			key, fairnessWeightOverride, actual, expected)
-
-		s.LessOrEqual(actual, expected+buffer,
-			"too slow for key %s with weight %v: actual %v > expected %v (+%v buffer)",
-			key, fairnessWeightOverride, actual, expected, buffer)
+		spans[key] = times[len(times)-1].Sub(times[0])
+		s.requireRateLimitedSpan(fmt.Sprintf("fairness key %s with weight %v", key, fairnessWeightOverride),
+			spans[key], tasksPerKey, perKeyRPS*float64(fairnessWeightOverride))
 	}
+	// B would also be within its bounds above at weight 1, so check that the override took effect:
+	// at twice the rate of A and C, B drains in well under their time.
+	s.Less(spans["B"], spans["A"]*3/4, "weight override for B had no effect")
+	s.Less(spans["B"], spans["C"]*3/4, "weight override for B had no effect")
 }
 
 // TestUpdateAndDescribeTaskQueueConfig tests the update and describe task queue config functionality.
@@ -885,6 +842,26 @@ func (s *TaskQueueSuite) TestUpdateUnsetAndDescribeTaskQueueConfig() {
 	s.Nil(describeResp.Config.FairnessKeysRateLimitDefault.RateLimit)
 	s.Equal(unsetReasonFairness, describeResp.Config.FairnessKeysRateLimitDefault.Metadata.Reason)
 	s.Equal(updateIdentity, updateResp.Config.FairnessKeysRateLimitDefault.Metadata.UpdateIdentity)
+}
+
+// rateLimitMinSpan returns the shortest time a rate limit of rps (a whole number) can take to
+// dispatch n tasks: matching allows a 1s burst (rps tasks) on top of the first task, and spaces the
+// rest 1/rps apart.
+func rateLimitMinSpan(n int, rps float64) time.Duration {
+	burst := int(rps) + 1
+	return time.Duration(float64(n-burst) / rps * float64(time.Second))
+}
+
+// requireRateLimitedSpan checks the time between the first and last of n tasks dispatched under a
+// rate limit of rps. Latency can only lengthen the span, so the lower bound is tight and the upper
+// bound is loose.
+func (s *TaskQueueSuite) requireRateLimitedSpan(what string, span time.Duration, n int, rps float64) {
+	s.T().Helper()
+	minSpan := rateLimitMinSpan(n, rps)
+	s.T().Logf("Time taken for %s is %v vs minimum %v", what, span, minSpan)
+	// Allow some slack below the minimum for jitter between dispatch and the worker recording the run time.
+	s.GreaterOrEqual(span, minSpan-500*time.Millisecond, "%s: faster than %v RPS allows", what, rps)
+	s.LessOrEqual(span, 2*minSpan+2*time.Second, "%s: too slow for %v RPS", what, rps)
 }
 
 // newFairnessTestEnv creates a TestEnv with fairness enabled on a single partition. These must be

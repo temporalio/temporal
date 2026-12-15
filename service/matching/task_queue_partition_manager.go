@@ -1844,12 +1844,7 @@ func parseDeploymentFromVersionKey(versionKey string) (deploymentName, buildID s
 func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb.EphemeralData) {
 	if _, ok := pm.partition.(*tqid.NormalPartition); ok {
 		// Rate limits are divided across read partitions, so they follow dynamic partition scaling.
-		// The rate limit manager falls back to dynamic config itself when this is 0.
-		var scaledRead int
-		if scale := data.GetScale(); validPartitionScale(scale) {
-			scaledRead = int(scale.GetRead())
-		}
-		pm.rateLimitManager.SetScaledNumReadPartitions(scaledRead)
+		pm.rateLimitManager.PartitionScaleChanged()
 	}
 
 	// for now, only sticky partitions act on the rest of ephemeral data, normal partitions ignore it.
