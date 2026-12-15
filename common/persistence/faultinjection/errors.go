@@ -16,11 +16,11 @@ var (
 		"persistence.ShardOwnershipLost",
 		&persistence.ShardOwnershipLostError{Msg: injectedBy + "persistence.ShardOwnershipLostError"},
 	)
-	ErrRuleTimeout = failpoint.DeclareError(
+	_ = failpoint.DeclareError(
 		"persistence.Timeout",
 		&persistence.TimeoutError{Msg: injectedBy + "persistence.TimeoutError"},
 	)
-	ErrRuleResourceExhausted = failpoint.DeclareError(
+	_ = failpoint.DeclareError(
 		"persistence.ResourceExhausted",
 		&serviceerror.ResourceExhausted{
 			Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED,
@@ -28,7 +28,7 @@ var (
 			Message: injectedBy + "serviceerror.ResourceExhausted",
 		},
 	)
-	ErrRuleUnavailable = failpoint.DeclareError(
+	_ = failpoint.DeclareError(
 		"persistence.Unavailable",
 		serviceerror.NewUnavailable(injectedBy+"serviceerror.Unavailable"),
 	)
