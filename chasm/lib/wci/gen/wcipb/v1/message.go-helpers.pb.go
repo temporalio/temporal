@@ -81,6 +81,43 @@ func (this *ScalingGroupState) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type ScalingOrigin to the protobuf v3 wire format
+func (val *ScalingOrigin) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ScalingOrigin from the protobuf v3 wire format
+func (val *ScalingOrigin) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ScalingOrigin) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ScalingOrigin values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ScalingOrigin) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ScalingOrigin
+	switch t := that.(type) {
+	case *ScalingOrigin:
+		that1 = t
+	case ScalingOrigin:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type TaskQueueObservations to the protobuf v3 wire format
 func (val *TaskQueueObservations) Marshal() ([]byte, error) {
 	return proto.Marshal(val)

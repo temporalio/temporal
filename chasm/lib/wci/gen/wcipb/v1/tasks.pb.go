@@ -122,8 +122,10 @@ type DeferredDecisionTask struct {
 	TaskAdd        *TaskAddEvent          `protobuf:"bytes,2,opt,name=task_add,json=taskAdd,proto3" json:"task_add,omitempty"`
 	// The group's task types in the host region when the decision was deferred.
 	EffectiveTaskTypes []v1.TaskQueueType `protobuf:"varint,3,rep,packed,name=effective_task_types,json=effectiveTaskTypes,proto3,enum=temporal.api.enums.v1.TaskQueueType" json:"effective_task_types,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// The deferring task-add's trigger, carried to the actions the decision emits.
+	Origin        *ScalingOrigin `protobuf:"bytes,4,opt,name=origin,proto3" json:"origin,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeferredDecisionTask) Reset() {
@@ -173,6 +175,13 @@ func (x *DeferredDecisionTask) GetTaskAdd() *TaskAddEvent {
 func (x *DeferredDecisionTask) GetEffectiveTaskTypes() []v1.TaskQueueType {
 	if x != nil {
 		return x.EffectiveTaskTypes
+	}
+	return nil
+}
+
+func (x *DeferredDecisionTask) GetOrigin() *ScalingOrigin {
+	if x != nil {
+		return x.Origin
 	}
 	return nil
 }
@@ -494,11 +503,12 @@ const file_temporal_server_chasm_lib_wci_proto_v1_tasks_proto_rawDesc = "" +
 	"\x14MetricsPollTimerTask\x127\n" +
 	"\tpoll_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\bpollTime\"P\n" +
 	"\x16ActivationDeadlineTask\x126\n" +
-	"\bdeadline\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\"\xe9\x01\n" +
+	"\bdeadline\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\"\xb8\x02\n" +
 	"\x14DeferredDecisionTask\x12(\n" +
 	"\x10scaling_group_id\x18\x01 \x01(\tR\x0escalingGroupId\x12O\n" +
 	"\btask_add\x18\x02 \x01(\v24.temporal.server.chasm.lib.wci.proto.v1.TaskAddEventR\ataskAdd\x12V\n" +
-	"\x14effective_task_types\x18\x03 \x03(\x0e2$.temporal.api.enums.v1.TaskQueueTypeR\x12effectiveTaskTypes\"W\n" +
+	"\x14effective_task_types\x18\x03 \x03(\x0e2$.temporal.api.enums.v1.TaskQueueTypeR\x12effectiveTaskTypes\x12M\n" +
+	"\x06origin\x18\x04 \x01(\v25.temporal.server.chasm.lib.wci.proto.v1.ScalingOriginR\x06origin\"W\n" +
 	"\x10ValidateSpecTask\x12C\n" +
 	"\x0fvalidation_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x0evalidationTime\"i\n" +
 	"\x19SignalVersionWorkflowTask\x12L\n" +
@@ -543,19 +553,21 @@ var file_temporal_server_chasm_lib_wci_proto_v1_tasks_proto_goTypes = []any{
 	(*timestamppb.Timestamp)(nil),     // 10: google.protobuf.Timestamp
 	(*TaskAddEvent)(nil),              // 11: temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
 	(v1.TaskQueueType)(0),             // 12: temporal.api.enums.v1.TaskQueueType
+	(*ScalingOrigin)(nil),             // 13: temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
 }
 var file_temporal_server_chasm_lib_wci_proto_v1_tasks_proto_depIdxs = []int32{
 	10, // 0: temporal.server.chasm.lib.wci.proto.v1.MetricsPollTimerTask.poll_time:type_name -> google.protobuf.Timestamp
 	10, // 1: temporal.server.chasm.lib.wci.proto.v1.ActivationDeadlineTask.deadline:type_name -> google.protobuf.Timestamp
 	11, // 2: temporal.server.chasm.lib.wci.proto.v1.DeferredDecisionTask.task_add:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
 	12, // 3: temporal.server.chasm.lib.wci.proto.v1.DeferredDecisionTask.effective_task_types:type_name -> temporal.api.enums.v1.TaskQueueType
-	10, // 4: temporal.server.chasm.lib.wci.proto.v1.ValidateSpecTask.validation_time:type_name -> google.protobuf.Timestamp
-	10, // 5: temporal.server.chasm.lib.wci.proto.v1.SignalVersionWorkflowTask.last_validation_time:type_name -> google.protobuf.Timestamp
-	6,  // [6:6] is the sub-list for method output_type
-	6,  // [6:6] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	13, // 4: temporal.server.chasm.lib.wci.proto.v1.DeferredDecisionTask.origin:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	10, // 5: temporal.server.chasm.lib.wci.proto.v1.ValidateSpecTask.validation_time:type_name -> google.protobuf.Timestamp
+	10, // 6: temporal.server.chasm.lib.wci.proto.v1.SignalVersionWorkflowTask.last_validation_time:type_name -> google.protobuf.Timestamp
+	7,  // [7:7] is the sub-list for method output_type
+	7,  // [7:7] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_wci_proto_v1_tasks_proto_init() }

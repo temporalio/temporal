@@ -154,7 +154,7 @@ func (h *MigrateToWorkflowTaskHandler) Execute(ctx context.Context, ref chasm.Co
 			w.recordHostRegion(h.hostRegion())
 			// The workflow never activated, so it applied none of them.
 			for _, event := range w.MigrationTaskAdds {
-				if err := w.ProcessTaskAdd(mctx, event); err != nil {
+				if err := w.ProcessTaskAdd(mctx, event, nil); err != nil {
 					return struct{}{}, err
 				}
 			}

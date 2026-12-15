@@ -61,6 +61,19 @@ message ScalingGroupState {
   string id = 11;
   // Debug only; not read by any decision.
   TaskQueueObservations observations = 12;
+  // Triggers of the invoke in flight and of the oldest one queued behind it, for scaling latency.
+  ScalingOrigin invoke_origin = 13;
+  ScalingOrigin pending_invoke_origin = 14;
+  // Triggers of the resize in flight and of the oldest decision made while it runs.
+  ScalingOrigin resize_origin = 15;
+  ScalingOrigin pending_resize_origin = 16;
+}
+
+// What triggered a scaling action: a metrics poll or a task-add.
+message ScalingOrigin {
+  google.protobuf.Timestamp time = 1;
+  // wcimetrics path tag: pull_stats or task_add.
+  string path = 2;
 }
 
 // Task queues a scaling group last saw, for debugging.

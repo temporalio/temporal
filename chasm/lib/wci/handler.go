@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	wciconfig "go.temporal.io/auto-scaled-workers/wci/client"
 	"go.temporal.io/auto-scaled-workers/wci/compute"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/server/chasm"
@@ -372,7 +373,7 @@ func (h *handler) RecordTaskAdd(ctx context.Context, req *wcipb.RecordTaskAddReq
 		}
 		w.recordHostRegion(h.hostRegion())
 		w.healPollTimer(mctx)
-		return struct{}{}, w.ProcessTaskAdd(mctx, req.GetEvent())
+		return struct{}{}, w.ProcessTaskAdd(mctx, req.GetEvent(), newOrigin(mctx.Now(w), wcimetrics.PathTaskAdd))
 	}, nil)
 	if err != nil {
 		return nil, err

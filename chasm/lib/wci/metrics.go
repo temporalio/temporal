@@ -7,7 +7,9 @@ import (
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/server/chasm"
+	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	"go.temporal.io/server/common/metrics"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // Emissions reuse the workflow's metric names and tag schemas (ASW wci/workflow/metrics_recorders.go),
@@ -47,6 +49,21 @@ func recordOperation(h metrics.Handler, op string, errorType wcimetrics.ErrorTyp
 		metrics.StringTag(wcimetrics.ErrorTypeTagName, string(errorType)),
 		metrics.StringTag(wcimetrics.ActivityErrorTypeTagName, string(wcimetrics.ActivityErrorTypeNone)),
 		metrics.StringTag(wcimetrics.SkipReasonTagName, string(wcimetrics.SkippedReasonNone)),
+	)
+}
+
+func newOrigin(t time.Time, path string) *wcipb.ScalingOrigin {
+	return &wcipb.ScalingOrigin{Time: timestamppb.New(t), Path: path}
+}
+
+// recordScalingLatency mirrors the workflow's recordLatency: trigger to successful action; nil origin skips it.
+func recordScalingLatency(h metrics.Handler, origin *wcipb.ScalingOrigin, operation string, now time.Time) {
+	if origin == nil {
+		return
+	}
+	wcimetrics.ScalingActionProcessingLatency.With(h).Record(now.Sub(origin.GetTime().AsTime()),
+		metrics.StringTag(wcimetrics.PathTagName, origin.GetPath()),
+		metrics.StringTag(wcimetrics.OperationTagName, operation),
 	)
 }
 

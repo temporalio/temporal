@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/auto-scaled-workers/wci/compute"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/server/chasm"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 )
 
 func TestRetryable(t *testing.T) {
@@ -67,8 +71,8 @@ func TestInvoke_OneInFlightAndHandOff(t *testing.T) {
 	w, g, next := invokeTest()
 
 	ctx := next()
-	w.requestInvoke(ctx, g, "test-invoke")
-	w.requestInvoke(ctx, g, "test-invoke")
+	w.requestInvoke(ctx, g, "test-invoke", nil)
+	w.requestInvoke(ctx, g, "test-invoke", nil)
 	first := invokeTasks(ctx)
 	require.Len(t, first, 1, "second invoke queues behind the first")
 	require.EqualValues(t, 1, g.PendingInvokes)
@@ -93,8 +97,8 @@ func TestInvoke_RetryKeepsIDThenFails(t *testing.T) {
 	transient := compute.NewProviderError(compute.FailureUnavailable, errors.New("down"))
 
 	ctx := next()
-	w.requestInvoke(ctx, g, "p")
-	w.requestInvoke(ctx, g, "p")
+	w.requestInvoke(ctx, g, "p", nil)
+	w.requestInvoke(ctx, g, "p", nil)
 	first := invokeTasks(ctx)[0]
 
 	ctx = next()
@@ -117,7 +121,7 @@ func TestInvoke_RetryKeepsIDThenFails(t *testing.T) {
 func TestInvoke_NonRetryableFailsImmediately(t *testing.T) {
 	w, g, next := invokeTest()
 	ctx := next()
-	w.requestInvoke(ctx, g, "p")
+	w.requestInvoke(ctx, g, "p", nil)
 
 	ctx = next()
 	w.finishInvoke(ctx, g, "p", "p", compute.NewProviderError(compute.FailureAccessDenied, errors.New("denied")))
@@ -128,7 +132,7 @@ func TestInvoke_NonRetryableFailsImmediately(t *testing.T) {
 
 func TestApplyActions_InvokeWorker(t *testing.T) {
 	w, group, ctx := newDecisionTest(t, fakeAlgo{})
-	require.NoError(t, w.applyActions(ctx, "g", w.spec().ScalingGroupSpecs["g"], group, []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeInvokeWorker}}, nil))
+	require.NoError(t, w.applyActions(ctx, "g", w.spec().ScalingGroupSpecs["g"], group, []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeInvokeWorker}}, nil, nil))
 	require.Len(t, invokeTasks(ctx), 1)
 	require.Equal(t, "test-invoke", ctx.Tasks[0].Attributes.Destination)
 }
@@ -162,4 +166,67 @@ func TestRecordValidation(t *testing.T) {
 	w.ValidationStatus.LastValidationTime.Seconds++
 	ok, _ = (&SignalVersionWorkflowTaskHandler{}).Validate(nil, w, chasm.TaskInvocation{}, task)
 	require.False(t, ok, "only the newest status is sent")
+}
+
+// latencyCtx reports now and captures metrics, with a fresh StateTransitionCount per call.
+func latencyCtx(capture *metricstest.CaptureHandler, now time.Time) func() *chasm.MockMutableContext {
+	txn := int64(0)
+	return func() *chasm.MockMutableContext {
+		txn++
+		count := txn
+		return &chasm.MockMutableContext{MockContext: chasm.MockContext{
+			HandleExecutionInfo:  func() chasm.ExecutionInfo { return chasm.ExecutionInfo{StateTransitionCount: count} },
+			HandleNow:            func(chasm.Component) time.Time { return now },
+			HandleMetricsHandler: func() metrics.Handler { return capture },
+		}}
+	}
+}
+
+func latencies(c *metricstest.Capture) []time.Duration {
+	var out []time.Duration
+	for _, r := range c.SnapshotMetric(wcimetrics.ScalingActionProcessingLatency.Name()) {
+		out = append(out, r.Value.(time.Duration))
+	}
+	return out
+}
+
+func TestInvoke_LatencyFromOldestQueuedOrigin(t *testing.T) {
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	now := testNow
+	next := latencyCtx(handler, now)
+	w, g := rootAt(wcipb.WCI_STATUS_RUNNING), NewScalingGroup("g")
+
+	ctx := next()
+	w.requestInvoke(ctx, g, "p", newOrigin(now.Add(-3*time.Second), wcimetrics.PathTaskAdd))
+	w.requestInvoke(ctx, g, "p", newOrigin(now.Add(-2*time.Second), wcimetrics.PathPullStats))
+	w.requestInvoke(ctx, g, "p", newOrigin(now.Add(-time.Second), wcimetrics.PathTaskAdd))
+	require.Equal(t, wcimetrics.PathPullStats, g.PendingInvokeOrigin.GetPath(), "queued invokes keep the oldest")
+
+	w.finishInvoke(next(), g, "p", "p", nil)
+	w.finishInvoke(next(), g, "p", "p", nil)
+	w.finishInvoke(next(), g, "p", "p", nil)
+	require.Equal(t, []time.Duration{3 * time.Second, 2 * time.Second, 2 * time.Second}, latencies(capture))
+	r := capture.SnapshotMetric(wcimetrics.ScalingActionProcessingLatency.Name())[0]
+	require.Equal(t, wcimetrics.PathTaskAdd, r.Tags[wcimetrics.PathTagName])
+	require.Equal(t, wcimetrics.OperationTypeInvokeWorker, r.Tags[wcimetrics.OperationTagName])
+	require.Equal(t, backendCHASM, r.Tags[wcimetrics.BackendTagName])
+	require.Nil(t, g.InvokeOrigin)
+	require.Nil(t, g.PendingInvokeOrigin)
+}
+
+func TestInvoke_FailureClearsOriginsWithoutLatency(t *testing.T) {
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	next := latencyCtx(handler, testNow)
+	w, g := rootAt(wcipb.WCI_STATUS_RUNNING), NewScalingGroup("g")
+
+	ctx := next()
+	w.requestInvoke(ctx, g, "p", newOrigin(testNow, wcimetrics.PathTaskAdd))
+	w.requestInvoke(ctx, g, "p", newOrigin(testNow, wcimetrics.PathTaskAdd))
+	w.finishInvoke(next(), g, "p", "p", compute.NewProviderError(compute.FailureAccessDenied, errors.New("denied")))
+
+	require.Empty(t, latencies(capture))
+	require.Nil(t, g.InvokeOrigin)
+	require.Nil(t, g.PendingInvokeOrigin)
 }

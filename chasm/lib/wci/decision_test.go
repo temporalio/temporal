@@ -11,11 +11,13 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/auto-scaled-workers/wci/compute"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	scalingalgorithm "go.temporal.io/auto-scaled-workers/wci/workflow/scaling_algorithm"
 	"go.temporal.io/server/chasm"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	"go.temporal.io/server/common/log"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -109,7 +111,7 @@ func TestProcessTaskAdd_DecidesAndStoresStatus(t *testing.T) {
 		status:  iface.ScalingAlgorithmStatus{"n": float64(1)},
 	})
 
-	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}))
+	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil))
 
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, group.Status)
 	require.EqualValues(t, 3, group.DesiredSize)
@@ -122,7 +124,7 @@ func TestProcessTaskAdd_DecidesAndStoresStatus(t *testing.T) {
 
 func TestProcessTaskAdd_IgnoresOtherTaskTypes(t *testing.T) {
 	w, _, ctx := newDecisionTest(t, fakeAlgo{})
-	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY}))
+	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY}, nil))
 	require.Zero(t, fake.taskAddCalls)
 	require.Empty(t, ctx.Tasks)
 }
@@ -133,12 +135,39 @@ func TestProcessTaskAdd_DefersWithTheEvent(t *testing.T) {
 	})
 	event := &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, TaskQueueName: "tq"}
 
-	require.NoError(t, w.ProcessTaskAdd(ctx, event))
+	origin := newOrigin(testNow, wcimetrics.PathTaskAdd)
+	require.NoError(t, w.ProcessTaskAdd(ctx, event, origin))
 
 	require.Len(t, ctx.Tasks, 1)
 	task := ctx.Tasks[0].Payload.(*wcipb.DeferredDecisionTask)
 	require.Equal(t, "g", task.GetScalingGroupId())
 	require.Equal(t, "tq", task.GetTaskAdd().GetTaskQueueName())
+	require.True(t, proto.Equal(origin, task.GetOrigin()), "the deferred decision keeps the task-add's trigger")
+}
+
+func TestScalingOrigins_PerPath(t *testing.T) {
+	actions := []scalingalgorithm.ScalingAction{
+		{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(3)},
+		{Action: scalingalgorithm.ActionTypeInvokeWorker},
+	}
+	pollStart := testNow.Add(-time.Second)
+	w, group, ctx := newDecisionTest(t, fakeAlgo{actions: actions})
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil, pollStart))
+	require.True(t, proto.Equal(newOrigin(pollStart, wcimetrics.PathPullStats), group.ResizeOrigin))
+	require.True(t, proto.Equal(newOrigin(pollStart, wcimetrics.PathPullStats), group.InvokeOrigin))
+
+	origin := newOrigin(testNow, wcimetrics.PathTaskAdd)
+	w, group, ctx = newDecisionTest(t, fakeAlgo{actions: actions})
+	require.NoError(t, w.ProcessDeferredScalingDecision(ctx, "g", &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil, &scalingalgorithm.ScalingMetricsSnapshot{}, origin))
+	require.True(t, proto.Equal(origin, group.ResizeOrigin))
+	require.True(t, proto.Equal(origin, group.InvokeOrigin))
+
+	// Replayed task-adds have no receipt time to time from.
+	w, group, ctx = newDecisionTest(t, fakeAlgo{actions: actions})
+	require.NoError(t, w.applyQueuedTaskAdds(ctx, 0, []*wcipb.TaskAddEvent{{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}}))
+	require.NotZero(t, group.InflightInvokeId)
+	require.Nil(t, group.ResizeOrigin)
+	require.Nil(t, group.InvokeOrigin)
 }
 
 func TestProcessMetricsPoll_RearmsAtEarliestAndDropsDeferral(t *testing.T) {
@@ -148,7 +177,7 @@ func TestProcessMetricsPoll_RearmsAtEarliestAndDropsDeferral(t *testing.T) {
 		nextPoll: &next,
 	})
 
-	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil, testNow))
 
 	require.Equal(t, testNow.Add(time.Minute), w.NextPollTime.AsTime())
 	require.Len(t, ctx.Tasks, 1, "only the re-armed timer, the nested deferral is dropped")
@@ -159,11 +188,11 @@ func TestProcessMetricsPoll_RearmsAtEarliestAndDropsDeferral(t *testing.T) {
 func TestProcessMetricsPoll_ClampsAndHandlesFailedFetch(t *testing.T) {
 	tooSoon := time.Second
 	w, _, ctx := newDecisionTest(t, fakeAlgo{nextPoll: &tooSoon})
-	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil, testNow))
 	require.Equal(t, testNow.Add(minPollInterval), w.NextPollTime.AsTime())
 
 	w, _, ctx = newDecisionTest(t, fakeAlgo{})
-	require.NoError(t, w.ProcessMetricsPoll(ctx, nil, nil))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, nil, nil, testNow))
 	require.Equal(t, testNow.Add(maxPollInterval), w.NextPollTime.AsTime())
 	require.Nil(t, fake.seen, "a failed fetch skips the algorithms")
 }
@@ -177,7 +206,7 @@ func TestProcessDeferredScalingDecision_UsesPrefetchedSnapshot(t *testing.T) {
 		Activity: &iface.QueueTypeScalingMetrics{LastBacklogCount: 9},
 	}
 
-	require.NoError(t, w.ProcessDeferredScalingDecision(ctx, "g", &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil, snapshot))
+	require.NoError(t, w.ProcessDeferredScalingDecision(ctx, "g", &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil, snapshot, nil))
 
 	require.EqualValues(t, 7, fake.seen.Workflow.LastBacklogCount)
 	require.Nil(t, fake.seen.Activity, "filtered to the group's task types")
@@ -270,7 +299,7 @@ func TestProcessTaskAdd_RecordsLastTaskAdd(t *testing.T) {
 	w, group, ctx := newDecisionTest(t, fakeAlgo{})
 	event := &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, TaskQueueName: "orders", IsSyncMatch: true}
 
-	require.NoError(t, w.ProcessTaskAdd(ctx, event))
+	require.NoError(t, w.ProcessTaskAdd(ctx, event, nil))
 
 	o := group.GetObservations()
 	require.Equal(t, "orders", o.GetLastTaskAdd().GetTaskQueueName())
@@ -291,7 +320,7 @@ func TestProcessMetricsPoll_RecordsGroupTaskQueues(t *testing.T) {
 		},
 	})
 
-	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, observed))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, observed, testNow))
 
 	o := group.GetObservations()
 	require.Equal(t, testNow, o.GetPolledAt().AsTime())
@@ -306,9 +335,9 @@ func TestProcessMetricsPoll_RecordsGroupTaskQueues(t *testing.T) {
 func TestProcessMetricsPoll_FailedFetchKeepsObservations(t *testing.T) {
 	w, group, ctx := newDecisionTest(t, fakeAlgo{})
 	observed := []*wcipb.ObservedTaskQueue{{Name: "tq", Type: enumspb.TASK_QUEUE_TYPE_WORKFLOW}}
-	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, observed))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, observed, testNow))
 
-	require.NoError(t, w.ProcessMetricsPoll(ctx, nil, nil))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, nil, nil, testNow))
 
 	require.Len(t, group.GetObservations().GetTaskQueues(), 1, "polled_at shows how stale it is")
 }
@@ -350,7 +379,7 @@ func TestProcessTaskAdd_PicksHostRegionGroup(t *testing.T) {
 	for _, tc := range []struct{ host, want string }{{testEast, "east"}, {testWest, "west"}, {"", ""}} {
 		t.Run(tc.want, func(t *testing.T) {
 			w, groups, ctx := newRegionalTest(t, fakeAlgo{status: iface.ScalingAlgorithmStatus{"seen": true}}, tc.host)
-			require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}))
+			require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil))
 			for id, g := range groups {
 				require.Equal(t, id == tc.want, g.AlgorithmStatus != nil, "only the host region's group decides: %s", id)
 			}
@@ -365,7 +394,7 @@ func TestProcessMetricsPoll_InactiveGroupScalesDown(t *testing.T) {
 	}, testEast)
 	require.NoError(t, groups["west"].setAlgorithmStatus(iface.ScalingAlgorithmStatus{"stale": true}))
 
-	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil))
+	require.NoError(t, w.ProcessMetricsPoll(ctx, &scalingalgorithm.ScalingMetricsSnapshot{}, nil, testNow))
 	require.Equal(t, 1, fake.inactiveCalls, "only west serves nothing here")
 	require.Nil(t, groups["west"].AlgorithmStatus, "a nil status starts the group fresh when it serves again")
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, groups["west"].Status, "its worker set scales to 0")
@@ -377,7 +406,7 @@ func TestProcessMetricsPoll_InactiveGroupScalesDown(t *testing.T) {
 
 func TestDeferredDecisionCarriesEffectiveTaskTypes(t *testing.T) {
 	w, _, ctx := newRegionalTest(t, fakeAlgo{actions: []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeDeferredScalingDecision}}}, testEast)
-	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}))
+	require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil))
 	var task *wcipb.DeferredDecisionTask
 	for _, t := range ctx.Tasks {
 		if d, ok := t.Payload.(*wcipb.DeferredDecisionTask); ok {
@@ -392,7 +421,7 @@ func TestDeferredDecisionCarriesEffectiveTaskTypes(t *testing.T) {
 	w.HostRegion = testWest
 	fake.actions = nil
 	snapshot := &scalingalgorithm.ScalingMetricsSnapshot{Workflow: &iface.QueueTypeScalingMetrics{LastBacklogCount: 7}}
-	require.NoError(t, w.ProcessDeferredScalingDecision(ctx, "east", task.GetTaskAdd(), task.GetEffectiveTaskTypes(), snapshot))
+	require.NoError(t, w.ProcessDeferredScalingDecision(ctx, "east", task.GetTaskAdd(), task.GetEffectiveTaskTypes(), snapshot, nil))
 	require.EqualValues(t, 7, fake.seen.Workflow.LastBacklogCount)
 }
 
@@ -428,7 +457,7 @@ func TestRegionalComputeTasksHaveRegionalDestinations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, _, ctx := newRegionalTest(t, fakeAlgo{actions: []scalingalgorithm.ScalingAction{tc.action}}, testEast)
-			require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}))
+			require.NoError(t, w.ProcessTaskAdd(ctx, &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}, nil))
 			var destinations []string
 			for _, task := range ctx.Tasks {
 				switch task.Payload.(type) {

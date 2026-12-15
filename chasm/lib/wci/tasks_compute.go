@@ -113,7 +113,7 @@ func (h *ResizeTaskHandler) Execute(ctx context.Context, ref chasm.ComponentRef,
 		case callErr == nil:
 			recordOperation(h, wcimetrics.OperationTypeUpdateWorkerSetSize, wcimetrics.ErrorTypeNone)
 			wcimetrics.TargetWorkerCount.With(h).Record(float64(call.size))
-			return struct{}{}, g.CompleteResize(mctx, call.size, call.destination)
+			return struct{}{}, g.CompleteResize(mctx, call.size, call.destination, h)
 		case retryable(callErr) && (call.servesHere || g.Attempt < maxInactiveResizeAttempts):
 			next := mctx.Now(g).Add(resizeBackoff.ComputeNextDelay(0, int(g.Attempt), callErr))
 			return struct{}{}, TransitionResizeRetryable.Apply(g, mctx, EventResizeRetryable{Failure: failureOf(callErr), NextAttemptTime: next})

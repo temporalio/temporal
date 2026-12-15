@@ -9,7 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/server/chasm"
+	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 )
 
 type transitionCase[S comparable] struct {
@@ -187,20 +190,57 @@ func TestDecideOnlyStartsFromIdle(t *testing.T) {
 	ctx := &chasm.MockMutableContext{}
 	g := NewScalingGroup("g")
 
-	require.NoError(t, g.Decide(ctx, 3, "aws-lambda"))
+	require.NoError(t, g.Decide(ctx, 3, "aws-lambda", nil))
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, g.Status)
 
 	// While scaling, a new decision only moves the target.
-	require.NoError(t, g.Decide(ctx, 5, "aws-lambda"))
+	require.NoError(t, g.Decide(ctx, 5, "aws-lambda", nil))
 	require.EqualValues(t, 5, g.DesiredSize)
 	require.Len(t, ctx.Tasks, 1)
 
 	// The landed size (3) is stale against 5, so it resizes again.
-	require.NoError(t, g.CompleteResize(ctx, 3, "aws-lambda"))
+	require.NoError(t, g.CompleteResize(ctx, 3, "aws-lambda", metrics.NoopMetricsHandler))
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, g.Status)
-	require.NoError(t, g.CompleteResize(ctx, 5, "aws-lambda"))
+	require.NoError(t, g.CompleteResize(ctx, 5, "aws-lambda", metrics.NoopMetricsHandler))
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_IDLE, g.Status)
 	require.EqualValues(t, 5, g.AppliedSize)
+}
+
+func TestResize_LatencyPerSatisfiedDecision(t *testing.T) {
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	ctx := latencyCtx(handler, testNow)()
+	g := NewScalingGroup("g")
+
+	require.NoError(t, g.Decide(ctx, 3, "p", newOrigin(testNow.Add(-3*time.Second), wcimetrics.PathPullStats)))
+	require.NoError(t, g.Decide(ctx, 5, "p", newOrigin(testNow.Add(-2*time.Second), wcimetrics.PathTaskAdd)))
+	require.NoError(t, g.Decide(ctx, 6, "p", newOrigin(testNow.Add(-time.Second), wcimetrics.PathTaskAdd)))
+	require.Equal(t, testNow.Add(-2*time.Second), g.PendingResizeOrigin.GetTime().AsTime(), "a busy group keeps the oldest decision")
+
+	// Stale: only the in-flight decision is satisfied; the pending one resizes next.
+	require.NoError(t, g.CompleteResize(ctx, 3, "p", handler))
+	require.Equal(t, []time.Duration{3 * time.Second}, latencies(capture))
+	require.Equal(t, wcimetrics.PathTaskAdd, g.ResizeOrigin.GetPath())
+	require.Nil(t, g.PendingResizeOrigin)
+
+	require.NoError(t, g.Decide(ctx, 6, "p", newOrigin(testNow.Add(-time.Second), wcimetrics.PathPullStats)))
+	require.NoError(t, g.CompleteResize(ctx, 6, "p", handler))
+	require.Equal(t, []time.Duration{3 * time.Second, 2 * time.Second, time.Second}, latencies(capture), "one resize satisfies both")
+	require.Nil(t, g.ResizeOrigin)
+	require.Nil(t, g.PendingResizeOrigin)
+	r := capture.SnapshotMetric(wcimetrics.ScalingActionProcessingLatency.Name())[0]
+	require.Equal(t, wcimetrics.PathPullStats, r.Tags[wcimetrics.PathTagName])
+	require.Equal(t, wcimetrics.OperationTypeUpdateWorkerSetSize, r.Tags[wcimetrics.OperationTagName])
+}
+
+func TestResize_FailureClearsOrigins(t *testing.T) {
+	ctx := &chasm.MockMutableContext{}
+	g := NewScalingGroup("g")
+	require.NoError(t, g.Decide(ctx, 3, "p", newOrigin(testNow, wcimetrics.PathPullStats)))
+	require.NoError(t, g.Decide(ctx, 5, "p", newOrigin(testNow, wcimetrics.PathTaskAdd)))
+	require.NoError(t, TransitionResizeFailed.Apply(g, ctx, EventResizeFailed{Failure: &failurepb.Failure{Message: "x"}}))
+	require.Nil(t, g.ResizeOrigin)
+	require.Nil(t, g.PendingResizeOrigin)
 }
 
 func TestNewWorkerControllerInstance(t *testing.T) {

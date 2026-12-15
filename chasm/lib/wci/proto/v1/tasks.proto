@@ -27,6 +27,8 @@ message DeferredDecisionTask {
   TaskAddEvent task_add = 2;
   // The group's task types in the host region when the decision was deferred.
   repeated temporal.api.enums.v1.TaskQueueType effective_task_types = 3;
+  // The deferring task-add's trigger, carried to the actions the decision emits.
+  ScalingOrigin origin = 4;
 }
 
 // Side-effect timer. Fires at next_validation_time: validates the whole spec, then re-arms.

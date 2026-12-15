@@ -2,6 +2,7 @@ package wci
 
 import (
 	"context"
+	"time"
 
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -87,6 +88,8 @@ func (h *MetricsPollTimerTaskHandler) Execute(
 	}
 	var snapshot *scalingalgorithm.ScalingMetricsSnapshot
 	var observed []*wcipb.ObservedTaskQueue
+	// Wall clock, as the workflow's pollStart: the fetch runs outside a transaction.
+	pollStart := time.Now()
 	resp, err := fetchSnapshot(ctx, h.frontendClient, v)
 	if err != nil {
 		// As in the workflow: skip this poll and retry at the max interval.
@@ -108,7 +111,7 @@ func (h *MetricsPollTimerTaskHandler) Execute(
 			recordOperation(h, wcimetrics.OperationTypePullStats, wcimetrics.ErrorTypeNone)
 			recordBacklog(h, snapshot)
 		}
-		return struct{}{}, w.ProcessMetricsPoll(mctx, snapshot, observed)
+		return struct{}{}, w.ProcessMetricsPoll(mctx, snapshot, observed, pollStart)
 	}, nil)
 	return err
 }
@@ -159,7 +162,7 @@ func (h *DeferredDecisionTaskHandler) Execute(
 		w.recordHostRegion(h.hostRegion())
 		provider := w.ScalingGroupSpecs[task.GetScalingGroupId()].GetCompute().GetProviderType()
 		recordOperation(metricsFor(mctx, w, provider), wcimetrics.OperationTypeDeferredScalingDecision, wcimetrics.ErrorTypeNone)
-		return struct{}{}, w.ProcessDeferredScalingDecision(mctx, task.GetScalingGroupId(), task.GetTaskAdd(), task.GetEffectiveTaskTypes(), snapshotFromDescribe(resp))
+		return struct{}{}, w.ProcessDeferredScalingDecision(mctx, task.GetScalingGroupId(), task.GetTaskAdd(), task.GetEffectiveTaskTypes(), snapshotFromDescribe(resp), task.GetOrigin())
 	}, nil)
 	return err
 }

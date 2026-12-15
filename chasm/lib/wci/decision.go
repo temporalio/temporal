@@ -90,8 +90,8 @@ func (g *ScalingGroup) setAlgorithmStatus(status iface.ScalingAlgorithmStatus) e
 }
 
 // ProcessTaskAdd runs the algorithm of the group serving the task's type in the host region, inline in the
-// RecordTaskAdd transaction.
-func (w *WorkerControllerInstance) ProcessTaskAdd(ctx chasm.MutableContext, event *wcipb.TaskAddEvent) error {
+// RecordTaskAdd transaction. origin is nil for replayed task-adds, whose receipt time is gone.
+func (w *WorkerControllerInstance) ProcessTaskAdd(ctx chasm.MutableContext, event *wcipb.TaskAddEvent, origin *wcipb.ScalingOrigin) error {
 	spec := w.spec()
 	request := *migration.TaskAddToWorkflow(event)
 	id := spec.ScalingGroupKeyForTaskQueueType(request.TaskQueueType, w.HostRegion)
@@ -132,19 +132,21 @@ func (w *WorkerControllerInstance) ProcessTaskAdd(ctx chasm.MutableContext, even
 	if err := group.setAlgorithmStatus(resp.Status); err != nil {
 		return err
 	}
-	return w.applyActions(ctx, id, groupSpec, group, resp.Actions, event)
+	return w.applyActions(ctx, id, groupSpec, group, resp.Actions, event, origin)
 }
 
 // ProcessMetricsPoll runs every group's algorithm on a snapshot and re-arms the poll timer at
 // the earliest requested time. A nil snapshot (fetch failed) only re-arms at the max interval.
-// observed is the poll's per-task-queue view, kept per group for debugging.
+// observed is the poll's per-task-queue view, kept per group for debugging; pollStart is when the fetch began.
 func (w *WorkerControllerInstance) ProcessMetricsPoll(
 	ctx chasm.MutableContext,
 	snapshot *scalingalgorithm.ScalingMetricsSnapshot,
 	observed []*wcipb.ObservedTaskQueue,
+	pollStart time.Time,
 ) error {
 	nextPoll := maxPollInterval
 	if snapshot != nil {
+		origin := newOrigin(pollStart, wcimetrics.PathPullStats)
 		spec := w.spec()
 		algoCtx := w.algorithmContext(ctx)
 		for id, groupSpec := range spec.ScalingGroupSpecs {
@@ -155,7 +157,7 @@ func (w *WorkerControllerInstance) ProcessMetricsPoll(
 			taskTypes := spec.EffectiveTaskTypesForGroup(id, w.HostRegion)
 			group.observePoll(ctx.Now(w), observed, taskTypes)
 			if len(taskTypes) == 0 {
-				if err := w.processInactiveGroup(ctx, algoCtx, id, groupSpec, group); err != nil {
+				if err := w.processInactiveGroup(ctx, algoCtx, id, groupSpec, group, origin); err != nil {
 					return err
 				}
 				continue
@@ -177,7 +179,7 @@ func (w *WorkerControllerInstance) ProcessMetricsPoll(
 			if err := group.setAlgorithmStatus(resp.Status); err != nil {
 				return err
 			}
-			if err := w.applyActions(ctx, id, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil); err != nil {
+			if err := w.applyActions(ctx, id, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil, origin); err != nil {
 				return err
 			}
 			if resp.NextPoll != nil {
@@ -197,6 +199,7 @@ func (w *WorkerControllerInstance) processInactiveGroup(
 	id string,
 	groupSpec iface.ScalingGroupSpec,
 	group *ScalingGroup,
+	origin *wcipb.ScalingOrigin,
 ) error {
 	algo, config, err := algorithmFor(algoCtx, groupSpec)
 	if err != nil {
@@ -217,17 +220,18 @@ func (w *WorkerControllerInstance) processInactiveGroup(
 	} else if err := group.setAlgorithmStatus(resp.Status); err != nil {
 		return err
 	}
-	return w.applyActions(ctx, id, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil)
+	return w.applyActions(ctx, id, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil, origin)
 }
 
 // ProcessDeferredScalingDecision completes a deferred task-add decision with a pre-fetched snapshot, for the
-// task types the group served when the decision was deferred.
+// task types the group served when the decision was deferred. origin is the deferring task-add's trigger.
 func (w *WorkerControllerInstance) ProcessDeferredScalingDecision(
 	ctx chasm.MutableContext,
 	groupID string,
 	event *wcipb.TaskAddEvent,
 	effectiveTaskTypes []enumspb.TaskQueueType,
 	snapshot *scalingalgorithm.ScalingMetricsSnapshot,
+	origin *wcipb.ScalingOrigin,
 ) error {
 	spec := w.spec()
 	groupSpec, ok := spec.ScalingGroupSpecs[groupID]
@@ -269,11 +273,11 @@ func (w *WorkerControllerInstance) ProcessDeferredScalingDecision(
 	if err := group.setAlgorithmStatus(resp.Status); err != nil {
 		return err
 	}
-	return w.applyActions(ctx, groupID, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil)
+	return w.applyActions(ctx, groupID, groupSpec, group, withoutDeferred(ctx, resp.Actions), nil, origin)
 }
 
 // applyActions turns algorithm actions into scaling-group transitions and tasks. Deferral needs the
-// originating task-add (event); only ProcessTaskAdd supplies one.
+// originating task-add (event); only ProcessTaskAdd supplies one. origin (nil: unknown) times the actions.
 func (w *WorkerControllerInstance) applyActions(
 	ctx chasm.MutableContext,
 	groupID string,
@@ -281,6 +285,7 @@ func (w *WorkerControllerInstance) applyActions(
 	group *ScalingGroup,
 	actions []scalingalgorithm.ScalingAction,
 	event *wcipb.TaskAddEvent,
+	origin *wcipb.ScalingOrigin,
 ) error {
 	providerType := string(groupSpec.Compute.ProviderType)
 	for _, action := range actions {
@@ -290,7 +295,7 @@ func (w *WorkerControllerInstance) applyActions(
 				ctx.Logger().Warn("UpdateWorkerSetSize without a count; dropping")
 				continue
 			}
-			if err := group.Decide(ctx, *action.Count, taskDestination(w.ScalingGroupSpecs[groupID])); err != nil {
+			if err := group.Decide(ctx, *action.Count, taskDestination(w.ScalingGroupSpecs[groupID]), origin); err != nil {
 				return err
 			}
 		case scalingalgorithm.ActionTypeDeferredScalingDecision:
@@ -303,10 +308,11 @@ func (w *WorkerControllerInstance) applyActions(
 				ScalingGroupId:     groupID,
 				TaskAdd:            event,
 				EffectiveTaskTypes: w.spec().EffectiveTaskTypesForGroup(groupID, w.HostRegion),
+				Origin:             origin,
 			})
 		case scalingalgorithm.ActionTypeInvokeWorker:
 			wcimetrics.ScaleUpCount.With(metricsFor(ctx, w, providerType)).Record(1)
-			w.requestInvoke(ctx, group, taskDestination(w.ScalingGroupSpecs[groupID]))
+			w.requestInvoke(ctx, group, taskDestination(w.ScalingGroupSpecs[groupID]), origin)
 		default:
 			ctx.Logger().Warn("Unknown scaling action; dropping", tag.NewStringTag("action", string(action.Action)))
 		}
@@ -346,7 +352,7 @@ func (w *WorkerControllerInstance) applyQueuedTaskAdds(ctx chasm.MutableContext,
 			w.queueMigrationTaskAdd(ctx, event)
 			continue
 		}
-		if err := w.ProcessTaskAdd(ctx, event); err != nil {
+		if err := w.ProcessTaskAdd(ctx, event, nil); err != nil {
 			return err
 		}
 	}

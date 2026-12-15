@@ -54,10 +54,13 @@ func (g *ScalingGroup) SetStateMachineState(status wcipb.ScalingGroupStatus) {
 
 // Decide records an UpdateWorkerSetSize decision; only an IDLE group starts a resize, a busy one
 // picks the new size up when its resize completes.
-func (g *ScalingGroup) Decide(ctx chasm.MutableContext, desiredSize int32, destination string) error {
+func (g *ScalingGroup) Decide(ctx chasm.MutableContext, desiredSize int32, destination string, origin *wcipb.ScalingOrigin) error {
 	if g.Status != wcipb.SCALING_GROUP_STATUS_IDLE {
 		g.DesiredSize = desiredSize
+		if g.PendingResizeOrigin == nil {
+			g.PendingResizeOrigin = origin
+		}
 		return nil
 	}
-	return TransitionScaleDecided.Apply(g, ctx, EventScaleDecided{DesiredSize: desiredSize, Destination: destination})
+	return TransitionScaleDecided.Apply(g, ctx, EventScaleDecided{DesiredSize: desiredSize, Destination: destination, Origin: origin})
 }

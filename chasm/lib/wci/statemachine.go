@@ -7,6 +7,7 @@ import (
 	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/server/chasm"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
+	"go.temporal.io/server/common/metrics"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -97,6 +98,7 @@ var TransitionDelete = chasm.NewTransition(
 type EventScaleDecided struct {
 	DesiredSize int32
 	Destination string
+	Origin      *wcipb.ScalingOrigin
 }
 
 var TransitionScaleDecided = chasm.NewTransition(
@@ -105,6 +107,7 @@ var TransitionScaleDecided = chasm.NewTransition(
 	func(g *ScalingGroup, ctx chasm.MutableContext, event EventScaleDecided) error {
 		g.DesiredSize = event.DesiredSize
 		g.Attempt = 1
+		g.ResizeOrigin = event.Origin
 		g.scheduleResize(ctx, event.Destination)
 		return nil
 	},
@@ -121,6 +124,8 @@ var TransitionResizeSucceeded = chasm.NewTransition(
 		g.AppliedSize = event.AppliedSize
 		g.Attempt = 0
 		g.LastFailure = nil
+		g.ResizeOrigin = nil
+		g.PendingResizeOrigin = nil
 		return nil
 	},
 )
@@ -137,6 +142,8 @@ var TransitionResizeSucceededStale = chasm.NewTransition(
 	func(g *ScalingGroup, ctx chasm.MutableContext, event EventResizeSucceededStale) error {
 		g.AppliedSize = event.AppliedSize
 		g.Attempt++
+		g.ResizeOrigin = g.PendingResizeOrigin
+		g.PendingResizeOrigin = nil
 		g.scheduleResize(ctx, event.Destination)
 		return nil
 	},
@@ -184,13 +191,19 @@ var TransitionResizeFailed = chasm.NewTransition(
 	func(g *ScalingGroup, _ chasm.MutableContext, event EventResizeFailed) error {
 		g.LastFailure = event.Failure
 		g.Attempt = 0
+		g.ResizeOrigin = nil
+		g.PendingResizeOrigin = nil
 		return nil
 	},
 )
 
-// CompleteResize picks Succeeded or SucceededStale by comparing desired with applied.
-func (g *ScalingGroup) CompleteResize(ctx chasm.MutableContext, appliedSize int32, destination string) error {
+// CompleteResize picks Succeeded or SucceededStale by comparing desired with applied, and records the
+// latency of each decision the resize satisfied: on Stale only the in-flight one, the pending one resizes next.
+func (g *ScalingGroup) CompleteResize(ctx chasm.MutableContext, appliedSize int32, destination string, h metrics.Handler) error {
+	now := ctx.Now(g)
+	recordScalingLatency(h, g.ResizeOrigin, wcimetrics.OperationTypeUpdateWorkerSetSize, now)
 	if g.DesiredSize == appliedSize {
+		recordScalingLatency(h, g.PendingResizeOrigin, wcimetrics.OperationTypeUpdateWorkerSetSize, now)
 		return TransitionResizeSucceeded.Apply(g, ctx, EventResizeSucceeded{AppliedSize: appliedSize})
 	}
 	return TransitionResizeSucceededStale.Apply(g, ctx, EventResizeSucceededStale{AppliedSize: appliedSize, Destination: destination})

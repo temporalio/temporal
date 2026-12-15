@@ -588,6 +588,7 @@ func TestE2E_EmitsWorkflowMetricsTaggedCHASM(t *testing.T) {
 	for _, name := range []string{
 		wcimetrics.InstanceCreated.Name(), wcimetrics.Signals.Name(), wcimetrics.ScaleUpCount.Name(),
 		wcimetrics.Operations.Name(), wcimetrics.TargetWorkerCount.Name(), MigrateToWorkflowCount.Name(),
+		wcimetrics.ScalingActionProcessingLatency.Name(),
 	} {
 		require.NotEmpty(t, snap[name], name)
 		for _, r := range snap[name] {
@@ -597,6 +598,7 @@ func TestE2E_EmitsWorkflowMetricsTaggedCHASM(t *testing.T) {
 	require.Equal(t, "test-invoke", snap[wcimetrics.ScaleUpCount.Name()][0].Tags[wcimetrics.ComputeProviderTag])
 	require.Equal(t, "dep", snap[wcimetrics.ScaleUpCount.Name()][0].Tags[wcimetrics.WorkerDeploymentNameTag])
 	require.InDelta(t, 4.0, snap[wcimetrics.TargetWorkerCount.Name()][0].Value, 0)
+	require.Equal(t, wcimetrics.PathTaskAdd, snap[wcimetrics.ScalingActionProcessingLatency.Name()][0].Tags[wcimetrics.PathTagName])
 	resize := snap[wcimetrics.Operations.Name()][0]
 	require.Equal(t, wcimetrics.OperationTypeUpdateWorkerSetSize, resize.Tags[wcimetrics.OperationTagName])
 	require.Equal(t, string(wcimetrics.ErrorTypeNone), resize.Tags[wcimetrics.ErrorTypeTagName])

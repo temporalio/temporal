@@ -433,9 +433,15 @@ type ScalingGroupState struct {
 	// Key in the root's scaling_group_specs and ScalingGroups map.
 	Id string `protobuf:"bytes,11,opt,name=id,proto3" json:"id,omitempty"`
 	// Debug only; not read by any decision.
-	Observations  *TaskQueueObservations `protobuf:"bytes,12,opt,name=observations,proto3" json:"observations,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Observations *TaskQueueObservations `protobuf:"bytes,12,opt,name=observations,proto3" json:"observations,omitempty"`
+	// Triggers of the invoke in flight and of the oldest one queued behind it, for scaling latency.
+	InvokeOrigin        *ScalingOrigin `protobuf:"bytes,13,opt,name=invoke_origin,json=invokeOrigin,proto3" json:"invoke_origin,omitempty"`
+	PendingInvokeOrigin *ScalingOrigin `protobuf:"bytes,14,opt,name=pending_invoke_origin,json=pendingInvokeOrigin,proto3" json:"pending_invoke_origin,omitempty"`
+	// Triggers of the resize in flight and of the oldest decision made while it runs.
+	ResizeOrigin        *ScalingOrigin `protobuf:"bytes,15,opt,name=resize_origin,json=resizeOrigin,proto3" json:"resize_origin,omitempty"`
+	PendingResizeOrigin *ScalingOrigin `protobuf:"bytes,16,opt,name=pending_resize_origin,json=pendingResizeOrigin,proto3" json:"pending_resize_origin,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ScalingGroupState) Reset() {
@@ -552,6 +558,88 @@ func (x *ScalingGroupState) GetObservations() *TaskQueueObservations {
 	return nil
 }
 
+func (x *ScalingGroupState) GetInvokeOrigin() *ScalingOrigin {
+	if x != nil {
+		return x.InvokeOrigin
+	}
+	return nil
+}
+
+func (x *ScalingGroupState) GetPendingInvokeOrigin() *ScalingOrigin {
+	if x != nil {
+		return x.PendingInvokeOrigin
+	}
+	return nil
+}
+
+func (x *ScalingGroupState) GetResizeOrigin() *ScalingOrigin {
+	if x != nil {
+		return x.ResizeOrigin
+	}
+	return nil
+}
+
+func (x *ScalingGroupState) GetPendingResizeOrigin() *ScalingOrigin {
+	if x != nil {
+		return x.PendingResizeOrigin
+	}
+	return nil
+}
+
+// What triggered a scaling action: a metrics poll or a task-add.
+type ScalingOrigin struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Time  *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=time,proto3" json:"time,omitempty"`
+	// wcimetrics path tag: pull_stats or task_add.
+	Path          string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ScalingOrigin) Reset() {
+	*x = ScalingOrigin{}
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScalingOrigin) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScalingOrigin) ProtoMessage() {}
+
+func (x *ScalingOrigin) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScalingOrigin.ProtoReflect.Descriptor instead.
+func (*ScalingOrigin) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ScalingOrigin) GetTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Time
+	}
+	return nil
+}
+
+func (x *ScalingOrigin) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
 // Task queues a scaling group last saw, for debugging.
 type TaskQueueObservations struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -567,7 +655,7 @@ type TaskQueueObservations struct {
 
 func (x *TaskQueueObservations) Reset() {
 	*x = TaskQueueObservations{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -579,7 +667,7 @@ func (x *TaskQueueObservations) String() string {
 func (*TaskQueueObservations) ProtoMessage() {}
 
 func (x *TaskQueueObservations) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -592,7 +680,7 @@ func (x *TaskQueueObservations) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskQueueObservations.ProtoReflect.Descriptor instead.
 func (*TaskQueueObservations) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{2}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *TaskQueueObservations) GetPolledAt() *timestamppb.Timestamp {
@@ -637,7 +725,7 @@ type ObservedTaskQueue struct {
 
 func (x *ObservedTaskQueue) Reset() {
 	*x = ObservedTaskQueue{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -649,7 +737,7 @@ func (x *ObservedTaskQueue) String() string {
 func (*ObservedTaskQueue) ProtoMessage() {}
 
 func (x *ObservedTaskQueue) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -662,7 +750,7 @@ func (x *ObservedTaskQueue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObservedTaskQueue.ProtoReflect.Descriptor instead.
 func (*ObservedTaskQueue) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ObservedTaskQueue) GetName() string {
@@ -721,7 +809,7 @@ type ScalingGroupSpec struct {
 
 func (x *ScalingGroupSpec) Reset() {
 	*x = ScalingGroupSpec{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -733,7 +821,7 @@ func (x *ScalingGroupSpec) String() string {
 func (*ScalingGroupSpec) ProtoMessage() {}
 
 func (x *ScalingGroupSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -746,7 +834,7 @@ func (x *ScalingGroupSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScalingGroupSpec.ProtoReflect.Descriptor instead.
 func (*ScalingGroupSpec) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{4}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ScalingGroupSpec) GetTaskTypes() []v12.TaskQueueType {
@@ -788,7 +876,7 @@ type ComputeProviderSpec struct {
 
 func (x *ComputeProviderSpec) Reset() {
 	*x = ComputeProviderSpec{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -800,7 +888,7 @@ func (x *ComputeProviderSpec) String() string {
 func (*ComputeProviderSpec) ProtoMessage() {}
 
 func (x *ComputeProviderSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -813,7 +901,7 @@ func (x *ComputeProviderSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComputeProviderSpec.ProtoReflect.Descriptor instead.
 func (*ComputeProviderSpec) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{5}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ComputeProviderSpec) GetProviderType() string {
@@ -847,7 +935,7 @@ type ScalingAlgorithmSpec struct {
 
 func (x *ScalingAlgorithmSpec) Reset() {
 	*x = ScalingAlgorithmSpec{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[6]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -859,7 +947,7 @@ func (x *ScalingAlgorithmSpec) String() string {
 func (*ScalingAlgorithmSpec) ProtoMessage() {}
 
 func (x *ScalingAlgorithmSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[6]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -872,7 +960,7 @@ func (x *ScalingAlgorithmSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScalingAlgorithmSpec.ProtoReflect.Descriptor instead.
 func (*ScalingAlgorithmSpec) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{6}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ScalingAlgorithmSpec) GetScalingAlgorithm() string {
@@ -899,7 +987,7 @@ type ScalingGroupSpecUpdate struct {
 
 func (x *ScalingGroupSpecUpdate) Reset() {
 	*x = ScalingGroupSpecUpdate{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[7]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -911,7 +999,7 @@ func (x *ScalingGroupSpecUpdate) String() string {
 func (*ScalingGroupSpecUpdate) ProtoMessage() {}
 
 func (x *ScalingGroupSpecUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[7]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -924,7 +1012,7 @@ func (x *ScalingGroupSpecUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScalingGroupSpecUpdate.ProtoReflect.Descriptor instead.
 func (*ScalingGroupSpecUpdate) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{7}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ScalingGroupSpecUpdate) GetSpec() *ScalingGroupSpec {
@@ -953,7 +1041,7 @@ type ValidationStatus struct {
 
 func (x *ValidationStatus) Reset() {
 	*x = ValidationStatus{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[8]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -965,7 +1053,7 @@ func (x *ValidationStatus) String() string {
 func (*ValidationStatus) ProtoMessage() {}
 
 func (x *ValidationStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[8]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -978,7 +1066,7 @@ func (x *ValidationStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidationStatus.ProtoReflect.Descriptor instead.
 func (*ValidationStatus) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{8}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ValidationStatus) GetLastValidationTime() *timestamppb.Timestamp {
@@ -1014,7 +1102,7 @@ type WorkerControllerInstanceMemo struct {
 
 func (x *WorkerControllerInstanceMemo) Reset() {
 	*x = WorkerControllerInstanceMemo{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[9]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1026,7 +1114,7 @@ func (x *WorkerControllerInstanceMemo) String() string {
 func (*WorkerControllerInstanceMemo) ProtoMessage() {}
 
 func (x *WorkerControllerInstanceMemo) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[9]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1039,7 +1127,7 @@ func (x *WorkerControllerInstanceMemo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkerControllerInstanceMemo.ProtoReflect.Descriptor instead.
 func (*WorkerControllerInstanceMemo) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{9}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *WorkerControllerInstanceMemo) GetDeploymentName() string {
@@ -1084,7 +1172,7 @@ type TaskAddEvent struct {
 
 func (x *TaskAddEvent) Reset() {
 	*x = TaskAddEvent{}
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[10]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1096,7 +1184,7 @@ func (x *TaskAddEvent) String() string {
 func (*TaskAddEvent) ProtoMessage() {}
 
 func (x *TaskAddEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[10]
+	mi := &file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1109,7 +1197,7 @@ func (x *TaskAddEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskAddEvent.ProtoReflect.Descriptor instead.
 func (*TaskAddEvent) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{10}
+	return file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *TaskAddEvent) GetTaskQueueName() string {
@@ -1176,7 +1264,7 @@ const file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDesc = "" +
 	"hostRegion\x1a~\n" +
 	"\x16ScalingGroupSpecsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12N\n" +
-	"\x05value\x18\x02 \x01(\v28.temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecR\x05value:\x028\x01J\x04\b\x0f\x10\x10R\x13in_flight_poll_time\"\xa2\x05\n" +
+	"\x05value\x18\x02 \x01(\v28.temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecR\x05value:\x028\x01J\x04\b\x0f\x10\x10R\x13in_flight_poll_time\"\xb0\b\n" +
 	"\x11ScalingGroupState\x12J\n" +
 	"\x10algorithm_status\x18\x01 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\x0falgorithmStatus\x12R\n" +
 	"\x06status\x18\x02 \x01(\x0e2:.temporal.server.chasm.lib.wci.proto.v1.ScalingGroupStatusR\x06status\x12!\n" +
@@ -1190,7 +1278,14 @@ const file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDesc = "" +
 	"\x17inflight_invoke_attempt\x18\n" +
 	" \x01(\x05R\x15inflightInvokeAttempt\x12\x0e\n" +
 	"\x02id\x18\v \x01(\tR\x02id\x12a\n" +
-	"\fobservations\x18\f \x01(\v2=.temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservationsR\fobservations\"\xcf\x02\n" +
+	"\fobservations\x18\f \x01(\v2=.temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservationsR\fobservations\x12Z\n" +
+	"\rinvoke_origin\x18\r \x01(\v25.temporal.server.chasm.lib.wci.proto.v1.ScalingOriginR\finvokeOrigin\x12i\n" +
+	"\x15pending_invoke_origin\x18\x0e \x01(\v25.temporal.server.chasm.lib.wci.proto.v1.ScalingOriginR\x13pendingInvokeOrigin\x12Z\n" +
+	"\rresize_origin\x18\x0f \x01(\v25.temporal.server.chasm.lib.wci.proto.v1.ScalingOriginR\fresizeOrigin\x12i\n" +
+	"\x15pending_resize_origin\x18\x10 \x01(\v25.temporal.server.chasm.lib.wci.proto.v1.ScalingOriginR\x13pendingResizeOrigin\"S\n" +
+	"\rScalingOrigin\x12.\n" +
+	"\x04time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x04time\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"\xcf\x02\n" +
 	"\x15TaskQueueObservations\x127\n" +
 	"\tpolled_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\bpolledAt\x12Z\n" +
 	"\vtask_queues\x18\x02 \x03(\v29.temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueueR\n" +
@@ -1271,67 +1366,73 @@ func file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDescGZIP() []b
 }
 
 var file_temporal_server_chasm_lib_wci_proto_v1_message_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_temporal_server_chasm_lib_wci_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_temporal_server_chasm_lib_wci_proto_v1_message_proto_goTypes = []any{
 	(WciStatus)(0),                        // 0: temporal.server.chasm.lib.wci.proto.v1.WciStatus
 	(ScalingGroupStatus)(0),               // 1: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupStatus
 	(ValidationResult)(0),                 // 2: temporal.server.chasm.lib.wci.proto.v1.ValidationResult
 	(*WorkerControllerInstanceState)(nil), // 3: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState
 	(*ScalingGroupState)(nil),             // 4: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState
-	(*TaskQueueObservations)(nil),         // 5: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations
-	(*ObservedTaskQueue)(nil),             // 6: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue
-	(*ScalingGroupSpec)(nil),              // 7: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
-	(*ComputeProviderSpec)(nil),           // 8: temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec
-	(*ScalingAlgorithmSpec)(nil),          // 9: temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec
-	(*ScalingGroupSpecUpdate)(nil),        // 10: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecUpdate
-	(*ValidationStatus)(nil),              // 11: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus
-	(*WorkerControllerInstanceMemo)(nil),  // 12: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo
-	(*TaskAddEvent)(nil),                  // 13: temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
-	nil,                                   // 14: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry
-	(*timestamppb.Timestamp)(nil),         // 15: google.protobuf.Timestamp
-	(*v1.Payload)(nil),                    // 16: temporal.api.common.v1.Payload
-	(*v11.Failure)(nil),                   // 17: temporal.api.failure.v1.Failure
-	(v12.TaskQueueType)(0),                // 18: temporal.api.enums.v1.TaskQueueType
-	(*durationpb.Duration)(nil),           // 19: google.protobuf.Duration
+	(*ScalingOrigin)(nil),                 // 5: temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	(*TaskQueueObservations)(nil),         // 6: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations
+	(*ObservedTaskQueue)(nil),             // 7: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue
+	(*ScalingGroupSpec)(nil),              // 8: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
+	(*ComputeProviderSpec)(nil),           // 9: temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec
+	(*ScalingAlgorithmSpec)(nil),          // 10: temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec
+	(*ScalingGroupSpecUpdate)(nil),        // 11: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecUpdate
+	(*ValidationStatus)(nil),              // 12: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus
+	(*WorkerControllerInstanceMemo)(nil),  // 13: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo
+	(*TaskAddEvent)(nil),                  // 14: temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
+	nil,                                   // 15: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry
+	(*timestamppb.Timestamp)(nil),         // 16: google.protobuf.Timestamp
+	(*v1.Payload)(nil),                    // 17: temporal.api.common.v1.Payload
+	(*v11.Failure)(nil),                   // 18: temporal.api.failure.v1.Failure
+	(v12.TaskQueueType)(0),                // 19: temporal.api.enums.v1.TaskQueueType
+	(*durationpb.Duration)(nil),           // 20: google.protobuf.Duration
 }
 var file_temporal_server_chasm_lib_wci_proto_v1_message_proto_depIdxs = []int32{
 	0,  // 0: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.status:type_name -> temporal.server.chasm.lib.wci.proto.v1.WciStatus
-	14, // 1: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.scaling_group_specs:type_name -> temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry
-	15, // 2: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.create_time:type_name -> google.protobuf.Timestamp
-	11, // 3: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.validation_status:type_name -> temporal.server.chasm.lib.wci.proto.v1.ValidationStatus
-	15, // 4: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.next_poll_time:type_name -> google.protobuf.Timestamp
-	15, // 5: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.next_validation_time:type_name -> google.protobuf.Timestamp
-	15, // 6: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.activation_deadline:type_name -> google.protobuf.Timestamp
-	15, // 7: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.last_update_time:type_name -> google.protobuf.Timestamp
-	13, // 8: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.migration_task_adds:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
-	16, // 9: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.algorithm_status:type_name -> temporal.api.common.v1.Payload
+	15, // 1: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.scaling_group_specs:type_name -> temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry
+	16, // 2: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.create_time:type_name -> google.protobuf.Timestamp
+	12, // 3: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.validation_status:type_name -> temporal.server.chasm.lib.wci.proto.v1.ValidationStatus
+	16, // 4: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.next_poll_time:type_name -> google.protobuf.Timestamp
+	16, // 5: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.next_validation_time:type_name -> google.protobuf.Timestamp
+	16, // 6: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.activation_deadline:type_name -> google.protobuf.Timestamp
+	16, // 7: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.last_update_time:type_name -> google.protobuf.Timestamp
+	14, // 8: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.migration_task_adds:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
+	17, // 9: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.algorithm_status:type_name -> temporal.api.common.v1.Payload
 	1,  // 10: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.status:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingGroupStatus
-	17, // 11: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.last_failure:type_name -> temporal.api.failure.v1.Failure
-	15, // 12: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.next_attempt_time:type_name -> google.protobuf.Timestamp
-	5,  // 13: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.observations:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations
-	15, // 14: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.polled_at:type_name -> google.protobuf.Timestamp
-	6,  // 15: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.task_queues:type_name -> temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue
-	13, // 16: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.last_task_add:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
-	15, // 17: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.last_task_add_time:type_name -> google.protobuf.Timestamp
-	18, // 18: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue.type:type_name -> temporal.api.enums.v1.TaskQueueType
-	19, // 19: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue.backlog_age:type_name -> google.protobuf.Duration
-	18, // 20: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.task_types:type_name -> temporal.api.enums.v1.TaskQueueType
-	8,  // 21: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.compute:type_name -> temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec
-	9,  // 22: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.scaling:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec
-	16, // 23: temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec.config:type_name -> temporal.api.common.v1.Payload
-	16, // 24: temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec.config:type_name -> temporal.api.common.v1.Payload
-	7,  // 25: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecUpdate.spec:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
-	15, // 26: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus.last_validation_time:type_name -> google.protobuf.Timestamp
-	2,  // 27: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus.result:type_name -> temporal.server.chasm.lib.wci.proto.v1.ValidationResult
-	15, // 28: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo.create_time:type_name -> google.protobuf.Timestamp
-	15, // 29: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo.last_update_time:type_name -> google.protobuf.Timestamp
-	18, // 30: temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent.task_queue_type:type_name -> temporal.api.enums.v1.TaskQueueType
-	7,  // 31: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry.value:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
-	32, // [32:32] is the sub-list for method output_type
-	32, // [32:32] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	18, // 11: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.last_failure:type_name -> temporal.api.failure.v1.Failure
+	16, // 12: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.next_attempt_time:type_name -> google.protobuf.Timestamp
+	6,  // 13: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.observations:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations
+	5,  // 14: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.invoke_origin:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	5,  // 15: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.pending_invoke_origin:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	5,  // 16: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.resize_origin:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	5,  // 17: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.pending_resize_origin:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin
+	16, // 18: temporal.server.chasm.lib.wci.proto.v1.ScalingOrigin.time:type_name -> google.protobuf.Timestamp
+	16, // 19: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.polled_at:type_name -> google.protobuf.Timestamp
+	7,  // 20: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.task_queues:type_name -> temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue
+	14, // 21: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.last_task_add:type_name -> temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent
+	16, // 22: temporal.server.chasm.lib.wci.proto.v1.TaskQueueObservations.last_task_add_time:type_name -> google.protobuf.Timestamp
+	19, // 23: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue.type:type_name -> temporal.api.enums.v1.TaskQueueType
+	20, // 24: temporal.server.chasm.lib.wci.proto.v1.ObservedTaskQueue.backlog_age:type_name -> google.protobuf.Duration
+	19, // 25: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.task_types:type_name -> temporal.api.enums.v1.TaskQueueType
+	9,  // 26: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.compute:type_name -> temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec
+	10, // 27: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.scaling:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec
+	17, // 28: temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec.config:type_name -> temporal.api.common.v1.Payload
+	17, // 29: temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec.config:type_name -> temporal.api.common.v1.Payload
+	8,  // 30: temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpecUpdate.spec:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
+	16, // 31: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus.last_validation_time:type_name -> google.protobuf.Timestamp
+	2,  // 32: temporal.server.chasm.lib.wci.proto.v1.ValidationStatus.result:type_name -> temporal.server.chasm.lib.wci.proto.v1.ValidationResult
+	16, // 33: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo.create_time:type_name -> google.protobuf.Timestamp
+	16, // 34: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceMemo.last_update_time:type_name -> google.protobuf.Timestamp
+	19, // 35: temporal.server.chasm.lib.wci.proto.v1.TaskAddEvent.task_queue_type:type_name -> temporal.api.enums.v1.TaskQueueType
+	8,  // 36: temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.ScalingGroupSpecsEntry.value:type_name -> temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec
+	37, // [37:37] is the sub-list for method output_type
+	37, // [37:37] is the sub-list for method input_type
+	37, // [37:37] is the sub-list for extension type_name
+	37, // [37:37] is the sub-list for extension extendee
+	0,  // [0:37] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_wci_proto_v1_message_proto_init() }
@@ -1345,7 +1446,7 @@ func file_temporal_server_chasm_lib_wci_proto_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDesc), len(file_temporal_server_chasm_lib_wci_proto_v1_message_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
