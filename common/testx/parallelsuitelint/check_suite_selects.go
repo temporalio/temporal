@@ -8,6 +8,7 @@ import (
 )
 
 // checkSuiteSelect reports selects in suite-owned scopes that can wait forever.
+// Use s.Done() to exit when the suite's context ends.
 // A default or a receive from a Done method or time.Time channel provides an exit.
 // Empty selects are ignored.
 //
@@ -16,7 +17,7 @@ import (
 //	}
 //	select {
 //	case <-ch:
-//	case <-s.Context().Done(): // provides an exit
+//	case <-s.Done(): // provides an exit
 //	}
 //
 // A select with one bare send or receive and two empty bodies uses a try helper.
@@ -49,7 +50,7 @@ func checkSuiteSelect(pass *analysis.Pass, file *ast.File, stmt *ast.SelectStmt,
 	}
 	if fallback == nil {
 		if !hasExit {
-			pass.ReportRangef(stmt, "select can block forever; add a case for <-s.Context().Done() or a default")
+			pass.ReportRangef(stmt, "select can block forever; add a case for <-s.Done() or a default")
 		}
 		return
 	}

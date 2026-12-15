@@ -154,6 +154,24 @@ func (s *Suite[T]) TrySnd[V any](ch chan<- V, value V) bool {
 	}
 }
 
+// Done returns a channel that closes when the test context ends. Inside an
+// [Suite.Await] callback, the channel closes when the await-scoped context ends.
+// Use Done as the exit case of a select that waits on channels so the select
+// cannot block forever.
+//
+//	select {
+//	case v := <-ch:
+//		use(v)
+//	case <-s.Done():
+//		s.FailNow("timed out waiting for the result")
+//	}
+//
+// Done is shorter than s.Context().Done() and may widen to the context that
+// Rcv and Snd wait on when the suite supports goroutines.
+func (s *Suite[T]) Done() <-chan struct{} {
+	return s.Context().Done()
+}
+
 // Join waits for wg to finish or fails the test when its context ends.
 func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()

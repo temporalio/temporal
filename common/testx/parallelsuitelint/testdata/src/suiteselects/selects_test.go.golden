@@ -14,19 +14,23 @@ func TestSelects(t *testing.T) {
 
 func (s *selectSuite) TestBlocking() {
 	ch := make(chan int)
-	select { // want "select can block forever; add a case for <-s\\.Context\\(\\)\\.Done\\(\\) or a default$"
+	select { // want "select can block forever; add a case for <-s\\.Done\\(\\) or a default$"
 	case <-ch:
 	case ch <- 1:
 	}
 	select {}
 	s.Run("child", func(s *selectSuite) {
-		select { // want "select can block forever; add a case for <-s\\.Context\\(\\)\\.Done\\(\\) or a default$"
+		select { // want "select can block forever; add a case for <-s\\.Done\\(\\) or a default$"
 		case <-ch:
 		}
 	})
 }
 
 func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.Time) {
+	select {
+	case <-ch:
+	case <-s.Done():
+	}
 	select {
 	case <-ch:
 	case <-ctx.Done():
@@ -41,10 +45,6 @@ func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.T
 	}
 	select {
 	case <-ch:
-	case <-s.Done():
-	}
-	select {
-	case <-ch:
 	case <-time.After(time.Second):
 	}
 	select {
@@ -52,10 +52,6 @@ func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.T
 	case _, ok := (<-ticks):
 		_ = ok
 	}
-}
-
-func (s *selectSuite) Done() <-chan struct{} {
-	return s.Context().Done()
 }
 
 func tryOperations(s *selectSuite, ch chan int, n int) {

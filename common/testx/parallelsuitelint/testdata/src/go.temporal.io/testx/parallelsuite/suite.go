@@ -34,6 +34,7 @@ func (*Suite[T]) Rcv[V any](<-chan V) V                  { var zero V; return ze
 func (*Suite[T]) Snd[V any](chan<- V, V)                 {}
 func (*Suite[T]) TryRcv[V any](<-chan V) (V, bool)       { var zero V; return zero, false }
 func (*Suite[T]) TrySnd[V any](chan<- V, V) bool         { return false }
+func (*Suite[T]) Done() <-chan struct{}                  { return nil }
 
 type Scope interface {
 	Context() context.Context

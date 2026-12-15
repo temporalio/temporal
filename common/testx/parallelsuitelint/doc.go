@@ -32,6 +32,7 @@
 //
 // The select check (check_suite_selects.go) applies in the same scopes.
 // A nonempty select needs a default or a receive from a Done method or time.Time channel.
+// Use case <-s.Done() to exit when the suite's context ends.
 // Use s.TrySnd or s.TryRcv for a single bare send or receive with an empty default and empty case body.
 //
 // The testdata/src directory holds one package per check; its // want comments

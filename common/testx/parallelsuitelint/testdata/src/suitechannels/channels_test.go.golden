@@ -124,7 +124,7 @@ func exemptOperations(s *channelSuite, ctx context.Context, ch chan int, ticks c
 	n, ok := (<-ch)
 	n, ok = <-ch
 	_, _ = n, ok
-	select { // want "select can block forever; add a case for <-s\\.Context\\(\\)\\.Done\\(\\) or a default$"
+	select { // want "select can block forever; add a case for <-s\\.Done\\(\\) or a default$"
 	case <-ch:
 		s.Rcv(ch)    // want "use s.Rcv.*instead of a bare channel receive$"
 		s.Snd(ch, 1) // want "use s.Snd.*instead of a bare channel send$"
