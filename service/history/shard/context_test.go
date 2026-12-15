@@ -23,6 +23,8 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -32,6 +34,8 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -542,6 +546,8 @@ func (s *contextSuite) TestDeleteWorkflowExecution_DeleteVisibilityTaskNotificti
 }
 
 func (s *contextSuite) TestAcquireShardOwnershipLostErrorIsNotRetried() {
+	core, logs := observer.New(zap.InfoLevel)
+	s.mockShard.contextTaggedLogger = log.NewZapLogger(zap.New(core))
 	s.mockShard.state = contextStateAcquiring
 	s.mockShard.acquireShardRetryPolicy = backoff.NewExponentialRetryPolicy(time.Nanosecond).
 		WithMaximumAttempts(5)
@@ -551,33 +557,51 @@ func (s *contextSuite) TestAcquireShardOwnershipLostErrorIsNotRetried() {
 	s.mockShard.acquireShard()
 
 	s.Equal(contextStateStopping, s.mockShard.state)
+	retryLogs := logs.FilterMessage("Error acquiring shard")
+	s.Equal(1, retryLogs.Len())
+	s.Equal(1, retryLogs.FilterField(tag.IsRetryable(false).Field()).Len())
+	s.Zero(logs.FilterMessage("Acquired shard").Len())
+	s.Equal(1, logs.FilterMessage("Couldn't acquire shard").Len())
 }
 
 func (s *contextSuite) TestAcquireShardNonOwnershipLostErrorIsRetried() {
+	core, logs := observer.New(zap.InfoLevel)
+	s.mockShard.contextTaggedLogger = log.NewZapLogger(zap.New(core))
 	s.mockShard.state = contextStateAcquiring
 	s.mockShard.acquireShardRetryPolicy = backoff.NewExponentialRetryPolicy(time.Nanosecond).
 		WithMaximumAttempts(5)
 	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).
-		Return(fmt.Errorf("temp error")).Times(5)
+		Return(context.DeadlineExceeded).Times(5)
 
 	s.mockShard.acquireShard()
 
 	s.Equal(contextStateStopping, s.mockShard.state)
+	retryLogs := logs.FilterMessage("Error acquiring shard")
+	s.GreaterOrEqual(retryLogs.Len(), 2)
+	s.Equal(retryLogs.Len(), retryLogs.FilterField(tag.IsRetryable(true).Field()).Len())
+	s.Zero(logs.FilterMessage("Acquired shard").Len())
 }
 
 func (s *contextSuite) TestAcquireShardEventuallySucceeds() {
+	core, logs := observer.New(zap.InfoLevel)
+	s.mockShard.contextTaggedLogger = log.NewZapLogger(zap.New(core))
 	s.mockShard.state = contextStateAcquiring
 	s.mockShard.acquireShardRetryPolicy = backoff.NewExponentialRetryPolicy(time.Nanosecond).
 		WithMaximumAttempts(5)
-	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).
-		Return(fmt.Errorf("temp error")).Times(3)
-	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).
-		Return(nil).Times(1)
+	gomock.InOrder(
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(context.DeadlineExceeded),
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil),
+	)
 	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).MinTimes(1)
 
 	s.mockShard.acquireShard()
 
 	s.Equal(contextStateAcquired, s.mockShard.state)
+	retryLogs := logs.FilterMessage("Error acquiring shard")
+	s.Equal(1, retryLogs.Len())
+	s.Equal(1, retryLogs.FilterField(tag.IsRetryable(true).Field()).Len())
+	s.Equal(1, logs.FilterMessage("Acquired shard").Len())
+	s.Zero(logs.FilterMessage("Couldn't acquire shard").Len())
 }
 
 func (s *contextSuite) TestAcquireShardNoError() {
