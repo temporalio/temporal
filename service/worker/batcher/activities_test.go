@@ -2262,7 +2262,7 @@ func (s *activitiesSuite) TestProcessWorkflowsNextPageInvalidArgument() {
 	s.Require().True(ok)
 	s.True(appErr.NonRetryable(), "activity failure must be non-retryable: %v", err)
 	s.Equal("InvalidArgument", appErr.Type())
-	s.ErrorContains(appErr, "failed to fetch next page")
+	s.Require().ErrorContains(appErr, "failed to fetch next page")
 	mockSdk.AssertExpectations(s.T())
 }
 
