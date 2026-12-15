@@ -394,19 +394,11 @@ func verifyBatchAcrossVersions(t *testing.T, d batchDirection, starterAddr, desc
 	require.EqualValues(t, targetCount, desc.GetCompleteOperationCount())
 	require.Zero(t, desc.GetFailureOperationCount())
 
-	// A newer server reads the list from either place, so it must return all of
-	// it. An older server only knows the memo copy, which a newer starter no
-	// longer writes: an empty list is the known rollout gap, but a partial or
-	// different list is a bug.
-	gotExecutions := desc.GetExecutions()
-	switch {
-	case d.describer == "current":
-		requireExecutionsEqual(t, targets, gotExecutions)
-	case len(gotExecutions) == 0:
-		t.Logf("%s server returned no executions for a batch started on %s server (known rollout gap)", d.describer, d.starter)
-	default:
-		requireExecutionsEqual(t, targets, gotExecutions)
-	}
+	// A newer server reads the list from the memo or the start event. An older
+	// server reads only the memo, which a newer starter still writes while
+	// frontend.omitBatchOperationExecutionsInMemo is off (the default) and the
+	// list fits. Either way, the whole list must come back.
+	requireExecutionsEqual(t, targets, desc.GetExecutions())
 
 	for _, target := range targets {
 		resp, err := describer.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{

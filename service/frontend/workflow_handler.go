@@ -6112,6 +6112,11 @@ func (wh *WorkflowHandler) StartBatchOperation(
 			return nil, err
 		}
 		memo.Fields[batcher.BatchOperationExecutionCountMemo] = countPayload
+		if !wh.config.OmitBatchOperationExecutionsInMemo() {
+			if err := wh.addBatchOperationExecutionsMemo(memo, request); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Add predefined search attributes
@@ -6229,6 +6234,37 @@ func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 	default:
 		return ""
 	}
+}
+
+// batchMemoStatsHeadroom is the memo space left for the stats the batch workflow
+// upserts on completion; history terminates the workflow if that upsert exceeds
+// the memo size limit.
+const batchMemoStatsHeadroom = 256
+
+// addBatchOperationExecutionsMemo copies the explicit target list into the memo
+// for frontends that read it only from there. The list is skipped, not truncated,
+// when it doesn't fit, so those frontends never return a partial list.
+func (wh *WorkflowHandler) addBatchOperationExecutionsMemo(
+	memo *commonpb.Memo,
+	request *workflowservice.StartBatchOperationRequest,
+) error {
+	executionsPayload, err := payload.Encode(batchOperationExecutionsFromRequest(request))
+	if err != nil {
+		return err
+	}
+	memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+	memoSize := memo.Size()
+	if memoSizeLimit := wh.config.MemoSizeLimitError(request.GetNamespace()); memoSizeLimit > 0 && memoSize+batchMemoStatsHeadroom > memoSizeLimit {
+		delete(memo.Fields, batcher.BatchOperationExecutionsMemo)
+		wh.logger.Warn("Batch operation execution list is too large for memo; older frontends will describe it with no executions.",
+			tag.WorkflowNamespace(request.GetNamespace()),
+			tag.WorkflowID(request.GetJobId()),
+			tag.NewInt("execution-count", len(batchOperationExecutionsFromRequest(request))),
+			tag.NewInt("memo-size", memoSize),
+			tag.NewInt("memo-size-limit", memoSizeLimit),
+		)
+	}
+	return nil
 }
 
 // batchOperationExecutionsFromRequest normalizes the explicit target executions
@@ -6467,6 +6503,7 @@ func (wh *WorkflowHandler) DescribeBatchOperation(
 
 	// The explicit target executions were previously recorded in memo, but
 	// now only the count is recorded, and the list is in the workflow input.
+	// The memo list, when present, is complete: it is skipped rather than truncated.
 	var executions []*commonpb.Execution
 	if executionsPayload, ok := memo[batcher.BatchOperationExecutionsMemo]; ok {
 		if err = payload.Decode(executionsPayload, &executions); err != nil {

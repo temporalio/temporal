@@ -3323,7 +3323,24 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_NexusOperations() {
 	}
 }
 
+// The TestStartBatchOperation_WorkflowExecutions_Signal* tests verify the memo of
+// a batch started with an explicit list: it always records the count, and
+// records the list itself only while frontend.omitBatchOperationExecutionsInMemo
+// is off and the whole list fits in the memo size limit.
 func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal() {
+	s.testStartBatchOperationWorkflowExecutionsSignal(false, 2*1024*1024, true)
+}
+
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal_ListTooLargeForMemo() {
+	// Small enough that the list doesn't fit, but the rest of the memo does.
+	s.testStartBatchOperationWorkflowExecutionsSignal(false, 300, false)
+}
+
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal_OmitInMemo() {
+	s.testStartBatchOperationWorkflowExecutionsSignal(true, 2*1024*1024, false)
+}
+
+func (s *WorkflowHandlerSuite) testStartBatchOperationWorkflowExecutionsSignal(omitInMemo bool, memoSizeLimit int, wantListMemo bool) {
 	testNamespace := namespace.Name("test-namespace")
 	namespaceID := namespace.ID(uuid.NewString())
 	executions := []*commonpb.WorkflowExecution{
@@ -3337,6 +3354,8 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal
 	signalName := "signal name"
 	jobId := uuid.NewString()
 	config := s.newConfig()
+	config.OmitBatchOperationExecutionsInMemo = dc.GetBoolPropertyFn(omitInMemo)
+	config.MemoSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(memoSizeLimit)
 	wh := s.getWorkflowHandler(config)
 	signalPayloads := payloads.EncodeString(signalName)
 	request := &workflowservice.StartBatchOperationRequest{
@@ -3375,10 +3394,19 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal
 			s.ProtoEqual(payload.EncodeString(batcher.BatchTypeSignalWorkflows), request.StartRequest.Memo.Fields[batcher.BatchOperationTypeMemo])
 			s.ProtoEqual(payload.EncodeString(reason), request.StartRequest.Memo.Fields[batcher.BatchReasonMemo])
 			// Started via Executions (no VisibilityQuery), so the query memo must be
-			// absent. The memo records only the execution count; the list itself
-			// stays in the workflow input so it cannot exceed the memo size limit.
+			// absent. The memo always records the execution count; the list itself
+			// stays in the workflow input, and is copied to the memo only if allowed.
 			s.NotContains(request.StartRequest.Memo.Fields, batcher.BatchOperationVisibilityQueryMemo)
-			s.NotContains(request.StartRequest.Memo.Fields, batcher.BatchOperationExecutionsMemo)
+			if wantListMemo {
+				var gotExecutions []*commonpb.Execution
+				s.NoError(payload.Decode(request.StartRequest.Memo.Fields[batcher.BatchOperationExecutionsMemo], &gotExecutions))
+				s.Len(gotExecutions, len(executions))
+				s.Equal(executions[0].GetWorkflowId(), gotExecutions[0].GetBusinessId())
+				s.Equal(executions[0].GetRunId(), gotExecutions[0].GetRunId())
+			} else {
+				s.NotContains(request.StartRequest.Memo.Fields, batcher.BatchOperationExecutionsMemo)
+			}
+			s.LessOrEqual(request.StartRequest.Memo.Size(), memoSizeLimit)
 			var gotCount int
 			s.NoError(payload.Decode(request.StartRequest.Memo.Fields[batcher.BatchOperationExecutionCountMemo], &gotCount))
 			s.Equal(len(executions), gotCount)

@@ -1286,6 +1286,14 @@ Links embedded in completion callbacks are not included; they count toward callb
 		1000,
 		`FrontendMaxExecutionCountBatchOperationPerNamespace is the max execution count batch operation supports per namespace`,
 	)
+	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
+		"frontend.omitBatchOperationExecutionsInMemo",
+		false,
+		`FrontendOmitBatchOperationExecutionsInMemo stops StartBatchOperation from copying the explicit
+execution list into the batch memo; only the count is recorded, and Describe reads the list from the
+workflow input. When off, the list is also copied into the memo if it fits, for frontends older than
+this release, which read it only from the memo. Enable once no older frontend remains.`,
+	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",
 		true,
