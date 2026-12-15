@@ -18,6 +18,7 @@ const (
 	ActionCall
 	ActionBlock
 	ActionPause
+	ActionPanic
 )
 
 func (a Action) String() string {
@@ -32,6 +33,8 @@ func (a Action) String() string {
 		return "Block"
 	case ActionPause:
 		return "Pause"
+	case ActionPanic:
+		return "Panic"
 	default:
 		return fmt.Sprintf("Action(%d)", int32(a))
 	}
@@ -96,10 +99,11 @@ type actionConfig[T any] struct {
 	action Action
 	spent  bool
 	// rejected marks the result for an execution that a When predicate rejected.
-	rejected bool
-	value    T
-	callback func(context.Context, any) T
-	duration time.Duration
+	rejected   bool
+	value      T
+	panicValue any
+	callback   func(context.Context, any) T
+	duration   time.Duration
 
 	// released is closed when the block or pause is disabled or replaced, which ends the hold.
 	released chan struct{}
