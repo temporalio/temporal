@@ -89,8 +89,8 @@ func (k FaultKey) registryKey() registryKey {
 	return registryKey{name: k.name, kind: kindFault}
 }
 
-func (k FaultKey) newHandle() *Failpoint[error] {
-	return &Failpoint[error]{key: k.registryKey()}
+func (k FaultKey) newHandle() *FaultFailpoint {
+	return &FaultFailpoint{key: k.registryKey()}
 }
 
 // Fail returns the configured error, or nil if no error is injected. When no registered failpoint

@@ -11,13 +11,14 @@ import (
 type Action int32
 
 const (
-	// ActionNone means executions don't fire. The failpoint is disabled, spent, or was never
-	// configured.
+	// ActionNone means that no action is configured: the failpoint is disabled or was never
+	// configured, so its executions don't fire.
 	ActionNone Action = iota
 	ActionReturn
 	ActionCall
 	ActionBlock
 	ActionPause
+	ActionPanic
 )
 
 func (a Action) String() string {
@@ -32,6 +33,8 @@ func (a Action) String() string {
 		return "Block"
 	case ActionPause:
 		return "Pause"
+	case ActionPanic:
+		return "Panic"
 	default:
 		return fmt.Sprintf("Action(%d)", int32(a))
 	}
@@ -92,16 +95,18 @@ func (o actionOptions) matches(arg any) bool {
 type actionConfig[T any] struct {
 	actionOptions
 
-	action   Action
-	spent    bool
-	value    T
-	callback func(context.Context, any) T
-	duration time.Duration
+	action     Action
+	spent      bool
+	value      T
+	panicValue any
+	callback   func(context.Context, any) T
+	duration   time.Duration
 
-	// released is closed when the block or pause is disabled or replaced, which ends the hold.
+	// released is closed by Disable or reconfiguration, which ends the hold.
 	released chan struct{}
 	// arrived is closed by the first execution that reaches a block. The function that Block returns waits for it.
 	arrived chan struct{}
+	gate    *Gate
 }
 
 // holdUntilReleased is what an execution does while a block or pause holds it.
