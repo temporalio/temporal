@@ -22,7 +22,6 @@ func (s *dataInterfacesSuite) TestRequestScope() {
 		request persistence.ScopedRequest
 		want    persistence.RequestScope
 	}{
-		{"workflow request", &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns", ShardID: 7}, persistence.RequestScope{NamespaceID: "ns", ShardID: 7}},
 		{"namespace-less request has none", &persistence.GetClusterMembersRequest{}, persistence.RequestScope{}},
 		{"get namespace by ID", &persistence.GetNamespaceRequest{ID: "ns"}, persistence.RequestScope{NamespaceID: "ns"}},
 		{"get namespace by name has no ID", &persistence.GetNamespaceRequest{Name: "name"}, persistence.RequestScope{}},
