@@ -17,6 +17,7 @@ import (
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	commoncache "go.temporal.io/server/common/cache"
@@ -118,6 +119,7 @@ var Module = fx.Options(
 	workerdeployment.ClientModule,
 	fx.Provide(RoutingInfoCacheProvider),
 	fx.Invoke(ServiceLifetimeHooks),
+	fx.Invoke(RegisterPreallocatedSearchAttributeMappings),
 	fx.Invoke(func(
 		chasmEngine chasm.Engine,
 		chasmVisibilityManager chasm.VisibilityManager,
@@ -137,6 +139,7 @@ var Module = fx.Options(
 	hsmnexusoperations.Module,
 	fx.Invoke(hsmnexusworkflow.RegisterCommandHandlers),
 	activity.HistoryModule,
+	chasmworker.Module,
 	scheduler.Module,
 	callback.Module,
 	namespacereplication.Module,
@@ -189,13 +192,16 @@ func NexusOperationDestinationThrottledProvider(
 
 // CallbackValidatorProvider creates a callback Validator using the production dynamic config keys
 // so that existing operator configurations (callback.allowedAddresses) are honored.
-func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry) (commoncallbacks.Validator, error) {
+func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry, metricsHandler metrics.Handler, logger log.Logger) (commoncallbacks.Validator, error) {
 	cfg := commoncallbacks.ValidatorConfig{
 		MaxCallbacksPerExecution:         callback.MaxPerExecution.Get(dc),
 		TotalCallbacksMaxSize:            callback.TotalMaxSizePerExecution.Get(dc),
 		MaxIDLengthLimit:                 dynamicconfig.MaxIDLengthLimit.Get(dc),
 		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
 		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
+		RejectNexusSystemHeaders:         dynamicconfig.FrontendRejectNexusSystemCallbackHeaders.Get(dc),
+		MetricsHandler:                   metricsHandler,
+		Logger:                           logger,
 		EndpointRules:                    callback.AllowedAddresses.Get(dc),
 		MaxServiceNameLength:             chasmnexus.MaxServiceNameLength.Get(dc),
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
@@ -261,6 +267,7 @@ func HandlerProvider(args NewHandlerArgs, lc fx.Lifecycle) (*Handler, error) {
 		replicationTaskConverterProvider: args.ReplicationTaskConverterFactory,
 		streamReceiverMonitor:            args.StreamReceiverMonitor,
 		replicationServerRateLimiter:     args.ReplicationServerRateLimiter,
+		schedulerRateLimiter:             args.SchedulerRateLimiter,
 	}
 
 	// Build the Nexus handler in OnStart rather than here so that it runs after all

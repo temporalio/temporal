@@ -7,7 +7,6 @@ package main
 import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	nexusannotations "github.com/nexus-rpc/nexus-proto-annotations/go/nexusannotations/v1"
 	activity "go.temporal.io/api/activity/v1"
 	batch "go.temporal.io/api/batch/v1"
 	callback "go.temporal.io/api/callback/v1"
@@ -28,6 +27,7 @@ import (
 	rules "go.temporal.io/api/rules/v1"
 	schedule "go.temporal.io/api/schedule/v1"
 	sdk "go.temporal.io/api/sdk/v1"
+	session "go.temporal.io/api/session/v1"
 	taskqueue "go.temporal.io/api/taskqueue/v1"
 	update "go.temporal.io/api/update/v1"
 	version "go.temporal.io/api/version/v1"
@@ -52,7 +52,6 @@ func init() {
 	importMap["google/protobuf/field_mask.proto"] = fieldmaskpb.File_google_protobuf_field_mask_proto
 	importMap["google/protobuf/timestamp.proto"] = timestamppb.File_google_protobuf_timestamp_proto
 	importMap["google/protobuf/wrappers.proto"] = wrapperspb.File_google_protobuf_wrappers_proto
-	importMap["nexusannotations/v1/options.proto"] = nexusannotations.File_nexusannotations_v1_options_proto
 	importMap["temporal/api/activity/v1/message.proto"] = activity.File_temporal_api_activity_v1_message_proto
 	importMap["temporal/api/batch/v1/message.proto"] = batch.File_temporal_api_batch_v1_message_proto
 	importMap["temporal/api/callback/v1/message.proto"] = callback.File_temporal_api_callback_v1_message_proto
@@ -93,6 +92,7 @@ func init() {
 	importMap["temporal/api/sdk/v1/task_complete_metadata.proto"] = sdk.File_temporal_api_sdk_v1_task_complete_metadata_proto
 	importMap["temporal/api/sdk/v1/user_metadata.proto"] = sdk.File_temporal_api_sdk_v1_user_metadata_proto
 	importMap["temporal/api/sdk/v1/worker_config.proto"] = sdk.File_temporal_api_sdk_v1_worker_config_proto
+	importMap["temporal/api/session/v1/message.proto"] = session.File_temporal_api_session_v1_message_proto
 	importMap["temporal/api/taskqueue/v1/message.proto"] = taskqueue.File_temporal_api_taskqueue_v1_message_proto
 	importMap["temporal/api/update/v1/message.proto"] = update.File_temporal_api_update_v1_message_proto
 	importMap["temporal/api/version/v1/message.proto"] = version.File_temporal_api_version_v1_message_proto

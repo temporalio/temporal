@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
@@ -21,16 +23,23 @@ func TestReadiness(t *testing.T) {
 }
 
 func (s *readinessSuite) newReadiness() *Readiness {
-	r := NewReadiness()
+	r := NewReadiness(
+		clock.NewEventTimeSource(),
+		nil,
+		NewReadinessConfig(dynamicconfig.NewNoopCollection()),
+	)
 	s.T().Cleanup(r.Stop)
 	return r
 }
 
 type testLimiter struct {
+	limiterStateBase
 	rs        *readinessShard
 	wakeCount int
 	onSync    func(*readinessSyncUpdate)
 }
+
+func (*testLimiter) droppableLocked(gcParameters) bool { return false }
 
 func (l *testLimiter) syncLocked(update *readinessSyncUpdate) {
 	if l.onSync != nil {
@@ -50,7 +59,7 @@ func (cb *testCallback) OnReady() {
 }
 
 func (s *readinessSuite) newLimiter(r *Readiness, ns namespace.ID) *testLimiter {
-	return &testLimiter{rs: r.getShard(ns)}
+	return &testLimiter{rs: r.getShard(ns), limiterStateBase: limiterStateBase{pins: 1}}
 }
 
 func (s *readinessSuite) newCallback(notifications chan<- string, name string) *testCallback {
@@ -100,7 +109,7 @@ func (s *readinessSuite) TestRepeatedRegistrationNotifiesOnce() {
 	s.requireNotifications(notifications)
 }
 
-func (s *readinessSuite) TestRegistrationUpdatesPriority() {
+func (s *readinessSuite) TestRegistrationKeepsBestPriority() {
 	r := s.newReadiness()
 	limiter := s.newLimiter(r, "namespace")
 	notifications := make(chan string, 8)
@@ -108,6 +117,7 @@ func (s *readinessSuite) TestRegistrationUpdatesPriority() {
 	s.register(limiter, first, 20)
 	s.register(limiter, second, 10)
 	s.register(limiter, first, 5)
+	s.register(limiter, first, 15)
 
 	s.wake(limiter, 1)
 	s.requireNotifications(notifications, "first")
@@ -340,7 +350,11 @@ func (s *readinessSuite) TestCallbacksCanReenterReadiness_Async() {
 func (s *readinessSuite) testCallbacksCanReenterReadiness(mode notifyMode) {
 	testcontext.For(s.T(), testcontext.WithTimeout(5*time.Second))
 	// A lock-order regression can deadlock these goroutines, so stop only after they return.
-	r := NewReadiness()
+	r := NewReadiness(
+		clock.NewEventTimeSource(),
+		nil,
+		NewReadinessConfig(dynamicconfig.NewNoopCollection()),
+	)
 	limiter := s.newLimiter(r, "namespace")
 	notifications := make(chan string, 8)
 	replacement := s.newCallback(notifications, "replacement")

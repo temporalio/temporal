@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
@@ -99,8 +99,8 @@ func (s *EagerNamespaceRefresherSuite) newRefresher(resolverFactory namespace.Re
 func (s *EagerNamespaceRefresherSuite) requireRefreshEvent(outcome string) map[string]any {
 	s.Len(s.eventCapture.records, 1)
 	attrs := map[string]string{}
-	s.eventCapture.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value.AsString()
+	s.eventCapture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value.AsString()
 		return true
 	})
 	s.Equal(wideevents.NamespaceLifecycleEventName, s.eventCapture.records[0].EventName())

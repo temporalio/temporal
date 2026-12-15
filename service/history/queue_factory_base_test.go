@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/archival"
 	"go.temporal.io/server/service/history/configs"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
@@ -66,18 +67,21 @@ func (c *moduleTestCase) Run(t *testing.T) {
 	controller := gomock.NewController(t)
 	dependencies := getModuleDependencies(controller, c)
 	var factories []QueueFactory
+	var matcher *queues.DLQErrorRuleMatcher
 
 	app := fx.New(
 		dependencies,
 		testhooks.Module,
 		QueueModule,
-		fx.Invoke(func(params QueueFactoriesLifetimeHookParams) {
+		fx.Invoke(func(params QueueFactoriesLifetimeHookParams, hostMatcher *queues.DLQErrorRuleMatcher) {
 			factories = params.Factories
+			matcher = hostMatcher
 		}),
 	)
 
 	require.NoError(t, app.Err())
 	require.NotNil(t, factories)
+	require.NotNil(t, matcher)
 	var (
 		txq QueueFactory
 		tiq QueueFactory
@@ -85,19 +89,27 @@ func (c *moduleTestCase) Run(t *testing.T) {
 		aq  QueueFactory
 	)
 	for _, f := range factories {
-		switch f.(type) {
+		switch f := f.(type) {
 		case *transferQueueFactory:
 			require.Nil(t, txq)
+			require.Same(t, matcher, f.DLQErrorRuleMatcher)
 			txq = f
 		case *timerQueueFactory:
 			require.Nil(t, tiq)
+			require.Same(t, matcher, f.DLQErrorRuleMatcher)
 			tiq = f
 		case *visibilityQueueFactory:
 			require.Nil(t, viq)
+			require.Same(t, matcher, f.DLQErrorRuleMatcher)
 			viq = f
 		case *archivalQueueFactory:
 			require.Nil(t, aq)
+			require.Same(t, matcher, f.DLQErrorRuleMatcher)
 			aq = f
+		case *outboundQueueFactory:
+			require.Same(t, matcher, f.DLQErrorRuleMatcher)
+		default:
+			// In-memory queue factories do not use DLQ rules.
 		}
 	}
 	require.NotNil(t, txq)
@@ -112,10 +124,8 @@ func (c *moduleTestCase) Run(t *testing.T) {
 
 // getModuleDependencies returns an fx.Option that provides all the dependencies needed for the queue module.
 func getModuleDependencies(controller *gomock.Controller, c *moduleTestCase) fx.Option {
-	cfg := configs.NewConfig(
-		dynamicconfig.NewNoopCollection(),
-		1,
-	)
+	dc := dynamicconfig.NewNoopCollection()
+	cfg := configs.NewConfig(dc, 1)
 	clusterMetadata := cluster.NewMockMetadata(controller)
 	clusterMetadata.EXPECT().GetCurrentClusterName().Return("module-test-cluster-name").AnyTimes()
 	lazyLoadedOwnershipBasedQuotaScaler := shard.LazyLoadedOwnershipBasedQuotaScaler{
@@ -130,6 +140,7 @@ func getModuleDependencies(controller *gomock.Controller, c *moduleTestCase) fx.
 	return fx.Supply(
 		unusedDependencies{TimeSource: clock.NewRealTimeSource()},
 		cfg,
+		dc,
 		fx.Annotate(registry, fx.As(new(tasks.TaskCategoryRegistry))),
 		fx.Annotate(metrics.NoopMetricsHandler, fx.As(new(metrics.Handler))),
 		fx.Annotate(log.NewTestLogger(), fx.As(new(log.SnTaggedLogger))),

@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type RateLimitManagerSuite struct {
@@ -63,6 +64,17 @@ func (s *RateLimitManagerSuite) TestUpdatePerKeySimpleRateLimitLocked_WhenFairne
 	s.Equal(0, rateLimitManager.perKeyReady.Size(), "All per-key ready entries should be cleared")
 	s.False(rateLimitManager.perKeyLimit.Limited(), "Per-key limit should be cleared")
 	rateLimitManager.mu.Unlock()
+}
+
+func TestRateLimitManagerWholeQueueLimitSnapshot(t *testing.T) {
+	t.Parallel()
+	manager := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(1, time.Second)}
+	initial := manager.GetWholeQueueLimit()
+	require.Same(t, initial, manager.GetWholeQueueLimit())
+
+	manager.wholeQueueLimit = simplelimiter.MakeParams(2, time.Second)
+	require.Equal(t, manager.wholeQueueLimit, *manager.GetWholeQueueLimit())
+	require.Equal(t, simplelimiter.MakeParams(1, time.Second), *initial)
 }
 
 func TestRateLimitManagerInitialGrants(t *testing.T) {
@@ -349,7 +361,7 @@ func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverC
 		rlm.mu.Lock()
 		defer rlm.mu.Unlock()
 		return rlm.configNumReadPartitions == 2
-	}, 5*time.Second, 10*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	s.Equal(8, rlm.GetNumReadPartitionsForTesting())
 
 	rlm.SetScaledNumReadPartitions(0)
@@ -376,4 +388,85 @@ func (s *RateLimitManagerSuite) TestFractionScaling_ZeroFraction() {
 	rps, source := rlm.GetEffectiveRPSAndSource()
 	s.InDelta(0.0, rps, 0.0)
 	s.Equal(enumspb.RATE_LIMIT_SOURCE_API, source)
+}
+
+func TestUserDataRateLimitChangeDoesNotNotify(t *testing.T) {
+	t.Parallel()
+	r := &rateLimitManager{
+		userDataManager: &mockUserDataManager{
+			data: &persistencespb.VersionedTaskQueueUserData{
+				Data: &persistencespb.TaskQueueUserData{
+					PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+						int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+							Config: &taskqueuepb.TaskQueueConfig{
+								QueueRateLimit: &taskqueuepb.RateLimitConfig{
+									RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 20},
+								},
+								FairnessKeysRateLimitDefault: &taskqueuepb.RateLimitConfig{
+									RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 4},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		perKeyReady:   cache.New(100, nil),
+		timeSource:    clock.NewEventTimeSource().Update(time.Now()),
+		config:        &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }},
+		taskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		adminNsRate:   100, adminTqRate: 100, numReadPartitions: 2,
+		effectiveRPS: 100, wholeQueueLimit: simplelimiter.MakeParams(100, defaultBurstDuration),
+	}
+	notifications := 0
+	r.onRateLimitChanged = func() { notifications++ }
+
+	r.UserDataChanged()
+
+	require.Equal(t, simplelimiter.MakeParams(10, defaultBurstDuration), *r.GetWholeQueueLimit())
+	require.Equal(t, simplelimiter.MakeParams(2, defaultBurstDuration), r.GetPerKeyLimit(nil))
+	require.Zero(t, notifications)
+}
+
+func TestRateLimitChangeNotifications(t *testing.T) {
+	t.Parallel()
+	r := &rateLimitManager{
+		userDataManager: &mockUserDataManager{},
+		timeSource:      clock.NewEventTimeSource().Update(time.Now()),
+		config:          &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }, FairnessKeyRateLimitCacheSize: func() int { return 100 }},
+		adminNsRate:     100, adminTqRate: 100, configNumReadPartitions: 1, numReadPartitions: 1,
+		effectiveRPS: 100, wholeQueueLimit: simplelimiter.MakeParams(100, defaultBurstDuration),
+	}
+	notifications := 0
+	r.onRateLimitChanged = func() {
+		notifications++
+		// Callers can read the new parameters: notification must run outside r.mu.
+		_ = r.GetWholeQueueLimit()
+	}
+	workerRate := func(rate float64) *pollMetadata {
+		return &pollMetadata{taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rate)}}
+	}
+	for _, tc := range []struct {
+		name   string
+		update func()
+		want   int
+	}{
+		{"worker stops dispatch", func() { r.InjectWorkerRPS(workerRate(0)) }, 1},
+		{"same worker rate", func() { r.InjectWorkerRPS(workerRate(0)) }, 1},
+		{"worker resumes dispatch", func() { r.InjectWorkerRPS(workerRate(10)) }, 2},
+		{"namespace cap", func() { r.setAdminNsRate(5) }, 3},
+		{"task queue cap", func() { r.setAdminTqRate(4) }, 4},
+		{"partition count unchanged effective rate", func() { r.setNumReadPartitions(2) }, 4},
+		{"partition count reduces rate", func() { r.setNumReadPartitions(4) }, 5},
+		{"scaled partition count reduces rate", func() { r.SetScaledNumReadPartitions(5) }, 6},
+		{"same scaled partition count", func() { r.SetScaledNumReadPartitions(5) }, 6},
+		{"config partition count hidden by scaled count", func() { r.setNumReadPartitions(8) }, 6},
+		{"scaled partition count cleared", func() { r.SetScaledNumReadPartitions(0) }, 7},
+		{"worker removes rate", func() { r.InjectWorkerRPS(nil) }, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.update()
+			require.Equal(t, tc.want, notifications)
+		})
+	}
 }

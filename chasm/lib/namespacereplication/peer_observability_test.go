@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/api/serviceerror"
@@ -35,7 +36,7 @@ func (*peerEventCapture) Enabled(context.Context, otellog.EnabledParameters) boo
 func peerEventDetails(t *testing.T, record otellog.Record) map[string]any {
 	t.Helper()
 	var details map[string]any
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			require.NoError(t, json.Unmarshal([]byte(kv.Value.AsString()), &details))
 		}
@@ -164,7 +165,7 @@ func TestPeerApplyObservability(t *testing.T) {
 			require.Empty(t, capture.SnapshotMetric(metrics.NamespaceReplicationShadowCompletionLatency.Name()))
 			if tc.wantEvents > 0 {
 				var phase string
-				logger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+				logger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 					if kv.Key == "phase" {
 						phase = kv.Value.AsString()
 					}

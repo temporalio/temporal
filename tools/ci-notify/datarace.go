@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // maxRaceSites caps how many conflicting-access lines we surface per race in
@@ -33,7 +33,7 @@ const temporalModulePrefix = "go.temporal.io/server/"
 
 // DataRace is a single data race detected by the Go race detector during a CI
 // run. The test-runner surfaces these into the JUnit ALERTS suite and the
-// test-summary.json artifact (see tools/testrunner/junit.go).
+// test-summary.json artifact (see common/testx/testrunner/junit.go).
 type DataRace struct {
 	// Location is the package-qualified test where the race was detected,
 	// e.g. "service/history.TestFoo".

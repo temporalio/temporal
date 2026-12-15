@@ -19,6 +19,8 @@ func TestReadOnlyNodeBackend_UnsupportedPanics(t *testing.T) {
 	for name, call := range map[string]func(){
 		"NextTransitionCount":          func() { backend.NextTransitionCount() },
 		"AddTasks":                     func() { backend.AddTasks() },
+		"ScheduleChasmMemoryTimer":     func() { _ = backend.ScheduleChasmMemoryTimer(time.Time{}) },
+		"CancelChasmMemoryTimers":      func() { backend.CancelChasmMemoryTimers() },
 		"DeletePhysicalCHASMPureTasks": func() { backend.DeletePhysicalCHASMPureTasks(time.Time{}) },
 		"GetNamespaceEntry":            func() { backend.GetNamespaceEntry() },
 		"GetCurrentVersion":            func() { backend.GetCurrentVersion() },

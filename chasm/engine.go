@@ -172,17 +172,18 @@ type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struc
 // WithSpeculative applies the transition to the memory only.
 //
 // A speculative transition is persisted when the next normal transition comes in. The caller must make that
-// a non speculative transition to persist.
+// a non speculative transition to persist. An archetype registered with [SpeculativeOptions.AutoPersist] also
+// persists it about [AutoPersistOptions.MaxUnpersistedDuration] after the first unpersisted speculative
+// transition, while the execution stays cached.
 //   - The transition is not durable. Cache eviction, a shard move, a host restart, or any error
 //     from a later transition on the execution drops it. Report normal rejections from the update
 //     function as output rather than as an error.
 //   - Reads and PollComponent waiters see the transition while the execution is cached, so a
 //     waiter can see state that is later lost.
-//   - Immediate pure tasks run. Other tasks added by the transition are created when it is persisted.
+//   - Immediate pure tasks run during the transition. Scheduled pure tasks can run from memory
+//     when the archetype sets [SpeculativeOptions.EnableTasks].
 //   - Ref returns ErrSpeculativeComponentRef for a component the transition created until it is persisted.
-//   - Replication ignores states
-//
-// TODO: Add option to support all task.
+//   - Replication sees the transition once it is persisted.
 func WithSpeculative() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.Speculative = true
@@ -449,8 +450,12 @@ func ReadComponent[C any, R []byte | ComponentRef, I any, O any](
 // Otherwise it returns (output, ref, err), where output is the output of the predicate function,
 // and ref is a component reference identifying the state at which the predicate was satisfied. The
 // predicate must be monotonic: if it returns true at execution state transition s then it must
-// return true at all transitions t > s. If the predicate is true at the outset then PollComponent
-// returns immediately. opts are currently ignored.
+// return true at all transitions t > s. The predicate may only depend on ephemeral components
+// (see [ComponentFieldEphemeral]) that change in the same transition as a persisted component:
+// changing only ephemeral components doesn't wake waiting pollers. Ephemeral components are also
+// lost when the execution is evicted, so a satisfied predicate must stay satisfied without them,
+// e.g. by falling back to the persisted state that changed with them. If the predicate is true at
+// the outset then PollComponent returns immediately. opts are currently ignored.
 func PollComponent[C any, R []byte | ComponentRef, I any, O any](
 	ctx context.Context,
 	r R,

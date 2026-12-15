@@ -257,9 +257,9 @@ func (s *ScaleManagerSuite) startManagerWithLogger(
 // fireBackgroundTimer waits for the worker to register its periodic timer and
 // then advances the fake clock past the timer's deadline.
 func (s *ScaleManagerSuite) fireBackgroundTimer() {
-	await.RequireTruef(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
-		time.Second, time.Millisecond,
-		"worker never registered a periodic timer")
+	await.RequireTrue(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond),
+		await.Messagef("worker never registered a periodic timer"))
 	// BackgroundInterval has up to 5% jitter; advance comfortably past it.
 	s.timeSource.Advance(s.settings.BackgroundInterval*2 + time.Millisecond)
 }
@@ -297,8 +297,8 @@ func assertNoRecv[T any](s *ScaleManagerSuite, ch <-chan T, d time.Duration, msg
 
 func waitLogMatches(s *ScaleManagerSuite, e *testlogger.Expectation, count int64, msg string) {
 	s.T().Helper()
-	await.RequireTruef(s.T(), func() bool { return e.MatchCount() == count },
-		time.Second, time.Millisecond, "%s", msg)
+	await.RequireTrue(s.T(), func() bool { return e.MatchCount() == count },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("%s", msg))
 }
 
 // assertNoNewLogs asserts that no new matching log is emitted during d, i.e. the
@@ -566,10 +566,10 @@ func (s *ScaleManagerSuite) TestEmitsGaugeMetrics() {
 		v, ok := recs[len(recs)-1].Value.(float64)
 		return v, ok
 	}
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		v, ok := lastValue(metrics.PartitionScaleTarget.Name())
 		return ok && v == 2
-	}, time.Second, time.Millisecond, "target gauge never reached 2")
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("target gauge never reached 2"))
 
 	read, _ := lastValue(metrics.PartitionScaleRead.Name())
 	write, _ := lastValue(metrics.PartitionScaleWrite.Name())
@@ -584,10 +584,10 @@ func (s *ScaleManagerSuite) TestEmitsGaugeMetrics() {
 func (s *ScaleManagerSuite) awaitMetric(capt *metricstest.Capture, name string, n int) []*metricstest.CapturedRecording {
 	s.T().Helper()
 	var recs []*metricstest.CapturedRecording
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		recs = capt.Snapshot()[name]
 		return len(recs) >= n
-	}, time.Second, time.Millisecond, "metric %q not recorded %d time(s)", name, n)
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("metric %q not recorded %d time(s)", name, n))
 	return recs
 }
 
@@ -1017,7 +1017,7 @@ func (s *ScaleManagerSuite) TestNoChangeDecisionSkipsWrite() {
 
 	// Start pushes ephemeral data once (Read/Write change 0 → 3).
 	await.RequireTrue(s.T(), func() bool { return scalePushes.Load() >= 1 },
-		time.Second, time.Millisecond)
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	baseline := scalePushes.Load()
 
 	s.sm.AddedTasks(3)
@@ -1599,11 +1599,11 @@ func (s *ScaleManagerSuite) TestBacklogCountUpdateInMemoryOnly() {
 	s.Equal(int32(2), bitSet(w.state.BacklogState).len(), "read partitions preserved (no drain)")
 
 	// verify pushed to ephemeral data also
-	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		info := latestScaleInfo.Load()
 		require.Equal(t, []byte{c500, c500}, info.BacklogCounts)
 		require.Equal(t, int32(2), info.Write, "target unchanged in pushed info")
-	}, 2*time.Second, time.Millisecond, "no ephemeral push carrying the new backlog counts")
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("no ephemeral push carrying the new backlog counts"))
 }
 
 // TestNoWriteWhenBacklogUnchanged verifies that when the sampled backlog counts
@@ -1664,9 +1664,9 @@ func (s *ScaleManagerSuite) TestBacklogCapChangePersists() {
 	s.Equal(int32(3), state.Target, "target unchanged; the cap change alone must trigger the write")
 	s.Equal(int32(number.EncodeCompact8(1000)), state.BacklogCap)
 
-	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.Equal(t, int32(number.EncodeCompact8(1000)), latestScaleInfo.Load().GetBacklogCap())
-	}, 2*time.Second, time.Millisecond, "cap must propagate to ephemeral data")
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("cap must propagate to ephemeral data"))
 }
 
 // TestSameTargetAndCapSkipsWrite verifies that a decision matching both the
@@ -1700,4 +1700,77 @@ func (s *ScaleManagerSuite) TestSameTargetAndCapSkipsWrite() {
 
 	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
 		30*time.Millisecond, time.Millisecond, "no write when both target and cap are unchanged")
+}
+
+func TestMergeScaleStates(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+
+	bits := func(ids ...int32) []uint64 {
+		var bs bitSet
+		for _, i := range ids {
+			bs = bs.set(i)
+		}
+		return bs
+	}
+
+	t.Run("other nil", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3)}
+		merged, changed := mergeScaleStates(active, nil, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+
+		merged, changed = mergeScaleStates(nil, nil, now)
+		require.False(t, changed)
+		require.Nil(t, merged)
+	})
+
+	t.Run("active nil", func(t *testing.T) {
+		// switched to a table with no metadata yet: take other's state but bump version
+		other := &persistencespb.PartitionScaleState{
+			Target: 2, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5),
+			BacklogCounts: []byte{1, 2, 3}, BacklogCap: 7,
+		}
+		merged, changed := mergeScaleStates(nil, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(6), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5), merged.BacklogState)
+		require.Equal(t, []byte{1, 2, 3}, merged.BacklogCounts)
+		require.Equal(t, int32(7), merged.BacklogCap)
+		require.Equal(t, int64(10), other.TargetVersion, "must not modify input")
+	})
+
+	t.Run("active newer, other has extra bits", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 2)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 5)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 5), merged.BacklogState)
+		require.Equal(t, bits(0, 1, 2), active.BacklogState, "must not modify input")
+	})
+
+	t.Run("other newer", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5)}
+		other := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 7), BacklogCap: 3}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, int32(3), merged.BacklogCap)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5, 7), merged.BacklogState)
+	})
+
+	t.Run("active supersedes other", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, MaxTarget: 6, TargetVersion: 20, BacklogState: bits(0, 1, 2, 3, 4)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+	})
 }

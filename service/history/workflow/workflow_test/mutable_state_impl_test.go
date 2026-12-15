@@ -142,6 +142,7 @@ func (c *mutationTestCase) startWFT(
 		nil,
 		0,
 		"",
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -455,6 +456,7 @@ func TestGetNexusCompletion(t *testing.T) {
 				nil,
 				0,
 				"",
+				nil,
 			)
 			require.NoError(t, err)
 			_, err = ms.AddWorkflowTaskCompletedEvent(workflowTask, &workflowservice.RespondWorkflowTaskCompletedRequest{

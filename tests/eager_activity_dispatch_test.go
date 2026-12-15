@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
@@ -135,7 +136,7 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityFallsBackWhenBacklogExists
 	s.NoError(err)
 	s.Empty(response.GetActivityTasks())
 
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		response, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
 			Namespace:     env.Namespace().String(),
 			TaskQueue:     tvBacklogged.TaskQueue(),
@@ -143,7 +144,7 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityFallsBackWhenBacklogExists
 			ReportStats:   true,
 		})
 		return err == nil && response.GetStats().GetApproximateBacklogCount() >= 1
-	}, 10*time.Second, 100*time.Millisecond, "first activity never reached the matching backlog")
+	}, await.Timeout(10*time.Second), await.Messagef("first activity never reached the matching backlog"))
 
 	startEagerActivityTestWorkflow(s.T(), env, tvEager)
 	response, err = poller.PollAndHandleWorkflowTask(

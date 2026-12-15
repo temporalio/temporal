@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/tools/common/github"
 	"go.temporal.io/server/tools/common/slack"
+	"go.temporal.io/testx/github"
 )
 
 func TestBuildFailureMessage(t *testing.T) {
