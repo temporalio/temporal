@@ -95,10 +95,13 @@ type (
 		initCtx            context.Context
 		initCancel         func()
 
-		cancelFairnessSub func()
+		cancelFairnessSub          func()
+		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
+		// flow control manager
+		fcManager *fcManager
 
 		scaleManager *scaleManager
 
@@ -141,7 +144,15 @@ func newTaskQueuePartitionManager(
 	rateLimitManager := newRateLimitManager(
 		userDataManager,
 		tqConfig,
-		partition.TaskQueue().TaskType())
+		partition.TaskQueue().TaskType(),
+	)
+	fcManager := newFCManager(
+		partition,
+		userDataManager,
+		rateLimitManager,
+		e.fcReadiness,
+		func() bool { return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String()) },
+	)
 
 	factories := e.taskHookFactories
 	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
@@ -198,9 +209,13 @@ func newTaskQueuePartitionManager(
 		versionedQueues:    make(map[PhysicalTaskQueueVersion]physicalTaskQueueManager),
 		userDataManager:    userDataManager,
 		rateLimitManager:   rateLimitManager,
+		fcManager:          fcManager,
 		scaleManager:       scaleManager,
 		defaultQueueFuture: future.NewFuture[physicalTaskQueueManager](),
 		taskHooks:          taskHooks,
+	}
+	pm.rateLimitManager.onRateLimitChanged = func() {
+		pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
 	}
 	pm.initCtx, pm.initCancel = context.WithCancel(context.Background())
 
@@ -265,6 +280,11 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
 	pm.rateLimitManager.Start()
+	if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		_, pm.cancelConcurrencyLimitsSub = pm.engine.config.EnableTaskQueueConcurrencyLimitsSub(pm.ns.Name().String(), func(bool) {
+			pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+		})
+	}
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -285,6 +305,9 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
+	}
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
 	}
 	pm.scaleManager.Stop()
 
@@ -428,6 +451,14 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 	}
 }
 
+// sendLimiterHintsTrailer passes flow control hints for a forwarded task back to the partition
+// that forwarded it. Call only after TrySyncMatch returns, when nothing else is using task.fcTx.
+func (pm *taskQueuePartitionManagerImpl) sendLimiterHintsTrailer(ctx context.Context, task *internalTask) {
+	if err := setLimiterHintsTrailer(ctx, task.fcTx.Hints()); err != nil {
+		pm.throttledLogger.Debug("error setting limiter hints trailer", tag.Error(err))
+	}
+}
+
 func (pm *taskQueuePartitionManagerImpl) GetRateLimitManager() *rateLimitManager {
 	return pm.rateLimitManager
 }
@@ -524,6 +555,11 @@ reredirectTask:
 	if isActive {
 		outcome, forwardedForSyncMatch, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
 		syncMatched = outcome == syncMatchSuccess
+
+		if params.forwardInfo != nil {
+			pm.sendLimiterHintsTrailer(ctx, syncMatchTask)
+		}
+
 		if syncMatched && !pm.shouldBacklogSyncMatchTaskOnError(err) {
 			// Only fire hooks and record the add for non-forwarded tasks. Forwarded tasks already
 			// had both done on the child partition that originally received the task.
@@ -740,7 +776,7 @@ func (pm *taskQueuePartitionManagerImpl) grantEagerDispatch(
 		// backlog priority is higher and prevents eager dispatch when it is <= priority.
 		granted := int32(0)
 		if backlogPriority == 0 || backlogPriority > priority {
-			granted = pm.rateLimitManager.grantTokens(item.GetPriority(), item.GetCount())
+			granted = pm.fcManager.grantEagerTokens(item.GetPriority(), item.GetCount())
 			outcomeCounts.granted += int64(granted)
 			outcomeCounts.rateLimit += int64(item.GetCount() - granted)
 		} else {
@@ -821,6 +857,10 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	outcome syncMatchOutcome,
 	sessionDirective *taskqueuespb.TaskSessionDirective,
 ) {
+	if len(pm.taskHooks) == 0 {
+		return
+	}
+	loadedSingleSessionQueues := pm.engine.EstimateLoadedSingleSessionQueues(pm.Namespace().ID())
 	var singleSessionOptions hooks.SingleSessionOptions
 	if sessionDirective.GetIsExclusiveWorkerAssigned() {
 		// A single-session worker's sticky queue is named after its stable identity.
@@ -829,20 +869,22 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	for _, l := range pm.taskHooks {
 		hookOutcome := syncMatchOutcomeToHook(outcome)
 		l.ProcessTaskAdd(ctx, &hooks.TaskAddHookDetails{
-			DeploymentVersion:    worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
-			IsSyncMatch:          hookOutcome == hooks.SyncMatchOutcomeSuccess,
-			SyncMatchOutcome:     hookOutcome,
-			SingleSessionOptions: singleSessionOptions,
+			DeploymentVersion:         worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
+			IsSyncMatch:               hookOutcome == hooks.SyncMatchOutcomeSuccess,
+			SyncMatchOutcome:          hookOutcome,
+			SingleSessionOptions:      singleSessionOptions,
+			LoadedSingleSessionQueues: loadedSingleSessionQueues,
 		})
 	}
 }
 
 func (pm *taskQueuePartitionManagerImpl) shouldBacklogSyncMatchTaskOnError(err error) bool {
-	var resourceExhaustedErr *serviceerror.ResourceExhausted
-	if err != nil && errors.As(err, &resourceExhaustedErr) {
+	if resourceExhaustedErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err); ok {
 		if resourceExhaustedErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW {
 			return true
 		}
+	} else if _, ok := errors.AsType[*serviceerrors.FlowControlBlocked](err); ok {
+		return true
 	}
 	return false
 }
@@ -2081,7 +2123,7 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 // StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The partition
 // unloads once drained, and takes tasks again if the drain stops early.
 func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
-	if pm.ExclusiveWorkerAssigned() {
+	if pm.ExclusiveWorkerWorkflowID() != "" {
 		// A queue assigned to a single-session worker is never drained: it is named after the worker's stable identity,
 		// and its tasks wait for a worker with that identity to poll it again.
 		return
@@ -2104,9 +2146,20 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 	})
 }
 
-func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerAssigned() bool {
+func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerWorkflowID() string {
 	dbq := pm.defaultQueue()
-	return dbq != nil && dbq.ExclusiveWorkerAssigned()
+	if dbq == nil {
+		return ""
+	}
+	return dbq.ExclusiveWorkerWorkflowID()
+}
+
+func (pm *taskQueuePartitionManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	dbq := pm.defaultQueue()
+	if dbq == nil {
+		return errDefaultQueueNotInit
+	}
+	return dbq.AssignExclusiveWorker(workflowID)
 }
 
 func (pm *taskQueuePartitionManagerImpl) unloadFromEngine(unloadCause unloadCause) {
@@ -2354,19 +2407,37 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	}
 
 	// TODO (Shivam): Add logic to handle the case of exclusive workers with AutoUpgrade workloads
-	var targetDeploymentQueue physicalTaskQueueManager
-	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			if !deployment.Equal(targetDeployment) {
-				// Current deployment has changed, so the workflow should move to a normal queue to
-				// get redirected to the new deployment.
-				return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
-			}
-
+	if directive.GetAssignedBuildId() == "" && pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// A workflow only moves to a new version through a normal partition. Its next task then comes here, to the new
+		// worker's sticky partition, which copies its routing from a normal partition and may not have that change yet.
+		switch {
+		case deployment.Equal(targetDeployment):
+			// The task is on the target version.
+		case pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY && deployment != nil &&
+			!worker_versioning.HasDeploymentVersion(deploymentData, worker_versioning.DeploymentVersionFromDeployment(deployment)):
+			// TODO (Shivam): This activity's task queue is not part of the workflow's version. Decide whether it runs on the bound
+			// session worker (today) or on its task queue's own version, which needs Matching to tell History to send it to
+			// the normal queue instead of unbinding the workflow. Refusing it today would loop: the workflow unbinds, its
+			// worker binds it again and the activity is refused again.
+		case targetDeploymentVersion.GetDeploymentName() == worker_versioning.DeploymentVersionFromDeployment(deployment).GetDeploymentName() &&
+			targetDeploymentRevisionNumber < taskDirectiveRevisionNumber &&
+			pm.engine != nil && pm.engine.config.UseRevisionNumberForWorkerVersioning(pm.Namespace().Name().String()):
+			// This partition lags behind the task, which already follows a newer target, so the task stays on its version
+			// with its revision, as on a normal queue (chooseTargetQueueByFlag).
+			return dbq, dbq, userDataChanged, taskDirectiveRevisionNumber, worker_versioning.DeploymentVersionFromDeployment(deployment), nil
+		default:
+			// The target deployment has changed, including to unversioned, so the workflow should move to a normal queue
+			// to get redirected to it. Returning the sticky worker unavailable error since the partition is sticky.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+		if targetDeployment != nil {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
 			return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
 		}
+	}
 
+	var targetDeploymentQueue physicalTaskQueueManager
+	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
 		var err error
 		targetDeploymentQueue, taskDispatchRevisionNumber, err = pm.chooseTargetQueueByFlag(
 			ctx, deployment, targetDeployment, targetDeploymentRevisionNumber, taskDirectiveRevisionNumber,
@@ -2603,9 +2674,11 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 }
 
 func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
-	// Update rateLimits if any change is userData.
 	pm.rateLimitManager.UserDataChanged()
+	pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.UserDataChanged)
+}
 
+func (pm *taskQueuePartitionManagerImpl) notifyQueuesOfConfigChange(notify func(physicalTaskQueueManager)) {
 	// Do not use defaultQueue() because that treats
 	// not being ready as an error, which is expected during bringup here.
 	defaultQ, err := pm.defaultQueueFuture.GetIfReady()
@@ -2617,10 +2690,10 @@ func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.Versi
 	// Notify all queues so they can re-evaluate their backlog.
 	pm.versionedQueuesLock.RLock()
 	for _, vq := range pm.versionedQueues {
-		go vq.UserDataChanged()
+		go notify(vq)
 	}
 	pm.versionedQueuesLock.RUnlock()
 
 	// Do this one in this goroutine.
-	defaultQ.UserDataChanged()
+	notify(defaultQ)
 }

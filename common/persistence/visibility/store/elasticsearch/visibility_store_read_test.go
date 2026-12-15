@@ -1492,11 +1492,11 @@ func (s *ESVisibilitySuite) TestProcessPageToken() {
 	// Pagination clauses appended for a page token at closeTime/startTime.
 	paginationClauses := []elastic.Query{
 		elastic.NewBoolQuery().Filter(
-			elastic.NewRangeQuery(sadefs.CloseTime).Lt(closeTime.Format(paginationDatetimeFormat)),
+			&rangeQuery{field: sadefs.CloseTime, upper: &rangeQueryBound{value: closeTime.Format(paginationDatetimeFormat)}},
 		),
 		elastic.NewBoolQuery().Filter(
 			elastic.NewTermQuery(sadefs.CloseTime, closeTime.Format(paginationDatetimeFormat)),
-			elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
+			&rangeQuery{field: sadefs.StartTime, upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)}},
 		),
 	}
 	// A query whose top level is a disjunction, e.g. `WorkflowId = "a" OR WorkflowId = "b"`,
@@ -1705,7 +1705,7 @@ func (s *ESVisibilitySuite) Test_buildPaginationQuery() {
 			searchAfter:  []any{json.Number(fmt.Sprintf("%d", startTime.UnixNano()))},
 			res: []elastic.Query{
 				elastic.NewBoolQuery().Filter(
-					elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
+					&rangeQuery{field: sadefs.StartTime, upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)}},
 				),
 			},
 			err: nil,
@@ -1725,7 +1725,7 @@ func (s *ESVisibilitySuite) Test_buildPaginationQuery() {
 				elastic.NewBoolQuery().
 					MustNot(elastic.NewExistsQuery(sadefs.CloseTime)).
 					Filter(
-						elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
+						&rangeQuery{field: sadefs.StartTime, upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)}},
 					),
 			},
 			err: nil,
@@ -1742,12 +1742,12 @@ func (s *ESVisibilitySuite) Test_buildPaginationQuery() {
 			},
 			res: []elastic.Query{
 				elastic.NewBoolQuery().Filter(
-					elastic.NewRangeQuery(sadefs.CloseTime).Lt(closeTime.Format(paginationDatetimeFormat)),
+					&rangeQuery{field: sadefs.CloseTime, upper: &rangeQueryBound{value: closeTime.Format(paginationDatetimeFormat)}},
 				),
 				elastic.NewBoolQuery().
 					Filter(
 						elastic.NewTermQuery(sadefs.CloseTime, closeTime.Format(paginationDatetimeFormat)),
-						elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
+						&rangeQuery{field: sadefs.StartTime, upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)}},
 					),
 			},
 			err: nil,
@@ -1766,18 +1766,18 @@ func (s *ESVisibilitySuite) Test_buildPaginationQuery() {
 			},
 			res: []elastic.Query{
 				elastic.NewBoolQuery().Filter(
-					elastic.NewRangeQuery(sadefs.CloseTime).Lt(closeTime.Format(paginationDatetimeFormat)),
+					&rangeQuery{field: sadefs.CloseTime, upper: &rangeQueryBound{value: closeTime.Format(paginationDatetimeFormat)}},
 				),
 				elastic.NewBoolQuery().
 					Filter(
 						elastic.NewTermQuery(sadefs.CloseTime, closeTime.Format(paginationDatetimeFormat)),
-						elastic.NewRangeQuery(sadefs.StartTime).Lt(startTime.Format(paginationDatetimeFormat)),
+						&rangeQuery{field: sadefs.StartTime, upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)}},
 					),
 				elastic.NewBoolQuery().
 					Filter(
 						elastic.NewTermQuery(sadefs.CloseTime, closeTime.Format(paginationDatetimeFormat)),
 						elastic.NewTermQuery(sadefs.StartTime, startTime.Format(paginationDatetimeFormat)),
-						elastic.NewRangeQuery(sadefs.RunID).Gt("random-run-id"),
+						&rangeQuery{field: sadefs.RunID, lower: &rangeQueryBound{value: "random-run-id"}},
 					),
 			},
 			err: nil,
@@ -2308,4 +2308,23 @@ func TestPaginationDatetimeFormat(t *testing.T) {
 			r.True(tc.in.Equal(parsed), "expected %v, got %v", tc.in, parsed)
 		})
 	}
+}
+
+func TestBuildPaginationQueryOmitsFromTo(t *testing.T) {
+	startTime := time.Now().UTC()
+	queries, err := buildPaginationQuery(
+		[]fieldSort{{sadefs.StartTime, true, true}, {sadefs.RunID, false, false}},
+		[]any{json.Number(fmt.Sprintf("%d", startTime.UnixNano())), "run-id"},
+		searchattribute.TestEsNameTypeMap(),
+	)
+	require.NoError(t, err)
+	src, err := elastic.NewBoolQuery().Should(queries...).Source()
+	require.NoError(t, err)
+	body, err := json.Marshal(src)
+	require.NoError(t, err)
+	for _, key := range []string{`"from"`, `"to"`, `"include_lower"`, `"include_upper"`} {
+		require.NotContains(t, string(body), key)
+	}
+	require.Contains(t, string(body), `"lt"`)
+	require.Contains(t, string(body), `"gt"`)
 }

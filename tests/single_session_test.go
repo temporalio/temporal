@@ -2,10 +2,12 @@ package tests
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -23,17 +25,163 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+type SingleSessionLimitSuite struct {
+	parallelsuite.Suite[*SingleSessionLimitSuite]
+}
+
+func TestSingleSessionLimitSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionLimitSuite{})
+}
+
+func (s *SingleSessionLimitSuite) TestPollLimit() {
+	t := s.T()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingMaxLoadedSingleSessionQueuesGlobal, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	first := singleSessionActivityPoll(env, env.Tv().StickyTaskQueue())
+	secondQueue := env.Tv().StickyTaskQueue()
+	secondQueue.Name = env.Tv().Any().String()
+	second := singleSessionActivityPoll(env, secondQueue)
+
+	_, err := client.PollActivityTaskQueue(ctx, first)
+	require.NoError(t, err)
+	_, err = client.PollActivityTaskQueue(ctx, first)
+	require.NoError(t, err)
+
+	_, err = client.PollActivityTaskQueue(ctx, second)
+	var exhausted *serviceerror.ResourceExhausted
+	require.ErrorAs(t, err, &exhausted)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, exhausted.Cause)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, exhausted.Scope)
+
+	_, err = client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace:         second.GetNamespace(),
+		TaskQueue:         second.GetTaskQueue(),
+		WorkerInstanceKey: second.GetWorkerInstanceKey(),
+		SessionOptions:    second.GetSessionOptions(),
+	})
+	require.ErrorAs(t, err, &exhausted)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, exhausted.Cause)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, exhausted.Scope)
+
+	unloaded, err := env.GetTestCluster().MatchingClient().ForceUnloadTaskQueuePartition(ctx, &matchingservice.ForceUnloadTaskQueuePartitionRequest{
+		NamespaceId: env.NamespaceID().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     first.GetTaskQueue().GetNormalName(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_StickyName{StickyName: first.GetTaskQueue().GetName()},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, unloaded.GetWasLoaded())
+	_, err = client.PollActivityTaskQueue(ctx, second)
+	require.NoError(t, err)
+}
+
+func (s *SingleSessionLimitSuite) TestCountDescribeTaskQueue() {
+	t := s.T()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	stickyQueue := env.Tv().StickyTaskQueue()
+	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env, stickyQueue))
+	require.NoError(t, err)
+	secondQueue := env.Tv().StickyTaskQueue()
+	secondQueue.Name = env.Tv().Any().String()
+	_, err = client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env, secondQueue))
+	require.NoError(t, err)
+
+	request := &workflowservice.DescribeTaskQueueRequest{
+		Namespace:     env.Namespace().String(),
+		TaskQueue:     env.Tv().WithTaskQueueNumber(2).TaskQueue(),
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		ReportStats:   true,
+	}
+	response, err := client.DescribeTaskQueue(ctx, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, response.GetLoadedSingleSessionQueues())
+
+	request.ReportStats = false
+	response, err = client.DescribeTaskQueue(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
+}
+
+func (s *SingleSessionLimitSuite) TestCountDescribeWorkerDeploymentVersion() {
+	t := s.T()
+	env := newVersioning3TestEnv(t,
+		testcore.WithWorkerService("register a worker deployment version"),
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	tv := env.Tv()
+	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env.TestEnv, tv.StickyTaskQueue()))
+	require.NoError(t, err)
+
+	versionTaskQueue := tv.WithTaskQueueNumber(2).TaskQueue()
+	_, err = client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace:         env.Namespace().String(),
+		Identity:          tv.WorkerIdentity(),
+		TaskQueue:         versionTaskQueue,
+		DeploymentOptions: tv.WorkerDeploymentOptions(true),
+	})
+	require.NoError(t, err)
+
+	request := &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace:         env.Namespace().String(),
+		DeploymentVersion: tv.ExternalDeploymentVersion(),
+	}
+	await.Require(t.Context(), t, func(t *await.T) {
+		response, err := client.DescribeWorkerDeploymentVersion(t.Context(), request)
+		require.NoError(t, err)
+		require.NotNil(t, env.findVersionTaskQueue(response.GetVersionTaskQueues(), versionTaskQueue.GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+	}, await.PollFixed(20*time.Millisecond))
+
+	response, err := client.DescribeWorkerDeploymentVersion(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
+
+	request.ReportTaskQueueStats = true
+	response, err = client.DescribeWorkerDeploymentVersion(ctx, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, response.GetLoadedSingleSessionQueues())
+}
+
+func singleSessionActivityPoll(env *testcore.TestEnv, stickyQueue *taskqueuepb.TaskQueue) *workflowservice.PollActivityTaskQueueRequest {
+	return &workflowservice.PollActivityTaskQueueRequest{
+		Namespace:         env.Namespace().String(),
+		TaskQueue:         stickyQueue,
+		WorkerInstanceKey: stickyQueue.GetName(),
+		Identity:          stickyQueue.GetName(),
+		SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: stickyQueue.GetName()},
+		}},
+	}
+}
 
 /*
 TestSingleSessionAcquisitionAndReplacement tests admission, routing, and replacement:
@@ -606,7 +754,7 @@ func (h *singleSessionTaskHook) ProcessTaskAdd(ctx context.Context, event *hooks
 	}
 }
 
-// TestSingleSessionTaskAddHooks verifies session context reaches task-add hooks.
+// TestSingleSessionTaskAddHooks verifies session context and loaded queue counts reach task-add hooks.
 // The first workflow task is unbound; acquiring it binds the workflow to sticky queue S. An opted-in activity,
 // a query sent while S has no poller, and the workflow task following the activity must then carry S in their hook callbacks.
 // The workflow is pinned to v1 while the queue's current version is v2, so every callback must report v1.
@@ -624,7 +772,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	events := make(chan singleSessionTaskHookEvent, 16)
 	var factory hooks.TaskHookFactory = &singleSessionTaskHookFactory{taskQueue: tv.TaskQueue().GetName(), events: events}
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingTaskHookFactory, factory))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, true))
+	env.InjectFailpoint(matching.SkipSyncMatch).On()
 	client := env.FrontendClient()
 
 	// A different current version catches hooks that report the routing target instead of the task's pinned version.
@@ -650,6 +798,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		WorkflowRunTimeout: durationpb.New(time.Minute), WorkflowTaskTimeout: durationpb.New(30 * time.Second),
 	})
 	require.NoError(t, err)
+	received := []singleSessionTaskHookEvent{await.Rcv(t, events)}
 
 	// Polling S forwards acquisition to the normal queue; accepting the first task establishes the binding to S.
 	session := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
@@ -676,6 +825,8 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		}, nil
 	}, taskpoller.WithContext(t.Context()))
 	require.NoError(t, err)
+	// Capture the activity add before unloading the workflow partition that contributes to its count.
+	received = append(received, await.Rcv(t, events))
 
 	// Unloading S makes its worker look absent, so the query reaches the no-poller hook, which must carry S to wake it.
 	_, err = env.GetTestCluster().MatchingClient().ForceUnloadTaskQueuePartition(t.Context(), &matchingservice.ForceUnloadTaskQueuePartitionRequest{
@@ -694,15 +845,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		queryErr <- err
 	}()
 	// Poll S only after the query's hook fires; an earlier poller would suppress the no-poller hook.
-	// No workflow task is pending, so the first sticky workflow callback belongs to the query.
-	var received []singleSessionTaskHookEvent
-	for {
-		event := await.Rcv(t, events)
-		received = append(received, event)
-		if event.kind == enumspb.TASK_QUEUE_KIND_STICKY && event.taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
-			break
-		}
-	}
+	received = append(received, await.Rcv(t, events))
 	_, err = workflowPoller.HandleLegacyQuery(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondQueryTaskCompletedRequest, error) {
 		return &workflowservice.RespondQueryTaskCompletedRequest{CompletedType: enumspb.QUERY_RESULT_TYPE_ANSWERED}, nil
 	}, taskpoller.WithContext(t.Context()))
@@ -729,14 +872,11 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	}, taskpoller.WithContext(t.Context()))
 	require.NoError(t, err)
 
-	// Match the four callbacks (first WFT, activity, query, next WFT) as a multiset because independent partitions
-	// may deliver them in any order. Only the unbound first workflow task, on the normal queue, lacks S.
-	for len(received) < 4 {
-		received = append(received, await.Rcv(t, events))
-	}
+	received = append(received, await.Rcv(t, events))
 	type hookKey struct {
-		kind     enumspb.TaskQueueKind
-		taskType enumspb.TaskQueueType
+		kind                      enumspb.TaskQueueKind
+		taskType                  enumspb.TaskQueueType
+		loadedSingleSessionQueues int64
 	}
 	var keys []hookKey
 	for _, event := range received {
@@ -748,13 +888,17 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		protorequire.ProtoEqual(t, tv.ExternalDeploymentVersion(), event.details.DeploymentVersion)
 		require.Equal(t, hooks.SyncMatchOutcomeNotMatched, event.details.SyncMatchOutcome)
 		require.False(t, event.details.IsSyncMatch)
-		keys = append(keys, hookKey{kind: event.kind, taskType: event.taskType})
+		keys = append(keys, hookKey{
+			kind:                      event.kind,
+			taskType:                  event.taskType,
+			loadedSingleSessionQueues: event.details.LoadedSingleSessionQueues,
+		})
 	}
-	require.ElementsMatch(t, []hookKey{
+	require.Equal(t, []hookKey{
 		{kind: enumspb.TASK_QUEUE_KIND_NORMAL, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
-		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, loadedSingleSessionQueues: 1},
 		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
-		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, loadedSingleSessionQueues: 2},
 	}, keys)
 }
 
@@ -1029,7 +1173,8 @@ func TestSingleSessionInheritedBindingSurvivesRebuild(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// singleSessionEnv is a workflow acquired by single-session worker S.
+// singleSessionEnv is a workflow for single-session worker S: newSingleSessionEnv lets S acquire it, and
+// startSingleSessionWorkflow leaves it unbound.
 type singleSessionEnv struct {
 	t       *testing.T
 	env     *testcore.TestEnv
@@ -1046,6 +1191,21 @@ type singleSessionEnv struct {
 // newSingleSessionEnv starts a workflow and lets single-session worker S acquire it with its first workflow task, which
 // completes with the commands built by commands, if any.
 func newSingleSessionEnv(t *testing.T, workflowTaskTimeout time.Duration, commands func(*testvars.TestVars) []*commandpb.Command) *singleSessionEnv {
+	e := startSingleSessionWorkflow(t, workflowTaskTimeout)
+	err := e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		e.acquiredEventID = task.GetStartedEventId() + 1
+		response := &workflowservice.RespondWorkflowTaskCompletedRequest{}
+		if commands != nil {
+			response.Commands = commands(e.tv)
+		}
+		return response, nil
+	})
+	require.NoError(t, err)
+	return e
+}
+
+// startSingleSessionWorkflow starts a workflow that single-session worker S has not acquired yet.
+func startSingleSessionWorkflow(t *testing.T, workflowTaskTimeout time.Duration) *singleSessionEnv {
 	env := testcore.NewEnv(t,
 		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
@@ -1058,23 +1218,13 @@ func newSingleSessionEnv(t *testing.T, workflowTaskTimeout time.Duration, comman
 		WorkflowRunTimeout: durationpb.New(time.Minute), WorkflowTaskTimeout: durationpb.New(workflowTaskTimeout),
 	})
 	require.NoError(t, err)
-	e := &singleSessionEnv{
+	return &singleSessionEnv{
 		t: t, env: env, tv: tv, poller: taskpoller.New(t, env.FrontendClient(), env.Namespace().String()),
 		session: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tv.StickyTaskQueue().GetName()},
 		}},
 		runID: started.GetRunId(),
 	}
-	err = e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		e.acquiredEventID = task.GetStartedEventId() + 1
-		response := &workflowservice.RespondWorkflowTaskCompletedRequest{}
-		if commands != nil {
-			response.Commands = commands(tv)
-		}
-		return response, nil
-	})
-	require.NoError(t, err)
-	return e
 }
 
 // pollWorkflowTaskOnS polls S's sticky queue as S.
@@ -1086,6 +1236,34 @@ func (e *singleSessionEnv) pollWorkflowTaskOnS(
 		TaskQueue: e.tv.StickyTaskQueue(), SessionOptions: e.session, WorkerInstanceKey: e.tv.WorkerInstanceKey(),
 		DeploymentOptions: e.deploymentOptions,
 	}).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
+	return err
+}
+
+// failAssignmentOnce fails the first write of S's assignment to the workflow, and reports whether it failed.
+func (e *singleSessionEnv) failAssignmentOnce() *atomic.Bool {
+	var failed atomic.Bool
+	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		if workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true) {
+			return serviceerror.NewUnavailable("injected assignment write failure")
+		}
+		return nil
+	}))
+	return &failed
+}
+
+// pollWorkflowTaskOnS2 polls as S2, a single-session worker on the same normal queue with another stable identity.
+func (e *singleSessionEnv) pollWorkflowTaskOnS2(
+	deploymentOptions *deploymentpb.WorkerDeploymentOptions,
+	handler func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
+) error {
+	queue := e.tv.StickyTaskQueue()
+	queue.Name += "-2"
+	_, err := e.poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+		TaskQueue: queue, WorkerInstanceKey: e.tv.WorkerInstanceKey(), DeploymentOptions: deploymentOptions,
+		SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: queue.GetName()},
+		}},
+	}).HandleTask(e.tv, handler, taskpoller.WithTimeout(15*time.Second))
 	return err
 }
 
@@ -1158,6 +1336,176 @@ func TestSingleSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// SingleSessionLostAssignmentSuite tests a single-session worker whose assignment write fails.
+type SingleSessionLostAssignmentSuite struct {
+	parallelsuite.Suite[*SingleSessionLostAssignmentSuite]
+}
+
+func TestSingleSessionLostAssignmentSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionLostAssignmentSuite{})
+}
+
+/*
+TestReleasesWorkflow tests that a single-session worker whose assignment write fails never
+runs two workflows:
+ 1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
+    handed A.
+ 2. Before A's workflow task times out, S acquires workflow B, and its assignment to B is persisted.
+ 3. A's workflow task times out, and its retry, routed to S, is refused, since S is assigned to B.
+ 4. A is unbound from S, and single-session worker S2 acquires it and is bound to it.
+ 5. Rebuilding A from history, which records S's start and then S2's, keeps A bound to S2.
+*/
+func (s *SingleSessionLostAssignmentSuite) TestReleasesWorkflow() {
+	t := s.T()
+	e := startSingleSessionWorkflow(t, 5*time.Second)
+	failed := e.failAssignmentOnce()
+	requireNothingOnS := func() {
+		err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			require.FailNow(t, "S must only be handed the workflow it is assigned to")
+			return nil, nil
+		})
+		require.Error(t, err)
+	}
+	requireNothingOnS()
+	require.True(t, failed.Load(), "S's assignment to A failed")
+
+	b := e.tv.WithWorkflowIDNumber(2)
+	_, err := e.env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: e.env.Namespace().String(), WorkflowId: b.WorkflowID(), RequestId: b.Any().String(),
+		WorkflowType: b.WorkflowType(), TaskQueue: b.TaskQueue(), WorkflowRunTimeout: durationpb.New(time.Minute),
+	})
+	require.NoError(t, err)
+	err = e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, b.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S acquires B")
+	requireNothingOnS()
+	await.RequireTrue(t, func() bool { return persistedBinding(t, e.env, e.tv.WorkflowExecution()) == nil },
+		await.Timeout(15*time.Second), await.PollFixed(100*time.Millisecond), await.Messagef("A is unbound from S"))
+
+	err = e.pollWorkflowTaskOnS2(nil, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S2 acquires A")
+	require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+		"A is bound to S2")
+
+	_, err = e.env.AdminClient().RebuildMutableState(t.Context(), &adminservice.RebuildMutableStateRequest{
+		Namespace: e.env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: e.tv.WorkflowID(), RunId: e.runID},
+	})
+	require.NoError(t, err, "A rebuilds from history")
+	require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+		"A is still bound to S2 after the rebuild")
+}
+
+/*
+TestRecoveredByRetry tests that a lost assignment is recorded again by the workflow's retry:
+ 1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
+    handed A.
+ 2. A's workflow task times out, and its retry, added to S's unassigned queue, assigns S to A.
+ 3. S is handed A's retry, and A stays bound to S.
+*/
+func (s *SingleSessionLostAssignmentSuite) TestRecoveredByRetry() {
+	t := s.T()
+	e := startSingleSessionWorkflow(t, 2*time.Second)
+	failed := e.failAssignmentOnce()
+	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.FailNow(t, "S must not be handed a workflow it is not assigned to")
+		return nil, nil
+	})
+	require.Error(t, err)
+	require.True(t, failed.Load(), "S's assignment to A failed")
+
+	// S's poll that is still acquiring when the retry assigns S does not see the retry, so S polls again.
+	await.RequireTrue(t, func() bool {
+		return e.pollWorkflowTaskOnS(3*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+			require.Greater(t, task.GetAttempt(), int32(1), "expected the retry of A's workflow task")
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+		}) == nil
+	}, await.Timeout(20*time.Second), await.PollFixed(100*time.Millisecond), await.Messagef("S is handed A's retry"))
+	require.Equal(t, e.tv.StickyTaskQueue().GetName(), persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+		"A stays bound to S")
+}
+
+/*
+TestRetryAssignmentWinsOverAcquisition tests the race between a retry that records a lost assignment and an
+acquisition of another workflow:
+ 1. S acquires workflow A, but persisting S's assignment to A fails, so S is not handed A.
+ 2. S acquires workflow B, whose assignment write is held until A's retry has assigned S to A.
+ 3. The write for B then fails, so S is not handed B; S is handed A's retry instead.
+ 4. B's retry is refused by S's queue, so B is unbound, and single-session worker S2 acquires it and is bound to it.
+*/
+func (s *SingleSessionLostAssignmentSuite) TestRetryAssignmentWinsOverAcquisition() {
+	t := s.T()
+	// A's workflow task times out only after S acquires B, and B's only after A's retry assigns S.
+	e := startSingleSessionWorkflow(t, 8*time.Second)
+	b := e.tv.WithWorkflowIDNumber(2)
+	var failed, holdingB atomic.Bool
+	release := make(chan struct{})
+	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		switch {
+		case workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true):
+			return serviceerror.NewUnavailable("injected assignment write failure")
+		case workflowID == b.WorkflowID():
+			holdingB.Store(true)
+			select {
+			case <-release:
+			case <-t.Context().Done():
+			}
+		default:
+		}
+		return nil
+	}))
+	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.FailNow(t, "S must not be handed a workflow it is not assigned to")
+		return nil, nil
+	})
+	require.Error(t, err)
+	require.True(t, failed.Load(), "S's assignment to A failed")
+
+	_, err = e.env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: e.env.Namespace().String(), WorkflowId: b.WorkflowID(), RequestId: b.Any().String(),
+		WorkflowType: b.WorkflowType(), TaskQueue: b.TaskQueue(), WorkflowRunTimeout: durationpb.New(time.Minute),
+		WorkflowTaskTimeout: durationpb.New(15 * time.Second),
+	})
+	require.NoError(t, err)
+	acquiringB := make(chan error, 1)
+	go func() {
+		acquiringB <- e.pollWorkflowTaskOnS(20*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return nil, context.Canceled
+		})
+	}()
+	await.RequireTrue(t, holdingB.Load, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("S acquires B and its assignment is held"))
+	// Describing a sticky queue's stats succeeds only once it is assigned.
+	await.Require(t.Context(), t, func(t *await.T) {
+		_, err := e.env.FrontendClient().DescribeTaskQueue(t.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace: e.env.Namespace().String(), TaskQueue: e.tv.StickyTaskQueue(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, ReportStats: true,
+		})
+		require.NoError(t, err)
+	}, await.PollFixed(100*time.Millisecond))
+	close(release)
+	require.Error(t, <-acquiringB, "S's assignment to B fails, since A's retry assigned S to A")
+
+	err = e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S is handed A's retry")
+	await.RequireTrue(t, func() bool { return persistedBinding(t, e.env, b.WorkflowExecution()) == nil },
+		await.Timeout(20*time.Second), await.PollFixed(100*time.Millisecond), await.Messagef("B is unbound from S"))
+	err = e.pollWorkflowTaskOnS2(nil, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, b.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S2 acquires B")
+	require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, b.WorkflowExecution()).GetWorkerQueue(),
+		"B is bound to S2")
 }
 
 /*
@@ -1246,21 +1594,25 @@ func newCurrentVersionEnv(t *testing.T, opts ...testcore.TestOption) *Versioning
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
 	}, opts...)...)
-	tv := env.Tv()
+	setCurrentVersion(t, env.TestEnv, env.Tv(), 1)
+	return env
+}
+
+// setCurrentVersion makes tv's version the current version of tv's task queue, with the routing config revision.
+func setCurrentVersion(t *testing.T, env *testcore.TestEnv, tv *testvars.TestVars, revision int64) {
 	_, err := env.GetTestCluster().MatchingClient().SyncDeploymentUserData(t.Context(), &matchingservice.SyncDeploymentUserDataRequest{
 		NamespaceId: env.NamespaceID().String(), TaskQueue: tv.TaskQueue().GetName(),
 		TaskQueueTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW},
 		DeploymentName: tv.DeploymentSeries(),
 		UpdateRoutingConfig: &deploymentpb.RoutingConfig{
 			CurrentDeploymentVersion:  tv.ExternalDeploymentVersion(),
-			CurrentVersionChangedTime: timestamppb.Now(), RevisionNumber: 1,
+			CurrentVersionChangedTime: timestamppb.Now(), RevisionNumber: revision,
 		},
 		UpsertVersionsData: map[string]*deploymentspb.WorkerDeploymentVersionData{
 			tv.BuildID(): {Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT},
 		},
 	})
 	require.NoError(t, err)
-	return env
 }
 
 // newVersionedSingleSessionEnv starts a workflow with the override built by override (none when nil) on a task queue
@@ -1307,7 +1659,7 @@ func TestSingleSessionRejectsVersioningOverride(t *testing.T) {
 			t.Parallel()
 			e := newSingleSessionEnv(t, 10*time.Second, nil)
 
-			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.rejected)
+			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.changesVersion)
 
 			e.signal()
 			e.requireNoWorkflowTaskOnNormalQueue()
@@ -1499,4 +1851,161 @@ func TestSingleSessionVersionedWorkerBehaviors(t *testing.T) {
 			require.NoError(t, complete(enumspb.VERSIONING_BEHAVIOR_PINNED), "the retry is delivered on S and completes as pinned")
 		})
 	}
+}
+
+type SingleSessionSuite struct {
+	parallelsuite.Suite[*SingleSessionSuite]
+}
+
+func TestSingleSessionSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionSuite{})
+}
+
+/*
+TestActivityWithoutPlacement tests activities without workflow-session placement scheduled by a workflow
+bound to a single-session worker:
+ 1. Single-session worker S acquires the workflow, and a signal schedules the next workflow task on S.
+ 2. S schedules an activity on the workflow's task queue: the workflow task fails with BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+    because S does not poll the normal queue.
+ 3. S, retrying the workflow task, schedules the activity on another task queue instead: a worker without sessions
+    polling that queue gets it.
+*/
+func (s *SingleSessionSuite) TestActivityWithoutPlacement() {
+	t := s.T()
+	e := newSingleSessionEnv(t, 10*time.Second, nil)
+	e.signal()
+
+	err := e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return cmdsResponse(scheduleActivityCmd(e.tv)), nil
+	})
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "require workflow-session placement")
+	requireWorkflowTaskFailedWith(t, e.env, e.tv.WorkflowExecution(), enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES)
+
+	otherQueue := e.tv.WithTaskQueueNumber(2)
+	s.NoError(e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return cmdsResponse(scheduleActivityCmd(otherQueue)), nil
+	}))
+	_, err = e.poller.PollActivityTask(&workflowservice.PollActivityTaskQueueRequest{TaskQueue: otherQueue.TaskQueue()}).HandleTask(e.tv,
+		func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+			s.Equal(e.tv.ActivityID(), task.GetActivityId())
+			return &workflowservice.RespondActivityTaskCompletedRequest{}, nil
+		}, taskpoller.WithTimeout(10*time.Second))
+	s.NoError(err)
+}
+
+/*
+TestUpdateActivityOptionsKeepsSessionRules tests that updating a pending activity's task queue keeps the rules that
+apply when it is scheduled:
+ 1. Single-session worker S acquires the workflow, whose first workflow task schedules a session activity on the
+    workflow's task queue and a regular activity on another task queue.
+ 2. Moving the session activity to another task queue is rejected.
+ 3. Moving the regular activity onto the workflow's task queue is rejected.
+*/
+func (s *SingleSessionSuite) TestUpdateActivityOptionsKeepsSessionRules() {
+	var sessionActivity, regularActivity *testvars.TestVars
+	e := newSingleSessionEnv(s.T(), 10*time.Second, func(tv *testvars.TestVars) []*commandpb.Command {
+		sessionActivity, regularActivity = tv.WithActivityIDNumber(1), tv.WithActivityIDNumber(2).WithTaskQueueNumber(2)
+		session := scheduleActivityCmd(sessionActivity)
+		session.GetScheduleActivityTaskCommandAttributes().SessionOptions = &sessionpb.ActivitySessionOptions{
+			Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+		}
+		return []*commandpb.Command{session, scheduleActivityCmd(regularActivity)}
+	})
+	moveTo := func(activity *testvars.TestVars, taskQueue *taskqueuepb.TaskQueue) error {
+		_, err := e.env.FrontendClient().UpdateActivityExecutionOptions(s.Context(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: e.env.Namespace().String(), WorkflowId: e.tv.WorkflowID(), ActivityId: activity.ActivityID(),
+			ActivityOptions: &activitypb.ActivityOptions{TaskQueue: taskQueue},
+			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}},
+		})
+		return err
+	}
+
+	err := moveTo(sessionActivity, regularActivity.TaskQueue())
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "must use the workflow task queue")
+
+	err = moveTo(regularActivity, e.tv.TaskQueue())
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "require workflow-session placement")
+}
+
+// SingleSessionVersionChangeSuite tests a single-session workflow when its task queue's current version changes.
+type SingleSessionVersionChangeSuite struct {
+	parallelsuite.Suite[*SingleSessionVersionChangeSuite]
+}
+
+func TestSingleSessionVersionChangeSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionVersionChangeSuite{})
+}
+
+/*
+TestFirstWorkflowTaskRetryAfterRollout tests where the retry of the first workflow task goes after a
+versioned single-session worker fails it:
+ 1. S, a versioned single-session worker on the current version v1, acquires the workflow and fails its first workflow
+    task. In the rollout cases, v2 becomes the task queue's current version first.
+ 2. no rollout: the retry is delivered on S.
+ 3. rollout: S's version is no longer current, so the workflow is released, and S2, a single-session worker on v2,
+    acquires it.
+ 4. pinned override, rollout: the workflow is pinned to v1, so the retry is still delivered on S.
+*/
+func (s *SingleSessionVersionChangeSuite) TestFirstWorkflowTaskRetryAfterRollout() {
+	for _, tc := range []struct {
+		name     string
+		override func(*testvars.TestVars) *workflowpb.VersioningOverride
+		rollout  bool
+	}{
+		{name: "no rollout"},
+		{name: "rollout", rollout: true},
+		{name: "pinned override, rollout", override: (*testvars.TestVars).VersioningOverridePinned, rollout: true},
+	} {
+		s.Run(tc.name, func(s *SingleSessionVersionChangeSuite) {
+			t := s.T()
+			e := newVersionedSingleSessionEnv(t, tc.override)
+			v2 := e.tv.WithBuildIDNumber(2)
+			err := e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				if tc.rollout {
+					setCurrentVersion(t, e.env, v2, 2)
+				}
+				return nil, context.Canceled
+			})
+			require.NoError(t, err, "S reports the workflow task as failed")
+
+			complete := func(deploymentOptions *deploymentpb.WorkerDeploymentOptions) func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				return func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_PINNED, DeploymentOptions: deploymentOptions,
+					}, nil
+				}
+			}
+			if tc.rollout && tc.override == nil {
+				require.NoError(t, e.pollWorkflowTaskOnS2(v2.WorkerDeploymentOptions(true), complete(v2.WorkerDeploymentOptions(true))), "S2 acquires the workflow")
+				require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+					"the workflow is bound to S2")
+				return
+			}
+			require.NoError(t, e.pollWorkflowTaskOnS(10*time.Second, complete(e.deploymentOptions)), "the retry is delivered on S")
+		})
+	}
+}
+
+/*
+TestUnboundWhenTaskQueueBecomesVersioned tests a workflow bound to an unversioned single-session worker once its task
+queue gets a current version:
+ 1. Unversioned single-session worker S acquires the workflow and completes its first workflow task.
+ 2. The task queue gets a current version, and a signal schedules the next workflow task.
+ 3. S's sticky queue refuses the task, since S is not on the current version, so History unbinds the workflow.
+ 4. A worker on the current version takes the task from the normal queue.
+*/
+func (s *SingleSessionVersionChangeSuite) TestUnboundWhenTaskQueueBecomesVersioned() {
+	t := s.T()
+	e := newSingleSessionEnv(t, 10*time.Second, nil)
+	// Short version names, as in newVersioning3TestEnv, keep the versioned queue's ID within the persistence limit.
+	v1 := e.tv.WithDeploymentSeries("v3").WithBuildID("b")
+	setCurrentVersion(t, e.env, v1, 1)
+	e.signal()
+
+	completeVersionedWorkflowTask(t, e.poller, v1)
+	require.Nil(t, persistedBinding(t, e.env, e.tv.WorkflowExecution()), "the workflow is unbound from S")
 }

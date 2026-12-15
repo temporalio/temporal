@@ -74,6 +74,20 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) AddSpooledTaskToMatcher(task
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddSpooledTaskToMatcher", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).AddSpooledTaskToMatcher), task)
 }
 
+// AssignExclusiveWorker mocks base method.
+func (m *MockphysicalTaskQueueManager) AssignExclusiveWorker(workflowID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AssignExclusiveWorker", workflowID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AssignExclusiveWorker indicates an expected call of AssignExclusiveWorker.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) AssignExclusiveWorker(workflowID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AssignExclusiveWorker", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).AssignExclusiveWorker), workflowID)
+}
+
 // DispatchNexusTask mocks base method.
 func (m *MockphysicalTaskQueueManager) DispatchNexusTask(ctx context.Context, task *internalTask) (*matchingservice.DispatchNexusTaskResponse, error) {
 	m.ctrl.T.Helper()
@@ -116,18 +130,18 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) DrainSessionWorkerQueueAsync
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DrainSessionWorkerQueueAsync", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).DrainSessionWorkerQueueAsync), onDone)
 }
 
-// ExclusiveWorkerAssigned mocks base method.
-func (m *MockphysicalTaskQueueManager) ExclusiveWorkerAssigned() bool {
+// ExclusiveWorkerWorkflowID mocks base method.
+func (m *MockphysicalTaskQueueManager) ExclusiveWorkerWorkflowID() string {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ExclusiveWorkerAssigned")
-	ret0, _ := ret[0].(bool)
+	ret := m.ctrl.Call(m, "ExclusiveWorkerWorkflowID")
+	ret0, _ := ret[0].(string)
 	return ret0
 }
 
-// ExclusiveWorkerAssigned indicates an expected call of ExclusiveWorkerAssigned.
-func (mr *MockphysicalTaskQueueManagerMockRecorder) ExclusiveWorkerAssigned() *gomock.Call {
+// ExclusiveWorkerWorkflowID indicates an expected call of ExclusiveWorkerWorkflowID.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) ExclusiveWorkerWorkflowID() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerAssigned", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).ExclusiveWorkerAssigned))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerWorkflowID", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).ExclusiveWorkerWorkflowID))
 }
 
 // FinishedDraining mocks base method.
@@ -307,6 +321,18 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) RecordTaskAdd(result, forwar
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecordTaskAdd", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).RecordTaskAdd), result, forwarded, behavior, fairnessKey)
 }
 
+// RefreshLimiters mocks base method.
+func (m *MockphysicalTaskQueueManager) RefreshLimiters() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RefreshLimiters")
+}
+
+// RefreshLimiters indicates an expected call of RefreshLimiters.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) RefreshLimiters() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshLimiters", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).RefreshLimiters))
+}
+
 // RemovePoller mocks base method.
 func (m *MockphysicalTaskQueueManager) RemovePoller(arg0 pollerIdentity) {
 	m.ctrl.T.Helper()
@@ -370,15 +396,15 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) Start() *gomock.Call {
 }
 
 // StartScaleManager mocks base method.
-func (m *MockphysicalTaskQueueManager) StartScaleManager(arg0 *persistence.PartitionScaleState) {
+func (m *MockphysicalTaskQueueManager) StartScaleManager(scaleState *persistence.PartitionScaleState, fromDraining bool) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "StartScaleManager", arg0)
+	m.ctrl.Call(m, "StartScaleManager", scaleState, fromDraining)
 }
 
 // StartScaleManager indicates an expected call of StartScaleManager.
-func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(arg0 any) *gomock.Call {
+func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(scaleState, fromDraining any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), scaleState, fromDraining)
 }
 
 // Stop mocks base method.
@@ -407,6 +433,20 @@ func (m *MockphysicalTaskQueueManager) TrySyncMatch(ctx context.Context, task *i
 func (mr *MockphysicalTaskQueueManagerMockRecorder) TrySyncMatch(ctx, task any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TrySyncMatch", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).TrySyncMatch), ctx, task)
+}
+
+// UnbindSession mocks base method.
+func (m *MockphysicalTaskQueueManager) UnbindSession(ctx context.Context, task *persistence.AllocatedTaskInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnbindSession", ctx, task)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) UnbindSession(ctx, task any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).UnbindSession), ctx, task)
 }
 
 // UnloadFromPartitionManager mocks base method.

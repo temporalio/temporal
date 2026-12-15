@@ -36,6 +36,7 @@ const (
 	scheduleValidationOverlapPolicy      = "scheduler-overlap-policy"
 	scheduleValidationRemainingActions   = "scheduler-remaining-actions"
 	scheduleValidationTimestamp          = "scheduler-timestamp"
+	scheduleValidationExcludeCalendar    = "scheduler-exclude-calendar"
 )
 
 // Config represents configuration for frontend service
@@ -188,6 +189,8 @@ type Config struct {
 
 	// Enable schedule-related RPCs
 	EnableSchedules dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	// Strip the V1 ScheduleInfo memo key from V2 ListSchedules entries.
+	StripV2ScheduleInfoMemo dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Ceiling on the V1 scheduler workflow's recorded version.
 	SchedulerV1VersionCeiling dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Requested V1 scheduler workflow version.
@@ -198,7 +201,7 @@ type Config struct {
 	// Enable creation of new schedules on CHASM (V2) engine
 	EnableCHASMSchedulerCreation dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Per-namespace percentage [0-100] of new schedules routed to CHASM when
-	// EnableCHASMSchedulerCreation is true. Default 0.
+	// EnableCHASMSchedulerCreation is true. Default 100.
 	CHASMSchedulerCreationRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Enable CHASM-first routing for schedule RPCs other than CreateSchedule
 	EnableCHASMSchedulerRouting dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -225,6 +228,7 @@ type Config struct {
 
 	EnableUpdateWorkflowExecution                              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableUpdateWorkflowExecutionAsyncAccepted                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableCHASMCallbacks                                       dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableWorkflowUpdateCallbacks                              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute dynamicconfig.IntPropertyFnWithNamespaceFilter
 
@@ -417,6 +421,7 @@ func NewConfig(
 		MaxFairnessWeightOverrideConfigLimit: dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
 
 		EnableSchedules:                      dynamicconfig.FrontendEnableSchedules.Get(dc),
+		StripV2ScheduleInfoMemo:              dynamicconfig.FrontendStripV2ScheduleInfoMemo.Get(dc),
 		SchedulerV1VersionCeiling:            dynamicconfig.SchedulerV1VersionCeiling.Get(dc),
 		SchedulerV1VersionOverride:           dynamicconfig.SchedulerV1VersionOverride.Get(dc),
 		EnableChasm:                          dynamicconfig.EnableChasm.Get(dc),
@@ -439,6 +444,7 @@ func NewConfig(
 
 		EnableUpdateWorkflowExecution:                              dynamicconfig.FrontendEnableUpdateWorkflowExecution.Get(dc),
 		EnableUpdateWorkflowExecutionAsyncAccepted:                 dynamicconfig.FrontendEnableUpdateWorkflowExecutionAsyncAccepted.Get(dc),
+		EnableCHASMCallbacks:                                       dynamicconfig.EnableCHASMCallbacks.Get(dc),
 		EnableWorkflowUpdateCallbacks:                              dynamicconfig.EnableWorkflowUpdateCallbacks.Get(dc),
 		NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute: dynamicconfig.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute.Get(dc),
 

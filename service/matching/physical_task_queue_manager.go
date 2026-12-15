@@ -31,10 +31,12 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -98,12 +100,11 @@ type (
 		taskTrackerLock sync.Mutex
 		tasksAdded      map[priorityKey]*taskTracker
 		tasksDispatched map[priorityKey]*taskTracker
-		// tasksSyncMatched is kept out of GetStatsByPriority because TaskQueueStats is a public API
-		// proto and this rate is only used internally, for poller scaling decisions. Exposing it via
-		// DescribeTaskQueue would mean moving it there and adding a proto field.
+		// tasksSyncMatched tracks sync matches for internal poller scaling decisions.
 		tasksSyncMatched map[priorityKey]*taskTracker
-		// tasksRateLimited tracks rate-limit events in a sliding window for stats reporting.
-		tasksRateLimited *taskTracker
+		// These track flow control events in a sliding window for stats reporting.
+		tasksRateLimited        *taskTracker
+		tasksConcurrencyLimited *taskTracker
 	}
 )
 
@@ -119,6 +120,9 @@ var (
 	backlogTagFairness      = tag.String("backlog", "fairness")
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
+
+	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
+		"Skips sync match optimization, always sends tasks through backlog")
 )
 
 func newPhysicalTaskQueueManager(
@@ -158,6 +162,7 @@ func newPhysicalTaskQueueManager(
 		tasksDispatched:          make(map[priorityKey]*taskTracker),
 		tasksSyncMatched:         make(map[priorityKey]*taskTracker),
 		tasksRateLimited:         e.newTaskTracker(),
+		tasksConcurrencyLimited:  e.newTaskTracker(),
 		pollerScalingRateLimiter: quotas.NewDefaultOutgoingRateLimiter(pollerScalingRateLimitFn),
 		deploymentRegistrationCh: make(chan struct{}, 1),
 	}
@@ -231,10 +236,10 @@ func newPhysicalTaskQueueManager(
 		pqMgr.taskValidator,
 		pqMgr.logger,
 		taggedMetricsHandler,
-		partitionMgr.rateLimitManager,
-		pqMgr.onRateLimited,
+		partitionMgr.fcManager,
+		pqMgr.onBlocked,
 		pqMgr.MarkAlive,
-		pqMgr.ExclusiveWorkerAssigned,
+		pqMgr.ExclusiveWorkerWorkflowID,
 		pqMgr.AssignExclusiveWorker,
 	)
 	return pqMgr, nil
@@ -305,8 +310,41 @@ func (c *physicalTaskQueueManagerImpl) WaitUntilInitialized(ctx context.Context)
 	return err
 }
 
-// StartScaleManager is called by backlog manager after it's loaded metadata from the default queue. (New matcher only.)
-func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState) {
+// StartScaleManager is called by a backlog manager of the root partition's default queue after
+// it's loaded metadata. If there's no draining backlog manager, the active one calls this with
+// its scale state. Otherwise, the draining one calls this with fromDraining=true and the scale
+// state from the other table.
+//
+// Scale state is stored in task queue metadata, and the fairness and non-fairness tables have
+// separate metadata, so when we switch, the active one may have missing or stale scale state.
+// The active backlog manager defers starting the scale manager when it has a draining backlog
+// manager, so we can merge in the other table's scale state here first.
+//
+// This is sufficient to never lose track of partitions with backlog, without having to read
+// both metadata records on every load:
+//   - The draining backlog manager always writes OtherHasTasks=true to its own (the other)
+//     record. So the first time the root loads after a switch, the active record will have
+//     OtherHasTasks=true, and we'll get here.
+//   - The scale manager doesn't start, so scale state in the active record doesn't change,
+//     until after the draining backlog manager has taken ownership of the other record.
+//   - The merged state is in the active db in memory before the drain can finish, so the
+//     write that sets OtherHasTasks=false on the active record also persists the merged state.
+//
+// So whenever the active record has OtherHasTasks=false, its scale state supersedes the other.
+func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool) {
+	if fromDraining {
+		db := c.backlogMgr.getDB()
+		merged, changed := mergeScaleStates(db.getScaleState(), scaleState, time.Now())
+		if changed {
+			c.logger.Info("merged partition scale state from draining queue",
+				tag.Int32("read", scaleStateToReadCount(merged)),
+				tag.Int32("target", merged.GetTarget()))
+			// Update in memory only (ctx is unused). This will be persisted on the next metadata
+			// write, which will be no later than the write that clears OtherHasTasks.
+			_ = db.UpdateScaleState(c.tqCtx, merged, false)
+		}
+		scaleState = merged
+	}
 	c.partitionMgr.StartScaleManager(scaleState)
 }
 
@@ -492,11 +530,18 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 	c.liveness.markAlive()
 }
 
-// onRateLimited records a rate-limit event.
-func (c *physicalTaskQueueManagerImpl) onRateLimited() {
+// onBlocked records a rate-limit event.
+func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
-	c.tasksRateLimited.inc(1)
-	c.taskTrackerLock.Unlock()
+	defer c.taskTrackerLock.Unlock()
+
+	switch reason {
+	case syncMatchRateLimited:
+		c.tasksRateLimited.inc(1)
+	case syncMatchConcurrencyLimited:
+		c.tasksConcurrencyLimited.inc(1)
+	default:
+	}
 }
 
 func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error {
@@ -509,6 +554,10 @@ func (c *physicalTaskQueueManagerImpl) AddSpooledTaskToMatcher(task *internalTas
 
 func (c *physicalTaskQueueManagerImpl) UserDataChanged() {
 	c.matcher.ReprocessAllTasks()
+}
+
+func (c *physicalTaskQueueManagerImpl) RefreshLimiters() {
+	c.matcher.data.RefreshLimiters()
 }
 
 // DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
@@ -602,10 +651,14 @@ func (c *physicalTaskQueueManagerImpl) GetStatsByPriority(includeRates bool) map
 			util.GetOrSetNew(stats, int32(pri)).TasksDispatchRate = tt.rate()
 		}
 		rateLimitingActive := c.tasksRateLimited.rate() > 0
+		concurrencyLimitingActive := c.tasksConcurrencyLimited.rate() > 0
 		c.taskTrackerLock.Unlock()
 
 		for _, s := range stats {
 			s.RateLimitingActive = rateLimitingActive
+			// TODO(fc): add back after this is in api:
+			// s.FlowControlActive = rateLimitingActive || concurrencyLimitingActive
+			_ = concurrencyLimitingActive
 		}
 	}
 
@@ -642,7 +695,10 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 		// request sent by history service
 		c.liveness.markAlive()
 		c.incTaskTracker(c.tasksAdded, priorityKey(task.getPriority().GetPriorityKey()), 1)
-		if disable, _ := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDisableSyncMatch, c.partitionMgr.ns.ID()); disable {
+
+		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
+		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
+			SkipSyncMatch.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
 			return syncMatchNoPoller, false, nil
 		}
 	}
@@ -862,11 +918,10 @@ func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
 }
 
-// unbindSession asks History to unbind the task's workflow from this queue's worker.
-func (c *physicalTaskQueueManagerImpl) unbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
 	defer cancel()
 	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{
@@ -1055,12 +1110,15 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 	return result
 }
 
-func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
-	return c.backlogMgr.getDB().ExclusiveWorkerAssigned()
+func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
+	return c.backlogMgr.getDB().ExclusiveWorkerWorkflowID()
 }
 
-func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
-	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
-	defer cancel()
-	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
+func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	if inject, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
+		if err := inject(workflowID); err != nil {
+			return err
+		}
+	}
+	return c.backlogMgr.AssignExclusiveWorker(workflowID)
 }

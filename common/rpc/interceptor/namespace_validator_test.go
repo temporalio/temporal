@@ -1255,6 +1255,76 @@ func (s *namespaceValidatorSuite) Test_Intercept_AdminVisibilityRequests_Namespa
 	}
 }
 
+func (s *namespaceValidatorSuite) TestInterceptAdminDeleteWorkflowExecution() {
+	newNamespace := func(replicationState enumspb.ReplicationState) *namespace.Namespace {
+		detail := &persistencespb.NamespaceDetail{
+			Config:            &persistencespb.NamespaceConfig{},
+			ReplicationConfig: &persistencespb.NamespaceReplicationConfig{State: replicationState},
+			Info:              &persistencespb.NamespaceInfo{State: enumspb.NAMESPACE_STATE_REGISTERED},
+		}
+		ns, err := namespace.FromPersistentState(detail, namespace.NewDefaultReplicationResolverFactory()(detail))
+		s.Require().NoError(err)
+		return ns
+	}
+
+	unavailableErr := serviceerror.NewUnavailable("registry")
+	testCases := []struct {
+		name        string
+		ns          *namespace.Namespace
+		registryErr error
+		wantErr     error
+	}{
+		{
+			name: "ID is validated against the registry",
+			ns:   newNamespace(enumspb.REPLICATION_STATE_NORMAL),
+		},
+		{
+			name:    "ID in handover is rejected",
+			ns:      newNamespace(enumspb.REPLICATION_STATE_HANDOVER),
+			wantErr: common.ErrNamespaceHandover,
+		},
+		{
+			// The namespace record may be gone, and the data it left behind is what is being cleaned up.
+			name:        "ID with no namespace record is allowed",
+			registryErr: serviceerror.NewNamespaceNotFound("test-namespace"),
+		},
+		{
+			name:        "ID lookup failure other than not found is returned",
+			registryErr: unavailableErr,
+			wantErr:     unavailableErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.mockRegistry.EXPECT().GetNamespaceByID(namespace.ID("test-namespace-id")).Return(tc.ns, tc.registryErr)
+
+			nvi := NewNamespaceValidatorInterceptor(
+				s.mockRegistry,
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetIntPropertyFn(100),
+				nil,
+			)
+			serverInfo := &grpc.UnaryServerInfo{
+				FullMethod: api.AdminServicePrefix + "DeleteWorkflowExecution",
+			}
+
+			handlerCalled := false
+			_, err := nvi.StateValidationIntercept(
+				context.Background(),
+				&adminservice.DeleteWorkflowExecutionRequest{NamespaceId: "test-namespace-id"},
+				serverInfo,
+				func(ctx context.Context, req any) (any, error) {
+					handlerCalled = true
+					return nil, nil
+				},
+			)
+			s.Require().Equal(tc.wantErr, err)
+			s.Require().Equal(tc.wantErr == nil, handlerCalled)
+		})
+	}
+}
+
 func (s *namespaceValidatorSuite) Test_StateValidationIntercept_LifecycleRequestsByID() {
 	testCases := []struct {
 		method string

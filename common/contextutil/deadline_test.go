@@ -3,6 +3,7 @@ package contextutil
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -119,7 +120,7 @@ func TestWithLatestDeadline(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := WithLatestDeadline(tt.ctxs(t)...)
+			ctx, cancel := WithLatestDeadline(slices.Values(tt.ctxs(t)))
 			require.NoError(t, ctx.Err())
 			require.Equal(t, tt.wantValue, ctx.Value(contextKey{}))
 			deadline, ok := ctx.Deadline()
