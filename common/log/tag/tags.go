@@ -5,6 +5,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/util"
@@ -1026,6 +1027,30 @@ func VersioningBehavior(behavior enumspb.VersioningBehavior) ZapTag {
 
 func Deployment(d string) ZapTag {
 	return NewAnyTag("deployment", d)
+}
+
+func DBTaskQueueUserData(data any) ZapTag {
+	return NewAnyTag("db-task-queue-user-data", data)
+}
+
+func DBTaskQueueUserDataClock(clock *clockspb.HybridLogicalClock) ZapTag {
+	return NewAnyTag("db.clock", clock)
+}
+
+func DBTaskQueueUserDataVersion(version int64) ZapTag {
+	return NewInt64("db.version", version)
+}
+
+func ChasmTaskQueueUserData(data any) ZapTag {
+	return NewAnyTag("chasm-task-queue-user-data", data)
+}
+
+func ChasmTaskQueueUserDataClock(clock *clockspb.HybridLogicalClock) ZapTag {
+	return NewAnyTag("userdata.clock", clock)
+}
+
+func ChasmTaskQueueUserDataVersion(version int64) ZapTag {
+	return NewInt64("userdata.version", version)
 }
 
 func UserDataVersion(v int64) ZapTag {

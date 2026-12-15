@@ -86,6 +86,7 @@ type (
 		TaskQueueLimitPerBuildId                 dynamicconfig.IntPropertyFnWithNamespaceFilter
 		GetUserDataLongPollTimeout               dynamicconfig.DurationPropertyFn
 		GetUserDataRefresh                       dynamicconfig.DurationPropertyFn
+		WriteUserDataToChasm                     dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		EphemeralDataUpdateInterval              dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		DeploymentVersionMonitorGracePeriod      dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		DeploymentVersionMonitorInterval         dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -199,6 +200,7 @@ type (
 		GetUserDataReturnBudget    time.Duration
 		GetUserDataInitialRefresh  time.Duration
 		GetUserDataRefresh         dynamicconfig.DurationPropertyFn
+		WriteUserDataToChasm       func() bool
 
 		// taskWriter configuration
 		OutstandingTaskAppendsThreshold func() int
@@ -360,6 +362,7 @@ func NewConfig(
 		TaskQueueLimitPerBuildId:                 dynamicconfig.TaskQueuesPerBuildIdLimit.Get(dc),
 		GetUserDataLongPollTimeout:               dynamicconfig.MatchingGetUserDataLongPollTimeout.Get(dc), // Use -10 seconds so that we send back empty response instead of timeout
 		GetUserDataRefresh:                       dynamicconfig.MatchingGetUserDataRefresh.Get(dc),
+		WriteUserDataToChasm:                     dynamicconfig.MatchingTaskQueueUserDataWriteToChasm.Get(dc),
 		EphemeralDataUpdateInterval:              dynamicconfig.MatchingEphemeralDataUpdateInterval.Get(dc),
 		DeploymentVersionMonitorGracePeriod:      dynamicconfig.MatchingDeploymentVersionMonitorGracePeriod.Get(dc),
 		DeploymentVersionMonitorInterval:         dynamicconfig.MatchingDeploymentVersionMonitorInterval.Get(dc),
@@ -497,6 +500,9 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		GetUserDataReturnBudget:    returnEmptyTaskTimeBudget,
 		GetUserDataInitialRefresh:  ioTimeout,
 		GetUserDataRefresh:         config.GetUserDataRefresh,
+		WriteUserDataToChasm: func() bool {
+			return config.WriteUserDataToChasm(ns.String())
+		},
 		OutstandingTaskAppendsThreshold: func() int {
 			return config.OutstandingTaskAppendsThreshold(ns.String(), taskQueueName, taskType)
 		},

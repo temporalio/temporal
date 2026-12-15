@@ -1764,6 +1764,14 @@ var (
 		"namespace_replication_chasm_local_pending_threshold_exceeded",
 		WithDescription("The number of authoritative CHASM local retries durably scheduled after the local apply has been pending for at least one minute."),
 	)
+	TaskQueueUserDataChasmReadOutcomes = NewCounterDef(
+		"task_queue_user_data_chasm_read_outcomes",
+		WithDescription("The number of CHASM task queue user data read outcomes from Matching."),
+	)
+	TaskQueueUserDataChasmWriteOutcomes = NewCounterDef(
+		"task_queue_user_data_chasm_write_outcomes",
+		WithDescription("The number of CHASM task queue user data write outcomes from Matching, tagged by reason."),
+	)
 	TaskQueueUserDataReplicationApplyOutcomes = NewCounterDef(
 		"task_queue_user_data_replication_apply_outcomes",
 		WithDescription("The number of terminal task queue user data replication apply outcomes per target cluster."),

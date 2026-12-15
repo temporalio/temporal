@@ -7,6 +7,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 )
@@ -25,7 +27,7 @@ func (h *handler) GetTaskQueueUserData(
 	req *taskqueuepb.GetTaskQueueUserDataRequest,
 ) (_ *taskqueuepb.GetTaskQueueUserDataResponse, retErr error) {
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && !common.IsContextCanceledErr(retErr) && !common.IsContextDeadlineExceededErr(retErr) {
 			if _, ok := errors.AsType[*serviceerror.NotFound](retErr); !ok {
 				h.logger.Error("Failed to read task queue user data from CHASM",
 					tag.Error(retErr),
@@ -38,21 +40,56 @@ func (h *handler) GetTaskQueueUserData(
 	if req.GetNamespaceId() == "" || req.GetTaskQueue() == "" {
 		return nil, serviceerror.NewInvalidArgument("invalid task queue user data read request")
 	}
-	return chasm.ReadComponent(
-		ctx,
-		chasm.NewComponentRef[*TaskQueue](chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetTaskQueue()}),
-		func(taskQueue *TaskQueue, chasmContext chasm.Context, _ *taskqueuepb.GetTaskQueueUserDataRequest) (*taskqueuepb.GetTaskQueueUserDataResponse, error) {
+	ref := chasm.NewComponentRef[*TaskQueue](chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetTaskQueue()})
+	read := func(taskQueue *TaskQueue, chasmContext chasm.Context, req *taskqueuepb.GetTaskQueueUserDataRequest) (*taskqueuepb.GetTaskQueueUserDataResponse, error) {
+		if taskQueue.Closed {
+			return nil, serviceerror.NewNotFound("task queue manager is terminated")
+		}
+		userData, ok := taskQueue.UserData.TryGet(chasmContext)
+		if !ok {
+			return nil, serviceerror.NewNotFound("task queue user data does not exist")
+		}
+		response := userData.getTaskQueueUserData(chasmContext)
+		if req.GetWaitNewData() {
+			var err error
+			response.LongPollToken, err = chasmContext.Ref(taskQueue)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return response, nil
+	}
+	if !req.GetWaitNewData() || len(req.GetLongPollToken()) == 0 {
+		return chasm.ReadComponent(ctx, ref, read, req)
+	}
+
+	pollCtx, cancel := contextutil.WithDeadlineBuffer(ctx, common.DefaultLongPollTimeout, common.DefaultLongPollBuffer)
+	defer cancel()
+	response, _, err := chasm.PollComponent(pollCtx, ref,
+		func(taskQueue *TaskQueue, chasmContext chasm.Context, req *taskqueuepb.GetTaskQueueUserDataRequest) (*taskqueuepb.GetTaskQueueUserDataResponse, bool, error) {
 			if taskQueue.Closed {
-				return nil, serviceerror.NewNotFound("task queue manager is terminated")
+				return nil, false, serviceerror.NewNotFound("task queue manager is terminated")
 			}
-			userData, ok := taskQueue.UserData.TryGet(chasmContext)
-			if !ok {
-				return nil, serviceerror.NewNotFound("task queue user data does not exist")
+			changed, err := chasm.ExecutionStateChanged(taskQueue, chasmContext, req.GetLongPollToken())
+			if errors.Is(err, chasm.ErrMalformedComponentRef) || errors.Is(err, chasm.ErrInvalidComponentRef) {
+				return nil, false, serviceerror.NewInvalidArgument("invalid task queue user data long poll token")
 			}
-			return userData.getTaskQueueUserData(chasmContext), nil
-		},
-		req,
-	)
+			if err != nil || !changed {
+				return nil, false, err
+			}
+			response, err := read(taskQueue, chasmContext, req)
+			return response, true, err
+		}, req)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(pollCtx.Err(), context.DeadlineExceeded) && common.IsContextDeadlineExceededErr(err) {
+		return &taskqueuepb.GetTaskQueueUserDataResponse{}, nil
+	}
+	if err == nil && response == nil {
+		return &taskqueuepb.GetTaskQueueUserDataResponse{}, nil
+	}
+	return response, err
 }
 
 func (h *handler) UpsertTaskQueueUserData(
