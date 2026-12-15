@@ -152,6 +152,58 @@ func TestBuildDSN(t *testing.T) {
 	require.Equal(t, "disable", u.Query().Get("sslmode"))
 }
 
+func TestBuildDSNUnixSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		addr       string
+		attributes map[string]string
+		wantHost   string
+	}{
+		{name: "SocketDirectory", addr: "/run/postgresql", wantHost: "/run/postgresql"},
+		{name: "CustomDirectory", addr: "/srv/postgres + sockets", wantHost: "/srv/postgres + sockets"},
+		{name: "OverrideDirectory", addr: "/run/postgresql", attributes: map[string]string{"host": "/srv/postgres"}, wantHost: "/srv/postgres"},
+		{name: "LegacyAtWithExplicitHost", addr: "@", attributes: map[string]string{"host": "/srv/postgres"}, wantHost: "/srv/postgres"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.SQL{
+				User:              "temporal",
+				DatabaseName:      "temporal",
+				ConnectProtocol:   "unix",
+				ConnectAddr:       tc.addr,
+				ConnectAttributes: tc.attributes,
+			}
+			dsn, err := buildDSN(cfg, &mockServiceResolver{addr: tc.addr})
+			require.NoError(t, err)
+			parsed, err := pgx.ParseConfig(dsn)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantHost, parsed.Host)
+			require.Equal(t, "temporal", parsed.Database)
+		})
+	}
+}
+
+func TestBuildDSNUnixSocketRequiresDirectory(t *testing.T) {
+	cfg := &config.SQL{ConnectProtocol: "unix", ConnectAddr: "@"}
+	_, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.ErrorContains(t, err, "set connectAddr to the absolute PostgreSQL socket directory, for example /run/postgresql")
+}
+
+func TestBuildDSNUnixSocketHostOverridePreservesPort(t *testing.T) {
+	cfg := &config.SQL{
+		User:              "temporal",
+		DatabaseName:      "temporal",
+		ConnectProtocol:   "unix",
+		ConnectAddr:       "localhost:5433",
+		ConnectAttributes: map[string]string{"host": "/srv/postgres"},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.Equal(t, "/srv/postgres", parsed.Host)
+	require.Equal(t, uint16(5433), parsed.Port)
+}
+
 func TestBuildDSNPreservesPGXPassword(t *testing.T) {
 	t.Parallel()
 
