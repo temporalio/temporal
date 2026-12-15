@@ -2,6 +2,12 @@ package tests
 
 import (
 	"context"
+	"flag"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,13 +22,19 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history"
 	"go.temporal.io/server/tests/testcore"
+	"go.uber.org/fx"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -496,6 +508,21 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 		{name: "MutableStateCancellation", cancel: true}, {name: "ChasmCancellation", handoff: true, cancel: true},
 		{name: "MutableStateRetry", retry: true}, {name: "ChasmRetry", handoff: true, retry: true}} {
 		s.Run(tc.name, func(s *WorkerCommandsTaskSuite) {
+			var controlledClock *workflowClosureClock
+			if !tc.complete && !tc.cancel && !tc.retry {
+				t := s.T()
+				childName := os.Getenv(workflowClosureClockSubprocess)
+				if childName == "" {
+					runWorkflowClosureClockSubprocess(t)
+					return
+				}
+				require.Equal(t, t.Name(), childName)
+				controlledClock = &workflowClosureClock{}
+				// The child process owns its History module and runs only this timeout case.
+				originalModule := history.Module
+				history.Module = fx.Options(originalModule, fx.Decorate(func() clock.TimeSource { return controlledClock }))
+				t.Cleanup(func() { history.Module = originalModule })
+			}
 			env := testcore.NewEnv(s.T(),
 				testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true),
 				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
@@ -511,6 +538,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			controlQueueName := tv.ControlQueueName(env.Namespace().String())
 
 			var retryRunID string
+			var workflowDeadline time.Time
 			workflowTimeout := 3 * time.Second
 			if tc.complete || tc.cancel || tc.retry {
 				workflowTimeout = time.Minute
@@ -519,7 +547,28 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			if tc.retry {
 				retryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
 			}
-			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			if controlledClock != nil {
+				// Keep this Workflow's Matching tasks available while the History clock is frozen.
+				// This changes the queue lifetime without changing the timers stored in History.
+				s.T().Cleanup(env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+					grpcfaults.Scope{NamespaceID: env.NamespaceID()}, func(_ context.Context, _ string, request any) *grpcfaults.Outcome {
+						switch req := request.(type) {
+						case *matchingservice.AddWorkflowTaskRequest:
+							if req.GetExecution().GetWorkflowId() == tv.WorkflowID() {
+								req.ScheduleToStartTimeout = durationpb.New(time.Hour)
+							}
+						case *matchingservice.AddActivityTaskRequest:
+							if req.GetExecution().GetWorkflowId() == tv.WorkflowID() {
+								req.ScheduleToStartTimeout = durationpb.New(time.Hour)
+							}
+						default:
+							return nil
+						}
+						return nil
+					}))
+				controlledClock.freeze()
+			}
+			startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
 				RequestId:                tv.Any().String(),
 				Namespace:                env.Namespace().String(),
 				WorkflowId:               tv.WorkflowID(),
@@ -531,6 +580,19 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			})
 			s.NoError(err)
 
+			if controlledClock != nil {
+				description, err := env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: startResp.GetRunId()},
+				})
+				s.Require().NoError(err)
+				expiration := description.GetDatabaseMutableState().GetExecutionInfo().GetWorkflowRunExpirationTime()
+				s.Require().NotNil(expiration)
+				workflowDeadline = expiration.AsTime()
+				// The capped Activity timeouts must expire after the Workflow.
+				setupTime := workflowDeadline.Add(-time.Second)
+				s.Require().True(controlledClock.advanceTo(setupTime), "setup clock must advance forward to %v", setupTime)
+			}
 			// Schedule the activity
 			_, err = poller.PollAndHandleWorkflowTask(tv,
 				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -543,7 +605,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 										ActivityId:   tv.ActivityID(),
 										ActivityType: tv.ActivityType(),
 										TaskQueue:    tv.TaskQueue(),
-										// Long timeout to ensure the activity is still in-flight when the workflow times out.
+										// Activity timeouts are capped to the Workflow Run timeout.
 										ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
 										StartToCloseTimeout:    durationpb.New(5 * time.Minute),
 										HandoffOptions:         handoffOptions,
@@ -566,6 +628,12 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			s.NoError(err)
 			s.NotNil(activityPollResp)
 			s.NotEmpty(activityPollResp.TaskToken)
+			if controlledClock != nil {
+				started := activityPollResp.GetStartedTime()
+				s.Require().NotNil(started)
+				s.Require().True(started.AsTime().Before(workflowDeadline), "Activity start %v must precede Workflow expiration %v", started.AsTime(), workflowDeadline)
+				controlledClock.resume()
+			}
 			if tc.complete {
 				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), SignalName: "complete",
@@ -668,8 +736,13 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
 			})
 			s.Require().NoError(err)
-			s.Require().NotEmpty(history.GetHistory().GetEvents())
-			for _, event := range history.GetHistory().GetEvents() {
+			events := history.GetHistory().GetEvents()
+			s.Require().NotEmpty(events)
+			if controlledClock != nil {
+				timeoutEvent := events[len(events)-1]
+				s.Require().Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, timeoutEvent.GetEventType())
+			}
+			for _, event := range events {
 				s.NotContains([]enumspb.EventType{
 					enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
 					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
@@ -685,6 +758,82 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			}
 		})
 	}
+}
+
+const workflowClosureClockSubprocess = "TEMPORAL_WORKFLOW_CLOSURE_CLOCK_SUBPROCESS"
+
+func runWorkflowClosureClockSubprocess(t *testing.T) {
+	t.Helper()
+	parts := strings.Split(t.Name(), "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.v"}
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+	flag.Visit(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "test.") || f.Name == "test.gocoverdir" {
+			args = append(args, "-"+f.Name+"="+f.Value.String())
+		}
+	})
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(os.Environ(), workflowClosureClockSubprocess+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "isolated Workflow timeout test output:\n%s", out)
+	if strings.Contains(string(out), "--- SKIP: "+t.Name()+" ") {
+		t.Skipf("isolated Workflow timeout test skipped:\n%s", out)
+	}
+	require.Contains(t, string(out), "--- PASS: "+t.Name()+" ", "isolated Workflow timeout test output:\n%s", out)
+}
+
+// workflowClosureClock freezes History timestamps during setup while real timers remain active.
+type workflowClosureClock struct {
+	clock.RealTimeSource
+	mu        sync.Mutex
+	frozenAt  time.Time
+	resumedAt time.Time
+}
+
+func (c *workflowClosureClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.frozenAt.IsZero() {
+		return c.RealTimeSource.Now()
+	}
+	if c.resumedAt.IsZero() {
+		return c.frozenAt
+	}
+	return c.frozenAt.Add(time.Since(c.resumedAt))
+}
+
+func (c *workflowClosureClock) Since(t time.Time) time.Duration {
+	return c.Now().Sub(t)
+}
+
+func (c *workflowClosureClock) freeze() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.frozenAt = c.RealTimeSource.Now()
+}
+
+func (c *workflowClosureClock) advanceTo(t time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !t.After(c.frozenAt) {
+		return false
+	}
+	c.frozenAt = t
+	return true
+}
+
+func (c *workflowClosureClock) resume() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resumedAt = time.Now()
 }
 
 // TestDispatchCancelOnContinueAsNew tests that when a workflow continues-as-new,

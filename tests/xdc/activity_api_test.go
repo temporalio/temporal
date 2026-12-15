@@ -3,8 +3,13 @@ package xdc
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +46,7 @@ import (
 	serverclient "go.temporal.io/server/client"
 	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -59,14 +65,14 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
+	historyserviceimpl "go.temporal.io/server/service/history"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/service/history/tasks"
 	servertemporal "go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
+	"go.uber.org/fx"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -324,6 +330,7 @@ func (s *ActivityApiStateReplicationSuite) waitForChannel(ctx context.Context, c
 }
 
 type WorkflowActivityHandoffReplicationSuite struct {
+	retryClock *retryTestClock
 	xdcBaseSuite
 }
 
@@ -417,9 +424,63 @@ func (m *workflowActivityMatching) AddActivityTask(
 	return m.MatchingServiceClient.AddActivityTask(ctx, request, opts...)
 }
 
+type retryTestClock struct {
+	clock.RealTimeSource
+	mu      sync.Mutex
+	anchor  time.Time
+	offset  time.Duration
+	ceiling time.Time
+}
+
+func (c *retryTestClock) nowLocked(wall time.Time) time.Time {
+	now := wall.Add(-c.offset)
+	if !c.ceiling.IsZero() && now.After(c.ceiling) {
+		return c.ceiling
+	}
+	return now
+}
+
+func (c *retryTestClock) freeze() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.anchor.IsZero() {
+		c.anchor = time.Now()
+		c.ceiling = c.anchor.UTC()
+		return
+	}
+	c.ceiling = c.nowLocked(c.anchor.Add(time.Since(c.anchor)).UTC())
+}
+
+// Resume lets History time advance up to the ceiling. A zero ceiling lets time advance freely.
+func (c *retryTestClock) resume(ceiling time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	wall := c.anchor.Add(time.Since(c.anchor)).UTC()
+	c.offset = wall.Sub(c.nowLocked(wall))
+	c.ceiling = ceiling
+}
+
+func (c *retryTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.anchor.IsZero() {
+		return time.Now().UTC()
+	}
+	return c.nowLocked(c.anchor.Add(time.Since(c.anchor)).UTC())
+}
+
+func (c *retryTestClock) Since(t time.Time) time.Duration { return c.Now().Sub(t) }
+
 func TestWorkflowActivityHandoffReplicationSuite(t *testing.T) {
 	t.Parallel()
 	s := &WorkflowActivityHandoffReplicationSuite{}
+	// The subprocess owns its History clock and cannot affect parallel test suites.
+	if os.Getenv("TEMPORAL_XDC_RETRY_CLOCK_TEST") != "" {
+		s.retryClock = &retryTestClock{}
+		originalModule := historyserviceimpl.Module
+		historyserviceimpl.Module = fx.Options(originalModule, fx.Decorate(func() clock.TimeSource { return s.retryClock }))
+		defer func() { historyserviceimpl.Module = originalModule }()
+	}
 	s.enableTransitionHistory = true
 	suite.Run(t, s)
 }
@@ -1382,6 +1443,100 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestMixedOwnerFailover() {
 	require.Equal(t, "pending", after.GetPendingNexusOperations()[0].GetOperation())
 }
 
+func (s *WorkflowActivityHandoffReplicationSuite) runWithRetryClock(t *testing.T) bool {
+	t.Helper()
+	if s.retryClock != nil {
+		return true
+	}
+	parts := strings.Split(t.Name(), "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	args := []string{"-test.run=" + strings.Join(parts, "/"), "-test.v"}
+	if deadline, ok := t.Deadline(); ok {
+		args = append(args, "-test.timeout="+time.Until(deadline).String())
+	}
+	if testing.Short() {
+		args = append(args, "-test.short")
+	}
+	flag.Visit(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "test.") || f.Name == "test.gocoverdir" {
+			args = append(args, "-"+f.Name+"="+f.Value.String())
+		}
+	})
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(os.Environ(), "TEMPORAL_XDC_RETRY_CLOCK_TEST="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("isolated retry test failed: %v\n%s", err, out)
+	}
+	require.Contains(t, string(out), "--- PASS: "+t.Name()+" ", "isolated retry test must run the requested case")
+	return false
+}
+
+func (s *WorkflowActivityHandoffReplicationSuite) onRetryPoll(t *testing.T, nsID, identity string, onPoll func()) {
+	t.Helper()
+	var once sync.Once
+	remove := s.clusters[1].Host().GetGRPCFaultGenerator().RegisterRequestCallback(grpcfaults.Scope{NamespaceID: namespace.ID(nsID)}, func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
+		poll, ok := req.(*matchingservice.PollActivityTaskQueueRequest)
+		if ok && poll.GetPollRequest().GetIdentity() == identity {
+			once.Do(onPoll)
+		}
+		return nil
+	})
+	t.Cleanup(remove)
+}
+
+type retryDispatch struct {
+	runID            string
+	scheduledEventID int64
+	stamp            int32
+	at               time.Time
+}
+
+func (s *WorkflowActivityHandoffReplicationSuite) observeRetryDispatches(namespaceID, workflowID string) func() []retryDispatch {
+	if s.retryClock == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	var dispatches []retryDispatch
+	for _, cluster := range s.clusters {
+		remove := cluster.Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+			grpcfaults.Scope{NamespaceID: namespace.ID(namespaceID)},
+			func(_ context.Context, _ string, request any) *grpcfaults.Outcome {
+				add, ok := request.(*matchingservice.AddActivityTaskRequest)
+				if !ok || add.GetExecution().GetWorkflowId() != workflowID {
+					return nil
+				}
+				mu.Lock()
+				dispatches = append(dispatches, retryDispatch{add.GetExecution().GetRunId(), add.GetScheduledEventId(), add.GetStamp(), s.retryClock.Now()})
+				mu.Unlock()
+				return nil
+			})
+		s.T().Cleanup(remove)
+	}
+	return func() []retryDispatch {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(dispatches)
+	}
+}
+
+func (s *WorkflowActivityHandoffReplicationSuite) requireRetryDispatchAfter(
+	dispatches []retryDispatch, runID string, eventID int64, stamp int32, deadline time.Time,
+) {
+	t := s.T()
+	t.Helper()
+	var found bool
+	for _, dispatch := range dispatches {
+		if dispatch.runID == runID && dispatch.scheduledEventID == eventID && dispatch.stamp == stamp {
+			found = true
+			require.False(t, dispatch.at.Before(deadline), "retry was dispatched before its deadline")
+		}
+	}
+	require.True(t, found, "retry dispatch must reach Matching")
+}
+
 func (s *WorkflowActivityHandoffReplicationSuite) startRetryingActivity(
 	ctx context.Context,
 	namespaceName string,
@@ -1425,6 +1580,9 @@ func (s *WorkflowActivityHandoffReplicationSuite) startRetryingActivity(
 		_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: namespaceName, TaskToken: task.GetTaskToken()})
 		require.NoError(t, err)
 	}
+	if s.retryClock != nil {
+		s.retryClock.freeze()
+	}
 	_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
 		Namespace: namespaceName, TaskToken: task.GetTaskToken(),
 		Failure: &failurepb.Failure{Message: "retry before failover", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
@@ -1448,10 +1606,16 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 	} {
 		s.Run(tc.name, func() {
 			t := s.T()
+			if tc.originalDeadline && !s.runWithRetryClock(t) {
+				return
+			}
 			ctx := testcontext.For(t, testcontext.WithTimeout(145*time.Second))
 			ns := s.createGlobalNamespace()
 			tv := testvars.New(t)
 			client := s.clusters[0].FrontendClient()
+			namespaceInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+			require.NoError(t, err)
+			dispatches := s.observeRetryDispatches(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID())
 			retryInterval := time.Hour
 			if tc.originalDeadline {
 				retryInterval = 45 * time.Second
@@ -1483,8 +1647,6 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 			require.Len(t, after.GetPendingActivities(), 1)
 			protorequire.ProtoEqual(t, pending.GetNextAttemptScheduleTime(), after.GetPendingActivities()[0].GetNextAttemptScheduleTime())
 			originalToken, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
-			require.NoError(t, err)
-			namespaceInfo, err := s.clusters[1].FrontendClient().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
 			require.NoError(t, err)
 			recorder := s.clusters[1].GetHistoryTaskRecorder()
 			require.NotNil(t, recorder)
@@ -1545,7 +1707,8 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 				require.NoError(t, err)
 			}
 			if tc.originalDeadline {
-				require.True(t, time.Now().Before(pending.GetNextAttemptScheduleTime().AsTime()), "poll must begin before the original retry deadline")
+				s.onRetryPoll(t, namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkerIdentity(), func() { s.retryClock.resume(time.Time{}) })
+				require.True(t, s.retryClock.Now().Before(pending.GetNextAttemptScheduleTime().AsTime()), "poll must begin before the original retry deadline")
 			}
 			retryTask, err := s.clusters[1].FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
 				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
@@ -1553,7 +1716,7 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 			require.NoError(t, err)
 			require.NotEmpty(t, retryTask.GetTaskToken())
 			if tc.originalDeadline {
-				require.False(t, time.Now().Before(pending.GetNextAttemptScheduleTime().AsTime()), "retry must not be observed before its original deadline")
+				require.False(t, s.retryClock.Now().Before(pending.GetNextAttemptScheduleTime().AsTime()), "retry must not be observed before its original deadline")
 				if tc.afterHandoff {
 					require.NotNil(t, retryTask.GetStartedTime())
 					require.False(t, retryTask.GetStartedTime().AsTime().Before(pending.GetNextAttemptScheduleTime().AsTime()))
@@ -1562,6 +1725,10 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 			retryToken, err := tasktoken.NewSerializer().Deserialize(retryTask.GetTaskToken())
 			require.NoError(t, err)
 			require.NotEmpty(t, retryToken.GetComponentRef(), "the retry must use the persisted CHASM owner")
+			require.Equal(t, originalToken.GetScheduledEventId(), retryToken.GetScheduledEventId())
+			if tc.originalDeadline {
+				s.requireRetryDispatchAfter(dispatches(), started.GetRunId(), originalToken.GetScheduledEventId(), retryToken.GetActivityAttemptStamp(), pending.GetNextAttemptScheduleTime().AsTime())
+			}
 			if tc.afterHandoff {
 				require.EqualValues(t, 2, retryTask.GetAttempt())
 				require.EqualValues(t, 1, retryTask.GetHandoffAttempt())
@@ -1587,10 +1754,16 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 	} {
 		s.Run(tc.name, func() {
 			t := s.T()
+			if !s.runWithRetryClock(t) {
+				return
+			}
 			ctx := testcontext.For(t, testcontext.WithTimeout(145*time.Second))
 			ns := s.createGlobalNamespace()
 			tv := testvars.New(t)
 			client := s.clusters[0].FrontendClient()
+			namespaceInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+			require.NoError(t, err)
+			dispatches := s.observeRetryDispatches(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID())
 			started, task := s.startRetryingActivity(ctx, ns, tv, time.Hour, tc.afterHandoff)
 			execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
 			describe := &workflowservice.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution}
@@ -1599,8 +1772,6 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 			require.Len(t, original.GetPendingActivities(), 1)
 			require.Equal(t, time.Hour, original.GetPendingActivities()[0].GetCurrentRetryInterval().AsDuration())
 			require.NotNil(t, original.GetPendingActivities()[0].GetNextAttemptScheduleTime())
-			namespaceInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
-			require.NoError(t, err)
 			token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
 			require.NoError(t, err)
 			persistedRequest := &persistence.GetWorkflowExecutionRequest{
@@ -1696,53 +1867,29 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 			protorequire.ProtoEqual(t, pending.GetNextAttemptScheduleTime(), after.GetPendingActivities()[0].GetNextAttemptScheduleTime())
 			_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
 			require.ErrorAs(t, err, new(*serviceerror.NotFound))
-			if !tc.afterHandoff {
-				// The clusters and test share a host clock. Stop one second before the deadline.
-				earlyDeadline := pending.GetNextAttemptScheduleTime().AsTime().Add(-time.Second)
-				require.True(t, time.Now().Before(earlyDeadline))
-				earlyCtx, cancel := context.WithCancel(ctx)
-				defer cancel()
-				type pollResult struct {
-					task *workflowservice.PollActivityTaskQueueResponse
-					err  error
-				}
-				results := make(chan pollResult, 1)
-				poll := func() {
-					go func() {
-						task, err := client.PollActivityTaskQueue(earlyCtx, &workflowservice.PollActivityTaskQueueRequest{
-							Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
-						})
-						results <- pollResult{task: task, err: err}
-					}()
-				}
-				poll()
-				timer := time.NewTimer(time.Until(earlyDeadline))
-				defer timer.Stop()
-			pollEarly:
-				for {
-					select {
-					case result := <-results:
-						require.NoError(t, result.err)
-						require.Empty(t, result.task.GetTaskToken(), "handoff retry was dispatched before its revised deadline")
-						poll()
-					case <-timer.C:
-						cancel()
-						result := await.Rcv(t, results)
-						if result.err != nil {
-							require.True(t, common.IsContextCanceledErr(result.err) || status.Code(result.err) == codes.Canceled, "poll failed: %v", result.err)
-						}
-						require.Empty(t, result.task.GetTaskToken(), "handoff retry was dispatched before its revised deadline")
-						break pollEarly
-					case <-ctx.Done():
-						t.Fatal(ctx.Err())
-					}
-				}
+			deadline := pending.GetNextAttemptScheduleTime().AsTime()
+			poll := func(ctx context.Context, identity string) (*workflowservice.PollActivityTaskQueueResponse, error) {
+				return client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: identity,
+				})
 			}
-			retryTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
-			})
+			if !tc.afterHandoff {
+				cutoff := deadline.Add(-time.Second)
+				require.True(t, s.retryClock.Now().Before(cutoff))
+				earlyIdentity := tv.WorkerIdentity() + "-early"
+				s.onRetryPoll(t, namespaceInfo.GetNamespaceInfo().GetId(), earlyIdentity, func() { s.retryClock.resume(cutoff) })
+				for s.retryClock.Now().Before(cutoff) {
+					early, err := poll(ctx, earlyIdentity)
+					require.NoError(t, err)
+					require.Empty(t, early.GetTaskToken(), "handoff retry was dispatched before its revised deadline")
+				}
+				require.True(t, s.retryClock.Now().Equal(cutoff), "early polling must stop at the predeadline clock ceiling")
+			}
+			s.onRetryPoll(t, namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkerIdentity(), func() { s.retryClock.resume(time.Time{}) })
+			retryTask, err := poll(ctx, tv.WorkerIdentity())
 			require.NoError(t, err)
 			require.NotEmpty(t, retryTask.GetTaskToken())
+			require.False(t, s.retryClock.Now().Before(deadline), "retry must not be observed before its revised deadline")
 			if tc.afterHandoff {
 				require.NotNil(t, retryTask.GetStartedTime())
 				require.False(t, retryTask.GetStartedTime().AsTime().Before(pending.GetNextAttemptScheduleTime().AsTime()))
@@ -1750,6 +1897,8 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 			retryToken, err := tasktoken.NewSerializer().Deserialize(retryTask.GetTaskToken())
 			require.NoError(t, err)
 			require.NotEmpty(t, retryToken.GetComponentRef())
+			require.Equal(t, token.GetScheduledEventId(), retryToken.GetScheduledEventId())
+			s.requireRetryDispatchAfter(dispatches(), started.GetRunId(), token.GetScheduledEventId(), retryToken.GetActivityAttemptStamp(), pending.GetNextAttemptScheduleTime().AsTime())
 			if tc.afterHandoff {
 				require.EqualValues(t, 2, retryTask.GetAttempt())
 				require.EqualValues(t, 1, retryTask.GetHandoffAttempt())

@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
@@ -1217,6 +1218,61 @@ func (s *activityParityTestSuite) TestTerminalRetryState() {
 // Handoff lifecycle tests use raw task RPCs so they do not depend on SDK handoff support.
 // Typed raw workflow commands let WFA cases run before SDK scheduling support is available.
 func (s *activityParityTestSuite) TestHandoff() {
+	for _, tc := range []struct {
+		name               string
+		disableBeforeStart bool
+	}{
+		{name: "WorkflowActivityWithoutOptionsDisabledBeforeStart", disableBeforeStart: true},
+		{name: "WorkflowActivityWithoutOptionsDisabledAfterStart"},
+	} {
+		s.Run(tc.name, func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			disableHandoff := func() {
+				env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+			}
+			if tc.disableBeforeStart {
+				disableHandoff()
+			}
+			a := newWFADriver(t, env, activityConfig{}).driveTrace(t, []model.Event{model.Poll})
+			token, err := tasktoken.NewSerializer().Deserialize(a.taskResponse().GetTaskToken())
+			require.NoError(t, err)
+			require.Empty(t, token.GetComponentRef(), "an activity scheduled without handoff options uses Mutable State")
+			if !tc.disableBeforeStart {
+				disableHandoff()
+			}
+			require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented))
+			pending := a.pendingActivityInfo(t)
+			require.NotNil(t, pending)
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, pending.GetState())
+			require.False(t, pending.GetHandedOff())
+			require.NoError(t, a.rpc(t, model.Complete))
+			require.NoError(t, a.run.Get(a.testContext(), nil), "the workflow must complete while handoff remains disabled")
+		})
+	}
+	s.Run("ChasmWorkflowActivityWithoutOptionsDisabled", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		a := newWFADriver(t, env, activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}).driveTrace(t, []model.Event{model.Poll})
+		token, err := tasktoken.NewSerializer().Deserialize(a.taskResponse().GetTaskToken())
+		require.NoError(t, err)
+		require.NotEmpty(t, token.GetComponentRef(), "the activity must start CHASM-owned")
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+		_, err = env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+			ActivityId: a.activityID, ActivityOptions: &activitypb.ActivityOptions{},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove-before-disabled-handoff",
+		})
+		require.NoError(t, err)
+		require.Nil(t, a.handoffInfo(t).options)
+		require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented))
+		pending := a.pendingActivityInfo(t)
+		require.NotNil(t, pending)
+		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, pending.GetState())
+		require.False(t, pending.GetHandedOff())
+		require.NoError(t, a.rpc(t, model.Complete))
+		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, a.terminalEvent().GetEventType())
+	})
 	s.Run("WorkflowActivityWithoutOptionsWhenEnabled", func(s *activityParityTestSuite) {
 		t := s.T()
 		env := newActivityParityEnv(t)
