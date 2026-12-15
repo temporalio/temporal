@@ -4,7 +4,7 @@ allow:
   programs: [actionlint]
 
 sources:
-  canon: github.com/temporalio/canon@v1.10.0#h1:AGkddCOXTtSaDhmvDgFqM/5P4oSjcqDbofY1VscBIb4=
+  canon: github.com/temporalio/canon@v1.12.0#h1:6e9clFghSBXSw5WibmQo/8a+iTIi97d40y6SZ7/3kY4=
   failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
@@ -21,6 +21,7 @@ formatters:
   canon/buf-format: false
   canon/buildifier: false
   canon/shfmt: false
+  canon/yamlfmt: false
   golangci-lint:
     # Keep the existing gci and goimports formatting rules.
     gofumpt: false # onelint:override
