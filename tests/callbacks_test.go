@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,17 +75,13 @@ func (s *CallbacksSuite) TestHTTPFaultInjection_NexusCallbackRetriesAfterRespons
 	ch, callbackAddress := newNexusCompletionHandler(s.T())
 
 	var attempts atomic.Int32
-	env.InjectHTTPResponseFault(func(_ context.Context, req *http.Request, _ *http.Response, _ error) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/cb1") {
-			return nil
-		}
-		if attempts.Add(1) == 1 {
-			return &httpfaults.Outcome{
-				Response: httpfaults.NewResponse(http.StatusServiceUnavailable, "injected"),
+	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /cb1")).
+		CallWith(func(_ context.Context, result httpfaults.Result) error {
+			if result.Response != nil && attempts.Add(1) == 1 {
+				httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
 			}
-		}
-		return nil
-	})
+			return nil
+		})
 
 	cb := &commonpb.Callback{
 		Variant: &commonpb.Callback_Nexus_{

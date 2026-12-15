@@ -67,6 +67,11 @@ func WithFailpoint[F failpointtest.Injectable](
 	}
 }
 
+// OnEndpoint limits a failpoint to one endpoint: a full gRPC method, or an HTTP method and path.
+func OnEndpoint(endpoint string) failpointtest.Option {
+	return failpointtest.Scoped(failpointscope.Endpoint.Matches(endpoint))
+}
+
 // FailpointRegistry returns the cluster's failpoint registry. On a shared cluster it also holds
 // other tests' failpoints.
 func FailpointRegistry(cluster *TestCluster) *failpoint.Registry {

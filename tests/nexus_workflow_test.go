@@ -822,15 +822,13 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 
 	// The first request fails before it reaches the handler. The retry succeeds.
 	var attempts atomic.Int32
-	env.InjectHTTPRequestFault(func(_ context.Context, req *http.Request) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/operation") {
+	env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation")).
+		Call(func(context.Context) error {
+			if attempts.Add(1) == 1 {
+				return errors.New("simulated transport failure")
+			}
 			return nil
-		}
-		if attempts.Add(1) == 1 {
-			return &httpfaults.Outcome{Error: errors.New("simulated transport failure")}
-		}
-		return nil
-	})
+		})
 
 	callerWF := func(ctx workflow.Context) (string, error) {
 		c := workflow.NewNexusClient(endpointName, "service")
@@ -3452,15 +3450,15 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 			return nil
 		},
 	}
-	env.InjectHTTPResponseFault(func(_ context.Context, req *http.Request, resp *http.Response, callErr error) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/cancel") || resp == nil || callErr != nil {
+	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /service/operation/cancel")).
+		CallWith(func(_ context.Context, result httpfaults.Result) error {
+			if result.Response != nil && result.Err == nil {
+				responseHeld <- result.Response.StatusCode
+				<-releaseCancel
+				responseReleased <- struct{}{}
+			}
 			return nil
-		}
-		responseHeld <- resp.StatusCode
-		<-releaseCancel
-		responseReleased <- struct{}{}
-		return &httpfaults.Outcome{Response: resp}
-	})
+		})
 	endpoint := env.createRandomExternalNexusServer(ctx, s.T(), handler)
 	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: tq}, "workflow")
 	s.NoError(err)
