@@ -14,10 +14,6 @@ func (s *syncMap[K, V]) load(key K) (V, bool) {
 	return typed, ok
 }
 
-func (s *syncMap[K, V]) store(key K, value V) {
-	s.m.Store(key, value)
-}
-
 func (s *syncMap[K, V]) loadOrStore(key K, value V) (V, bool) {
 	v, loaded := s.m.LoadOrStore(key, value)
 	typed, _ := v.(V) //nolint:revive // a stored nil of an interface type is a hit
