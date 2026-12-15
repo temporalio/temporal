@@ -107,24 +107,21 @@ func GetPendingActivityInfo(
 	mutableState historyi.MutableState,
 	ai *persistencespb.ActivityInfo,
 ) (*workflowpb.PendingActivityInfo, error) {
-	if mutableState.ChasmEnabled() {
-		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
-		if err != nil {
-			return nil, err
+	chasmWorkflow, chasmContext, err := chasmWorkflowForActivityOwnership(ctx, mutableState)
+	if err != nil {
+		return nil, err
+	}
+	if chasmWorkflow != nil && chasmWorkflow.HasActivity(ai.ScheduledEventId) {
+		info := chasmWorkflow.PendingActivityInfo(chasmContext, ai.ScheduledEventId, ai.ActivityId)
+		// A reset can rebuild a scheduled child with a pending cancellation in ActivityInfo.
+		if ai.GetCancelRequested() && info.GetState() == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED {
+			info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+		}
+		if info.GetPaused() && ai.GetPauseInfo() != nil {
+			info.PauseInfo = activityPauseInfo(mutableState, ai)
 		}
 
-		if chasmWorkflow.HasActivity(ai.ScheduledEventId) {
-			info := chasmWorkflow.PendingActivityInfo(chasmContext, ai.ScheduledEventId, ai.ActivityId)
-			// A reset can rebuild a scheduled child with a pending cancellation in ActivityInfo.
-			if ai.GetCancelRequested() && info.GetState() == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED {
-				info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
-			}
-			if info.GetPaused() && ai.GetPauseInfo() != nil {
-				info.PauseInfo = activityPauseInfo(mutableState, ai)
-			}
-
-			return info, nil
-		}
+		return info, nil
 	}
 
 	now := mutableState.Now().UTC()
@@ -178,7 +175,6 @@ func GetPendingActivityInfo(
 		p.HeartbeatDetails = ai.LastHeartbeatDetails
 	}
 
-	var err error
 	p.ActivityType, err = mutableState.GetActivityType(ctx, ai)
 	if err != nil {
 		return nil, err
@@ -696,22 +692,21 @@ func activityPauseInfo(
 	return info
 }
 
-// IsChasmOwnedActivity checks ownership without marking the workflow component dirty.
-func IsChasmOwnedActivity(
-	ctx context.Context,
-	mutableState historyi.MutableState,
-	scheduledEventID int64,
-) (bool, error) {
-	if !mutableState.ChasmEnabled() {
-		return false, nil
-	}
-
-	wf, _, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
-	if err != nil {
+// IsChasmOwnedActivity reports whether the workflow's CHASM component contains the activity.
+func IsChasmOwnedActivity(ctx context.Context, mutableState historyi.MutableState, scheduledEventID int64) (bool, error) {
+	chasmWorkflow, _, err := chasmWorkflowForActivityOwnership(ctx, mutableState)
+	if err != nil || chasmWorkflow == nil {
 		return false, err
 	}
 
-	return wf.HasActivity(scheduledEventID), nil
+	return chasmWorkflow.HasActivity(scheduledEventID), nil
+}
+
+func chasmWorkflowForActivityOwnership(ctx context.Context, mutableState historyi.MutableState) (*chasmworkflow.Workflow, chasm.Context, error) {
+	if !mutableState.ChasmEnabled() {
+		return nil, nil, nil
+	}
+	return mutableState.ChasmWorkflowComponentReadOnly(ctx)
 }
 
 // ChasmWorkflowForActivity returns the parent workflow component if CHASM manages the activity.

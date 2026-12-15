@@ -627,6 +627,33 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_None() {
 	s.Empty(timerSequenceIDs)
 }
 
+func TestActivityTimersWithoutChasmWorkflow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		isWorkflow bool
+	}{
+		{name: "standalone activity"},
+		{name: "workflow with CHASM disabled", isWorkflow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{
+				123: {ScheduledEventId: 123, ScheduledTime: timestamppb.New(time.Unix(100, 0)), ScheduleToCloseTimeout: timestamp.DurationFromSeconds(30)},
+			})
+			ms.EXPECT().IsWorkflow().Return(tc.isWorkflow)
+			if tc.isWorkflow {
+				ms.EXPECT().ChasmEnabled().Return(false)
+			}
+			timers, err := NewTimerSequence(ms).LoadAndSortActivityTimers()
+			require.NoError(t, err)
+			require.Len(t, timers, 1)
+			require.Equal(t, int64(123), timers[0].EventID)
+		})
+	}
+}
+
 func (s *timerSequenceSuite) TestCreateNextActivityTimerHonorsChasmOwnership() {
 	info := &persistencespb.ActivityInfo{
 		ScheduledEventId: 123, ScheduledTime: timestamppb.New(time.Now().UTC()),

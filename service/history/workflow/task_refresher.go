@@ -387,10 +387,9 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 	pendingActivityInfos := mutableState.GetPendingActivityInfos()
 	var chasmWorkflow *chasmworkflow.Workflow
 	var chasmContext chasm.Context
-	checkChasmOwnership := len(pendingActivityInfos) > 0 && mutableState.ChasmEnabled()
-	if checkChasmOwnership {
+	if len(pendingActivityInfos) > 0 {
 		var err error
-		chasmWorkflow, chasmContext, err = mutableState.ChasmWorkflowComponentReadOnly(ctx)
+		chasmWorkflow, chasmContext, err = chasmWorkflowForActivityOwnership(ctx, mutableState)
 		if err != nil {
 			return err
 		}
@@ -412,7 +411,7 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 			continue
 		}
 
-		if checkChasmOwnership {
+		if chasmWorkflow != nil {
 			event, err := mutableState.GetActivityScheduledEvent(ctx, activityInfo.GetScheduledEventId())
 			if err != nil {
 				return err
