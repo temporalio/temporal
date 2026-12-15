@@ -35,10 +35,8 @@ import (
 	"go.temporal.io/server/common/membership/static"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/persistence/cassandra"
 	persistenceClient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/persistence/serialization"
-	"go.temporal.io/server/common/persistence/sql"
 	"go.temporal.io/server/common/persistence/visibility"
 	"go.temporal.io/server/common/pprof"
 	"go.temporal.io/server/common/primitives"
@@ -49,6 +47,7 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/frontend"
@@ -57,6 +56,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/worker"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
 	expmaps "golang.org/x/exp/maps"
@@ -127,8 +127,8 @@ type (
 		DynamicConfigClient        dynamicconfig.Client
 		TLSConfigProvider          encryption.TLSConfigProvider
 		MetricsHandler             metrics.Handler
-		TestHooks                  testhooks.TestHooks
 		EventLoggerProvider        otellog.LoggerProvider
+		FailpointRegistry          *failpoint.Registry
 	}
 )
 
@@ -151,7 +151,10 @@ var (
 		TraceExportModule,
 		chasm.Module,
 		serialization.Module,
+		testhooks.Module,
 		FxLogAdapter,
+		// The failpoint rules start before the services.
+		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
 	)
 )
@@ -185,7 +188,7 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 	}
 
 	persistenceConfig := so.config.Persistence
-	err = verifyPersistenceCompatibleVersion(persistenceConfig, so.persistenceServiceResolver, logger)
+	err = persistenceClient.VerifyCompatibleVersion(persistenceConfig, so.persistenceServiceResolver, logger)
 	if err != nil {
 		return serverOptionsProvider{}, err
 	}
@@ -236,9 +239,13 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		}
 	}
 
-	testHooks := testhooks.NewTestHooks()
-	if so.testHooks != nil {
-		testHooks = *so.testHooks
+	// A registry from an option takes precedence over the static config switch.
+	failpointRegistry := so.failpointRegistry
+	if failpointRegistry == nil && so.config.Failpoints.Enabled {
+		failpointRegistry = failpoint.NewRegistry()
+	}
+	if failpointRegistry != nil {
+		logger.Warn("FAILPOINTS ARE ENABLED: this server is not meant for production use.")
 	}
 
 	// TLSConfigProvider
@@ -311,8 +318,8 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		DynamicConfigClient:        dcClient,
 		TLSConfigProvider:          tlsConfigProvider,
 		MetricsHandler:             metricHandler,
-		TestHooks:                  testHooks,
 		EventLoggerProvider:        eventLoggerProvider,
+		FailpointRegistry:          failpointRegistry,
 	}, nil
 }
 
@@ -380,7 +387,7 @@ type (
 		InstanceID                      resource.InstanceID                     `optional:"true"`
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
-		TestHooks                       testhooks.TestHooks
+		FailpointRegistry               *failpoint.Registry
 	}
 )
 
@@ -462,10 +469,10 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 			func() tasks.TaskCategoryRegistry {
 				return params.TaskCategoryRegistry
 			},
+			func() *failpoint.Registry {
+				return params.FailpointRegistry
+			},
 		),
-		fx.Decorate(func() testhooks.TestHooks {
-			return params.TestHooks
-		}),
 		ServiceTracingModule,
 		resource.DefaultOptions,
 		membershipModule,
@@ -911,22 +918,6 @@ func ServerLifetimeHooks(
 	svr *ServerImpl,
 ) {
 	lc.Append(fx.StartStopHook(svr.Start, svr.Stop))
-}
-
-func verifyPersistenceCompatibleVersion(
-	cfg config.Persistence,
-	persistenceServiceResolver resolver.ServiceResolver,
-	logger log.Logger,
-) error {
-	// cassandra schema version validation
-	if err := cassandra.VerifyCompatibleVersion(cfg, persistenceServiceResolver, logger); err != nil {
-		return fmt.Errorf("cassandra schema version compatibility check failed: %w", err)
-	}
-	// sql schema version validation
-	if err := sql.VerifyCompatibleVersion(cfg, persistenceServiceResolver, logger); err != nil {
-		return fmt.Errorf("sql schema version compatibility check failed: %w", err)
-	}
-	return nil
 }
 
 type SpanExporterInputs struct {

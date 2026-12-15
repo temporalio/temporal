@@ -90,21 +90,21 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestRefreshWorkflowTasks_Activ
 		executions = append(executions, &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: resp.GetRunId()})
 	}
 
-	s.waitForVisibility(ctx, s.clusters[0], ns, visibilityQuery, 2, 20*time.Second, 500*time.Millisecond)
+	s.waitForVisibility(ctx, s.clusters[0], ns, visibilityQuery, 2, 20*time.Second, await.PollBackoff(500*time.Millisecond))
 
 	// The passive cluster must hold the executions locally: RefreshWorkflowTasks there resolves the
 	// shard from the local namespace ID, so DescribeMutableState is the check that matters. It goes
 	// through the admin service, which is not subject to DC redirection.
 	for _, execution := range executions {
-		await.RequireTruef(s.T(), func() bool {
+		await.RequireTrue(s.T(), func() bool {
 			_, err := s.clusters[1].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
 				Namespace: ns,
 				Execution: execution,
 			})
 			return err == nil
-		}, replicationWaitTime, replicationCheckInterval, "execution %s should replicate to the passive cluster", execution.GetWorkflowId())
+		}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("execution %s should replicate to the passive cluster", execution.GetWorkflowId()))
 	}
-	s.waitForVisibility(ctx, s.clusters[1], ns, visibilityQuery, 2, replicationWaitTime, replicationCheckInterval)
+	s.waitForVisibility(ctx, s.clusters[1], ns, visibilityQuery, 2, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 	for _, cluster := range s.clusters {
 		s.refreshTasksInCluster(ctx, cluster, ns, visibilityQuery)
@@ -151,7 +151,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) refreshTasksInCluster(
 	// The batch workflow lives in the system namespace, not in the namespace it operates on, and its
 	// tasks go to the system namespace's per-namespace worker task queue.
 	var describeResp *workflowservice.DescribeWorkflowExecutionResponse
-	await.Requiref(ctx, s.T(), func(t *await.T) {
+	await.Require(ctx, s.T(), func(t *await.T) {
 		resp, err := cluster.FrontendClient().DescribeWorkflowExecution(t.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: primitives.SystemLocalNamespace,
 			Execution: &commonpb.WorkflowExecution{WorkflowId: batchWorkflowID},
@@ -159,7 +159,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) refreshTasksInCluster(
 		require.NoError(t, err)
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, resp.GetWorkflowExecutionInfo().GetStatus())
 		describeResp = resp
-	}, 60*time.Second, time.Second, "%s: batch workflow %s should complete in %s", clusterName, batchWorkflowID, primitives.SystemLocalNamespace)
+	}, await.Timeout(60*time.Second), await.PollBackoff(time.Second), await.Messagef("%s: batch workflow %s should complete in %s", clusterName, batchWorkflowID, primitives.SystemLocalNamespace))
 
 	s.Equal(primitives.PerNSWorkerTaskQueue, describeResp.GetExecutionConfig().GetTaskQueue().GetName(),
 		"%s: batch workflow must run on the %s task queue", clusterName, primitives.PerNSWorkerTaskQueue)
@@ -209,13 +209,13 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) waitForVisibility(
 	query string,
 	expected int64,
 	timeout time.Duration,
-	interval time.Duration,
+	poll await.Option,
 ) {
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		resp, err := cluster.FrontendClient().CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{
 			Namespace: ns,
 			Query:     query,
 		})
 		return err == nil && resp.GetCount() == expected
-	}, timeout, interval, "%s should index %d executions for query %s", cluster.ClusterName(), expected, query)
+	}, await.Timeout(timeout), poll, await.Messagef("%s should index %d executions for query %s", cluster.ClusterName(), expected, query))
 }

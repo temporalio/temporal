@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/matching/configs"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/workers"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.uber.org/fx"
@@ -28,6 +29,7 @@ import (
 var Module = fx.Options(
 	resource.Module,
 	workerdeployment.Module,
+	fc.Module,
 	fx.Provide(ConfigProvider),
 	fx.Provide(PersistenceRateLimitingParamsProvider),
 	service.PersistenceLazyLoadedServiceResolverModule,
@@ -231,8 +233,11 @@ func WorkersRegistryProvider(
 	metricsHandler metrics.Handler,
 	serviceConfig *Config,
 	eventLogger otellog.Logger,
+	matchingClient resource.MatchingRawClient,
+	logger log.Logger,
 ) workers.Registry {
 	return workers.NewRegistry(lc, workers.RegistryParams{
+		OnExpired:                  getSessionWorkerQueuesDrainer(matchingClient, logger),
 		NumBuckets:                 serviceConfig.WorkerRegistryNumBuckets,
 		TTL:                        serviceConfig.WorkerRegistryEntryTTL,
 		MinEvictAge:                serviceConfig.WorkerRegistryMinEvictAge,

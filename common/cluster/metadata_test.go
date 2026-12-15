@@ -123,6 +123,15 @@ func (s *metadataSuite) Test_ClusterNameForFailoverVersion() {
 	s.Equal(unknownClusterNamePrefix+"17", clusterName3)
 }
 
+func (s *metadataSuite) Test_ClusterNameForClusterID() {
+	clusterName, ok := s.metadata.ClusterNameForClusterID(4)
+	s.True(ok)
+	s.Equal(s.secondClusterName, clusterName)
+
+	_, ok = s.metadata.ClusterNameForClusterID(104)
+	s.False(ok)
+}
+
 func (s *metadataSuite) Test_RegisterMetadataChangeCallback() {
 	s.metadata.RegisterMetadataChangeCallback(
 		s,

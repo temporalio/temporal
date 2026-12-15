@@ -1,9 +1,13 @@
 package dynamicconfig
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/primitives"
 )
 
@@ -91,10 +95,11 @@ var DefaultDynamicRateLimitingParams = DynamicRateLimitingParams{
 	RateMultiMax:         1.0,
 }
 
-// TaskThrottleControllerSettings tunes the host level pacing of history task retries that
-// were refused by a namespace APS or persistence rate limiter. One budget is kept per
-// (cause, namespace); its admitted rate moves multiplicatively, down by Beta when a control
-// window loses more than LossThreshold and up by IncreaseRatio when it does not.
+// TaskThrottleControllerSettings tunes host level pacing for history task retries
+// refused by namespace APS, persistence, or remote Nexus caller limits.
+// One budget is kept per (cause, namespace), with the destination added for remote
+// Nexus caller limits. Its admitted rate moves multiplicatively, down by Beta when
+// a control window loses more than LossThreshold and up by IncreaseRatio otherwise.
 type TaskThrottleControllerSettings struct {
 	// Enabled toggles the controller.
 	Enabled bool
@@ -351,4 +356,96 @@ func convertHistoryReplicationRateLimiterSettings(v any) (HistoryReplicationRate
 	default:
 		return HistoryReplicationRateLimiterSettings{}, fmt.Errorf("unknown history replication rate limiter scope: %q", settings.Scope)
 	}
+}
+
+// PeerHealthCheckSettings configures the frontend peer health checker.
+// Probe timeouts and routing errors count as failures. Any reply means the host is reachable.
+type PeerHealthCheckSettings struct {
+	Interval         time.Duration // time between rounds
+	ProbeTimeout     time.Duration // timeout for an individual probe after it acquires a slot
+	SamplePercentage float64       // fraction of each role's hosts probed per round, in (0, 1]
+	FailureThreshold float64       // share of a role's probes that must time out or encounter routing errors for the role to fail, in (0, 1]
+	MinFailedHosts   int           // minimum failed probes for a role to fail. Sample at least one more host when available
+}
+
+// DefaultPeerHealthCheckSettings is the default for frontend.peerHealthCheckSettings. The checker also falls back to it for out-of-range values.
+var DefaultPeerHealthCheckSettings = PeerHealthCheckSettings{
+	Interval:         30 * time.Second,
+	ProbeTimeout:     5 * time.Second,
+	SamplePercentage: 0.5,
+	FailureThreshold: 0.5,
+	MinFailedHosts:   2,
+}
+
+// TaskDLQErrorRule matches a history task processing error when its required ErrorPattern and all configured filters
+// match. Namespaces, TaskTypes, MinAttempts, and MinDelay are optional filters. ExpiryTime sets an optional cutoff.
+type TaskDLQErrorRule struct {
+	ErrorPattern string              // Required nonblank, valid Go regexp, e.g. `.*` or `^(Workflow is busy\.|element iolock timeout)$`.
+	Namespaces   []string            // Namespace names to match, e.g. "payments-prod". Empty matches any namespace.
+	TaskTypes    []enumsspb.TaskType // Configure protobuf enum names, e.g. ["TASK_TYPE_TRANSFER_WORKFLOW_TASK"]. Empty matches any task type.
+
+	MinAttempts int           // Minimum failed attempt number, e.g. 100. Zero means no minimum. The in-memory count resets on restart, task reload, or namespace failover.
+	MinDelay    time.Duration // Minimum time since the task became eligible to run, e.g. 2h. Zero means no minimum.
+
+	ExpiryTime time.Time // Exclusive cutoff, e.g. "2027-01-15T20:00:00Z". Omit it or set it to numeric 0 for no expiry.
+
+	errorPatternRegexp *regexp.Regexp
+	compileErr         error
+}
+
+// Validate checks the required error pattern and the optional matching filters.
+func (r TaskDLQErrorRule) Validate() error {
+	if r.compileErr != nil {
+		return r.compileErr
+	}
+	if r.errorPatternRegexp == nil {
+		if _, err := compileDLQErrorPattern(r.ErrorPattern); err != nil {
+			return err
+		}
+	}
+	if r.MinAttempts < 0 {
+		return errors.New("MinAttempts must not be negative")
+	}
+	if r.MinDelay < 0 {
+		return errors.New("MinDelay must not be negative")
+	}
+	for _, taskType := range r.TaskTypes {
+		if _, ok := enumsspb.TaskType_name[int32(taskType)]; !ok {
+			return fmt.Errorf("unknown TaskTypes value %d", taskType)
+		}
+	}
+	return nil
+}
+
+func compileDLQErrorPattern(pattern string) (*regexp.Regexp, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, errors.New("ErrorPattern is required")
+	}
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ErrorPattern: %w", err)
+	}
+	return compiled, nil
+}
+
+// ValidateTaskDLQErrorRules reports the first corrupt rule. History ignores all rules when any is corrupt.
+// DLQErrorRuleMatcher calls it only when the rules change, not when handling a task error.
+func ValidateTaskDLQErrorRules(rules []TaskDLQErrorRule) error {
+	for i, rule := range rules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("rule %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ErrorPatternRegexp returns the compiled ErrorPattern, or nil if ErrorPattern is invalid.
+// DLQErrorRuleMatcher calls it only when the rules change, not when handling a task error.
+func (r TaskDLQErrorRule) ErrorPatternRegexp() *regexp.Regexp {
+	if r.errorPatternRegexp != nil {
+		return r.errorPatternRegexp
+	}
+	// A rule not decoded by ConvertTaskDLQErrorRules can pass Validate without a compiled pattern.
+	compiled, _ := compileDLQErrorPattern(r.ErrorPattern)
+	return compiled
 }

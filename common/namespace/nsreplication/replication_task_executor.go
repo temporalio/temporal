@@ -67,6 +67,9 @@ type (
 	MutationApplyOptions struct {
 		// Admission controls processing when the namespace does not exist locally.
 		Admission AdmissionOptions
+		// OperatorRepair preserves receiver-local configuration and checks namespace
+		// identity before updating an existing snapshot.
+		OperatorRepair bool
 	}
 
 	// TaskExecutorOption configures a namespace replication task executor.
@@ -75,15 +78,20 @@ type (
 	taskExecutorImpl struct {
 		currentCluster               string
 		metadataManager              persistence.MetadataManager
-		dataMerger                   NamespaceDataMerger
+		dataMerger                   MutationDataMerger
 		admitter                     NamespaceReplicationAdmitter
 		logger                       log.Logger
 		metricsHandler               metrics.Handler
 		eventLogger                  otellog.Logger
 		emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn
 		testHooks                    testhooks.TestHooks
+		repairPolicy                 RepairPolicy
 	}
 )
+
+// noLocalConfigVersion is the config version a data merger sees for a namespace
+// this cluster does not have yet, lower than any real one.
+const noLocalConfigVersion int64 = -1
 
 const (
 	ApplyOutcomeUnspecified ApplyOutcome = iota
@@ -107,7 +115,7 @@ func NewTaskExecutor(
 	return newTaskExecutor(
 		currentCluster,
 		metadataManagerV2,
-		dataMerger,
+		NewDefaultMutationDataMerger(dataMerger),
 		admitter,
 		logger,
 		testHooks,
@@ -119,7 +127,7 @@ func NewTaskExecutor(
 func NewMutationTaskExecutor(
 	currentCluster string,
 	metadataManagerV2 persistence.MetadataManager,
-	dataMerger NamespaceDataMerger,
+	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
 	testHooks testhooks.TestHooks,
@@ -139,7 +147,7 @@ func NewMutationTaskExecutor(
 func newTaskExecutor(
 	currentCluster string,
 	metadataManagerV2 persistence.MetadataManager,
-	dataMerger NamespaceDataMerger,
+	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
 	testHooks testhooks.TestHooks,
@@ -174,6 +182,15 @@ func WithNamespaceReplicationLifecycleEvents(
 	return func(executor *taskExecutorImpl) {
 		executor.eventLogger = eventLogger
 		executor.emitNamespaceLifecycleEvents = emitNamespaceLifecycleEvents
+	}
+}
+
+// WithOperatorRepairPolicy checks operator repairs of an existing namespace
+// against the stored namespace, not only the payload: a payload can omit what
+// the policy looks for.
+func WithOperatorRepairPolicy(policy RepairPolicy) TaskExecutorOption {
+	return func(executor *taskExecutorImpl) {
+		executor.repairPolicy = policy
 	}
 }
 
@@ -256,7 +273,7 @@ func (h *taskExecutorImpl) executeValidatedTask(
 	case enumsspb.NAMESPACE_OPERATION_CREATE:
 		return h.handleNamespaceCreationReplicationTask(ctx, task)
 	case enumsspb.NAMESPACE_OPERATION_UPDATE:
-		return h.handleNamespaceUpdateReplicationTask(ctx, task)
+		return h.handleNamespaceUpdateReplicationTask(ctx, task, options)
 	default:
 		return ApplyOutcomeUnspecified, ErrInvalidNamespaceOperation
 	}
@@ -288,6 +305,9 @@ func (h *taskExecutorImpl) shouldProcessTask(ctx context.Context, task *replicat
 
 		return true, nil
 	case *serviceerror.NamespaceNotFound:
+		if options.Membership == UseSourceMembership {
+			return true, nil
+		}
 		return h.admitter.Admit(ctx, h.currentCluster, task, options), nil
 	default:
 		// return the original err
@@ -306,6 +326,21 @@ func (h *taskExecutorImpl) handleNamespaceCreationReplicationTask(
 		return ApplyOutcomeUnspecified, err
 	}
 
+	// Nothing is local yet, but the data merger still runs so a deployment can
+	// normalize the data this cluster adopts.
+	data := task.Info.GetData()
+	merged, dataMerged := h.dataMerger.MergeMutationData(
+		namespace.ID(task.GetId()),
+		namespace.Name(task.Info.GetName()),
+		nil,
+		data,
+		noLocalConfigVersion,
+		task.GetConfigVersion(),
+	)
+	if dataMerged {
+		data = merged
+	}
+
 	request := &persistence.CreateNamespaceRequest{
 		Namespace: &persistencespb.NamespaceDetail{
 			Info: &persistencespb.NamespaceInfo{
@@ -314,7 +349,8 @@ func (h *taskExecutorImpl) handleNamespaceCreationReplicationTask(
 				State:       task.Info.GetState(),
 				Description: task.Info.GetDescription(),
 				Owner:       task.Info.GetOwnerEmail(),
-				Data:        task.Info.Data,
+				Data:        data,
+				RestoreInfo: task.GetRestoreInfo(),
 			},
 			Config: &persistencespb.NamespaceConfig{
 				Retention:                    task.Config.GetWorkflowExecutionRetentionTtl(),
@@ -413,6 +449,7 @@ func (h *taskExecutorImpl) handleNamespaceCreationReplicationTask(
 func (h *taskExecutorImpl) handleNamespaceUpdateReplicationTask(
 	ctx context.Context,
 	task *replicationspb.NamespaceTaskAttributes,
+	options MutationApplyOptions,
 ) (ApplyOutcome, error) {
 	// task already validated
 	err := h.validateNamespaceStatus(task.Info.State)
@@ -443,13 +480,27 @@ func (h *taskExecutorImpl) handleNamespaceUpdateReplicationTask(
 	localNamespacePreMutation := h.cloneLocalNamespaceForReplicationEvent(ctx, resp.Namespace)
 
 	recordUpdated := false
+	if options.OperatorRepair && resp.Namespace.GetInfo().GetId() != task.GetId() {
+		return ApplyOutcomeUnspecified, ErrNameUUIDCollision
+	}
+	if options.OperatorRepair && h.repairPolicy != nil {
+		// The update below is conditional on the notification version read before
+		// this namespace, so a namespace that changes after this check fails the
+		// write, and the retry checks it again.
+		info := resp.Namespace.GetInfo()
+		if err := h.repairPolicy(ctx, info.GetId(), info.GetName(), info.GetData()); err != nil {
+			return ApplyOutcomeUnspecified, err
+		}
+	}
 	request := &persistence.UpdateNamespaceRequest{
 		Namespace:           resp.Namespace,
 		NotificationVersion: notificationVersion,
 		IsGlobalNamespace:   resp.IsGlobalNamespace,
 	}
 
-	mergedData, dataMerged := h.dataMerger.MergeData(
+	mergedData, dataMerged := h.dataMerger.MergeMutationData(
+		namespace.ID(task.GetId()),
+		namespace.Name(task.GetInfo().GetName()),
 		resp.Namespace.Info.Data,
 		task.Info.Data,
 		resp.Namespace.ConfigVersion,
@@ -474,18 +525,22 @@ func (h *taskExecutorImpl) handleNamespaceUpdateReplicationTask(
 			Description: task.Info.GetDescription(),
 			Owner:       task.Info.GetOwnerEmail(),
 			Data:        data,
+			RestoreInfo: task.GetRestoreInfo(),
 		}
-		request.Namespace.Config = &persistencespb.NamespaceConfig{
-			Retention:                    task.Config.GetWorkflowExecutionRetentionTtl(),
-			HistoryArchivalState:         task.Config.GetHistoryArchivalState(),
-			HistoryArchivalUri:           task.Config.GetHistoryArchivalUri(),
-			VisibilityArchivalState:      task.Config.GetVisibilityArchivalState(),
-			VisibilityArchivalUri:        task.Config.GetVisibilityArchivalUri(),
-			CustomSearchAttributeAliases: task.Config.GetCustomSearchAttributeAliases(),
+		config := &persistencespb.NamespaceConfig{}
+		if options.OperatorRepair && request.Namespace.Config != nil {
+			// Repair changes replicated fields without clearing receiver-local config,
+			// including when preparing the active source's config version.
+			config = proto.CloneOf(request.Namespace.Config)
 		}
-		if task.Config.GetBadBinaries() != nil {
-			request.Namespace.Config.BadBinaries = task.Config.GetBadBinaries()
-		}
+		config.Retention = task.Config.GetWorkflowExecutionRetentionTtl()
+		config.HistoryArchivalState = task.Config.GetHistoryArchivalState()
+		config.HistoryArchivalUri = task.Config.GetHistoryArchivalUri()
+		config.VisibilityArchivalState = task.Config.GetVisibilityArchivalState()
+		config.VisibilityArchivalUri = task.Config.GetVisibilityArchivalUri()
+		config.CustomSearchAttributeAliases = task.Config.GetCustomSearchAttributeAliases()
+		request.Namespace.Config = config
+		request.Namespace.Config.BadBinaries = task.Config.GetBadBinaries()
 		request.Namespace.ReplicationConfig.Clusters = ConvertClusterReplicationConfigFromProto(task.ReplicationConfig.Clusters)
 		request.Namespace.ConfigVersion = task.GetConfigVersion()
 	}
@@ -639,7 +694,9 @@ func ConvertFailoverHistoryToPersistenceProto(failoverHistory []*replicationpb.F
 
 func (h *taskExecutorImpl) validateNamespaceStatus(input enumspb.NamespaceState) error {
 	switch input {
-	case enumspb.NAMESPACE_STATE_REGISTERED, enumspb.NAMESPACE_STATE_DEPRECATED:
+	case enumspb.NAMESPACE_STATE_REGISTERED,
+		enumspb.NAMESPACE_STATE_DEPRECATED,
+		enumspb.NAMESPACE_STATE_SOFT_DELETED:
 		return nil
 	default:
 		return ErrInvalidNamespaceState

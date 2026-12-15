@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strings"
 
-	"go.temporal.io/server/tools/common/github"
 	"go.temporal.io/server/tools/common/slack"
+	"go.temporal.io/testx/github"
 )
 
 // buildSuccessMessage creates success notification with report summary

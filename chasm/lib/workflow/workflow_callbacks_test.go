@@ -5,9 +5,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/namespace"
 	test "go.temporal.io/server/common/testing"
@@ -21,6 +23,237 @@ func newTestCHASMContext(t *testing.T) *chasm.MockMutableContext {
 		},
 	}
 	return ctx
+}
+
+func addTestUpdateCompletionCallbacks(
+	wf *Workflow,
+	ctx chasm.MutableContext,
+	updateID string,
+	requestID string,
+	completionCallbacks []*commonpb.Callback,
+) error {
+	return wf.AddUpdateCompletionCallbacks(
+		ctx,
+		timestamppb.Now(),
+		UpdateCallbackAttachmentRequest{
+			UpdateID:  updateID,
+			RequestID: requestID,
+			Callbacks: completionCallbacks,
+			EventReference: &CallbackAttachmentEventReference{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+				EventID:   1,
+			},
+		},
+	)
+}
+
+func TestAddUpdateCompletionCallbacks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("AttachesAndStoresReference", func(t *testing.T) {
+		ctx := newTestCHASMContext(t)
+		wf := newTestWorkflow()
+		expectedReference := CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+			EventID:   11,
+		}
+
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:       "update-id",
+				RequestID:      "request-id",
+				Callbacks:      nexusCallbacks("http://callback"),
+				EventReference: &expectedReference,
+			},
+		))
+
+		reference, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
+		require.True(t, ok)
+		require.Equal(t, expectedReference, reference)
+		require.Len(t, wf.Updates["update-id"].Get(ctx).Callbacks, 1)
+	})
+
+	t.Run("ReattachingRequestPreservesOriginalReference", func(t *testing.T) {
+		ctx := newTestCHASMContext(t)
+		wf := newTestWorkflow()
+		completionCallbacks := nexusCallbacks("http://callback")
+		originalReference := CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+			EventID:   11,
+		}
+
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:       "update-id",
+				RequestID:      "request-id",
+				Callbacks:      completionCallbacks,
+				EventReference: &originalReference,
+			},
+		))
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:  "update-id",
+				RequestID: "request-id",
+				Callbacks: completionCallbacks,
+				EventReference: &CallbackAttachmentEventReference{
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+					EventID:   12,
+				},
+			},
+		))
+
+		reference, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
+		require.True(t, ok)
+		require.Equal(t, originalReference, reference)
+		require.Len(t, wf.Updates["update-id"].Get(ctx).Callbacks, 1)
+	})
+
+	t.Run("ReusedRequestIDAttachesToDifferentUpdate", func(t *testing.T) {
+		ctx := newTestCHASMContext(t)
+		wf := newTestWorkflow()
+		currentReference := CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+			EventID:   12,
+		}
+		otherReference := CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+			EventID:   11,
+		}
+
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:       "other-update",
+				RequestID:      "request-id",
+				Callbacks:      nexusCallbacks("http://callback"),
+				EventReference: &otherReference,
+			},
+		))
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:       "update-id",
+				RequestID:      "request-id",
+				Callbacks:      nexusCallbacks("http://callback"),
+				EventReference: &currentReference,
+			},
+		))
+
+		reference, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
+		require.True(t, ok)
+		require.Equal(t, currentReference, reference)
+		require.Len(t, wf.Updates["update-id"].Get(ctx).Callbacks, 1)
+	})
+
+	t.Run("DoesNotInventReferenceForPreviouslyAttachedCallbacks", func(t *testing.T) {
+		ctx := newTestCHASMContext(t)
+		wf := newTestWorkflow()
+		completionCallbacks := nexusCallbacks("http://callback")
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx, timestamppb.Now(), UpdateCallbackAttachmentRequest{
+				UpdateID: "update-id", RequestID: "request-id", Callbacks: completionCallbacks,
+			},
+		))
+
+		require.NoError(t, wf.AddUpdateCompletionCallbacks(
+			ctx,
+			timestamppb.Now(),
+			UpdateCallbackAttachmentRequest{
+				UpdateID:  "update-id",
+				RequestID: "request-id",
+				Callbacks: completionCallbacks,
+				EventReference: &CallbackAttachmentEventReference{
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+					EventID:   12,
+				},
+			},
+		))
+
+		_, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
+		require.False(t, ok)
+		require.True(t, wf.HasUpdateCallbackAttachmentForRequestID(ctx, "update-id", "request-id"))
+		require.Len(t, wf.Updates["update-id"].Get(ctx).Callbacks, 1)
+	})
+}
+
+func TestSetCallbackAttachmentEventReferenceEventID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("UpdatesOnlyTargetedBufferedReference", func(t *testing.T) {
+		ctx := newTestCHASMContext(t)
+		wf := newTestWorkflow()
+		bufferedReference := CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+			EventID:   common.BufferedEventID,
+		}
+		wf.Updates = make(chasm.Map[string, *WorkflowUpdate], 2)
+		for _, updateID := range []string{"update-1", "update-2"} {
+			update := NewWorkflowUpdate(ctx, updateID, wf.MSPointer)
+			update.setCallbackAttachmentEventReference("request-id", bufferedReference)
+			wf.Updates[updateID] = chasm.NewComponentField(ctx, update)
+		}
+
+		wf.SetCallbackAttachmentEventReferenceEventID(ctx, "update-1", "request-id", CallbackAttachmentEventReference{
+			EventType: bufferedReference.EventType,
+			EventID:   11,
+		})
+
+		reference, ok := wf.CallbackAttachmentEventReference(ctx, "update-1", "request-id")
+		require.True(t, ok)
+		require.Equal(t, int64(11), reference.EventID)
+		reference, ok = wf.CallbackAttachmentEventReference(ctx, "update-2", "request-id")
+		require.True(t, ok)
+		require.Equal(t, common.BufferedEventID, reference.EventID)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		reference CallbackAttachmentEventReference
+	}{
+		{
+			name: "LeavesDurableReferenceUnchanged",
+			reference: CallbackAttachmentEventReference{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+				EventID:   11,
+			},
+		},
+		{
+			name: "LeavesBufferedReferenceForDifferentEventTypeUnchanged",
+			reference: CallbackAttachmentEventReference{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+				EventID:   common.BufferedEventID,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := newTestCHASMContext(t)
+			wf := newTestWorkflow()
+			update := NewWorkflowUpdate(ctx, "update-id", wf.MSPointer)
+			update.setCallbackAttachmentEventReference("request-id", tc.reference)
+			wf.Updates = chasm.Map[string, *WorkflowUpdate]{
+				"update-id": chasm.NewComponentField(ctx, update),
+			}
+
+			wf.SetCallbackAttachmentEventReferenceEventID(ctx, "update-id", "request-id", CallbackAttachmentEventReference{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+				EventID:   12,
+			})
+
+			reference, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
+			require.True(t, ok)
+			require.Equal(t, tc.reference, reference)
+		})
+	}
 }
 
 func newTestWorkflow() *Workflow {
@@ -104,8 +337,8 @@ func TestAddCompletionCallbacks(t *testing.T) {
 		wf := newTestWorkflow()
 
 		require.NoError(t, wf.AddCompletionCallbacks(ctx, timestamppb.Now(), "req-1", nexusCallbacks("http://cb-1")))
-		require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), "u1", "req-2", nexusCallbacks("http://cb-2")))
-		require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), "u2", "req-3", nexusCallbacks("http://cb-3", "http://cb-4")))
+		require.NoError(t, addTestUpdateCompletionCallbacks(wf, ctx, "u1", "req-2", nexusCallbacks("http://cb-2")))
+		require.NoError(t, addTestUpdateCompletionCallbacks(wf, ctx, "u2", "req-3", nexusCallbacks("http://cb-3", "http://cb-4")))
 
 		require.Len(t, wf.Callbacks, 1)
 		require.Len(t, wf.Updates["u1"].Get(ctx).Callbacks, 1)
@@ -156,8 +389,8 @@ func TestValidateCallbackAddition(t *testing.T) {
 	t.Run("CountsUpdateCallbacksAgainstTheExecutionLimit", func(t *testing.T) {
 		ctx := newTestCHASMContext(t)
 		wf := newTestWorkflow()
-		require.NoError(t, wf.AddUpdateCompletionCallbacks(
-			ctx, timestamppb.Now(), "u1", "req-1", nexusCallbacks("http://cb-1", "http://cb-2"),
+		require.NoError(t, addTestUpdateCompletionCallbacks(
+			wf, ctx, "u1", "req-1", nexusCallbacks("http://cb-1", "http://cb-2"),
 		))
 
 		err := wf.ValidateCallbackAddition(
@@ -199,7 +432,7 @@ func TestValidateCallbackAddition(t *testing.T) {
 		wfCBs := nexusCallbacks("http://cb-1", "http://cb-2")
 		updateCBs := nexusCallbacks("http://cb-3", "http://cb-4")
 		require.NoError(t, wf.AddCompletionCallbacks(ctx, timestamppb.Now(), "req-1", wfCBs))
-		require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), "u1", "req-2", updateCBs))
+		require.NoError(t, addTestUpdateCompletionCallbacks(wf, ctx, "u1", "req-2", updateCBs))
 
 		// A retried request whose callbacks are already attached is a no-op when attached, so it
 		// is not counted a second time, even though the execution and the update are at their limit.
@@ -311,7 +544,7 @@ func TestValidateCallbackAddition_InFlight(t *testing.T) {
 	t.Run("DoesNotRecountAnInFlightRequestAlreadyPersisted", func(t *testing.T) {
 		ctx := newTestCHASMContext(t)
 		wf := newTestWorkflow()
-		require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), "u1", "req-1", inFlightU1.Callbacks))
+		require.NoError(t, addTestUpdateCompletionCallbacks(wf, ctx, "u1", "req-1", inFlightU1.Callbacks))
 
 		// The Update was admitted from an UpdateAdmitted event, which persisted its callbacks, and a
 		// retry of that request was then buffered.

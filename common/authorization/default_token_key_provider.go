@@ -34,6 +34,11 @@ type defaultTokenKeyProvider struct {
 
 var _ TokenKeyProvider = (*defaultTokenKeyProvider)(nil)
 
+// jwksHTTPClient bounds each JWKS fetch at 30s, covering the connection, any redirects and
+// reading the response body, so an unresponsive endpoint cannot block startup or a key refresh.
+// It is a var so tests can shorten the timeout.
+var jwksHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *defaultTokenKeyProvider {
 	provider := defaultTokenKeyProvider{config: cfg.JWTKeyProvider, logger: logger}
 	provider.initialize()
@@ -185,7 +190,7 @@ func (a *defaultTokenKeyProvider) openURI(uri string) (io.ReadCloser, error) {
 		}
 		return os.Open(u.Path)
 	}
-	resp, err := http.Get(uri)
+	resp, err := jwksHTTPClient.Get(uri)
 	if err != nil {
 		return nil, err
 	}

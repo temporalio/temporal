@@ -26,6 +26,7 @@ type (
 		PersistenceQPSBurstRatio             dynamicconfig.FloatPropertyFn
 		RPS                                  dynamicconfig.IntPropertyFn
 		NamespaceRPS                         dynamicconfig.IntPropertyFnWithNamespaceFilter
+		MaxLoadedSingleSessionQueuesGlobal   dynamicconfig.IntPropertyFn
 		OperatorRPSRatio                     dynamicconfig.FloatPropertyFn
 		PollWaitForNamespaceRateLimitToken   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		AlignMembershipChange                dynamicconfig.DurationPropertyFn
@@ -36,6 +37,7 @@ type (
 		EnableDeploymentVersions             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		UseRevisionNumberForWorkerVersioning dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		EnableTaskQueueUserDataRevisionMerge dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		TaskQueueUserDataReplicationEvents   dynamicconfig.BoolPropertyFn
 		MaxTaskQueuesInDeployment            dynamicconfig.IntPropertyFnWithNamespaceFilter
 		MaxVersionsInTaskQueue               dynamicconfig.IntPropertyFnWithNamespaceFilter
 		MaxIDLengthLimit                     dynamicconfig.IntPropertyFn
@@ -69,6 +71,7 @@ type (
 		ForwarderMaxOutstandingPolls             dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		ForwarderMaxOutstandingTasks             dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		ForwarderMaxRatePerSecond                dynamicconfig.FloatPropertyFnWithTaskQueueFilter
+		SessionWorkerQueueDrainMaxRatePerSecond  dynamicconfig.FloatPropertyFnWithTaskQueueFilter
 		ForwarderMaxChildrenPerNode              dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		VersionCompatibleSetLimitPerQueue        dynamicconfig.IntPropertyFnWithNamespaceFilter
 		VersionBuildIdLimitPerQueue              dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -104,6 +107,10 @@ type (
 		FairnessKeyRateLimitCacheSize dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		MaxFairnessKeyWeightOverrides dynamicconfig.IntPropertyFnWithTaskQueueFilter
 
+		EnableTaskQueueConcurrencyLimits    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		EnableTaskQueueConcurrencyLimitsSub dynamicconfig.TypedSubscribableWithNamespaceFilter[bool]
+		MaxTaskQueueConcurrencyLimit        dynamicconfig.IntPropertyFnWithNamespaceFilter
+
 		// Time to hold a poll request before returning an empty response if there are no tasks
 		LongPollExpirationInterval   dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		BacklogTaskForwardTimeout    dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -132,9 +139,10 @@ type (
 		VisibilityDisableOrderByClause          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		VisibilityEnableManualPagination        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
-		ListNexusEndpointsLongPollTimeout dynamicconfig.DurationPropertyFn
-		NexusEndpointsRefreshInterval     dynamicconfig.DurationPropertyFn
-		MinDispatchTaskTimeout            dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		ListNexusEndpointsLongPollTimeout  dynamicconfig.DurationPropertyFn
+		NexusEndpointsRefreshInterval      dynamicconfig.DurationPropertyFn
+		MinDispatchTaskTimeout             dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		LatencySensitiveMinDispatchTimeout dynamicconfig.DurationPropertyFnWithNamespaceFilter
 
 		PollerScalingBacklogAgeScaleUp      dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		PollerScalingWaitTime               dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -188,6 +196,9 @@ type (
 		TaskDeleteInterval             func() time.Duration
 		PriorityLevels                 priorityKey
 		DefaultPriorityKey             priorityKey
+
+		// Max rate at which a dead multi-session worker's queue asks History to unbind its backlog tasks' workflows
+		SessionWorkerQueueDrainMaxRatePerSecond func() float64
 
 		GetUserDataLongPollTimeout dynamicconfig.DurationPropertyFn
 		GetUserDataMinWaitTime     time.Duration
@@ -258,6 +269,7 @@ const (
 	loadCauseOtherRead  // any other read-only rpc
 	loadCauseOtherWrite // any other mutating rpc
 	loadCauseForce      // root partition loaded, force load to ensure matching with back logged partitions
+	loadCauseSessionWorkerQueueDrain
 )
 
 const (
@@ -271,6 +283,7 @@ const (
 	unloadCauseConfigChange
 	unloadCauseOtherError
 	unloadCauseNamespaceStateChange
+	unloadCauseSessionWorkerQueueDrained
 )
 
 // NewConfig returns new service config with default values
@@ -290,10 +303,12 @@ func NewConfig(
 		EnableDeploymentVersions:                 dynamicconfig.EnableDeploymentVersions.Get(dc),
 		UseRevisionNumberForWorkerVersioning:     dynamicconfig.UseRevisionNumberForWorkerVersioning.Get(dc),
 		EnableTaskQueueUserDataRevisionMerge:     dynamicconfig.MatchingEnableTaskQueueUserDataRevisionMerge.Get(dc),
+		TaskQueueUserDataReplicationEvents:       dynamicconfig.TaskQueueUserDataReplicationEvents.Get(dc),
 		MaxTaskQueuesInDeployment:                dynamicconfig.MatchingMaxTaskQueuesInDeployment.Get(dc),
 		MaxVersionsInTaskQueue:                   dynamicconfig.MatchingMaxVersionsInTaskQueue.Get(dc),
 		RPS:                                      dynamicconfig.MatchingRPS.Get(dc),
 		NamespaceRPS:                             dynamicconfig.MatchingNamespaceRPS.Get(dc),
+		MaxLoadedSingleSessionQueuesGlobal:       dynamicconfig.MatchingMaxLoadedSingleSessionQueuesGlobal.Get(dc),
 		OperatorRPSRatio:                         dynamicconfig.OperatorRPSRatio.Get(dc),
 		PollWaitForNamespaceRateLimitToken:       dynamicconfig.PollWaitForNamespaceRateLimitToken.Get(dc),
 		RangeSize:                                100000,
@@ -333,6 +348,7 @@ func NewConfig(
 		ForwarderMaxOutstandingPolls:             dynamicconfig.MatchingForwarderMaxOutstandingPolls.Get(dc),
 		ForwarderMaxOutstandingTasks:             dynamicconfig.MatchingForwarderMaxOutstandingTasks.Get(dc),
 		ForwarderMaxRatePerSecond:                dynamicconfig.MatchingForwarderMaxRatePerSecond.Get(dc),
+		SessionWorkerQueueDrainMaxRatePerSecond:  dynamicconfig.MatchingSessionWorkerQueueDrainMaxRatePerSecond.Get(dc),
 		ForwarderMaxChildrenPerNode:              dynamicconfig.MatchingForwarderMaxChildrenPerNode.Get(dc),
 		AlignMembershipChange:                    dynamicconfig.MatchingAlignMembershipChange.Get(dc),
 		GradualMembershipChange:                  dynamicconfig.MatchingGradualMembershipChange.Get(dc),
@@ -367,6 +383,9 @@ func NewConfig(
 		PriorityLevels:                           dynamicconfig.MatchingPriorityLevels.Get(dc),
 		FairnessKeyRateLimitCacheSize:            dynamicconfig.MatchingFairnessKeyRateLimitCacheSize.Get(dc),
 		MaxFairnessKeyWeightOverrides:            dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
+		EnableTaskQueueConcurrencyLimits:         dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Get(dc),
+		EnableTaskQueueConcurrencyLimitsSub:      dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Subscribe(dc),
+		MaxTaskQueueConcurrencyLimit:             dynamicconfig.MatchingMaxTaskQueueConcurrencyLimit.Get(dc),
 		MaxIDLengthLimit:                         dynamicconfig.MaxIDLengthLimit.Get(dc),
 
 		AdminNamespaceToPartitionDispatchRate:          dynamicconfig.AdminMatchingNamespaceToPartitionDispatchRate.Get(dc),
@@ -382,9 +401,10 @@ func NewConfig(
 		VisibilityDisableOrderByClause:          dynamicconfig.VisibilityDisableOrderByClause.Get(dc),
 		VisibilityEnableManualPagination:        dynamicconfig.VisibilityEnableManualPagination.Get(dc),
 
-		ListNexusEndpointsLongPollTimeout: dynamicconfig.MatchingListNexusEndpointsLongPollTimeout.Get(dc),
-		NexusEndpointsRefreshInterval:     dynamicconfig.MatchingNexusEndpointsRefreshInterval.Get(dc),
-		MinDispatchTaskTimeout:            nexusoperations.MinDispatchTaskTimeout.Get(dc),
+		ListNexusEndpointsLongPollTimeout:  dynamicconfig.MatchingListNexusEndpointsLongPollTimeout.Get(dc),
+		NexusEndpointsRefreshInterval:      dynamicconfig.MatchingNexusEndpointsRefreshInterval.Get(dc),
+		MinDispatchTaskTimeout:             nexusoperations.MinDispatchTaskTimeout.Get(dc),
+		LatencySensitiveMinDispatchTimeout: dynamicconfig.MatchingLatencySensitiveMinDispatchTimeout.Get(dc),
 
 		PollerScalingBacklogAgeScaleUp:      dynamicconfig.MatchingPollerScalingBacklogAgeScaleUp.Get(dc),
 		PollerScalingWaitTime:               dynamicconfig.MatchingPollerScalingWaitTime.Get(dc),
@@ -477,6 +497,9 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		},
 		TaskDeleteInterval: func() time.Duration {
 			return config.TaskDeleteInterval(ns.String(), taskQueueName, taskType)
+		},
+		SessionWorkerQueueDrainMaxRatePerSecond: func() float64 {
+			return config.SessionWorkerQueueDrainMaxRatePerSecond(ns.String(), taskQueueName, taskType)
 		},
 		PriorityLevels:             priorityLevels,
 		DefaultPriorityKey:         defaultPriorityKey,

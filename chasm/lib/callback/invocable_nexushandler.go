@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/chasm"
 	callbackspb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	commonlinks "go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -23,8 +24,13 @@ import (
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payload"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// maxNexusHandlerDispatchRequestBytes is the largest message size we will try to send to the
+// Matching service. (Matches the default of the server's gRPC recieve limit.)
+const maxNexusHandlerDispatchRequestBytes = 4 * 1024 * 1024
 
 // invocableNexusHandler is an invocable that delivers a completion to a Temporal worker by dispatching a Nexus
 // StartOperation task to the worker's task queue via MatchingService.DispatchNexusTask.
@@ -144,6 +150,15 @@ func (n invocableNexusHandler) buildDispatchRequest(
 			},
 		},
 	}
+
+	// Check the size here rather than letting matching reject the request, so the callback fails permanently
+	// with a message the user can act on instead of retrying forever (and tripping the task queue's circuit
+	// breaker) on an opaque error without any context.
+	if size := proto.Size(req); size > maxNexusHandlerDispatchRequestBytes {
+		return nil, fmt.Errorf(
+			"callback request is too large to deliver: %d bytes exceeds the limit of %d bytes",
+			size, maxNexusHandlerDispatchRequestBytes)
+	}
 	return req, nil
 }
 
@@ -230,7 +245,7 @@ func (n invocableNexusHandler) dispatch(
 	if dispatchResult.Outcome.Succeeded() {
 		outcome = string(outcomeSuccess)
 	}
-	return n.classifyDispatchResult(logger, dispatchResult), outcomeTag(outcome)
+	return n.classifyDispatchResult(logger, dispatchResult, ns.Name().String(), h.linkValidator), outcomeTag(outcome)
 }
 
 // classifyDispatchResult inspects the response from the Nexus handler to determine how to handle
@@ -238,13 +253,20 @@ func (n invocableNexusHandler) dispatch(
 func (n invocableNexusHandler) classifyDispatchResult(
 	logger log.Logger,
 	result commonnexus.DispatchResult,
+	namespaceName string,
+	linkValidator commonlinks.Validator,
 ) invocationResult {
 	if result.Outcome.Succeeded() {
 		// Both flavors of success count as delivered. An async start means the worker accepted the
 		// completion and started an operation to process it; either way the callback is done, it does
 		// not wait for that operation to finish.
+		//
+		// The worker's links are sanitized here, where they enter the system, rather than when they are
+		// recorded on the callback.
 		return invocationResultOK{
-			links: commonnexus.ConvertLinksFromProto(result.Links),
+			links: commonnexus.ConvertAndSanitizeHandlerLinks(
+				commonnexus.ConvertLinksFromProto(result.Links), namespaceName, linkValidator, logger,
+			),
 		}
 	}
 

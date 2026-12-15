@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
@@ -30,6 +31,46 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestTimeSkippingInfoUtilTimeConversions(t *testing.T) {
+	t.Parallel()
+
+	timestamp := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name     string
+		util     *TimeSkippingInfoUtil
+		input    time.Time
+		physical time.Time
+		logical  time.Time
+	}{
+		{name: "nil util", input: timestamp, physical: timestamp, logical: timestamp},
+		{name: "nil info", util: NewTimeSkippingInfoUtil(nil), input: timestamp, physical: timestamp, logical: timestamp},
+		{name: "unset duration", util: NewTimeSkippingInfoUtil(&persistencespb.TimeSkippingInfo{}), input: timestamp, physical: timestamp, logical: timestamp},
+		{
+			name: "accumulated offset applies when skipping is disabled",
+			util: NewTimeSkippingInfoUtil(&persistencespb.TimeSkippingInfo{
+				Config:                     &commonpb.TimeSkippingConfig{Enabled: false},
+				InitialSkippedDuration:     durationpb.New(30 * time.Minute),
+				AccumulatedSkippedDuration: durationpb.New(time.Hour),
+			}),
+			input:    timestamp,
+			physical: timestamp.Add(-time.Hour),
+			logical:  timestamp.Add(time.Hour),
+		},
+		{
+			name: "zero time remains unset",
+			util: NewTimeSkippingInfoUtil(&persistencespb.TimeSkippingInfo{
+				AccumulatedSkippedDuration: durationpb.New(time.Hour),
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.physical, tc.util.ToPhysicalTimeWithCurrentTimeSkippingOffset(tc.input))
+			require.Equal(t, tc.logical, tc.util.ToLogicalTimeWithCurrentTimeSkippingOffset(tc.input))
+		})
+	}
+}
 
 func (s *mutableStateSuite) TestIsTimeSkippingFeatureEnabled() {
 	cases := []struct {
@@ -520,6 +561,15 @@ func (s *mutableStateSuite) TestIsWorkflowSkippableWithCHASM() {
 		1: chasm.NewComponentField(chasmCtx, chasmnexus.NewOperation(&nexusoperationpb.OperationState{})),
 	}
 	s.False(s.mutableState.isWorkflowSkippable(), "a pending CHASM Nexus operation blocks time skipping")
+
+	wf.Operations[1].Get(chasmCtx).Status = nexusoperationpb.OPERATION_STATUS_BACKING_OFF
+	s.True(s.mutableState.isWorkflowSkippable(), "a CHASM Nexus operation waiting to retry permits time skipping")
+
+	wf.Operations[1].Get(chasmCtx).Cancellation = chasm.NewComponentField(
+		chasmCtx,
+		&chasmnexus.Cancellation{CancellationState: &nexusoperationpb.CancellationState{}},
+	)
+	s.False(s.mutableState.isWorkflowSkippable(), "a requested cancellation blocks time skipping")
 }
 
 func (s *mutableStateSuite) TestIsWorkflowSkippableWithCHASMReadError() {
@@ -1070,7 +1120,7 @@ func (s *mutableStateSuite) TestApplyFastForward() {
 
 		timers := s.mutableState.PopTasks()[tasks.CategoryTimer]
 		s.Require().Len(timers, 1, "an enabled config with a pending target schedules a fast-forward timer")
-		s.WithinDuration(s.mutableState.ToRealTimeWithCurrentOffset(fastForward.GetTargetTime().AsTime()), timers[0].GetVisibilityTime(), 0)
+		s.WithinDuration(s.mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(fastForward.GetTargetTime().AsTime()), timers[0].GetVisibilityTime(), 0)
 	})
 
 	s.Run("FuturePropagatedTarget_SchedulesTimer", func() {
@@ -1095,7 +1145,7 @@ func (s *mutableStateSuite) TestApplyFastForward() {
 		timers := s.mutableState.PopTasks()[tasks.CategoryTimer]
 		s.Require().Len(timers, 1, "a future target schedules a fast-forward timer")
 		// AddTasks converts the virtual target to real wall-clock (minus accumulated skip).
-		s.Equal(s.mutableState.ToRealTimeWithCurrentOffset(propagatedTarget), timers[0].GetVisibilityTime())
+		s.Equal(s.mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(propagatedTarget), timers[0].GetVisibilityTime())
 	})
 
 	s.Run("FuturePropagatedTargetDisabledConfig_NoTimer", func() {
@@ -1258,6 +1308,94 @@ func (s *mutableStateSuite) TestTrackFutureOrReportDueTaskForWorkflow() {
 			s.Equal(tc.hasDueTask,
 				s.mutableState.trackFutureOrReportDueTaskForWorkflow(transition, tc.candidate, "user timer"))
 			s.Equal(tc.expectedTarget, transition.GetTargetTime())
+		})
+	}
+}
+
+type timeSkippingTestLibrary struct {
+	chasm.Library
+	timerHandler      chasm.PureTaskHandler[*chasmworkflow.Workflow, *commonpb.Payload]
+	sideEffectHandler chasm.SideEffectTaskHandler[*chasmworkflow.Workflow, *commonpb.Header]
+}
+
+func (l *timeSkippingTestLibrary) Tasks() []*chasm.RegistrableTask {
+	registrations := []*chasm.RegistrableTask{chasm.NewRegistrablePureTask("timer", l.timerHandler)}
+	if l.sideEffectHandler != nil {
+		registrations = append(registrations, chasm.NewRegistrableSideEffectTask("sideEffect", l.sideEffectHandler))
+	}
+	return registrations
+}
+
+func (s *mutableStateSuite) TestFindNextSkipTargetWithChasmTimers() {
+	baseTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name             string
+		chasmTimers      []time.Duration
+		workflowTimer    time.Duration
+		fastForward      *time.Time
+		expectedTarget   time.Time
+		expectedDisabled bool
+	}{
+		{name: "NoChasmTimers", workflowTimer: 2 * time.Hour, expectedTarget: baseTime.Add(2 * time.Hour)},
+		{name: "EarlierChasmTimer", chasmTimers: []time.Duration{time.Hour, 3 * time.Hour}, workflowTimer: 2 * time.Hour, expectedTarget: baseTime.Add(time.Hour)},
+		{name: "EarlierWorkflowTimer", chasmTimers: []time.Duration{3 * time.Hour}, workflowTimer: 2 * time.Hour, expectedTarget: baseTime.Add(2 * time.Hour)},
+		{name: "OnlyChasmTimer", chasmTimers: []time.Duration{time.Hour}, expectedTarget: baseTime.Add(time.Hour)},
+		{name: "DueChasmTimerBlocksSkipping", chasmTimers: []time.Duration{0}, workflowTimer: 2 * time.Hour},
+		{name: "OverdueChasmTimerBlocksSkipping", chasmTimers: []time.Duration{-time.Minute}, workflowTimer: 2 * time.Hour},
+		{name: "FastForwardCapsChasmTimer", chasmTimers: []time.Duration{time.Hour}, fastForward: new(baseTime.Add(30 * time.Minute)), expectedTarget: baseTime.Add(30 * time.Minute), expectedDisabled: true},
+		{name: "ReachedFastForwardDisablesSkipping", fastForward: &baseTime, expectedDisabled: true},
+	} {
+		s.Run(tc.name, func() {
+			s.mutableState.timeSource = clock.NewEventTimeSource().Update(baseTime)
+			s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+				Config: &commonpb.TimeSkippingConfig{Enabled: true},
+			}
+			if tc.fastForward != nil {
+				s.mutableState.executionInfo.TimeSkippingInfo.FastForwardInfo = &persistencespb.FastForwardInfo{
+					TargetTime: timestamppb.New(*tc.fastForward),
+				}
+			}
+			if tc.workflowTimer != 0 {
+				timerID := testvars.New(s).TimerID()
+				s.mutableState.pendingTimerInfoIDs[timerID] = &persistencespb.TimerInfo{
+					TimerId: timerID, ExpiryTime: timestamppb.New(baseTime.Add(tc.workflowTimer)),
+				}
+			}
+			registry := chasm.NewRegistry(s.logger)
+			s.NoError(registry.Register(&timeSkippingTestLibrary{
+				Library: chasmworkflow.NewLibrary(chasmworkflow.NewRegistry()),
+			}))
+			timerTypeID, ok := registry.TaskIDFor(&commonpb.Payload{})
+			s.True(ok)
+			var pureTasks []*persistencespb.ChasmComponentAttributes_Task
+			for _, offset := range tc.chasmTimers {
+				pureTasks = append(pureTasks, &persistencespb.ChasmComponentAttributes_Task{
+					TypeId: timerTypeID, ScheduledTime: timestamppb.New(baseTime.Add(offset)),
+				})
+			}
+			tree, err := chasm.NewTreeFromDB(map[string]*persistencespb.ChasmNode{
+				"": {Metadata: &persistencespb.ChasmNodeMetadata{
+					Attributes: &persistencespb.ChasmNodeMetadata_ComponentAttributes{
+						ComponentAttributes: &persistencespb.ChasmComponentAttributes{
+							TypeId: chasm.WorkflowArchetypeID, PureTasks: pureTasks,
+						},
+					},
+				}},
+			}, registry, s.mutableState, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+			s.NoError(err)
+			s.mutableState.chasmTree = tree
+			s.True(s.mutableState.ChasmEnabled())
+
+			transition := s.mutableState.findNextSkipTarget()
+			if tc.expectedTarget.IsZero() && !tc.expectedDisabled {
+				s.Nil(transition)
+				return
+			}
+			s.Require().NotNil(transition)
+			expected := chasm.NewTimeSkippingTransition(baseTime)
+			expected.TrackEarliestFutureTime(tc.expectedTarget)
+			expected.DisabledAfterFastForward = tc.expectedDisabled
+			s.Equal(expected, transition)
 		})
 	}
 }
@@ -1611,6 +1749,83 @@ func (s *mutableStateSuite) TestFindNextSkipTarget() {
 		s.True(tr.GetTargetTime().IsZero())
 		s.True(tr.DisabledAfterFastForward)
 	})
+}
+
+// advancingTimeSkippingClock models physical time passing after target selection.
+type advancingTimeSkippingClock struct {
+	clock.TimeSource
+	base  time.Time
+	calls int
+}
+
+func (c *advancingTimeSkippingClock) Now() time.Time {
+	c.calls++
+	if c.calls == 1 {
+		return c.base
+	}
+	return c.base.Add(3 * time.Nanosecond)
+}
+
+func (s *mutableStateSuite) TestTimeSkippingClockAdvancesBeforeEventCreation() {
+	for _, tc := range []struct {
+		name             string
+		targetDelay      time.Duration
+		expectedIncrease time.Duration
+	}{
+		{name: "TargetBecomesPast", targetDelay: time.Nanosecond},
+		{name: "TargetBecomesCurrent", targetDelay: 3 * time.Nanosecond},
+		{name: "TargetRemainsFuture", targetDelay: 5 * time.Nanosecond, expectedIncrease: 2 * time.Nanosecond},
+	} {
+		s.Run(tc.name, func() {
+			base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+			initialOffset := 10 * time.Nanosecond
+			source := &advancingTimeSkippingClock{
+				TimeSource: clock.NewEventTimeSource().Update(base),
+				base:       base,
+			}
+			s.mockConfig.WorkflowTimeSkippingEnabled = func(string) bool { return true }
+			s.mockConfig.TimeSkippingMaxAccumulatedDuration = func() time.Duration { return time.Hour }
+			s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+				Config:                     &commonpb.TimeSkippingConfig{Enabled: true, MaxSessionSkipCount: 100},
+				AccumulatedSkippedDuration: durationpb.New(initialOffset),
+			}
+			s.mutableState.timeSource = source
+			s.mutableState.wrapTimeSourceWithTimeSkipping()
+			timerID := testvars.New(s).TimerID()
+			s.mutableState.pendingTimerInfoIDs = map[string]*persistencespb.TimerInfo{
+				timerID: {TimerId: timerID, ExpiryTime: timestamppb.New(base.Add(initialOffset + tc.targetDelay))},
+			}
+			s.mutableState.executionInfo.LastCompletedWorkflowTaskStartedEventId = 1
+			s.mutableState.executionInfo.WorkflowRunExpirationTime = nil
+			s.mutableState.executionInfo.WorkflowExecutionExpirationTime = nil
+
+			needRegen := s.mutableState.closeTransactionHandleWorkflowTimeSkipping(
+				s.T().Context(), historyi.TransactionPolicyActive,
+			)
+
+			s.Require().Equal(initialOffset+tc.expectedIncrease, s.mutableState.accumulatedSkippedDuration())
+			s.Require().Equal(tc.expectedIncrease > 0, needRegen)
+			s.Require().Equal(int32(1), s.mutableState.executionInfo.TimeSkippingInfo.SessionSkipCount)
+		})
+	}
+}
+
+// Existing history keeps its original interpretation when replayed.
+func (s *mutableStateSuite) TestTimeSkippingReplaysExistingNegativeDelta() {
+	base := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+		Config:                     &commonpb.TimeSkippingConfig{Enabled: true, MaxSessionSkipCount: 100},
+		AccumulatedSkippedDuration: durationpb.New(10 * time.Nanosecond),
+	}
+	// Construct the historical event directly, bypassing new-event normalization.
+	event := s.mutableState.hBuilder.AddWorkflowExecutionTimeSkippingTransitionedEvent(base, false)
+	event.EventTime = timestamppb.New(base.Add(2 * time.Nanosecond))
+	event.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().TargetTime = timestamppb.New(base)
+
+	err := s.mutableState.ApplyWorkflowExecutionTimeSkippingTransitionedEvent(s.T().Context(), event)
+
+	s.Require().NoError(err)
+	s.Require().Equal(8*time.Nanosecond, s.mutableState.accumulatedSkippedDuration())
 }
 
 func (s *mutableStateSuite) TestCloseTransactionHandleWorkflowTimeSkipping() {

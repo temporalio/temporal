@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -297,8 +298,8 @@ func remoteClusterEventValues(
 	require.Len(t, records, 1)
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, records[0].EventName())
 	attrs := make(map[string]string)
-	records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value.AsString()
+	records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value.AsString()
 		return true
 	})
 	var details map[string]any

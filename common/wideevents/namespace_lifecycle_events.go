@@ -82,6 +82,59 @@ func EmitNamespaceMigrationWorkflowLifecycle(
 	})
 }
 
+// PhaseNamespaceEagerRefresh reports one attempt by a history replication task to refresh a
+// namespace from the task's source cluster.
+const PhaseNamespaceEagerRefresh = "namespace_eager_refresh"
+
+// Outcomes of a namespace eager refresh.
+const (
+	NamespaceEagerRefreshRefreshed   = "refreshed"
+	NamespaceEagerRefreshFetchFailed = "fetch_failed"
+	NamespaceEagerRefreshNotGlobal   = "not_global"
+	NamespaceEagerRefreshNotMember   = "not_member"
+	NamespaceEagerRefreshApplyFailed = "apply_failed"
+	NamespaceEagerRefreshFailed      = "failed"
+)
+
+// NamespaceEagerRefreshInput describes one namespace eager refresh attempt. Namespace and the
+// source versions are empty when the source cluster could not be read.
+type NamespaceEagerRefreshInput struct {
+	Namespace             string
+	NamespaceID           string
+	SourceCluster         string
+	CurrentCluster        string
+	Operation             string
+	Outcome               string
+	SourceFailoverVersion int64
+	SourceConfigVersion   int64
+	Duration              time.Duration
+	Err                   error
+}
+
+// EmitNamespaceEagerRefresh emits a namespace eager refresh event.
+func EmitNamespaceEagerRefresh(logger otellog.Logger, in NamespaceEagerRefreshInput) {
+	details := map[string]any{
+		"source_cluster":          in.SourceCluster,
+		"current_cluster":         in.CurrentCluster,
+		"outcome":                 in.Outcome,
+		"source_failover_version": in.SourceFailoverVersion,
+		"source_config_version":   in.SourceConfigVersion,
+		"duration_ms":             in.Duration.Milliseconds(),
+	}
+	if in.Operation != "" {
+		details["operation"] = in.Operation
+	}
+	if in.Err != nil {
+		details["error"] = in.Err.Error()
+	}
+	Emit(logger, NamespaceLifecyclePayload{
+		Phase:       PhaseNamespaceEagerRefresh,
+		Namespace:   in.Namespace,
+		NamespaceID: in.NamespaceID,
+		Details:     details,
+	})
+}
+
 // Why a shard took or advanced its watermark.
 const (
 	// WatermarkAdded: the namespace entered handover.
@@ -311,6 +364,19 @@ type NamespaceRegisteredInput struct {
 	NamespaceID string
 	Fields      NamespaceStateFields
 	Requested   NamespaceStateFields
+	Replication *NamespaceReplicationRoute
+}
+
+// NamespaceReplicationRoute records how the source replicates one namespace write. It is set only on
+// writes that replicate.
+type NamespaceReplicationRoute struct {
+	// Transport is the path selected to replicate the write: legacy, shadow, or chasm. The event
+	// confirms the local write; replication events report submission and delivery.
+	Transport string `json:"transport"`
+	// PeerCells and RemovedPeers are the cells a chasm write is delivered to and the ones it removes,
+	// as the source's replication resolver decided them.
+	PeerCells    []string `json:"peer_cells,omitempty"`
+	RemovedPeers []string `json:"removed_peers,omitempty"`
 }
 
 // NamespaceUpdatedInput is the input to EmitNamespaceUpdated. IsFailover marks an active-cluster
@@ -343,43 +409,52 @@ type NamespaceUpdatedInput struct {
 	Before                    NamespaceStateFields
 	After                     NamespaceStateFields
 	Requested                 NamespaceStateFields
+	Replication               *NamespaceReplicationRoute
 }
 
 // EmitNamespaceRegistered emits a namespace_registered event for a newly persisted namespace.
 func EmitNamespaceRegistered(logger otellog.Logger, in NamespaceRegisteredInput) {
+	details := map[string]any{
+		"requested": in.Requested,
+		"after":     in.Fields,
+	}
+	if in.Replication != nil {
+		details["replication"] = in.Replication
+	}
 	Emit(logger, NamespaceLifecyclePayload{
 		Phase:       PhaseNamespaceRegistered,
 		Namespace:   in.Namespace,
 		NamespaceID: in.NamespaceID,
-		Details: map[string]any{
-			"requested": in.Requested,
-			"after":     in.Fields,
-		},
+		Details:     details,
 	})
 }
 
 // EmitNamespaceUpdated emits a namespace_updated event for a persisted namespace mutation.
 func EmitNamespaceUpdated(logger otellog.Logger, in NamespaceUpdatedInput) {
+	details := map[string]any{
+		"is_failover":                  in.IsFailover,
+		"is_promotion":                 in.IsPromotion,
+		"promote_namespace_requested":  in.PromoteNamespaceRequested,
+		"delete_bad_binary":            in.DeleteBadBinary,
+		"workflow_rule_created":        in.WorkflowRuleCreated,
+		"workflow_rule_created_detail": in.WorkflowRuleCreatedDetail,
+		"workflow_rule_deleted":        in.WorkflowRuleDeleted,
+		"workflow_rule_deleted_detail": in.WorkflowRuleDeletedDetail,
+		"workflow_rule_force_scan":     in.WorkflowRuleForceScan,
+		"workflow_rule_request_id":     in.WorkflowRuleRequestID,
+		"requested_fields":             in.RequestedFields,
+		"requested":                    in.Requested,
+		"before":                       in.Before,
+		"after":                        in.After,
+	}
+	if in.Replication != nil {
+		details["replication"] = in.Replication
+	}
 	Emit(logger, NamespaceLifecyclePayload{
 		Phase:       PhaseNamespaceUpdated,
 		Namespace:   in.Namespace,
 		NamespaceID: in.NamespaceID,
-		Details: map[string]any{
-			"is_failover":                  in.IsFailover,
-			"is_promotion":                 in.IsPromotion,
-			"promote_namespace_requested":  in.PromoteNamespaceRequested,
-			"delete_bad_binary":            in.DeleteBadBinary,
-			"workflow_rule_created":        in.WorkflowRuleCreated,
-			"workflow_rule_created_detail": in.WorkflowRuleCreatedDetail,
-			"workflow_rule_deleted":        in.WorkflowRuleDeleted,
-			"workflow_rule_deleted_detail": in.WorkflowRuleDeletedDetail,
-			"workflow_rule_force_scan":     in.WorkflowRuleForceScan,
-			"workflow_rule_request_id":     in.WorkflowRuleRequestID,
-			"requested_fields":             in.RequestedFields,
-			"requested":                    in.Requested,
-			"before":                       in.Before,
-			"after":                        in.After,
-		},
+		Details:     details,
 	})
 }
 

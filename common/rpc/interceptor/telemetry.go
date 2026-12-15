@@ -205,16 +205,37 @@ func AddTelemetryContext(ctx context.Context, metricsHandler metrics.Handler) co
 }
 
 func (ti *TelemetryInterceptor) RecordLatencyMetrics(ctx context.Context, startTime time.Time, metricsHandler metrics.Handler) {
-	userLatencyDuration := time.Duration(0)
-	if val, ok := metrics.ContextCounterGet(ctx, metrics.HistoryWorkflowExecutionCacheLatency.Name()); ok {
-		userLatencyDuration = time.Duration(val)
-		metrics.ServiceLatencyUserLatency.With(metricsHandler).Record(userLatencyDuration)
+	latency := time.Since(startTime)
+	noUser, user, ok := noUserLatency(ctx, latency)
+	if ok {
+		metrics.ServiceLatencyUserLatency.With(metricsHandler).Record(user)
 	}
 
-	latency := time.Since(startTime)
 	metrics.ServiceLatency.With(metricsHandler).Record(latency)
-	noUserLatency := max(0, latency-userLatencyDuration)
-	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUserLatency)
+	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUser)
+}
+
+// noUserLatency subtracts workflow lock/cache acquisition time accumulated in ctx from latency.
+//
+// The "user" naming is confusing, think of it as "latency excluding workflow lock contention".
+// Lock waits are mostly driven by the user's workload, so removing them leaves a better signal of
+// the server's own performance. Contention is common for workflows that receive many concurrent
+// requests, such as signals (SignalWorkflowExecution, SignalWithStartWorkflowExecution), updates,
+// or starts and completions from many parallel activities.
+//
+// Returns:
+//   - noUser: latency minus time spent waiting on workflow locks (never below 0)
+//   - user: time spent waiting on workflow locks
+//   - ok: whether the request acquired the workflow lock
+func noUserLatency(ctx context.Context, latency time.Duration) (noUser time.Duration, user time.Duration, ok bool) {
+	userNanos, ok := metrics.ContextCounterGet(ctx, metrics.HistoryWorkflowExecutionCacheLatency.Name())
+	if !ok {
+		return latency, 0, false
+	}
+
+	user = time.Duration(userNanos)
+
+	return max(0, latency-user), user, true
 }
 
 func (ti *TelemetryInterceptor) StreamIntercept(
@@ -384,7 +405,8 @@ func CreateUnaryMetricsHandlerLogTags(
 func (ti *TelemetryInterceptor) unaryMetricsHandlerLogTags(req any,
 	fullMethod string,
 	methodName string,
-	nsName namespace.Name) (metrics.Handler, []tag.Tag) {
+	nsName namespace.Name,
+) (metrics.Handler, []tag.Tag) {
 	return CreateUnaryMetricsHandlerLogTags(ti.metricsHandler, req, fullMethod, methodName, nsName)
 }
 

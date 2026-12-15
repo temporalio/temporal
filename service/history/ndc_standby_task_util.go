@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/server/service/history/workflow"
 )
 
 type (
@@ -195,10 +196,11 @@ type (
 	}
 
 	activityTaskPostActionInfo struct {
-		taskQueue                          string
+		taskQueue                          *taskqueuepb.TaskQueue
 		activityTaskScheduleToStartTimeout time.Duration
 		versionDirective                   *taskqueuespb.TaskVersionDirective
 		priority                           *commonpb.Priority
+		sessionState                       *persistencespb.SessionState
 	}
 
 	verifyCompletionRecordedPostActionInfo struct {
@@ -214,6 +216,7 @@ type (
 		taskqueue                          *taskqueuepb.TaskQueue
 		versionDirective                   *taskqueuespb.TaskVersionDirective
 		priority                           *commonpb.Priority
+		sessionState                       *persistencespb.SessionState
 	}
 )
 
@@ -229,30 +232,16 @@ func newActivityTaskPostActionInfo(
 	mutableState historyi.MutableState,
 	activityInfo *persistencespb.ActivityInfo,
 ) (*activityTaskPostActionInfo, error) {
-	directive := MakeDirectiveForActivityTask(mutableState, activityInfo)
-	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, activityInfo.Priority)
-
-	return &activityTaskPostActionInfo{
-		activityTaskScheduleToStartTimeout: activityInfo.ScheduleToStartTimeout.AsDuration(),
-		versionDirective:                   directive,
-		priority:                           priority,
-	}, nil
-}
-
-func newActivityRetryTimePostActionInfo(
-	mutableState historyi.MutableState,
-	taskQueue string,
-	activityScheduleToStartTimeout time.Duration,
-	activityInfo *persistencespb.ActivityInfo,
-) (*activityTaskPostActionInfo, error) {
+	taskQueue := workflow.ActivityTaskQueue(mutableState, activityInfo)
 	directive := MakeDirectiveForActivityTask(mutableState, activityInfo)
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, activityInfo.Priority)
 
 	return &activityTaskPostActionInfo{
 		taskQueue:                          taskQueue,
-		activityTaskScheduleToStartTimeout: activityScheduleToStartTimeout,
+		activityTaskScheduleToStartTimeout: activityInfo.ScheduleToStartTimeout.AsDuration(),
 		versionDirective:                   directive,
 		priority:                           priority,
+		sessionState:                       common.CloneProto(mutableState.GetExecutionInfo().GetSessionState()),
 	}, nil
 }
 
@@ -269,6 +258,7 @@ func newWorkflowTaskPostActionInfo(
 		taskqueue:                          taskqueue,
 		versionDirective:                   directive,
 		priority:                           priority,
+		sessionState:                       common.CloneProto(mutableState.GetExecutionInfo().GetSessionState()),
 	}, nil
 }
 

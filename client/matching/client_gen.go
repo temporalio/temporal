@@ -58,6 +58,7 @@ func (c *clientImpl) doAddActivityTask(
 			Stamp:                  request.Stamp,
 			Priority:               request.Priority,
 			ComponentRef:           request.ComponentRef,
+			SessionDirective:       request.SessionDirective,
 		}
 
 		targetPartition, estimatedTasksAllPartitions := c.loadBalancer.PickWritePartition(p.TaskQueue(), pc)
@@ -114,6 +115,7 @@ func (c *clientImpl) doAddWorkflowTask(
 			ForwardInfo:            request.ForwardInfo,
 			Priority:               request.Priority,
 			Stamp:                  request.Stamp,
+			SessionDirective:       request.SessionDirective,
 		}
 
 		targetPartition, estimatedTasksAllPartitions := c.loadBalancer.PickWritePartition(p.TaskQueue(), pc)
@@ -434,6 +436,23 @@ func (c *clientImpl) doDispatchNexusTask(
 	return client.DispatchNexusTask(ctx, request, opts...)
 }
 
+func (c *clientImpl) DrainSessionWorkerQueue(
+	ctx context.Context,
+	request *matchingservice.DrainSessionWorkerQueueRequest,
+	opts ...grpc.CallOption,
+) (*matchingservice.DrainSessionWorkerQueueResponse, error) {
+
+	p := tqid.PartitionFromPartitionProto(request.GetTaskQueuePartition(), request.GetNamespaceId())
+
+	client, err := c.getClientForTaskQueuePartition(p)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return client.DrainSessionWorkerQueue(ctx, request, opts...)
+}
+
 func (c *clientImpl) ForceLoadTaskQueuePartition(
 	ctx context.Context,
 	request *matchingservice.ForceLoadTaskQueuePartitionRequest,
@@ -716,6 +735,8 @@ func (c *clientImpl) doPollActivityTaskQueue(
 				TaskQueueMetadata:         request.PollRequest.TaskQueueMetadata,
 				WorkerVersionCapabilities: request.PollRequest.WorkerVersionCapabilities,
 				DeploymentOptions:         request.PollRequest.DeploymentOptions,
+				PollerPoolInfo:            request.PollRequest.PollerPoolInfo,
+				SessionOptions:            request.PollRequest.SessionOptions,
 			},
 			ForwardedSource: request.ForwardedSource,
 			Conditions:      request.Conditions,
@@ -778,6 +799,7 @@ func (c *clientImpl) doPollNexusTaskQueue(
 				WorkerVersionCapabilities: request.Request.WorkerVersionCapabilities,
 				DeploymentOptions:         request.Request.DeploymentOptions,
 				WorkerHeartbeat:           request.Request.WorkerHeartbeat,
+				PollerPoolInfo:            request.Request.PollerPoolInfo,
 			},
 			ForwardedSource: request.ForwardedSource,
 			Conditions:      request.Conditions,
@@ -838,9 +860,12 @@ func (c *clientImpl) doPollWorkflowTaskQueue(
 				Identity:                  request.PollRequest.Identity,
 				WorkerInstanceKey:         request.PollRequest.WorkerInstanceKey,
 				WorkerControlTaskQueue:    request.PollRequest.WorkerControlTaskQueue,
+				Capabilities:              request.PollRequest.Capabilities,
 				BinaryChecksum:            request.PollRequest.BinaryChecksum,
 				WorkerVersionCapabilities: request.PollRequest.WorkerVersionCapabilities,
 				DeploymentOptions:         request.PollRequest.DeploymentOptions,
+				PollerPoolInfo:            request.PollRequest.PollerPoolInfo,
+				SessionOptions:            request.PollRequest.SessionOptions,
 			},
 			ForwardedSource: request.ForwardedSource,
 			Conditions:      request.Conditions,
@@ -898,6 +923,7 @@ func (c *clientImpl) doQueryWorkflow(
 			VersionDirective: request.VersionDirective,
 			ForwardInfo:      request.ForwardInfo,
 			Priority:         request.Priority,
+			SessionDirective: request.SessionDirective,
 		}
 
 		targetPartition, estimatedTasksAllPartitions := c.loadBalancer.PickWritePartition(p.TaskQueue(), pc)
