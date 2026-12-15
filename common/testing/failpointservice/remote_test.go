@@ -43,7 +43,7 @@ func TestRemoteRegistration(t *testing.T) {
 
 			_, err := client.List(ctx)
 			require.Equal(t, codes.PermissionDenied, status.Code(err))
-			key := grpcfaults.Call.Before()
+			key := grpcfaults.UnaryCall.Before()
 			require.NoError(t, client.ApplyRules(ctx, failpointclient.RuleSet{
 				Rules: []failpoint.RuleSpec{
 					{
@@ -150,12 +150,12 @@ func TestRemoteRegistrationsAndRules(t *testing.T) {
 	require.True(t, testSwitch.Trip(registry))
 	require.NoError(t, client.EnableSwitch(ctx, testSwitch.Name()))
 	require.NoError(t, client.ApplyRules(ctx, failpointclient.RuleSet{Rules: []failpoint.RuleSpec{
-		{Key: grpcfaults.Call.Before().Name(), ActivationProbability: new(1.0), FireProbability: new(1.0), Errors: map[string]*float64{"remote.error": new(1.0)}},
+		{Key: grpcfaults.UnaryCall.Before().Name(), ActivationProbability: new(1.0), FireProbability: new(1.0), Errors: map[string]*float64{"remote.error": new(1.0)}},
 	}}))
 	require.NoError(t, testFault.Fail(ctx, registry, localScope...))
 	require.True(t, testSwitch.Trip(registry))
 	require.NoError(t, client.ApplyRules(ctx, failpointclient.RuleSet{}))
-	require.NoError(t, grpcfaults.Call.Before().Fail(ctx, registry))
+	require.NoError(t, grpcfaults.UnaryCall.Before().Fail(ctx, registry))
 	require.True(t, testSwitch.Trip(registry))
 	require.NoError(t, client.Disable(ctx, testSwitch.Name()))
 	require.False(t, testSwitch.Trip(registry))
@@ -193,14 +193,15 @@ func TestRemoteHoldsAndPanic(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(client.WaitForBlock(ctx, key)))
 
 	fired := make(chan struct{}, 1)
-	defer registry.OnEvent(func(_ context.Context, event failpoint.Event) {
-		if fire, ok := event.(failpoint.Fire); ok && fire.Name == key && fire.Action == failpoint.ActionPause {
+	removeHandler := registry.OnEvent(func(_ context.Context, event failpoint.Event) {
+		if fire, ok := event.(failpoint.Fire); ok && fire.KeyName == key && fire.Action == failpoint.ActionPause {
 			select {
 			case fired <- struct{}{}:
 			default:
 			}
 		}
-	})()
+	})
+	defer removeHandler()
 	require.NoError(t, client.Pause(ctx, key, time.Hour))
 	go func() { execution <- testFault.Fail(ctx, registry) }()
 	await.Rcv(t, fired)

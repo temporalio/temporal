@@ -9,7 +9,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/persistence/faultinjection"
+	_ "go.temporal.io/server/common/persistence/faultinjection" // register the persistence rule errors
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
@@ -115,7 +115,8 @@ func (s *requestStream) RecvMsg(message any) error {
 }
 
 func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
-	injectedErr := faultinjection.ErrRuleUnavailable
+	injectedErr, err := failpoint.ResolveError("persistence.Unavailable")
+	s.NoError(err)
 	key := grpcfaults.UnaryCall.Before()
 	registry := failpoint.NewRegistry()
 	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{

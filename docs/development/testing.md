@@ -211,12 +211,7 @@ Use `testcore.OnEndpoint` to select a full gRPC method or an HTTP method and esc
 Set a process's rules with the `testing.failpointRules` dynamic config setting. Rules are read
 at startup and reloaded when the dynamic config client sends a change notification. With a client
 that cannot notify, changes take effect at the next restart. Invalid updates preserve the previous
-rules.
-
-### RPC fault injection
-
-The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
-outbound HTTP calls.
+rules. Remote `ApplyRules` returns `FailedPrecondition` while dynamic config owns a nonempty set.
 
 #### Control a deployed test server
 
@@ -236,12 +231,20 @@ authorizer, and the default authorizer allows all calls. Anyone who can call the
 hold, or panic the whole process. Enable it only on test clusters, and keep the listeners off any
 untrusted network.
 
-Each listener releases only the registrations it installed, even though the instances in a process share
-one registry. Inject, await, and remove a failpoint through the same listener.
+Listeners in the same process share remote registrations. You can inject, await, and remove a
+failpoint through any of those listeners. The process accepts up to 256 remote registrations
+and 1,024 bytes of dimension names and values per scope. One-shot registrations are removed
+after the action finishes, including any time it spends holding the call. The List RPC pages
+through declared keys, and the Go client's `List` method reads all pages.
 
 Worker has a gRPC listener for health checks and reflection. A standalone Worker process has no failpoint control
 endpoint. When Worker shares a process with one of the listed services, use that service's endpoint
 to control the shared registry.
+
+### RPC fault injection
+
+The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
+outbound HTTP calls.
 
 #### gRPC fault injection
 
@@ -263,7 +266,8 @@ when a failpoint can match several request types. These keys apply to unary RPCs
 keys use the outgoing message's scope. The before-receive key has only the method scope, and
 the after-receive key runs only after a successful receive and uses the received message's scope.
 Each message checks whether the registry is configured when the send or receive starts. Rules
-and registrations added after a stream opens can affect subsequent messages.
+and registrations added after a stream opens can affect subsequent messages. A panic injected
+by a stream key returns gRPC `Internal`.
 
 #### HTTP fault injection
 
@@ -282,11 +286,11 @@ env.InjectFailpoint(
     httpfaults.Call.After(),
     testcore.OnEndpoint("POST /callback"),
 ).CallWith(func(_ context.Context, result httpfaults.Result) error {
-    if result.Response != nil {
-        httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
-    }
+    httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
     return nil
-})
+}, failpoint.Once, failpoint.When(func(result httpfaults.Result) bool {
+    return result.Response != nil
+}))
 ```
 
 ### Persistence fault injection
@@ -294,7 +298,9 @@ env.InjectFailpoint(
 Use `env.InjectFailpoint` to inject a fault into persistence calls scoped to the test's namespace.
 `faultinjection.FailpointWrapper(store, method)` selects the persistence method. Use its `Before()`
 key to return an error without running the method, or its `After()` key to replace the method's
-result with an error after it runs.
+result with an error after it runs. A persistence failpoint and the `faultInjection` config (or
+`-enableFaultInjection`) are exclusive: a call panics if both apply to a method. Use
+`testcore.WithFailpoint` to run a test without the random faults.
 
 ```go
 env := testcore.NewEnv(t)

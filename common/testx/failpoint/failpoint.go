@@ -79,14 +79,11 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 	if f.config.released != nil {
 		close(f.config.released)
 	}
-	if f.config.gate != nil {
-		f.config.gate.close()
-	}
 	f.config = config
 	f.revision++
 }
 
-// Disable turns the failpoint off. Executions that it holds with Block, Gate, or Pause are released, as by
+// Disable turns the failpoint off. Executions that it holds with Block or Pause are released, as by
 // any reconfiguration. It keeps TotalFires and the recorded misses.
 func (f *Failpoint[T]) Disable() {
 	f.configure(actionConfig[T]{})
@@ -127,21 +124,9 @@ func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T, opts ...Op
 // It returns a function that waits for an execution to reach this block. The function returns nil
 // on arrival, ErrNotBlocking if the block is released first, and ctx.Err() if ctx ends.
 func (f *Failpoint[T]) Block(opts ...Option) (waitBlocked func(context.Context) error) {
-	config := actionConfig[T]{
-		action:   ActionBlock,
-		released: make(chan struct{}),
-		arrived:  make(chan struct{}),
-	}
+	config := actionConfig[T]{action: ActionBlock, released: make(chan struct{}), arrived: make(chan struct{})}
 	f.configure(config, opts...)
 	return config.waitBlocked
-}
-
-// Gate holds executions until they are released, the failpoint is disabled or reconfigured,
-// or their context ends.
-func (f *Failpoint[T]) Gate() *Gate {
-	gate := &Gate{}
-	f.configure(actionConfig[T]{action: ActionBlock, gate: gate})
-	return gate
 }
 
 // Pause delays each execution for duration. The pause can end early just like a block.
@@ -154,63 +139,21 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 	f.configure(actionConfig[T]{action: ActionPanic, panicValue: value}, opts...)
 }
 
-func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *gateWaiter) {
-	f.mu.Lock()
-	for f.config.action != ActionNone && len(f.config.predicates) != 0 {
-		options, revision := f.config.actionOptions, f.revision
-		f.mu.Unlock()
-		matches := options.matches(arg)
-		f.mu.Lock()
-		if revision != f.revision {
-			continue
-		}
-		if !matches {
-			f.mu.Unlock()
-			return actionConfig[T]{}, nil
-		}
-		break
-	}
-
-	config := f.config
-	if config.action == ActionNone {
-		f.mu.Unlock()
-		return config, nil
-	}
-	f.totalFires.Add(1)
-	var waiter *gateWaiter
-	if config.gate != nil {
-		waiter = config.gate.arrive(ctx)
-	} else if config.action == ActionBlock && !config.hasArrived() {
-		close(config.arrived)
-	}
-	if f.config.remaining > 0 {
-		f.config.remaining--
-		if f.config.remaining == 0 {
-			// Preserve the release channel so Disable or reconfiguration can still end an in-flight hold.
-			f.config = actionConfig[T]{
-				spent:    true,
-				released: config.released,
-			}
-		}
-	}
-	f.mu.Unlock()
-	return config, waiter
-}
-
 // execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
-// A spent action tells the caller to look for another registration.
+// A spent action, or an execution that a When predicate rejected, tells the caller to look for
+// another registration.
 func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
-	config, waiter := f.begin(ctx, arg)
+	config := f.begin(arg)
 	if config.action == ActionNone {
-		return value, !config.spent, nil
+		return value, !config.spent && !config.rejected, nil
 	}
 	applies = true
 
 	list := handlers.snapshot()
 	fire := Fire{
-		Name:   f.key.name,
-		Action: config.action,
-		Delay:  max(config.duration, 0),
+		KeyName: f.key.name,
+		Action:  config.action,
+		Delay:   max(config.duration, 0),
 	}
 	report := func() { list.sendFire(ctx, fire) }
 
@@ -229,7 +172,8 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	case ActionReturn:
 		return config.value, applies, nil
 	case ActionBlock, ActionPause:
-		return value, applies, config.hold(ctx, waiter)
+		_, err = config.holdUntilReleased(ctx)
+		return value, applies, err
 	case ActionPanic:
 		//nolint:forbidigo // The failpoint is configured to inject this panic.
 		panic(config.panicValue)
@@ -238,18 +182,64 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	}
 }
 
+func (f *Failpoint[T]) begin(arg any) actionConfig[T] {
+	for {
+		options, revision := f.predicates()
+		matches := options.matches(arg)
+		if config, done := f.claim(revision, len(options.predicates) != 0, matches); done {
+			return config
+		}
+	}
+}
+
+// predicates returns the predicates of the configured action and the revision of the configuration.
+func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.config.action == ActionNone {
+		return actionOptions{}, f.revision
+	}
+	return f.config.actionOptions, f.revision
+}
+
+// claim returns the configuration for an execution and claims one of its fires. It reports false if the
+// configuration changed while the predicates ran, so that the caller evaluates them again.
+func (f *Failpoint[T]) claim(revision uint64, hasPredicates, matches bool) (actionConfig[T], bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hasPredicates {
+		if revision != f.revision {
+			return actionConfig[T]{}, false
+		}
+		if !matches {
+			return actionConfig[T]{rejected: true}, true
+		}
+	}
+	config := f.config
+	if config.action == ActionNone {
+		return config, true
+	}
+	f.totalFires.Add(1)
+	if config.action == ActionBlock && !config.hasArrived() {
+		close(config.arrived)
+	}
+	if f.config.remaining > 0 {
+		f.config.remaining--
+		if f.config.remaining == 0 {
+			// Preserve the release channel so Disable or reconfiguration can still end an in-flight hold.
+			f.config = actionConfig[T]{
+				spent:    true,
+				released: config.released,
+			}
+		}
+	}
+	return config, true
+
+}
+
 // errorOf returns v as an error, or nil if it is not one.
 func errorOf(v any) error {
 	err, _ := v.(error) //nolint:revive // a value that is not an error records no error
-	return err
-}
-
-// hold is what an execution does while a block, a gate or a pause holds it.
-func (c actionConfig[T]) hold(ctx context.Context, waiter *gateWaiter) error {
-	if waiter != nil {
-		return c.gate.wait(waiter)
-	}
-	_, err := c.holdUntilReleased(ctx)
 	return err
 }
 
@@ -264,7 +254,7 @@ func (f *Failpoint[T]) TotalFires() int64 {
 	return f.totalFires.Load()
 }
 
-// FaultFailpoint injects an error or holds an execution at a fault key.
+// FaultFailpoint injects an error or a panic, or holds an execution at a fault key.
 type FaultFailpoint = Failpoint[error]
 
 // SwitchFailpoint switches an alternate branch on at a named key in code under test. A new failpoint
