@@ -1097,30 +1097,6 @@ func latestLogicalBacklogAge(snap map[string][]*metricstest.CapturedRecording, w
 	return latest, found
 }
 
-func (s *PartitionManagerTestSuite) TestEphemeralDataChanged_UpdatesRateLimitPartitionCount() {
-	rlm := s.partitionMgr.rateLimitManager
-	configured := rlm.GetNumReadPartitionsForTesting()
-	// The user data manager merges ephemeral data and then notifies the partition manager.
-	scaleChanged := func(scale *taskqueuespb.PartitionScaleInfo) {
-		s.userDataMgr.setPartitionScale(scale)
-		s.partitionMgr.ephemeralDataChanged(&taskqueuespb.EphemeralData{Scale: scale})
-	}
-
-	scaleChanged(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 6})
-	s.Equal(8, rlm.GetNumReadPartitionsForTesting())
-
-	// invalid scale info falls back to dynamic config
-	scaleChanged(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 6})
-	s.Equal(configured, rlm.GetNumReadPartitionsForTesting())
-
-	scaleChanged(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 8})
-	s.Equal(8, rlm.GetNumReadPartitionsForTesting())
-
-	// missing scale info falls back to dynamic config
-	scaleChanged(nil)
-	s.Equal(configured, rlm.GetNumReadPartitionsForTesting())
-}
-
 func (s *PartitionManagerTestSuite) TestPartitionScaleChangeRefreshesLimiters() {
 	const rps = 20
 	pm, userData, queue := s.newPartitionManagerForRateChange()

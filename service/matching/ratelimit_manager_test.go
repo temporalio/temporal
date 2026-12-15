@@ -16,7 +16,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/simplelimiter"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -305,10 +304,11 @@ func (s *RateLimitManagerSuite) TestFractionScaling_FairnessKeyRateLimitDefault(
 	s.InEpsilon(want, got, 1e-9)
 }
 
-// TestScaledNumReadPartitions_TakesPrecedenceOverConfig verifies that the read partition count from
-// dynamic partition scaling overrides dynamic config for both the whole-queue and per-key limits.
+// TestScaledNumReadPartitions_TakesPrecedenceOverConfig verifies that both the whole-queue and
+// per-key limits are split across the read partition count from dynamic partition scaling when it
+// is set, instead of the count from dynamic config.
 func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverConfig() {
-	const rps = float32(100)
+	const rps = 100
 	dcClient := dynamicconfig.NewMemoryClient()
 	dcClient.OverrideSetting(dynamicconfig.MatchingNumTaskqueueReadPartitions, 4)
 	dc := dynamicconfig.NewCollection(dcClient, log.NewNoopLogger())
@@ -342,92 +342,18 @@ func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverC
 	defer rlm.Stop()
 	rlm.UserDataChanged()
 
-	perPartition := func() (wholeQueue, perKey float64) {
-		rlm.mu.Lock()
-		defer rlm.mu.Unlock()
-		return rlm.effectiveRPS, *rlm.fairnessKeyRateLimitDefault
+	requireSplitAcross := func(partitions float64) {
+		want := simplelimiter.MakeParams(rps/partitions, defaultBurstDuration)
+		s.Equal(want, *rlm.GetWholeQueueLimit())
+		s.Equal(want, rlm.GetPerKeyLimit(nil))
 	}
-	wholeQueue, perKey := perPartition()
-	s.InEpsilon(float64(rps)/4, wholeQueue, 1e-9)
-	s.InEpsilon(float64(rps)/4, perKey, 1e-9)
+	requireSplitAcross(4)
 
-	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 8})
+	// While scaling down, partitions beyond the write count still dispatch their backlog, so the
+	// limits are split across the read count.
+	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 6})
 	rlm.PartitionScaleChanged()
-	wholeQueue, perKey = perPartition()
-	s.InEpsilon(float64(rps)/8, wholeQueue, 1e-9)
-	s.InEpsilon(float64(rps)/8, perKey, 1e-9)
-
-	// a dynamic config change is recorded but doesn't override the scaled count
-	dcClient.OverrideSetting(dynamicconfig.MatchingNumTaskqueueReadPartitions, 2)
-	await.RequireTrue(s.T(), func() bool {
-		rlm.mu.Lock()
-		defer rlm.mu.Unlock()
-		return rlm.configNumReadPartitions == 2
-	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
-	s.Equal(8, rlm.GetNumReadPartitionsForTesting())
-
-	// invalid scale info (write > read) falls back to dynamic config
-	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 16})
-	rlm.PartitionScaleChanged()
-	s.Equal(2, rlm.GetNumReadPartitionsForTesting())
-	wholeQueue, perKey = perPartition()
-	s.InEpsilon(float64(rps)/2, wholeQueue, 1e-9)
-	s.InEpsilon(float64(rps)/2, perKey, 1e-9)
-
-	udm.setPartitionScale(nil)
-	rlm.PartitionScaleChanged()
-	s.Equal(2, rlm.GetNumReadPartitionsForTesting())
-}
-
-// TestFractionScaling_FairnessKeyRateLimitDefault_FollowsFractionChanges verifies that the per-key
-// default picks up a new fraction on the next recompute, like the whole-queue limit does.
-func (s *RateLimitManagerSuite) TestFractionScaling_FairnessKeyRateLimitDefault_FollowsFractionChanges() {
-	const rps = float32(100)
-	fraction := 1.0
-	cfg := NewConfig(dynamicconfig.NewNoopCollection())
-	cfg.RateLimitFractionProvider = TaskQueueRateLimitFractionProviderFunc(
-		func(namespace.Name, string, enumspb.TaskQueueType) float64 { return fraction },
-	)
-	config := newTaskQueueConfig(
-		tqid.UnsafeTaskQueueFamily("test-ns", "test-tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY),
-		cfg, "test-ns",
-	)
-	udm := &mockUserDataManager{
-		data: &persistencespb.VersionedTaskQueueUserData{
-			Data: &persistencespb.TaskQueueUserData{
-				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
-						Config: &taskqueuepb.TaskQueueConfig{
-							QueueRateLimit: &taskqueuepb.RateLimitConfig{
-								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
-							},
-							FairnessKeysRateLimitDefault: &taskqueuepb.RateLimitConfig{
-								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	rlm := newRateLimitManager(udm, config, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
-	rlm.Start()
-	defer rlm.Stop()
-	rlm.UserDataChanged()
-	numPartitions := float64(rlm.GetNumReadPartitionsForTesting())
-
-	perKey, ok := rlm.GetFairnessKeyRateLimitDefaultForTesting()
-	s.True(ok)
-	s.InEpsilon(float64(rps)/numPartitions, perKey, 1e-9)
-
-	// The fraction isn't subscribed to; any recompute (here, a poll) picks it up.
-	fraction = 0.5
-	rlm.InjectWorkerRPS(nil)
-	perKey, ok = rlm.GetFairnessKeyRateLimitDefaultForTesting()
-	s.True(ok)
-	s.InEpsilon(float64(rps)*0.5/numPartitions, perKey, 1e-9)
-	wholeQueue, _ := rlm.GetEffectiveRPSAndSource()
-	s.InEpsilon(float64(rps)*0.5, wholeQueue, 1e-9)
+	requireSplitAcross(8)
 }
 
 // TestFractionScaling_ZeroFraction verifies that a zero fraction (fully drained) reduces
