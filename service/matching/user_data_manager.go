@@ -15,10 +15,11 @@ import (
 	"github.com/dgryski/go-farm"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/chasm/lib/tquserdata/gen/tquserdatapb/v1"
+	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock/hybrid_logical_clock"
@@ -33,6 +34,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -94,6 +96,14 @@ type (
 	UserDataOnChangeFunc    func(to *persistencespb.VersionedTaskQueueUserData)
 	EphemeralDataChangeFunc func(*taskqueuespb.EphemeralData)
 
+	// chasmUserData is an immutable snapshot of CHASM user data and polling state.
+	chasmUserData struct {
+		clock         *clockspb.HybridLogicalClock
+		perType       map[int32]*persistencespb.TaskQueueTypeUserData
+		version       int64
+		lastPollToken []byte
+	}
+
 	// userDataManager is responsible for fetching and keeping user data and ephemeral data
 	// up-to-date in-memory for a given TQ partition.
 	//
@@ -115,6 +125,7 @@ type (
 		onEphemeralDataChanged EphemeralDataChangeFunc // if set, call this in new goroutine when ephemeral data changes
 		partition              tqid.Partition
 		userData               *persistencespb.VersionedTaskQueueUserData
+		chasmUserData          *chasmUserData
 		userDataChanged        chan struct{}
 		userDataState          userDataState
 		// only set if this partition owns user data of its task queue
@@ -123,7 +134,7 @@ type (
 		namespaceRegistry namespace.Registry
 		logger            log.Logger
 		matchingClient    matchingservice.MatchingServiceClient
-		chasmClient       tquserdatapb.TaskQueueUserDataServiceClient
+		chasmClient       taskqueuepb.TaskQueueUserDataServiceClient
 		metricsHandler    metrics.Handler
 		goroGroup         goro.Group
 		// userDataReady is fulfilled once versioning data is fetched from the root partition. If this TQ is
@@ -150,6 +161,15 @@ var (
 	errUserDataVersionMismatch         = errors.New("user data version mismatch")
 )
 
+func newChasmUserData(response *taskqueuepb.GetTaskQueueUserDataResponse) *chasmUserData {
+	return &chasmUserData{
+		clock:         common.CloneProto(response.GetClock()),
+		perType:       common.CloneProtoMap(response.GetPerType()),
+		version:       response.GetVersion(),
+		lastPollToken: slices.Clone(response.GetLongPollToken()),
+	}
+}
+
 func newUserDataManager(
 	store persistence.TaskManager,
 	matchingClient matchingservice.MatchingServiceClient,
@@ -160,7 +180,7 @@ func newUserDataManager(
 	config *taskQueueConfig,
 	logger log.Logger,
 	registry namespace.Registry,
-	chasmClient tquserdatapb.TaskQueueUserDataServiceClient,
+	chasmClient taskqueuepb.TaskQueueUserDataServiceClient,
 	metricsHandler metrics.Handler,
 ) *userDataManagerImpl {
 	m := &userDataManagerImpl{
@@ -191,6 +211,9 @@ func (m *userDataManagerImpl) Start() {
 		m.goroGroup.Go(m.loadUserData)
 	} else {
 		m.goroGroup.Go(m.fetchUserData)
+	}
+	if m.chasmClient != nil && m.partition.TaskQueue().Name() != "" {
+		m.goroGroup.Go(m.pollUserDataFromChasm)
 	}
 }
 
@@ -268,6 +291,70 @@ func (m *userDataManagerImpl) loadUserData(ctx context.Context) error {
 			return err
 		}
 		util.InterruptibleSleep(ctx, backoff.Jitter(m.config.GetUserDataRefresh(), 0.2))
+	}
+
+	return ctx.Err()
+}
+
+func (m *userDataManagerImpl) pollUserDataFromChasm(ctx context.Context) error {
+	ctx = m.callerInfoContext(ctx)
+	m.lock.Lock()
+	var token []byte
+	if m.chasmUserData != nil {
+		token = slices.Clone(m.chasmUserData.lastPollToken)
+	}
+	m.lock.Unlock()
+	op := func(ctx context.Context) error {
+		if m.config.WriteUserDataToChasm == nil || !m.config.WriteUserDataToChasm() {
+			return nil
+		}
+		m.lock.Lock()
+		cachedUserData := m.chasmUserData
+		m.lock.Unlock()
+		callCtx, cancel := context.WithTimeout(ctx, m.config.GetUserDataLongPollTimeout())
+		defer cancel()
+		response, err := m.readUserDataFromChasm(callCtx, true, token)
+		if common.IsNotFoundError(err) {
+			m.lock.Lock()
+			if m.chasmUserData == cachedUserData {
+				m.chasmUserData = nil
+				token = nil
+			}
+			m.lock.Unlock()
+			return err
+		}
+		if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
+			// A recreated execution needs a fresh snapshot and token.
+			token = nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(response.GetLongPollToken()) == 0 {
+			return nil
+		}
+		m.lock.Lock()
+		// Retry with the same token if a write advanced the cache during this poll.
+		if m.chasmUserData == cachedUserData {
+			m.chasmUserData = newChasmUserData(response)
+			token = slices.Clone(m.chasmUserData.lastPollToken)
+		}
+		m.lock.Unlock()
+		return nil
+	}
+
+	for ctx.Err() == nil {
+		start := time.Now()
+		if err := backoff.ThrottleRetryContext(ctx, op, m.config.GetUserDataRetryPolicy, nil); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		// Bound requests when a server repeatedly returns an immediate empty response.
+		if err := util.InterruptibleSleep(ctx, max(0, m.config.GetUserDataMinWaitTime-time.Since(start))); err != nil {
+			return err
+		}
 	}
 
 	return ctx.Err()
@@ -575,8 +662,8 @@ func (m *userDataManagerImpl) updateUserData(
 		}
 	}
 
-	// Capture the CHASM version before the DB write so delayed writers cannot overwrite a newer mirror.
-	chasmRequest := m.prepareUserDataChasmWriteLocked(ctx, updatedUserData)
+	// Capture the cached CHASM version before the DB write to guard against delayed writes.
+	chasmRequest := m.prepareUserDataChasmWriteLocked(updatedUserData)
 	_, err = m.matchingClient.UpdateTaskQueueUserData(ctx, &matchingservice.UpdateTaskQueueUserDataRequest{
 		NamespaceId:     m.partition.NamespaceId(),
 		TaskQueue:       m.partition.TaskQueue().Name(),
@@ -605,16 +692,32 @@ func (m *userDataManagerImpl) seedUserDataToChasmLocked(
 		m.config.WriteUserDataToChasm == nil || !m.config.WriteUserDataToChasm() {
 		return
 	}
-	chasmUserData, err := m.readUserDataFromChasm(ctx)
+	chasmUserData, err := m.readUserDataFromChasm(ctx, false, nil)
 	if err != nil && !common.IsNotFoundError(err) {
 		return
 	}
 	reason := userDataChasmWriteReasonMissing
-	if err == nil {
+	var expectedVersion int64
+	if err == nil && chasmUserData != nil {
+		if chasmUserData.GetClock() == nil || len(chasmUserData.GetPerType()) == 0 {
+			m.logger.Warn("task queue user data in CHASM is missing clock or per-type data",
+				tag.ChasmTaskQueueUserDataClock(chasmUserData.GetClock()),
+				tag.DBTaskQueueUserDataClock(userData.GetData().GetClock()),
+				tag.ChasmTaskQueueUserDataVersion(chasmUserData.GetVersion()),
+				tag.DBTaskQueueUserDataVersion(userData.GetVersion()),
+				tag.DBTaskQueueUserData(userData.GetData()),
+				tag.ChasmTaskQueueUserData(chasmUserData),
+			)
+		}
+		expectedVersion = chasmUserData.GetVersion()
+		m.chasmUserData = newChasmUserData(chasmUserData)
 		dbClock, chasmClock := userData.GetData().GetClock(), chasmUserData.GetClock()
 		if dbClock != nil && (chasmClock == nil || hybrid_logical_clock.Greater(dbClock, chasmClock)) {
 			m.logger.Warn("task queue user data clock in db is newer than CHASM",
-				tag.UserDataVersion(userData.GetVersion()),
+				tag.ChasmTaskQueueUserDataClock(chasmUserData.GetClock()),
+				tag.DBTaskQueueUserDataClock(userData.GetData().GetClock()),
+				tag.ChasmTaskQueueUserDataVersion(chasmUserData.GetVersion()),
+				tag.DBTaskQueueUserDataVersion(userData.GetVersion()),
 				tag.DBTaskQueueUserData(userData.GetData()),
 				tag.ChasmTaskQueueUserData(chasmUserData),
 			)
@@ -623,8 +726,11 @@ func (m *userDataManagerImpl) seedUserDataToChasmLocked(
 			}
 		} else if len(chasmUserData.GetPerType()) > 0 {
 			if chasmClock != nil && (dbClock == nil || hybrid_logical_clock.Less(dbClock, chasmClock)) {
-				m.logger.Warn("task queue user data clock in db is older than CHASM",
-					tag.UserDataVersion(userData.GetVersion()),
+				m.logger.Warn("task queue user data clock in db is older than CHASM, skipping update",
+					tag.ChasmTaskQueueUserDataClock(chasmUserData.GetClock()),
+					tag.DBTaskQueueUserDataClock(userData.GetData().GetClock()),
+					tag.ChasmTaskQueueUserDataVersion(chasmUserData.GetVersion()),
+					tag.DBTaskQueueUserDataVersion(userData.GetVersion()),
 					tag.DBTaskQueueUserData(userData.GetData()),
 					tag.ChasmTaskQueueUserData(chasmUserData),
 				)
@@ -633,74 +739,96 @@ func (m *userDataManagerImpl) seedUserDataToChasmLocked(
 		}
 	}
 	data := common.CloneProto(userData.GetData())
-	m.upsertUserDataToChasmLocked(ctx, &tquserdatapb.UpsertTaskQueueUserDataRequest{
+	m.upsertUserDataToChasmLocked(ctx, &taskqueuepb.UpsertTaskQueueUserDataRequest{
 		NamespaceId:     m.partition.NamespaceId(),
 		TaskQueue:       m.partition.TaskQueue().Name(),
 		PerType:         data.GetPerType(),
 		Clock:           data.GetClock(),
-		ExpectedVersion: chasmUserData.GetVersion(),
+		ExpectedVersion: expectedVersion,
 	}, reason)
 }
 
-func (m *userDataManagerImpl) readUserDataFromChasm(ctx context.Context) (*tquserdatapb.GetTaskQueueUserDataResponse, error) {
-	response, err := m.chasmClient.GetTaskQueueUserData(ctx, &tquserdatapb.GetTaskQueueUserDataRequest{
-		NamespaceId: m.partition.NamespaceId(),
-		TaskQueue:   m.partition.TaskQueue().Name(),
+func (m *userDataManagerImpl) readUserDataFromChasm(ctx context.Context, waitNewData bool, token []byte) (*taskqueuepb.GetTaskQueueUserDataResponse, error) {
+	response, err := m.chasmClient.GetTaskQueueUserData(ctx, &taskqueuepb.GetTaskQueueUserDataRequest{
+		NamespaceId:   m.partition.NamespaceId(),
+		TaskQueue:     m.partition.TaskQueue().Name(),
+		WaitNewData:   waitNewData,
+		LongPollToken: token,
 	})
 	outcome := userDataChasmOutcomeSuccess
 	if common.IsNotFoundError(err) {
 		outcome = userDataChasmOutcomeNotFound
 	} else if err != nil {
 		outcome = userDataChasmOutcomeError
-		m.logger.Error("failed to read task queue user data from CHASM", tag.Error(err))
+		if !common.IsContextCanceledErr(err) && !common.IsContextDeadlineExceededErr(err) {
+			m.logger.Error("failed to read task queue user data from CHASM", tag.Error(err))
+		}
 	}
 	metrics.TaskQueueUserDataChasmReadOutcomes.With(m.metricsHandler).Record(1, metrics.OutcomeTag(outcome))
 	return response, err
 }
 
 func (m *userDataManagerImpl) prepareUserDataChasmWriteLocked(
-	ctx context.Context,
 	userData *persistencespb.TaskQueueUserData,
-) *tquserdatapb.UpsertTaskQueueUserDataRequest {
+) *taskqueuepb.UpsertTaskQueueUserDataRequest {
 	if m.chasmClient == nil || m.config.WriteUserDataToChasm == nil || !m.config.WriteUserDataToChasm() ||
 		len(userData.GetPerType()) == 0 {
 		return nil
 	}
-	response, err := m.readUserDataFromChasm(ctx)
-	if err != nil && !common.IsNotFoundError(err) {
-		return nil
-	}
-	data := common.CloneProto(userData)
-	request := &tquserdatapb.UpsertTaskQueueUserDataRequest{
-		NamespaceId: m.partition.NamespaceId(),
-		TaskQueue:   m.partition.TaskQueue().Name(),
-		PerType:     data.GetPerType(),
-		Clock:       data.GetClock(),
-	}
-	if err == nil {
-		dbClock, chasmClock := userData.GetClock(), response.GetClock()
+	var expectedVersion int64
+	if m.chasmUserData != nil {
+		expectedVersion = m.chasmUserData.version
+		dbClock, chasmClock := userData.GetClock(), m.chasmUserData.clock
 		if chasmClock != nil && (dbClock == nil || hybrid_logical_clock.Less(dbClock, chasmClock)) {
 			m.logger.Warn("task queue user data clock in db is older than CHASM", tag.UserDataVersion(m.userData.GetVersion()))
 			return nil
 		}
-		request.ExpectedVersion = response.GetVersion()
 	}
-	return request
+	data := common.CloneProto(userData)
+	return &taskqueuepb.UpsertTaskQueueUserDataRequest{
+		NamespaceId:     m.partition.NamespaceId(),
+		TaskQueue:       m.partition.TaskQueue().Name(),
+		PerType:         data.GetPerType(),
+		Clock:           data.GetClock(),
+		ExpectedVersion: expectedVersion,
+	}
 }
 
 func (m *userDataManagerImpl) upsertUserDataToChasmLocked(
 	ctx context.Context,
-	request *tquserdatapb.UpsertTaskQueueUserDataRequest,
+	request *taskqueuepb.UpsertTaskQueueUserDataRequest,
 	reason metrics.ReasonString,
 ) {
 	if request == nil {
 		return
 	}
-	_, err := m.chasmClient.UpsertTaskQueueUserData(ctx, request)
+	if request.GetClock() == nil {
+		request = common.CloneProto(request)
+		request.Clock = &hybrid_logical_clock.Clock{WallClock: time.Now().UnixMilli()}
+	}
+	response, err := m.chasmClient.UpsertTaskQueueUserData(ctx, request)
 	outcome := userDataChasmOutcomeSuccess
 	if err != nil {
 		outcome = userDataChasmOutcomeError
 		m.logger.Error("failed to write task queue user data to CHASM", tag.Error(err), tag.UserDataVersion(m.userData.GetVersion()))
+	} else {
+		snapshot := &chasmUserData{
+			clock:   common.CloneProto(request.GetClock()),
+			version: response.GetVersion(),
+		}
+		if m.chasmUserData != nil && request.GetExpectedVersion() != 0 {
+			snapshot.perType = common.CloneProtoMap(m.chasmUserData.perType)
+			snapshot.lastPollToken = slices.Clone(m.chasmUserData.lastPollToken)
+		}
+		if snapshot.perType == nil {
+			snapshot.perType = make(map[int32]*persistencespb.TaskQueueTypeUserData)
+		}
+		for taskQueueType, typeData := range request.GetPerType() {
+			if proto.Size(typeData) > 0 {
+				snapshot.perType[taskQueueType] = common.CloneProto(typeData)
+			}
+		}
+		m.chasmUserData = snapshot
 	}
 	metrics.TaskQueueUserDataChasmWriteOutcomes.With(m.metricsHandler).Record(1, metrics.ReasonTag(reason), metrics.OutcomeTag(outcome))
 }

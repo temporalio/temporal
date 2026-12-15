@@ -34,6 +34,10 @@ message GetTaskQueueUserDataRequest {
   string namespace_id = 1;
   // Task queue family name, used internally as the CHASM business ID.
   string task_queue = 2;
+  // Enable long polling. An empty token returns the current snapshot and its token immediately.
+  bool wait_new_data = 3;
+  // Token from a previous polling response. Waits until that execution's state changes.
+  bytes long_poll_token = 4;
 }
 
 message GetTaskQueueUserDataResponse {
@@ -43,4 +47,7 @@ message GetTaskQueueUserDataResponse {
   int64 version = 2;
   // Incoming user data HLC, preserved unchanged.
   temporal.server.api.clock.v1.HybridLogicalClock clock = 3;
+  // Token for the next long poll; only populated when wait_new_data is enabled.
+  // An empty response indicates a long-poll timeout; keep the previous token and poll again.
+  bytes long_poll_token = 4;
 }

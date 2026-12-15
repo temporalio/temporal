@@ -9,6 +9,7 @@ import (
 )
 
 // UserData is the CHASM component for one task queue family's user data.
+// CAS is scoped to UserData so unrelated TaskQueue changes do not invalidate user data writes.
 type UserData struct {
 	chasm.UnimplementedComponent
 	*taskqueuepb.UserDataState

@@ -159,7 +159,11 @@ type GetTaskQueueUserDataRequest struct {
 	// Namespace containing the task queue family.
 	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	// Task queue family name, used internally as the CHASM business ID.
-	TaskQueue     string `protobuf:"bytes,2,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
+	TaskQueue string `protobuf:"bytes,2,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
+	// Enable long polling. An empty token returns the current snapshot and its token immediately.
+	WaitNewData bool `protobuf:"varint,3,opt,name=wait_new_data,json=waitNewData,proto3" json:"wait_new_data,omitempty"`
+	// Token from a previous polling response. Waits until that execution's state changes.
+	LongPollToken []byte `protobuf:"bytes,4,opt,name=long_poll_token,json=longPollToken,proto3" json:"long_poll_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -208,6 +212,20 @@ func (x *GetTaskQueueUserDataRequest) GetTaskQueue() string {
 	return ""
 }
 
+func (x *GetTaskQueueUserDataRequest) GetWaitNewData() bool {
+	if x != nil {
+		return x.WaitNewData
+	}
+	return false
+}
+
+func (x *GetTaskQueueUserDataRequest) GetLongPollToken() []byte {
+	if x != nil {
+		return x.LongPollToken
+	}
+	return nil
+}
+
 type GetTaskQueueUserDataResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Per-type payloads keyed by temporal.api.enums.v1.TaskQueueType.
@@ -215,7 +233,10 @@ type GetTaskQueueUserDataResponse struct {
 	// CHASM CAS version of the returned user data, independent of the DB version.
 	Version int64 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
 	// Incoming user data HLC, preserved unchanged.
-	Clock         *v11.HybridLogicalClock `protobuf:"bytes,3,opt,name=clock,proto3" json:"clock,omitempty"`
+	Clock *v11.HybridLogicalClock `protobuf:"bytes,3,opt,name=clock,proto3" json:"clock,omitempty"`
+	// Token for the next long poll; only populated when wait_new_data is enabled.
+	// An empty response indicates a long-poll timeout; keep the previous token and poll again.
+	LongPollToken []byte `protobuf:"bytes,4,opt,name=long_poll_token,json=longPollToken,proto3" json:"long_poll_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -271,6 +292,13 @@ func (x *GetTaskQueueUserDataResponse) GetClock() *v11.HybridLogicalClock {
 	return nil
 }
 
+func (x *GetTaskQueueUserDataResponse) GetLongPollToken() []byte {
+	if x != nil {
+		return x.LongPollToken
+	}
+	return nil
+}
+
 var File_temporal_server_chasm_lib_taskqueue_proto_v1_request_response_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_taskqueue_proto_v1_request_response_proto_rawDesc = "" +
@@ -287,15 +315,18 @@ const file_temporal_server_chasm_lib_taskqueue_proto_v1_request_response_proto_r
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12O\n" +
 	"\x05value\x18\x02 \x01(\v29.temporal.server.api.persistence.v1.TaskQueueTypeUserDataR\x05value:\x028\x01\";\n" +
 	"\x1fUpsertTaskQueueUserDataResponse\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\x03R\aversion\"_\n" +
+	"\aversion\x18\x01 \x01(\x03R\aversion\"\xab\x01\n" +
 	"\x1bGetTaskQueueUserDataRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1d\n" +
 	"\n" +
-	"task_queue\x18\x02 \x01(\tR\ttaskQueue\"\xeb\x02\n" +
+	"task_queue\x18\x02 \x01(\tR\ttaskQueue\x12\"\n" +
+	"\rwait_new_data\x18\x03 \x01(\bR\vwaitNewData\x12&\n" +
+	"\x0flong_poll_token\x18\x04 \x01(\fR\rlongPollToken\"\x93\x03\n" +
 	"\x1cGetTaskQueueUserDataResponse\x12r\n" +
 	"\bper_type\x18\x01 \x03(\v2W.temporal.server.chasm.lib.taskqueue.proto.v1.GetTaskQueueUserDataResponse.PerTypeEntryR\aperType\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x03R\aversion\x12F\n" +
-	"\x05clock\x18\x03 \x01(\v20.temporal.server.api.clock.v1.HybridLogicalClockR\x05clock\x1au\n" +
+	"\x05clock\x18\x03 \x01(\v20.temporal.server.api.clock.v1.HybridLogicalClockR\x05clock\x12&\n" +
+	"\x0flong_poll_token\x18\x04 \x01(\fR\rlongPollToken\x1au\n" +
 	"\fPerTypeEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12O\n" +
 	"\x05value\x18\x02 \x01(\v29.temporal.server.api.persistence.v1.TaskQueueTypeUserDataR\x05value:\x028\x01BGZEgo.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb;taskqueuepbb\x06proto3"

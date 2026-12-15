@@ -1,13 +1,13 @@
-package tquserdata
+package taskqueue
 
 import (
 	"go.temporal.io/server/chasm"
-	"go.temporal.io/server/chasm/lib/tquserdata/gen/tquserdatapb/v1"
+	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.uber.org/fx"
 )
 
 var HistoryModule = fx.Module(
-	"chasm.lib.tquserdata.history",
+	"chasm.lib.taskqueue.history",
 	fx.Provide(newHandler, newLibrary),
 	fx.Invoke(func(l *library, registry *chasm.Registry) error {
 		return registry.Register(l)
@@ -15,12 +15,12 @@ var HistoryModule = fx.Module(
 )
 
 var MatchingModule = fx.Module(
-	"chasm.lib.tquserdata.matching",
-	fx.Provide(tquserdatapb.NewTaskQueueUserDataServiceLayeredClient),
+	"chasm.lib.taskqueue.matching",
+	fx.Provide(taskqueuepb.NewTaskQueueUserDataServiceLayeredClient),
 )
 
 var FrontendModule = fx.Module(
-	"chasm.lib.tquserdata.frontend",
+	"chasm.lib.taskqueue.frontend",
 	fx.Invoke(func(registry *chasm.Registry) error {
 		return registry.Register(&componentOnlyLibrary{})
 	}),

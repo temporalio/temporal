@@ -1,4 +1,4 @@
-package tquserdata
+package taskqueue
 
 import (
 	"testing"
@@ -18,8 +18,10 @@ func TestFrontendModuleRegistersComponentWithoutServices(t *testing.T) {
 	app.RequireStart()
 	t.Cleanup(app.RequireStop)
 
-	_, ok := registry.ComponentIDByFqn("taskQueueUserData.taskQueueUserData")
-	require.True(t, ok)
+	for _, component := range []string{"taskQueue.taskQueue", "taskQueue.userData"} {
+		_, ok := registry.ComponentIDByFqn(component)
+		require.True(t, ok, "component %s not registered", component)
+	}
 
 	server := grpc.NewServer()
 	t.Cleanup(server.Stop)

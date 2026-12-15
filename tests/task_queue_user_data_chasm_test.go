@@ -11,7 +11,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/chasm/lib/tquserdata/gen/tquserdatapb/v1"
+	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
@@ -41,8 +41,8 @@ func updateTaskQueueUserDataConfig(t *testing.T, env *testcore.TestEnv, taskQueu
 	require.NoError(t, err)
 }
 
-func taskQueueUserDataSnapshotRequest(env *testcore.TestEnv, taskQueue string) *tquserdatapb.GetTaskQueueUserDataRequest {
-	return &tquserdatapb.GetTaskQueueUserDataRequest{NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue}
+func taskQueueUserDataSnapshotRequest(env *testcore.TestEnv, taskQueue string) *taskqueuepb.GetTaskQueueUserDataRequest {
+	return &taskqueuepb.GetTaskQueueUserDataRequest{NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue}
 }
 
 func readTaskQueueUserDataFromDB(t *testing.T, env *testcore.TestEnv, taskQueue string) *persistencespb.VersionedTaskQueueUserData {
@@ -69,7 +69,7 @@ func reloadTaskQueueUserData(t *testing.T, env *testcore.TestEnv, taskQueue stri
 	require.NoError(t, err)
 }
 
-func requireTaskQueueUserDataChasmSnapshot(t *testing.T, env *testcore.TestEnv, taskQueue string, expected *tquserdatapb.GetTaskQueueUserDataResponse) {
+func requireTaskQueueUserDataChasmSnapshot(t *testing.T, env *testcore.TestEnv, taskQueue string, expected *taskqueuepb.GetTaskQueueUserDataResponse) {
 	t.Helper()
 	// Matching initialization and History shard reacquisition can finish after the triggering RPC.
 	await.Require(testcore.NewContext(t.Context()), t, func(t *await.T) {
@@ -96,7 +96,7 @@ func TestTaskQueueUserDataChasmBootstrap(t *testing.T) {
 
 	env.OverrideDynamicConfig(dynamicconfig.MatchingTaskQueueUserDataWriteToChasm, true)
 	reloadTaskQueueUserData(t, env, taskQueue)
-	expected := &tquserdatapb.GetTaskQueueUserDataResponse{Version: 1, PerType: db.Data.PerType, Clock: db.Data.Clock}
+	expected := &taskqueuepb.GetTaskQueueUserDataResponse{Version: 1, PerType: db.Data.PerType, Clock: db.Data.Clock}
 	requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, expected)
 
 	reloadTaskQueueUserData(t, env, taskQueue)
@@ -127,7 +127,7 @@ func TestTaskQueueUserDataChasmDualWrite(t *testing.T) {
 	} {
 		updateTaskQueueUserDataConfig(t, env, taskQueue, update.taskType, update.weight)
 		db := readTaskQueueUserDataFromDB(t, env, taskQueue)
-		requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &tquserdatapb.GetTaskQueueUserDataResponse{
+		requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &taskqueuepb.GetTaskQueueUserDataResponse{
 			Version: int64(index + 1), PerType: db.Data.PerType, Clock: db.Data.Clock,
 		})
 	}
@@ -151,7 +151,7 @@ func TestTaskQueueUserDataChasmBootstrapClockOrdering(t *testing.T) {
 			clock := common.CloneProto(db.Data.Clock)
 			clock.WallClock += testCase.offset
 			client := env.GetTestCluster().TaskQueueUserDataClient()
-			_, err := client.UpsertTaskQueueUserData(testcore.NewContext(t.Context()), &tquserdatapb.UpsertTaskQueueUserDataRequest{
+			_, err := client.UpsertTaskQueueUserData(testcore.NewContext(t.Context()), &taskqueuepb.UpsertTaskQueueUserDataRequest{
 				NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue, PerType: db.Data.PerType, Clock: clock,
 			})
 			require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestTaskQueueUserDataChasmBootstrapClockOrdering(t *testing.T) {
 			if testCase.offset < 0 {
 				clock = db.Data.Clock
 			}
-			requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &tquserdatapb.GetTaskQueueUserDataResponse{
+			requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &taskqueuepb.GetTaskQueueUserDataResponse{
 				Version: testCase.wantVersion, PerType: db.Data.PerType, Clock: clock,
 			})
 		})

@@ -20,7 +20,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-	"go.temporal.io/server/chasm/lib/tquserdata/gen/tquserdatapb/v1"
+	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -428,7 +428,7 @@ func (tc *TestCluster) SchedulerClient() schedulerpb.SchedulerServiceClient {
 }
 
 // TaskQueueUserDataClient returns a CHASM task queue user data client from the test cluster.
-func (tc *TestCluster) TaskQueueUserDataClient() tquserdatapb.TaskQueueUserDataServiceClient {
+func (tc *TestCluster) TaskQueueUserDataClient() taskqueuepb.TaskQueueUserDataServiceClient {
 	return tc.host.TaskQueueUserDataClient()
 }
 
