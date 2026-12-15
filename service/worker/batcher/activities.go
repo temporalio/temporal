@@ -225,6 +225,16 @@ func fetchPage(
 	}, nil
 }
 
+// wrapFetchPageError adds context to a page-fetch error and keeps its retryability.
+// The SDK reads retryability from the top-level error of an activity failure only.
+// So a non-retryable ApplicationError stays the top-level error.
+func wrapFetchPageError(err error) error {
+	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.NonRetryable() {
+		return temporal.NewNonRetryableApplicationError("failed to fetch next page: "+appErr.Message(), appErr.Type(), appErr.Unwrap())
+	}
+	return fmt.Errorf("failed to fetch next page: %w", err)
+}
+
 // listActivityExecutions lists a page of standalone activity executions as
 // target executions.
 func listActivityExecutions(
@@ -388,7 +398,7 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 		p, err = fetchNextPage(config.initialPageToken, hbd.CurrentPage)
 		if err != nil {
 			metrics.BatcherOperationFailures.With(metricsHandler).Record(1)
-			return HeartBeatDetails{}, fmt.Errorf("failed to fetch next page: %w", err)
+			return HeartBeatDetails{}, wrapFetchPageError(err)
 		}
 	}
 
@@ -398,7 +408,7 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 			nextPage, err := fetchNextPage(p.nextPageToken, p.pageNumber+1)
 			if err != nil {
 				metrics.BatcherOperationFailures.With(metricsHandler).Record(1)
-				return HeartBeatDetails{}, fmt.Errorf("failed to fetch next page: %w", err)
+				return HeartBeatDetails{}, wrapFetchPageError(err)
 			}
 			p.next = nextPage
 			nextPage.prev = p

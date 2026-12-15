@@ -2196,6 +2196,76 @@ func (s *activitiesSuite) TestDeterministicRequestID_ScopedToJob() {
 	s.NotEqual(deterministicRequestID(jobA, "signal", "workflow-id", "run-id", "other-signal"), deterministicRequestID(jobA, parts...))
 }
 
+// TestProcessWorkflowsNextPageInvalidArgument verifies that an InvalidArgument from
+// listing a later page fails the activity as non-retryable.
+func (s *activitiesSuite) TestProcessWorkflowsNextPageInvalidArgument() {
+	mockSdk := &mocks.Client{}
+	mockSdk.On("ListWorkflow", mock.Anything, mock.MatchedBy(func(r *workflowservice.ListWorkflowExecutionsRequest) bool {
+		return len(r.NextPageToken) == 0
+	})).Return(&workflowservice.ListWorkflowExecutionsResponse{
+		Executions: []*workflowpb.WorkflowExecutionInfo{
+			{Execution: &commonpb.WorkflowExecution{WorkflowId: "wf-1"}},
+		},
+		NextPageToken: []byte("p2"),
+	}, nil).Once()
+	mockSdk.On("ListWorkflow", mock.Anything, mock.MatchedBy(func(r *workflowservice.ListWorkflowExecutionsRequest) bool {
+		return string(r.NextPageToken) == "p2"
+	})).Return(nil, serviceerror.NewInvalidArgument("page 2 rejected")).Once()
+
+	fakeWorker := func(
+		ctx context.Context,
+		taskCh chan task,
+		respCh chan taskResponse,
+		_ quotas.RequestRateLimiter,
+		_ workflowservice.WorkflowServiceClient,
+		_ metrics.Handler,
+		_ log.Logger,
+	) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case t := <-taskCh:
+				if t.executionInfo == nil {
+					continue
+				}
+				select {
+				case respCh <- taskResponse{err: nil, page: t.page}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
+
+	a := &activities{}
+	config := batchProcessorConfig{
+		adjustedQuery:       "ExecutionStatus = 'Running'",
+		targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+		concurrency:         1,
+	}
+	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
+
+	env := s.NewTestActivityEnvironment()
+	runner := func(ctx context.Context) (HeartBeatDetails, error) {
+		return a.processWorkflowsWithProactiveFetching(
+			ctx, config, fakeWorker, limiter, mockSdk, metrics.NoopMetricsHandler, log.NewTestLogger(), HeartBeatDetails{},
+		)
+	}
+	env.RegisterActivity(runner)
+
+	_, err := env.ExecuteActivity(runner)
+	s.Require().Error(err)
+	// The first ApplicationError under the ActivityError is the activity failure that the server
+	// reads retryability from.
+	appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+	s.Require().True(ok)
+	s.True(appErr.NonRetryable(), "activity failure must be non-retryable: %v", err)
+	s.Equal("InvalidArgument", appErr.Type())
+	s.ErrorContains(appErr, "failed to fetch next page")
+	mockSdk.AssertExpectations(s.T())
+}
+
 func (s *activitiesSuite) TestFetchPage_ListErrors() {
 	invalidArgument := serviceerror.NewInvalidArgument("bad query")
 	unavailable := serviceerror.NewUnavailable("try again")
