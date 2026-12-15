@@ -108,13 +108,17 @@ func GetPendingActivityInfo(
 	ai *persistencespb.ActivityInfo,
 ) (*workflowpb.PendingActivityInfo, error) {
 	if mutableState.ChasmEnabled() {
-		wf, workflowContext, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		if wf.HasActivity(ai.ScheduledEventId) {
-			info := wf.PendingActivityInfo(workflowContext, ai.ScheduledEventId, ai.ActivityId)
+		if chasmWorkflow.HasActivity(ai.ScheduledEventId) {
+			info := chasmWorkflow.PendingActivityInfo(chasmContext, ai.ScheduledEventId, ai.ActivityId)
+			// A reset can rebuild a scheduled child with a pending cancellation in ActivityInfo.
+			if ai.GetCancelRequested() && info.GetState() == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED {
+				info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+			}
 			if info.GetPaused() && ai.GetPauseInfo() != nil {
 				info.PauseInfo = activityPauseInfo(mutableState, ai)
 			}
@@ -723,12 +727,12 @@ func (ms *MutableStateImpl) ChasmWorkflowForActivity(
 		return nil, nil, nil
 	}
 
-	wf, mutableContext, err := ms.ChasmWorkflowComponent(ctx)
+	chasmWorkflow, chasmContext, err := ms.ChasmWorkflowComponent(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return wf, mutableContext, nil
+	return chasmWorkflow, chasmContext, nil
 }
 
 // RecordWorkflowActivityEvent records workflow history in the same transaction as CHASM activity state changes.
@@ -1030,15 +1034,15 @@ func (ms *MutableStateImpl) chasmActivityFailureSize() (int, error) {
 		return 0, nil
 	}
 
-	wf, ctx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+	chasmWorkflow, chasmContext, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
 	if err != nil {
 		return 0, err
 	}
 
-	for scheduledEventID := range wf.Activities {
-		if err := wf.ValidateActivityForRecovery(ctx, ms.ChasmTree(), scheduledEventID); err != nil {
+	for scheduledEventID := range chasmWorkflow.Activities {
+		if err := chasmWorkflow.ValidateActivityForRecovery(chasmContext, ms.ChasmTree(), scheduledEventID); err != nil {
 			return 0, err
 		}
 	}
-	return wf.RetainedActivityFailureSize(ctx), nil
+	return chasmWorkflow.RetainedActivityFailureSize(chasmContext), nil
 }

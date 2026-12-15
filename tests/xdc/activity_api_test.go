@@ -1714,6 +1714,8 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 			after, err := client.DescribeWorkflowExecution(ctx, describe)
 			require.NoError(t, err)
 			require.Len(t, after.GetPendingActivities(), 1)
+			require.Equal(t, pending.GetAttempt(), after.GetPendingActivities()[0].GetAttempt(), "failover must preserve the activity attempt")
+			require.Equal(t, pending.GetHandoffAttempt(), after.GetPendingActivities()[0].GetHandoffAttempt(), "failover must preserve the handoff attempt")
 			protorequire.ProtoEqual(t, expectedPolicy, policy(after.GetPendingActivities()[0].GetActivityOptions()))
 			protorequire.ProtoEqual(t, pending.GetCurrentRetryInterval(), after.GetPendingActivities()[0].GetCurrentRetryInterval())
 			protorequire.ProtoEqual(t, pending.GetNextAttemptScheduleTime(), after.GetPendingActivities()[0].GetNextAttemptScheduleTime())

@@ -189,11 +189,11 @@ func (t *timerSequenceImpl) LoadAndSortActivityTimers() ([]TimerSequenceID, erro
 	activityTimers := make(TimerSequenceIDs, 0, len(pendingActivities)*4)
 	var chasmWorkflow *chasmworkflow.Workflow
 	if len(pendingActivities) > 0 && t.mutableState.ChasmEnabled() && t.mutableState.IsWorkflow() {
-		wf, _, err := t.mutableState.ChasmWorkflowComponentReadOnly(context.Background())
+		var err error
+		chasmWorkflow, _, err = t.mutableState.ChasmWorkflowComponentReadOnly(context.Background())
 		if err != nil {
 			return nil, err
 		}
-		chasmWorkflow = wf
 	}
 
 	for _, activityInfo := range pendingActivities {

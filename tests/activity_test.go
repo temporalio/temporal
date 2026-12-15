@@ -1217,6 +1217,7 @@ func (s *ActivityTestSuite) TestResetPreservesPendingActivityCancellation() {
 			task := a.pollForTask(t, 10*time.Second)
 			token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
 			require.NoError(t, err)
+			require.Equal(t, tc.options != nil, len(token.GetComponentRef()) != 0, "original activity owner")
 			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
 			_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
 				Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "cancel",
@@ -1271,16 +1272,37 @@ func (s *ActivityTestSuite) TestResetPreservesPendingActivityCancellation() {
 			defer func() {
 				_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
 			}()
+			description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+			})
+			require.NoError(t, err)
+			require.Len(t, description.GetPendingActivities(), 1)
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED, description.GetPendingActivities()[0].GetState(), "cancellation must be visible before pickup")
 			newTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
 				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
 			})
 			require.NoError(t, err)
 			require.Equal(t, reset.GetRunId(), newTask.GetWorkflowExecution().GetRunId())
+			newToken, err := tasktoken.NewSerializer().Deserialize(newTask.GetTaskToken())
+			require.NoError(t, err)
+			require.Equal(t, tc.options != nil, len(newToken.GetComponentRef()) != 0, "reset activity owner")
 			heartbeat, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
 				Namespace: env.Namespace().String(), TaskToken: newTask.GetTaskToken(),
 			})
 			require.NoError(t, err)
 			require.True(t, heartbeat.GetCancelRequested(), "the reset run must retain the pending cancellation")
+			description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+			})
+			require.NoError(t, err)
+			require.Len(t, description.GetPendingActivities(), 1)
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED, description.GetPendingActivities()[0].GetState(), "cancellation must remain visible after pickup")
+			_, err = client.RespondActivityTaskCanceled(ctx, &workflowservice.RespondActivityTaskCanceledRequest{
+				Namespace: env.Namespace().String(), TaskToken: newTask.GetTaskToken(),
+			})
+			require.NoError(t, err)
 		})
 	}
 }
