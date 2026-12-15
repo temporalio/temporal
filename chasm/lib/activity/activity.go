@@ -688,7 +688,7 @@ func (a *Activity) HandleHandoff(
 	input WithToken[*activitypb.RespondActivityTaskHandoffRequest],
 ) (*HandoffResult, error) {
 	if input.Token.GetAttempt() <= 0 {
-		return nil, serviceerror.NewInvalidArgument("activity task token attempt must be positive")
+		return nil, serviceerror.NewInvalidArgument("handoff requires a token for a started activity task")
 	}
 
 	if err := a.validateActivityTaskToken(ctx, input.Token, input.Request.GetNamespaceId(), false); err != nil {
@@ -707,7 +707,9 @@ func (a *Activity) HandleHandoff(
 	a.HandoffTime = timestamppb.New(ctx.Now(a))
 
 	if a.GetHandoffOptions() != nil {
-		// Retire submission timers without invalidating the current token or carried budget.
+		// Bump Stamp to invalidate the start-to-handoff and pre-handoff heartbeat timers.
+		// External completion can still use the original token because validation checks StartedStamp.
+		// The carried start-to-close timer uses StartToCloseStamp.
 		a.LastAttempt.Get(ctx).Stamp++
 		if err := a.issueHandoffTimers(ctx, false, true); err != nil {
 			return nil, err

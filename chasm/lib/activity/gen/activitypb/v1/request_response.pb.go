@@ -940,6 +940,7 @@ type RespondActivityTaskHandoffRequest struct {
 	NamespaceId     string                                `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	FrontendRequest *v1.RespondActivityTaskHandoffRequest `protobuf:"bytes,2,opt,name=frontend_request,json=frontendRequest,proto3" json:"frontend_request,omitempty"`
 	// Activity ID for a standalone activity, or workflow ID for a workflow activity.
+	// The frontend extracts this ID from the task token to route the request to the correct History shard.
 	BusinessId    string `protobuf:"bytes,3,opt,name=business_id,json=businessId,proto3" json:"business_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

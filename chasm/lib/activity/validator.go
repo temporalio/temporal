@@ -919,7 +919,7 @@ func validateAndExtractHandoffTaskToken(token *tokenspb.Task) (string, error) {
 	}
 
 	if token.GetAttempt() <= 0 {
-		return "", serviceerror.NewInvalidArgument("activity task token attempt must be positive")
+		return "", serviceerror.NewInvalidArgument("handoff requires a token for a started activity task")
 	}
 
 	businessID := token.GetWorkflowId()

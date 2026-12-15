@@ -236,6 +236,8 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 		return enumspb.RETRY_STATE_UNSPECIFIED, serviceerror.NewInternal("invalid activity retry event")
 	}
 
+	// The activity stays SCHEDULED during handoff retry backoff and while waiting
+	// for the next worker to pick up the task. Its start-to-close clock can still expire.
 	startToCloseExpiredWhileScheduled := a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED &&
 		event.serverTimeoutType == enumspb.TIMEOUT_TYPE_START_TO_CLOSE && a.GetHandoffOptions() != nil &&
 		a.LastAttempt.Get(ctx).GetHandoffState().GetStartToCloseStartedTime() != nil

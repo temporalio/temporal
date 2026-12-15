@@ -98,6 +98,7 @@ message RespondActivityTaskHandoffRequest {
   string namespace_id = 1;
   temporal.api.workflowservice.v1.RespondActivityTaskHandoffRequest frontend_request = 2;
   // Activity ID for a standalone activity, or workflow ID for a workflow activity.
+  // The frontend extracts this ID from the task token to route the request to the correct History shard.
   string business_id = 3;
 }
 

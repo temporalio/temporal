@@ -151,9 +151,10 @@ message PollActivityTaskQueueResponse {
   // ID of the activity run (applicable for standalone activities only)
   string activity_run_id = 20;
   temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 21;
-  // Handoff attempt within the activity attempt. Zero when handoff options are absent.
+  // Handoff attempt within the activity attempt. Starts at 1 when handoff options
+  // are set and is zero when they are absent.
   int32 handoff_attempt = 22;
-  // Normalized handoff options for this activity task.
+  // Effective handoff options after the server applies retry defaults and timeout limits.
   temporal.api.activity.v1.HandoffOptions handoff_options = 23;
 }
 

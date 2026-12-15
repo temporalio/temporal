@@ -315,7 +315,8 @@ message ActivityAttemptState {
     // Independent of the most recent worker pickup in ActivityAttemptState.started_time.
     google.protobuf.Timestamp start_to_close_started_time = 2;
 
-    // Independent generation for the carried start-to-close timer. Never rewound with visible retry counters.
+    // Stamp for the start-to-close timer shared across handoff retries.
+    // The server increments it to invalidate previously scheduled timer tasks.
     int32 start_to_close_stamp = 3;
 
     // Scheduled dispatch time of the task whose pickup started the current start-to-close window.

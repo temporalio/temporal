@@ -1330,7 +1330,8 @@ type ActivityAttemptState_HandoffState struct {
 	// Start of the current start-to-close window, retained across handoff retries.
 	// Independent of the most recent worker pickup in ActivityAttemptState.started_time.
 	StartToCloseStartedTime *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=start_to_close_started_time,json=startToCloseStartedTime,proto3" json:"start_to_close_started_time,omitempty"`
-	// Independent generation for the carried start-to-close timer. Never rewound with visible retry counters.
+	// Stamp for the start-to-close timer shared across handoff retries.
+	// The server increments it to invalidate previously scheduled timer tasks.
 	StartToCloseStamp int32 `protobuf:"varint,3,opt,name=start_to_close_stamp,json=startToCloseStamp,proto3" json:"start_to_close_stamp,omitempty"`
 	// Scheduled dispatch time of the task whose pickup started the current start-to-close window.
 	// Preserved across handoff retries.
