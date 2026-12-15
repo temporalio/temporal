@@ -327,7 +327,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	pollCancel()
 
 	// Wait for the workflow poller to poll and receive a task.
-	poll := <-pollResultCh
+	poll := s.Rcv(pollResultCh)
 	s.NoError(poll.err)
 	s.NotNil(poll.resp)
 	pollResp := poll.resp
