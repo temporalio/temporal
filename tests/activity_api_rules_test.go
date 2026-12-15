@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -17,10 +18,10 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/await"
 )
 
 type ActivityApiRulesClientTestSuite struct {
@@ -42,18 +43,15 @@ type internalRulesTestWorkflow struct {
 	letActivitySucceed   atomic.Bool
 	activityCompleteCn   chan struct{}
 	activityFailedCn     chan struct{}
-
-	tb testing.TB
 }
 
-func newInternalRulesTestWorkflow(tb testing.TB) *internalRulesTestWorkflow {
+func newInternalRulesTestWorkflow() *internalRulesTestWorkflow {
 	wf := &internalRulesTestWorkflow{
 		initialRetryInterval:   1 * time.Second,
 		scheduleToCloseTimeout: 30 * time.Minute,
 		startToCloseTimeout:    15 * time.Minute,
 		activityCompleteCn:     make(chan struct{}),
 		activityFailedCn:       make(chan struct{}),
-		tb:                     tb,
 	}
 	wf.activityRetryPolicy = &temporal.RetryPolicy{
 		InitialInterval:    wf.initialRetryInterval,
@@ -63,7 +61,7 @@ func newInternalRulesTestWorkflow(tb testing.TB) *internalRulesTestWorkflow {
 	return wf
 }
 
-func (w *internalRulesTestWorkflow) workflowFunc(ctx workflow.Context, activityFunc func() (string, error)) error {
+func (w *internalRulesTestWorkflow) workflowFunc(ctx workflow.Context, activityFunc func(context.Context) (string, error)) error {
 	err := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		ActivityID:             "activity-id",
 		DisableEagerExecution:  true,
@@ -86,33 +84,41 @@ func (w *internalRulesTestWorkflow) WorkflowFuncForPrePause(ctx workflow.Context
 	return w.workflowFunc(ctx, w.ActivityFuncForPrePause)
 }
 
-func (w *internalRulesTestWorkflow) ActivityFuncForRetryActivity() (string, error) {
+func (w *internalRulesTestWorkflow) ActivityFuncForRetryActivity(ctx context.Context) (string, error) {
 	w.startedActivityCount.Add(1)
 
 	if !w.letActivitySucceed.Load() {
-		await.Rcv(w.tb, w.activityFailedCn)
-		activityErr := errors.New("bad-luck-please-retry")
-		return "", activityErr
+		select {
+		case <-w.activityFailedCn:
+			return "", errors.New("bad-luck-please-retry")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
-	await.Rcv(w.tb, w.activityCompleteCn)
-	return "done!", nil
+	return w.completeActivity(ctx)
 }
 
-func (w *internalRulesTestWorkflow) ActivityFuncForRetryTask() (string, error) {
+func (w *internalRulesTestWorkflow) ActivityFuncForRetryTask(ctx context.Context) (string, error) {
 	w.startedActivityCount.Add(1)
 
 	if !w.letActivitySucceed.Load() {
-		activityErr := errors.New("bad-luck-please-retry")
-		return "", activityErr
+		return "", errors.New("bad-luck-please-retry")
 	}
-	await.Rcv(w.tb, w.activityCompleteCn)
-	return "done!", nil
+	return w.completeActivity(ctx)
 }
 
-func (w *internalRulesTestWorkflow) ActivityFuncForPrePause() (string, error) {
+func (w *internalRulesTestWorkflow) ActivityFuncForPrePause(ctx context.Context) (string, error) {
 	w.startedActivityCount.Add(1)
-	await.Rcv(w.tb, w.activityCompleteCn)
-	return "done!", nil
+	return w.completeActivity(ctx)
+}
+
+func (w *internalRulesTestWorkflow) completeActivity(ctx context.Context) (string, error) {
+	select {
+	case <-w.activityCompleteCn:
+		return "done!", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func (s *ActivityApiRulesClientTestSuite) newTestEnv() *testcore.TestEnv {
@@ -253,7 +259,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_CRUD() {
 func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryActivity() {
 	env := s.newTestEnv()
 
-	testWorkflow := newInternalRulesTestWorkflow(s.T())
+	testWorkflow := newInternalRulesTestWorkflow()
 	env.SdkWorker().RegisterWorkflow(testWorkflow.WorkflowFuncForRetryActivity)
 	env.SdkWorker().RegisterActivity(testWorkflow.ActivityFuncForRetryActivity)
 
@@ -288,7 +294,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryActivity() {
 	err = util.InterruptibleSleep(s.Context(), 4*time.Second)
 	s.NoError(err)
 
-	testWorkflow.activityFailedCn <- struct{}{}
+	close(testWorkflow.activityFailedCn)
 
 	// check that activity was paused by the rule
 	s.EventuallyWithT(func(t *assert.CollectT) {
@@ -346,18 +352,18 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryActivity() {
 	})
 	s.NoError(err)
 
-	// wait for activity to be unpaused
-	s.EventuallyWithT(func(t *assert.CollectT) {
+	// Wait for the unpaused activity to start its retry.
+	s.Await(func(s *ActivityApiRulesClientTestSuite) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowRun.GetID(), workflowRun.GetRunID())
-		require.NoError(t, err)
-		require.Len(t, description.PendingActivities, 1)
-		require.Equal(t, activityType, description.PendingActivities[0].GetActivityType().GetName())
-		require.False(t, description.PendingActivities[0].GetPaused())
-		require.LessOrEqual(t, int32(1), testWorkflow.startedActivityCount.Load())
-	}, 5*time.Second, 200*time.Millisecond)
+		s.NoError(err)
+		s.Len(description.PendingActivities, 1)
+		s.Equal(activityType, description.PendingActivities[0].GetActivityType().GetName())
+		s.False(description.PendingActivities[0].GetPaused())
+		s.GreaterOrEqual(testWorkflow.startedActivityCount.Load(), int32(2))
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
 
 	// let activity complete
-	testWorkflow.activityCompleteCn <- struct{}{}
+	close(testWorkflow.activityCompleteCn)
 
 	// wait for workflow to finish
 	var out string
@@ -381,7 +387,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryTask() {
 	// 8. Let activity complete
 	// 9. Wait for workflow to finish
 
-	testRetryTaskWorkflow := newInternalRulesTestWorkflow(s.T())
+	testRetryTaskWorkflow := newInternalRulesTestWorkflow()
 
 	// set much longer retry interval to make sure that activity is retried at least once
 	testRetryTaskWorkflow.activityRetryPolicy.InitialInterval = 4 * time.Second
@@ -480,18 +486,18 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryTask() {
 	})
 	s.NoError(err)
 
-	// wait for activity to be unpaused
-	s.EventuallyWithT(func(t *assert.CollectT) {
+	// Wait for the unpaused activity to start its retry.
+	s.Await(func(s *ActivityApiRulesClientTestSuite) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowRun.GetID(), workflowRun.GetRunID())
-		require.NoError(t, err)
-		require.Len(t, description.PendingActivities, 1)
-		require.Equal(t, activityType, description.PendingActivities[0].GetActivityType().GetName())
-		require.False(t, description.PendingActivities[0].GetPaused())
-		require.LessOrEqual(t, int32(1), testRetryTaskWorkflow.startedActivityCount.Load())
-	}, 5*time.Second, 200*time.Millisecond)
+		s.NoError(err)
+		s.Len(description.PendingActivities, 1)
+		s.Equal(activityType, description.PendingActivities[0].GetActivityType().GetName())
+		s.False(description.PendingActivities[0].GetPaused())
+		s.GreaterOrEqual(testRetryTaskWorkflow.startedActivityCount.Load(), int32(2))
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
 
 	// let activity complete
-	testRetryTaskWorkflow.activityCompleteCn <- struct{}{}
+	close(testRetryTaskWorkflow.activityCompleteCn)
 	// wait for workflow to finish
 	var out string
 	err = workflowRun.Get(s.Context(), &out)
@@ -515,7 +521,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_PrePause() {
 	// 11. Let activity complete
 	// 12. Wait for workflow to finish
 
-	testRetryTaskWorkflow := newInternalRulesTestWorkflow(s.T())
+	testRetryTaskWorkflow := newInternalRulesTestWorkflow()
 
 	env.SdkWorker().RegisterWorkflow(testRetryTaskWorkflow.WorkflowFuncForPrePause)
 	env.SdkWorker().RegisterActivity(testRetryTaskWorkflow.ActivityFuncForPrePause)
@@ -613,7 +619,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_PrePause() {
 	}, 5*time.Second, 200*time.Millisecond)
 
 	// 11. Let activity complete
-	testRetryTaskWorkflow.activityCompleteCn <- struct{}{}
+	close(testRetryTaskWorkflow.activityCompleteCn)
 
 	// 12. Wait for workflow to finish
 	var out string
