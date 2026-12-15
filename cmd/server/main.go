@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	stdlog "log"
 	"os"
@@ -27,7 +28,15 @@ import (
 // main entry point for the temporal server
 func main() {
 	app := buildCLI()
-	_ = app.Run(os.Args)
+	if err := app.Run(os.Args); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+
+		// Keep the exit code urfave/cli chose, if the error carries one.
+		if exitErr, ok := errors.AsType[cli.ExitCoder](err); ok {
+			os.Exit(exitErr.ExitCode())
+		}
+		os.Exit(1)
+	}
 }
 
 // buildCLI is the main entry point for the temporal server
