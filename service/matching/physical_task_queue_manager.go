@@ -122,7 +122,7 @@ var (
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
 	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
-		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
+		"Skips sync match optimization, always sends tasks through backlog")
 )
 
 func newPhysicalTaskQueueManager(
@@ -239,7 +239,7 @@ func newPhysicalTaskQueueManager(
 		partitionMgr.fcManager,
 		pqMgr.onBlocked,
 		pqMgr.MarkAlive,
-		pqMgr.ExclusiveWorkerAssigned,
+		pqMgr.ExclusiveWorkerWorkflowID,
 		pqMgr.AssignExclusiveWorker,
 	)
 	return pqMgr, nil
@@ -1109,12 +1109,15 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 	return result
 }
 
-func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
-	return c.backlogMgr.getDB().ExclusiveWorkerAssigned()
+func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
+	return c.backlogMgr.getDB().ExclusiveWorkerWorkflowID()
 }
 
-func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
-	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
-	defer cancel()
-	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
+func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	if inject, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
+		if err := inject(workflowID); err != nil {
+			return err
+		}
+	}
+	return c.backlogMgr.AssignExclusiveWorker(workflowID)
 }

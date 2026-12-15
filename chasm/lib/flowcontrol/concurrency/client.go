@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"go.temporal.io/api/serviceerror"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/contextutil"
@@ -106,6 +107,7 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 	}
 	if reserveCount > 0 {
 		req.ReserveSlots = make([]string, 0, reserveCount)
+		req.ReserveSlotOwners = make([]*taskqueuespb.SlotOwner, 0, reserveCount)
 	}
 	if cancelCount > 0 {
 		req.CancelReservationSlots = make([]string, 0, cancelCount)
@@ -124,7 +126,17 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		// TODO(fc): if this item's context is already canceled, then we should omit its
 		// Reserve/Commit requests, since the client won't get the response and they'll
 		// just time out. Cancel/Release are still worth doing for canceled clients.
-		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
+		// Owners pair with reserve_slots by index. Drop extra owners and pad with empty ones
+		// (which the server ignores) to keep the next item's owners lined up with its slots.
+		slots := item.req.GetReserveSlots()
+		owners := item.req.GetReserveSlotOwners()
+		owners = owners[:min(len(owners), len(slots))]       // drop
+		owners = slices.Grow(owners, len(slots)-len(owners)) // pad
+		for len(owners) < len(slots) {
+			owners = append(owners, &taskqueuespb.SlotOwner{})
+		}
+		req.ReserveSlots = append(req.ReserveSlots, slots...)
+		req.ReserveSlotOwners = append(req.ReserveSlotOwners, owners...)
 		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
 		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
 		req.ReleaseSlots = append(req.ReleaseSlots, item.req.GetReleaseSlots()...)

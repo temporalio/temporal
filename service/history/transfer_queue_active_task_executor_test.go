@@ -360,7 +360,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success()
 		{name: "workflow-session activity", session: true},
 		{name: "single-session activity", session: true, bound: true},
 		{name: "workflow-session activity whose bound worker is gone", session: true, workerGone: true},
-		{name: "single-session activity reported unavailable is retried, not redirected", session: true, bound: true, workerGone: true},
+		{name: "single-session activity reported unavailable is dropped", session: true, bound: true, workerGone: true},
 	} {
 		s.Run(tc.name, func() {
 			execution := &commonpb.WorkflowExecution{
@@ -451,11 +451,10 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success()
 			}
 
 			resp := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
+			s.Require().NoError(resp.ExecutionErr)
 			if tc.workerGone && tc.bound {
-				s.ErrorAs(resp.ExecutionErr, new(*serviceerrors.StickyWorkerUnavailable))
 				return
 			}
-			s.Require().NoError(resp.ExecutionErr)
 			if tc.workerGone {
 				s.Require().NotNil(mutation)
 				s.Nil(mutation.ExecutionInfo.GetSessionState())
@@ -836,7 +835,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 		{name: "ordinary fallback", unavailable: true},
 		{name: "single session success", bound: true},
 		{name: "dead multi-session worker unbinds the workflow", multiSession: true, unavailable: true},
-		{name: "single session worker reported unavailable is retried, not redirected", bound: true, unavailable: true},
+		{name: "single session worker reported unavailable unbinds the workflow", bound: true, unavailable: true},
 	} {
 		s.Run(tc.name, func() {
 			execution := &commonpb.WorkflowExecution{
@@ -905,8 +904,9 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 			if tc.unavailable && !tc.multiSession && !tc.bound {
 				calls = 2
 			}
+			unbinds := tc.multiSession || (tc.bound && tc.unavailable)
 			var mutation *persistence.WorkflowMutation
-			if tc.multiSession {
+			if unbinds {
 				// The task is not redirected: the workflow is unbound in place and its workflow task rescheduled.
 				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
@@ -936,12 +936,8 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 				}).Times(calls)
 
 			resp := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
-			if tc.bound && tc.unavailable {
-				s.ErrorAs(resp.ExecutionErr, new(*serviceerrors.StickyWorkerUnavailable))
-				return
-			}
 			s.Require().NoError(resp.ExecutionErr)
-			if tc.multiSession {
+			if unbinds {
 				s.Require().NotNil(mutation)
 				s.Nil(mutation.ExecutionInfo.GetSessionState())
 				s.Empty(mutation.ExecutionInfo.GetStickyTaskQueue())
