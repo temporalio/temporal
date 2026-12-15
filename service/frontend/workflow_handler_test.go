@@ -5756,6 +5756,41 @@ func (s *WorkflowHandlerSuite) TestShutdownWorker() {
 	}
 }
 
+func (s *WorkflowHandlerSuite) TestShutdownWorkerCancelsStickyPollBeforeUnload() {
+	config := s.newConfig()
+	config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	config.EnableMatchingFanOutForPollCancellation = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	wh := s.getWorkflowHandler(config)
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
+
+	stickyRequest := &matchingservice.CancelOutstandingWorkerPollsRequest{
+		NamespaceId: s.testNamespaceID.String(),
+		TaskQueue: &taskqueuepb.TaskQueue{
+			Name: "sticky-task-queue",
+			Kind: enumspb.TASK_QUEUE_KIND_STICKY,
+		},
+		TaskQueueType:     enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		WorkerInstanceKey: "worker-instance",
+		WorkerIdentity:    "worker",
+	}
+	stickyCancel := s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Eq(stickyRequest)).
+		Return(&matchingservice.CancelOutstandingWorkerPollsResponse{}, nil)
+	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
+		Return(&matchingservice.CancelOutstandingWorkerPollsResponse{}, nil).Times(2)
+	unload := s.mockMatchingClient.EXPECT().ForceUnloadTaskQueuePartition(gomock.Any(), gomock.Any()).
+		Return(&matchingservice.ForceUnloadTaskQueuePartitionResponse{}, nil)
+	gomock.InOrder(stickyCancel, unload)
+
+	_, err := wh.ShutdownWorker(context.Background(), &workflowservice.ShutdownWorkerRequest{
+		Namespace:         s.testNamespace.String(),
+		TaskQueue:         "normal-task-queue",
+		StickyTaskQueue:   "sticky-task-queue",
+		WorkerInstanceKey: "worker-instance",
+		Identity:          "worker",
+	})
+	s.NoError(err)
+}
+
 func (s *WorkflowHandlerSuite) TestShutdownWorkerWithEagerPollCancellation() {
 	config := s.newConfig()
 	config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(true)
@@ -5768,18 +5803,19 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithEagerPollCancellation() {
 	taskQueue := "my-task-queue"
 	workerInstanceKey := "worker-instance-123"
 
-	// Expect cancellation for 2 task types (workflow, activity); matching fans out to partitions internally.
+	// Matching fans out the two normal queue requests internally. The sticky queue
+	// is routed separately to its owner.
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *matchingservice.CancelOutstandingWorkerPollsRequest, _ ...any) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
 			s.Equal(s.testNamespaceID.String(), req.GetNamespaceId())
 			partition, err := tqid.PartitionFromProto(req.GetTaskQueue(), req.GetNamespaceId(), req.GetTaskQueueType())
 			s.NoError(err)
-			s.True(partition.IsRoot(), "should send root partition only")
+			s.True(partition.IsRoot() || partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY)
 			s.Equal(workerInstanceKey, req.GetWorkerInstanceKey())
 			s.Equal("worker", req.GetWorkerIdentity())
 			return &matchingservice.CancelOutstandingWorkerPollsResponse{CancelledCount: 1}, nil
 		}).
-		Times(2)
+		Times(3)
 
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
 
@@ -5832,10 +5868,10 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerDeduplicatesByHost() {
 	}
 	wh.matchingClient = routingClient
 
-	// 4 partitions across 2 hosts x 2 task types = 4 RPCs (not 8).
+	// Four normal queue RPCs plus the sticky queue cancellation.
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		Return(&matchingservice.CancelOutstandingWorkerPollsResponse{CancelledCount: 1}, nil).
-		Times(4)
+		Times(5)
 
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
 
@@ -5871,10 +5907,10 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithEagerPollCancellationFronte
 	taskQueue := "my-task-queue"
 	workerInstanceKey := "worker-instance-123"
 
-	// Frontend fans out: 2 partitions x 2 task types = 4 calls
+	// Frontend fans out to four normal partitions and the sticky queue.
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		Return(&matchingservice.CancelOutstandingWorkerPollsResponse{CancelledCount: 1}, nil).
-		Times(4)
+		Times(5)
 
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
 
@@ -5916,7 +5952,7 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithCancellationError() {
 	// CancelOutstandingWorkerPolls returns an error (simulates old matching node)
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		Return(nil, serviceerror.NewUnimplemented("method not implemented")).
-		Times(2) // 2 task types (workflow, activity)
+		Times(3) // Two normal task types and the sticky queue.
 
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
 
@@ -5955,10 +5991,10 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithPartialCancellationFailure(
 	taskQueue := "my-task-queue"
 	workerInstanceKey := "worker-instance-123"
 
-	// Mixed results: some succeed, some fail (2 task types = 2 calls)
+	// Mixed results for the normal and sticky queues.
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		Return(&matchingservice.CancelOutstandingWorkerPollsResponse{CancelledCount: 1}, nil).
-		Times(1)
+		Times(2)
 	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
 		Return(nil, serviceerror.NewUnavailable("temporary error")).
 		Times(1)
