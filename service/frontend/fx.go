@@ -52,13 +52,13 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/grpcfaultstest"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -286,7 +286,8 @@ func GrpcServerOptionsProvider(
 	customInterceptors []grpc.UnaryServerInterceptor,
 	customStreamInterceptors []grpc.StreamServerInterceptor,
 	metricsHandler metrics.Handler,
-	testHooks testhooks.TestHooks,
+	failpoints *failpoint.Registry,
+	namespaceRegistry namespace.Registry,
 ) GrpcServerOptions {
 	kep := keepalive.EnforcementPolicy{
 		MinTime:             serviceConfig.KeepAliveMinTime(),
@@ -348,8 +349,14 @@ func GrpcServerOptionsProvider(
 		// TODO: Deprecate WithChainedFrontendGrpcInterceptors and provide a inner custom interceptor
 		unaryInterceptors = append(unaryInterceptors, customInterceptors...)
 	}
-	faultGenerator := grpcfaultstest.NewGenerator(testHooks)
-	if faultInterceptor := grpcfaults.UnaryServerInterceptor(faultGenerator); faultInterceptor != nil {
+	resolveNamespaceID := func(name namespace.Name) namespace.ID {
+		ns, err := namespaceRegistry.GetNamespaceWithOptions(name, namespace.GetNamespaceOptions{DisableReadthrough: true})
+		if err != nil {
+			return ""
+		}
+		return ns.ID()
+	}
+	if faultInterceptor := grpcfaults.UnaryServerInterceptor(failpoints, resolveNamespaceID); faultInterceptor != nil {
 		unaryInterceptors = append(unaryInterceptors, faultInterceptor)
 	}
 	// retry interceptor should be the most inner interceptor
@@ -361,6 +368,9 @@ func GrpcServerOptionsProvider(
 	}
 	if len(customStreamInterceptors) > 0 {
 		streamInterceptor = append(streamInterceptor, customStreamInterceptors...)
+	}
+	if faultInterceptor := grpcfaults.StreamServerInterceptor(failpoints, resolveNamespaceID); faultInterceptor != nil {
+		streamInterceptor = append(streamInterceptor, faultInterceptor)
 	}
 
 	grpcServerOptions = append(

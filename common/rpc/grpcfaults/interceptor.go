@@ -1,39 +1,60 @@
 package grpcfaults
 
 import (
-	"context"
-
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointgrpc"
 	"google.golang.org/grpc"
 )
 
-// UnaryServerInterceptor returns a unary server interceptor that checks for
-// dynamically registered fault injection callbacks before and after the handler.
-//
-// This allows tests and configured generators to register callbacks that can
-// inspect requests/responses and inject faults on demand.
-//
-// Behavior:
-// - If no request generator is registered, the handler proceeds normally.
-// - Request callbacks are checked before the handler. A matched fault can skip the handler.
-// - Response callbacks are checked after the handler with its response and error. A matched fault can replace them.
-// - If no callbacks match, the handler's response and error are returned.
-func UnaryServerInterceptor(generator Generator) grpc.UnaryServerInterceptor {
-	if generator == nil {
-		return nil
-	}
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		// Check before the handler. A fault can short-circuit the call.
-		if outcome := generator.GenerateRequest(ctx, info.FullMethod, req); outcome != nil {
-			return outcome.Response, outcome.Error
-		}
+// UnaryCall is the wrapper of a unary gRPC handler: see failpointgrpc.UnaryCall.
+var UnaryCall = failpointgrpc.UnaryCall
 
-		// Call the handler.
-		resp, err := handler(ctx, req)
+type Result = failpointgrpc.Result
 
-		// Check after the handler. A fault can replace the response or error.
-		if outcome := generator.GenerateResponse(ctx, info.FullMethod, req, resp, err); outcome != nil {
-			return outcome.Response, outcome.Error
+// StreamSend and StreamRecv are the wrappers of the messages of a gRPC server stream: see
+// failpointgrpc.StreamSend and failpointgrpc.StreamRecv.
+var (
+	StreamSend = failpointgrpc.StreamSend
+	StreamRecv = failpointgrpc.StreamRecv
+)
+
+// UnaryServerInterceptor checks for failpoints before and after the handler.
+// The optional resolver looks up names for requests without a namespace ID.
+func UnaryServerInterceptor(
+	registry *failpoint.Registry,
+	resolveNamespaceID func(namespace.Name) namespace.ID,
+) grpc.UnaryServerInterceptor {
+	return failpointgrpc.UnaryServerInterceptor(registry, scopeOf(resolveNamespaceID))
+}
+
+// StreamServerInterceptor checks for failpoints before and after each message that a handler sends or
+// receives on a server stream. The scope of a message is its method and, when the message carries one,
+// its namespace, as for a unary request. The registry can be configured after the stream opens.
+func StreamServerInterceptor(
+	registry *failpoint.Registry,
+	resolveNamespaceID func(namespace.Name) namespace.ID,
+) grpc.StreamServerInterceptor {
+	return failpointgrpc.StreamServerInterceptor(registry, scopeOf(resolveNamespaceID))
+}
+
+func scopeOf(resolveNamespaceID func(namespace.Name) namespace.ID) func(method string, message any) failpoint.Scope {
+	return func(method string, message any) failpoint.Scope {
+		var id namespace.ID
+		// TODO: requests that carry the namespace ID in another field, such as DescribeNamespaceRequest
+		// and adminservice.GetNamespaceRequest, have no namespace in their scope.
+		if request, ok := message.(interceptor.NamespaceIDGetter); ok {
+			id = namespace.ID(request.GetNamespaceId())
 		}
-		return resp, err
+		if id == "" && resolveNamespaceID != nil {
+			if request, ok := message.(interceptor.NamespaceNameGetter); ok {
+				if name := namespace.Name(request.GetNamespace()); name != "" {
+					id = resolveNamespaceID(name)
+				}
+			}
+		}
+		return append(failpointscope.NamespaceScope(id), failpointscope.Endpoint.Is(method))
 	}
 }

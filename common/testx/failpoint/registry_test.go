@@ -157,51 +157,50 @@ func (s *registrySuite) TestLookupSpecificity() {
 }
 
 func (s *registrySuite) TestRegistrationFallsThrough() {
-	s.Run("a spent registration", func(s *registrySuite) {
-		for _, tc := range []struct {
-			name     string
-			register bool
-		}{
-			{
-				name:     "AnyScope registration",
-				register: true,
-			},
-			{
-				name: "rule",
-			},
-		} {
-			s.Run(tc.name, func(s *registrySuite) {
-				registry := failpoint.NewRegistry()
-				if tc.register {
-					general := failpoint.New(testFault)
-					general.Return(errBang)
-					registry.Set(general, failpoint.AnyScope)
-				} else {
-					s.NoError(registry.SetRules(failpoint.RuleSet{
-						Rules: []failpoint.Rule{
-							{
-								Key:                   failpoint.KeyPattern(testFault.Name()),
-								ActivationProbability: 1,
-								FireProbability:       1,
-								Faults: []failpoint.Fault{
-									{Errors: []error{errBang}},
-								},
+	for _, tc := range []struct {
+		name     string
+		register bool
+	}{
+		{
+			name:     "AnyScope registration",
+			register: true,
+		},
+		{
+			name: "rule",
+		},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			if tc.register {
+				general := failpoint.New(testFault)
+				general.Return(errBang)
+				registry.Set(general, failpoint.AnyScope)
+			} else {
+				s.NoError(registry.SetRules(failpoint.RuleSet{
+					Rules: []failpoint.Rule{
+						{
+							Key:                   failpoint.KeyPattern(testFault.Name()),
+							ActivationProbability: 1,
+							FireProbability:       1,
+							Faults: []failpoint.Fault{
+								{Errors: []error{errBang}},
 							},
 						},
-					}))
-				}
+					},
+				}))
+			}
 
-				scoped := failpoint.New(testFault)
-				registry.Set(scoped, tenant.Matches("acme"))
-				s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")), "a new handle exempts its scope")
-				scoped.Return(errBoom, failpoint.Once)
-				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBoom)
-				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBang)
-				scoped.Disable()
-				s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")), "Disable exempts the scope again")
-			})
-		}
-	})
+			scoped := failpoint.New(testFault)
+			registry.Set(scoped, tenant.Matches("acme"))
+			ctx := s.Context()
+			s.NoError(testFault.Fail(ctx, registry, tenant.Is("acme")), "a new handle exempts its scope")
+			scoped.Return(errBoom, failpoint.Once)
+			s.ErrorIs(testFault.Fail(ctx, registry, tenant.Is("acme")), errBoom)
+			s.ErrorIs(testFault.Fail(ctx, registry, tenant.Is("acme")), errBang)
+			scoped.Disable()
+			s.NoError(testFault.Fail(ctx, registry, tenant.Is("acme")), "Disable exempts the scope again")
+		})
+	}
 
 	s.Run("another execution spends the action during the predicate", func(s *registrySuite) {
 		s.Synctest(func(s *registrySuite) {
@@ -221,11 +220,12 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 				return arg != "skip"
 			}))
 
+			ctx := s.Context()
 			result := make(chan error, 1)
-			go func() { result <- testFault.FailWith(s.Context(), registry, "first", tenant.Is("acme")) }()
+			go func() { result <- testFault.FailWith(ctx, registry, "first", tenant.Is("acme")) }()
 			s.Rcv(checking)
-			s.ErrorIs(testFault.FailWith(s.Context(), registry, "skip", tenant.Is("acme")), errBang, "a rejected execution falls through")
-			s.ErrorIs(testFault.FailWith(s.Context(), registry, "second", tenant.Is("acme")), errBoom)
+			s.ErrorIs(testFault.FailWith(ctx, registry, "skip", tenant.Is("acme")), errBang, "a rejected execution falls through")
+			s.ErrorIs(testFault.FailWith(ctx, registry, "second", tenant.Is("acme")), errBoom)
 			release()
 			s.ErrorIs(s.Rcv(result), errBang)
 		})
@@ -237,12 +237,13 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 		scoped := failpoint.New(testFault)
 		registry.Set(scoped, tenant.Matches("acme"))
 		scoped.Return(errBoom, failpoint.Once, failpoint.When(func(arg string) bool { return arg == "match" }))
+		ctx := s.Context()
 
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "other", tenant.Is("acme")), errBang, "a registration that is less specific decides")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "other", tenant.Is("acme")), errBang, "a registration that is less specific decides")
 		s.Zero(scoped.TotalFires(), "a rejected execution is not a fire")
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "match", tenant.Is("acme")), errBoom, "a rejected execution does not consume the one-shot")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "match", tenant.Is("acme")), errBoom, "a rejected execution does not consume the one-shot")
 		s.Equal(int64(1), scoped.TotalFires())
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "match", tenant.Is("acme")), errBang, "the spent registration falls through too")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "match", tenant.Is("acme")), errBang, "the spent registration falls through too")
 	})
 }
 
