@@ -1382,6 +1382,59 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestMixedOwnerFailover() {
 	require.Equal(t, "pending", after.GetPendingNexusOperations()[0].GetOperation())
 }
 
+func (s *WorkflowActivityHandoffReplicationSuite) startRetryingActivity(
+	ctx context.Context,
+	namespaceName string,
+	tv *testvars.TestVars,
+	retryInterval time.Duration,
+	afterHandoff bool,
+) (*workflowservice.StartWorkflowExecutionResponse, *workflowservice.PollActivityTaskQueueResponse) {
+	t := s.T()
+	t.Helper()
+	client := s.clusters[0].FrontendClient()
+	workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
+	started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: namespaceName, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: namespaceName, TaskQueue: workflowQueue, Identity: tv.WorkerIdentity(),
+	})
+	require.NoError(t, err)
+	retryPolicy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(retryInterval), MaximumInterval: durationpb.New(retryInterval), MaximumAttempts: 3}
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: namespaceName, TaskToken: workflowTask.GetTaskToken(), Identity: tv.WorkerIdentity(),
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+					StartToCloseTimeout: durationpb.New(3 * time.Hour), RetryPolicy: retryPolicy,
+					HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: common.CloneProto(retryPolicy)},
+				},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: namespaceName, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, task.GetTaskToken())
+	if afterHandoff {
+		_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: namespaceName, TaskToken: task.GetTaskToken()})
+		require.NoError(t, err)
+	}
+	_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+		Namespace: namespaceName, TaskToken: task.GetTaskToken(),
+		Failure: &failurepb.Failure{Message: "retry before failover", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+			ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
+		}},
+	})
+	require.NoError(t, err)
+	return started, task
+}
+
 func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover() {
 	for _, tc := range []struct {
 		name             string
@@ -1399,50 +1452,11 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 			ns := s.createGlobalNamespace()
 			tv := testvars.New(t)
 			client := s.clusters[0].FrontendClient()
-			workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
-			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-				Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
-			})
-			require.NoError(t, err)
-			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-				Namespace: ns, TaskQueue: workflowQueue, Identity: tv.WorkerIdentity(),
-			})
-			require.NoError(t, err)
 			retryInterval := time.Hour
 			if tc.originalDeadline {
 				retryInterval = 45 * time.Second
 			}
-			longRetry := &commonpb.RetryPolicy{InitialInterval: durationpb.New(retryInterval), MaximumInterval: durationpb.New(retryInterval), MaximumAttempts: 3}
-			options := &activitypb.HandoffOptions{RetryPolicy: common.CloneProto(longRetry)}
-			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Namespace: ns, TaskToken: workflowTask.GetTaskToken(), Identity: tv.WorkerIdentity(),
-				Commands: []*commandpb.Command{{
-					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-							ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
-							StartToCloseTimeout: durationpb.New(3 * time.Hour), RetryPolicy: longRetry, HandoffOptions: options,
-						},
-					},
-				}},
-			})
-			require.NoError(t, err)
-			task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
-			})
-			require.NoError(t, err)
-			require.NotEmpty(t, task.GetTaskToken())
-			if tc.afterHandoff {
-				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
-				require.NoError(t, err)
-			}
-			_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
-				Namespace: ns, TaskToken: task.GetTaskToken(),
-				Failure: &failurepb.Failure{Message: "retry before failover", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
-					ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
-				}},
-			})
-			require.NoError(t, err)
+			started, task := s.startRetryingActivity(ctx, ns, tv, retryInterval, tc.afterHandoff)
 			describe := &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
 			}
@@ -1577,46 +1591,7 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestUpdatedPendingRetryPolicyB
 			ns := s.createGlobalNamespace()
 			tv := testvars.New(t)
 			client := s.clusters[0].FrontendClient()
-			workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
-			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-				Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
-			})
-			require.NoError(t, err)
-			workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-				Namespace: ns, TaskQueue: workflowQueue, Identity: tv.WorkerIdentity(),
-			})
-			require.NoError(t, err)
-			longRetry := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Hour), MaximumInterval: durationpb.New(time.Hour), MaximumAttempts: 3}
-			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Namespace: ns, TaskToken: workflowTask.GetTaskToken(), Identity: tv.WorkerIdentity(),
-				Commands: []*commandpb.Command{{
-					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-							ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
-							StartToCloseTimeout: durationpb.New(3 * time.Hour), RetryPolicy: longRetry,
-							HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: common.CloneProto(longRetry)},
-						},
-					},
-				}},
-			})
-			require.NoError(t, err)
-			task, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
-			})
-			require.NoError(t, err)
-			require.NotEmpty(t, task.GetTaskToken())
-			if tc.afterHandoff {
-				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
-				require.NoError(t, err)
-			}
-			_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
-				Namespace: ns, TaskToken: task.GetTaskToken(),
-				Failure: &failurepb.Failure{Message: "retry before failover", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
-					ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"},
-				}},
-			})
-			require.NoError(t, err)
+			started, task := s.startRetryingActivity(ctx, ns, tv, time.Hour, tc.afterHandoff)
 			execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
 			describe := &workflowservice.DescribeWorkflowExecutionRequest{Namespace: ns, Execution: execution}
 			original, err := client.DescribeWorkflowExecution(ctx, describe)
