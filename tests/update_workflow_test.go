@@ -4796,7 +4796,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 	case query2Res = <-query2ResultCh:
 		cancelQueries() // Cancel 1st query to avoid waiting for it after 2nd query already failed and cleared WF context.
 		query1Res = s.Rcv(query1ResultCh)
-	case <-s.Context().Done():
+	case <-s.Done():
 		s.FailNow("timed out waiting for the first query to return")
 	}
 
