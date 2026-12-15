@@ -2854,7 +2854,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 
 func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeoutOnNormalTaskQueue() {
 	env := testcore.NewEnv(s.T())
-	mustStartWorkflow(env, env.Tv())
+	runID := mustStartWorkflow(env, env.Tv())
 
 	wtHandlerCalls := 0
 	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
@@ -2888,6 +2888,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 		case 1:
 			return nil, nil
 		case 2:
+			s.Len(task.Messages, 1, "task history: %v", task.GetHistory())
 			updRequestMsg := task.Messages[0]
 			updRequest := protoutils.UnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
 
@@ -2922,11 +2923,22 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 	// which will time out in 5 seconds and create new normal WT.
 	updateResultCh := sendUpdateNoError(env, env.Tv())
 
-	// TODO: it would be nice to shutdown matching before sending an update to emulate case which is actually being tested here.
-	//  But test infrastructure doesn't support it. 5 seconds sleep will cause same observable effect.
-	env.Logger.Info("Sleep 5+ seconds to make sure tasks.SpeculativeWorkflowTaskScheduleToStartTimeout time has passed.")
-	time.Sleep(5*time.Second + 100*time.Millisecond) //nolint:forbidigo
-	env.Logger.Info("Sleep 5+ seconds is done.")
+	tv := env.Tv().WithRunID(runID)
+	s.WaitForHistoryEventsSuffix(`
+	  5 WorkflowTaskScheduled
+	  6 WorkflowTaskTimedOut
+	  7 WorkflowTaskScheduled
+	`, env.RequireHistoryFunc(s, tv.WorkflowExecution()), 15*time.Second, 200*time.Millisecond)
+
+	// Matching tries to start the speculative task after the timer has replaced it.
+	_, err = env.GetTestCluster().HistoryClient().RecordWorkflowTaskStarted(s.Context(), &historyservice.RecordWorkflowTaskStartedRequest{
+		NamespaceId:       env.NamespaceID().String(),
+		WorkflowExecution: tv.WorkflowExecution(),
+		ScheduledEventId:  5,
+		RequestId:         tv.RequestID(),
+		PollRequest:       &workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: tv.TaskQueue()},
+	})
+	s.ErrorAs(err, new(*serviceerror.NotFound))
 
 	// Process update in workflow.
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
@@ -3291,56 +3303,22 @@ func (s *WorkflowUpdateSuite) TestCompleteWorkflow_AbortUpdates() {
 					tv = tv.WithRunID(runID)
 				}
 
-				wtHandlerCalls := 0
-				wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
-					wtHandlerCalls++
-					switch wtHandlerCalls {
-					case 1:
-						// Completes first WT with empty command list.
-						return nil, nil
-					case 2:
-						return append(tc.commands(env, env.Tv()), wfCC.command(env.Tv())), nil
-					default:
-						s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
-						return nil, nil
-					}
-				}
-
-				msgHandlerCalls := 0
-				msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
-					msgHandlerCalls++
-					switch msgHandlerCalls {
-					case 1:
-						return nil, nil
-					case 2:
-						updRequestMsg := task.Messages[0]
-						return tc.messages(env, env.Tv(), updRequestMsg), nil
-					default:
-						s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
-						return nil, nil
-					}
-				}
-
-				//nolint:staticcheck // SA1019 TaskPoller replacement needed
-				poller := &testcore.TaskPoller{
-					Client:              env.FrontendClient(),
-					Namespace:           env.Namespace().String(),
-					TaskQueue:           env.Tv().TaskQueue(),
-					Identity:            env.Tv().WorkerIdentity(),
-					WorkflowTaskHandler: wtHandler,
-					MessageHandler:      msgHandler,
-					Logger:              env.Logger,
-					T:                   s.T(),
-				}
-
 				// Drain first WT.
-				_, err := poller.PollAndProcessWorkflowTask()
+				_, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
 				s.NoError(err)
 
 				updateResultCh := sendUpdate(s.Context(), env, tv)
 
-				// Complete workflow.
-				_, err = poller.PollAndProcessWorkflowTask()
+				// Close the workflow on the task carrying the admitted update.
+				_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(),
+					func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+						s.Len(task.Messages, 1, "task history: %v", task.GetHistory())
+						s.Equal(tv.UpdateID(), task.Messages[0].GetProtocolInstanceId())
+						return &workflowservice.RespondWorkflowTaskCompletedRequest{
+							Commands: append(tc.commands(env, env.Tv()), wfCC.command(env.Tv())),
+							Messages: tc.messages(env, env.Tv(), task.Messages[0]),
+						}, nil
+					})
 				s.NoError(err)
 
 				updateResult := <-updateResultCh
@@ -3373,9 +3351,6 @@ func (s *WorkflowUpdateSuite) TestCompleteWorkflow_AbortUpdates() {
 				})
 				s.NoError(err)
 				s.Equal(wfCC.finalStatus, descResp.WorkflowExecutionInfo.Status)
-
-				s.Equal(2, wtHandlerCalls)
-				s.Equal(2, msgHandlerCalls)
 			})
 		}
 	}

@@ -69,9 +69,9 @@ func Invoke(
 
 			workflowTask := mutableState.GetWorkflowTaskByID(scheduledEventID)
 			if workflowTask == nil {
-				// This can happen if (one of):
-				//  - WFT is already completed as a result of another call (safe to drop this WFT),
-				//  - Speculative WFT is lost (ScheduleToStart timeout for speculative WFT will recreate it).
+				// Matching can race a speculative task's timeout and try to start
+				// the old task. Preserve the admitted updates for its replacement.
+				workflowLease.GetReleaseFn()(nil)
 				return nil, serviceerror.NewNotFound("Workflow task not found.")
 			}
 			if req.GetStamp() != mutableState.GetExecutionInfo().GetWorkflowTaskStamp() {

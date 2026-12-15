@@ -11,23 +11,78 @@ import (
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/effect"
+	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/server/service/history/workflow"
+	"go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
 )
+
+func TestStaleStartPreservesAdmittedUpdate(t *testing.T) {
+	const updateID = "update"
+	ctx := t.Context()
+	ctrl := gomock.NewController(t)
+	sh := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{RangeId: 1}, tests.NewDynamicConfig())
+	defer sh.StopForTest()
+	sh.Resource.ClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(false).AnyTimes()
+	c := cache.NewHostLevelCache(sh.GetConfig(), sh.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
+	we := &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: uuid.NewString()}
+	wc, release, err := c.GetOrCreateWorkflowExecution(ctx, sh, tests.NamespaceID, we, locks.PriorityHigh)
+	require.NoError(t, err)
+	ms := historyi.NewMockMutableState(ctrl)
+	ms.EXPECT().GetNamespaceEntry().Return(tests.GlobalNamespaceEntry).AnyTimes()
+	ms.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
+	ms.EXPECT().VisitUpdates(gomock.Any()).AnyTimes()
+	ms.EXPECT().GetCompletedUpdate(ctx, updateID).Return(nil, serviceerror.NewNotFound("missing"))
+	ms.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+	ms.EXPECT().IsDirty().Return(false).AnyTimes()
+	ms.EXPECT().GetQueryRegistry().Return(workflow.NewQueryRegistry()).AnyTimes()
+	ms.EXPECT().RemoveSpeculativeWorkflowTaskTimeoutTask().AnyTimes()
+	ms.EXPECT().GetWorkflowTaskByID(int64(5)).Return(nil)
+	// Admit the update while the original task is pending.
+	wc.(*workflow.ContextImpl).MutableState = ms
+	reg := wc.UpdateRegistry(ctx)
+	upd, _, err := reg.FindOrCreate(ctx, updateID)
+	require.NoError(t, err)
+	req := &updatepb.Request{
+		Meta:  &updatepb.Meta{UpdateId: updateID},
+		Input: &updatepb.Input{Name: "handler"},
+	}
+	require.NoError(t, upd.Admit(req, workflow.WithEffects(effect.Immediate(ctx), ms)))
+
+	// Matching delivers the stale start after the replacement was scheduled.
+	checker := api.NewMockWorkflowConsistencyChecker(ctrl)
+	checker.EXPECT().GetWorkflowLease(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(api.NewWorkflowLease(wc, release, ms), nil)
+	_, err = Invoke(ctx, &historyservice.RecordWorkflowTaskStartedRequest{WorkflowExecution: we, ScheduledEventId: 5}, sh, nil, nil, nil, checker)
+	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+
+	// Reacquire the workflow as the start of the replacement task would.
+	wc, release, err = c.GetOrCreateWorkflowExecution(ctx, sh, tests.NamespaceID, we, locks.PriorityHigh)
+	require.NoError(t, err)
+	defer release(nil)
+	wc.(*workflow.ContextImpl).MutableState = ms
+	messages := wc.UpdateRegistry(ctx).Send(ctx, true, 8)
+	require.Len(t, messages, 1)
+	require.Equal(t, updateID, messages[0].GetProtocolInstanceId())
+}
 
 type mutableStateModifier func(*historyi.MockMutableState)
 
