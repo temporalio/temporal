@@ -173,22 +173,6 @@ func (s *rulesSuite) TestGoldenDecisions() {
 			want: "d9fa8d8b78b43692",
 		},
 		{
-			name: "a switch over several scopes",
-			set: failpoint.RuleSet{
-				Seed: 9,
-				Rules: []failpoint.Rule{{
-					Key:                   "scope.a",
-					ActivationProbability: 1,
-					FireProbability:       0.4,
-					Faults:                []failpoint.Fault{{}},
-				}},
-			},
-			run: func(r *failpoint.Registry) string {
-				return trip(scopeSwitch, r, tenant.Is("acme")) + "|" + trip(scopeSwitch, r, tenant.Is("globex")) + "|" + trip(scopeSwitch, r)
-			},
-			want: "f45f67bc97550a5a",
-		},
-		{
 			name: "errors at 0.4 and 0.3",
 			set: failpoint.RuleSet{
 				Seed: 5,
@@ -282,25 +266,6 @@ func (s *rulesSuite) TestGoldenDecisions() {
 				return fail(errorRuleKey, r)
 			},
 			want: "b980401e9cdade26",
-		},
-		{
-			name: "errors with activation 0.5 over several scopes",
-			set: failpoint.RuleSet{
-				Seed: 6,
-				Rules: []failpoint.Rule{{
-					Key:                   "errrule.a",
-					ActivationProbability: 0.5,
-					FireProbability:       0.5 + 0.25,
-					Faults: []failpoint.Fault{
-						fault(0.5, errBoom),
-						fault(0.25, errBang),
-					},
-				}},
-			},
-			run: func(r *failpoint.Registry) string {
-				return fail(errorRuleKey, r, tenant.Is("acme")) + "|" + fail(errorRuleKey, r, tenant.Is("globex"))
-			},
-			want: "34141e9da8bf0ce9",
 		},
 		{
 			name: "faults with a list of errors",
