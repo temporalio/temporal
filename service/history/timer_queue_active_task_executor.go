@@ -285,14 +285,12 @@ func clearExpiredActivityHeartbeatTimer(ctx context.Context, mutableState histor
 	if task.TimeoutType != enumspb.TIMEOUT_TYPE_HEARTBEAT || !ok || !queues.IsTimeExpired(task, task.GetVisibilityTime(), mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis)) {
 		return false, nil
 	}
-	if mutableState.ChasmEnabled() {
-		wf, _, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
-		if err != nil {
-			return false, err
-		}
-		if wf.HasActivity(ai.GetScheduledEventId()) {
-			return false, nil
-		}
+	owned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, ai.GetScheduledEventId())
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		return false, nil
 	}
 	if err := mutableState.UpdateActivityTaskStatusWithTimerHeartbeat(ai.ScheduledEventId, ai.TimerTaskStatus&^workflow.TimerTaskStatusCreatedHeartbeat, nil); err != nil {
 		return false, err

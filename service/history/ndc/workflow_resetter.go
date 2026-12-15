@@ -661,12 +661,12 @@ func (r *workflowResetterImpl) failInflightActivity(
 			}); err != nil {
 				return err
 			}
-			wf, chasmCtx, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+			chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 			if err != nil {
 				return err
 			}
-			if wf != nil {
-				wf.RebaseActivityForWorkflowReset(chasmCtx, ai.GetScheduledEventId(), now)
+			if chasmWorkflow != nil {
+				chasmWorkflow.RebaseActivityForWorkflowReset(chasmContext, ai.GetScheduledEventId(), now)
 			}
 
 		case common.TransientEventID:
@@ -685,12 +685,12 @@ func (r *workflowResetterImpl) failInflightActivity(
 			); err != nil {
 				return err
 			}
-			wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+			chasmWorkflow, _, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 			if err != nil {
 				return err
 			}
-			if wf != nil {
-				wf.RemoveActivity(ai.GetScheduledEventId())
+			if chasmWorkflow != nil {
+				chasmWorkflow.RemoveActivity(ai.GetScheduledEventId())
 			}
 		}
 	}

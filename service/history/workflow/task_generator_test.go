@@ -19,6 +19,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/cluster"
@@ -46,6 +47,38 @@ import (
 type testConfig struct {
 	Name     string
 	ConfigFn func(config *testParams)
+}
+
+func TestIsChasmOwnedActivity(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("CHASM lookup failed")
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		present bool
+		err     error
+	}{
+		{name: "CHASM disabled"},
+		{name: "mutable state activity", enabled: true},
+		{name: "CHASM activity", enabled: true, present: true},
+		{name: "lookup error", enabled: true, err: lookupErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().ChasmEnabled().Return(tc.enabled)
+			if tc.enabled {
+				wf := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *activity.Activity]{}}
+				if tc.present {
+					wf.Activities[123] = chasm.Field[*activity.Activity]{}
+				}
+				ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, nil, tc.err)
+			}
+			owned, err := IsChasmOwnedActivity(t.Context(), ms, 123)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.present, owned)
+		})
+	}
 }
 
 type testParams struct {

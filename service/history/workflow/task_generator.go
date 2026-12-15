@@ -580,7 +580,7 @@ func (r *TaskGeneratorImpl) GenerateActivityTasks(
 	activityScheduledEventID int64,
 ) error {
 	// CHASM-owned activities manage their own dispatch tasks.
-	owned, err := r.isChasmOwnedActivity(activityScheduledEventID)
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityScheduledEventID)
 	if err != nil {
 		return err
 	}
@@ -608,7 +608,7 @@ func (r *TaskGeneratorImpl) GenerateActivityTasks(
 
 func (r *TaskGeneratorImpl) GenerateActivityRetryTasks(activityInfo *persistencespb.ActivityInfo) error {
 	// CHASM-owned activities manage their own retry tasks.
-	owned, err := r.isChasmOwnedActivity(activityInfo.GetScheduledEventId())
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityInfo.GetScheduledEventId())
 	if err != nil {
 		return err
 	}
@@ -627,17 +627,6 @@ func (r *TaskGeneratorImpl) GenerateActivityRetryTasks(activityInfo *persistence
 		Stamp:               activityInfo.Stamp,
 	})
 	return nil
-}
-
-func (r *TaskGeneratorImpl) isChasmOwnedActivity(scheduledEventID int64) (bool, error) {
-	if !r.mutableState.ChasmEnabled() {
-		return false, nil
-	}
-	wf, _, err := r.mutableState.ChasmWorkflowComponentReadOnly(context.Background())
-	if err != nil {
-		return false, err
-	}
-	return wf.HasActivity(scheduledEventID), nil
 }
 
 func (r *TaskGeneratorImpl) GenerateWorkerCommandsTasks(commands []*workerpb.WorkerCommand, controlQueue string) error {

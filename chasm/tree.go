@@ -3306,7 +3306,7 @@ func (n *Node) applyUpdates(
 			node.serializedNode = updatedNode
 			if wasPlaceholder {
 				// Child updates can create an empty parent before its own update arrives.
-				// Its incoming physical task statuses belong to the source cluster.
+				// Reset source-cluster task statuses so this cluster generates its own tasks.
 				node.resetTaskStatus()
 			}
 			n.clearAncestorNodeValues(node.parent)
