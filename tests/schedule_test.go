@@ -45,7 +45,6 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protodiff"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -55,7 +54,6 @@ import (
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
-	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -6697,8 +6695,8 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 			env.registerCountingWorkflow(wt, &runs)
 			// Reject every start-workflow request that carries the ID of the first one, with an APS limit.
 			startFailpoint := env.InjectFailpoint(
-				grpcfaults.Call.Before(),
-				failpointtest.Scoped(failpointscope.Endpoint.Matches(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName)),
+				grpcfaults.UnaryCall.Before(),
+				testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
 			)
 			startFailpoint.CallWith(func(_ context.Context, request *workflowservice.StartWorkflowExecutionRequest) error {
 				id := request.GetRequestId()

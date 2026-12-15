@@ -21,7 +21,6 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
-	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/grpc/codes"
 )
 
@@ -126,9 +125,7 @@ func (s *failpointSuite) TestGRPCFailpoint() {
 	_, err := env.RegisterNamespace(ctx, other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
 	s.NoError(err)
 
-	env.InjectFailpoint(grpcfaults.Call.Before(), failpointtest.Scoped(
-		failpointscope.Endpoint.Matches(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
-	)).Return(serviceerror.NewUnavailable("injected gRPC failure"))
+	env.InjectFailpoint(grpcfaults.UnaryCall.Before(), testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName)).Return(serviceerror.NewUnavailable("injected gRPC failure"))
 
 	client := env.FrontendClient()
 	start := func(namespace string) error {

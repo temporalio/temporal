@@ -199,30 +199,46 @@ You'll find a fully initialized task poller in any functional test suite, look f
 
 _NOTE: The previous `testcore.TaskPoller` has been deprecated and should not be used in new code._
 
-### RPC fault injection
+### Fault injection
 
-RPC fault injection requires a failpoint registry. Test clusters supply one automatically. A
-server can enable its registry with the static `failpoints.enabled` setting. The interceptors
-bypass scope extraction until the registry has had a failpoint or a nonempty rule set installed.
+Failpoints inject faults at named places in the server. Test clusters supply the registry that holds
+them, and a server enables its own with the static `failpoints.enabled` setting.
 
 `env.InjectFailpoint` registers a failpoint in the test's namespace and removes it at cleanup.
 The test fails if the failpoint never fires unless you pass `failpointtest.MayNotFire()`.
-Use `failpointtest.Scoped` with `failpointscope.Endpoint.Matches` to select a full gRPC method
-or an HTTP method and escaped path.
+Use `testcore.OnEndpoint` to select a full gRPC method or an HTTP method and escaped path.
+
+Set a process's rules with the `testing.failpointRules` dynamic config setting. Rules are read
+at startup and reloaded when the dynamic config client sends a change notification. With a client
+that cannot notify, changes take effect at the next restart. Invalid updates preserve the previous
+rules.
+
+### RPC fault injection
+
+The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
+outbound HTTP calls.
 
 #### gRPC fault injection
 
 ```go
-env.InjectFailpoint(grpcfaults.Call.Before(), failpointtest.Scoped(
-    failpointscope.Endpoint.Matches(matchingservice.MatchingService_AddWorkflowTask_FullMethodName),
-)).Return(serviceerror.NewNotFound("injected fault"))
+env.InjectFailpoint(
+    grpcfaults.UnaryCall.Before(),
+    testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName),
+).Return(serviceerror.NewNotFound("injected fault"))
 ```
 
-`grpcfaults.Call.Before()` selects `grpc.unary.before`. An error skips the unary handler.
-`grpcfaults.Call.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
+`grpcfaults.UnaryCall.Before()` selects `grpc.unary.before`. An error skips the unary handler.
+`grpcfaults.UnaryCall.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
 model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
 the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
 when a failpoint can match several request types. These keys apply to unary RPCs.
+
+`grpcfaults.StreamSend` and `grpcfaults.StreamRecv` select `grpc.stream.send.before`,
+`grpc.stream.send.after`, `grpc.stream.recv.before`, and `grpc.stream.recv.after`. The send
+keys use the outgoing message's scope. The before-receive key has only the method scope, and
+the after-receive key runs only after a successful receive and uses the received message's scope.
+Each message checks whether the registry is configured when the send or receive starts. Rules
+and registrations added after a stream opens can affect subsequent messages.
 
 #### HTTP fault injection
 
@@ -233,13 +249,16 @@ to inject a transport failure. Returning `nil` lets the request proceed or prese
 of the call. Both result types expose `Request`, `Response`, and `Err`. An HTTP after callback
 can modify the returned response in place.
 
+Use `failpointhttp.NewWrapper` to instrument another HTTP client call with a registry and
+an optional request scope function.
+
 ```go
-env.InjectFailpoint(httpfaults.Call.After(), failpointtest.Scoped(
-    failpointscope.Endpoint.Matches("POST /callback"),
-)).CallWith(func(_ context.Context, result httpfaults.Result) error {
+env.InjectFailpoint(
+    httpfaults.Call.After(),
+    testcore.OnEndpoint("POST /callback"),
+).CallWith(func(_ context.Context, result httpfaults.Result) error {
     if result.Response != nil {
-        result.Response.StatusCode = http.StatusServiceUnavailable
-        result.Response.Status = "503 Service Unavailable"
+        httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
     }
     return nil
 })

@@ -44,7 +44,7 @@ func (s *interceptorSuite) TestHandlerScope() {
 		s.Run(tc.name, func(s *interceptorSuite) {
 			var requestScope failpoint.Scope
 			if tc.configured {
-				fp := failpoint.New(grpcfaults.Call.After())
+				fp := failpoint.New(grpcfaults.UnaryCall.After())
 				fp.Return(nil)
 				tc.registry.Set(fp, failpoint.AnyScope)
 				requestScope = failpoint.Scope{failpointscope.Endpoint.Is(method), failpointscope.NamespaceID.Is("target-id")}
@@ -77,7 +77,7 @@ func (s *interceptorSuite) TestHandlerScope() {
 			streamHandler := func(_ any, stream grpc.ServerStream) error {
 				// Before the first message the stream carries no scope.
 				s.Empty(failpoint.ScopeFrom(stream.Context()))
-				if !tc.configured {
+				if tc.registry == nil {
 					s.Same(serverStream, stream)
 				}
 				var message workflowservice.StartWorkflowExecutionRequest
@@ -114,58 +114,56 @@ func (s *requestStream) RecvMsg(message any) error {
 }
 
 func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
-	for _, key := range []failpoint.FaultKey{grpcfaults.Call.Before(), grpcfaults.Call.After()} {
-		s.Run(key.Name(), func(s *interceptorSuite) {
-			registry := failpoint.NewRegistry()
-			spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
-				Key:                   key.Name(),
-				ActivationProbability: new(1.0),
-				Scope:                 map[string]string{failpointscope.NamespaceIDName: "target-id", failpointscope.EndpointName: "/test.Service/Start"},
-				FireProbability:       new(1.0),
-				Errors:                map[string]*float64{"persistence.Unavailable": new(1.0)},
-			}}}
-			rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
-			s.NoError(err)
-			s.NoError(registry.SetRules(rules))
+	injectedErr := faultinjection.ErrRuleUnavailable
+	key := grpcfaults.UnaryCall.Before()
+	registry := failpoint.NewRegistry()
+	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+		Key:                   key.Name(),
+		ActivationProbability: new(1.0),
+		Scope:                 map[string]string{failpointscope.NamespaceIDName: "target-id", failpointscope.EndpointName: "/test.Service/Start"},
+		FireProbability:       new(1.0),
+		Errors:                map[string]*float64{"persistence.Unavailable": new(1.0)},
+	}}}
+	rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
+	s.NoError(err)
+	s.NoError(registry.SetRules(rules))
 
-			start := &workflowservice.StartWorkflowExecutionRequest{Namespace: "target"}
-			startWithID := struct {
-				*workflowservice.StartWorkflowExecutionRequest
-				*matchingservice.AddWorkflowTaskRequest
-			}{start, &matchingservice.AddWorkflowTaskRequest{NamespaceId: "target-id"}}
-			for _, tc := range []struct {
-				name, method string
-				req          any
-				noResolver   bool
-				lookupName   namespace.Name
-				want         error
-			}{
-				{name: "matching namespace name resolves to ID", method: "/test.Service/Start", req: start, lookupName: "target", want: faultinjection.ErrRuleUnavailable},
-				{name: "another namespace", method: "/test.Service/Start", req: &matchingservice.AddWorkflowTaskRequest{NamespaceId: "other-id"}},
-				{name: "another method", method: "/test.Service/Stop", req: startWithID},
-				{name: "namespace ID bypasses resolver", method: "/test.Service/Start", req: startWithID, want: faultinjection.ErrRuleUnavailable},
-				{
-					name: "namespace name without resolver", method: "/test.Service/Start", noResolver: true,
-					req: &workflowservice.StartWorkflowExecutionRequest{Namespace: "target-id"},
-				},
-			} {
-				s.Run(tc.name, func(s *interceptorSuite) {
-					var resolveNamespaceID func(namespace.Name) namespace.ID
-					if !tc.noResolver {
-						resolveNamespaceID = func(name namespace.Name) namespace.ID {
-							s.NotEmpty(tc.lookupName, "unexpected namespace lookup")
-							s.Equal(tc.lookupName, name)
-							return namespace.ID(name + "-id")
-						}
-					}
-					intercept := grpcfaults.UnaryServerInterceptor(registry, resolveNamespaceID)
-					resp, err := intercept(s.Context(), tc.req, &grpc.UnaryServerInfo{FullMethod: tc.method},
-						func(context.Context, any) (any, error) { return "response", nil })
-					s.ErrorIs(err, tc.want)
-					if tc.want == nil {
-						s.Equal("response", resp)
-					}
-				})
+	start := &workflowservice.StartWorkflowExecutionRequest{Namespace: "target"}
+	startWithID := struct {
+		*workflowservice.StartWorkflowExecutionRequest
+		*matchingservice.AddWorkflowTaskRequest
+	}{start, &matchingservice.AddWorkflowTaskRequest{NamespaceId: "target-id"}}
+	for _, tc := range []struct {
+		name, method string
+		req          any
+		noResolver   bool
+		lookupName   namespace.Name
+		want         error
+	}{
+		{name: "matching namespace name resolves to ID", method: "/test.Service/Start", req: start, lookupName: "target", want: injectedErr},
+		{name: "another namespace", method: "/test.Service/Start", req: &matchingservice.AddWorkflowTaskRequest{NamespaceId: "other-id"}},
+		{name: "another method", method: "/test.Service/Stop", req: startWithID},
+		{name: "namespace ID bypasses resolver", method: "/test.Service/Start", req: startWithID, want: injectedErr},
+		{
+			name: "namespace name without resolver", method: "/test.Service/Start", noResolver: true,
+			req: &workflowservice.StartWorkflowExecutionRequest{Namespace: "target-id"},
+		},
+	} {
+		s.Run(tc.name, func(s *interceptorSuite) {
+			var resolveNamespaceID func(namespace.Name) namespace.ID
+			if !tc.noResolver {
+				resolveNamespaceID = func(name namespace.Name) namespace.ID {
+					s.NotEmpty(tc.lookupName, "unexpected namespace lookup")
+					s.Equal(tc.lookupName, name)
+					return namespace.ID(name + "-id")
+				}
+			}
+			intercept := grpcfaults.UnaryServerInterceptor(registry, resolveNamespaceID)
+			resp, err := intercept(s.Context(), tc.req, &grpc.UnaryServerInfo{FullMethod: tc.method},
+				func(context.Context, any) (any, error) { return "response", nil })
+			s.ErrorIs(err, tc.want)
+			if tc.want == nil {
+				s.Equal("response", resp)
 			}
 		})
 	}

@@ -74,6 +74,32 @@ func (s *streamSuite) TestNoFailpointPassesMessagesAndErrorsThrough() {
 	s.Equal([]any{message}, stream.received)
 }
 
+func (s *streamSuite) TestFailpointInstalledAfterStreamOpens() {
+	for _, tc := range []struct {
+		key     failpoint.FaultKey
+		message func(grpc.ServerStream, any) error
+	}{
+		{failpointgrpc.StreamSend.Before(), grpc.ServerStream.SendMsg},
+		{failpointgrpc.StreamRecv.After(), grpc.ServerStream.RecvMsg},
+	} {
+		s.Run(tc.key.Name(), func(s *streamSuite) {
+			registry := failpoint.NewRegistry()
+			stream := &fakeStream{ctx: s.Context()}
+			injected := errors.New("injected")
+			scope := func(string, any) failpoint.Scope {
+				s.True(registry.Configured(), "scope computed for an unconfigured registry")
+				return nil
+			}
+			s.NoError(onStream(registry, scope, stream, func(ss grpc.ServerStream) error {
+				s.NoError(tc.message(ss, "first"))
+				failpointtest.Inject(s.T(), registry, tc.key).Return(injected)
+				s.ErrorIs(tc.message(ss, "second"), injected)
+				return nil
+			}))
+		})
+	}
+}
+
 func (s *streamSuite) TestSendFaults() {
 	injected := errors.New("injected")
 	message := new("message")
@@ -200,13 +226,36 @@ func (s *streamSuite) TestRecvScopeAndTheEndOfTheStream() {
 		failpointtest.Inject(s.T(), registry, failpointgrpc.StreamRecv.After(), failpointtest.Scoped(tenant.Matches("target"))).Return(injected)
 		stream := &fakeStream{ctx: s.Context(), recv: playback("other", "target", "other")}
 		destination := new("")
-		s.NoError(onStream(registry, scope, stream, func(ss grpc.ServerStream) error {
+		var scopedMessages []string
+		countedScope := func(method string, message any) failpoint.Scope {
+			if message != nil {
+				scopedMessages = append(scopedMessages, *message.(*string))
+			}
+			return scope(method, message)
+		}
+		s.NoError(onStream(registry, countedScope, stream, func(ss grpc.ServerStream) error {
 			s.NoError(ss.RecvMsg(destination))
+			s.Equal(failpoint.Scope{tenant.Is("other")}, failpoint.ScopeFrom(ss.Context()))
 			s.ErrorIs(ss.RecvMsg(destination), injected)
 			// The destination still holds the previous message, which does not decide the scope of the next.
 			s.NoError(ss.RecvMsg(destination))
 			return nil
 		}))
+		s.Equal([]string{"other", "target", "other"}, scopedMessages)
+	})
+
+	s.Run("a failed receive leaves the previous message in the destination", func(s *streamSuite) {
+		registry := failpoint.NewRegistry()
+		after := failpointtest.Inject(s.T(), registry, failpointgrpc.StreamRecv.After(),
+			failpointtest.Scoped(tenant.Matches("target")), failpointtest.MayNotFire())
+		after.Return(injected)
+		recvErr := errors.New("recv")
+		stream := &fakeStream{ctx: s.Context(), recvErr: recvErr}
+		s.NoError(onStream(registry, scope, stream, func(ss grpc.ServerStream) error {
+			s.ErrorIs(ss.RecvMsg(new("target")), recvErr)
+			return nil
+		}))
+		s.Zero(after.TotalFires())
 	})
 
 	s.Run("a clean end of the stream is not replaced", func(s *streamSuite) {

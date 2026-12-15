@@ -15,6 +15,9 @@ var Call = failpointhttp.Call
 
 type Result = failpointhttp.Result
 
+// SetStatus sets the status code of a response and its status text: see failpointhttp.SetStatus.
+var SetStatus = failpointhttp.SetStatus
+
 type Wrapper struct {
 	registry *failpoint.Registry
 }

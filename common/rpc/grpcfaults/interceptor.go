@@ -9,8 +9,8 @@ import (
 	"google.golang.org/grpc"
 )
 
-// Call is the wrapper of a unary gRPC handler: see failpointgrpc.Call.
-var Call = failpointgrpc.Call
+// UnaryCall is the wrapper of a unary gRPC handler: see failpointgrpc.UnaryCall.
+var UnaryCall = failpointgrpc.UnaryCall
 
 type Result = failpointgrpc.Result
 
@@ -32,7 +32,7 @@ func UnaryServerInterceptor(
 
 // StreamServerInterceptor checks for failpoints before and after each message that a handler sends or
 // receives on a server stream. The scope of a message is its method and, when the message carries one,
-// its namespace, as for a unary request.
+// its namespace, as for a unary request. The registry can be configured after the stream opens.
 func StreamServerInterceptor(
 	registry *failpoint.Registry,
 	resolveNamespaceID func(namespace.Name) namespace.ID,
