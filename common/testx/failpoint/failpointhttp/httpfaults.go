@@ -12,6 +12,10 @@ import (
 // http.call.after fires after it returned.
 var Call = failpoint.NewWrapper("http.call", "an outbound HTTP call")
 
+// Caller makes an outbound HTTP call. It is an alias, so the named function types of the callers
+// are assignable to it.
+type Caller = func(*http.Request) (*http.Response, error)
+
 // Result is the argument supplied to callbacks on the after key. Its request is the *http.Request.
 type Result = failpoint.Result[*http.Response]
 
@@ -24,7 +28,7 @@ func NewWrapper(registry *failpoint.Registry, scope func(*http.Request) failpoin
 	return Wrapper{registry: registry, scope: scope}
 }
 
-func (w Wrapper) Wrap(inner func(*http.Request) (*http.Response, error)) func(*http.Request) (*http.Response, error) {
+func (w Wrapper) Wrap(inner Caller) Caller {
 	if w.registry == nil {
 		return inner
 	}
