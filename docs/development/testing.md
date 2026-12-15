@@ -277,19 +277,13 @@ key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflo
 env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
 ```
 
-`Return` injects the error on every matching call. To inject it only once, configure the failpoint
-with `Call` and use an atomic guard.
+`Return` injects the error on every matching call by default. Pass `failpoint.Once` to inject it
+on the first matching call.
 
 ```go
 env := testcore.NewEnv(t)
 key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
-var injected atomic.Bool
-env.InjectFailpoint(key).Call(func(context.Context) error {
-	if injected.CompareAndSwap(false, true) {
-		return serviceerror.NewUnavailable("injected persistence failure")
-	}
-	return nil
-})
+env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"), failpoint.Once)
 ```
 
 The `testcore.WithFailpoint` option configures a failpoint before services start on a dedicated

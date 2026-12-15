@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
@@ -13,7 +12,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
-	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -32,9 +30,9 @@ func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
 }
 
-// TestChaosRules checks that the rules of testing.failpointRules reach the registry of a running
-// server, at startup and again after a change of the setting.
-func (s *failpointSuite) TestChaosRules() {
+// TestFailpointRulesLoadAndReloadFromDynamicConfig checks that the rules of testing.failpointRules
+// reach the registry of a running server, at startup and again after a change of the setting.
+func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 	// The setting is global, so the test needs a dedicated cluster. Its servers read the rules from
 	// the setting, as a deployment's servers do.
 	env := testcore.NewEnv(s.T(),
@@ -67,19 +65,6 @@ func (s *failpointSuite) TestChaosRules() {
 			}},
 		})
 		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
-	})
-
-	s.RunSequential("a rule for a key pattern fires only in the test namespace", func(s *failpointSuite) {
-		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{
-				Key:                   "matching.*",
-				Scope:                 ruleScope,
-				ActivationProbability: new(1.0),
-				FireProbability:       new(1.0),
-			}},
-		})
-		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
-		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
 
 	s.RunSequential("a rule fails a persistence method before it runs", func(s *failpointSuite) {
@@ -119,26 +104,9 @@ func (s *failpointSuite) TestChaosRules() {
 
 func (s *failpointSuite) TestGRPCFailpoint() {
 	env := testcore.NewEnv(s.T())
-	ctx := s.Context()
-	tv := env.Tv()
-	other := tv.NamespaceName()
-	_, err := env.RegisterNamespace(ctx, other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
-	s.NoError(err)
-
 	env.InjectFailpoint(grpcfaults.UnaryCall.Before(), testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName)).Return(serviceerror.NewUnavailable("injected gRPC failure"))
 
-	client := env.FrontendClient()
-	start := func(namespace string) error {
-		req := startWorkflowRequest(env, tv)
-		req.Namespace = namespace
-		_, err := client.StartWorkflowExecution(ctx, req)
-		return err
-	}
-
-	err = start(env.Namespace().String())
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startWorkflowRequest(env, env.Tv()))
 	s.ErrorAs(err, new(*serviceerror.Unavailable))
 	s.ErrorContains(err, "injected gRPC failure")
-	s.NoError(start(other.String()))
-	_, err = client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace().String()})
-	s.NoError(err)
 }

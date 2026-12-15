@@ -35,7 +35,7 @@ func newTestApplier(value any) (*applier, *failpoint.Registry, *dynamicconfig.Me
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, value)
 	}
 	// The applier gets a client that can't notify, so the tests apply changes by hand.
-	return newApplier(registry, struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
+	return newApplier(NewController(registry), struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
 }
 
 // constrainedClient has only a namespace-constrained value for every setting.
@@ -136,6 +136,21 @@ func (s *applierSuite) TestApplier() {
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, nil)
 		s.NoError(a.watcher.Update())
 		s.False(testKey.Trip(registry))
+	})
+
+	s.Run("removing the setting leaves replacement rules", func(s *applierSuite) {
+		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		s.NoError(a.start(s.Context()))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{{
+			Key:                   failpoint.KeyPattern(testKey.Name()),
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{{}},
+		}}}))
+
+		client.OverrideSetting(dynamicconfig.TestingFailpointRules, nil)
+		s.NoError(a.watcher.Update())
+		s.True(testKey.Trip(registry))
 	})
 
 	s.Run("stop leaves rules that someone else set after the applier", func(s *applierSuite) {

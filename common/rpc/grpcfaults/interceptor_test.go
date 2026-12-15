@@ -9,7 +9,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/persistence/faultinjection"
+	_ "go.temporal.io/server/common/persistence/faultinjection" // register the persistence rule errors
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type interceptorSuite struct {
@@ -49,49 +50,56 @@ func (s *interceptorSuite) TestHandlerScope() {
 				tc.registry.Set(fp, failpoint.AnyScope)
 				requestScope = failpoint.Scope{failpointscope.Endpoint.Is(method), failpointscope.NamespaceID.Is("target-id")}
 			}
-			resolve := func(name namespace.Name) namespace.ID {
-				s.True(tc.configured, "namespace lookup with an inactive registry")
-				s.Equal(namespace.Name("target"), name)
-				return "target-id"
-			}
-			ctx := s.Context()
-			request := &workflowservice.StartWorkflowExecutionRequest{Namespace: "target"}
-			unary := grpcfaults.UnaryServerInterceptor(tc.registry, resolve)
-			unaryHandler := func(ctx context.Context, _ any) (any, error) {
-				if !tc.configured {
-					s.Same(s.Context(), ctx)
+			resolver := func(s *interceptorSuite) func(namespace.Name) namespace.ID {
+				return func(name namespace.Name) namespace.ID {
+					s.True(tc.configured, "namespace lookup with an inactive registry")
+					s.Equal(namespace.Name("target"), name)
+					return "target-id"
 				}
-				s.Equal(requestScope, failpoint.ScopeFrom(ctx))
-				return nil, nil
-			}
-			if unary == nil {
-				_, err := unaryHandler(ctx, request)
-				s.NoError(err)
-			} else {
-				_, err := unary(ctx, request, &grpc.UnaryServerInfo{FullMethod: method}, unaryHandler)
-				s.NoError(err)
 			}
 
-			stream := grpcfaults.StreamServerInterceptor(tc.registry, resolve)
-			serverStream := &requestStream{ctx: ctx}
-			streamHandler := func(_ any, stream grpc.ServerStream) error {
-				// Before the first message the stream carries no scope.
-				s.Empty(failpoint.ScopeFrom(stream.Context()))
-				if tc.registry == nil {
-					s.Same(serverStream, stream)
+			s.Run("unary", func(s *interceptorSuite) {
+				ctx := s.Context()
+				request := &workflowservice.StartWorkflowExecutionRequest{Namespace: "target"}
+				unary := grpcfaults.UnaryServerInterceptor(tc.registry, resolver(s))
+				handler := func(ctx context.Context, _ any) (any, error) {
+					if !tc.configured {
+						s.Same(s.Context(), ctx)
+					}
+					s.Equal(requestScope, failpoint.ScopeFrom(ctx))
+					return nil, nil
 				}
-				var message workflowservice.StartWorkflowExecutionRequest
-				s.NoError(stream.RecvMsg(&message))
-				s.Equal(requestScope, failpoint.ScopeFrom(stream.Context()))
-				s.ErrorIs(stream.RecvMsg(&message), io.EOF)
-				s.Equal(requestScope, failpoint.ScopeFrom(stream.Context()))
-				return nil
-			}
-			if stream == nil {
-				s.NoError(streamHandler(nil, serverStream))
-			} else {
-				s.NoError(stream(nil, serverStream, &grpc.StreamServerInfo{FullMethod: method}, streamHandler))
-			}
+				if unary == nil {
+					_, err := handler(ctx, request)
+					s.NoError(err)
+				} else {
+					_, err := unary(ctx, request, &grpc.UnaryServerInfo{FullMethod: method}, handler)
+					s.NoError(err)
+				}
+			})
+
+			s.Run("stream", func(s *interceptorSuite) {
+				stream := grpcfaults.StreamServerInterceptor(tc.registry, resolver(s))
+				serverStream := &requestStream{ctx: s.Context()}
+				handler := func(_ any, stream grpc.ServerStream) error {
+					// Before the first message the stream carries no scope.
+					s.Empty(failpoint.ScopeFrom(stream.Context()))
+					if tc.registry == nil {
+						s.Same(serverStream, stream)
+					}
+					var message workflowservice.StartWorkflowExecutionRequest
+					s.NoError(stream.RecvMsg(&message))
+					s.Equal(requestScope, failpoint.ScopeFrom(stream.Context()))
+					s.ErrorIs(stream.RecvMsg(&message), io.EOF)
+					s.Equal(requestScope, failpoint.ScopeFrom(stream.Context()))
+					return nil
+				}
+				if stream == nil {
+					s.NoError(handler(nil, serverStream))
+				} else {
+					s.NoError(stream(nil, serverStream, &grpc.StreamServerInfo{FullMethod: method}, handler))
+				}
+			})
 		})
 	}
 }
@@ -114,7 +122,8 @@ func (s *requestStream) RecvMsg(message any) error {
 }
 
 func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
-	injectedErr := faultinjection.ErrRuleUnavailable
+	injectedErr, err := failpoint.ResolveError("persistence.Unavailable")
+	s.NoError(err)
 	key := grpcfaults.UnaryCall.Before()
 	registry := failpoint.NewRegistry()
 	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
@@ -174,15 +183,19 @@ const healthWatch = "/grpc.health.v1.Health/Watch"
 // watch starts a server whose stream interceptor reads registry, and returns the client side of a
 // Watch stream, which is a server stream.
 func (s *interceptorSuite) watch(registry *failpoint.Registry) healthpb.Health_WatchClient {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	s.NoError(err)
+	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.ChainStreamInterceptor(grpcfaults.StreamServerInterceptor(registry, nil)))
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(server, healthServer)
 	go func() { _ = server.Serve(listener) }()
 	s.T().Cleanup(server.Stop)
 
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///grpcfaults",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
 	s.NoError(err)
 	s.T().Cleanup(func() { s.NoError(conn.Close()) })
 	stream, err := healthpb.NewHealthClient(conn).Watch(context.Background(), &healthpb.HealthCheckRequest{})
