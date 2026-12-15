@@ -71,12 +71,11 @@ func (vc *VersionChecker) Start() {
 	}
 }
 
+// Stop ends the loop whether or not the check is still enabled: the flag can change after Start.
 func (vc *VersionChecker) Stop() {
-	if vc.config.EnableServerVersionCheck() {
-		vc.stopOnce.Do(func() {
-			close(vc.shutdownChan)
-		})
-	}
+	vc.stopOnce.Do(func() {
+		close(vc.shutdownChan)
+	})
 }
 
 func (vc *VersionChecker) versionCheckLoop(
@@ -84,8 +83,12 @@ func (vc *VersionChecker) versionCheckLoop(
 ) {
 	var retryInterval time.Duration
 	for {
-		var next time.Duration
-		next, retryInterval = nextVersionCheckDelay(vc.performVersionCheck(ctx), retryInterval)
+		next := VersionCheckInterval
+		if vc.config.EnableServerVersionCheck() {
+			next, retryInterval = nextVersionCheckDelay(vc.performVersionCheck(ctx), retryInterval)
+		} else {
+			retryInterval = 0
+		}
 		timerC, timer := vc.timeSource.NewTimer(next)
 		select {
 		case <-vc.shutdownChan:

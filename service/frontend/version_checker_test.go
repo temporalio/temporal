@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,6 +166,7 @@ type versionCheckLoopHarness struct {
 	checker    *VersionChecker
 	capture    *metricstest.Capture
 	done       chan struct{}
+	enabled    atomic.Bool
 
 	mu        sync.Mutex
 	results   []error
@@ -194,7 +196,9 @@ func newVersionCheckLoopHarness(t *testing.T, metadata func() *persistence.GetCl
 		results:    results,
 	}
 	t.Cleanup(func() { metricsHandler.StopCapture(h.capture) })
-	h.checker = NewVersionChecker(nil, metricsHandler, manager, interceptor.NewSDKVersionInterceptor())
+	h.enabled.Store(true)
+	config := &Config{EnableServerVersionCheck: h.enabled.Load}
+	h.checker = NewVersionChecker(config, metricsHandler, manager, interceptor.NewSDKVersionInterceptor())
 	h.checker.timeSource = h.timeSource
 	h.checker.callVersionInfo = h.call
 	return h
@@ -253,7 +257,7 @@ func (h *versionCheckLoopHarness) delays() []time.Duration {
 }
 
 func (h *versionCheckLoopHarness) stop() {
-	close(h.checker.shutdownChan)
+	h.checker.Stop()
 	await.RequireTrue(h.t, func() bool {
 		select {
 		case <-h.done:
@@ -405,4 +409,31 @@ func TestVersionCheckLoop_RetrySendsRecordedVersions(t *testing.T) {
 		{Name: headers.ClientNameTypeScriptSDK, Version: "1.13.2"},
 		{Name: headers.ClientNameJavaSDK, Version: "1.30.0"},
 	}, h.requests[1].SDKInfo)
+}
+
+func TestVersionCheckLoop_FlagTurnedOffStopsRetries(t *testing.T) {
+	unavailable := errors.New("unavailable")
+	h := newVersionCheckLoopHarness(t, staleVersionMetadata, func() bool { return true }, unavailable, unavailable, unavailable)
+	h.start()
+	h.waitForTimer()
+	h.enabled.Store(false)
+	before := h.timeSource.Now()
+	h.fireTimer()
+	afterFirstRound := h.timeSource.Now()
+	h.fireTimer()
+	h.stop()
+
+	require.Equal(t, 1, h.numCalls())
+	require.Equal(t, VersionCheckInterval, h.timeSource.Now().Sub(afterFirstRound))
+	require.Less(t, afterFirstRound.Sub(before), 2*time.Minute)
+}
+
+func TestVersionCheckLoop_StopsAfterFlagTurnedOff(t *testing.T) {
+	h := newVersionCheckLoopHarness(t, staleVersionMetadata, func() bool { return true }, errors.New("unavailable"))
+	h.start()
+	h.waitForTimer()
+	h.enabled.Store(false)
+	h.stop()
+	h.timeSource.Advance(VersionCheckInterval)
+	require.Equal(t, 1, h.numCalls())
 }
