@@ -13,11 +13,12 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type NexusMatchingTestSuite struct {
@@ -43,8 +44,8 @@ func (s *NexusMatchingTestSuite) TestDispatchNexusTaskOnNonRootPartitionNoForwar
 	env.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 4)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingTasks, 0) // disable forwarding
 	env.OverrideDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingPolls, 0) // disable forwarding
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceWritePartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceReadPartition, 1))
 
 	dispatchAndCompleteNexusTask(s.T(), env, false, false)
 }

@@ -50,7 +50,7 @@ import (
 	"go.temporal.io/server/common/testing/failpointevents"
 	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/server/common/testing/failpointservice"
-	"go.temporal.io/server/common/testing/testhooks"
+	autoscaledworkerhooks "go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/frontend"
 	"go.temporal.io/server/service/history"
@@ -153,7 +153,7 @@ var (
 		TraceExportModule,
 		chasm.Module,
 		serialization.Module,
-		testhooks.Module,
+		autoscaledworkerhooks.Module,
 		FxLogAdapter,
 		failpointevents.Module,
 		// The failpoint rules start before the services.

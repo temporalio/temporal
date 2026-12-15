@@ -31,11 +31,12 @@ import (
 	"go.temporal.io/server/common/namespace"
 	nsreplicationcommon "go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/wideevents"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	historytasks "go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -523,12 +524,12 @@ func TestApplyLocalTask_Execute_MetadataWriteCommitFailureObserved(t *testing.T)
 	env := newNsreplTestEnv(t)
 	metricsCapture, eventLogger := env.enableObservability()
 	ref := env.start(env.mutationUpdate("cellB"), nil)
-	hooks := testhooks.NewTestHooks()
-	env.localHandler.testHooks = hooks
+	failpointRegistry := failpoint.NewRegistry()
+	env.localHandler.failpointRegistry = failpointRegistry
 	commitErr := errors.New("chasm commit unavailable")
-	cleanup := testhooks.Set(
-		hooks,
-		testhooks.NamespaceReplicationBeforeLocalCommit,
+	cleanup := testonlyfailpoint.Set(
+		failpointRegistry,
+		NamespaceReplicationBeforeLocalCommit,
 		func(context.Context) error { return commitErr },
 		namespace.Name("ns"),
 	)

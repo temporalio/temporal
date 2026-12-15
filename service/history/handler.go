@@ -53,7 +53,6 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/deletedlqtasks"
 	"go.temporal.io/server/service/history/api/deleteexecution"
@@ -70,9 +69,13 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc/health"
 )
+
+var HistoryDLQTaskDeleteInterceptor = testonlyfailpoint.NewGlobalKey[func(context.Context, *historyservice.DeleteDLQTasksRequest, func(context.Context, *historyservice.DeleteDLQTasksRequest) (*historyservice.DeleteDLQTasksResponse, error)) (*historyservice.DeleteDLQTasksResponse, error)]()
 
 type (
 
@@ -110,7 +113,7 @@ type (
 		chasmEngine                  chasm.Engine
 		chasmRegistry                *chasm.Registry
 		nexusHandler                 nexus.Handler
-		testHooks                    testhooks.TestHooks
+		failpointRegistry            *failpoint.Registry
 
 		replicationTaskFetcherFactory    replication.TaskFetcherFactory
 		replicationTaskConverterProvider replication.SourceTaskConverterProvider
@@ -150,7 +153,7 @@ type (
 		DLQMetricsEmitter            *persistence.DLQMetricsEmitter
 		ChasmEngine                  chasm.Engine
 		ChasmRegistry                *chasm.Registry
-		TestHooks                    testhooks.TestHooks
+		FailpointRegistry            *failpoint.Registry
 
 		ReplicationTaskFetcherFactory   replication.TaskFetcherFactory
 		ReplicationTaskConverterFactory replication.SourceTaskConverterProvider
@@ -2193,7 +2196,7 @@ func (h *Handler) DeleteDLQTasks(
 	ctx context.Context,
 	request *historyservice.DeleteDLQTasksRequest,
 ) (*historyservice.DeleteDLQTasksResponse, error) {
-	if hook, ok := testhooks.Get(h.testHooks, testhooks.HistoryDLQTaskDeleteInterceptor, testhooks.GlobalScope); ok {
+	if hook, ok := testonlyfailpoint.Get(h.failpointRegistry, HistoryDLQTaskDeleteInterceptor, testonlyfailpoint.GlobalScope); ok {
 		return hook(ctx, request, h.deleteDLQTasks)
 	}
 	return h.deleteDLQTasks(ctx, request)

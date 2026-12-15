@@ -53,7 +53,6 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/failpointservice"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/tasks"
@@ -957,7 +956,7 @@ func NamespaceMutationTaskExecutorProvider(
 	logger log.SnTaggedLogger,
 	eventLogger otellog.Logger,
 	metricsHandler metrics.Handler,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	repairPolicy nsreplication.RepairPolicy,
 ) nsreplication.MutationTaskExecutor {
 	return nsreplication.NewMutationTaskExecutor(
@@ -966,7 +965,7 @@ func NamespaceMutationTaskExecutorProvider(
 		namespaceDataMerger,
 		namespaceAdmitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 		nsreplication.WithNamespaceReplicationMetrics(metricsHandler),
 		nsreplication.WithNamespaceReplicationLifecycleEvents(
 			eventLogger,
@@ -984,7 +983,7 @@ func NamespaceDLQHandlerProvider(
 	namespaceAdmitter nsreplication.NamespaceReplicationAdmitter,
 	namespaceReplicationQueue persistence.NamespaceReplicationQueue,
 	logger log.SnTaggedLogger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) nsreplication.DLQMessageHandler {
 	taskExecutor := nsreplication.NewTaskExecutor(
 		clusterMetadata.GetCurrentClusterName(),
@@ -992,7 +991,7 @@ func NamespaceDLQHandlerProvider(
 		namespaceDataMerger,
 		namespaceAdmitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 	)
 	return nsreplication.NewDLQMessageHandler(
 		taskExecutor,

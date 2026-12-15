@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -39,12 +40,12 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -1252,8 +1253,8 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
 	)
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceWritePartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceReadPartition, 1))
 
 	tv := env.Tv()
 	env.updateTaskQueueDeploymentDataWithRoutingConfig(s, tv, &deploymentpb.RoutingConfig{

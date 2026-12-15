@@ -17,7 +17,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 )
@@ -171,7 +170,7 @@ func TestNamespaceRepairPolicyChecksStoredNamespace(t *testing.T) {
 			handler := &AdminHandler{logger: log.NewNoopLogger(), clusterMetadata: enabledNamespaceReplicationMetadata(t),
 				metricsHandler: metrics.NoopMetricsHandler, repairPolicy: policy.policy(),
 				namespaceMutationExecutor: nsreplication.NewMutationTaskExecutor("cellB", metadata, nsreplication.NewDefaultMutationDataMerger(nsreplication.NewNoopDataMerger()),
-					nsreplication.NewDefaultAdmitter(), log.NewNoopLogger(), testhooks.TestHooks{}, nsreplication.WithOperatorRepairPolicy(policy.policy())),
+					nsreplication.NewDefaultAdmitter(), log.NewNoopLogger(), nil, nsreplication.WithOperatorRepairPolicy(policy.policy())),
 			}
 			task := shadowObservationTask()
 			task.Info.State = enumspb.NAMESPACE_STATE_REGISTERED

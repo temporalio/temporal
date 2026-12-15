@@ -38,9 +38,12 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var TaskQueuesInDeploymentSyncBatchSize = testonlyfailpoint.NewGlobalKey[int]()
 
 type Client interface {
 	RegisterTaskQueueWorker(
@@ -250,7 +253,7 @@ type ClientImpl struct {
 	visibilityMaxPageSize            dynamicconfig.IntPropertyFnWithNamespaceFilter
 	maxTaskQueuesInDeploymentVersion dynamicconfig.IntPropertyFnWithNamespaceFilter
 	maxDeployments                   dynamicconfig.IntPropertyFnWithNamespaceFilter
-	testHooks                        testhooks.TestHooks
+	failpointRegistry                *failpoint.Registry
 	metricsHandler                   metrics.Handler
 
 	// highestRevSignaledToVersionWf is a per-pod LRU that holds, for each target version
@@ -2156,7 +2159,7 @@ func (d *ClientImpl) SignalVersionReactivation(
 
 func (d *ClientImpl) getSyncBatchSize() int32 {
 	syncBatchSize := int32(25)
-	if n, ok := testhooks.Get(d.testHooks, testhooks.TaskQueuesInDeploymentSyncBatchSize, testhooks.GlobalScope); ok && n > 0 {
+	if n, ok := testonlyfailpoint.Get(d.failpointRegistry, TaskQueuesInDeploymentSyncBatchSize, testonlyfailpoint.GlobalScope); ok && n > 0 {
 		// In production, the testhook would be set to 0 and never reach here!
 		syncBatchSize = int32(n)
 	}

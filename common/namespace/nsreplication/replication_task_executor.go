@@ -18,10 +18,13 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 )
+
+var NamespaceReplicationTaskInterceptor = testonlyfailpoint.NewKey[func(context.Context, *replicationspb.NamespaceTaskAttributes, func() error) error, namespace.Name]()
 
 var (
 	// ErrEmptyNamespaceReplicationTask is the error to indicate empty replication task
@@ -84,7 +87,7 @@ type (
 		metricsHandler               metrics.Handler
 		eventLogger                  otellog.Logger
 		emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn
-		testHooks                    testhooks.TestHooks
+		failpointRegistry            *failpoint.Registry
 		repairPolicy                 RepairPolicy
 	}
 )
@@ -109,7 +112,7 @@ func NewTaskExecutor(
 	dataMerger NamespaceDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) TaskExecutor {
 	return newTaskExecutor(
@@ -118,7 +121,7 @@ func NewTaskExecutor(
 		NewDefaultMutationDataMerger(dataMerger),
 		admitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 		options...,
 	)
 }
@@ -130,7 +133,7 @@ func NewMutationTaskExecutor(
 	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) MutationTaskExecutor {
 	return newTaskExecutor(
@@ -139,7 +142,7 @@ func NewMutationTaskExecutor(
 		dataMerger,
 		admitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 		options...,
 	)
 }
@@ -150,16 +153,16 @@ func newTaskExecutor(
 	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) *taskExecutorImpl {
 	executor := &taskExecutorImpl{
-		currentCluster:  currentCluster,
-		metadataManager: metadataManagerV2,
-		dataMerger:      dataMerger,
-		admitter:        admitter,
-		logger:          logger,
-		testHooks:       testHooks,
+		currentCluster:    currentCluster,
+		metadataManager:   metadataManagerV2,
+		dataMerger:        dataMerger,
+		admitter:          admitter,
+		logger:            logger,
+		failpointRegistry: failpointRegistry,
 	}
 	for _, option := range options {
 		option(executor)
@@ -209,11 +212,12 @@ func (h *taskExecutorImpl) Execute(
 		}
 		return err
 	}
-	if hook, ok := testhooks.Get(
-		h.testHooks,
-		testhooks.NamespaceReplicationTaskInterceptor,
+	hook, ok := testonlyfailpoint.Get(
+		h.failpointRegistry,
+		NamespaceReplicationTaskInterceptor,
 		namespace.Name(task.GetInfo().GetName()),
-	); ok {
+	)
+	if ok {
 		return hook(ctx, task, execute)
 	}
 	return execute()

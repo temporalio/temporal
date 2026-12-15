@@ -5,11 +5,14 @@ import (
 
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/queues"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 )
+
+var HistoryReplicationDLQWriteInterceptor = testonlyfailpoint.NewGlobalKey[func(*persistencespb.ReplicationTaskInfo, func() error) error]()
 
 type (
 	// DLQWriter is an interface that can be implemented easily by the two different queue solutions that we have.
@@ -50,7 +53,7 @@ type (
 		Config                    *configs.Config
 		ExecutionManagerDLQWriter *executionManagerDLQWriter
 		DLQWriterAdapter          *DLQWriterAdapter
-		TestHooks                 testhooks.TestHooks
+		FailpointRegistry         *failpoint.Registry
 	}
 	dlqWriterToggle struct {
 		*dlqWriterToggleParams
@@ -96,11 +99,12 @@ func (d *dlqWriterToggle) WriteTaskToDLQ(ctx context.Context, request DLQWriteRe
 		}
 		return d.ExecutionManagerDLQWriter.WriteTaskToDLQ(ctx, request)
 	}
-	if hook, ok := testhooks.Get(
-		d.TestHooks,
-		testhooks.HistoryReplicationDLQWriteInterceptor,
-		testhooks.GlobalScope,
-	); ok {
+	hook, ok := testonlyfailpoint.Get(
+		d.FailpointRegistry,
+		HistoryReplicationDLQWriteInterceptor,
+		testonlyfailpoint.GlobalScope,
+	)
+	if ok {
 		return hook(request.ReplicationTaskInfo, write)
 	}
 	return write()

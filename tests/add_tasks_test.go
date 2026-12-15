@@ -17,9 +17,10 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // This file tests the HistoryService's AddTasks API. It does this by starting a workflow, skipping its workflow task,
@@ -56,8 +57,8 @@ func (s *AddTasksSuite) TestAddTasks_Ok() {
 			// Inject a history task interceptor that skips transfer workflow tasks.
 			var shouldSkip atomic.Bool
 			skippedTasks := make(chan tasks.Task)
-			env.InjectHook(testhooks.NewHook(
-				testhooks.HistoryTransferTaskInterceptor,
+			env.InjectHook(testonlyfailpoint.NewHook(
+				history.HistoryTransferTaskInterceptor,
 				func(task tasks.Task, execute func()) {
 					if task.GetType() != enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK || !shouldSkip.Load() {
 						execute()

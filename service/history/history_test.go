@@ -25,7 +25,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/visibility/manager"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api/forcedeleteworkflowexecution"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -91,7 +90,7 @@ func (s *historyAPISuite) SetupTest() {
 		s.shardContext.GetConfig(),
 		s.logger,
 		metrics.NoopMetricsHandler,
-		testhooks.TestHooks{},
+		nil,
 	)
 
 	s.chasmRegistry = chasm.NewRegistry(s.logger)

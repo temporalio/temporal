@@ -29,24 +29,26 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/softassert"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow/update"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 )
 
 type (
 	ContextImpl struct {
-		workflowKey     definition.WorkflowKey
-		archetypeID     chasm.ArchetypeID
-		logger          log.Logger
-		throttledLogger log.ThrottledLogger
-		metricsHandler  metrics.Handler
-		config          *configs.Config
-		testHooks       testhooks.TestHooks
+		workflowKey       definition.WorkflowKey
+		archetypeID       chasm.ArchetypeID
+		logger            log.Logger
+		throttledLogger   log.ThrottledLogger
+		metricsHandler    metrics.Handler
+		config            *configs.Config
+		failpointRegistry *failpoint.Registry
 
 		lock           locks.PrioritySemaphore
 		MutableState   historyi.MutableState
@@ -128,7 +130,7 @@ func NewContext(
 	throttledLogger log.ThrottledLogger,
 	metricsHandler metrics.Handler,
 	paginationLimiter *limiter.KeyedBytesLimiter,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) *ContextImpl {
 	tags := func() []tag.Tag {
 		return []tag.Tag{
@@ -146,7 +148,7 @@ func NewContext(
 		config:            config,
 		lock:              locks.NewPrioritySemaphore(1),
 		paginationLimiter: paginationLimiter,
-		testHooks:         testHooks,
+		failpointRegistry: failpointRegistry,
 	}
 	softassert.That(
 		contextImpl.throttledLogger,
@@ -880,11 +882,12 @@ func (c *ContextImpl) UpdateWorkflowExecutionWithNew(
 	updateWorkflowTransactionPolicy historyi.TransactionPolicy,
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 ) error {
-	if hook, ok := testhooks.Get(
-		c.testHooks,
-		testhooks.HistoryPassiveReplicationTest,
+	hook, ok := testonlyfailpoint.Get(
+		c.failpointRegistry,
+		queues.HistoryPassiveReplicationTest,
 		namespace.ID(c.workflowKey.NamespaceID),
-	); ok {
+	)
+	if ok {
 		metrics.HistoryPassiveReplicationTestHookCounter.With(c.metricsHandler).Record(
 			1,
 			metrics.OperationTag("WorkflowContext"),

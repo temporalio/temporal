@@ -9,14 +9,15 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -35,8 +36,8 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityWithMatchingGrant_Unversio
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 4),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 4),
 	)
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceWritePartition, 1))
+	env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceReadPartition, 1))
 
 	tv := env.Tv()
 	startEagerActivityTestWorkflow(s.T(), env, tv)

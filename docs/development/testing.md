@@ -319,10 +319,20 @@ require.NoError(t, waitBlocked(testcontext.For(t)))
 updateShard.Disable()
 ```
 
-### testhooks package
+### Test-only failpoint hooks
 
-The `testhooks` package injects test-specific behavior into production code paths that are otherwise
-difficult to test. This is a **last resort** - prefer mocking and dependency injection when possible.
+Use `go.temporal.io/testx/failpoint/testonlyfailpoint` to inject test-specific behavior into code paths
+that are otherwise difficult to test. Use hooks as a **last resort** when mocking and dependency
+injection are impractical.
+
+Declare each key as a package-level variable next to the code that uses it. Read and invoke hooks
+with `testonlyfailpoint.Get(registry, key, scope)` or `testonlyfailpoint.Call(registry, key, scope)`.
+Both accept a nil `*failpoint.Registry` and have no effect in production builds.
+
+Tests register hooks with `testonlyfailpoint.Set(registry, key, value, scope)` using the same registry
+as the code under test. Register the returned cleanup function with `t.Cleanup`. Functional tests
+can use `testonlyfailpoint.NewHook(key, value)` with the test environment's `InjectHook` helper to
+apply the hook to the cluster's registry.
 
 **Example:**
 
@@ -331,7 +341,7 @@ another request could create the same workflow first. The `UpdateWithStartInBetw
 hook lets tests inject a callback at this exact point, making it possible to reliably test
 conflict handling.
 
-_NOTE: Tests using testhooks must be run with `-tags=test_dep`._
+Run tests that use these hooks with `-tags=test_dep`.
 
 ### softassert package
 

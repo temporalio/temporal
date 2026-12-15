@@ -28,7 +28,6 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/queues"
@@ -1801,7 +1800,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			dynamicconfig.HistoryTaskDLQErrorRules.Key(): p.dlqErrorRules,
 		}, p.logger)
 		matcher = &queues.DLQErrorRuleMatcher{}
-		s.T().Cleanup(matcher.Subscribe(dc, p.logger, testhooks.NewTestHooks()))
+		s.T().Cleanup(matcher.Subscribe(dc, p.logger, nil))
 	}
 	return queues.NewExecutable(
 		queues.DefaultReaderId,

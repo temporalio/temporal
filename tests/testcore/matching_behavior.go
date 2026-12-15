@@ -3,11 +3,12 @@ package testcore
 import (
 	"testing"
 
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // MatchingBehavior describes a test scenario for matching service behavior.
@@ -18,7 +19,7 @@ type MatchingBehavior struct {
 }
 
 type hookInjector interface {
-	InjectHook(hook testhooks.Hook) (cleanup func())
+	InjectHook(hook testonlyfailpoint.Hook) (cleanup func())
 	T() *testing.T
 	NamespaceID() namespace.ID
 	GetTestCluster() *TestCluster
@@ -65,14 +66,14 @@ func (b MatchingBehavior) Options() []TestOption {
 // InjectHooks injects the test hooks for this matching behavior.
 func (b MatchingBehavior) InjectHooks(env hookInjector) {
 	if b.ForceTaskForward {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 11))
+		env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceWritePartition, 11))
 	} else {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 0))
+		env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceWritePartition, 0))
 	}
 	if b.ForcePollForward {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 5))
+		env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceReadPartition, 5))
 	} else {
-		env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 0))
+		env.InjectHook(testonlyfailpoint.NewHook(matchingclient.MatchingLBForceReadPartition, 0))
 	}
 	if b.ForceAsync {
 		// The failpoint may not fire because tests don't always add a task from history.

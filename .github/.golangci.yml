@@ -46,7 +46,7 @@ linters:
             - go.temporal.io/server/tools/...
       failpointlint:
         type: module
-        description: Require failpoint registry nil checks and restrict test hook keys to testhooks.
+        description: Check failpoint registry nil guards, package-level failpoint key declarations, and test-only hook arguments.
     staticcheck:
       checks:
         - "all"
@@ -199,6 +199,10 @@ linters:
       - ^proto
       - ^.git
     rules:
+      - source: '^\s*testonlyfailpoint "go\.temporal\.io/testx/failpoint/testonlyfailpoint"$'
+        text: "^redundant-import-alias:"
+        linters:
+          - revive
       - path-except: _test\.go|tests/.+\.go
         text: "time.Sleep"
         linters:

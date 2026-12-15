@@ -9,9 +9,25 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/consts"
+	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+// HistoryPassiveReplicationTestHook defines the test-only seams used to replace an
+// active workflow update with a passive replication apply and exercise the resulting
+// history tasks through standby execution. InterceptUpdate's payload is owned by
+// service/history/workflow and is intentionally opaque here.
+type HistoryPassiveReplicationTestHook interface {
+	InterceptUpdate(context.Context, any, func() error) error
+	UseTransientWorkflowContextForReplication(context.Context) bool
+	ShouldExecuteTaskAsPassive(tasks.Task) bool
+}
+
+// HistoryPassiveReplicationTest enables the single-cluster passive replication
+// test stack for one namespace. Production builds always report it as unset.
+var HistoryPassiveReplicationTest = testonlyfailpoint.NewKey[HistoryPassiveReplicationTestHook, namespace.ID]()
 
 type (
 	activeStandbyExecutor struct {
@@ -21,7 +37,7 @@ type (
 		standbyExecutor    Executor
 		logger             log.Logger
 		metricsHandler     metrics.Handler
-		testHooks          testhooks.TestHooks
+		failpointRegistry  *failpoint.Registry
 	}
 )
 
@@ -32,7 +48,7 @@ func NewActiveStandbyExecutor(
 	standbyExecutor Executor,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) Executor {
 	return &activeStandbyExecutor{
 		currentClusterName: currentClusterName,
@@ -41,7 +57,7 @@ func NewActiveStandbyExecutor(
 		standbyExecutor:    standbyExecutor,
 		logger:             logger,
 		metricsHandler:     metricsHandler,
-		testHooks:          testHooks,
+		failpointRegistry:  failpointRegistry,
 	}
 }
 
@@ -54,11 +70,12 @@ func (e *activeStandbyExecutor) Execute(
 	executable Executable,
 ) ExecuteResponse {
 	namespaceID := namespace.ID(executable.GetNamespaceID())
-	if testHook, ok := testhooks.Get(
-		e.testHooks,
-		testhooks.HistoryPassiveReplicationTest,
+	testHook, ok := testonlyfailpoint.Get(
+		e.failpointRegistry,
+		HistoryPassiveReplicationTest,
 		namespaceID,
-	); ok && testHook.ShouldExecuteTaskAsPassive(executable.GetTask()) {
+	)
+	if ok && testHook.ShouldExecuteTaskAsPassive(executable.GetTask()) {
 		metrics.HistoryPassiveReplicationTestHookCounter.With(e.metricsHandler).Record(
 			1,
 			metrics.OperationTag("ActiveStandbyExecutor"),

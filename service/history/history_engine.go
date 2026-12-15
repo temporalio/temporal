@@ -36,7 +36,6 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/addtasks"
@@ -103,7 +102,11 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var HistoryReplicationTaskConversionInterceptor = testonlyfailpoint.NewKey[func(tasks.Task, func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error), namespace.ID]()
 
 type (
 	engineOptions struct {
@@ -164,7 +167,7 @@ type (
 		syncStateRetriever         replication.SyncStateRetriever
 		outboundQueueCBPool        *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		destinationThrottled       chasmnexus.DestinationThrottledFn
-		testHooks                  testhooks.TestHooks
+		failpointRegistry          *failpoint.Registry
 	}
 )
 
@@ -227,7 +230,7 @@ func NewEngineWithShardContext(
 	chasmWorkflowRegistry *chasmworkflow.Registry,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
 	persistenceRateLimiter quotas.RequestRateLimiter,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	chasmEngine chasm.Engine,
 	options ...EngineOption,
 ) historyi.Engine {
@@ -284,7 +287,7 @@ func NewEngineWithShardContext(
 		syncStateRetriever:         syncStateRetriever,
 		outboundQueueCBPool:        outboundQueueCBPool,
 		destinationThrottled:       engineOptions.destinationThrottled,
-		testHooks:                  testHooks,
+		failpointRegistry:          failpointRegistry,
 		chasmEngine:                chasmEngine,
 		versionCache:               versionCache,
 		workerDeploymentClient:     workerDeploymentClient,
@@ -339,7 +342,7 @@ func NewEngineWithShardContext(
 			persistenceRateLimiter,
 			logger,
 			shard.GetEventLogger(),
-			testHooks,
+			failpointRegistry,
 		)
 		historyEngImpl.nDCHSMStateReplicator = ndc.NewHSMStateReplicator(
 			shard,
@@ -391,7 +394,7 @@ func NewEngineWithShardContext(
 		serializer,
 		replicationTaskFetcherFactory,
 		replicationTaskExecutorProvider,
-		testHooks,
+		failpointRegistry,
 		dlqWriter,
 	)
 
@@ -503,7 +506,7 @@ func (e *historyEngineImpl) ExecuteMultiOperation(
 		e.matchingClient,
 		e.versionCache,
 		e.workerDeploymentClient.SignalVersionReactivation,
-		e.testHooks,
+		e.failpointRegistry,
 	)
 }
 
@@ -1040,10 +1043,10 @@ func (e *historyEngineImpl) ConvertReplicationTask(
 	task tasks.Task,
 	clusterID int32,
 ) (*replicationspb.ReplicationTask, error) {
-	if testhooks.Enabled {
-		hook, ok := testhooks.Get(
-			e.testHooks,
-			testhooks.HistoryReplicationTaskConversionInterceptor,
+	if testonlyfailpoint.Enabled && e.failpointRegistry != nil {
+		hook, ok := testonlyfailpoint.Get(
+			e.failpointRegistry,
+			HistoryReplicationTaskConversionInterceptor,
 			namespace.ID(task.GetNamespaceID()),
 		)
 		if ok {

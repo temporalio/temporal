@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/chasm/lib/namespacereplication"
 	frontendclient "go.temporal.io/server/client/frontend"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
@@ -26,9 +27,9 @@ import (
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -138,7 +139,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportRecoversL
 	failBeforeNextCommit.Store(true)
 	active.InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationBeforeLocalCommit, func(
+		testonlyfailpoint.NewHook(namespacereplication.NamespaceReplicationBeforeLocalCommit, func(
 			_ context.Context,
 		) error {
 			if failBeforeNextCommit.CompareAndSwap(true, false) {
@@ -152,7 +153,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportRecoversL
 	legacyTasks := make(chan struct{}, 1)
 	standby.InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewHook(nsreplication.NamespaceReplicationTaskInterceptor, func(
 			_ context.Context,
 			task *replicationspb.NamespaceTaskAttributes,
 			execute func() error,
@@ -304,7 +305,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportConcurren
 	legacyTasks := make(chan struct{}, 1)
 	standby.InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewHook(nsreplication.NamespaceReplicationTaskInterceptor, func(
 			_ context.Context,
 			task *replicationspb.NamespaceTaskAttributes,
 			execute func() error,
@@ -509,7 +510,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportConverges
 	legacyTasks := make(chan struct{}, 1)
 	standby.InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewHook(nsreplication.NamespaceReplicationTaskInterceptor, func(
 			_ context.Context,
 			task *replicationspb.NamespaceTaskAttributes,
 			execute func() error,
@@ -650,7 +651,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestShadowTransportDoesNotWrite() {
 	legacyTasks := make(chan bufferedNamespaceReplicationTask, 2)
 	standby.InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewHook(nsreplication.NamespaceReplicationTaskInterceptor, func(
 			_ context.Context,
 			task *replicationspb.NamespaceTaskAttributes,
 			execute func() error,

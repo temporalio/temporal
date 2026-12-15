@@ -29,10 +29,11 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -66,7 +67,7 @@ type (
 		config                  *configs.Config
 		metricsHandler          metrics.Handler
 		logger                  log.Logger
-		testHooks               testhooks.TestHooks
+		failpointRegistry       *failpoint.Registry
 		replicationTaskExecutor TaskExecutor
 		dlqWriter               DLQWriter
 
@@ -102,7 +103,7 @@ func NewTaskProcessor(
 	replicationTaskFetcher taskFetcher,
 	replicationTaskExecutor TaskExecutor,
 	eventSerializer serialization.Serializer,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	dlqWriter DLQWriter,
 ) TaskProcessor {
 	shardID := shardContext.GetShardID()
@@ -129,7 +130,7 @@ func NewTaskProcessor(
 		config:                  config,
 		metricsHandler:          metricsHandler,
 		logger:                  shardContext.GetLogger(),
-		testHooks:               testHooks,
+		failpointRegistry:       failpointRegistry,
 		replicationTaskExecutor: replicationTaskExecutor,
 		dlqWriter:               dlqWriter,
 		rateLimiter: quotas.NewMultiRateLimiter([]quotas.RateLimiter{
@@ -320,7 +321,7 @@ func (p *taskProcessorImpl) handleReplicationTask(
 	operation := func() error {
 		var err error
 		// Tests use this hook to pause replication tasks before they are applied.
-		if hook, ok := testhooks.Get(p.testHooks, testhooks.HistoryReplicationTaskInterceptor, testhooks.GlobalScope); ok {
+		if hook, ok := testonlyfailpoint.Get(p.failpointRegistry, HistoryReplicationTaskInterceptor, testonlyfailpoint.GlobalScope); ok {
 			err = hook(replicationTask, func() error {
 				return p.replicationTaskExecutor.Execute(ctx, replicationTask, false)
 			})

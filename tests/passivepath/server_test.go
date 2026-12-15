@@ -8,7 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history/queues"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // TestPassivePathServer runs a long-lived single-cluster server with the passive-path
@@ -60,8 +61,8 @@ func TestPassivePathServer(t *testing.T) {
 	harness.AllowPassiveOnlyTaskTypes("transfer/TransferWorkflowTask")
 	tc := newSingleClusterWithGlobalNamespace(t, logger)
 	namespaceID := registerGlobalNamespace(t, tc, ns)
-	t.Cleanup(tc.InjectHook(t, testhooks.NewHook[testhooks.HistoryPassiveReplicationTestHook](
-		testhooks.HistoryPassiveReplicationTest,
+	t.Cleanup(tc.InjectHook(t, testonlyfailpoint.NewHook[queues.HistoryPassiveReplicationTestHook](
+		queues.HistoryPassiveReplicationTest,
 		harness,
 	), namespaceID))
 

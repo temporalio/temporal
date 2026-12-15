@@ -32,12 +32,17 @@ import (
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/counter"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+var (
+	MatchingDeploymentRegisterErrorBackoff = testonlyfailpoint.NewKey[time.Duration, namespace.ID]()
+	MatchingSingleSessionAssignmentError   = testonlyfailpoint.NewKey[func(workflowID string) error, namespace.ID]()
 )
 
 const (
@@ -221,7 +226,7 @@ func newPhysicalTaskQueueManager(
 	var err error
 	if queue.Partition().IsChild() {
 		// Every DB Queue needs its own forwarder so that the throttles do not interfere
-		fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.testHooks)
+		fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.failpointRegistry)
 		if err != nil {
 			return nil, err
 		}
@@ -770,7 +775,7 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 	}
 
 	backoff := deploymentRegisterErrorBackoff
-	if testBackoff, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDeploymentRegisterErrorBackoff, c.partitionMgr.ns.ID()); ok {
+	if testBackoff, ok := testonlyfailpoint.Get(c.partitionMgr.engine.failpointRegistry, MatchingDeploymentRegisterErrorBackoff, c.partitionMgr.ns.ID()); ok {
 		backoff = testBackoff
 	}
 
@@ -1114,7 +1119,7 @@ func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
 }
 
 func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {
-	if inject, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
+	if inject, ok := testonlyfailpoint.Get(c.partitionMgr.engine.failpointRegistry, MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
 		if err := inject(workflowID); err != nil {
 			return err
 		}

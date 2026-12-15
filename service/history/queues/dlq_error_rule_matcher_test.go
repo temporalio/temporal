@@ -10,7 +10,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/mock/gomock"
 )
 
@@ -33,7 +32,7 @@ func TestDLQErrorRuleMatcherConfigUpdates(t *testing.T) {
 	logger := log.NewMockLogger(gomock.NewController(t))
 	logger.EXPECT().Warn(invalidDLQErrorRulesMsg, gomock.Any(), gomock.Any())
 	matcher := &DLQErrorRuleMatcher{}
-	t.Cleanup(matcher.Subscribe(collection, logger, testhooks.NewTestHooks()))
+	t.Cleanup(matcher.Subscribe(collection, logger, nil))
 	timeSource := clock.NewEventTimeSource()
 	timeSource.Update(expiry.Add(-time.Hour))
 	executable := &executableImpl{timeSource: timeSource}

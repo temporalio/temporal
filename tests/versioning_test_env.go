@@ -31,12 +31,13 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -63,7 +64,7 @@ const (
 	versioning3DeploymentWorkflowVersion = workerdeployment.VersionDataRevisionNumber
 )
 
-var _ = testhooks.MatchingIgnoreRoutingConfigRevisionCheck
+var _ = matching.MatchingIgnoreRoutingConfigRevisionCheck
 
 type VersioningTestEnv struct {
 	*testcore.TestEnv
@@ -647,7 +648,7 @@ func (env *VersioningTestEnv) rollbackTaskQueueToVersion(
 	s parallelsuite.Scope,
 	tv *testvars.TestVars,
 ) {
-	cleanup := env.InjectHook(testhooks.NewHook(testhooks.MatchingIgnoreRoutingConfigRevisionCheck, true))
+	cleanup := env.InjectHook(testonlyfailpoint.NewHook(matching.MatchingIgnoreRoutingConfigRevisionCheck, true))
 	defer cleanup()
 
 	rc := &deploymentpb.RoutingConfig{

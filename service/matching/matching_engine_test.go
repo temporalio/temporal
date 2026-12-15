@@ -77,7 +77,6 @@ import (
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -86,6 +85,8 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -8914,8 +8915,8 @@ func (s *matchingEngineSuite) TestSingleSessionAssignmentRaceRefused() {
 	pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
 	require.NoError(t, err)
 	require.NoError(t, pm.WaitUntilInitialized(ctx))
-	s.matchingEngine.testHooks = testhooks.NewTestHooks()
-	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+	s.matchingEngine.failpointRegistry = failpoint.NewRegistry()
+	testonlyfailpoint.Set(s.matchingEngine.failpointRegistry, MatchingSingleSessionAssignmentError, func(workflowID string) error {
 		if workflowID == tv.WorkflowID() {
 			// The worker acquires the other workflow after A's task found the queue unassigned.
 			return pm.AssignExclusiveWorker(other.WorkflowID())

@@ -54,12 +54,12 @@ import (
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -3529,7 +3529,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupResetReappliesTimeout(chasmEn
 		s.T().Skip("legacy HSM cleanup")
 	}
 	env := s.newTestEnv(false, testcore.WithDynamicConfig(nexusoperations.MaxConcurrentOperations, 1))
-	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testhooks.NewHook(testhooks.NexusRetainTimedOutOperation, true), env.Namespace())
+	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testonlyfailpoint.NewHook(nexusoperations.NexusRetainTimedOutOperation, true), env.Namespace())
 	ctx := s.Context()
 	tq := testcore.RandomizeStr(s.T().Name())
 	endpoint := env.createRandomNexusEndpoint(ctx, s.T()).GetSpec().GetName()
@@ -3636,7 +3636,7 @@ func (s *NexusWorkflowTestSuite) TestResetRemovesRetainedTimedOutOperations(chas
 		s.T().Skip("This test exercises legacy HSM timeout state")
 	}
 	env := s.newTestEnv(false)
-	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testhooks.NewHook(testhooks.NexusRetainTimedOutOperation, true), env.Namespace())
+	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testonlyfailpoint.NewHook(nexusoperations.NexusRetainTimedOutOperation, true), env.Namespace())
 	ctx := s.Context()
 	taskQueue := testcore.RandomizeStr(s.T().Name())
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())

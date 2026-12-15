@@ -19,10 +19,11 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -41,8 +42,8 @@ func TestWorkerVersioningReschedulesPendingTasksThroughPassiveApply(t *testing.T
 
 	namespaceName := "passivepath-versioning-" + common.GenerateRandomString(5)
 	namespaceID := registerGlobalNamespace(t, tc, namespaceName)
-	t.Cleanup(tc.InjectHook(t, testhooks.NewHook[testhooks.HistoryPassiveReplicationTestHook](
-		testhooks.HistoryPassiveReplicationTest,
+	t.Cleanup(tc.InjectHook(t, testonlyfailpoint.NewHook[queues.HistoryPassiveReplicationTestHook](
+		queues.HistoryPassiveReplicationTest,
 		harness,
 	), namespaceID))
 

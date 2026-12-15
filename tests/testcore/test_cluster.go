@@ -39,11 +39,11 @@ import (
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/temporal/environment"
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.temporal.io/testx/freeport"
 	"go.uber.org/multierr"
 )
@@ -441,7 +441,7 @@ func (tc *TestCluster) Host() *temporalImpl {
 	return tc.host
 }
 
-func (tc *TestCluster) InjectHook(t *testing.T, hook testhooks.Hook, scope any) func() {
+func (tc *TestCluster) InjectHook(t *testing.T, hook testonlyfailpoint.Hook, scope any) func() {
 	return tc.host.injectHook(t, hook, scope)
 }
 

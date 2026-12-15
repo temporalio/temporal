@@ -13,10 +13,12 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type workflowContextPassiveReplicationTestHook struct {
@@ -40,11 +42,11 @@ func (workflowContextPassiveReplicationTestHook) ShouldExecuteTaskAsPassive(hist
 }
 
 func TestContextImpl_PassiveReplicationHookRecordsMetric(t *testing.T) {
-	testHooks := testhooks.NewTestHooks()
+	failpointRegistry := failpoint.NewRegistry()
 	hookErr := errors.New("hook called")
-	t.Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
-		testhooks.HistoryPassiveReplicationTest,
+	t.Cleanup(testonlyfailpoint.Set[queues.HistoryPassiveReplicationTestHook](
+		failpointRegistry,
+		queues.HistoryPassiveReplicationTest,
 		workflowContextPassiveReplicationTestHook{err: hookErr},
 		tests.NamespaceID,
 	))
@@ -59,7 +61,7 @@ func TestContextImpl_PassiveReplicationHookRecordsMetric(t *testing.T) {
 		log.NewNoopLogger(),
 		metricsHandler,
 		nil,
-		testHooks,
+		failpointRegistry,
 	)
 
 	err := workflowContext.UpdateWorkflowExecutionWithNew(

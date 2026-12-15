@@ -16,8 +16,8 @@ import (
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
-	"go.temporal.io/server/common/testing/testhooks"
 	workercommon "go.temporal.io/server/service/worker/common"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
 
@@ -76,7 +76,7 @@ func ClientProvider(
 	visibilityManager manager.VisibilityManager,
 	workerControllerInstanceClient wciclient.Client,
 	dc *dynamicconfig.Collection,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	metricsHandler metrics.Handler,
 ) Client {
 	highestRevSignaledToVersionWf := cache.New(dynamicconfig.ReactivationSignalDedupCacheMaxSize.Get(dc)(), nil)
@@ -96,7 +96,7 @@ func ClientProvider(
 		visibilityMaxPageSize:            dynamicconfig.FrontendVisibilityMaxPageSize.Get(dc),
 		maxTaskQueuesInDeploymentVersion: dynamicconfig.MatchingMaxTaskQueuesInDeploymentVersion.Get(dc),
 		maxDeployments:                   dynamicconfig.MatchingMaxDeployments.Get(dc),
-		testHooks:                        testHooks,
+		failpointRegistry:                failpointRegistry,
 		metricsHandler:                   metricsHandler,
 		highestRevSignaledToVersionWf:    highestRevSignaledToVersionWf,
 	}
