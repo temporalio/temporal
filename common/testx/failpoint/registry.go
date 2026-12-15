@@ -63,7 +63,7 @@ func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
 	return none
 }
 
-// lookup returns the most specific match, breaking ties by registration order, even if it is off.
+// lookup returns the most specific unspent match, breaking ties by registration order, even if it is off.
 func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
@@ -73,7 +73,8 @@ func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	var best entry
 	bestSpecificity := -1
 	for _, reg := range regs {
-		if specificity := reg.matcher.specificity(); specificity > bestSpecificity && reg.matcher.matches(scope) {
+		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
+			reg.matcher.matches(scope) && !reg.entry.isSpent() {
 			best, bestSpecificity = reg.entry, specificity
 		}
 	}
