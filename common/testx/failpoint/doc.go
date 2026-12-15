@@ -60,7 +60,8 @@
 //
 //	failpointtest.Inject(t, registry, BeforeLoad).Pause(200 * time.Millisecond)
 //
-// Disabling or reconfiguring a failpoint releases any executions currently held by Block or Pause.
+// Use [Failpoint.Gate] to wait for arrivals and release executions individually or together.
+// Disabling or reconfiguring a failpoint releases any executions currently held by Block, Gate, or Pause.
 //
 // For conditional behavior, pass an argument from the call site with [FaultKey.FailWith] and handle
 // it in the test with [Failpoint.CallWith] (or [Failpoint.Call] when no argument is needed):
