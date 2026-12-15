@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/sdk"
@@ -121,6 +122,7 @@ type (
 		NamespaceRegistry                namespace.Registry
 		HistoryClient                    historyservice.HistoryServiceClient
 		frontendClient                   workflowservice.WorkflowServiceClient
+		visibilityManager                manager.VisibilityManager
 		adminClient                      adminservice.AdminServiceClient
 		clientFactory                    serverClient.Factory
 		clientBean                       serverClient.Bean
@@ -678,12 +680,24 @@ func (a *activities) UpdateActiveCluster(ctx context.Context, req updateActiveCl
 }
 
 func (a *activities) ListWorkflows(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) (*listWorkflowsResponse, error) {
-	ctx = headers.SetCallerInfo(ctx, headers.NewCallerInfo(request.Namespace, headers.CallerTypePreemptable, ""))
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(interceptor.DCRedirectionContextHeaderName, "false"))
+	ctx = headers.SetCallerInfo(ctx, headers.NewCallerInfo(request.GetNamespace(), headers.CallerTypePreemptable, ""))
+	nsName := namespace.Name(request.GetNamespace())
+	nsID, err := a.NamespaceRegistry.GetNamespaceID(nsName)
+	if err != nil {
+		return nil, err
+	}
 
+	// Read visibility directly rather than through the frontend, which rejects List for a soft-deleted
+	// namespace. Force replication must still be able to copy such a namespace to a new replica.
 	// TODO: Use CHASM system List API when it is available.
 	// For now, ListWorkflowExecutions is still compatible with non-workflow archetypes.
-	resp, err := a.frontendClient.ListWorkflowExecutions(ctx, request)
+	resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, &manager.ListWorkflowExecutionsRequestV2{
+		NamespaceID:   nsID,
+		Namespace:     nsName,
+		PageSize:      int(request.GetPageSize()),
+		NextPageToken: request.GetNextPageToken(),
+		Query:         request.GetQuery(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -736,11 +750,21 @@ func (a *activities) ListWorkflows(ctx context.Context, request *workflowservice
 }
 
 func (a *activities) CountWorkflow(ctx context.Context, request *workflowservice.CountWorkflowExecutionsRequest) (*countWorkflowResponse, error) {
-	ctx = headers.SetCallerInfo(ctx, headers.NewCallerInfo(request.Namespace, headers.CallerTypePreemptable, ""))
+	ctx = headers.SetCallerInfo(ctx, headers.NewCallerInfo(request.GetNamespace(), headers.CallerTypePreemptable, ""))
+	nsName := namespace.Name(request.GetNamespace())
+	nsID, err := a.NamespaceRegistry.GetNamespaceID(nsName)
+	if err != nil {
+		return nil, err
+	}
 
+	// Read visibility directly for the same reason as ListWorkflows.
 	// TODO: Use CHASM system Count API when it is available.
-	// For now, ListWorkflowExecutions is still compatible with non-workflow archetypes.
-	resp, err := a.frontendClient.CountWorkflowExecutions(ctx, request)
+	// For now, CountWorkflowExecutions is still compatible with non-workflow archetypes.
+	resp, err := a.visibilityManager.CountWorkflowExecutions(ctx, &manager.CountWorkflowExecutionsRequest{
+		NamespaceID: nsID,
+		Namespace:   nsName,
+		Query:       request.GetQuery(),
+	})
 	if err != nil {
 		return nil, err
 	}
