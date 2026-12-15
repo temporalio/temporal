@@ -32,6 +32,7 @@ type Handle interface {
 
 type entry interface {
 	registryKey() registryKey
+	state() (Action, bool)
 	Disable()
 	isSpent() bool
 	// Returning the recorder keeps execution scopes off the heap.
@@ -133,7 +134,12 @@ func (f *Failpoint[T]) Pause(duration time.Duration, opts ...Option) {
 	f.configure(actionConfig[T]{action: ActionPause, duration: duration, released: make(chan struct{})}, opts...)
 }
 
-// execute snapshots the configuration so callbacks and waits run without the failpoint lock.
+// Panic configures the failpoint to panic with value when it fires.
+func (f *Failpoint[T]) Panic(value any, opts ...Option) {
+	f.configure(actionConfig[T]{action: ActionPanic, panicValue: value}, opts...)
+}
+
+// execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
 // another registration.
 func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
@@ -168,6 +174,9 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	case ActionBlock, ActionPause:
 		_, err = config.holdUntilReleased(ctx)
 		return value, applies, err
+	case ActionPanic:
+		//nolint:forbidigo // The failpoint is configured to inject this panic.
+		panic(config.panicValue)
 	default:
 		return value, applies, nil
 	}
@@ -234,10 +243,19 @@ func errorOf(v any) error {
 	return err
 }
 
+func (f *Failpoint[T]) state() (Action, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.config.action, f.config.remaining == Once
+}
+
 // TotalFires returns how often the failpoint fired in its lifetime.
 func (f *Failpoint[T]) TotalFires() int64 {
 	return f.totalFires.Load()
 }
+
+// FaultFailpoint injects an error or a panic, or holds an execution at a fault key.
+type FaultFailpoint = Failpoint[error]
 
 // SwitchFailpoint switches an alternate branch on at a named key in code under test. A new failpoint
 // starts off and is configured with On. Call Disable to turn it off.
@@ -272,6 +290,11 @@ func (f *SwitchFailpoint) Disable() {
 func (f *SwitchFailpoint) On(opts ...Option) *SwitchFailpoint {
 	f.fp.Return(true, opts...)
 	return f
+}
+
+// Panic configures the failpoint to panic with value when it fires.
+func (f *SwitchFailpoint) Panic(value any, opts ...Option) {
+	f.fp.Panic(value, opts...)
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.

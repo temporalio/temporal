@@ -220,6 +220,40 @@ func (s *failpointSuite) TestWhen() {
 	}
 }
 
+func (s *failpointSuite) TestPanic() {
+	value := struct{ code int }{code: 42}
+	s.Run("fault key repeats until disabled", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.Panic(value)
+		for range 2 {
+			s.PanicsWithValue(value, func() { _ = testFault.Fail(s.Context(), registry) })
+		}
+		fp.Disable()
+		s.NoError(testFault.Fail(s.Context(), registry))
+		s.EqualValues(2, fp.TotalFires())
+	})
+	s.Run("switch panics once", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testSwitch)
+		fp.Panic(value, failpoint.Once)
+		s.PanicsWithValue(value, func() { testSwitch.Trip(registry) })
+		s.False(testSwitch.Trip(registry))
+		s.EqualValues(1, fp.TotalFires())
+	})
+	s.Run("rejected and spent panics fall through", func(s *failpointSuite) {
+		registry, general := registryWithFailpoint(testFault)
+		general.Return(errBang)
+		scoped := failpoint.New(testFault)
+		registry.Set(scoped, tenant.Matches("acme"))
+		scoped.Panic(value, failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
+		s.Zero(scoped.TotalFires())
+		s.PanicsWithValue(value, func() { _ = testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")) })
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")), errBang)
+		s.EqualValues(1, scoped.TotalFires())
+	})
+}
+
 func (s *failpointSuite) TestFail() {
 	injected := errors.New("injected")
 	for _, tc := range []struct {
