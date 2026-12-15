@@ -449,6 +449,8 @@ func RPCFactoryProvider(
 	}
 	enableServerKeepalive := dynamicconfig.EnableInternodeServerKeepAlive.Get(dc)()
 	enableClientKeepalive := dynamicconfig.EnableInternodeClientKeepAlive.Get(dc)()
+	cancelResetDelay := rpc.SubscribeServerDeadlineResetDelay(dynamicconfig.GRPCServerDeadlineResetDelay.Subscribe(dc))
+	lc.Append(fx.StopHook(cancelResetDelay))
 	factory := rpc.NewFactory(
 		cfg,
 		svcName,
