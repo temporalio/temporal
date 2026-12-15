@@ -59,6 +59,7 @@ import (
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -821,14 +822,8 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 	endpointName := env.createRandomExternalNexusServer(ctx, s.T(), h)
 
 	// The first request fails before it reaches the handler. The retry succeeds.
-	var attempts atomic.Int32
-	env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation")).
-		Call(func(context.Context) error {
-			if attempts.Add(1) == 1 {
-				return errors.New("simulated transport failure")
-			}
-			return nil
-		})
+	requestFault := env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation"))
+	requestFault.Return(errors.New("simulated transport failure"), failpoint.Once)
 
 	callerWF := func(ctx workflow.Context) (string, error) {
 		c := workflow.NewNexusClient(endpointName, "service")
@@ -847,7 +842,7 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 	var result string
 	s.NoError(run.Get(ctx, &result))
 	s.Equal("result", result)
-	s.EqualValues(2, attempts.Load())
+	s.EqualValues(1, requestFault.TotalFires())
 	s.EqualValues(1, handlerCalls.Load())
 }
 
@@ -3452,13 +3447,13 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 	}
 	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /service/operation/cancel")).
 		CallWith(func(_ context.Context, result httpfaults.Result) error {
-			if result.Response != nil && result.Err == nil {
-				responseHeld <- result.Response.StatusCode
-				<-releaseCancel
-				responseReleased <- struct{}{}
-			}
+			responseHeld <- result.Response.StatusCode
+			<-releaseCancel
+			responseReleased <- struct{}{}
 			return nil
-		})
+		}, failpoint.Once, failpoint.When(func(result httpfaults.Result) bool {
+			return result.Response != nil && result.Err == nil
+		}))
 	endpoint := env.createRandomExternalNexusServer(ctx, s.T(), handler)
 	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: tq}, "workflow")
 	s.NoError(err)
