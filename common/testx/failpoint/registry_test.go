@@ -193,12 +193,13 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 
 				scoped := failpoint.New(testFault)
 				registry.Set(scoped, tenant.Matches("acme"))
-				s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")), "a new handle exempts its scope")
+				ctx := s.Context()
+				s.NoError(testFault.Fail(ctx, registry, tenant.Is("acme")), "a new handle exempts its scope")
 				scoped.Return(errBoom, failpoint.Once)
-				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBoom)
-				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBang)
+				s.ErrorIs(testFault.Fail(ctx, registry, tenant.Is("acme")), errBoom)
+				s.ErrorIs(testFault.Fail(ctx, registry, tenant.Is("acme")), errBang)
 				scoped.Disable()
-				s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")), "Disable exempts the scope again")
+				s.NoError(testFault.Fail(ctx, registry, tenant.Is("acme")), "Disable exempts the scope again")
 			})
 		}
 	})
@@ -221,11 +222,12 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 				return arg != "skip"
 			}))
 
+			ctx := s.Context()
 			result := make(chan error, 1)
-			go func() { result <- testFault.FailWith(s.Context(), registry, "first", tenant.Is("acme")) }()
+			go func() { result <- testFault.FailWith(ctx, registry, "first", tenant.Is("acme")) }()
 			s.Rcv(checking)
-			s.ErrorIs(testFault.FailWith(s.Context(), registry, "skip", tenant.Is("acme")), errBang, "a rejected execution falls through")
-			s.ErrorIs(testFault.FailWith(s.Context(), registry, "second", tenant.Is("acme")), errBoom)
+			s.ErrorIs(testFault.FailWith(ctx, registry, "skip", tenant.Is("acme")), errBang, "a rejected execution falls through")
+			s.ErrorIs(testFault.FailWith(ctx, registry, "second", tenant.Is("acme")), errBoom)
 			release()
 			s.ErrorIs(s.Rcv(result), errBang)
 		})
@@ -237,12 +239,13 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 		scoped := failpoint.New(testFault)
 		registry.Set(scoped, tenant.Matches("acme"))
 		scoped.Return(errBoom, failpoint.Once, failpoint.When(func(arg string) bool { return arg == "match" }))
+		ctx := s.Context()
 
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "other", tenant.Is("acme")), errBang, "a registration that is less specific decides")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "other", tenant.Is("acme")), errBang, "a registration that is less specific decides")
 		s.Zero(scoped.TotalFires(), "a rejected execution is not a fire")
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "match", tenant.Is("acme")), errBoom, "a rejected execution does not consume the one-shot")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "match", tenant.Is("acme")), errBoom, "a rejected execution does not consume the one-shot")
 		s.Equal(int64(1), scoped.TotalFires())
-		s.ErrorIs(testFault.FailWith(s.Context(), registry, "match", tenant.Is("acme")), errBang, "the spent registration falls through too")
+		s.ErrorIs(testFault.FailWith(ctx, registry, "match", tenant.Is("acme")), errBang, "the spent registration falls through too")
 	})
 }
 
