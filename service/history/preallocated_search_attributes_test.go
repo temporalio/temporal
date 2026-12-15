@@ -36,8 +36,13 @@ func newMockVisibilityManager(ctrl *gomock.Controller, storeName string) *manage
 }
 
 func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
-	expectedRequest := &manager.AddSearchAttributesRequest{
+	t.Parallel()
+
+	preallocatedRequest := &manager.AddSearchAttributesRequest{
 		SearchAttributes: searchattribute.TestNameTypeMap().Custom(),
+	}
+	otherRequest := &manager.AddSearchAttributesRequest{
+		SearchAttributes: searchattribute.TestEsNameTypeMap().Custom(),
 	}
 
 	testCases := []struct {
@@ -45,11 +50,14 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 		setup func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager
 	}{
 		{
-			name: "elasticsearch registers only the pre-allocated fields",
+			name: "elasticsearch registers the pre-allocated fields and the other fields in separate requests",
 			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
 				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
-				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil)
-				visManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(nil)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(2)
+				gomock.InOrder(
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(nil),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil),
+				)
 				return visManager
 			},
 		},
@@ -57,20 +65,36 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 			name: "elasticsearch failure is retried",
 			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
 				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
-				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(2)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(3)
 				gomock.InOrder(
-					visManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(errors.New("unavailable")),
-					visManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(nil),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(errors.New("unavailable")),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(nil),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil),
 				)
 				return visManager
 			},
 		},
 		{
-			name: "elasticsearch failure gives up after the retries",
+			name: "pre-allocated fields failure gives up after the retries and the other fields are still registered",
 			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
 				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
-				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(3)
-				visManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(errors.New("forbidden")).Times(3)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(4)
+				gomock.InOrder(
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(errors.New("forbidden")).Times(3),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil),
+				)
+				return visManager
+			},
+		},
+		{
+			name: "other fields failure does not block the pre-allocated fields",
+			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
+				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(4)
+				gomock.InOrder(
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(nil),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(errors.New("mapper conflict")).Times(3),
+				)
 				return visManager
 			},
 		},
@@ -82,9 +106,12 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 					saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).
 						Return(searchattribute.NameTypeMap{}, errors.New("unavailable")),
 					saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).
-						Return(esClusterMetadataTypeMap(), nil),
+						Return(esClusterMetadataTypeMap(), nil).Times(2),
 				)
-				visManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(nil)
+				gomock.InOrder(
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(nil),
+					visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil),
+				)
 				return visManager
 			},
 		},
@@ -92,7 +119,16 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 			name: "no pre-allocated fields in cluster metadata",
 			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
 				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
-				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(searchattribute.TestEsNameTypeMap(), nil)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(searchattribute.TestEsNameTypeMap(), nil).Times(2)
+				visManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil)
+				return visManager
+			},
+		},
+		{
+			name: "no custom fields in cluster metadata",
+			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
+				visManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(searchattribute.NameTypeMap{}, nil).Times(2)
 				return visManager
 			},
 		},
@@ -107,8 +143,11 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 			setup: func(ctrl *gomock.Controller, saProvider *searchattribute.MockProvider) manager.VisibilityManager {
 				sqlManager := newMockVisibilityManager(ctrl, mysql.PluginName)
 				esManager := newMockVisibilityManager(ctrl, esconfig.PersistenceName)
-				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil)
-				esManager.EXPECT().AddSearchAttributes(gomock.Any(), expectedRequest).Return(nil)
+				saProvider.EXPECT().GetSearchAttributes(preallocatedFieldsTestIndex, false).Return(esClusterMetadataTypeMap(), nil).Times(2)
+				gomock.InOrder(
+					esManager.EXPECT().AddSearchAttributes(gomock.Any(), preallocatedRequest).Return(nil),
+					esManager.EXPECT().AddSearchAttributes(gomock.Any(), otherRequest).Return(nil),
+				)
 				return visibility.NewVisibilityManagerDual(sqlManager, esManager, nil, nil)
 			},
 		},
@@ -117,6 +156,7 @@ func TestRegisterPreallocatedSearchAttributeMappings(t *testing.T) {
 	retryPolicy := backoff.NewExponentialRetryPolicy(time.Millisecond).WithMaximumAttempts(3)
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctrl := gomock.NewController(t)
 			saProvider := searchattribute.NewMockProvider(ctrl)
 			visManager := tc.setup(ctrl, saProvider)
