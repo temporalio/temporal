@@ -8,7 +8,7 @@ option go_package = "go.temporal.io/server/api/failpointservice/v1;failpointserv
 
 // FailpointService controls the registry in the server process receiving the request.
 // It is for test environments only. Build with test_dep, enable failpoints, and use
-// the internal frontend gRPC endpoint.
+// a Frontend, Internal Frontend, History, or Matching gRPC endpoint.
 service FailpointService {
   // Configures a fault key to return an error.
   rpc InjectReturn(InjectReturnRequest) returns (InjectReturnResponse);
@@ -34,9 +34,9 @@ service FailpointService {
   // Removes all remote registrations from this process.
   rpc DisableAllFailpoints(DisableAllFailpointsRequest) returns (DisableAllFailpointsResponse);
 
-  // Lists declared keys and their matching registry entries.
+  // Lists a page of declared keys and their matching registry entries.
   rpc ListFailpoints(ListFailpointsRequest) returns (ListFailpointsResponse);
 
-  // Replaces the entire rule set in this process.
+  // Replaces this process's rule set when dynamic config has no rules.
   rpc ApplyRules(ApplyRulesRequest) returns (ApplyRulesResponse);
 }

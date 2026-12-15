@@ -5,7 +5,9 @@ package failpointrules
 import (
 	"context"
 	"fmt"
+	"sync"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -23,7 +25,7 @@ import (
 // cluster metadata check against persistence, runs without them. A failpoint that a caller registers
 // on the registry it supplies is already in place then.
 var Module = fx.Options(
-	fx.Provide(newApplierFromParams),
+	fx.Provide(NewController, newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
 		if a != nil {
 			lc.Append(fx.Hook{OnStart: a.start, OnStop: a.stop})
@@ -31,26 +33,94 @@ var Module = fx.Options(
 	}),
 )
 
+// Controller serializes rule writes from dynamic config and the remote control service.
+type Controller struct {
+	registry *failpoint.Registry
+	config   *failpoint.RuleSetApplier
+
+	mu sync.Mutex
+	// configRules is the number of rules that dynamic config installed.
+	configRules  int
+	remoteSet    failpoint.RuleSet
+	remoteClosed bool
+}
+
+func NewController(registry *failpoint.Registry) *Controller {
+	return &Controller{registry: registry, config: failpoint.NewRuleSetApplier(registry, failpointscope.RuleDimensions)}
+}
+
+// ApplyRemote applies an RPC rule set when dynamic config has no rules installed.
+func (c *Controller) ApplyRemote(set failpoint.RuleSet) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.remoteClosed {
+		return serviceerror.NewUnavailable("failpoint control is shutting down")
+	}
+	if c.configRules > 0 {
+		return serviceerror.NewFailedPrecondition("testing.failpointRules owns the failpoint rules")
+	}
+	if err := c.registry.SetRules(set); err != nil {
+		return serviceerror.NewInvalidArgument(err.Error())
+	}
+	c.remoteSet = set
+	return nil
+}
+
+// CloseRemote stops RPC rule writes and releases delays from any rules they installed.
+func (c *Controller) CloseRemote() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.remoteClosed = true
+	if len(c.remoteSet.Rules) > 0 {
+		c.registry.ClearRules(c.remoteSet)
+		c.remoteSet = failpoint.RuleSet{}
+	}
+}
+
+// applyConfig installs the rules of the dynamic config value raw. Rules of the config replace the
+// rules of the remote control.
+func (c *Controller) applyConfig(raw any) (failpoint.ApplyResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	result, err := c.config.Apply(raw)
+	if err != nil {
+		return result, err
+	}
+	c.configRules = result.Rules
+	if result.Rules > 0 {
+		c.remoteSet = failpoint.RuleSet{}
+	}
+	return result, nil
+}
+
+// releaseConfig removes the rules that dynamic config installed.
+func (c *Controller) releaseConfig() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.configRules = 0
+	return c.config.Release()
+}
+
 type params struct {
 	fx.In
-	Registry *failpoint.Registry
-	Client   dynamicconfig.Client
-	Logger   log.Logger
+	Controller *Controller
+	Client     dynamicconfig.Client
+	Logger     log.Logger
 }
 
 type applier struct {
-	rules   *failpoint.RuleSetApplier
-	client  dynamicconfig.Client
-	logger  log.Logger
-	watcher *configWatcher
+	controller *Controller
+	client     dynamicconfig.Client
+	logger     log.Logger
+	watcher    *configWatcher
 }
 
-func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{
-		rules:  failpoint.NewRuleSetApplier(registry, failpointscope.RuleDimensions),
-		client: client,
-		logger: logger,
-	}
+func newApplier(controller *Controller, client dynamicconfig.Client, logger log.Logger) *applier {
+	a := &applier{controller: controller, client: client, logger: logger}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -59,10 +129,10 @@ func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logge
 
 // newApplierFromParams returns nil without a failpoint registry.
 func newApplierFromParams(p params) *applier {
-	if p.Registry == nil {
+	if p.Controller.registry == nil {
 		return nil
 	}
-	return newApplier(p.Registry, p.Client, p.Logger)
+	return newApplier(p.Controller, p.Client, p.Logger)
 }
 
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
@@ -87,11 +157,11 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	return a.rules.Release()
+	return a.controller.releaseConfig()
 }
 
 func (a *applier) applyValue(raw any) error {
-	result, err := a.rules.Apply(raw)
+	result, err := a.controller.applyConfig(raw)
 	if err != nil {
 		return err
 	}

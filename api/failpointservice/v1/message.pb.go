@@ -28,7 +28,7 @@ type Target struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Name of the declared key.
 	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	// Dimension values keyed by namespaceID, remoteCluster, or endpoint.
+	// Dimension values keyed by namespaceID, shardID, or endpoint.
 	// An empty map selects the unscoped registration.
 	Scope         map[string]string `protobuf:"bytes,2,rep,name=scope,proto3" json:"scope,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
@@ -84,8 +84,7 @@ type Registration struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Dimension values that must all match. An empty map matches any execution.
 	Scope map[string]string `protobuf:"bytes,1,rep,name=scope,proto3" json:"scope,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Whether the action is currently armed. A fired one-shot registration remains
-	// present and takes precedence over matching rules.
+	// Whether the action is currently armed. A spent one-shot falls through to other registrations or rules.
 	Enabled bool `protobuf:"varint,2,opt,name=enabled,proto3" json:"enabled,omitempty"`
 	// Current action. Unspecified when disabled.
 	Action v1.FailpointAction `protobuf:"varint,3,opt,name=action,proto3,enum=temporal.server.api.enums.v1.FailpointAction" json:"action,omitempty"`

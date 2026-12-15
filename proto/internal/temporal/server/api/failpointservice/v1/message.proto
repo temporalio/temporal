@@ -10,7 +10,7 @@ option go_package = "go.temporal.io/server/api/failpointservice/v1;failpointserv
 message Target {
   // Name of the declared key.
   string key = 1;
-  // Dimension values keyed by namespaceID, remoteCluster, or endpoint.
+  // Dimension values keyed by namespaceID, shardID, or endpoint.
   // An empty map selects the unscoped registration.
   map<string, string> scope = 2;
 }
@@ -19,8 +19,7 @@ message Target {
 message Registration {
   // Dimension values that must all match. An empty map matches any execution.
   map<string, string> scope = 1;
-  // Whether the action is currently armed. A fired one-shot registration remains
-  // present and takes precedence over matching rules.
+  // Whether the action is currently armed. A spent one-shot falls through to other registrations or rules.
   bool enabled = 2;
   // Current action. Unspecified when disabled.
   temporal.server.api.enums.v1.FailpointAction action = 3;

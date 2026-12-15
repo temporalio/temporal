@@ -746,7 +746,11 @@ func (*DisableAllFailpointsResponse) Descriptor() ([]byte, []int) {
 }
 
 type ListFailpointsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Maximum keys to return. The default is 50 and the maximum is 100.
+	PageSize int32 `protobuf:"varint,1,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Token returned by the previous page. Empty starts at the first key.
+	PageToken     string `protobuf:"bytes,2,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -781,10 +785,26 @@ func (*ListFailpointsRequest) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_failpointservice_v1_request_response_proto_rawDescGZIP(), []int{16}
 }
 
+func (x *ListFailpointsRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListFailpointsRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListFailpointsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Declared keys sorted by name.
-	Failpoints    []*FailpointInfo `protobuf:"bytes,1,rep,name=failpoints,proto3" json:"failpoints,omitempty"`
+	Failpoints []*FailpointInfo `protobuf:"bytes,1,rep,name=failpoints,proto3" json:"failpoints,omitempty"`
+	// Token for the next page. Empty when this is the last page.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -824,6 +844,13 @@ func (x *ListFailpointsResponse) GetFailpoints() []*FailpointInfo {
 		return x.Failpoints
 	}
 	return nil
+}
+
+func (x *ListFailpointsResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
 }
 
 type ApplyRulesRequest struct {
@@ -954,12 +981,16 @@ const file_temporal_server_api_failpointservice_v1_request_response_proto_rawDes
 	"\x06target\x18\x01 \x01(\v2/.temporal.server.api.failpointservice.v1.TargetR\x06target\"\x1a\n" +
 	"\x18DisableFailpointResponse\"\x1d\n" +
 	"\x1bDisableAllFailpointsRequest\"\x1e\n" +
-	"\x1cDisableAllFailpointsResponse\"\x17\n" +
-	"\x15ListFailpointsRequest\"p\n" +
+	"\x1cDisableAllFailpointsResponse\"S\n" +
+	"\x15ListFailpointsRequest\x12\x1b\n" +
+	"\tpage_size\x18\x01 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x02 \x01(\tR\tpageToken\"\x98\x01\n" +
 	"\x16ListFailpointsResponse\x12V\n" +
 	"\n" +
 	"failpoints\x18\x01 \x03(\v26.temporal.server.api.failpointservice.v1.FailpointInfoR\n" +
-	"failpoints\"2\n" +
+	"failpoints\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"2\n" +
 	"\x11ApplyRulesRequest\x12\x1d\n" +
 	"\n" +
 	"rules_json\x18\x01 \x01(\tR\trulesJson\"\x14\n" +

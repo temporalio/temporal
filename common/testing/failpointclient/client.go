@@ -18,7 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// Client controls the process behind an internal frontend gRPC endpoint.
+// Client controls the process behind a Frontend, Internal Frontend, History, or Matching gRPC endpoint.
 type Client struct {
 	conn *grpc.ClientConn
 	rpc  failpointservice.FailpointServiceClient
@@ -138,11 +138,22 @@ func (c *Client) DisableAll(ctx context.Context) error {
 
 // List returns the declared keys and current registration state.
 func (c *Client) List(ctx context.Context) ([]*failpointservice.FailpointInfo, error) {
-	response, err := c.rpc.ListFailpoints(ctx, &failpointservice.ListFailpointsRequest{})
-	return response.GetFailpoints(), err
+	request := &failpointservice.ListFailpointsRequest{}
+	var keys []*failpointservice.FailpointInfo
+	for {
+		response, err := c.rpc.ListFailpoints(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, response.GetFailpoints()...)
+		request.PageToken = response.GetNextPageToken()
+		if request.GetPageToken() == "" {
+			return keys, nil
+		}
+	}
 }
 
-// ApplyRules replaces the entire rule set. A zero RuleSet clears it.
+// ApplyRules replaces the entire rule set when dynamic config has no rules. A zero RuleSet clears it.
 func (c *Client) ApplyRules(ctx context.Context, set RuleSet) error {
 	data, err := json.Marshal(set)
 	if err != nil {
