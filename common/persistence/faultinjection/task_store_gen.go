@@ -16,14 +16,14 @@ type (
 	// faultInjectionTaskStore implements TaskStore interface with fault injection.
 	faultInjectionTaskStore struct {
 		_sourcePersistence.TaskStore
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionTaskStore returns faultInjectionTaskStore.
 func newFaultInjectionTaskStore(
 	baseStore _sourcePersistence.TaskStore,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionTaskStore {
 	return &faultInjectionTaskStore{
 		TaskStore: baseStore,

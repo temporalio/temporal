@@ -146,7 +146,7 @@
 //	).Return(errBoom)
 //
 // Combine multiple dimensions with [Matcher.And] or repeated failpointtest.Scoped options. The most
-// specific matching registration wins—even if disabled—so a scoped failpoint overrides a general one.
+// specific unspent match decides, even if disabled. If none applies, the registry consults its rules.
 //
 // # Firing failpoints at random
 //
@@ -168,9 +168,9 @@
 //
 // A few rules of thumb:
 //
-//   - The same seed and rules replay the exact same firing decisions.
+//   - Replay requires the same seed, rules, and execution order for each rule and key across scopes.
 //   - The first matching rule wins, so place specific rules before broad patterns.
-//   - Wildcard patterns never fire [ExactOnly] keys, and explicit test registrations always win over rules.
+//   - Wildcard patterns never fire [ExactOnly] keys.
 //   - A fault with neither errors nor delay trips a [Switch].
 //
 // To load rules from YAML or JSON instead, register errors by name with [DeclareError]:

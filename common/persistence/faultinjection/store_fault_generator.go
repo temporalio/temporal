@@ -7,8 +7,8 @@ import (
 )
 
 type (
-	// storeFaultInjector is an implementation of faultGenerator that will inject errors into the persistence layer
-	// using runtime injectors or per-method configuration.
+	// storeFaultInjector injects errors into the persistence layer using failpoints or per-method
+	// configuration.
 	storeFaultInjector struct {
 		storeName config.DataStoreName
 		injectors []faultInjector
@@ -23,16 +23,14 @@ func newStoreFaultInjector(
 	storeName config.DataStoreName,
 	cfg *config.FaultInjectionDataStoreConfig,
 	failpointInjector faultInjector,
-	runtimeInjectors ...config.FaultInjector,
+	configuredCallback config.FaultInjector,
 ) (*storeFaultInjector, bool) {
 	var injectors []faultInjector
-	for _, injector := range runtimeInjectors {
-		if injector != nil {
-			injectors = append(injectors, runtimeFaultInjector(injector))
-		}
-	}
 	if failpointInjector != nil {
 		injectors = append(injectors, failpointInjector)
+	}
+	if configuredCallback != nil {
+		injectors = append(injectors, runtimeFaultInjector(configuredCallback))
 	}
 	if len(cfg.Methods) > 0 {
 		injectors = append(injectors, configuredFaultInjector(cfg))
@@ -83,18 +81,13 @@ func (d *storeFaultInjector) generate(ctx context.Context, methodName string, re
 		Method:  methodName,
 		Request: request,
 	}
-	// The first fault that fails the call decides. Keep the after-hook whenever the call will run.
+	// The first injector returning an error decides. Keep the after-hook if none does.
 	var afterCall *fault
 	for _, injector := range d.injectors {
 		f := injector(ctx, target)
 		switch {
 		case f == nil:
 		case f.after == nil:
-			if f.execOp && afterCall != nil {
-				combined := *f
-				combined.after = afterCall.after
-				return &combined
-			}
 			return f
 		case afterCall == nil:
 			afterCall = f

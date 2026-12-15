@@ -76,13 +76,20 @@ func (s *failpointSuite) TestRecurrence() {
 				s.ErrorIs(testFault.FailWith(s.Context(), registry, errBoom), errBoom)
 				s.NoError(testFault.FailWith(s.Context(), registry, errBoom))
 				s.EqualValues(1, fp.TotalFires())
-
-				fp.Return(errBang)
-				s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
-				s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
-				s.EqualValues(3, fp.TotalFires())
 			})
 		}
+
+		s.Run("rearm", func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			fp.Return(errBoom, failpoint.Once)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBoom)
+			s.NoError(testFault.Fail(s.Context(), registry))
+
+			fp.Return(errBang)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
+			s.EqualValues(3, fp.TotalFires())
+		})
 	})
 
 	s.Run("Once with concurrent executions", func(s *failpointSuite) {
@@ -385,6 +392,17 @@ func (s *failpointSuite) TestCallWith() {
 }
 
 func (s *failpointSuite) TestBlock() {
+	s.Run("retired at configuration", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			fp := failpoint.New(testFault)
+			waitBlocked := fp.Block(failpoint.Times(0))
+			ctx, cancel := context.WithTimeout(s.Context(), time.Second)
+			defer cancel()
+			s.ErrorIs(waitBlocked(ctx), failpoint.ErrNotBlocking)
+			fp.Disable()
+		})
+	})
+
 	s.Run("wait before and after arrival", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)

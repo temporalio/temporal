@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -156,6 +157,39 @@ func (s *registrySuite) TestLookupSpecificity() {
 	}
 }
 
+func (s *registrySuite) TestConfiguredDuringHandoff() {
+	registry := failpoint.NewRegistry()
+	set := failpoint.RuleSet{Rules: []failpoint.Rule{{
+		Key: "test.switch", ActivationProbability: 1, FireProbability: 1, Faults: []failpoint.Fault{{}},
+	}}}
+	fp := failpoint.New(testSwitch)
+	remove := registry.Set(fp, failpoint.AnyScope)
+	ctx, cancel := context.WithCancel(s.Context())
+	defer cancel()
+	started, result := make(chan struct{}), make(chan bool, 1)
+	go func() {
+		close(started)
+		for ctx.Err() == nil {
+			if !registry.Configured() {
+				result <- false
+				return
+			}
+		}
+		result <- true
+	}()
+	s.Rcv(started)
+	for range 1000 {
+		s.NoError(registry.SetRules(set))
+		remove()
+		remove = registry.Set(fp, failpoint.AnyScope)
+		s.True(registry.ClearRules(set))
+	}
+	cancel()
+	s.True(s.Rcv(result), "the registry always had rules, a registration, or both")
+	remove()
+	s.False(registry.Configured())
+}
+
 func (s *registrySuite) TestRegistrationFallsThrough() {
 	s.Run("a spent registration", func(s *registrySuite) {
 		for _, tc := range []struct {
@@ -199,6 +233,8 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBang)
 				scoped.Disable()
 				s.NoError(testFault.Fail(s.Context(), registry, tenant.Is("acme")), "Disable exempts the scope again")
+				scoped.Return(errBoom)
+				s.ErrorIs(testFault.Fail(s.Context(), registry, tenant.Is("acme")), errBoom)
 			})
 		}
 	})

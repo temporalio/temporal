@@ -16,14 +16,14 @@ type (
 	// faultInjectionShardStore implements ShardStore interface with fault injection.
 	faultInjectionShardStore struct {
 		_sourcePersistence.ShardStore
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionShardStore returns faultInjectionShardStore.
 func newFaultInjectionShardStore(
 	baseStore _sourcePersistence.ShardStore,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionShardStore {
 	return &faultInjectionShardStore{
 		ShardStore: baseStore,

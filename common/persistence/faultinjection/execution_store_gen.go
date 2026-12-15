@@ -16,14 +16,14 @@ type (
 	// faultInjectionExecutionStore implements ExecutionStore interface with fault injection.
 	faultInjectionExecutionStore struct {
 		_sourcePersistence.ExecutionStore
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionExecutionStore returns faultInjectionExecutionStore.
 func newFaultInjectionExecutionStore(
 	baseStore _sourcePersistence.ExecutionStore,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionExecutionStore {
 	return &faultInjectionExecutionStore{
 		ExecutionStore: baseStore,

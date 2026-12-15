@@ -55,6 +55,14 @@ func (s *wrapperSuite) TestKeys() {
 	s.Equal("test.wrapper.after", testWrapper.After().Name())
 	s.Equal("Before the test call runs.", testWrapper.Before().Description())
 	s.Equal("After the test call returned.", testWrapper.After().Description())
+
+	_, ok := failpoint.LookupKey(testWrapper.Name())
+	s.False(ok)
+	for _, key := range []failpoint.FaultKey{testWrapper.Before(), testWrapper.After()} {
+		info, ok := failpoint.LookupKey(key.Name())
+		s.True(ok)
+		s.Equal(key, info.Fault)
+	}
 }
 
 func (s *wrapperSuite) TestAfterCollision() {

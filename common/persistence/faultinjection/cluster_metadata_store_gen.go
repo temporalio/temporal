@@ -16,14 +16,14 @@ type (
 	// faultInjectionClusterMetadataStore implements ClusterMetadataStore interface with fault injection.
 	faultInjectionClusterMetadataStore struct {
 		_sourcePersistence.ClusterMetadataStore
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionClusterMetadataStore returns faultInjectionClusterMetadataStore.
 func newFaultInjectionClusterMetadataStore(
 	baseStore _sourcePersistence.ClusterMetadataStore,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionClusterMetadataStore {
 	return &faultInjectionClusterMetadataStore{
 		ClusterMetadataStore: baseStore,

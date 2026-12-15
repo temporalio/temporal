@@ -17,14 +17,14 @@ type (
 	// faultInjectionQueue implements Queue interface with fault injection.
 	faultInjectionQueue struct {
 		_sourcePersistence.Queue
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionQueue returns faultInjectionQueue.
 func newFaultInjectionQueue(
 	baseStore _sourcePersistence.Queue,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionQueue {
 	return &faultInjectionQueue{
 		Queue:     baseStore,

@@ -49,13 +49,6 @@ const (
 	KeyClassExactOnly
 )
 
-func (c KeyClass) String() string {
-	if c == KeyClassExactOnly {
-		return "ExactOnly"
-	}
-	return "Wildcard"
-}
-
 // KeyKind distinguishes declared switches from fault keys.
 type KeyKind keyKind
 
@@ -105,7 +98,7 @@ func LookupKey(name string) (KeyInfo, bool) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	info, ok := declaredKeys[name]
-	if !ok {
+	if !ok || info.kind == kindWrapper {
 		return KeyInfo{}, false
 	}
 	return info.public(name), true
