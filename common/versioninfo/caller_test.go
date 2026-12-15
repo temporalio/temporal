@@ -119,3 +119,27 @@ func TestCallStatusCodes(t *testing.T) {
 		})
 	}
 }
+
+func TestCallTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	u, err := url.Parse(ts.URL)
+	require.NoError(t, err)
+	caller := &versioninfo.Caller{Scheme: u.Scheme, Host: u.Host, Timeout: 50 * time.Millisecond}
+
+	_, err = caller.Call(&versioninfo.VersionCheckRequest{
+		Product:   "temporal-server",
+		Version:   "1.31.2",
+		ClusterID: "foo",
+		DB:        "sqlite",
+		OS:        "linux",
+		Arch:      "arm64",
+		Timestamp: time.Now().UnixNano(),
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, versioninfo.ErrVersionNotFound)
+}
