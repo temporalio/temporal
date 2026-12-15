@@ -16,14 +16,14 @@ import (
 // namespace of env, and returns it for the test to configure. The test's cleanup removes and
 // disables it, and the test fails if the failpoint never fired, unless it has the MayNotFire option.
 func (e *TestEnv) InjectFailpoint[F failpointtest.Injectable](key failpoint.KeyOf[F], opts ...failpointtest.Option) F {
-	return InjectFailpointIn(e.t, e.cluster, e.nsID, key, opts...)
+	return injectFailpointIn(e.t, e.cluster, e.nsID, key, opts...)
 }
 
-// InjectFailpointIn is InjectFailpoint for a namespace and a cluster that are not necessarily the
+// injectFailpointIn is InjectFailpoint for a namespace and a cluster that are not necessarily the
 // ones of a TestEnv. A failpoint is always limited to one namespace, because a shared cluster
 // runs the tests of many namespaces. Scoped options further restrict the namespace match.
-// InjectFailpointIn supplies the namespace ID matcher. Options must omit that dimension.
-func InjectFailpointIn[F failpointtest.Injectable](
+// injectFailpointIn supplies the namespace ID matcher. Options must omit that dimension.
+func injectFailpointIn[F failpointtest.Injectable](
 	t testing.TB,
 	cluster *TestCluster,
 	nsID namespace.ID,

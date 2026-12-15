@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -74,14 +74,13 @@ func (s *CallbacksSuite) TestHTTPFaultInjection_NexusCallbackRetriesAfterRespons
 
 	ch, callbackAddress := newNexusCompletionHandler(s.T())
 
-	var attempts atomic.Int32
-	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /cb1")).
-		CallWith(func(_ context.Context, result httpfaults.Result) error {
-			if result.Response != nil && attempts.Add(1) == 1 {
-				httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
-			}
-			return nil
-		})
+	responseFault := env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /cb1"))
+	responseFault.CallWith(func(_ context.Context, result httpfaults.Result) error {
+		httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
+		return nil
+	}, failpoint.Once, failpoint.When(func(result httpfaults.Result) bool {
+		return result.Response != nil
+	}))
 
 	cb := &commonpb.Callback{
 		Variant: &commonpb.Callback_Nexus_{
@@ -119,7 +118,7 @@ func (s *CallbacksSuite) TestHTTPFaultInjection_NexusCallbackRetriesAfterRespons
 		protorequire.ProtoEqual(s.T(), cb, callbackInfo.Callback)
 	}, await.Timeout(5*time.Second))
 
-	s.GreaterOrEqual(attempts.Load(), int32(2))
+	s.EqualValues(1, responseFault.TotalFires())
 }
 
 func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead(opts []testcore.TestOption) {

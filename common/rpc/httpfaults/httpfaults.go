@@ -31,8 +31,9 @@ func (w Wrapper) Wrap(
 	namespaceID namespace.ID,
 	inner func(*http.Request) (*http.Response, error),
 ) func(*http.Request) (*http.Response, error) {
-	return failpointhttp.NewWrapper(w.registry, func(req *http.Request) failpoint.Scope {
+	scope := func(req *http.Request) failpoint.Scope {
 		endpoint := failpointscope.Endpoint.Is(req.Method + " " + req.URL.EscapedPath())
 		return append(failpointscope.NamespaceScope(namespaceID), endpoint)
-	}).Wrap(inner)
+	}
+	return failpointhttp.NewWrapper(w.registry, scope).Wrap(inner)
 }
