@@ -31,8 +31,8 @@ func newFaultInjectionExecutionStore(
 	}
 }
 
-// ExecutionStoreMethods are the methods of ExecutionStore that fault injection wraps, by name.
-var ExecutionStoreMethods = []string{
+// executionStoreMethods are the methods of ExecutionStore that fault injection wraps, by name.
+var executionStoreMethods = []string{
 	"AddHistoryTasks",
 	"AppendHistoryNodes",
 	"CompleteHistoryTask",

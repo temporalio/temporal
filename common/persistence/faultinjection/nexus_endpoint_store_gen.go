@@ -31,8 +31,8 @@ func newFaultInjectionNexusEndpointStore(
 	}
 }
 
-// NexusEndpointStoreMethods are the methods of NexusEndpointStore that fault injection wraps, by name.
-var NexusEndpointStoreMethods = []string{
+// nexusEndpointStoreMethods are the methods of NexusEndpointStore that fault injection wraps, by name.
+var nexusEndpointStoreMethods = []string{
 	"CreateOrUpdateNexusEndpoint",
 	"DeleteNexusEndpoint",
 	"GetNexusEndpoint",

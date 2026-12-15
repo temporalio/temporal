@@ -32,8 +32,8 @@ func newFaultInjectionQueue(
 	}
 }
 
-// QueueMethods are the methods of Queue that fault injection wraps, by name.
-var QueueMethods = []string{
+// queueMethods are the methods of Queue that fault injection wraps, by name.
+var queueMethods = []string{
 	"DeleteMessageFromDLQ",
 	"DeleteMessagesBefore",
 	"EnqueueMessage",

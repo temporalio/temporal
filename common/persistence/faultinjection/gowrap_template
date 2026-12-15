@@ -19,8 +19,8 @@ func new{{upFirst $decorator}} (
     }
 }
 
-// {{.Interface.Name}}Methods are the methods of {{.Interface.Name}} that fault injection wraps, by name.
-var {{.Interface.Name}}Methods = []string{
+// {{downFirst .Interface.Name}}Methods are the methods of {{.Interface.Name}} that fault injection wraps, by name.
+var {{downFirst .Interface.Name}}Methods = []string{
 {{- range $method := .Interface.Methods}}
     {{- if $method.AcceptsContext }}
         "{{$method.Name}}",

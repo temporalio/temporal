@@ -31,8 +31,8 @@ func newFaultInjectionMetadataStore(
 	}
 }
 
-// MetadataStoreMethods are the methods of MetadataStore that fault injection wraps, by name.
-var MetadataStoreMethods = []string{
+// metadataStoreMethods are the methods of MetadataStore that fault injection wraps, by name.
+var metadataStoreMethods = []string{
 	"CreateNamespace",
 	"DeleteNamespace",
 	"DeleteNamespaceByName",

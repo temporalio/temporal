@@ -31,8 +31,8 @@ func newFaultInjectionClusterMetadataStore(
 	}
 }
 
-// ClusterMetadataStoreMethods are the methods of ClusterMetadataStore that fault injection wraps, by name.
-var ClusterMetadataStoreMethods = []string{
+// clusterMetadataStoreMethods are the methods of ClusterMetadataStore that fault injection wraps, by name.
+var clusterMetadataStoreMethods = []string{
 	"DeleteClusterMetadata",
 	"GetClusterMembers",
 	"GetClusterMetadata",

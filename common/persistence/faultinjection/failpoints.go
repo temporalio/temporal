@@ -14,14 +14,14 @@ import (
 
 // FairTaskStore shares TaskStore's failpoint keys.
 var failpointStoreMethods = map[config.DataStoreName][]string{
-	config.ShardStoreName:         ShardStoreMethods,
-	config.TaskStoreName:          TaskStoreMethods,
-	config.MetadataStoreName:      MetadataStoreMethods,
-	config.ExecutionStoreName:     ExecutionStoreMethods,
-	config.QueueName:              QueueMethods,
-	config.QueueV2Name:            QueueV2Methods,
-	config.ClusterMDStoreName:     ClusterMetadataStoreMethods,
-	config.NexusEndpointStoreName: NexusEndpointStoreMethods,
+	config.ShardStoreName:         shardStoreMethods,
+	config.TaskStoreName:          taskStoreMethods,
+	config.MetadataStoreName:      metadataStoreMethods,
+	config.ExecutionStoreName:     executionStoreMethods,
+	config.QueueName:              queueMethods,
+	config.QueueV2Name:            queueV2Methods,
+	config.ClusterMDStoreName:     clusterMetadataStoreMethods,
+	config.NexusEndpointStoreName: nexusEndpointStoreMethods,
 }
 
 var failpointWrappers = declareFailpointWrappers()

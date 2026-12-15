@@ -31,8 +31,8 @@ func newFaultInjectionQueueV2(
 	}
 }
 
-// QueueV2Methods are the methods of QueueV2 that fault injection wraps, by name.
-var QueueV2Methods = []string{
+// queueV2Methods are the methods of QueueV2 that fault injection wraps, by name.
+var queueV2Methods = []string{
 	"CreateQueue",
 	"EnqueueMessage",
 	"ListQueues",

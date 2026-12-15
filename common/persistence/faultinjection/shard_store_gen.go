@@ -31,8 +31,8 @@ func newFaultInjectionShardStore(
 	}
 }
 
-// ShardStoreMethods are the methods of ShardStore that fault injection wraps, by name.
-var ShardStoreMethods = []string{
+// shardStoreMethods are the methods of ShardStore that fault injection wraps, by name.
+var shardStoreMethods = []string{
 	"AssertShardOwnership",
 	"GetOrCreateShard",
 	"UpdateShard",

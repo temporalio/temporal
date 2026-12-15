@@ -31,8 +31,8 @@ func newFaultInjectionTaskStore(
 	}
 }
 
-// TaskStoreMethods are the methods of TaskStore that fault injection wraps, by name.
-var TaskStoreMethods = []string{
+// taskStoreMethods are the methods of TaskStore that fault injection wraps, by name.
+var taskStoreMethods = []string{
 	"CompleteTasksLessThan",
 	"CountTaskQueuesByBuildId",
 	"CreateTaskQueue",
