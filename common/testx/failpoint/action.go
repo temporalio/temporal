@@ -11,8 +11,8 @@ import (
 type Action int32
 
 const (
-	// ActionNone means that no action is configured: the failpoint is disabled or was never
-	// configured, so its executions don't fire.
+	// ActionNone means executions don't fire. The failpoint is disabled, spent, or was never
+	// configured.
 	ActionNone Action = iota
 	ActionReturn
 	ActionCall
@@ -37,8 +37,66 @@ func (a Action) String() string {
 	}
 }
 
+// Option configures when an action fires.
+type Option interface {
+	apply(*actionOptions)
+}
+
+// Recurrence controls how often a configured action can fire. Its zero value is unlimited.
+type Recurrence int
+
+// Once retires the configured action as soon as it fires. It is equivalent to Times(1).
+const Once Recurrence = 1
+
+// Times retires the configured action after n fires. A nonpositive n retires it immediately.
+func Times(n int) Recurrence {
+	if n <= 0 {
+		return -1
+	}
+	return Recurrence(n)
+}
+
+func (r Recurrence) apply(o *actionOptions) {
+	o.remaining = r
+}
+
+type whenOption func(any) bool
+
+// When fires an action only when pred accepts the execution argument. An execution that pred rejects
+// is not a fire and does not consume a recurrence, and less specific registrations and rules decide it.
+// An argument that cannot be asserted to A does not match. Predicates can run concurrently.
+func When[A any](pred func(A) bool) Option {
+	return whenOption(func(arg any) bool {
+		value, ok := arg.(A)
+		return ok && pred(value)
+	})
+}
+
+func (w whenOption) apply(o *actionOptions) {
+	o.predicates = append(o.predicates, w)
+}
+
+type actionOptions struct {
+	remaining  Recurrence
+	predicates []whenOption
+}
+
+func (o actionOptions) matches(arg any) bool {
+	for _, pred := range o.predicates {
+		if !pred(arg) {
+			return false
+		}
+	}
+	return true
+}
+
 type actionConfig[T any] struct {
-	action   Action
+	actionOptions
+
+	action Action
+	spent  bool
+	// rejected marks the result for an execution that a When predicate rejected.
+	rejected bool
 	value    T
 	callback func(context.Context, any) T
 	duration time.Duration
