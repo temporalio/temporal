@@ -14,9 +14,10 @@ import (
 type Failpoint[T any] struct {
 	key registryKey
 
-	// mu guards config.
-	mu     sync.Mutex
-	config actionConfig[T]
+	// mu guards config and its revision.
+	mu       sync.Mutex
+	config   actionConfig[T]
+	revision uint64
 
 	// totalFires counts every fire of the failpoint, so tests can check that it was reached.
 	totalFires atomic.Int64
@@ -32,6 +33,7 @@ type Handle interface {
 type entry interface {
 	registryKey() registryKey
 	Disable()
+	isSpent() bool
 	// Returning the recorder keeps execution scopes off the heap.
 	misses() *missRecorder
 }
@@ -51,12 +53,25 @@ func (f *Failpoint[T]) misses() *missRecorder {
 	return &f.missRecorder
 }
 
+func (f *Failpoint[T]) isSpent() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.config.spent
+}
+
 // New creates a disabled failpoint for key. Register it with Registry.Set.
 func New[F Handle](key KeyOf[F]) F {
 	return key.newHandle()
 }
 
-func (f *Failpoint[T]) configure(config actionConfig[T]) {
+func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
+	for _, opt := range opts {
+		opt.apply(&config.actionOptions)
+	}
+	if config.remaining < 0 {
+		config.action = ActionNone
+		config.spent = true
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -64,6 +79,7 @@ func (f *Failpoint[T]) configure(config actionConfig[T]) {
 		close(f.config.released)
 	}
 	f.config = config
+	f.revision++
 }
 
 // Disable turns the failpoint off. Executions that it holds with Block or Pause are released, as by
@@ -73,19 +89,19 @@ func (f *Failpoint[T]) Disable() {
 }
 
 // Return configures the value returned when the failpoint fires.
-func (f *Failpoint[T]) Return(value T) {
-	f.configure(actionConfig[T]{action: ActionReturn, value: value})
+func (f *Failpoint[T]) Return(value T, opts ...Option) {
+	f.configure(actionConfig[T]{action: ActionReturn, value: value}, opts...)
 }
 
 // Call configures a callback whose result is returned when the failpoint fires.
 // Callbacks may run concurrently, reenter the failpoint, and outlive reconfiguration.
-func (f *Failpoint[T]) Call(fn func(context.Context) T) {
-	f.CallWith(func(ctx context.Context, _ any) T { return fn(ctx) })
+func (f *Failpoint[T]) Call(fn func(context.Context) T, opts ...Option) {
+	f.CallWith(func(ctx context.Context, _ any) T { return fn(ctx) }, opts...)
 }
 
 // CallWith is Call with an argument. An absent argument gives fn the zero value of A.
 // An incompatible argument type panics when the failpoint executes.
-func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T) {
+func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T, opts ...Option) {
 	f.configure(actionConfig[T]{
 		action: ActionCall,
 		callback: func(ctx context.Context, arg any) T {
@@ -100,36 +116,32 @@ func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T) {
 			}
 			return fn(ctx, value)
 		},
-	})
+	}, opts...)
 }
 
 // Block holds executions until the failpoint is disabled or reconfigured, or their context ends.
 // It returns a function that waits for an execution to reach this block. The function returns nil
 // on arrival, ErrNotBlocking if the block is released first, and ctx.Err() if ctx ends.
-func (f *Failpoint[T]) Block() (waitBlocked func(context.Context) error) {
+func (f *Failpoint[T]) Block(opts ...Option) (waitBlocked func(context.Context) error) {
 	config := actionConfig[T]{action: ActionBlock, released: make(chan struct{}), arrived: make(chan struct{})}
-	f.configure(config)
+	f.configure(config, opts...)
 	return config.waitBlocked
 }
 
 // Pause delays each execution for duration. The pause can end early just like a block.
-func (f *Failpoint[T]) Pause(duration time.Duration) {
-	f.configure(actionConfig[T]{action: ActionPause, duration: duration, released: make(chan struct{})})
+func (f *Failpoint[T]) Pause(duration time.Duration, opts ...Option) {
+	f.configure(actionConfig[T]{action: ActionPause, duration: duration, released: make(chan struct{})}, opts...)
 }
 
 // execute snapshots the configuration so callbacks and waits run without the failpoint lock.
-func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, err error) {
-	f.mu.Lock()
-	if f.config.action == ActionNone {
-		f.mu.Unlock()
-		return value, nil
+// A spent action, or an execution that a When predicate rejected, tells the caller to look for
+// another registration.
+func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
+	config := f.begin(arg)
+	if config.action == ActionNone {
+		return value, !config.spent && !config.rejected, nil
 	}
-	f.totalFires.Add(1)
-	config := f.config
-	if config.action == ActionBlock && !config.hasArrived() {
-		close(config.arrived)
-	}
-	f.mu.Unlock()
+	applies = true
 
 	list := handlers.snapshot()
 	fire := Fire{
@@ -144,7 +156,7 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 		defer report()
 		value = config.callback(ctx, arg)
 		fire.Err = errorOf(value)
-		return value, nil
+		return value, applies, nil
 	}
 	// Report before a hold, so that a handler sees the fire while the execution waits.
 	fire.Err = errorOf(config.value)
@@ -152,13 +164,68 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 
 	switch config.action {
 	case ActionReturn:
-		return config.value, nil
+		return config.value, applies, nil
 	case ActionBlock, ActionPause:
 		_, err = config.holdUntilReleased(ctx)
-		return value, err
+		return value, applies, err
 	default:
-		return value, nil
+		return value, applies, nil
 	}
+}
+
+func (f *Failpoint[T]) begin(arg any) actionConfig[T] {
+	for {
+		options, revision := f.predicates()
+		matches := options.matches(arg)
+		if config, done := f.claim(revision, len(options.predicates) != 0, matches); done {
+			return config
+		}
+	}
+}
+
+// predicates returns the predicates of the configured action and the revision of the configuration.
+func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.config.action == ActionNone {
+		return actionOptions{}, f.revision
+	}
+	return f.config.actionOptions, f.revision
+}
+
+// claim returns the configuration for an execution and claims one of its fires. It reports false if the
+// configuration changed while the predicates ran, so that the caller evaluates them again.
+func (f *Failpoint[T]) claim(revision uint64, hasPredicates, matches bool) (actionConfig[T], bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hasPredicates {
+		if revision != f.revision {
+			return actionConfig[T]{}, false
+		}
+		if !matches {
+			return actionConfig[T]{rejected: true}, true
+		}
+	}
+	config := f.config
+	if config.action == ActionNone {
+		return config, true
+	}
+	f.totalFires.Add(1)
+	if config.action == ActionBlock && !config.hasArrived() {
+		close(config.arrived)
+	}
+	if f.config.remaining > 0 {
+		f.config.remaining--
+		if f.config.remaining == 0 {
+			// Preserve the release channel so Disable or reconfiguration can still end an in-flight hold.
+			f.config = actionConfig[T]{
+				spent:    true,
+				released: config.released,
+			}
+		}
+	}
+	return config, true
+
 }
 
 // errorOf returns v as an error, or nil if it is not one.
@@ -202,8 +269,8 @@ func (f *SwitchFailpoint) Disable() {
 }
 
 // On turns the failpoint on: Trip returns true. Call Disable to turn it off.
-func (f *SwitchFailpoint) On() *SwitchFailpoint {
-	f.fp.Return(true)
+func (f *SwitchFailpoint) On(opts ...Option) *SwitchFailpoint {
+	f.fp.Return(true, opts...)
 	return f
 }
 

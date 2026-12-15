@@ -61,10 +61,12 @@ func (s *eventSuite) TestRegisteredFailpointEvents() {
 	rec := &recorder{}
 	registry.OnEvent(rec.record)
 	registry.OnEvent(func(context.Context, failpoint.Event) {})
-	registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
+	registry.Set(failpoint.New(testSwitch).On(failpoint.Once), failpoint.AnyScope)
 
 	s.True(testSwitch.Trip(registry))
 	s.Equal([]failpoint.Event{failpoint.Fire{KeyName: "test.switch", Action: failpoint.ActionReturn}}, rec.take())
+	s.False(testSwitch.Trip(registry))
+	s.Empty(rec.take(), "a spent action emits no fire")
 }
 
 func (s *eventSuite) TestRegisteredCallbackEvents() {
