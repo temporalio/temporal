@@ -63,6 +63,8 @@ var opaqueBytes = []protoreflect.FullName{
 	// hit, and the query can ORDER BY a custom search attribute.
 	"temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token",
 	"temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token",
+	"temporal.server.api.adminservice.v1.ListWorkerControllerInstancesRequest.next_page_token",
+	"temporal.server.api.adminservice.v1.ListWorkerControllerInstancesResponse.next_page_token",
 	// Set by the persistence implementation, never read by the server, so its contents are
 	// unknown.
 	"temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata",
@@ -128,6 +130,7 @@ var ignoredBytes = map[protoreflect.FullName]string{
 	"temporal.server.api.deployment.v1.CreateWorkerDeploymentResponse.conflict_token":              deploymentConflictToken,
 	"temporal.server.api.deployment.v1.SetCurrentVersionArgs.conflict_token":                       deploymentConflictToken,
 	"temporal.server.api.deployment.v1.SetCurrentVersionResponse.conflict_token":                   deploymentConflictToken,
+	"temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.conflict_token":          "random UUID (chasm/lib/wci/component.go), rotated on every update",
 	"temporal.server.api.deployment.v1.SetManagerIdentityArgs.conflict_token":                      deploymentConflictToken,
 	"temporal.server.api.deployment.v1.SetManagerIdentityResponse.conflict_token":                  deploymentConflictToken,
 	"temporal.server.api.deployment.v1.SetRampingVersionArgs.conflict_token":                       deploymentConflictToken,

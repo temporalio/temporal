@@ -22,6 +22,7 @@ import (
 	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 )
@@ -136,12 +137,16 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.ListHistoryTasksResponse]():                             {},
 	reflect.TypeFor[*adminservice.ListQueuesRequest]():                                    {},
 	reflect.TypeFor[*adminservice.ListQueuesResponse]():                                   {},
+	reflect.TypeFor[*adminservice.ListWorkerControllerInstancesRequest]():                 {},
+	reflect.TypeFor[*adminservice.ListWorkerControllerInstancesResponse]():                {},
 	reflect.TypeFor[*adminservice.MergeDLQMessagesRequest]():                              {},
 	reflect.TypeFor[*adminservice.MergeDLQMessagesResponse]():                             {},
 	reflect.TypeFor[*adminservice.MergeDLQTasksRequest]():                                 {},
 	reflect.TypeFor[*adminservice.MergeDLQTasksResponse]():                                {},
 	reflect.TypeFor[*adminservice.MigrateScheduleRequest]():                               {},
 	reflect.TypeFor[*adminservice.MigrateScheduleResponse]():                              {},
+	reflect.TypeFor[*adminservice.MigrateWorkerControllerInstanceRequest]():               {},
+	reflect.TypeFor[*adminservice.MigrateWorkerControllerInstanceResponse]():              {},
 	reflect.TypeFor[*adminservice.PurgeDLQMessagesRequest]():                              {},
 	reflect.TypeFor[*adminservice.PurgeDLQMessagesResponse]():                             {},
 	reflect.TypeFor[*adminservice.PurgeDLQTasksRequest]():                                 {},
@@ -273,6 +278,21 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*schedulerpb.SchedulerIdleTask]():                                     {},
 	reflect.TypeFor[*schedulerpb.SchedulerMigrateToWorkflowTask]():                        {},
 	reflect.TypeFor[*schedulerpb.SchedulerState]():                                        {},
+	reflect.TypeFor[*wcipb.ActivationDeadlineTask]():                                      {},
+	reflect.TypeFor[*wcipb.ComputeProviderSpec]():                                         {},
+	reflect.TypeFor[*wcipb.DeferredDecisionTask]():                                        {},
+	reflect.TypeFor[*wcipb.ForwardTaskAddsTask]():                                         {},
+	reflect.TypeFor[*wcipb.InvokeTask]():                                                  {},
+	reflect.TypeFor[*wcipb.MetricsPollTimerTask]():                                        {},
+	reflect.TypeFor[*wcipb.MigrateToWorkflowTask]():                                       {},
+	reflect.TypeFor[*wcipb.ResizeTask]():                                                  {},
+	reflect.TypeFor[*wcipb.ScalingAlgorithmSpec]():                                        {},
+	reflect.TypeFor[*wcipb.ScalingGroupBackoffTask]():                                     {},
+	reflect.TypeFor[*wcipb.ScalingGroupSpec]():                                            {},
+	reflect.TypeFor[*wcipb.ScalingGroupState]():                                           {},
+	reflect.TypeFor[*wcipb.SignalVersionWorkflowTask]():                                   {},
+	reflect.TypeFor[*wcipb.ValidateSpecTask]():                                            {},
+	reflect.TypeFor[*wcipb.WorkerControllerInstanceState]():                               {},
 	reflect.TypeFor[*workerpb.LeaseExpiryTask]():                                          {},
 	reflect.TypeFor[*workerpb.WorkerGroupState]():                                         {},
 	reflect.TypeFor[*workflowpb.IncomingSignalData]():                                     {},
@@ -532,6 +552,28 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				return err
 			}
 			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token"), o.GetNextPageToken()); err != nil {
+				return err
+			}
+		case *adminservice.ListWorkerControllerInstancesRequest:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListWorkerControllerInstancesRequest.next_page_token"), o.GetNextPageToken()); err != nil {
+				return err
+			}
+		case *adminservice.ListWorkerControllerInstancesResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListWorkerControllerInstancesResponse.next_page_token"), o.GetNextPageToken()); err != nil {
 				return err
 			}
 		case *adminservice.ReapplyEventsRequest:
@@ -1722,6 +1764,81 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 					return err
 				}
 			}
+		case *wcipb.ComputeProviderSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetConfig(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Config", "temporal.server.chasm.lib.wci.proto.v1.ComputeProviderSpec.config"), o, v); err != nil {
+					return err
+				}
+			}
+		case *wcipb.ScalingAlgorithmSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetConfig(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Config", "temporal.server.chasm.lib.wci.proto.v1.ScalingAlgorithmSpec.config"), o, v); err != nil {
+					return err
+				}
+			}
+		case *wcipb.ScalingGroupSpec:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetCompute(); v != nil {
+				if err := w.visit(ctx, p.field("Compute", "temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.compute"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetScaling(); v != nil {
+				if err := w.visit(ctx, p.field("Scaling", "temporal.server.chasm.lib.wci.proto.v1.ScalingGroupSpec.scaling"), v); err != nil {
+					return err
+				}
+			}
+		case *wcipb.ScalingGroupState:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetAlgorithmStatus(); v != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("AlgorithmStatus", "temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.algorithm_status"), o, v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetLastFailure(); v != nil {
+				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.wci.proto.v1.ScalingGroupState.last_failure"), v); err != nil {
+					return err
+				}
+			}
+		case *wcipb.WorkerControllerInstanceState:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetScalingGroupSpecs() {
+				if err := w.visit(ctx, p.field("ScalingGroupSpecs", "temporal.server.chasm.lib.wci.proto.v1.WorkerControllerInstanceState.scaling_group_specs").key(k), v); err != nil {
+					return err
+				}
+			}
 		case *workflowpb.UpdateState:
 			if o == nil {
 				continue
@@ -1799,6 +1916,8 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.MergeDLQTasksResponse,
 			*adminservice.MigrateScheduleRequest,
 			*adminservice.MigrateScheduleResponse,
+			*adminservice.MigrateWorkerControllerInstanceRequest,
+			*adminservice.MigrateWorkerControllerInstanceResponse,
 			*adminservice.PurgeDLQMessagesRequest,
 			*adminservice.PurgeDLQMessagesResponse,
 			*adminservice.PurgeDLQTasksRequest,
@@ -1855,6 +1974,16 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*schedulerpb.SchedulerCallbacksTask,
 			*schedulerpb.SchedulerIdleTask,
 			*schedulerpb.SchedulerMigrateToWorkflowTask,
+			*wcipb.ActivationDeadlineTask,
+			*wcipb.DeferredDecisionTask,
+			*wcipb.ForwardTaskAddsTask,
+			*wcipb.InvokeTask,
+			*wcipb.MetricsPollTimerTask,
+			*wcipb.MigrateToWorkflowTask,
+			*wcipb.ResizeTask,
+			*wcipb.ScalingGroupBackoffTask,
+			*wcipb.SignalVersionWorkflowTask,
+			*wcipb.ValidateSpecTask,
 			*workerpb.LeaseExpiryTask,
 			*workerpb.WorkerGroupState,
 			*workflowpb.IncomingSignalData,

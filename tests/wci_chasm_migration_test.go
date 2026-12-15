@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/chasm/lib/wci"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
@@ -114,7 +115,7 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 		s.NoError(err)
 		return resp.GetWorkflowExecutionInfo().GetStatus()
 	}
-	s.AwaitTruef(onCHASM, 30*time.Second, 200*time.Millisecond, "WCI created on CHASM")
+	s.AwaitTrue(onCHASM, await.Timeout(30*time.Second), await.Messagef("WCI created on CHASM"))
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, workflowStatus(), "no workflow-backed WCI")
 
 	// The running-only list query (tdbg worker-controller list), scoped to this version through its search attribute.
@@ -133,7 +134,7 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 		s.Equal(deploymentName, got.GetDeploymentName())
 		return true
 	}
-	s.AwaitTruef(listedRunning, testcore.WaitForESToSettle, 200*time.Millisecond, "listed as running")
+	s.AwaitTrue(listedRunning, testcore.AwaitESToSettle, await.Messagef("listed as running"))
 
 	// Register the task queue against the version, then drop the poller so a backlog can form.
 	w := worker.New(sdk, taskQueue, worker.Options{DeploymentOptions: worker.DeploymentOptions{
@@ -143,10 +144,10 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 	}})
 	w.RegisterWorkflow(wciMigrationWorkflow)
 	s.NoError(w.Start())
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		resp, err := sdk.WorkflowService().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version})
 		return err == nil && len(resp.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos()) > 0
-	}, 60*time.Second, 500*time.Millisecond, "task queue registered against the version")
+	}, await.Timeout(60*time.Second), await.Messagef("task queue registered against the version"))
 	w.Stop()
 
 	// --- Continuous load: pinned workflows with no poller keep the backlog growing. ---
@@ -172,7 +173,7 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 	}()
 	scalesUp := func(phase string) {
 		before := invokes.n.Load()
-		s.AwaitTruef(func() bool { return invokes.n.Load() > before }, 60*time.Second, 200*time.Millisecond, "scale-up on %s", phase)
+		s.AwaitTrue(func() bool { return invokes.n.Load() > before }, await.Timeout(60*time.Second), await.Messagef("scale-up on %s", phase))
 	}
 	scalesUp("CHASM")
 
@@ -186,9 +187,9 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 
 	// --- CHASM → workflow. ---
 	s.NoError(migrate(adminservice.MigrateWorkerControllerInstanceRequest_TARGET_UNSPECIFIED))
-	s.AwaitTruef(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING }, 30*time.Second, 200*time.Millisecond, "workflow started")
-	s.AwaitTruef(func() bool { return !onCHASM() }, 30*time.Second, 200*time.Millisecond, "CHASM closed after the hand-off")
-	s.AwaitTruef(func() bool { return !listedRunning() }, testcore.WaitForESToSettle, 200*time.Millisecond, "migrated CHASM run no longer listed")
+	s.AwaitTrue(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING }, await.Timeout(30*time.Second), await.Messagef("workflow started"))
+	s.AwaitTrue(func() bool { return !onCHASM() }, await.Timeout(30*time.Second), await.Messagef("CHASM closed after the hand-off"))
+	s.AwaitTrue(func() bool { return !listedRunning() }, testcore.AwaitESToSettle, await.Messagef("migrated CHASM run no longer listed"))
 	_, err = chasmClient.RecordTaskAdd(ctx, &wcipb.RecordTaskAddRequest{
 		NamespaceId: env.NamespaceID().String(), InstanceId: instanceID,
 		Event: &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
@@ -208,20 +209,20 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 		RequestId: uuid.NewString(),
 	})
 	s.NoError(err)
-	s.AwaitTruef(onCHASM, 60*time.Second, 200*time.Millisecond, "back on CHASM")
-	s.AwaitTruef(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED }, 30*time.Second, 200*time.Millisecond, "workflow completed, not continued-as-new")
+	s.AwaitTrue(onCHASM, await.Timeout(60*time.Second), await.Messagef("back on CHASM"))
+	s.AwaitTrue(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED }, await.Timeout(30*time.Second), await.Messagef("workflow completed, not continued-as-new"))
 	scalesUp("CHASM after the round trip")
 
 	// --- Again by operator request, with the automatic migration gate closed. ---
 	env.OverrideDynamicConfig(wciclient.WorkerControllerCHASMMigrationEnabled, false)
 	s.NoError(migrate(adminservice.MigrateWorkerControllerInstanceRequest_TARGET_WORKFLOW))
-	s.AwaitTruef(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING }, 30*time.Second, 200*time.Millisecond, "workflow started again")
+	s.AwaitTrue(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING }, await.Timeout(30*time.Second), await.Messagef("workflow started again"))
 	// CHASM closes only once the workflow run is activated and accepts updates.
-	s.AwaitTruef(func() bool { return !onCHASM() }, 30*time.Second, 200*time.Millisecond, "CHASM closed again")
+	s.AwaitTrue(func() bool { return !onCHASM() }, await.Timeout(30*time.Second), await.Messagef("CHASM closed again"))
 	scalesUp("workflow again")
 	s.NoError(migrate(adminservice.MigrateWorkerControllerInstanceRequest_TARGET_CHASM))
-	s.AwaitTruef(onCHASM, 60*time.Second, 200*time.Millisecond, "on CHASM by operator request")
-	s.AwaitTruef(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED }, 30*time.Second, 200*time.Millisecond, "workflow completed again")
+	s.AwaitTrue(onCHASM, await.Timeout(60*time.Second), await.Messagef("on CHASM by operator request"))
+	s.AwaitTrue(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED }, await.Timeout(30*time.Second), await.Messagef("workflow completed again"))
 	scalesUp("CHASM by operator request")
 	var notFound *serviceerror.NotFound
 	s.ErrorAs(migrate(adminservice.MigrateWorkerControllerInstanceRequest_TARGET_CHASM), &notFound, "already on CHASM")

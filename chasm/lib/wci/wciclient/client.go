@@ -203,6 +203,11 @@ func (c *Client) DeleteWorkerControllerInstance(ctx context.Context, ns *namespa
 	return mapError(err)
 }
 
+// NotifySessionTaskAdd is unsupported: the router sends session WCIs to the workflow.
+func (c *Client) NotifySessionTaskAdd(context.Context, *namespace.Namespace, *deploymentpb.WorkerDeploymentVersion, *iface.WorkerControllerInstanceSessionArgs, *iface.SignalTaskAddRequest) error {
+	return serviceerror.NewUnimplemented("session worker controller instances aren't supported on CHASM")
+}
+
 // SignalTaskAddEvent keeps the caller's context so the propagated caller type sets the lock
 // priority in history (background → low). Alternative if lock waits grow: force
 // headers.CallerTypeAPI here for high priority, at the cost of drawing on API rate-limit quotas.
