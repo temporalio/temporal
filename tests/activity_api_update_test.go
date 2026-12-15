@@ -117,7 +117,7 @@ func (s *ActivityAPIUpdateSuite) TestClient() {
 			s.Run("ChangeRetryInterval", func(s *ActivityAPIUpdateSuite) {
 				env := testcore.NewEnv(s.T())
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				activityUpdated := make(chan struct{})
@@ -194,7 +194,7 @@ func (s *ActivityAPIUpdateSuite) TestClient() {
 			s.Run("ChangeScheduleToClose", func(s *ActivityAPIUpdateSuite) {
 				env := testcore.NewEnv(s.T())
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -269,7 +269,7 @@ func (s *ActivityAPIUpdateSuite) TestClient() {
 				// after that activity should succeed
 				env := testcore.NewEnv(s.T())
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				var startedActivityCount atomic.Int32
@@ -347,7 +347,7 @@ func (s *ActivityAPIUpdateSuite) TestClient() {
 				// 5. let activity finish, verify that it finished with updated options
 				env := testcore.NewEnv(s.T())
 
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 				defer cancel()
 
 				activityUpdated := make(chan struct{})
@@ -469,7 +469,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 	s.Run("ChangeRetryInterval", func(s *ActivityAPIUpdateSuite) {
 		env := testcore.NewEnv(s.T())
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 		defer cancel()
 
 		activityUpdated := make(chan struct{})
@@ -537,7 +537,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 	s.Run("ChangeScheduleToClose", func(s *ActivityAPIUpdateSuite) {
 		env := testcore.NewEnv(s.T())
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 		defer cancel()
 
 		var startedActivityCount atomic.Int32
@@ -600,7 +600,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 	s.Run("ChangeScheduleToCloseAndRetry", func(s *ActivityAPIUpdateSuite) {
 		env := testcore.NewEnv(s.T())
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 		defer cancel()
 
 		var startedActivityCount atomic.Int32
@@ -661,7 +661,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 	s.Run("ResetDefaultOptions", func(s *ActivityAPIUpdateSuite) {
 		env := testcore.NewEnv(s.T())
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
 		defer cancel()
 
 		activityUpdated := make(chan struct{})

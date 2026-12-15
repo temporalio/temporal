@@ -83,7 +83,7 @@ func (s *MaxBufferedEventSuite) TestMaxBufferedEventsLimit() {
 
 	env.SdkWorker().RegisterWorkflow(workflowFn)
 
-	testCtx, cancel := context.WithTimeout(context.Background(), time.Second*20)
+	testCtx, cancel := context.WithTimeout(s.Context(), time.Second*20)
 	defer cancel()
 
 	wid := "test-max-buffered-events-limit"
@@ -177,7 +177,7 @@ func (s *MaxBufferedEventSuite) TestBufferedEventsMutableStateSizeLimit() {
 
 	env.SdkWorker().RegisterWorkflow(workflowFn)
 
-	testCtx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	testCtx, cancel := context.WithTimeout(s.Context(), 40*time.Second)
 	defer cancel()
 
 	wid := "test-max-buffered-events-limit"

@@ -72,7 +72,7 @@ func (s *LinksSuite) getWorkflowRunRequestInfo(
 
 func (s *LinksSuite) TestTerminateWorkflow_LinksAttachedToEvent() {
 	env := testcore.NewEnv(s.T())
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second)
 	defer cancel()
 	run, err := env.SdkClient().ExecuteWorkflow(
 		ctx,
@@ -102,7 +102,7 @@ func (s *LinksSuite) TestTerminateWorkflow_LinksAttachedToEvent() {
 
 func (s *LinksSuite) TestRequestCancelWorkflow_LinksAttachedToEvent() {
 	env := testcore.NewEnv(s.T())
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second)
 	defer cancel()
 	run, err := env.SdkClient().ExecuteWorkflow(
 		ctx,
@@ -140,7 +140,7 @@ func (s *LinksSuite) TestRequestCancelWorkflow_LinksAttachedToEvent() {
 
 func (s *LinksSuite) TestSignalWorkflowExecution_LinksAttachedToEvent() {
 	env := testcore.NewEnv(s.T(), enableSignalBacklinkOpts()...)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second)
 	defer cancel()
 
 	signalTest := newSignalWorkflowTest(env, s)
@@ -285,7 +285,7 @@ func (s *LinksSuite) TestSignalWithStartWorkflowExecution_LinksAttachedToEvent()
 // the event's real event ID (not common.BufferedEventID) when writing to the CHASM tree.
 func (s *LinksSuite) TestSignalWorkflowExecution_BacklinkSurvivesReset() {
 	env := testcore.NewEnv(s.T(), enableSignalBacklinkOpts()...)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 60*time.Second)
 	defer cancel()
 
 	signalTest := newSignalWorkflowTest(env, s)
@@ -369,7 +369,7 @@ func (s *LinksSuite) TestSignalWithStartWorkflowExecution_BacklinkSurvivesReset(
 	// is or is-not running.
 	testImpl := func(ls *LinksSuite, signalExistingWorkflow bool) {
 		env := testcore.NewEnv(ls.T(), enableSignalBacklinkOpts()...)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(ls.Context(), 20*time.Second)
 		defer cancel()
 
 		signalTest := newSignalWorkflowTest(env, ls)
@@ -538,7 +538,7 @@ func (s *LinksSuite) TestSignalWithStartWorkflowExecution_BufferedDuringWorkflow
 	// is or is-not running.
 	testImpl := func(ls *LinksSuite, signalExistingWorkflow bool) {
 		env := testcore.NewEnv(ls.T(), enableSignalBacklinkOpts()...)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(ls.Context(), 20*time.Second)
 		defer cancel()
 
 		signalTest := newSignalWorkflowTest(env, ls)
@@ -626,7 +626,7 @@ func (s *LinksSuite) TestSignalWithStartWorkflowExecution_BufferedDuringWorkflow
 
 func (s *LinksSuite) TestSignalWithStartWorkflowExecution_LinksAttachedToRelevantEvents() {
 	env := testcore.NewEnv(s.T(), enableSignalBacklinkOpts()...)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second)
 	defer cancel()
 
 	workflowID := testcore.RandomizeStr(s.T().Name())

@@ -70,7 +70,7 @@ func (s *visitorGenSuite) TestReplicationTaskSyncActivityPayloads() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	s.Equal([]string{"details"}, r.payloads)
 	s.Equal([]string{"last"}, r.failures)
 }
@@ -85,7 +85,7 @@ func (s *visitorGenSuite) TestInt64KeyedMap() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	s.Equal([]string{"retry"}, r.failures)
 }
 
@@ -98,7 +98,7 @@ func (s *visitorGenSuite) TestHistoryTaskBlobIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	// Both tasks are reported, so the visit continued past the first opaque blob.
 	s.Equal([]string{"DlqTasks[0]/Payload/Blob", "DlqTasks[1]/Payload/Blob"}, r.opaque)
 }
@@ -119,7 +119,7 @@ func (s *visitorGenSuite) TestHSMStateIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	s.Equal([]string{
 		"DatabaseMutableState/ExecutionInfo/SubStateMachinesByType[callback]/MachinesById[cb1]/Data",
 	}, r.opaque)
@@ -135,7 +135,7 @@ func (s *visitorGenSuite) TestHSMMutationStateIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), attrs, r.options()))
+	s.NoError(Visit(s.Context(), attrs, r.options()))
 	s.Equal([]string{"StateMutation/UpdatedSubStateMachines[0]/Data"}, r.opaque)
 }
 
@@ -151,7 +151,7 @@ func (s *visitorGenSuite) TestHSMTaskDataIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	s.Equal([]string{
 		"DatabaseMutableState/ExecutionInfo/StateMachineTimers[0]/Infos[0]/Data",
 	}, r.opaque)
@@ -160,9 +160,9 @@ func (s *visitorGenSuite) TestHSMTaskDataIsOpaque() {
 func (s *visitorGenSuite) TestImportTokenIsOpaque() {
 	var r recorder
 	req := &adminservice.ImportWorkflowExecutionRequest{Token: []byte("state")}
-	s.NoError(Visit(context.Background(), req, r.options()))
+	s.NoError(Visit(s.Context(), req, r.options()))
 	resp := &adminservice.ImportWorkflowExecutionResponse{Token: []byte("state")}
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	s.NoError(Visit(s.Context(), resp, r.options()))
 	s.Equal([]string{"Token", "Token"}, r.opaque)
 }
 
@@ -175,7 +175,7 @@ func (s *visitorGenSuite) TestSkipSearchAttributesInternal() {
 	var r recorder
 	opts := r.options()
 	opts.Payloads.SkipSearchAttributes = true
-	s.NoError(Visit(context.Background(), info, opts))
+	s.NoError(Visit(s.Context(), info, opts))
 	s.Equal([]string{"memo"}, r.payloads)
 }
 
@@ -194,7 +194,7 @@ func (s *visitorGenSuite) TestInternalPayloadParent() {
 		},
 		Opaque: func(context.Context, string, []byte) error { return nil },
 	}
-	s.NoError(Visit(context.Background(), info, opts))
+	s.NoError(Visit(s.Context(), info, opts))
 	s.Len(parents, 1)
 	s.Same(info, parents[0])
 }
@@ -212,7 +212,7 @@ func (s *visitorGenSuite) TestUntypedBytesAreOpaque() {
 		&persistencespb.WorkflowExecutionInfo{PersistenceMetadata: []byte("metadata")},
 	}
 	for _, m := range msgs {
-		s.NoError(Visit(context.Background(), m, r.options()))
+		s.NoError(Visit(s.Context(), m, r.options()))
 	}
 	s.Equal([]string{
 		"Token",

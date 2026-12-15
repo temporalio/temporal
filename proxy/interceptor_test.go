@@ -181,7 +181,7 @@ func (s *interceptorSuite) TestVisitorInterceptor_HealthCheckFails() {
 		invoked = true
 		return nil
 	}
-	err = unary(context.Background(), "/grpc.health.v1.Health/Check",
+	err = unary(s.Context(), "/grpc.health.v1.Health/Check",
 		&healthpb.HealthCheckRequest{}, &healthpb.HealthCheckResponse{}, nil, invoker)
 	s.ErrorContains(err, "not an admin service or public API message")
 	s.False(invoked)
@@ -198,7 +198,7 @@ func (s *interceptorSuite) TestVisitorInterceptor_UnaryRoundTrip() {
 	s.NoError(err)
 	srv := &fakeAdminServer{}
 	client := dialFakeAdmin(s.T(), srv, unary, nil)
-	ctx := context.Background()
+	ctx := s.Context()
 
 	_, err = client.ImportWorkflowExecution(ctx, &adminservice.ImportWorkflowExecutionRequest{
 		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))},
@@ -231,7 +231,7 @@ func (s *interceptorSuite) TestVisitorInterceptor_ResponseGetsRequestArchetype()
 	s.NoError(err)
 	client := dialFakeAdmin(s.T(), srv, unary, nil)
 
-	_, err = client.DescribeMutableState(context.Background(), &adminservice.DescribeMutableStateRequest{
+	_, err = client.DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
 		ArchetypeId: activityArchetypeID,
 	})
 	s.NoError(err)
@@ -273,7 +273,7 @@ func (s *interceptorSuite) TestVisitorInterceptor_RequestWithoutNamespaceSeedsNo
 	client := dialFakeAdmin(s.T(), srv, unary, nil)
 
 	// DescribeMutableStateRequest has an archetype_id but no namespace_id.
-	_, err = client.DescribeMutableState(context.Background(), &adminservice.DescribeMutableStateRequest{
+	_, err = client.DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
 		ArchetypeId: activityArchetypeID,
 	})
 	s.NoError(err)
@@ -289,7 +289,7 @@ func (s *interceptorSuite) TestVisitorInterceptor_RequestNamespaceSeedsResponse(
 	s.NoError(err)
 	client := dialFakeAdmin(s.T(), srv, unary, nil)
 
-	_, err = client.GetWorkflowExecutionRawHistoryV2(context.Background(), &adminservice.GetWorkflowExecutionRawHistoryV2Request{
+	_, err = client.GetWorkflowExecutionRawHistoryV2(s.Context(), &adminservice.GetWorkflowExecutionRawHistoryV2Request{
 		NamespaceId: "ns-1",
 	})
 	s.NoError(err)
@@ -407,7 +407,7 @@ func (s *interceptorSuite) TestVisit_NamespaceIDInContext() {
 	}
 
 	seen := map[string]string{}
-	err := VisitPayloads(context.Background(), resp, apiproxy.VisitPayloadsOptions{
+	err := VisitPayloads(s.Context(), resp, apiproxy.VisitPayloadsOptions{
 		Visitor: func(vctx *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			id, ok := NamespaceIDFromContext(vctx)
 			s.True(ok)

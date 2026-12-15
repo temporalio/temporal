@@ -276,7 +276,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	}()
 
 	// Also start a versioned activity poller so that the activity task queue is registered in the version
-	pollCtx, pollCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	pollCtx, pollCancel := context.WithTimeout(s.Context(), 1*time.Minute)
 	go func() {
 		_, _ = env.FrontendClient().PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
 			Namespace: env.Namespace().String(),

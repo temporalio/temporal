@@ -34,12 +34,12 @@ func TestVisitSuite(t *testing.T) {
 }
 
 func (s *visitSuite) TestVisit_RequiresOpaque() {
-	err := Visit(context.Background(), nil, VisitOptions{})
+	err := Visit(s.Context(), nil, VisitOptions{})
 	s.ErrorContains(err, "Opaque")
 }
 
 func (s *visitSuite) TestVisit_RequiresPayloadsOrFailures() {
-	err := Visit(context.Background(), &historypb.HistoryEvent{}, VisitOptions{Opaque: noopOpaque})
+	err := Visit(s.Context(), &historypb.HistoryEvent{}, VisitOptions{Opaque: noopOpaque})
 	s.ErrorContains(err, "Payloads or Failures")
 }
 
@@ -52,7 +52,7 @@ func (s *visitSuite) TestVisit_PublicMessage() {
 		},
 	}
 
-	err := VisitPayloads(context.Background(), event, apiproxy.VisitPayloadsOptions{
+	err := VisitPayloads(s.Context(), event, apiproxy.VisitPayloadsOptions{
 		Visitor: func(_ *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			for _, p := range ps {
 				p.Data = append([]byte("x"), p.GetData()...)
@@ -87,7 +87,7 @@ func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
 			}
 
 			var calls []string
-			err := Visit(context.Background(), event, VisitOptions{
+			err := Visit(s.Context(), event, VisitOptions{
 				Payloads: &apiproxy.VisitPayloadsOptions{
 					Visitor: func(_ *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 						calls = append(calls, "payload")
@@ -110,7 +110,7 @@ func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
 }
 
 func (s *visitSuite) TestVisit_UnknownInternalTypeErrors() {
-	err := VisitPayloads(context.Background(), &persistencespb.ShardInfo{}, apiproxy.VisitPayloadsOptions{
+	err := VisitPayloads(s.Context(), &persistencespb.ShardInfo{}, apiproxy.VisitPayloadsOptions{
 		Visitor: func(_ *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			return ps, nil
 		},
@@ -152,7 +152,7 @@ func (s *visitSuite) TestVisitAny_PayloadHookOnlyStillVisitsFailures() {
 		Opaque: noopOpaque,
 	})
 
-	s.NoError(w.visitAny(context.Background(), nil, failedEventAny(s.T())))
+	s.NoError(w.visitAny(s.Context(), nil, failedEventAny(s.T())))
 	s.Equal(1, hookCalls)
 	s.Equal(1, failureCalls)
 }
@@ -183,7 +183,7 @@ func (s *visitSuite) TestVisitAny_BothHookedDoesNotTraverse() {
 		Opaque: noopOpaque,
 	})
 
-	s.NoError(w.visitAny(context.Background(), nil, failedEventAny(s.T())))
+	s.NoError(w.visitAny(s.Context(), nil, failedEventAny(s.T())))
 	s.Equal(1, payloadHook)
 	s.Equal(1, failureHook)
 	s.Zero(payloadVisits)
@@ -207,7 +207,7 @@ func (s *visitSuite) TestVisitAny_UnregisteredTypeIsOpaque() {
 
 	a := &anypb.Any{TypeUrl: "type.googleapis.com/no.such.Type", Value: []byte("raw")}
 	var root *path
-	s.NoError(w.visitAny(context.Background(), root.field("Details", "details").index(1), a))
+	s.NoError(w.visitAny(s.Context(), root.field("Details", "details").index(1), a))
 	s.Equal("Details[1]", gotPath)
 	s.Equal("raw", string(gotData))
 }
@@ -220,7 +220,7 @@ func (s *visitSuite) TestVisitAny_RegisteredTypeWithoutCaseIsOpaque() {
 	op := &nexusoperationpb.OperationState{ParentData: a}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), op, r.options()))
+	s.NoError(Visit(s.Context(), op, r.options()))
 	s.Equal([]string{"ParentData"}, r.opaque)
 }
 
@@ -231,8 +231,8 @@ func (s *visitSuite) TestVisitAny_NexusParentDataIsKnown() {
 	s.NoError(err)
 
 	var r recorder
-	s.NoError(Visit(context.Background(), &nexusoperationpb.OperationState{ParentData: opData}, r.options()))
-	s.NoError(Visit(context.Background(), &nexusoperationpb.CancellationState{ParentData: cancelData}, r.options()))
+	s.NoError(Visit(s.Context(), &nexusoperationpb.OperationState{ParentData: opData}, r.options()))
+	s.NoError(Visit(s.Context(), &nexusoperationpb.CancellationState{ParentData: cancelData}, r.options()))
 	s.Empty(r.opaque)
 }
 
@@ -314,7 +314,7 @@ func (s *visitSuite) TestPathFromContext_NamesTheVisitedField() {
 				},
 				Opaque: noopOpaque,
 			}
-			s.NoError(Visit(context.Background(), tc.msg, opts))
+			s.NoError(Visit(s.Context(), tc.msg, opts))
 			s.Len(paths, 1)
 			s.Equal(tc.field, paths[0].FieldName())
 			key, ok := paths[0].Key()
@@ -376,7 +376,7 @@ func (s *visitSuite) TestVisit_MessageHookContextReachesPayloads() {
 				Opaque:      noopOpaque,
 				MessageHook: hook(s),
 			}
-			s.NoError(Visit(context.Background(), tc.msg, opts))
+			s.NoError(Visit(s.Context(), tc.msg, opts))
 			s.Equal([][]string{tc.want}, got)
 		})
 	}
@@ -425,7 +425,7 @@ func (s *visitSuite) TestVisit_MessageHookFailures() {
 				Opaque:      noopOpaque,
 				MessageHook: tc.hook,
 			}
-			s.EqualError(Visit(context.Background(), msg, opts), tc.wantErr)
+			s.EqualError(Visit(s.Context(), msg, opts), tc.wantErr)
 			s.False(visited, "the payload under a failed hook must not be visited")
 		})
 	}
@@ -461,7 +461,7 @@ func (s *visitSuite) TestCovers() {
 			if err != nil {
 				return
 			}
-			err = Visit(context.Background(), mt.New().Interface(), opts)
+			err = Visit(s.Context(), mt.New().Interface(), opts)
 			if tc.want {
 				s.NoError(err)
 			} else {

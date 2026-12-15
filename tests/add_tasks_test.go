@@ -108,7 +108,7 @@ func (s *AddTasksSuite) TestAddTasks_Ok() {
 			}
 
 			// Wait for the workflow to complete
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
 			defer cancel()
 			err = run.Get(ctx, nil)
 			if tc.shouldCallAddTasks {

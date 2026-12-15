@@ -1178,7 +1178,7 @@ func (s *DeploymentVersionSuite) TestVersionScavenger_DeleteOnAdd() {
 	s.NoError(err)
 
 	// CI can be slow, keep sending fresh polls to ensure that auto deletion logic sees them when we want to add tvMax so it can't add.
-	pollContext, cancelPolls := context.WithTimeout(context.Background(), 3*time.Second)
+	pollContext, cancelPolls := context.WithTimeout(s.Context(), 3*time.Second)
 	go func() {
 		for i := range testMaxVersionsInDeployment {
 			go s.pollFromDeployment(pollContext, env, tvs[i])
@@ -3084,7 +3084,7 @@ func (s *DeploymentVersionSuite) runBatchUpdateWorkflowExecutionOptionsTest(crea
 	}
 
 	// start batch update-options operation
-	_, err := env.SdkClient().WorkflowService().StartBatchOperation(context.Background(), &workflowservice.StartBatchOperationRequest{
+	_, err := env.SdkClient().WorkflowService().StartBatchOperation(s.Context(), &workflowservice.StartBatchOperationRequest{
 		Namespace: env.Namespace().String(),
 		Operation: &workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation{
 			UpdateWorkflowOptionsOperation: &batchpb.BatchOperationUpdateWorkflowExecutionOptions{

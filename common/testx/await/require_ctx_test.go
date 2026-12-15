@@ -38,7 +38,7 @@ func (s *requireSuite) TestMessagefOnTimeout() {
 	} {
 		s.Run(name, func(s *requireSuite) {
 			s.Synctest(func(s *requireSuite) {
-				tb := newRecordingTB()
+				tb := newRecordingTB(s.Context())
 				tb.run(func() {
 					await.Require(s.Context(), tb, func(t *await.T) {
 						t.Error("not ready")
@@ -191,7 +191,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		t.Parallel()
 
 		ctx := testcontext.For(t)
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				t.Error("not ready")
@@ -205,7 +205,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		t.Parallel()
 
 		ctx := testcontext.For(t)
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				<-t.Context().Done()
@@ -227,7 +227,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		var attempts atomic.Int32
 		var firstAttemptRemaining time.Duration
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				if attempts.Add(1) == 1 {
@@ -251,7 +251,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		ctx := testcontext.For(t)
 		var attempts atomic.Int32
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				attempts.Add(1)
@@ -269,7 +269,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(testcontext.For(t), time.Second)
 		defer cancel()
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				deadline, ok := t.Context().Deadline()
@@ -296,7 +296,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		defer cancel()
 		var attempts atomic.Int32
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				attempts.Add(1)
@@ -315,7 +315,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 
 		ctx := testcontext.For(t)
 		var attempts atomic.Int32
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				if attempts.Add(1) == 1 {
@@ -337,7 +337,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 
 		ctx := testcontext.For(t)
 		var attempts atomic.Int32
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				n := attempts.Add(1)
@@ -383,7 +383,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				t.Parallel()
 
 				ctx := testcontext.For(t)
-				tb := newRecordingTB()
+				tb := newRecordingTB(t.Context())
 				tb.run(func() {
 					await.Require(ctx, tb, func(_ *await.T) {
 						tc.misuse(tb)
@@ -400,7 +400,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 
 		ctx := testcontext.For(t)
 		conditionCalled := false
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			tb.Errorf("previous failure")
 			await.Require(ctx, tb, func(_ *await.T) {
@@ -418,7 +418,7 @@ func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
 	t.Setenv("AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
 
 	synctest.Test(t, func(t *testing.T) {
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		attempts := 0
 
 		tb.run(func() {
@@ -447,7 +447,7 @@ func TestRequire_DeadlockDetected(t *testing.T) {
 	const awaitTimeout = 10 * time.Second
 
 	ctx := testcontext.For(t)
-	tb := newRecordingTB()
+	tb := newRecordingTB(t.Context())
 	start := time.Now()
 	tb.run(func() {
 		await.Require(ctx, tb, func(*await.T) {
@@ -468,7 +468,7 @@ func TestRequire_WaitsForInFlightAttemptOnTimeout(t *testing.T) {
 
 	var finished atomic.Bool
 	ctx := testcontext.For(t)
-	tb := newRecordingTB()
+	tb := newRecordingTB(t.Context())
 	tb.run(func() {
 		await.Require(ctx, tb, func(t *await.T) {
 			<-t.Context().Done()
@@ -483,6 +483,7 @@ func TestRequire_WaitsForInFlightAttemptOnTimeout(t *testing.T) {
 // recordingTB is a minimal testing.TB implementation for testing failure scenarios.
 type recordingTB struct {
 	testing.TB    // embed for interface satisfaction
+	ctx           context.Context
 	mu            sync.Mutex
 	failed        atomic.Bool
 	errorMessages []string
@@ -491,8 +492,8 @@ type recordingTB struct {
 	cleanups      []func()
 }
 
-func newRecordingTB() *recordingTB {
-	return &recordingTB{}
+func newRecordingTB(ctx context.Context) *recordingTB {
+	return &recordingTB{ctx: ctx}
 }
 
 func (r *recordingTB) Helper()      {}
@@ -504,7 +505,7 @@ func (r *recordingTB) Logf(format string, args ...any) {
 	r.logMessages = append(r.logMessages, fmt.Sprintf(format, args...))
 }
 func (r *recordingTB) Context() context.Context {
-	return context.Background()
+	return r.ctx
 }
 
 func (r *recordingTB) Cleanup(fn func()) {
@@ -589,7 +590,7 @@ func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint //
 				t.Setenv(name, value)
 
 				called := false
-				tb := newRecordingTB()
+				tb := newRecordingTB(t.Context())
 				tb.run(func() {
 					await.RequireTrue(tb, func() bool { called = true; return true }, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting"))
 				})

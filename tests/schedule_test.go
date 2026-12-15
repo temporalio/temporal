@@ -4319,7 +4319,7 @@ func (s *ScheduleSuite) TestCreateScheduleDuplicateSdkError(chasmEnabled bool) {
 	ctx := testcontext.For(t)
 	handle, err := env.SdkClient().ScheduleClient().Create(ctx, schedOpts)
 	s.NoError(err)
-	defer func() { _ = handle.Delete(context.Background()) }()
+	defer func() { _ = handle.Delete(context.WithoutCancel(s.Context())) }()
 
 	_, err = env.SdkClient().ScheduleClient().Create(ctx, schedOpts)
 	s.ErrorIs(err, temporal.ErrScheduleAlreadyRunning)

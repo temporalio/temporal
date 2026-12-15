@@ -615,7 +615,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelToWorkerWithEagerActivity() 
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 90*time.Second)
 	defer cancel()
 
 	tv := env.Tv()

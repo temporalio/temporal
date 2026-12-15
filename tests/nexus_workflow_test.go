@@ -2567,7 +2567,7 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionAfterFramework
 
 func (s *NexusWorkflowTestSuite) TestNexusAsyncOperationWithNilIO(chasmEnabled bool) {
 	env := s.newTestEnv(chasmEnabled)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*20)
+	ctx, cancel := context.WithTimeout(s.Context(), time.Second*20)
 	defer cancel()
 	callerTaskQueue := testcore.RandomizeStr("caller_" + s.T().Name())
 	handlerWorkflowTaskQueue := testcore.RandomizeStr("handler_" + s.T().Name())
@@ -2715,7 +2715,7 @@ func (s *NexusWorkflowTestSuite) TestNexusSyncOperationErrorRehydration(chasmEna
 
 	testFn := func(s *NexusWorkflowTestSuite, tc testcase) {
 		env := s.newTestEnv(chasmEnabled)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*20)
+		ctx, cancel := context.WithTimeout(s.Context(), time.Second*20)
 		defer cancel()
 		taskQueue := testcore.RandomizeStr("caller_" + s.T().Name())
 		endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
@@ -2867,7 +2867,7 @@ func (s *NexusWorkflowTestSuite) TestNexusAsyncOperationErrorRehydration(chasmEn
 
 	testFn := func(s *NexusWorkflowTestSuite, tc testcase) {
 		env := s.newTestEnv(chasmEnabled)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*20)
+		ctx, cancel := context.WithTimeout(s.Context(), time.Second*20)
 		defer cancel()
 		testCtx := ctx
 		taskQueue := testcore.RandomizeStr("caller_" + s.T().Name())
@@ -2977,7 +2977,7 @@ func (s *NexusWorkflowTestSuite) TestNexusAsyncOperationErrorRehydration(chasmEn
 
 func (s *NexusWorkflowTestSuite) TestNexusCallbackAfterCallerComplete(chasmEnabled bool) {
 	env := s.newTestEnv(chasmEnabled)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*20)
+	ctx, cancel := context.WithTimeout(s.Context(), time.Second*20)
 	defer cancel()
 	taskQueue := testcore.RandomizeStr("caller_" + s.T().Name())
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
@@ -3274,7 +3274,7 @@ func (s *NexusWorkflowTestSuite) TestNexusAsyncOperationWithMultipleCallers(chas
 				s.Equal(numCalls-1, res.CntErr)
 
 				// check the handler workflow has the request ID infos map correct
-				descResp, err := env.SdkClient().DescribeWorkflowExecution(context.Background(), handlerWorkflowID, "")
+				descResp, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), handlerWorkflowID, "")
 				s.NoError(err)
 				requestIDInfos := descResp.GetWorkflowExtendedInfo().GetRequestIdInfos()
 				s.NotNil(requestIDInfos)
@@ -3313,7 +3313,7 @@ func (s *NexusWorkflowTestSuite) TestNexusAsyncOperationWithMultipleCallers(chas
 				s.Equal(0, res.CntErr)
 
 				// check the handler workflow has the request ID infos map correct
-				descResp, err := env.SdkClient().DescribeWorkflowExecution(context.Background(), handlerWorkflowID, "")
+				descResp, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), handlerWorkflowID, "")
 				s.NoError(err)
 				requestIDInfos := descResp.GetWorkflowExtendedInfo().GetRequestIdInfos()
 				s.NotNil(requestIDInfos)

@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/api/startworkflow"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -1932,7 +1933,9 @@ func (s *WorkflowTestSuite) TestWorkflowRetry() {
 		// Test get history from old SDKs
 		// TODO: We can remove this once we no longer support SDK versions prior to around September 2021.
 		// See comment in workflowHandler.go:GetWorkflowExecutionHistory
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context(), 90*time.Second)
+		// Clear the suite's outgoing headers so the client propagates the Java SDK headers.
+		ctx = metadata.NewOutgoingContext(ctx, nil)
 		oldSDKCtx := headers.SetVersionsForTests(ctx, "1.3.1", headers.ClientNameJavaSDK, headers.SupportedServerVersions, "")
 		resp, err := env.FrontendClient().GetWorkflowExecutionHistory(oldSDKCtx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace:              env.Namespace().String(),

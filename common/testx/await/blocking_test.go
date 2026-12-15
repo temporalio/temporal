@@ -38,7 +38,7 @@ func (s *BlockingSuite) TestRcv() {
 
 	s.Run("fails when context ends", func(s *BlockingSuite) {
 		ch := make(chan string)
-		tb := newRecordingTB()
+		tb := newRecordingTB(s.Context())
 
 		tb.run(func() {
 			cancelTestContext(tb)
@@ -60,7 +60,7 @@ func (s *BlockingSuite) TestSnd() {
 	s.Run("fails instead of panicking when channel closes", func(s *BlockingSuite) {
 		ch := make(chan string)
 		close(ch)
-		tb := newRecordingTB()
+		tb := newRecordingTB(s.Context())
 
 		tb.run(func() {
 			await.Snd(tb, ch, "value")
@@ -71,7 +71,7 @@ func (s *BlockingSuite) TestSnd() {
 
 	s.Run("fails when context ends", func(s *BlockingSuite) {
 		ch := make(chan string)
-		tb := newRecordingTB()
+		tb := newRecordingTB(s.Context())
 
 		tb.run(func() {
 			cancelTestContext(tb)
@@ -109,7 +109,7 @@ func (s *BlockingSuite) TestJoin() {
 		group.Add(1)
 		defer group.Done()
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(s.Context())
 		tb.run(func() {
 			cancelTestContext(tb)
 			await.Join(tb, &group)

@@ -696,7 +696,7 @@ func (s *ClientMiscTestSuite) TestInvalidCommandAttribute() {
 
 		var currentAttemptStartedTime time.Time
 		err := workflow.SideEffect(ctx, func(_ workflow.Context) any {
-			rpcCtx := context.Background()
+			rpcCtx := s.Context()
 			if deadline, ok := ctx.Deadline(); ok {
 				var cancel context.CancelFunc
 				rpcCtx, cancel = context.WithDeadline(rpcCtx, deadline)

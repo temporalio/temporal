@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -123,7 +122,7 @@ func (s *chasmSuite) TestChasmDataNodeWithoutParent() {
 	})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{"in"}, r.payloads)
 	s.Empty(r.opaque)
 }
@@ -136,7 +135,7 @@ func (s *chasmSuite) TestChasmZeroArchetypeIsWorkflow() {
 	})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{"in"}, r.payloads)
 	s.Empty(r.opaque)
 }
@@ -153,7 +152,7 @@ func (s *chasmSuite) TestChasmDataNodeUnresolvable() {
 	})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{
 		"VersionedTransitionArtifact/SyncWorkflowStateMutationAttributes/StateMutation/UpdatedChasmNodes[" +
 			operationRequestDataPath + "]/Data",
@@ -169,7 +168,7 @@ func (s *chasmSuite) TestChasmUnknownComponentType() {
 	task := mutationTask(0, map[string]*persistencespb.ChasmNode{"Unknown": node})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{
 		"VersionedTransitionArtifact/SyncWorkflowStateMutationAttributes/StateMutation/UpdatedChasmNodes[Unknown]/Data",
 	}, r.opaque)
@@ -186,7 +185,7 @@ func (s *chasmSuite) TestChasmUnknownFields() {
 	})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{
 		"VersionedTransitionArtifact/SyncWorkflowStateSnapshotAttributes/State/ChasmNodes[RequestData]/Data",
 	}, r.opaque)
@@ -220,11 +219,11 @@ func (s *chasmSuite) TestChasmTaskData(parallelsuite.Sequential) {
 	task := snapshotTask(activityArchetypeID, map[string]*persistencespb.ChasmNode{"": root})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{"task"}, r.payloads)
 	s.Empty(r.opaque)
 
-	s.NoError(Visit(context.Background(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 	pure := root.GetMetadata().GetComponentAttributes().GetPureTasks()[0]
 	got := decodeProto(s.T(), pure.GetData(), &activitypb.ActivityRequestData{})
 	s.Equal("xtask", string(got.GetInput().GetPayloads()[0].GetData()))
@@ -243,11 +242,11 @@ func (s *chasmSuite) TestChasmTaskInfoData(parallelsuite.Sequential) {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), info, r.options()))
+	s.NoError(Visit(s.Context(), info, r.options()))
 	s.Equal([]string{"task"}, r.payloads)
 	s.Empty(r.opaque)
 
-	s.NoError(Visit(context.Background(), info, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), info, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 	got := decodeProto(s.T(), info.GetChasmTaskInfo().GetData(), &activitypb.ActivityRequestData{})
 	s.Equal("xtask", string(got.GetInput().GetPayloads()[0].GetData()))
 }
@@ -265,7 +264,7 @@ func (s *chasmSuite) TestChasmTaskInfoRegisteredType() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), info, r.options()))
+	s.NoError(Visit(s.Context(), info, r.options()))
 	s.Empty(r.opaque)
 	got := decodeProto(s.T(), info.GetChasmTaskInfo().GetData(), &activitypb.ActivityDispatchTask{})
 	s.Equal(int32(3), got.GetStamp())
@@ -283,12 +282,12 @@ func (s *chasmSuite) TestChasmNodeMetadata(parallelsuite.Sequential) {
 	task := snapshotTask(activityArchetypeID, map[string]*persistencespb.ChasmNode{"": root})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	// Task data is decoded by its type once, not also walked as part of the metadata.
 	s.ElementsMatch([]string{"summary", "task"}, r.payloads)
 	s.Empty(r.opaque)
 
-	s.NoError(Visit(context.Background(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 	s.Equal("xsummary", string(attrs.GetUserMetadata().GetSummary().GetData()))
 	got := decodeProto(s.T(), attrs.GetSideEffectTasks()[0].GetData(), &activitypb.ActivityRequestData{})
 	s.Equal("xtask", string(got.GetInput().GetPayloads()[0].GetData()))
@@ -358,7 +357,7 @@ func (s *chasmSuite) TestIdentityVisitorPreservesMessage() {
 			return identity.Visitor(ctx, ps)
 		},
 	}
-	s.NoError(Visit(context.Background(), resp, VisitOptions{Payloads: counting, Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), resp, VisitOptions{Payloads: counting, Opaque: noopOpaque}))
 	// The event input, the summary, the RequestData input, and the operation input.
 	s.Equal(4, visited)
 	s.True(proto.Equal(want, resp), "got %v", resp)
@@ -373,12 +372,12 @@ func (s *chasmSuite) TestChasmActivitySnapshot() {
 	})
 
 	var r recorder
-	s.NoError(Visit(context.Background(), task, r.options()))
+	s.NoError(Visit(s.Context(), task, r.options()))
 	s.Equal([]string{"in"}, r.payloads)
 	s.Empty(r.opaque)
 
 	// A rewriting visitor's change lands in the re-encoded node.
-	s.NoError(Visit(context.Background(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	s.NoError(Visit(s.Context(), task, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 	nodes := task.GetVersionedTransitionArtifact().GetSyncWorkflowStateSnapshotAttributes().GetState().GetChasmNodes()
 	got := decodeProto(s.T(), nodes["RequestData"].GetData(), &activitypb.ActivityRequestData{})
 	s.Equal("xin", string(got.GetInput().GetPayloads()[0].GetData()))

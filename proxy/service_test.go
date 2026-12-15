@@ -100,7 +100,7 @@ func (s *serviceSuite) TestAdminServiceProxy_ForwardsUnaryAndHeaders() {
 		s.NoError(err)
 		client := dialFakeAdmin(s.T(), proxied, nil, nil)
 
-		ctx := metadata.AppendToOutgoingContext(context.Background(), "x-test", "1")
+		ctx := metadata.AppendToOutgoingContext(s.Context(), "x-test", "1")
 		resp, err := client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
 		s.NoError(err)
 		s.Equal("backend", resp.GetClusterName())
