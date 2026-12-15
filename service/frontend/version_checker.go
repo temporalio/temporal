@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"time"
@@ -9,6 +10,8 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	versionpb "go.temporal.io/api/version/v1"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
@@ -18,7 +21,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const VersionCheckInterval = 24 * time.Hour
+const (
+	VersionCheckInterval = 24 * time.Hour
+
+	versionCheckInitialRetryInterval = time.Minute
+	versionCheckRetryJitter          = 0.2
+)
 
 type VersionChecker struct {
 	config                 *Config
@@ -28,6 +36,8 @@ type VersionChecker struct {
 	startOnce              sync.Once
 	stopOnce               sync.Once
 	sdkVersionRecorder     *interceptor.SDKVersionInterceptor
+	timeSource             clock.TimeSource
+	callVersionInfo        func(*versioninfo.VersionCheckRequest) (*versioninfo.VersionCheckResponse, error)
 }
 
 func NewVersionChecker(
@@ -42,6 +52,8 @@ func NewVersionChecker(
 		metricsHandler:         metricsHandler.WithTags(metrics.OperationTag(metrics.VersionCheckScope)),
 		clusterMetadataManager: clusterMetadataManager,
 		sdkVersionRecorder:     sdkVersionRecorder,
+		timeSource:             clock.NewRealTimeSource(),
+		callVersionInfo:        versioninfo.NewCaller().Call,
 	}
 }
 
@@ -70,22 +82,37 @@ func (vc *VersionChecker) Stop() {
 func (vc *VersionChecker) versionCheckLoop(
 	ctx context.Context,
 ) {
-	timer := time.NewTicker(VersionCheckInterval)
-	defer timer.Stop()
-	vc.performVersionCheck(ctx)
+	var retryInterval time.Duration
 	for {
+		var next time.Duration
+		next, retryInterval = nextVersionCheckDelay(vc.performVersionCheck(ctx), retryInterval)
+		timerC, timer := vc.timeSource.NewTimer(next)
 		select {
 		case <-vc.shutdownChan:
+			timer.Stop()
 			return
-		case <-timer.C:
-			vc.performVersionCheck(ctx)
+		case <-timerC:
 		}
 	}
 }
 
+// nextVersionCheckDelay returns the delay before the next check and the retry interval to carry over.
+// A failed check is retried with exponential backoff. A version that the version info service does not
+// know, such as a dev build, waits the full interval, so that such builds do not call it every few minutes.
+func nextVersionCheckDelay(err error, retryInterval time.Duration) (delay time.Duration, nextRetryInterval time.Duration) {
+	if err == nil || errors.Is(err, versioninfo.ErrVersionNotFound) {
+		return VersionCheckInterval, 0
+	}
+	nextRetryInterval = versionCheckInitialRetryInterval
+	if retryInterval > 0 {
+		nextRetryInterval = min(2*retryInterval, VersionCheckInterval)
+	}
+	return backoff.Jitter(nextRetryInterval, versionCheckRetryJitter), nextRetryInterval
+}
+
 func (vc *VersionChecker) performVersionCheck(
 	ctx context.Context,
-) {
+) error {
 	startTime := time.Now().UTC()
 	defer func() {
 		metrics.VersionCheckLatency.With(vc.metricsHandler).Record(time.Since(startTime))
@@ -93,30 +120,33 @@ func (vc *VersionChecker) performVersionCheck(
 	metadata, err := vc.clusterMetadataManager.GetCurrentClusterMetadata(ctx)
 	if err != nil {
 		metrics.VersionCheckFailedCount.With(vc.metricsHandler).Record(1)
-		return
+		return err
 	}
 
 	if !isUpdateNeeded(metadata) {
-		return
+		return nil
 	}
 
 	req, err := vc.createVersionCheckRequest(metadata)
 	if err != nil {
 		metrics.VersionCheckFailedCount.With(vc.metricsHandler).Record(1)
-		return
+		return err
 	}
-	resp, err := vc.getVersionInfo(req)
+	resp, err := vc.callVersionInfo(req)
 	if err != nil {
+		vc.sdkVersionRecorder.RestoreSDKInfo(req.SDKInfo)
 		metrics.VersionCheckRequestFailedCount.With(vc.metricsHandler).Record(1)
 		metrics.VersionCheckFailedCount.With(vc.metricsHandler).Record(1)
-		return
+		return err
 	}
 	err = vc.saveVersionInfo(ctx, resp)
 	if err != nil {
+		vc.sdkVersionRecorder.RestoreSDKInfo(req.SDKInfo)
 		metrics.VersionCheckFailedCount.With(vc.metricsHandler).Record(1)
-		return
+		return err
 	}
 	metrics.VersionCheckSuccessCount.With(vc.metricsHandler).Record(1)
+	return nil
 }
 
 func isUpdateNeeded(metadata *persistence.GetClusterMetadataResponse) bool {
@@ -144,10 +174,6 @@ func (vc *VersionChecker) createVersionCheckRequest(metadata *persistence.GetClu
 		Timestamp: time.Now().UnixNano(),
 		SDKInfo:   vc.sdkVersionRecorder.GetAndResetSDKInfo(),
 	}, nil
-}
-
-func (vc *VersionChecker) getVersionInfo(req *versioninfo.VersionCheckRequest) (*versioninfo.VersionCheckResponse, error) {
-	return versioninfo.NewCaller().Call(req)
 }
 
 func (vc *VersionChecker) saveVersionInfo(ctx context.Context, resp *versioninfo.VersionCheckResponse) error {

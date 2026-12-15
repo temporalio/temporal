@@ -2,6 +2,7 @@ package versioninfo_test
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/versioninfo"
 )
 
@@ -81,5 +83,39 @@ func TestPostInfo(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Request failed: %s", err)
+	}
+}
+
+func TestCallStatusCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		isNotFound bool
+	}{
+		{name: "not found", status: http.StatusNotFound, isNotFound: true},
+		{name: "unavailable", status: http.StatusServiceUnavailable, isNotFound: false},
+		{name: "bad request", status: http.StatusBadRequest, isNotFound: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer ts.Close()
+			u, err := url.Parse(ts.URL)
+			require.NoError(t, err)
+			caller := &versioninfo.Caller{Scheme: u.Scheme, Host: u.Host}
+
+			_, err = caller.Call(&versioninfo.VersionCheckRequest{
+				Product:   "temporal-server",
+				Version:   "1.32.0-dev",
+				ClusterID: "foo",
+				DB:        "sqlite",
+				OS:        "linux",
+				Arch:      "arm64",
+				Timestamp: time.Now().UnixNano(),
+			})
+			require.Error(t, err)
+			require.Equal(t, tc.isNotFound, errors.Is(err, versioninfo.ErrVersionNotFound))
+		})
 	}
 }

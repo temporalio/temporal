@@ -60,6 +60,14 @@ func (vi *SDKVersionInterceptor) RecordSDKInfo(name, version string) {
 	}
 }
 
+// RestoreSDKInfo records tuples again, for example after the version check that took them has failed.
+// The set's capacity still applies.
+func (vi *SDKVersionInterceptor) RestoreSDKInfo(sdkInfo []versioninfo.SDKInfo) {
+	for _, info := range sdkInfo {
+		vi.RecordSDKInfo(info.Name, info.Version)
+	}
+}
+
 // GetAndResetSDKInfo gets all recorded name, version tuples and resets internal records
 func (vi *SDKVersionInterceptor) GetAndResetSDKInfo() []versioninfo.SDKInfo {
 	vi.Lock()

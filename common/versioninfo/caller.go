@@ -11,6 +11,9 @@ import (
 	"net/url"
 )
 
+// ErrVersionNotFound is returned when the version info service does not know the reported version.
+var ErrVersionNotFound = errors.New("version not found")
+
 type Caller struct {
 	Scheme string
 	Host   string
@@ -48,7 +51,10 @@ func (c Caller) Call(r *VersionCheckRequest) (*VersionCheckResponse, error) {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: bad response code %v", ErrVersionNotFound, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bad response code %v", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
