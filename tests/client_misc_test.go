@@ -163,7 +163,7 @@ func (s *ClientMiscTestSuite) TestTooManyPendingActivities() {
 	// wait until all of the activities are started (but not finished) before trying to schedule the last one
 	var activityInfo activity.Info
 	for range testcore.ClientSuiteLimit {
-		activityInfo = <-pendingActivities
+		activityInfo = s.Rcv(pendingActivities)
 	}
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), workflowRun.GetID(), "", readyToScheduleLastActivity, nil))
 
@@ -515,7 +515,7 @@ func (s *ClientMiscTestSuite) TestWorkflowCanBeCompletedDespiteAdmittedUpdate() 
 	s.NoError(err)
 
 	// Block until first workflow task started.
-	<-readyToSendUpdate
+	s.Rcv(readyToSendUpdate)
 
 	// Send update and wait until it is admitted. This isn't convenient: since Admitted is non-durable, we do not expose
 	// an API for doing it directly. Instead we send the update and poll until it's reported to be in admitted state.
@@ -552,12 +552,12 @@ func (s *ClientMiscTestSuite) TestWorkflowCanBeCompletedDespiteAdmittedUpdate() 
 
 	err = workflowRun.Get(s.Context(), nil)
 	s.NoError(err)
-	updateErr := <-updateErrCh
+	updateErr := s.Rcv(updateErrCh)
 	s.Error(updateErr)
 	var notFound *serviceerror.NotFound
 	s.ErrorAs(updateErr, &notFound)
 	s.ErrorContains(updateErr, update.AbortedByWorkflowClosingErr.Error())
-	updateHandle := <-updateHandleCh
+	updateHandle := s.Rcv(updateHandleCh)
 	s.Nil(updateHandle)
 	// Uncomment the following when durable admitted is implemented.
 	// var updateResult string
@@ -916,7 +916,7 @@ func (s *ClientMiscTestSuite) TestBufferedSignalCausesUnhandledCommandAndSchedul
 	s.NotEmpty(workflowRun.GetRunID())
 
 	// block until first workflow task started
-	<-sigReadyToSendChan
+	s.Rcv(sigReadyToSendChan)
 
 	err = env.SdkClient().SignalWorkflow(
 		s.Context(),

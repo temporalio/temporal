@@ -145,7 +145,7 @@ func (s *injectSuite) TestInject() {
 			defer close(done)
 			failpointtest.Inject(rec, nil, otherKey)
 		}()
-		<-done
+		s.Rcv(done)
 		s.True(rec.failed)
 	})
 
