@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
@@ -24,9 +25,35 @@ var Module = fx.Invoke(register)
 // InternodeModule also authorizes failpoint RPCs on servers that lack an authorization interceptor.
 var InternodeModule = fx.Options(Module, fx.Decorate(authorizeInternodeControl))
 
-func register(server *grpc.Server, registry *failpoint.Registry) {
-	if registry != nil {
-		failpointservice.RegisterFailpointServiceServer(server, newHandler(registry))
+// ProcessModule provides one controller for the server process and closes it before service drain
+// when installed after the server's lifecycle hook.
+var ProcessModule = fx.Options(
+	fx.Provide(func(registry *failpoint.Registry, rules *failpointrules.Controller) *Controller {
+		return newController(registry, rules)
+	}),
+	fx.Invoke(func(lc fx.Lifecycle, controller *Controller) {
+		if controller != nil {
+			lc.Append(fx.StopHook(controller.close))
+		}
+	}),
+)
+
+type registerParams struct {
+	fx.In
+	Server     *grpc.Server
+	Registry   *failpoint.Registry
+	Lifecycle  fx.Lifecycle
+	Controller *Controller `optional:"true"`
+}
+
+func register(p registerParams) {
+	controller := p.Controller
+	if controller == nil && p.Registry != nil {
+		controller = newController(p.Registry, nil)
+		p.Lifecycle.Append(fx.StopHook(controller.close))
+	}
+	if controller != nil {
+		failpointservice.RegisterFailpointServiceServer(p.Server, controller)
 	}
 }
 

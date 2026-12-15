@@ -1,8 +1,6 @@
 package faultinjection
 
 import (
-	"slices"
-
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/testx/failpoint"
@@ -13,7 +11,6 @@ type (
 		baseFactory persistence.DataStoreFactory
 		fiConfig    *config.FaultInjection
 		registry    *failpoint.Registry
-		injectors   []config.FaultInjector
 
 		taskStore          persistence.TaskStore
 		fairTaskStore      persistence.TaskStore
@@ -27,14 +24,12 @@ type (
 	}
 )
 
-// NewFaultInjectionDatastoreFactory tries the configured injector, supplied injectors, the failpoints
-// of the registry, then YAML faults. The registry can be nil. Failpoints are exclusive with the
-// others: once a failpoint or rule is set, a call panics if the config or an injector injects faults too.
+// NewFaultInjectionDatastoreFactory tries the registry's failpoints, the configured callback,
+// then YAML faults. The registry can be nil.
 func NewFaultInjectionDatastoreFactory(
 	fiConfig *config.FaultInjection,
 	baseFactory persistence.DataStoreFactory,
 	registry *failpoint.Registry,
-	injectors ...config.FaultInjector,
 ) *FaultInjectionDataStoreFactory {
 	if fiConfig == nil {
 		fiConfig = &config.FaultInjection{}
@@ -43,8 +38,6 @@ func NewFaultInjectionDatastoreFactory(
 		baseFactory: baseFactory,
 		fiConfig:    fiConfig,
 		registry:    registry,
-		//nolint:staticcheck // Preserve support for legacy runtime injection.
-		injectors: append([]config.FaultInjector{fiConfig.Injector}, injectors...),
 	}
 }
 
@@ -213,11 +206,10 @@ func (d *FaultInjectionDataStoreFactory) NewNexusEndpointStore() (persistence.Ne
 	return d.nexusEndpointStore, nil
 }
 
-func (d *FaultInjectionDataStoreFactory) storeFaultInjector(storeName config.DataStoreName) (faultGenerator, bool) {
-	storeConfig, ok := d.fiConfig.Targets.DataStores[storeName]
-	if !ok {
-		storeConfig = config.FaultInjectionDataStoreConfig{}
-	}
-	otherInjection := len(storeConfig.Methods) > 0 || slices.ContainsFunc(d.injectors, func(injector config.FaultInjector) bool { return injector != nil })
-	return newStoreFaultInjector(storeName, &storeConfig, failpointFaultInjector(d.registry, otherInjection), d.injectors...)
+func (d *FaultInjectionDataStoreFactory) storeFaultInjector(storeName config.DataStoreName) (*storeFaultInjector, bool) {
+	storeConfig := d.fiConfig.Targets.DataStores[storeName]
+	//nolint:staticcheck // Preserve support for the legacy config callback.
+	otherInjection := d.fiConfig.Injector != nil || len(storeConfig.Methods) > 0
+	//nolint:staticcheck // Preserve support for the legacy config callback.
+	return newStoreFaultInjector(storeName, &storeConfig, failpointFaultInjector(d.registry, otherInjection), d.fiConfig.Injector)
 }

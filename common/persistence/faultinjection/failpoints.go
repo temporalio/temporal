@@ -57,8 +57,8 @@ func FailpointWrapper(store config.DataStoreName, method string) failpoint.Wrapp
 
 // failpointFaultInjector fires the before key of a store method and, when that injects nothing,
 // leaves the after key to fire once the method returned. It is nil without a registry. Failpoints and the
-// other injection of the config or of an injector are exclusive: a call panics if failpoints are in
-// use while otherInjection is true.
+// other injection of the config or of an injector are exclusive: a call panics if a failpoint or rule
+// applies to its store method while otherInjection is true.
 func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) faultInjector {
 	if registry == nil {
 		return nil
@@ -68,13 +68,18 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 		if !registry.Configured() {
 			return nil
 		}
-		if otherInjection {
-			//nolint:forbidigo // using both injections is a programming error
-			panic("faultinjection: failpoints and the faultInjection config or injector cannot inject faults together; use only one")
-		}
 		wrapper, ok := failpointWrappers[target.Store][target.Method]
 		if !ok {
 			return nil
+		}
+		before, after := wrapper.Before(), wrapper.After()
+		hasBefore := before.HasCandidates(registry)
+		if !hasBefore && !after.HasCandidates(registry) {
+			return nil
+		}
+		if otherInjection {
+			//nolint:forbidigo // using both injections is a programming error
+			panic("faultinjection: failpoints and the faultInjection config or injector cannot inject faults together; use only one")
 		}
 		var rs persistence.RequestScope
 		if request, ok := target.Request.(persistence.ScopedRequest); ok {
@@ -84,15 +89,17 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 		if rs.ShardID != 0 {
 			scope = append(scope, failpointscope.ShardID.Is(strconv.FormatInt(int64(rs.ShardID), 10)))
 		}
-		if err := wrapper.Before().FailWith(ctx, registry, target.Request, scope...); err != nil {
-			return &fault{err: withRequestShardID(err, rs.ShardID)}
+		if hasBefore {
+			if err := before.FailWith(ctx, registry, target.Request, scope...); err != nil {
+				return &fault{err: withRequestShardID(err, rs.ShardID)}
+			}
+		}
+		if !after.HasCandidates(registry) {
+			return nil
 		}
 		return &fault{after: func(response any, callErr error) error {
-			if !registry.Configured() {
-				return nil
-			}
 			result := failpoint.Result[any]{Request: target.Request, Response: response, Err: callErr}
-			return withRequestShardID(wrapper.After().FailWith(ctx, registry, result, scope...), rs.ShardID)
+			return withRequestShardID(after.FailWith(ctx, registry, result, scope...), rs.ShardID)
 		}}
 	}
 }

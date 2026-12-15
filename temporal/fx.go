@@ -159,6 +159,7 @@ var (
 		// The failpoint rules start before the services.
 		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
+		failpointservice.ProcessModule,
 	)
 )
 
@@ -391,6 +392,7 @@ type (
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
 		FailpointRegistry               *failpoint.Registry
+		FailpointController             *failpointservice.Controller `optional:"true"`
 	}
 )
 
@@ -474,6 +476,9 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 			},
 			func() *failpoint.Registry {
 				return params.FailpointRegistry
+			},
+			func() *failpointservice.Controller {
+				return params.FailpointController
 			},
 		),
 		ServiceTracingModule,

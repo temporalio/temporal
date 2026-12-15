@@ -63,18 +63,19 @@ func (s *injectorSuite) queue(registry *failpoint.Registry) (persistence.Queue, 
 	return queue, baseQueue
 }
 
-func (s *injectorSuite) TestBeforeHookMatchesRequestNamespace() {
+func (s *injectorSuite) TestBeforeHookMatchesRequestNamespaceAndShard() {
 	errInjected := errors.New("injected")
 	wrapper := faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution")
-	matching := &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-1"}
+	matching := &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-1", ShardID: 7}
 	for _, tc := range []struct {
 		name    string
 		request *persistence.GetWorkflowExecutionRequest
 		skipped bool
 	}{
-		{name: "matching namespace", request: matching, skipped: true},
-		{name: "different namespace", request: &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-2"}},
-		{name: "empty namespace", request: &persistence.GetWorkflowExecutionRequest{}},
+		{name: "matching namespace and shard", request: matching, skipped: true},
+		{name: "different namespace", request: &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-2", ShardID: 7}},
+		{name: "different shard", request: &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-1", ShardID: 8}},
+		{name: "empty namespace", request: &persistence.GetWorkflowExecutionRequest{ShardID: 7}},
 		{name: "nil request", request: nil},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
@@ -86,7 +87,7 @@ func (s *injectorSuite) TestBeforeHookMatchesRequestNamespace() {
 				}
 				return errors.New("unexpected request")
 			})
-			registry.Set(fp, failpointscope.NamespaceID.Matches("ns-1"))
+			registry.Set(fp, failpointscope.NamespaceID.Matches("ns-1").And(failpointscope.ShardID.Matches("7")))
 
 			store, baseStore := s.executionStore(registry)
 			if !tc.skipped {

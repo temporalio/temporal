@@ -80,11 +80,18 @@ message DisableAllFailpointsRequest {}
 
 message DisableAllFailpointsResponse {}
 
-message ListFailpointsRequest {}
+message ListFailpointsRequest {
+  // Maximum keys to return. The default is 50 and the maximum is 100.
+  int32 page_size = 1;
+  // Token returned by the previous page. Empty starts at the first key.
+  string page_token = 2;
+}
 
 message ListFailpointsResponse {
   // Declared keys sorted by name.
   repeated FailpointInfo failpoints = 1;
+  // Token for the next page. Empty when this is the last page.
+  string next_page_token = 2;
 }
 
 message ApplyRulesRequest {

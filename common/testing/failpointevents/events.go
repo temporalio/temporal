@@ -10,23 +10,30 @@ import (
 	"go.uber.org/fx"
 )
 
+type observerParams struct {
+	fx.In
+	Registry  *failpoint.Registry
+	Logger    log.Logger
+	Metrics   metrics.Handler `optional:"true"`
+	Lifecycle fx.Lifecycle
+}
+
 // Module observes the events of the failpoint registry until the server stops. It decorates the
 // registry, so nothing can use the registry before the observer is in place.
-var Module = fx.Decorate(func(
-	registry *failpoint.Registry,
-	logger log.Logger,
-	handler metrics.Handler,
-	lc fx.Lifecycle,
-) *failpoint.Registry {
-	if registry != nil {
-		lc.Append(fx.StopHook(ObserveEvents(registry, logger, handler)))
+// The metrics handler is optional.
+var Module = fx.Decorate(func(p observerParams) *failpoint.Registry {
+	if p.Registry != nil {
+		p.Lifecycle.Append(fx.StopHook(ObserveEvents(p.Registry, p.Logger, p.Metrics)))
 	}
-	return registry
+	return p.Registry
 })
 
 // ObserveEvents logs and counts the events of registry. It returns a function that stops it.
 func ObserveEvents(registry *failpoint.Registry, logger log.Logger, handler metrics.Handler) (stop func()) {
 	logEvent := logEvents(logger)
+	if handler == nil {
+		return registry.OnEvent(logEvent)
+	}
 	countEvent := countEvents(handler)
 	return registry.OnEvent(func(ctx context.Context, e failpoint.Event) {
 		logEvent(ctx, e)
@@ -45,12 +52,9 @@ func logEvents(logger log.Logger) func(context.Context, failpoint.Event) {
 				tag.NewBoolTag("active", e.Active),
 			)
 		case failpoint.Fire:
-			tags := []tag.Tag{
-				tag.FailpointKey(e.KeyName),
-				tag.FailpointAction(e.Action.String()),
-				tag.FailpointExecution(e.ExecutionNumber),
-				tag.FailpointRule(e.RulePattern),
-			}
+			tags := make([]tag.Tag, 0, 6)
+			tags = append(tags, tag.FailpointKey(e.KeyName), tag.FailpointAction(e.Action.String()),
+				tag.FailpointExecution(e.ExecutionNumber), tag.FailpointRule(e.RulePattern))
 			if e.Err != nil {
 				tags = append(tags, tag.FailpointError(e.Err))
 			}
@@ -67,14 +71,16 @@ func logEvents(logger log.Logger) func(context.Context, failpoint.Event) {
 // activated. The tags leave out the key, because the keys are many and would multiply the series.
 // TODO: tag the key.
 func countEvents(handler metrics.Handler) func(context.Context, failpoint.Event) {
+	activations := metrics.FailpointActivations.With(handler)
+	fires := metrics.FailpointFires.With(handler)
 	return func(_ context.Context, e failpoint.Event) {
 		switch e := e.(type) {
 		case failpoint.Activation:
 			if e.Active {
-				metrics.FailpointActivations.With(handler).Record(1)
+				activations.Record(1)
 			}
 		case failpoint.Fire:
-			metrics.FailpointFires.With(handler).Record(1, metrics.FailpointActionTag(e.Action.String()))
+			fires.Record(1, metrics.FailpointActionTag(e.Action.String()))
 		default:
 		}
 	}

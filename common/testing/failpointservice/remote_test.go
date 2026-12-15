@@ -19,16 +19,18 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointclient"
+	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"go.uber.org/fx"
+	"go.uber.org/fx/fxtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestRemoteRegistration(t *testing.T) {
@@ -83,31 +85,15 @@ func TestRemoteRegistrationsAndRules(t *testing.T) {
 	rules := failpointclient.RuleSet{Seed: new(uint64(math.MaxUint64)), Rules: []failpoint.RuleSpec{
 		{Key: key, Scope: scope, ActivationProbability: new(1.0), FireProbability: new(1.0), Errors: map[string]*float64{"remote.error": new(1.0)}},
 	}}
-	require.Equal(t, codes.InvalidArgument, status.Code(client.Block(ctx, testSwitch.Name())))
-	require.Equal(t, codes.NotFound, status.Code(client.Block(ctx, "remote.unknown")))
 	conn, err := grpc.NewClient("passthrough:///failpoints", dialOptions...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 	raw := failpointservice.NewFailpointServiceClient(conn)
-	for _, tc := range []struct {
-		name                    string
-		errorName, errorMessage *wrapperspb.StringValue
-	}{
-		{name: "neither"},
-		{name: "both", errorName: wrapperspb.String("remote.error"), errorMessage: wrapperspb.String("")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := raw.InjectReturn(ctx, &failpointservice.InjectReturnRequest{
-				Target: &failpointservice.Target{Key: key}, Recurrence: enumsspb.FAILPOINT_RECURRENCE_ALWAYS,
-				ErrorName: tc.errorName, ErrorMessage: tc.errorMessage,
-			})
-			require.Equal(t, codes.InvalidArgument, status.Code(err))
-		})
-	}
-
 	require.NoError(t, client.ApplyRules(ctx, rules))
-	_, err = raw.ApplyRules(ctx, &failpointservice.ApplyRulesRequest{RulesJson: `{"unknownField":true}`})
-	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	for _, data := range []string{`{"unknownField":true}`, " null ", "[]"} {
+		_, err := raw.ApplyRules(ctx, &failpointservice.ApplyRulesRequest{RulesJson: data})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
 	require.ErrorIs(t, testFault.Fail(ctx, registry, localScope...), testError)
 	require.NoError(t, testFault.Fail(ctx, registry))
 
@@ -116,6 +102,12 @@ func TestRemoteRegistrationsAndRules(t *testing.T) {
 	require.NoError(t, err)
 	i := slices.IndexFunc(list, func(info *failpointservice.FailpointInfo) bool { return info.GetKey() == key })
 	require.GreaterOrEqual(t, i, 0)
+	page, err := raw.ListFailpoints(ctx, &failpointservice.ListFailpointsRequest{PageSize: 1})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, list[0], requireSingleKey(t, page))
+	next, err := raw.ListFailpoints(ctx, &failpointservice.ListFailpointsRequest{PageSize: 1, PageToken: page.GetNextPageToken()})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, list[1], requireSingleKey(t, next))
 	protorequire.ProtoEqual(t, &failpointservice.FailpointInfo{
 		Key: key, Description: "A remote fault.", Kind: enumsspb.FAILPOINT_KEY_KIND_FAULT, KeyClass: enumsspb.FAILPOINT_KEY_CLASS_EXACT_ONLY,
 		Registrations: []*failpointservice.Registration{{Scope: scope, Enabled: true, Action: enumsspb.FAILPOINT_ACTION_RETURN, Recurrence: enumsspb.FAILPOINT_RECURRENCE_ONCE}},
@@ -125,7 +117,7 @@ func TestRemoteRegistrationsAndRules(t *testing.T) {
 	require.ErrorIs(t, testFault.Fail(ctx, registry, localScope...), testError)
 	list, err = client.List(ctx)
 	require.NoError(t, err)
-	protorequire.ProtoEqual(t, &failpointservice.Registration{Scope: scope}, list[i].GetRegistrations()[0])
+	require.Empty(t, list[i].GetRegistrations())
 
 	local := failpoint.New(testFault)
 	localErr := errors.New("in-process registration")
@@ -193,7 +185,7 @@ func TestRemoteHoldsAndPanic(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(client.WaitForBlock(ctx, key)))
 
 	fired := make(chan struct{}, 1)
-	removeHandler := registry.OnEvent(func(_ context.Context, event failpoint.Event) {
+	stopObserving := registry.OnEvent(func(_ context.Context, event failpoint.Event) {
 		if fire, ok := event.(failpoint.Fire); ok && fire.KeyName == key && fire.Action == failpoint.ActionPause {
 			select {
 			case fired <- struct{}{}:
@@ -201,8 +193,8 @@ func TestRemoteHoldsAndPanic(t *testing.T) {
 			}
 		}
 	})
-	defer removeHandler()
-	require.NoError(t, client.Pause(ctx, key, time.Hour))
+	defer stopObserving()
+	require.NoError(t, client.Pause(ctx, key, time.Hour, failpointclient.Once()))
 	go func() { execution <- testFault.Fail(ctx, registry) }()
 	await.Rcv(t, fired)
 	select {
@@ -214,6 +206,56 @@ func TestRemoteHoldsAndPanic(t *testing.T) {
 	require.NoError(t, await.Rcv(t, execution))
 	require.PanicsWithError(t, "remote panic", func() { _ = testFault.Fail(ctx, registry) })
 	require.NoError(t, testFault.Fail(ctx, registry))
+	require.False(t, registry.Configured())
+}
+
+func requireSingleKey(t *testing.T, page *failpointservice.ListFailpointsResponse) *failpointservice.FailpointInfo {
+	t.Helper()
+	require.Len(t, page.GetFailpoints(), 1)
+	return page.GetFailpoints()[0]
+}
+
+func (s *controllerSuite) TestSharedListenersAndShutdown() {
+	registry := failpoint.NewRegistry()
+	var controller *Controller
+	app := fxtest.New(s.T(),
+		fx.Supply(registry),
+		fx.Provide(failpointrules.NewController),
+		fx.Invoke(func(lc fx.Lifecycle) {
+			lc.Append(fx.StopHook(func() error {
+				if registry.Configured() {
+					return errors.New("failpoint control did not close before service drain")
+				}
+				return nil
+			}))
+		}),
+		ProcessModule,
+		fx.Populate(&controller),
+	)
+	app.RequireStart()
+	authorizer := authorization.NewDefaultAuthorizer()
+	history, _ := startListener(s.T(), newRegistrationTestServer(s.T(), primitives.HistoryService, registry, controller, authorizer))
+	matching, _ := startListener(s.T(), newRegistrationTestServer(s.T(), primitives.MatchingService, registry, controller, authorizer))
+
+	ctx := s.Context()
+	key := testFault.Name()
+	s.NoError(history.Block(ctx, key))
+	done := make(chan error, 1)
+	go func() { done <- testFault.Fail(ctx, registry) }()
+	s.NoError(matching.WaitForBlock(ctx, key))
+	s.NoError(matching.Disable(ctx, key))
+	s.NoError(s.Rcv(done))
+
+	s.NoError(history.ApplyRules(ctx, failpointclient.RuleSet{Rules: []failpoint.RuleSpec{
+		{Key: testSwitch.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)},
+	}}))
+	s.NoError(matching.Block(ctx, key))
+	go func() { done <- testFault.Fail(ctx, registry) }()
+	s.NoError(history.WaitForBlock(ctx, key))
+	app.RequireStop()
+	s.NoError(s.Rcv(done))
+	s.Equal(codes.Unavailable, status.Code(history.Block(ctx, key)))
+	s.Equal(codes.Unavailable, status.Code(history.ApplyRules(ctx, failpointclient.RuleSet{})))
 }
 
 func startService(
@@ -224,9 +266,15 @@ func startService(
 ) (*failpoint.Registry, *failpointclient.Client, []grpc.DialOption) {
 	t.Helper()
 	registry := failpoint.NewRegistry()
-	server := newRegistrationTestServer(t, service, registry, authorizer, interceptors...)
+	server := newRegistrationTestServer(t, service, registry, nil, authorizer, interceptors...)
 	require.Contains(t, server.GetServiceInfo(), failpointservice.FailpointService_ServiceDesc.ServiceName)
 
+	client, dialOptions := startListener(t, server)
+	return registry, client, dialOptions
+}
+
+func startListener(t *testing.T, server *grpc.Server) (*failpointclient.Client, []grpc.DialOption) {
+	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -241,5 +289,5 @@ func startService(
 	client, err := failpointclient.New("passthrough:///failpoints", dialOptions...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	return registry, client, dialOptions
+	return client, dialOptions
 }

@@ -39,8 +39,6 @@ func (s *keySuite) TestSwitch() {
 }
 
 func (s *keySuite) TestKeys() {
-	s.Equal([2]string{"Wildcard", "ExactOnly"},
-		[2]string{failpoint.KeyClassWildcard.String(), failpoint.KeyClassExactOnly.String()})
 	keys := failpoint.Keys()
 	s.True(slices.IsSortedFunc(keys, func(a, b failpoint.KeyInfo) int { return cmp.Compare(a.Name, b.Name) }))
 	for _, want := range []failpoint.KeyInfo{

@@ -20,20 +20,21 @@ type registration struct {
 	handle  Handle
 }
 
+type registrySnapshot struct {
+	// registrations holds the registrations of each key. A key has few registrations, so lookup walks them.
+	registrations map[registryKey][]*registration
+	// rules holds the rules that SetRules set, nil when there are none.
+	rules *ruleList
+}
+
 // Registry manages failpoint instances.
-// It supports concurrent registration and queries using immutable snapshots of registrations.
+// It supports concurrent registration and queries using immutable snapshots of registrations and rules.
 type Registry struct {
 	registryExt
 
 	writeMu sync.Mutex
-	// failpoints holds the registrations of each key and is nil when empty. A key has few
-	// registrations, so lookup walks them.
-	failpoints atomic.Pointer[map[registryKey][]*registration]
-
-	rulesMu sync.Mutex
-	// rules holds the rules that SetRules set, nil when there are none. Executions read it without
-	// a lock; SetRules replaces it whole.
-	rules atomic.Pointer[ruleList]
+	// state is nil when empty. Executions read it without a lock.
+	state atomic.Pointer[registrySnapshot]
 
 	handlers eventHandlers
 }
@@ -43,15 +44,30 @@ func NewRegistry() *Registry {
 	return &Registry{}
 }
 
+func (r *Registry) snapshot() registrySnapshot {
+	if state := r.state.Load(); state != nil {
+		return *state
+	}
+	return registrySnapshot{}
+}
+
+// publish updates the snapshot while the caller holds writeMu.
+func (r *Registry) publish(next registrySnapshot) {
+	if len(next.registrations) == 0 {
+		if next.rules == nil {
+			r.state.Store(nil)
+			return
+		}
+		next.registrations = nil
+	}
+	r.state.Store(&next)
+}
+
 // Get retrieves the failpoint that is registered for key with exactly matcher. Returns the zero
 // handle if not found.
 func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
 	var none F
-	snapshot := r.failpoints.Load()
-	if snapshot == nil {
-		return none
-	}
-	for _, reg := range (*snapshot)[key.registryKey()] {
+	for _, reg := range r.snapshot().registrations[key.registryKey()] {
 		if !reg.matcher.Equal(matcher) {
 			continue
 		}
@@ -67,10 +83,15 @@ func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
 type RegistrationState struct {
 	Scope  map[string]string
 	Action Action
-	Once   bool
+	// Once reports whether the current action was configured to fire once.
+	Once bool
+	// RemainingFires counts the fires left for a finite action. Zero also represents an unlimited action.
+	RemainingFires int
+	// Spent reports whether the action reached its fire limit and the registration now falls through.
+	Spent bool
 }
 
-// KeyRegistrations describes a declared key and its active or disabled registrations.
+// KeyRegistrations describes a declared key and its active, disabled, or spent registrations.
 type KeyRegistrations struct {
 	KeyInfo
 	Registrations []RegistrationState
@@ -78,23 +99,24 @@ type KeyRegistrations struct {
 
 // KeyRegistrations returns the declared keys in name order and the registrations for each key.
 func (r *Registry) KeyRegistrations() []KeyRegistrations {
-	keys := Keys()
-	snapshot := r.failpoints.Load()
+	return r.RegistrationsForKeys(Keys())
+}
+
+// RegistrationsForKeys snapshots the registrations of the supplied keys in their given order.
+func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
+	registrations := r.snapshot().registrations
 	result := make([]KeyRegistrations, 0, len(keys))
 	for _, key := range keys {
 		info := KeyRegistrations{KeyInfo: key}
-		if snapshot != nil {
-			for _, reg := range (*snapshot)[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
-				action, once := reg.entry.state()
-				var scope map[string]string
-				if len(reg.matcher.conditions) > 0 {
-					scope = make(map[string]string, len(reg.matcher.conditions))
-					for _, condition := range reg.matcher.conditions {
-						scope[condition.dimension.name] = condition.value
-					}
+		for _, reg := range registrations[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
+			state := reg.entry.state()
+			if len(reg.matcher.conditions) > 0 {
+				state.Scope = make(map[string]string, len(reg.matcher.conditions))
+				for _, condition := range reg.matcher.conditions {
+					state.Scope[condition.dimension.name] = condition.value
 				}
-				info.Registrations = append(info.Registrations, RegistrationState{Scope: scope, Action: action, Once: once})
 			}
+			info.Registrations = append(info.Registrations, state)
 		}
 		result = append(result, info)
 	}
@@ -104,11 +126,7 @@ func (r *Registry) KeyRegistrations() []KeyRegistrations {
 // lookup returns the most specific unspent match that is not in skip, breaking ties by registration
 // order, even if it is off.
 func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
-	snapshot := r.failpoints.Load()
-	if snapshot == nil {
-		return nil
-	}
-	regs := (*snapshot)[key]
+	regs := r.snapshot().registrations[key]
 	var best entry
 	bestSpecificity := -1
 	for _, reg := range regs {
@@ -143,20 +161,17 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	var current map[registryKey][]*registration
-	if snapshot := r.failpoints.Load(); snapshot != nil {
-		current = *snapshot
-	}
-	regs := current[key]
+	next := r.snapshot()
+	regs := next.registrations[key]
 	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }
 	}
 	registered := &registration{matcher: matcher, entry: e, handle: fp}
-	next := maps.Clone(current)
-	if next == nil {
-		next = make(map[registryKey][]*registration)
+	next.registrations = maps.Clone(next.registrations)
+	if next.registrations == nil {
+		next.registrations = make(map[registryKey][]*registration)
 	}
 	var replaced entry
 	if i >= 0 {
@@ -166,8 +181,8 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	} else {
 		regs = append(slices.Clip(regs), registered)
 	}
-	next[key] = regs
-	r.failpoints.Store(&next)
+	next.registrations[key] = regs
+	r.publish(next)
 	if replaced != nil {
 		replaced.Disable()
 	}
@@ -182,26 +197,19 @@ func (r *Registry) Delete(key anyKey, matcher Matcher) {
 func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *registration) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	snapshot := r.failpoints.Load()
-	if snapshot == nil {
-		return
-	}
-	regs := (*snapshot)[key]
+	next := r.snapshot()
+	regs := next.registrations[key]
 	for i, reg := range regs {
 		if !reg.matcher.Equal(matcher) || (expected != nil && reg != expected) {
 			continue
 		}
-		next := maps.Clone(*snapshot)
+		next.registrations = maps.Clone(next.registrations)
 		if len(regs) == 1 {
-			delete(next, key)
+			delete(next.registrations, key)
 		} else {
-			next[key] = slices.Delete(slices.Clone(regs), i, i+1)
+			next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
 		}
-		if len(next) == 0 {
-			r.failpoints.Store(nil)
-		} else {
-			r.failpoints.Store(&next)
-		}
+		r.publish(next)
 		reg.entry.Disable()
 		return
 	}
@@ -228,14 +236,14 @@ func (r *Registry) SetRules(set RuleSet) error {
 	if err := set.validate(); err != nil {
 		return err
 	}
-	r.rulesMu.Lock()
-	defer r.rulesMu.Unlock()
-	prev := r.rules.Load()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.snapshot()
 	switch {
 	case len(set.Rules) == 0:
-		r.replaceRules(nil)
-	case !prev.sameAs(set):
-		r.replaceRules(newRuleList(set, prev, r.handlers.snapshot))
+		r.replaceRules(snapshot, nil)
+	case !snapshot.rules.sameAs(set):
+		r.replaceRules(snapshot, newRuleList(set, snapshot.rules, r.handlers.snapshot))
 	default:
 	}
 	return nil
@@ -244,18 +252,24 @@ func (r *Registry) SetRules(set RuleSet) error {
 // ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
 // of rules uses it to remove its own, and leaves the rules that someone replaced them with.
 func (r *Registry) ClearRules(set RuleSet) bool {
-	r.rulesMu.Lock()
-	defer r.rulesMu.Unlock()
-	if !r.rules.Load().sameAs(set) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.snapshot()
+	if !snapshot.rules.sameAs(set) {
 		return false
 	}
-	r.replaceRules(nil)
+	r.replaceRules(snapshot, nil)
 	return true
 }
 
-// replaceRules publishes next and releases retired rules while the caller holds rulesMu.
-func (r *Registry) replaceRules(next *ruleList) {
-	prev := r.rules.Swap(next)
+// replaceRules publishes next and releases retired rules while the caller holds writeMu.
+func (r *Registry) replaceRules(snapshot registrySnapshot, next *ruleList) {
+	prev := snapshot.rules
+	if prev == next {
+		return
+	}
+	snapshot.rules = next
+	r.publish(snapshot)
 	if prev == nil {
 		return
 	}
@@ -268,7 +282,7 @@ func (r *Registry) replaceRules(next *ruleList) {
 
 // fireRule returns the result of the first rule that matches the key and the scope.
 func (r *Registry) fireRule(ctx context.Context, key registryKey, scope Scope) ruleResult {
-	list := r.rules.Load()
+	list := r.snapshot().rules
 	// A zero Switch has no name, which a pattern would otherwise match.
 	if list == nil || key.name == "" {
 		return ruleResult{}
@@ -278,5 +292,5 @@ func (r *Registry) fireRule(ctx context.Context, key registryKey, scope Scope) r
 
 // Configured reports whether the registry has any registrations or rules.
 func (r *Registry) Configured() bool {
-	return r.failpoints.Load() != nil || r.rules.Load() != nil
+	return r.state.Load() != nil
 }

@@ -92,6 +92,7 @@ func (s *eventsSuite) TestMetricEvents() {
 	s.Synctest(func(s *eventsSuite) {
 		handler := metricstest.NewCaptureHandler()
 		capture := handler.StartCapture()
+		bindings := &counterBindings{Handler: handler}
 		registry := failpoint.NewRegistry()
 		fp := failpoint.New(testFault)
 		fp.Return(errTest)
@@ -104,10 +105,11 @@ func (s *eventsSuite) TestMetricEvents() {
 				Faults:                []failpoint.Fault{{Delay: failpoint.Delay{Min: time.Second, Max: time.Second}}},
 			}},
 		}))
-		stop := ObserveEvents(registry, testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError), handler)
+		stop := ObserveEvents(registry, testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError), bindings)
 
 		s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
 		s.NoError(testDelayKey.Fail(s.Context(), registry))
+		s.ElementsMatch([]string{metrics.FailpointActivations.Name(), metrics.FailpointFires.Name()}, bindings.names)
 
 		snapshot := capture.Snapshot()
 		fires := snapshot[metrics.FailpointFires.Name()]
@@ -125,7 +127,17 @@ func (s *eventsSuite) TestMetricEvents() {
 	})
 }
 
-func (s *eventsSuite) TestModule() {
+type counterBindings struct {
+	metrics.Handler
+	names []string
+}
+
+func (b *counterBindings) Counter(name string) metrics.CounterIface {
+	b.names = append(b.names, name)
+	return b.Handler.Counter(name)
+}
+
+func (s *eventsSuite) TestModuleWithoutMetrics() {
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 	logs := logger.StartCapture()
 	registry := failpoint.NewRegistry()
@@ -139,10 +151,7 @@ func (s *eventsSuite) TestModule() {
 	// The fire during the construction of the graph is observed.
 	app := fxtest.New(s.T(),
 		fx.Supply(registry),
-		fx.Provide(
-			func() log.Logger { return logger },
-			func() metrics.Handler { return metrics.NoopMetricsHandler },
-		),
+		fx.Provide(func() log.Logger { return logger }),
 		Module,
 		fx.Invoke(func(r *failpoint.Registry) {
 			s.ErrorIs(testFault.Fail(s.Context(), r), errTest)

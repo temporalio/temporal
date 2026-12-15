@@ -3,26 +3,47 @@
 package failpointservice
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/failpointservice/v1"
+	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-type handler struct {
+// Controller serves remote failpoint control on the process's gRPC listeners.
+type Controller struct {
 	failpointservice.UnimplementedFailpointServiceServer
 
 	registrations registrations
+	rules         *failpointrules.Controller
 }
 
-func newHandler(registry *failpoint.Registry) *handler {
-	return &handler{registrations: registrations{registry: registry, owned: make(map[string][]registration)}}
+func newController(registry *failpoint.Registry, rules *failpointrules.Controller) *Controller {
+	if registry == nil {
+		return nil
+	}
+	if rules == nil {
+		rules = failpointrules.NewController(registry)
+	}
+	return &Controller{
+		registrations: registrations{registry: registry, owned: make(map[string][]registration)},
+		rules:         rules,
+	}
 }
 
-func (h *handler) InjectReturn(_ context.Context, request *failpointservice.InjectReturnRequest) (*failpointservice.InjectReturnResponse, error) {
+func (h *Controller) close() {
+	h.rules.CloseRemote()
+	h.registrations.disableAll(true)
+}
+
+func (h *Controller) InjectReturn(_ context.Context, request *failpointservice.InjectReturnRequest) (*failpointservice.InjectReturnResponse, error) {
 	target, recurrence, err := parseInjection(request.GetTarget(), request.GetRecurrence(), failpoint.KeyKindFault)
 	if err != nil {
 		return nil, err
@@ -33,24 +54,28 @@ func (h *handler) InjectReturn(_ context.Context, request *failpointservice.Inje
 	}
 
 	handle := failpoint.New(target.key.Fault)
-	handle.Return(injected, recurrence)
-	h.registrations.set(target, handle, nil)
+	handle.Return(injected, h.registrations.options(target, handle, recurrence)...)
+	if err := h.registrations.set(target, handle, nil); err != nil {
+		return nil, err
+	}
 	return &failpointservice.InjectReturnResponse{}, nil
 }
 
-func (h *handler) InjectBlock(_ context.Context, request *failpointservice.InjectBlockRequest) (*failpointservice.InjectBlockResponse, error) {
+func (h *Controller) InjectBlock(_ context.Context, request *failpointservice.InjectBlockRequest) (*failpointservice.InjectBlockResponse, error) {
 	target, recurrence, err := parseInjection(request.GetTarget(), request.GetRecurrence(), failpoint.KeyKindFault)
 	if err != nil {
 		return nil, err
 	}
 
 	handle := failpoint.New(target.key.Fault)
-	wait := handle.Block(recurrence)
-	h.registrations.set(target, handle, wait)
+	wait := handle.Block(h.registrations.options(target, handle, recurrence)...)
+	if err := h.registrations.set(target, handle, wait); err != nil {
+		return nil, err
+	}
 	return &failpointservice.InjectBlockResponse{}, nil
 }
 
-func (h *handler) AwaitBlock(ctx context.Context, request *failpointservice.AwaitBlockRequest) (*failpointservice.AwaitBlockResponse, error) {
+func (h *Controller) AwaitBlock(ctx context.Context, request *failpointservice.AwaitBlockRequest) (*failpointservice.AwaitBlockResponse, error) {
 	target, err := parseTarget(request.GetTarget(), failpoint.KeyKindFault)
 	if err != nil {
 		return nil, err
@@ -65,19 +90,21 @@ func (h *handler) AwaitBlock(ctx context.Context, request *failpointservice.Awai
 	return &failpointservice.AwaitBlockResponse{}, nil
 }
 
-func (h *handler) InjectPanic(_ context.Context, request *failpointservice.InjectPanicRequest) (*failpointservice.InjectPanicResponse, error) {
+func (h *Controller) InjectPanic(_ context.Context, request *failpointservice.InjectPanicRequest) (*failpointservice.InjectPanicResponse, error) {
 	target, recurrence, err := parseInjection(request.GetTarget(), request.GetRecurrence(), failpoint.KeyKindFault)
 	if err != nil {
 		return nil, err
 	}
 
 	handle := failpoint.New(target.key.Fault)
-	handle.Panic(errors.New(request.GetMessage()), recurrence)
-	h.registrations.set(target, handle, nil)
+	handle.Panic(errors.New(request.GetMessage()), h.registrations.options(target, handle, recurrence)...)
+	if err := h.registrations.set(target, handle, nil); err != nil {
+		return nil, err
+	}
 	return &failpointservice.InjectPanicResponse{}, nil
 }
 
-func (h *handler) InjectPause(_ context.Context, request *failpointservice.InjectPauseRequest) (*failpointservice.InjectPauseResponse, error) {
+func (h *Controller) InjectPause(_ context.Context, request *failpointservice.InjectPauseRequest) (*failpointservice.InjectPauseResponse, error) {
 	target, recurrence, err := parseInjection(request.GetTarget(), request.GetRecurrence(), failpoint.KeyKindFault)
 	if err != nil {
 		return nil, err
@@ -88,51 +115,76 @@ func (h *handler) InjectPause(_ context.Context, request *failpointservice.Injec
 	}
 
 	handle := failpoint.New(target.key.Fault)
-	handle.Pause(duration, recurrence)
-	h.registrations.set(target, handle, nil)
+	handle.Pause(duration, h.registrations.options(target, handle, recurrence)...)
+	if err := h.registrations.set(target, handle, nil); err != nil {
+		return nil, err
+	}
 	return &failpointservice.InjectPauseResponse{}, nil
 }
 
-func (h *handler) EnableSwitch(_ context.Context, request *failpointservice.EnableSwitchRequest) (*failpointservice.EnableSwitchResponse, error) {
+func (h *Controller) EnableSwitch(_ context.Context, request *failpointservice.EnableSwitchRequest) (*failpointservice.EnableSwitchResponse, error) {
 	target, recurrence, err := parseInjection(request.GetTarget(), request.GetRecurrence(), failpoint.KeyKindSwitch)
 	if err != nil {
 		return nil, err
 	}
 
-	h.registrations.set(target, failpoint.New(target.key.Switch).On(recurrence), nil)
+	handle := failpoint.New(target.key.Switch)
+	handle.On(h.registrations.options(target, handle, recurrence)...)
+	if err := h.registrations.set(target, handle, nil); err != nil {
+		return nil, err
+	}
 	return &failpointservice.EnableSwitchResponse{}, nil
 }
 
-func (h *handler) DisableFailpoint(_ context.Context, request *failpointservice.DisableFailpointRequest) (*failpointservice.DisableFailpointResponse, error) {
+func (h *Controller) DisableFailpoint(_ context.Context, request *failpointservice.DisableFailpointRequest) (*failpointservice.DisableFailpointResponse, error) {
 	target, err := parseTarget(request.GetTarget(), 0)
 	if err != nil {
 		return nil, err
 	}
-	h.registrations.disable(target)
+	h.registrations.disable(target, nil)
 	return &failpointservice.DisableFailpointResponse{}, nil
 }
 
-func (h *handler) DisableAllFailpoints(context.Context, *failpointservice.DisableAllFailpointsRequest) (*failpointservice.DisableAllFailpointsResponse, error) {
-	h.registrations.disableAll()
+func (h *Controller) DisableAllFailpoints(context.Context, *failpointservice.DisableAllFailpointsRequest) (*failpointservice.DisableAllFailpointsResponse, error) {
+	h.registrations.disableAll(false)
 	return &failpointservice.DisableAllFailpointsResponse{}, nil
 }
 
-func (h *handler) ListFailpoints(context.Context, *failpointservice.ListFailpointsRequest) (*failpointservice.ListFailpointsResponse, error) {
-	keys := h.registrations.registry.KeyRegistrations()
-	response := &failpointservice.ListFailpointsResponse{Failpoints: make([]*failpointservice.FailpointInfo, 0, len(keys))}
-	for _, key := range keys {
+func (h *Controller) ListFailpoints(_ context.Context, request *failpointservice.ListFailpointsRequest) (*failpointservice.ListFailpointsResponse, error) {
+	size := cmp.Or(request.GetPageSize(), 50)
+	if size < 0 {
+		return nil, status.Error(codes.InvalidArgument, "page_size must be nonnegative")
+	}
+
+	keys := failpoint.Keys()
+	start := 0
+	if token := request.GetPageToken(); token != "" {
+		index, ok := slices.BinarySearchFunc(keys, token, func(key failpoint.KeyInfo, name string) int {
+			return strings.Compare(key.Name, name)
+		})
+		if !ok {
+			return nil, status.Error(codes.InvalidArgument, "invalid page_token")
+		}
+		start = index + 1
+	}
+	end := min(start+int(min(size, 100)), len(keys))
+	response := &failpointservice.ListFailpointsResponse{Failpoints: make([]*failpointservice.FailpointInfo, 0, end-start)}
+	for _, key := range h.registrations.registry.RegistrationsForKeys(keys[start:end]) {
 		response.Failpoints = append(response.Failpoints, describeKey(key))
+	}
+	if end < len(keys) {
+		response.NextPageToken = keys[end-1].Name
 	}
 	return response, nil
 }
 
-func (h *handler) ApplyRules(_ context.Context, request *failpointservice.ApplyRulesRequest) (*failpointservice.ApplyRulesResponse, error) {
+func (h *Controller) ApplyRules(_ context.Context, request *failpointservice.ApplyRulesRequest) (*failpointservice.ApplyRulesResponse, error) {
 	set, err := parseRules(request.GetRulesJson())
 	if err != nil {
 		return nil, err
 	}
-	if err := h.registrations.registry.SetRules(set); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	if err := h.rules.ApplyRemote(set); err != nil {
+		return nil, serviceerror.ToStatus(err).Err()
 	}
 	return &failpointservice.ApplyRulesResponse{}, nil
 }

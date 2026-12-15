@@ -31,7 +31,7 @@ func TestRegistrationWithoutRegistry(t *testing.T) {
 	for _, service := range controlServiceNames {
 		t.Run(string(service), func(t *testing.T) {
 			t.Parallel()
-			server := newRegistrationTestServer(t, service, nil, authorization.NewDefaultAuthorizer())
+			server := newRegistrationTestServer(t, service, nil, nil, authorization.NewDefaultAuthorizer())
 			require.NotContains(t, server.GetServiceInfo(), failpointservice.FailpointService_ServiceDesc.ServiceName)
 		})
 	}
@@ -41,6 +41,7 @@ func newRegistrationTestServer(
 	t *testing.T,
 	service primitives.ServiceName,
 	registry *failpoint.Registry,
+	controller *Controller,
 	authorizer authorization.Authorizer,
 	interceptors ...grpc.UnaryServerInterceptor,
 ) *grpc.Server {
@@ -75,6 +76,7 @@ func newRegistrationTestServer(
 		),
 		fx.Provide(
 			func() *failpoint.Registry { return registry },
+			func() *Controller { return controller },
 			func() authorization.Authorizer { return authorizer },
 			func() log.Logger { return logger },
 			func() metrics.Handler { return metrics.NoopMetricsHandler },

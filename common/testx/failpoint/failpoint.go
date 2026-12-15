@@ -14,10 +14,14 @@ import (
 type Failpoint[T any] struct {
 	key registryKey
 
-	// mu guards config and its revision.
-	mu       sync.Mutex
-	config   actionConfig[T]
-	revision uint64
+	// mu guards the action configuration, its revision, and the remaining fires.
+	mu        sync.Mutex
+	config    actionConfig[T]
+	revision  uint64
+	remaining int
+
+	// spent is written under mu and read without it during registration selection.
+	spent atomic.Bool
 
 	// totalFires counts every fire of the failpoint, so tests can check that it was reached.
 	totalFires atomic.Int64
@@ -32,7 +36,7 @@ type Handle interface {
 
 type entry interface {
 	registryKey() registryKey
-	state() (Action, bool)
+	state() RegistrationState
 	Disable()
 	isSpent() bool
 	// Returning the recorder keeps execution scopes off the heap.
@@ -55,9 +59,7 @@ func (f *Failpoint[T]) misses() *missRecorder {
 }
 
 func (f *Failpoint[T]) isSpent() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.config.spent
+	return f.spent.Load()
 }
 
 // New creates a disabled failpoint for key. Register it with Registry.Set.
@@ -69,9 +71,12 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 	for _, opt := range opts {
 		opt.apply(&config.actionOptions)
 	}
-	if config.remaining < 0 {
-		config.action = ActionNone
-		config.spent = true
+	retired := config.recurrence < 0
+	if retired {
+		if config.released != nil {
+			close(config.released)
+		}
+		config = actionConfig[T]{}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -80,6 +85,8 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 		close(f.config.released)
 	}
 	f.config = config
+	f.remaining = int(config.recurrence)
+	f.spent.Store(retired)
 	f.revision++
 }
 
@@ -143,34 +150,37 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
 // another registration.
 func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
-	config := f.begin(arg)
+	config, applies := f.begin(arg)
 	if config.action == ActionNone {
-		return value, !config.spent && !config.rejected, nil
-	}
-	applies = true
-
-	list := handlers.snapshot()
-	fire := Fire{
-		KeyName: f.key.name,
-		Action:  config.action,
-		Delay:   max(config.duration, 0),
-	}
-	report := func() { list.sendFire(ctx, fire) }
-
-	if config.action == ActionCall {
-		// Report after the callback, which gives the error, and also if it panics.
-		defer report()
-		value = config.callback(ctx, arg)
-		fire.Err = errorOf(value)
 		return value, applies, nil
 	}
-	// Report before a hold, so that a handler sees the fire while the execution waits.
-	fire.Err = errorOf(config.value)
-	report()
+	if config.onLastFire != nil {
+		defer config.onLastFire()
+	}
+	if list := handlers.snapshot(); list != nil {
+		fire := Fire{
+			KeyName: f.key.name,
+			Action:  config.action,
+			Delay:   max(config.duration, 0),
+		}
+		if config.action == ActionCall {
+			// Report after the callback, which gives the error, and also if it panics.
+			defer func() {
+				fire.Err = errorOf(value)
+				list.sendFire(ctx, fire)
+			}()
+		} else {
+			// Report before a hold, so that a handler sees the fire while the execution waits.
+			fire.Err = errorOf(config.value)
+			list.sendFire(ctx, fire)
+		}
+	}
 
 	switch config.action {
 	case ActionReturn:
 		return config.value, applies, nil
+	case ActionCall:
+		return config.callback(ctx, arg), applies, nil
 	case ActionBlock, ActionPause:
 		_, err = config.holdUntilReleased(ctx)
 		return value, applies, err
@@ -182,12 +192,12 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	}
 }
 
-func (f *Failpoint[T]) begin(arg any) actionConfig[T] {
+func (f *Failpoint[T]) begin(arg any) (actionConfig[T], bool) {
 	for {
 		options, revision := f.predicates()
 		matches := options.matches(arg)
-		if config, done := f.claim(revision, len(options.predicates) != 0, matches); done {
-			return config
+		if config, applies, done := f.claim(revision, len(options.predicates) != 0, matches); done {
+			return config, applies
 		}
 	}
 }
@@ -204,36 +214,38 @@ func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
 
 // claim returns the configuration for an execution and claims one of its fires. It reports false if the
 // configuration changed while the predicates ran, so that the caller evaluates them again.
-func (f *Failpoint[T]) claim(revision uint64, hasPredicates, matches bool) (actionConfig[T], bool) {
+func (f *Failpoint[T]) claim(revision uint64, hasPredicates, matches bool) (config actionConfig[T], applies, done bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if hasPredicates {
 		if revision != f.revision {
-			return actionConfig[T]{}, false
+			return config, false, false
 		}
 		if !matches {
-			return actionConfig[T]{rejected: true}, true
+			return config, false, true
 		}
 	}
-	config := f.config
+	config = f.config
 	if config.action == ActionNone {
-		return config, true
+		applies = !f.spent.Load()
+		return config, applies, true
 	}
 	f.totalFires.Add(1)
 	if config.action == ActionBlock && !config.hasArrived() {
 		close(config.arrived)
 	}
-	if f.config.remaining > 0 {
-		f.config.remaining--
-		if f.config.remaining == 0 {
+	if f.remaining != 1 {
+		config.onLastFire = nil
+	}
+	if f.remaining > 0 {
+		f.remaining--
+		if f.remaining == 0 {
 			// Preserve the release channel so Disable or reconfiguration can still end an in-flight hold.
-			f.config = actionConfig[T]{
-				spent:    true,
-				released: config.released,
-			}
+			f.config = actionConfig[T]{released: config.released}
+			f.spent.Store(true)
 		}
 	}
-	return config, true
+	return config, true, true
 
 }
 
@@ -243,10 +255,15 @@ func errorOf(v any) error {
 	return err
 }
 
-func (f *Failpoint[T]) state() (Action, bool) {
+func (f *Failpoint[T]) state() RegistrationState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.config.action, f.config.remaining == Once
+	return RegistrationState{
+		Action:         f.config.action,
+		Once:           f.config.recurrence == Once,
+		RemainingFires: f.remaining,
+		Spent:          f.spent.Load(),
+	}
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.

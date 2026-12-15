@@ -93,6 +93,21 @@ func (k FaultKey) newHandle() *FaultFailpoint {
 	return &FaultFailpoint{key: k.registryKey()}
 }
 
+// HasCandidates reports whether any registration or rule addresses this key, before checking scope.
+func (k FaultKey) HasCandidates(registry *Registry) bool {
+	if registry == nil {
+		return false
+	}
+	key := k.registryKey()
+	snapshot := registry.snapshot()
+	for _, registration := range snapshot.registrations[key] {
+		if !registration.entry.isSpent() {
+			return true
+		}
+	}
+	return snapshot.rules != nil && len(snapshot.rules.candidates(key)) > 0
+}
+
 // Fail returns the configured error, or nil if no error is injected. When no registered failpoint
 // applies, the first matching rule decides whether to hold the call and what error to return.
 // A rule delay released by a rules update returns nil.

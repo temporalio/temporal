@@ -60,7 +60,7 @@ func Times(n int) Recurrence {
 }
 
 func (r Recurrence) apply(o *actionOptions) {
-	o.remaining = r
+	o.recurrence = r
 }
 
 type whenOption func(any) bool
@@ -79,9 +79,22 @@ func (w whenOption) apply(o *actionOptions) {
 	o.predicates = append(o.predicates, w)
 }
 
+type onLastFireOption func()
+
+// OnLastFire calls fn after the final execution of a finite action finishes, including after a
+// hold or during panic unwinding. The callback runs on the execution goroutine without the lock.
+func OnLastFire(fn func()) Option {
+	return onLastFireOption(fn)
+}
+
+func (fn onLastFireOption) apply(o *actionOptions) {
+	o.onLastFire = fn
+}
+
 type actionOptions struct {
-	remaining  Recurrence
+	recurrence Recurrence
 	predicates []whenOption
+	onLastFire onLastFireOption
 }
 
 func (o actionOptions) matches(arg any) bool {
@@ -96,10 +109,7 @@ func (o actionOptions) matches(arg any) bool {
 type actionConfig[T any] struct {
 	actionOptions
 
-	action Action
-	spent  bool
-	// rejected marks the result for an execution that a When predicate rejected.
-	rejected   bool
+	action     Action
 	value      T
 	panicValue any
 	callback   func(context.Context, any) T

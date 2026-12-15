@@ -52,9 +52,9 @@ type FailpointServiceClient interface {
 	DisableFailpoint(ctx context.Context, in *DisableFailpointRequest, opts ...grpc.CallOption) (*DisableFailpointResponse, error)
 	// Removes all remote registrations from this process.
 	DisableAllFailpoints(ctx context.Context, in *DisableAllFailpointsRequest, opts ...grpc.CallOption) (*DisableAllFailpointsResponse, error)
-	// Lists declared keys and their matching registry entries.
+	// Lists a page of declared keys and their matching registry entries.
 	ListFailpoints(ctx context.Context, in *ListFailpointsRequest, opts ...grpc.CallOption) (*ListFailpointsResponse, error)
-	// Replaces the entire rule set in this process.
+	// Replaces this process's rule set when dynamic config has no rules.
 	ApplyRules(ctx context.Context, in *ApplyRulesRequest, opts ...grpc.CallOption) (*ApplyRulesResponse, error)
 }
 
@@ -176,9 +176,9 @@ type FailpointServiceServer interface {
 	DisableFailpoint(context.Context, *DisableFailpointRequest) (*DisableFailpointResponse, error)
 	// Removes all remote registrations from this process.
 	DisableAllFailpoints(context.Context, *DisableAllFailpointsRequest) (*DisableAllFailpointsResponse, error)
-	// Lists declared keys and their matching registry entries.
+	// Lists a page of declared keys and their matching registry entries.
 	ListFailpoints(context.Context, *ListFailpointsRequest) (*ListFailpointsResponse, error)
-	// Replaces the entire rule set in this process.
+	// Replaces this process's rule set when dynamic config has no rules.
 	ApplyRules(context.Context, *ApplyRulesRequest) (*ApplyRulesResponse, error)
 	mustEmbedUnimplementedFailpointServiceServer()
 }

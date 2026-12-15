@@ -18,6 +18,8 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+const maxScopeBytes = 1024
+
 type target struct {
 	key     failpoint.KeyInfo
 	matcher failpoint.Matcher
@@ -40,7 +42,15 @@ func parseTarget(request *failpointservice.Target, kind failpoint.KeyKind) (targ
 	if kind != 0 && key.Kind != kind {
 		return target{}, status.Errorf(codes.InvalidArgument, "operation requires a %s key; %q is a %s key", kind, name, key.Kind)
 	}
-	matcher, err := failpoint.MatchScope(request.GetScope(), failpointscope.RuleDimensions)
+	scope := request.GetScope()
+	size := 0
+	for dimension, value := range scope {
+		size += len(dimension) + len(value)
+		if size > maxScopeBytes {
+			return target{}, status.Errorf(codes.InvalidArgument, "scope exceeds %d bytes", maxScopeBytes)
+		}
+	}
+	matcher, err := failpoint.MatchScope(scope, failpointscope.RuleDimensions)
 	if err != nil {
 		return target{}, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -93,7 +103,11 @@ func parseRules(data string) (failpoint.RuleSet, error) {
 	if data == "" {
 		return failpoint.RuleSet{}, nil
 	}
-	spec, err := failpoint.DecodeRules(jsontext.Value(data))
+	value := jsontext.Value(data)
+	if value.Kind() != '{' {
+		return failpoint.RuleSet{}, status.Error(codes.InvalidArgument, "failpoint rules must be a JSON object")
+	}
+	spec, err := failpoint.DecodeRules(value)
 	if err != nil {
 		return failpoint.RuleSet{}, status.Error(codes.InvalidArgument, err.Error())
 	}

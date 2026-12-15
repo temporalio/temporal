@@ -17,7 +17,7 @@ func TestRegistrationWithoutTestDep(t *testing.T) {
 	for _, service := range controlServiceNames {
 		t.Run(string(service), func(t *testing.T) {
 			t.Parallel()
-			server := newRegistrationTestServer(t, service, failpoint.NewRegistry(), authorization.NewDefaultAuthorizer())
+			server := newRegistrationTestServer(t, service, failpoint.NewRegistry(), nil, authorization.NewDefaultAuthorizer())
 			require.NotContains(t, server.GetServiceInfo(), failpointservice.FailpointService_ServiceDesc.ServiceName)
 		})
 	}
