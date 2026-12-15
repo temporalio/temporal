@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -27,26 +28,14 @@ func checkSuiteChannels(pass *analysis.Pass) {
 		if !suiteTestFile(pass, file) {
 			continue
 		}
-		sourceFile := pass.Fset.File(file.FileStart)
-		var source []byte
+		reporter := suiteChannelReporter{
+			pass:       pass,
+			file:       file,
+			sourceFile: pass.Fset.File(file.FileStart),
+		}
 		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
-			var channel, value ast.Expr
-			var arrow token.Pos
-			var method, message string
-			switch node := node.(type) {
-			case *ast.UnaryExpr:
-				if node.Op != token.ARROW || exemptReceive(pass, node) {
-					return true
-				}
-				channel, arrow, method = node.X, node.OpPos, "Rcv"
-				message = "use s.Rcv(ch) instead of a bare channel receive"
-			case *ast.SendStmt:
-				channel, value, arrow, method = node.Chan, node.Value, node.Arrow, "Snd"
-				message = "use s.Snd(ch, v) instead of a bare channel send"
-			default:
-				return true
-			}
-			if selectCommunication(node, stack) {
+			operation, ok := classifySuiteChannelOperation(pass, node)
+			if !ok || selectCommunication(node, stack) {
 				return true
 			}
 			binding, owned := suiteChannelScope(pass, stack)
@@ -54,33 +43,90 @@ func checkSuiteChannels(pass *analysis.Pass) {
 				return true
 			}
 
-			diagnostic := analysis.Diagnostic{Pos: node.Pos(), End: node.End(), Message: message}
-			scope := channelFixScope(pass, file, binding, node.Pos())
-			fixable := pass.ReadFile != nil && scope != nil &&
-				suiteChannelCallCompiles(pass, scope, node.Pos(), method, channel, value)
-			if fixable && source == nil {
-				// Diagnostics remain available if the driver cannot provide source.
-				source, _ = pass.ReadFile(sourceFile.Name())
-			}
-			if fixable && len(source) == sourceFile.Size() {
-				start, end := sourceFile.Offset(node.Pos()), sourceFile.Offset(node.End())
-				operator := sourceFile.Offset(arrow)
-				right := strings.TrimLeftFunc(string(source[operator+2:end]), unicode.IsSpace)
-				replacement := "s.Rcv(" + right + ")"
-				if value != nil {
-					left := strings.TrimRightFunc(string(source[start:operator]), unicode.IsSpace)
-					replacement = "s.Snd(" + left + ", " + right + ")"
-				}
-				diagnostic.SuggestedFixes = []analysis.SuggestedFix{{
-					Message: "Use s." + method,
-					TextEdits: []analysis.TextEdit{{
-						Pos: node.Pos(), End: node.End(), NewText: []byte(replacement),
-					}},
-				}}
-			}
-			pass.Report(diagnostic)
+			reporter.report(operation, binding)
 			return true
 		})
+	}
+}
+
+// suiteChannelOperation describes a bare channel operation and its suite method replacement.
+type suiteChannelOperation struct {
+	node    ast.Node
+	channel ast.Expr
+	value   ast.Expr
+	arrow   token.Pos
+	method  string
+	message string
+}
+
+// classifySuiteChannelOperation identifies sends and non-exempt receives.
+func classifySuiteChannelOperation(pass *analysis.Pass, node ast.Node) (suiteChannelOperation, bool) {
+	switch node := node.(type) {
+	case *ast.UnaryExpr:
+		if node.Op != token.ARROW || exemptReceive(pass, node) {
+			return suiteChannelOperation{}, false
+		}
+		return suiteChannelOperation{
+			node:    node,
+			channel: node.X,
+			arrow:   node.OpPos,
+			method:  "Rcv",
+			message: "use s.Rcv(ch) instead of a bare channel receive",
+		}, true
+	case *ast.SendStmt:
+		return suiteChannelOperation{
+			node:    node,
+			channel: node.Chan,
+			value:   node.Value,
+			arrow:   node.Arrow,
+			method:  "Snd",
+			message: "use s.Snd(ch, v) instead of a bare channel send",
+		}, true
+	default:
+		return suiteChannelOperation{}, false
+	}
+}
+
+// suiteChannelReporter reports operations in one file and loads its source on demand.
+type suiteChannelReporter struct {
+	pass       *analysis.Pass
+	file       *ast.File
+	sourceFile *token.File
+	source     []byte
+}
+
+// report emits the diagnostic and attaches a suggested fix when the suite call compiles and source is available.
+func (r *suiteChannelReporter) report(operation suiteChannelOperation, binding types.Object) {
+	node := operation.node
+	diagnostic := analysis.Diagnostic{Pos: node.Pos(), End: node.End(), Message: operation.message}
+	scope := channelFixScope(r.pass, r.file, binding, node.Pos())
+	fixable := r.pass.ReadFile != nil && scope != nil &&
+		suiteChannelCallCompiles(r.pass, scope, node.Pos(), operation.method, operation.channel, operation.value)
+	if fixable && r.source == nil {
+		// Diagnostics remain available if the driver cannot provide source.
+		r.source, _ = r.pass.ReadFile(r.sourceFile.Name())
+	}
+	if fixable && len(r.source) == r.sourceFile.Size() {
+		diagnostic.SuggestedFixes = []analysis.SuggestedFix{operation.suggestedFix(r.sourceFile, r.source)}
+	}
+	r.pass.Report(diagnostic)
+}
+
+// suggestedFix builds the replacement from the original operand text around the arrow.
+func (op suiteChannelOperation) suggestedFix(file *token.File, source []byte) analysis.SuggestedFix {
+	start, end := file.Offset(op.node.Pos()), file.Offset(op.node.End())
+	operator := file.Offset(op.arrow)
+	right := strings.TrimLeftFunc(string(source[operator+2:end]), unicode.IsSpace)
+	replacement := "s.Rcv(" + right + ")"
+	if op.value != nil {
+		left := strings.TrimRightFunc(string(source[start:operator]), unicode.IsSpace)
+		replacement = "s.Snd(" + left + ", " + right + ")"
+	}
+	return analysis.SuggestedFix{
+		Message: "Use s." + op.method,
+		TextEdits: []analysis.TextEdit{{
+			Pos: op.node.Pos(), End: op.node.End(), NewText: []byte(replacement),
+		}},
 	}
 }
 
@@ -127,8 +173,8 @@ func exemptReceive(pass *analysis.Pass, receive *ast.UnaryExpr) bool {
 // selectCommunication reports whether the operation is the direct send or receive
 // of a select case. Operations in its channel, value, or body can still block.
 func selectCommunication(operation ast.Node, stack []ast.Node) bool {
-	for i := len(stack) - 1; i >= 0; i-- {
-		switch parent := stack[i].(type) {
+	for _, s := range slices.Backward(stack) {
+		switch parent := s.(type) {
 		case *ast.ParenExpr, *ast.AssignStmt, *ast.ExprStmt:
 			operation = parent
 		case *ast.CommClause:
@@ -143,54 +189,72 @@ func selectCommunication(operation ast.Node, stack []ast.Node) bool {
 // suiteChannelScope walks outward across each function boundary to check ownership.
 // It also returns the binding for a fix, if the active suite is named s.
 func suiteChannelScope(pass *analysis.Pass, stack []ast.Node) (types.Object, bool) {
-	var binding types.Object
-	var hasCallbackSuite bool
-	for i := len(stack) - 1; i >= 0; i-- {
-		switch fn := stack[i].(type) {
+	var binding suiteChannelBinding
+	for i, s := range slices.Backward(stack) {
+		switch fn := s.(type) {
 		case *ast.FuncLit:
-			parent := i - 1
-			for {
-				if _, paren := stack[parent].(*ast.ParenExpr); !paren {
-					break
-				}
-				parent--
-			}
-			call, ok := stack[parent].(*ast.CallExpr)
-			if !ok {
+			if !binding.acceptLiteral(pass, fn, stack[:i]) {
 				return nil, false
-			}
-			// A plain go statement runs the literal's body in a goroutine and evaluates its
-			// arguments in the calling goroutine.
-			if parent > 0 {
-				if _, async := stack[parent-1].(*ast.GoStmt); async {
-					return nil, false
-				}
-			}
-			usesOwnSuite, owned := suiteChannelCallback(pass, call, fn)
-			if !owned {
-				return nil, false
-			}
-			if !hasCallbackSuite && (usesOwnSuite || binding == nil) {
-				binding = suiteBinding(pass, fn.Type.Params)
-				hasCallbackSuite = usesOwnSuite
 			}
 		case *ast.FuncDecl:
-			if !hasCallbackSuite && binding == nil {
-				binding = suiteBinding(pass, fn.Recv)
-				if binding == nil {
-					binding = suiteBinding(pass, fn.Type.Params)
-				}
-			}
-			if fn.Recv != nil && suiteExpression(pass, fn.Recv.List[0].Type) {
-				return binding, true
-			}
-			for _, param := range fn.Type.Params.List {
-				if suiteExpression(pass, param.Type) {
-					return binding, true
-				}
-			}
-			return nil, false
+			return binding.resolveDecl(pass, fn)
 		default:
+		}
+	}
+	return nil, false
+}
+
+// suiteChannelBinding tracks the binding named s and whether a callback supplies its own suite.
+type suiteChannelBinding struct {
+	object           types.Object
+	hasCallbackSuite bool
+}
+
+// acceptLiteral checks ownership of a function literal and updates the binding from its parameters.
+func (b *suiteChannelBinding) acceptLiteral(pass *analysis.Pass, fn *ast.FuncLit, stack []ast.Node) bool {
+	parent := len(stack) - 1
+	for {
+		if _, paren := stack[parent].(*ast.ParenExpr); !paren {
+			break
+		}
+		parent--
+	}
+	call, ok := stack[parent].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	// A plain go statement runs the literal's body in a goroutine and evaluates its
+	// arguments in the calling goroutine.
+	if parent > 0 {
+		if _, async := stack[parent-1].(*ast.GoStmt); async {
+			return false
+		}
+	}
+	usesOwnSuite, owned := suiteChannelCallback(pass, call, fn)
+	if !owned {
+		return false
+	}
+	if !b.hasCallbackSuite && (usesOwnSuite || b.object == nil) {
+		b.object = suiteBinding(pass, fn.Type.Params)
+		b.hasCallbackSuite = usesOwnSuite
+	}
+	return true
+}
+
+// resolveDecl checks whether the declaration owns a suite and fills in a missing binding when possible.
+func (b suiteChannelBinding) resolveDecl(pass *analysis.Pass, fn *ast.FuncDecl) (types.Object, bool) {
+	if !b.hasCallbackSuite && b.object == nil {
+		b.object = suiteBinding(pass, fn.Recv)
+		if b.object == nil {
+			b.object = suiteBinding(pass, fn.Type.Params)
+		}
+	}
+	if fn.Recv != nil && suiteExpression(pass, fn.Recv.List[0].Type) {
+		return b.object, true
+	}
+	for _, param := range fn.Type.Params.List {
+		if suiteExpression(pass, param.Type) {
+			return b.object, true
 		}
 	}
 	return nil, false
