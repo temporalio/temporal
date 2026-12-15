@@ -744,6 +744,11 @@ func ESResponseError(msg string) ZapTag {
 	return NewStringTag("es-response-error", msg)
 }
 
+// ESRootCause returns tag for the first root cause of an Elasticsearch error response
+func ESRootCause(rootCause string) ZapTag {
+	return NewStringTag("es-root-cause", rootCause)
+}
+
 // ESKey returns tag for ESKey
 func ESKey(ESKey string) ZapTag {
 	return NewStringTag("es-mapping-key", ESKey)
