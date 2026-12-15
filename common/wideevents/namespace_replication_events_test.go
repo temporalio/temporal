@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -23,12 +24,43 @@ func TestNamespaceReplicationLifecycleEventName(t *testing.T) {
 	require.Equal(t, NamespaceLifecycleEventName, NamespaceReplicationLifecyclePayload{}.EventName())
 }
 
+func TestNamespaceReplicationMissingPayloadEvent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		retain bool
+	}{
+		{name: "default drops missing payload"},
+		{name: "opt in retains metadata", retain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := &captureLogger{}
+			EmitNamespaceReplicationLifecycle(logger, NamespaceReplicationLifecycleInput{
+				Phase: NamespaceReplicationCompared, Outcome: NamespaceReplicationOutcomeError,
+				EventData:                    NamespaceReplicationTaskEventData{NamespaceID: "namespace-id", TaskKind: "namespace"},
+				EmitOnTaskSerializationError: tc.retain,
+			})
+			if !tc.retain {
+				require.Empty(t, logger.records)
+				return
+			}
+			require.Len(t, logger.records, 1)
+			details := namespaceReplicationRecordDetails(t, logger.records[0])
+			require.Equal(t, "unavailable", details["task_payload_status"])
+			require.NotContains(t, details, "task")
+			require.NotContains(t, details, "task_fingerprint")
+		})
+	}
+}
+
 func TestNamespaceReplicationTaskContext(t *testing.T) {
 	task := namespaceReplicationTaskForTest()
+	sourceTaskID := int64(17)
 	want := NamespaceReplicationTaskContext{
 		SourceCluster: "cluster-a",
 		TargetCluster: "cluster-b",
-		SourceTaskID:  17,
+		SourceTaskID:  &sourceTaskID,
 		AttemptCount:  2,
 		EventData:     namespaceReplicationEventDataForTest(t, task),
 	}
@@ -116,6 +148,42 @@ func TestNamespaceReplicationTaskFingerprintLinksPhases(t *testing.T) {
 	require.NotEqual(t, first, namespaceReplicationRecordDetails(t, logger.records[2])["task_fingerprint"])
 }
 
+func TestEmitNamespaceReplicationLifecyclePreservesEventWhenTaskSerializationFails(t *testing.T) {
+	logger := &captureLogger{}
+	task := namespaceReplicationTaskForTest()
+	task.Info.Name = string([]byte{0xff})
+
+	EmitNamespaceReplicationLifecycle(logger, NamespaceReplicationLifecycleInput{
+		Phase:                        NamespaceReplicationCompared,
+		Outcome:                      NamespaceReplicationOutcomeError,
+		EventData:                    namespaceReplicationEventDataForTest(t, task),
+		Error:                        errors.New("fingerprint namespace mutation"),
+		EmitOnTaskSerializationError: true,
+	})
+
+	require.Len(t, logger.records, 1)
+	details := namespaceReplicationRecordDetails(t, logger.records[0])
+	require.Equal(t, "incomplete", details["task_payload_status"])
+	require.NotEmpty(t, details["task_json_error"])
+	require.NotEmpty(t, details["task_fingerprint_error"])
+	require.Equal(t, "fingerprint namespace mutation", details["error"])
+	require.NotContains(t, details, "task")
+	require.NotContains(t, details, "task_fingerprint")
+}
+
+func TestEmitNamespaceReplicationLifecycleDropsSerializationFailureByDefault(t *testing.T) {
+	logger := &captureLogger{}
+	task := namespaceReplicationTaskForTest()
+	task.Info.Name = string([]byte{0xff})
+
+	EmitNamespaceReplicationLifecycle(logger, NamespaceReplicationLifecycleInput{
+		Phase:     NamespaceReplicationReceived,
+		EventData: namespaceReplicationEventDataForTest(t, task),
+	})
+
+	require.Empty(t, logger.records)
+}
+
 func TestNamespaceReplicationProcessedIncludesCreatePersistenceRequest(t *testing.T) {
 	logger := &captureLogger{}
 	request := &persistence.CreateNamespaceRequest{
@@ -132,6 +200,7 @@ func TestNamespaceReplicationProcessedIncludesCreatePersistenceRequest(t *testin
 		CreateNamespaceRequest: request,
 	})
 
+	require.Equal(t, "processed", namespaceReplicationRecordValues(logger.records[0])["phase"])
 	details := namespaceReplicationRecordDetails(t, logger.records[0])
 	got := details["persistence_request"].(map[string]any)
 	require.Equal(t, "CreateNamespaceRequest", got["request_type"])
@@ -165,6 +234,7 @@ func TestNamespaceReplicationProcessedIncludesUpdatePersistenceRequest(t *testin
 		UpdateNamespaceRequest:    request,
 	})
 
+	require.Equal(t, "processed", namespaceReplicationRecordValues(logger.records[0])["phase"])
 	details := namespaceReplicationRecordDetails(t, logger.records[0])
 	got := details["persistence_request"].(map[string]any)
 	require.Equal(t, "UpdateNamespaceRequest", got["request_type"])
@@ -251,12 +321,12 @@ func namespaceReplicationTaskForTest() *replicationspb.NamespaceTaskAttributes {
 
 func namespaceReplicationRecordValues(record log.Record) map[string]any {
 	values := make(map[string]any)
-	record.WalkAttributes(func(kv log.KeyValue) bool {
-		switch kv.Value.Kind() {
-		case log.KindString:
-			values[kv.Key] = kv.Value.AsString()
-		case log.KindInt64:
-			values[kv.Key] = kv.Value.AsInt64()
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		switch kv.Value.Type() {
+		case attribute.STRING:
+			values[string(kv.Key)] = kv.Value.AsString()
+		case attribute.INT64:
+			values[string(kv.Key)] = kv.Value.AsInt64()
 		default:
 		}
 		return true

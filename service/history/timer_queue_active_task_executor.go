@@ -9,7 +9,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -130,6 +129,8 @@ func (t *timerQueueActiveTaskExecutor) Execute(
 		err = t.executeChasmSideEffectTimerTask(ctx, task)
 	case *tasks.TimeSkippingFastForwardTimerTask:
 		err = t.executeTimeSkippingTimerTask(ctx, task)
+	case *tasks.ChasmMemoryTimerTask:
+		err = t.executeChasmMemoryTimerTask(ctx, task)
 	default:
 		err = queueserrors.NewUnprocessableTaskError("unknown task type")
 	}
@@ -175,7 +176,7 @@ Loop:
 			return serviceerror.NewInternal(errString)
 		}
 
-		if !queues.IsTimeExpired(task, referenceTime, mutableState.ToRealTime(timerSequenceID.Timestamp)) {
+		if !queues.IsTimeExpired(task, referenceTime, mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(timerSequenceID.Timestamp)) {
 			// Timer sequence IDs are sorted; once we encounter a timer whose
 			// sequence ID has not expired, all subsequent timers will not have
 			// expired.
@@ -239,7 +240,7 @@ func (t *timerQueueActiveTaskExecutor) executeActivityTimeoutTask(
 	// created.
 	isHeartBeatTask := task.TimeoutType == enumspb.TIMEOUT_TYPE_HEARTBEAT
 	ai, heartbeatTimeoutVis, ok := mutableState.GetActivityInfoWithTimerHeartbeat(task.EventID)
-	if isHeartBeatTask && ok && queues.IsTimeExpired(task, task.GetVisibilityTime(), mutableState.ToRealTime(heartbeatTimeoutVis)) {
+	if isHeartBeatTask && ok && queues.IsTimeExpired(task, task.GetVisibilityTime(), mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis)) {
 		if err := mutableState.UpdateActivityTaskStatusWithTimerHeartbeat(
 			ai.ScheduledEventId, ai.TimerTaskStatus&^workflow.TimerTaskStatusCreatedHeartbeat, nil); err != nil {
 			return err
@@ -249,7 +250,7 @@ func (t *timerQueueActiveTaskExecutor) executeActivityTimeoutTask(
 
 Loop:
 	for _, timerSequenceID := range timerSequence.LoadAndSortActivityTimers() {
-		if !queues.IsTimeExpired(task, referenceTime, mutableState.ToRealTime(timerSequenceID.Timestamp)) {
+		if !queues.IsTimeExpired(task, referenceTime, mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(timerSequenceID.Timestamp)) {
 			// timer sequence IDs are sorted, once there is one timer
 			// sequence ID not expired, all after that wil not expired
 			break Loop
@@ -335,11 +336,12 @@ func (t *timerQueueActiveTaskExecutor) processSingleActivityTimeoutTask(
 		mutableState.GetNamespaceEntry().Name(),
 		ai.TaskQueue,
 		workflow.ActivityCompletionMetrics{
-			Status:             workflow.ActivityStatusTimeout,
-			AttemptStartedTime: timestamp.TimeValue(ai.StartedTime),
-			FirstScheduledTime: timestamp.TimeValue(ai.FirstScheduledTime),
-			Closed:             retryState != enumspb.RETRY_STATE_IN_PROGRESS,
-			TimerType:          timerSequenceID.TimerType,
+			Status:                     workflow.ActivityStatusTimeout,
+			AttemptStartedTime:         timestamp.TimeValue(ai.StartedTime),
+			FirstScheduledTime:         timestamp.TimeValue(ai.FirstScheduledTime),
+			HasTimeSkippingClockOffset: workflow.NewTimeSkippingInfoUtil(mutableState.GetExecutionInfo().GetTimeSkippingInfo()).HasTimeSkippingClockOffset(),
+			Closed:                     retryState != enumspb.RETRY_STATE_IN_PROGRESS,
+			TimerType:                  timerSequenceID.TimerType,
 			VersioningInfo: workflow.VersioningMetricContext{
 				Behavior:          mutableState.GetEffectiveVersioningBehavior(),
 				DeploymentVersion: deploymentVersion,
@@ -602,16 +604,14 @@ func (t *timerQueueActiveTaskExecutor) executeActivityRetryTimerTask(
 	}
 
 	// task can be paused as the result of processing activity workflow rules, so we need to check again
-	if task.Stamp != activityInfo.Stamp || activityInfo.Paused {
+	if task.Stamp != activityInfo.Stamp || activityInfo.Paused || workflow.WaitsForSessionBinding(mutableState, activityInfo) {
 		// if retry task event is from an old stamp of if activity is paused we should ignore the event.
 		release(nil) // release(nil) so mutable state is not unloaded from cache
 		return consts.ErrActivityTaskNotFound
 	}
 
-	taskQueue := &taskqueuepb.TaskQueue{
-		Name: activityInfo.TaskQueue,
-		Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
-	}
+	taskQueue := workflow.ActivityTaskQueue(mutableState, activityInfo)
+	sessionState := common.CloneProto(mutableState.GetExecutionInfo().GetSessionState())
 	scheduleToStartTimeout := timestamp.DurationValue(activityInfo.ScheduleToStartTimeout)
 	directive := MakeDirectiveForActivityTask(mutableState, activityInfo)
 	useWfBuildId := activityInfo.GetUseWorkflowBuildIdInfo() != nil
@@ -620,20 +620,21 @@ func (t *timerQueueActiveTaskExecutor) executeActivityRetryTimerTask(
 	// NOTE: do not access anything related mutable state after this lock release
 	release(nil) // release earlier as we don't need the lock anymore
 
-	resp, err := t.matchingRawClient.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+	resp, err := addActivityTask(ctx, t.shardContext, t.cache, t.matchingRawClient, &matchingservice.AddActivityTaskRequest{
 		NamespaceId: task.GetNamespaceID(),
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: task.GetWorkflowID(),
 			RunId:      task.GetRunID(),
 		},
 		TaskQueue:              taskQueue,
+		SessionDirective:       workflow.TaskSessionDirective(sessionState, taskQueue),
 		ScheduledEventId:       task.EventID,
 		ScheduleToStartTimeout: durationpb.New(scheduleToStartTimeout),
 		Clock:                  vclock.NewVectorClock(t.shardContext.GetClusterMetadata().GetClusterID(), t.shardContext.GetShardID(), task.TaskID),
 		VersionDirective:       directive,
 		Stamp:                  task.Stamp,
 		Priority:               priority,
-	})
+	}, historyi.TransactionPolicyActive)
 	if err != nil {
 		return err
 	}
@@ -717,6 +718,10 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowRunTimeoutTask(
 		newRunID = uuid.NewString()
 	}
 
+	// Closing the run clears a non-exclusive binding in place, so read it first for a retry to inherit; a cron run
+	// starts unbound.
+	sessionInfo := mutableState.SessionInfo()
+
 	// First add timeout workflow event, no matter what we're doing next.
 	if err := workflow.TimeoutWorkflow(
 		mutableState,
@@ -762,6 +767,7 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowRunTimeoutTask(
 		ctx,
 		mutableState,
 		newMutableState,
+		sessionInfo,
 		newRunID,
 		startAttr,
 		startEvent.Links,
@@ -975,7 +981,7 @@ func (t *timerQueueActiveTaskExecutor) executeTimeSkippingTimerTask(
 		// framework then records failure/corruption metrics, logs, and drops the task (or DLQs it
 		// only if that is enabled for the category).
 		errorMsg := fmt.Sprintf(
-			"time-skipping timer task validation failed: VersionedTransition is nil (task: %t, pending fast-forward: %t)",
+			"time skipping timer task validation failed: VersionedTransition is nil (task: %t, pending fast-forward: %t)",
 			task.VersionedTransition == nil,
 			ffVT == nil,
 		)
@@ -1128,6 +1134,65 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 		tree,
 		task,
 	)
+}
+
+// executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. Errors before the
+// execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError].
+func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+) (retErr error) {
+	// The memory queue runs tasks for every namespace, so the timer checks that this cluster is active.
+	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
+	if err != nil {
+		return queues.NewChasmMemoryTimerPreLockError(err)
+	}
+	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: task.WorkflowID}) != t.currentClusterName {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
+	defer cancel()
+
+	wfCtx, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	if err != nil || ms == nil {
+		return err
+	}
+	defer func() { release(retErr) }()
+
+	ms.RemoveDueChasmMemoryTimers(task)
+	tree := ms.ChasmTree()
+	result, err := tree.RunMemoryWakeup(ctx, ms.Now())
+	if err != nil {
+		return err
+	}
+	if result.PersistNow {
+		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
+	}
+	return tree.ScheduleMemoryWakeup()
+}
+
+// loadCachedChasmExecution locks the execution and returns its mutable state only if it is already
+// cached. In-memory work lives only in the cached copy. A nil mutable state means the lock is
+// already released.
+func (t *timerQueueActiveTaskExecutor) loadCachedChasmExecution(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+) (historyi.WorkflowContext, historyi.MutableState, historyi.ReleaseWorkflowContextFunc, error) {
+	wfCtx, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
+	if err != nil {
+		return nil, nil, nil, queues.NewChasmMemoryTimerPreLockError(err)
+	}
+	if wfCtxImpl, ok := wfCtx.(*workflow.ContextImpl); ok && wfCtxImpl.MutableState == nil {
+		release(nil)
+		return nil, nil, nil, nil
+	}
+	ms, err := wfCtx.LoadMutableState(ctx, t.shardContext)
+	if err != nil {
+		release(err)
+		return nil, nil, nil, err
+	}
+	return wfCtx, ms, release, nil
 }
 
 func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(

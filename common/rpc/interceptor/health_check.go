@@ -132,7 +132,7 @@ func (h *HealthCheckInterceptor) UnaryIntercept(
 ) (any, error) {
 	startTime := time.Now()
 	resp, err := handler(ctx, req)
-	elapsed := time.Since(startTime)
+	noUserLatency, _, _ := noUserLatency(ctx, time.Since(startTime))
 
 	// Skip health signal recording for non-standard APIs
 	if isExcludedAPI(info.FullMethod) {
@@ -144,7 +144,7 @@ func (h *HealthCheckInterceptor) UnaryIntercept(
 	}
 
 	// Record health signal for standard APIs
-	h.healthSignalAggregator.Record(info.FullMethod, elapsed, err)
+	h.healthSignalAggregator.Record(info.FullMethod, noUserLatency, err)
 
 	return resp, err
 }

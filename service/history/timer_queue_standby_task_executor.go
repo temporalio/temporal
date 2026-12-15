@@ -9,7 +9,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/chasm"
@@ -280,7 +279,7 @@ func (t *timerQueueStandbyTaskExecutor) executeUserTimerTimeoutTask(
 			return nil, nil
 		}
 
-		referenceTime := mutableState.Now()
+		referenceTime := t.getCurrentTime()
 
 		timerSequence := t.getTimerSequence(mutableState)
 		timerSequenceIDs := timerSequence.LoadAndSortUserTimers()
@@ -293,14 +292,11 @@ func (t *timerQueueStandbyTaskExecutor) executeUserTimerTimeoutTask(
 				return nil, serviceerror.NewInternal(errString)
 			}
 
-			// Use mutableState.Now() as reference time as a mutable state may use virtual time
-			// which can skip duration and be before the wall clock time.
-			// And when this happens the timerSequenceID.Timestamp is also virtual time and before the wall clock time,
-			// while the timerTask.VisibilityTimestamp uses the wall clock time that maps to the virtual time.
+			// Timer task visibility and the converted deadline use wall-clock time.
 			if queues.IsTimeExpired(
 				timerTask,
 				referenceTime,
-				mutableState.ToRealTime(timerSequenceID.Timestamp),
+				mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(timerSequenceID.Timestamp),
 			) {
 				return &struct{}{}, nil
 			}
@@ -345,7 +341,7 @@ func (t *timerQueueStandbyTaskExecutor) executeActivityTimeoutTask(
 			return nil, nil
 		}
 
-		referenceTime := mutableState.Now()
+		referenceTime := t.getCurrentTime()
 
 		timerSequence := t.getTimerSequence(mutableState)
 		updateMutableState := false
@@ -359,14 +355,11 @@ func (t *timerQueueStandbyTaskExecutor) executeActivityTimeoutTask(
 				return nil, serviceerror.NewInternal(errString)
 			}
 
-			// Use mutableState.Now() as reference time as a mutable state may use virtual time
-			// which can skip duration and be before the wall clock time.
-			// And when this happens the timerSequenceID.Timestamp is also virtual time and before the wall clock time,
-			// while the timerTask.VisibilityTimestamp uses the wall clock time that maps to the virtual time.
+			// Timer task visibility and the converted deadline use wall-clock time.
 			if queues.IsTimeExpired(
 				timerTask,
 				referenceTime,
-				mutableState.ToRealTime(timerSequenceID.Timestamp),
+				mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(timerSequenceID.Timestamp),
 			) {
 				return &struct{}{}, nil
 			}
@@ -386,7 +379,7 @@ func (t *timerQueueStandbyTaskExecutor) executeActivityTimeoutTask(
 		isHeartBeatTask := timerTask.TimeoutType == enumspb.TIMEOUT_TYPE_HEARTBEAT
 		ai, heartbeatTimeoutVis, ok := mutableState.GetActivityInfoWithTimerHeartbeat(timerTask.EventID)
 
-		if isHeartBeatTask && ok && queues.IsTimeExpired(timerTask, timerTask.GetVisibilityTime(), mutableState.ToRealTime(heartbeatTimeoutVis)) {
+		if isHeartBeatTask && ok && queues.IsTimeExpired(timerTask, timerTask.GetVisibilityTime(), mutableState.ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis)) {
 			if err := mutableState.UpdateActivityTaskStatusWithTimerHeartbeat(ai.ScheduledEventId, ai.TimerTaskStatus&^workflow.TimerTaskStatusCreatedHeartbeat, nil); err != nil {
 				return nil, err
 			}
@@ -463,11 +456,12 @@ func (t *timerQueueStandbyTaskExecutor) executeActivityRetryTimerTask(
 		if activityInfo.Attempt > task.Attempt ||
 			activityInfo.Stamp != task.Stamp ||
 			activityInfo.StartedEventId != common.EmptyEventID ||
-			activityInfo.Paused {
+			activityInfo.Paused ||
+			workflow.WaitsForSessionBinding(mutableState, activityInfo) {
 			return nil, nil
 		}
 
-		return newActivityRetryTimePostActionInfo(mutableState, activityInfo.TaskQueue, activityInfo.ScheduleToStartTimeout.AsDuration(), activityInfo)
+		return newActivityTaskPostActionInfo(mutableState, activityInfo)
 	}
 
 	return t.processTimer(
@@ -786,22 +780,20 @@ func (t *timerQueueStandbyTaskExecutor) pushActivity(
 	activityScheduleToStartTimeout := pushActivityInfo.activityTaskScheduleToStartTimeout
 	activityTask := task.(*tasks.ActivityRetryTimerTask)
 
-	resp, err := t.matchingRawClient.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+	resp, err := addActivityTask(ctx, t.shardContext, t.cache, t.matchingRawClient, &matchingservice.AddActivityTaskRequest{
 		NamespaceId: activityTask.NamespaceID,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: activityTask.WorkflowID,
 			RunId:      activityTask.RunID,
 		},
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: pushActivityInfo.taskQueue,
-			Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
-		},
+		TaskQueue:              pushActivityInfo.taskQueue,
+		SessionDirective:       workflow.TaskSessionDirective(pushActivityInfo.sessionState, pushActivityInfo.taskQueue),
 		ScheduledEventId:       activityTask.EventID,
 		ScheduleToStartTimeout: durationpb.New(activityScheduleToStartTimeout),
 		Clock:                  vclock.NewVectorClock(t.shardContext.GetClusterMetadata().GetClusterID(), t.shardContext.GetShardID(), activityTask.TaskID),
 		VersionDirective:       pushActivityInfo.versionDirective,
 		Stamp:                  activityTask.Stamp,
-	})
+	}, historyi.TransactionPolicyPassive)
 
 	if err != nil {
 		return err
@@ -827,8 +819,8 @@ func (t *timerQueueStandbyTaskExecutor) pushActivity(
 // getCurrentTime returns the shard's wall-clock view of "now" for t.clusterName.
 // Must stay wall-clock: it gates standby task-retry timing against VisibilityTime
 // (also wall-clock); mutableState.Now() is virtual time and would force-discard
-// time-skipping workflows. actionFn closures compare against virtual timestamps,
-// so they use mutableState.Now() instead.
+// time-skipping workflows. Timer actionFn closures also compare against
+// wall-clock timestamps after converting their virtual deadlines.
 //
 // TODO: deprecate this function and always use t.Now()
 // Only test code sets t.clusterName to be non-current cluster name
@@ -846,8 +838,9 @@ func (t *timerQueueStandbyTaskExecutor) checkExecutionStillExistsOnSourceBeforeD
 	if postActionInfo == nil {
 		return nil
 	}
-	if !executionExistsOnSource(
+	exists, err := executionExistsOnSource(
 		ctx,
+		taskInfo,
 		taskWorkflowKey(taskInfo),
 		getTaskArchetypeID(taskInfo),
 		logger,
@@ -855,7 +848,11 @@ func (t *timerQueueStandbyTaskExecutor) checkExecutionStillExistsOnSourceBeforeD
 		t.clientBean,
 		t.shardContext.GetNamespaceRegistry(),
 		t.shardContext.ChasmRegistry(),
-	) {
+	)
+	if err != nil {
+		return err
+	}
+	if !exists {
 		return standbyTimerTaskPostActionTaskDiscarded(ctx, taskInfo, nil, logger)
 	}
 	return standbyTimerTaskPostActionTaskDiscarded(ctx, taskInfo, postActionInfo, logger)

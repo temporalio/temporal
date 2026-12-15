@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"time"
 
 	"github.com/dgryski/go-farm"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 )
 
@@ -20,14 +22,34 @@ type (
 		componentID uint32
 		fqn         string
 
-		ephemeral     bool
-		singleCluster bool
-		detached      bool
-		executionType enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
+		ephemeral        bool
+		singleCluster    bool
+		detached         bool
+		recordPrincipals func(*namespace.Namespace) bool
+		executionType    enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
+		retention        func(*namespace.Namespace) time.Duration
 
 		searchAttributesMapper *VisibilitySearchAttributesMapper
 
 		contextValues map[any]any
+
+		speculativeOptions func(*namespace.Namespace) SpeculativeOptions
+	}
+
+	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
+	// transitions.
+	SpeculativeOptions struct {
+		// AutoPersist persists a pending speculative transition after a while. It is read when a
+		// speculative transition starts a new unpersisted window.
+		AutoPersist AutoPersistOptions
+	}
+
+	// AutoPersistOptions configures [SpeculativeOptions.AutoPersist].
+	AutoPersistOptions struct {
+		// MaxUnpersistedDuration is how long a speculative transition may stay unpersisted before it is
+		// persisted. It is a soft max: persisting can take slightly longer. Zero or less turns auto
+		// persist off, leaving the transition pending until the next normal transition.
+		MaxUnpersistedDuration time.Duration
 	}
 
 	RegistrableComponentOption func(*RegistrableComponent)
@@ -76,6 +98,29 @@ func (rc *RegistrableComponent) IsDetached() bool {
 	return rc.detached
 }
 
+// WithRecordPrincipals records, on the root component, the principal of the caller that
+// creates an execution and of the caller that closes it. It only has an effect on a component
+// registered as the root of an execution. Archetypes opt in because the principals are stored
+// on every execution; workflows record principals on their history events instead.
+func WithRecordPrincipals(
+	enabled func(*namespace.Namespace) bool,
+) RegistrableComponentOption {
+	return func(rc *RegistrableComponent) {
+		rc.recordPrincipals = enabled
+	}
+}
+
+// WithSpeculativeOptions sets how executions of this archetype handle [WithSpeculative] transitions.
+// Each field documents when it is read. It only has an effect on a component registered as the root
+// of an execution.
+func WithSpeculativeOptions(
+	speculativeOptions func(*namespace.Namespace) SpeculativeOptions,
+) RegistrableComponentOption {
+	return func(rc *RegistrableComponent) {
+		rc.speculativeOptions = speculativeOptions
+	}
+}
+
 // WithExecutionType declares how executions of this archetype are named outside of CHASM, e.g. in
 // the links that address them. It only has an effect on a component registered as the root of an
 // execution; components nested inside an execution are named by their path within it.
@@ -88,6 +133,42 @@ func WithExecutionType(
 	return func(rc *RegistrableComponent) {
 		rc.executionType = executionType
 	}
+}
+
+// WithRetention overrides how long closed executions of this archetype are kept before deletion.
+// The function is evaluated when an execution closes. It only has an effect on a component registered
+// as the root of an execution.
+//
+// The returned value replaces the namespace retention and may be shorter or longer than it, but is
+// floored at the namespace min retention. A non-positive value falls back to the namespace retention.
+func WithRetention(
+	retention func(*namespace.Namespace) time.Duration,
+) RegistrableComponentOption {
+	return func(rc *RegistrableComponent) {
+		rc.retention = retention
+	}
+}
+
+// SpeculativeOptions returns the speculative options registered via WithSpeculativeOptions for the
+// given namespace. It returns the zero value when none are registered.
+func (rc *RegistrableComponent) SpeculativeOptions(ns *namespace.Namespace) SpeculativeOptions {
+	if rc.speculativeOptions == nil {
+		return SpeculativeOptions{}
+	}
+	return rc.speculativeOptions(ns)
+}
+
+// Retention returns the retention registered via WithRetention for the given namespace, and
+// whether one is registered and positive.
+func (rc *RegistrableComponent) Retention(ns *namespace.Namespace) (time.Duration, bool) {
+	if rc.retention == nil {
+		return 0, false
+	}
+	retention := rc.retention(ns)
+	if retention <= 0 {
+		return 0, false
+	}
+	return retention, true
 }
 
 // WithBusinessIDAlias allows specifying the business ID alias of the component.

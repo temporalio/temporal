@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -17,10 +18,12 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
@@ -36,9 +39,10 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/sdk"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -55,10 +59,11 @@ type (
 	transferQueueActiveTaskExecutor struct {
 		*transferQueueTaskExecutorBase
 
-		workflowResetter        ndc.WorkflowResetter
-		parentClosePolicyClient parentclosepolicy.Client
-		versionCache            worker_versioning.VersionMembershipAndReactivationStatusCache
-		testHooks               testhooks.TestHooks
+		workflowResetter         ndc.WorkflowResetter
+		parentClosePolicyClient  parentclosepolicy.Client
+		concurrencyServiceClient fcpb.ConcurrencyServiceClient
+		versionCache             worker_versioning.VersionMembershipAndReactivationStatusCache
+		testHooks                testhooks.TestHooks
 	}
 )
 
@@ -71,6 +76,7 @@ func newTransferQueueActiveTaskExecutor(
 	config *configs.Config,
 	historyRawClient resource.HistoryRawClient,
 	matchingRawClient resource.MatchingRawClient,
+	concurrencyServiceClient fcpb.ConcurrencyServiceClient,
 	visibilityManager manager.VisibilityManager,
 	chasmEngine chasm.Engine,
 	versionCache worker_versioning.VersionMembershipAndReactivationStatusCache,
@@ -98,8 +104,9 @@ func newTransferQueueActiveTaskExecutor(
 			sdkClientFactory,
 			config.NumParentClosePolicySystemWorkflows(),
 		),
-		versionCache: versionCache,
-		testHooks:    testHooks,
+		concurrencyServiceClient: concurrencyServiceClient,
+		versionCache:             versionCache,
+		testHooks:                testHooks,
 	}
 }
 
@@ -172,6 +179,8 @@ func (t *transferQueueActiveTaskExecutor) execute(
 		err = t.processResetWorkflow(ctx, task)
 	case *tasks.DeleteExecutionTask:
 		err = t.processDeleteExecutionTask(ctx, task)
+	case *tasks.ReleaseLimiterTask:
+		err = t.processReleaseLimiterTask(ctx, task)
 	case *tasks.ChasmTask:
 		task.Attempt = executable.Attempt()
 		err = t.executeChasmSideEffectTransferTask(ctx, task)
@@ -184,6 +193,38 @@ func (t *transferQueueActiveTaskExecutor) execute(
 		ExecutedAsActive:    true,
 		ExecutionErr:        err,
 	}
+}
+
+func (t *transferQueueActiveTaskExecutor) processReleaseLimiterTask(
+	ctx context.Context,
+	task *tasks.ReleaseLimiterTask,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
+	defer cancel()
+
+	errs := make([]error, len(task.Limiters))
+	var wg sync.WaitGroup
+	for i, limiter := range task.Limiters {
+		release := func() {
+			switch limiter.GetLimiterType() {
+			case enumsspb.LIMITER_TYPE_CONCURRENCY:
+				_, errs[i] = t.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+					NamespaceId:  task.NamespaceID,
+					Key:          limiter.GetKey(),
+					ReleaseSlots: []string{limiter.GetSlotId()},
+				})
+			default:
+				errs[i] = queues.NewTerminalTaskError(fmt.Sprintf("unexpected limiter type %v", limiter.GetLimiterType()))
+			}
+		}
+		if i == len(task.Limiters)-1 {
+			release()
+		} else {
+			wg.Go(release)
+		}
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (t *transferQueueActiveTaskExecutor) executeChasmSideEffectTransferTask(
@@ -259,7 +300,7 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		return consts.ErrActivityTaskNotFound
 	}
 
-	if ai.Stamp != task.Stamp || ai.Paused {
+	if ai.Stamp != task.Stamp || ai.Paused || workflow.WaitsForSessionBinding(mutableState, ai) {
 		release(nil)                    // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference // drop the task
 	}
@@ -274,6 +315,8 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		return consts.ErrWorkflowCompleted
 	}
 
+	taskQueue := workflow.ActivityTaskQueue(mutableState, ai)
+	sessionState := common.CloneProto(mutableState.GetExecutionInfo().GetSessionState())
 	timeout := timestamp.DurationValue(ai.ScheduleToStartTimeout)
 	directive := MakeDirectiveForActivityTask(mutableState, ai)
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, ai.Priority)
@@ -283,7 +326,7 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	// the rest of logic is making RPC call, which takes time.
 	release(nil)
 
-	return t.pushActivity(ctx, task, timeout, directive, priority, historyi.TransactionPolicyActive)
+	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
 }
 
 func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
@@ -327,6 +370,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	taskQueue, scheduleToStartTimeout := mutableState.TaskQueueScheduleToStartTimeout(transferTask.TaskQueue)
 
 	normalTaskQueueName := mutableState.GetExecutionInfo().TaskQueue
+	sessionState := common.CloneProto(mutableState.GetExecutionInfo().GetSessionState())
 
 	directive := MakeDirectiveForWorkflowTask(mutableState)
 	priority := mutableState.GetExecutionInfo().Priority
@@ -340,14 +384,32 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		ctx,
 		transferTask,
 		taskQueue,
+		sessionState,
 		scheduleToStartTimeout.AsDuration(),
 		directive,
 		priority,
 		historyi.TransactionPolicyActive,
 	)
 
-	if _, ok := err.(*serviceerrors.StickyWorkerUnavailable); ok {
-		// sticky worker is unavailable, switch to original normal task queue
+	if !common.IsStickyWorkerUnavailable(err) {
+		return err
+	}
+	switch sessionDirective := workflow.TaskSessionDirective(sessionState, taskQueue); {
+	case workflow.IsSingleSessionDirective(sessionDirective):
+		// A single-session workflow never leaves its worker. Matching only reports that worker unavailable when the
+		// sticky queue does not belong to the task's deployment version, which is not handled yet; retry rather than
+		// send the task elsewhere.
+		// TODO (Shivam): handle exclusive bindings on versioned task queues, for workflow tasks and session activities
+		// alike (MTC-934).
+		return err
+	case workflow.IsMultiSessionDirective(sessionDirective):
+		return unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
+			NamespaceId: transferTask.NamespaceID,
+			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},
+			WorkerQueue: taskQueue.GetName(),
+		}, t.shardContext, api.NewWorkflowConsistencyChecker(t.shardContext, t.cache))
+	default:
+		// sticky worker is unavailable, switch to original normal task queue.
 		taskQueue = &taskqueuepb.TaskQueue{
 			// do not use task.TaskQueue which is sticky, use original normal task queue from mutable state
 			Name: normalTaskQueueName,
@@ -363,6 +425,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 			ctx,
 			transferTask,
 			taskQueue,
+			sessionState,
 			scheduleToStartTimeout.AsDuration(),
 			directive,
 			priority,
@@ -1213,6 +1276,10 @@ func (t *transferQueueActiveTaskExecutor) getOrphanedChildReplacementInfo(
 	if !t.config.EnableOrphanedChildWorkflowReplacement(parentNamespaceName.String()) {
 		return nil
 	}
+	// Only a global namespace can fail over, so a local parent never has a losing branch.
+	if !mutableState.GetNamespaceEntry().IsGlobalNamespace() {
+		return nil
+	}
 	executionInfo := mutableState.GetExecutionInfo()
 	childNamespaceMatchesParent := childInfo.GetNamespaceId() == executionInfo.GetNamespaceId()
 	if childInfo.GetNamespaceId() == "" {
@@ -2007,6 +2074,10 @@ func (t *transferQueueActiveTaskExecutor) resetWorkflow(
 		return err
 	}
 	allowResetWithPendingChildren := t.shardContext.GetConfig().AllowResetWithPendingChildren(namespaceName.String())
+	var resetRequestID string
+	if t.shardContext.GetConfig().EnableResetWorkflowRequestIDDeduplication(namespaceName.String()) {
+		resetRequestID = uuid.New().String()
+	}
 	baseWorkflow := ndc.NewWorkflow(
 		t.shardContext.GetClusterMetadata(),
 		baseContext,
@@ -2023,6 +2094,7 @@ func (t *transferQueueActiveTaskExecutor) resetWorkflow(
 		baseRebuildLastEventVersion,
 		baseNextEventID,
 		resetRunID,
+		resetRequestID,
 		baseWorkflow,
 		ndc.NewWorkflow(
 			t.shardContext.GetClusterMetadata(),

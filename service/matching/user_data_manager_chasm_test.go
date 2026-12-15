@@ -10,12 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
-	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -46,12 +46,18 @@ func requireChasmUserData(t *testing.T, want, got *chasmUserData) {
 	require.Equal(t, want.lastPollToken, got.lastPollToken)
 }
 
+func chasmUserDataWithFairnessWeight(weight float32) *persistencespb.TaskQueueTypeUserData {
+	return &persistencespb.TaskQueueTypeUserData{
+		Config: &taskqueuepb.TaskQueueConfig{FairnessWeightOverrides: map[string]float32{"tenant": weight}},
+	}
+}
+
 func TestChasmUserDataCopiesResponse(t *testing.T) {
 	t.Parallel()
-	response := &taskqueuepb.GetTaskQueueUserDataResponse{
+	response := &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
 		Version: 7, Clock: &clockspb.HybridLogicalClock{WallClock: 10}, LongPollToken: []byte("token"),
 		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
 		},
 	}
 	snapshot := newChasmUserData(response)
@@ -59,13 +65,13 @@ func TestChasmUserDataCopiesResponse(t *testing.T) {
 		version: 7, lastPollToken: []byte("token"),
 		clock: &clockspb.HybridLogicalClock{WallClock: 10},
 		perType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
 		},
 	}
 	requireChasmUserData(t, want, snapshot)
 	response.Clock.WallClock = 20
-	response.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].FairnessState = enumsspb.FAIRNESS_STATE_V2
-	response.PerType[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)] = &persistencespb.TaskQueueTypeUserData{FairnessState: enumsspb.FAIRNESS_STATE_V1}
+	response.GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetConfig().GetFairnessWeightOverrides()["tenant"] = 2
+	response.GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)] = chasmUserDataWithFairnessWeight(1)
 	response.LongPollToken[0] = 'x'
 	requireChasmUserData(t, want, snapshot)
 }
@@ -87,16 +93,16 @@ func TestUserDataCHASMUpsertClock(t *testing.T) {
 				client := NewMockTaskQueueUserDataServiceClient(gomock.NewController(t))
 				manager := &userDataManagerImpl{chasmClient: client, metricsHandler: metrics.NoopMetricsHandler}
 				perType := map[int32]*persistencespb.TaskQueueTypeUserData{
-					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
 				}
-				request := &taskqueuepb.UpsertTaskQueueUserDataRequest{Clock: tc.clock, ExpectedVersion: 3, PerType: perType}
+				request := &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{Clock: tc.clock, ExpectedVersion: 3, PerType: perType}
 				originalRequest := common.CloneProto(request)
-				var sentRequest *taskqueuepb.UpsertTaskQueueUserDataRequest
-				client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+				var sentRequest *chasmtaskqueuepb.UpsertTaskQueueUserDataRequest
+				client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 					Clock: tc.want, ExpectedVersion: 3, PerType: perType,
-				})).Do(func(_ context.Context, req *taskqueuepb.UpsertTaskQueueUserDataRequest, _ ...grpc.CallOption) {
+				})).Do(func(_ context.Context, req *chasmtaskqueuepb.UpsertTaskQueueUserDataRequest, _ ...grpc.CallOption) {
 					sentRequest = req
-				}).Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
+				}).Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
 
 				manager.upsertUserDataToChasmLocked(t.Context(), request, userDataChasmWriteReasonUpdate)
 
@@ -114,9 +120,9 @@ func TestUserDataCHASMUpsertUpdatesCache(t *testing.T) {
 		version: 3, lastPollToken: []byte("previous-state"),
 		clock: &clockspb.HybridLogicalClock{WallClock: 10},
 		perType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
-			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
-			int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(1),
+			int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    chasmUserDataWithFairnessWeight(1),
 		},
 	}
 	client := NewMockTaskQueueUserDataServiceClient(gomock.NewController(t))
@@ -125,36 +131,36 @@ func TestUserDataCHASMUpsertUpdatesCache(t *testing.T) {
 		partition: newTestUnversionedPhysicalQueueKey(defaultNamespaceId, defaultRootTqID, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 0).Partition(),
 		config:    &taskQueueConfig{WriteUserDataToChasm: func() bool { return true }},
 	}
-	request := &taskqueuepb.UpsertTaskQueueUserDataRequest{
+	request := &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 		ExpectedVersion: 3, Clock: &clockspb.HybridLogicalClock{WallClock: 20},
 		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
 			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): nil,
-			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V2},
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(2),
 			int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    {},
 		},
 	}
-	client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(request)).Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
+	client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(request)).Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
 	manager.upsertUserDataToChasmLocked(t.Context(), request, userDataChasmWriteReasonUpdate)
 	want := &chasmUserData{
 		version: 4, lastPollToken: []byte("previous-state"),
 		clock: &clockspb.HybridLogicalClock{WallClock: 20},
 		perType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
-			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V2},
-			int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(2),
+			int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    chasmUserDataWithFairnessWeight(1),
 		},
 	}
 	requireChasmUserData(t, want, manager.chasmUserData)
 	require.NotSame(t, initial, manager.chasmUserData)
 	request.Clock.WallClock = 30
-	request.PerType[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)].FairnessState = enumsspb.FAIRNESS_STATE_V1
+	request.GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)].GetConfig().GetFairnessWeightOverrides()["tenant"] = 1
 	requireChasmUserData(t, want, manager.chasmUserData)
 	require.Equal(t, int64(10), initial.clock.WallClock)
-	require.Equal(t, enumsspb.FAIRNESS_STATE_V1, initial.perType[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)].FairnessState)
+	protorequire.ProtoEqual(t, chasmUserDataWithFairnessWeight(1), initial.perType[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)])
 
-	client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+	client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 		NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID, ExpectedVersion: 4, Clock: request.Clock, PerType: request.PerType,
-	})).Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 5}, nil)
+	})).Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 5}, nil)
 	next := manager.prepareUserDataChasmWriteLocked(&persistencespb.TaskQueueUserData{Clock: request.Clock, PerType: request.PerType})
 	manager.upsertUserDataToChasmLocked(t.Context(), next, userDataChasmWriteReasonUpdate)
 	require.Equal(t, int64(5), manager.chasmUserData.version)
@@ -170,22 +176,22 @@ func TestUserDataCHASMCreateInitializesCache(t *testing.T) {
 			if name == "recreated" {
 				manager.chasmUserData = &chasmUserData{
 					version: 9, lastPollToken: []byte("old-execution"),
-					perType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1}},
+					perType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1)},
 				}
 			}
-			request := &taskqueuepb.UpsertTaskQueueUserDataRequest{
+			request := &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 				Clock: &clockspb.HybridLogicalClock{WallClock: 20},
 				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V2},
+					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(2),
 					int32(enumspb.TASK_QUEUE_TYPE_NEXUS):    {},
 				},
 			}
-			client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(request)).Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 1}, nil)
+			client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(request)).Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 1}, nil)
 			manager.upsertUserDataToChasmLocked(t.Context(), request, userDataChasmWriteReasonMissing)
 			requireChasmUserData(t, &chasmUserData{
 				version: 1,
 				clock:   &clockspb.HybridLogicalClock{WallClock: 20},
-				perType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V2}},
+				perType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(2)},
 			}, manager.chasmUserData)
 		})
 	}
@@ -199,9 +205,9 @@ func TestUserDataCHASMFailedUpsertKeepsCache(t *testing.T) {
 			client := NewMockTaskQueueUserDataServiceClient(gomock.NewController(t))
 			initial := &chasmUserData{clock: &clockspb.HybridLogicalClock{WallClock: 10}, version: 3}
 			manager := &userDataManagerImpl{chasmClient: client, chasmUserData: initial, metricsHandler: metrics.NoopMetricsHandler, logger: log.NewTestLogger()}
-			request := &taskqueuepb.UpsertTaskQueueUserDataRequest{
+			request := &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 				ExpectedVersion: 3, Clock: &clockspb.HybridLogicalClock{WallClock: 20},
-				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {FairnessState: enumsspb.FAIRNESS_STATE_V2}},
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): chasmUserDataWithFairnessWeight(2)},
 			}
 			client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(request)).Return(nil, writeErr)
 			manager.upsertUserDataToChasmLocked(t.Context(), request, userDataChasmWriteReasonUpdate)
@@ -231,7 +237,7 @@ func TestUserDataCHASMWriteConflictDoesNotFailDBUpdate(t *testing.T) {
 			NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID,
 			UserData: &persistencespb.VersionedTaskQueueUserData{Version: 874, Data: updatedData},
 		})).Return(&matchingservice.UpdateTaskQueueUserDataResponse{}, nil),
-		client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+		client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 			NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID, ExpectedVersion: 3, Clock: updatedData.Clock, PerType: updatedData.PerType,
 		})).Return(nil, serviceerror.NewFailedPrecondition("version changed")),
 	)
@@ -276,15 +282,15 @@ func TestUserDataCHASMUpdateUsesCachedCHASMVersion(t *testing.T) {
 			}
 			data := userDataChasmTestData(&clockspb.HybridLogicalClock{WallClock: 20})
 			if tc.expectWrite {
-				call := client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+				call := client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 					NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID, PerType: data.PerType, Clock: data.Clock, ExpectedVersion: expectedVersion,
 				}))
 				if tc.writeErr != nil {
 					call.Return(nil, tc.writeErr)
 				} else if tc.expectCreate {
-					call.Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 1}, nil)
+					call.Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 1}, nil)
 				} else {
-					call.Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
+					call.Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: 4}, nil)
 				}
 			}
 			manager.upsertUserDataToChasmLocked(t.Context(), manager.prepareUserDataChasmWriteLocked(data), userDataChasmWriteReasonUpdate)
@@ -311,8 +317,8 @@ func TestUserDataCHASMSeedUsesVersionCAS(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			client := NewMockTaskQueueUserDataServiceClient(gomock.NewController(t))
-			response := &taskqueuepb.GetTaskQueueUserDataResponse{Version: 3, Clock: tc.chasmClock, PerType: userDataChasmTestData(tc.chasmClock).PerType}
-			readCall := client.EXPECT().GetTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.GetTaskQueueUserDataRequest{NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID}))
+			response := &chasmtaskqueuepb.GetTaskQueueUserDataResponse{Version: 3, Clock: tc.chasmClock, PerType: userDataChasmTestData(tc.chasmClock).PerType}
+			readCall := client.EXPECT().GetTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.GetTaskQueueUserDataRequest{NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID}))
 			expectedVersion, returnedVersion := int64(3), int64(4)
 			if tc.missing {
 				readCall.Return(nil, serviceerror.NewNotFound("missing"))
@@ -328,9 +334,9 @@ func TestUserDataCHASMSeedUsesVersionCAS(t *testing.T) {
 			data := userDataChasmTestData(tc.dbClock)
 			want := &chasmUserData{version: 3, clock: tc.chasmClock, perType: response.PerType}
 			if tc.expectWrite {
-				client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+				client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 					NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID, ExpectedVersion: expectedVersion, PerType: data.PerType, Clock: data.Clock,
-				})).After(readCall).Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: returnedVersion}, nil)
+				})).After(readCall).Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: returnedVersion}, nil)
 				want = &chasmUserData{clock: data.Clock, perType: data.PerType, version: returnedVersion}
 			}
 			manager.seedUserDataToChasmLocked(t.Context(), &persistencespb.VersionedTaskQueueUserData{Version: 875, Data: data})
@@ -392,7 +398,7 @@ func TestUserDataCHASMLoadBootstrap(t *testing.T) {
 				store.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).Return(&persistence.GetTaskQueueUserDataResponse{UserData: db}, nil)
 			}
 			client := NewMockTaskQueueUserDataServiceClient(gomock.NewController(t))
-			chasmResponse := &taskqueuepb.GetTaskQueueUserDataResponse{Version: 3, Clock: testCase.chasmClock, PerType: userDataChasmTestData(testCase.chasmClock).PerType}
+			chasmResponse := &chasmtaskqueuepb.GetTaskQueueUserDataResponse{Version: 3, Clock: testCase.chasmClock, PerType: userDataChasmTestData(testCase.chasmClock).PerType}
 			readErr := testCase.readErr
 			if testCase.emptyChasm {
 				chasmResponse.PerType = map[int32]*persistencespb.TaskQueueTypeUserData{}
@@ -402,7 +408,7 @@ func TestUserDataCHASMLoadBootstrap(t *testing.T) {
 				readErr = serviceerror.NewNotFound("missing")
 			}
 			if testCase.wantRead {
-				client.EXPECT().GetTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.GetTaskQueueUserDataRequest{
+				client.EXPECT().GetTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.GetTaskQueueUserDataRequest{
 					NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID,
 				})).Return(chasmResponse, readErr)
 			}
@@ -411,13 +417,13 @@ func TestUserDataCHASMLoadBootstrap(t *testing.T) {
 				if common.IsNotFoundError(readErr) {
 					expectedVersion, returnedVersion = 0, 1
 				}
-				call := client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&taskqueuepb.UpsertTaskQueueUserDataRequest{
+				call := client.EXPECT().UpsertTaskQueueUserData(gomock.Any(), protomock.Eq(&chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
 					NamespaceId: defaultNamespaceId, TaskQueue: defaultRootTqID, ExpectedVersion: expectedVersion, PerType: db.Data.PerType, Clock: db.Data.Clock,
 				}))
 				if testCase.writeErr != nil {
 					call.Return(nil, testCase.writeErr)
 				} else {
-					call.Return(&taskqueuepb.UpsertTaskQueueUserDataResponse{Version: returnedVersion}, nil)
+					call.Return(&chasmtaskqueuepb.UpsertTaskQueueUserDataResponse{Version: returnedVersion}, nil)
 				}
 			}
 			metricsHandler := metricstest.NewCaptureHandler()

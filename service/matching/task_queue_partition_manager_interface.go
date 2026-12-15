@@ -19,6 +19,10 @@ type (
 		Stop(unloadCause)
 		Namespace() *namespace.Namespace
 		WaitUntilInitialized(context.Context) error
+		// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running.
+		StartSessionWorkerQueueDrain()
+		// ExclusiveWorkerAssigned reports whether this sticky partition is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		// AddTask adds a task to the task queue. This method will first attempt a synchronous
 		// match with a poller. When that fails, task will be written to database and later
 		// asynchronously matched with a poller
@@ -30,14 +34,6 @@ type (
 		// maxDispatchPerSecond is the max rate at which tasks are allowed to be dispatched
 		// from this task queue to pollers
 		PollTask(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, bool, error)
-		// ProcessSpooledTask dispatches a task to a poller. When there are no pollers to pick
-		// up the task, this method will return error. Task will not be persisted to db
-		// TODO(pri): old matcher cleanup
-		ProcessSpooledTask(
-			ctx context.Context,
-			task *internalTask,
-			backlogQueue *PhysicalTaskQueueKey,
-		) error
 		// AddSpooledTask passes a task to the matcher to make it eligible for matching and
 		// returns immediately. (New matcher only)
 		AddSpooledTask(ctx context.Context, task *internalTask, backlogQueue *PhysicalTaskQueueKey) error

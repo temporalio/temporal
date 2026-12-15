@@ -13,6 +13,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -44,10 +45,11 @@ type (
 
 		// mutable
 		sync.Mutex
-		rangeID       int64
-		subqueues     []*dbSubqueue
-		otherHasTasks bool
-		scaleState    *persistencespb.PartitionScaleState
+		rangeID                   int64
+		subqueues                 []*dbSubqueue
+		otherHasTasks             bool
+		scaleState                *persistencespb.PartitionScaleState
+		exclusiveWorkerAssignment *persistencespb.ExclusiveWorkerAssignment
 
 		// used to avoid unnecessary metadata writes:
 		lastChange time.Time // updated when metadata is changed in memory
@@ -62,7 +64,6 @@ type (
 
 	taskQueueState struct {
 		rangeID       int64
-		ackLevel      int64 // TODO(pri): old matcher cleanup, delete later
 		subqueues     []persistencespb.SubqueueInfo
 		otherHasTasks bool
 		scaleState    *persistencespb.PartitionScaleState
@@ -109,6 +110,29 @@ func newTaskQueueDB(
 		logger:         logger,
 		metricsHandler: metricsHandler,
 	}
+}
+
+func (db *taskQueueDB) ExclusiveWorkerAssigned() bool {
+	db.Lock()
+	defer db.Unlock()
+	return db.exclusiveWorkerAssignment != nil
+}
+
+func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
+	db.Lock()
+	defer db.Unlock()
+	if db.exclusiveWorkerAssignment != nil {
+		// Unexpected: an acquisition only starts on an unassigned queue. This should only happen when a previous
+		// single-session acquisition did not reach persistence and a new acquisition followed it.
+		softassert.Fail(db.logger, "exclusive worker assignment requested for an already assigned task queue")
+		return serviceerror.NewInternal("task queue is already assigned to an exclusive worker: a previous single-session acquisition may not have been persisted")
+	}
+	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+	db.lastChange = time.Now()
+	// TODO (Shivam): Protect against a delayed scanner deleting this record using a pre-assignment
+	// snapshot with the same RangeID. Keep the range unchanged here so the writer retains its ID block.
+	// Not super urgent to fix since the probability of this happening is quite low.
+	return db.updateTaskQueueLocked(ctx, false)
 }
 
 // RangeID returns the current persistence view of rangeID
@@ -166,7 +190,6 @@ func (db *taskQueueDB) RenewLease(
 	}
 	return taskQueueState{
 		rangeID:       db.rangeID,
-		ackLevel:      db.subqueues[subqueueZero].AckLevel, // TODO(pri): cleanup, only used by old backlog manager
 		subqueues:     db.cloneSubqueues(),
 		otherHasTasks: !db.isDraining && db.otherHasTasks,
 		scaleState:    db.scaleState,
@@ -193,6 +216,7 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 			response.TaskQueueInfo.ApproximateBacklogCount,
 		)
 		db.scaleState = response.TaskQueueInfo.PartitionScaleState
+		db.exclusiveWorkerAssignment = response.TaskQueueInfo.GetExclusiveWorkerAssignment()
 		err := db.updateTaskQueueLocked(ctx, true)
 		if err != nil {
 			db.rangeID = 0
@@ -214,7 +238,7 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 		// If we are the draining one, then assume the other has tasks, so we can migrate
 		// backwards safely. Also assume other has tasks if the config allows for migration
 		// (and the partition supports fairness) since we may have just turned on fairness and need to migrate.
-		canMigrate := (db.config.NewMatcher || db.config.EnableFairness) && db.queue.Partition().SupportsFairness()
+		canMigrate := db.queue.Partition().SupportsFairness()
 		db.otherHasTasks = canMigrate || db.isDraining
 
 		if _, err := db.store.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{
@@ -253,36 +277,6 @@ func (db *taskQueueDB) updateTaskQueueLocked(ctx context.Context, incrementRange
 	db.lastWrite = time.Now()
 	db.rangeID = newRangeID
 	return nil
-}
-
-// OldUpdateState updates the queue state with the given value. This is used by old backlog
-// manager (not subqueue-enabled).
-// TODO(pri): old matcher cleanup
-func (db *taskQueueDB) OldUpdateState(
-	ctx context.Context,
-	ackLevel int64,
-) error {
-	db.Lock()
-	defer db.Unlock()
-	// We don't need to update lastWrite/lastChange in here since this function is only used by
-	// the old backlog manager and those fields are only used by the new backlog manager.
-
-	// Reset approximateBacklogCount to fix the count divergence issue
-	maxReadLevel := db.getMaxReadLevelLocked(subqueueZero)
-	if ackLevel == maxReadLevel {
-		db.subqueues[subqueueZero].ApproximateBacklogCount = 0
-		db.subqueues[subqueueZero].oldestTime = time.Time{} // zero time means no backlog
-	}
-
-	prevAckLevel := db.subqueues[subqueueZero].AckLevel
-	db.subqueues[subqueueZero].AckLevel = ackLevel
-
-	err := db.updateTaskQueueLocked(ctx, false)
-	if err != nil {
-		db.subqueues[subqueueZero].AckLevel = prevAckLevel
-	}
-	db.emitPhysicalBacklogGaugesLocked()
-	return err
 }
 
 // shouldUpdateMetadataOnAppendLocked returns whether a task append should also write the
@@ -404,15 +398,6 @@ func (db *taskQueueDB) setKnownFairBacklogCount(subqueue subqueueIndex, count in
 			db.subqueues[subqueue].oldestTime = time.Time{}
 		}
 	}
-}
-
-// updateApproximateBacklogCount updates the in-memory DB state with the given delta value
-// TODO(pri): old matcher cleanup
-func (db *taskQueueDB) updateBacklogStats(countDelta int64, oldestTime time.Time) {
-	db.Lock()
-	defer db.Unlock()
-	db.lastChange = time.Now()
-	db.updateBacklogStatsLocked(subqueueZero, countDelta, oldestTime)
 }
 
 func (db *taskQueueDB) updateBacklogStatsLocked(subqueue subqueueIndex, countDelta int64, oldestTime time.Time) {
@@ -752,14 +737,15 @@ func (db *taskQueueDB) CompleteTasksLessThan(
 		Subqueue:           int(subqueue),
 		Limit:              limit,
 	})
-	if err != nil {
+	// Context canceled is expected if the task queue unloads during a GC.
+	if err != nil && !common.IsContextCanceledErr(err) {
 		db.logger.Error("Persistent store operation failure",
 			tag.StoreOperationCompleteTasksLessThan,
 			tag.Error(err),
 			tag.Int("subqueue-id", int(subqueue)),
 			tag.TaskID(exclusiveMaxTaskID),
-			tag.WorkflowTaskQueueType(db.queue.TaskType()),
-			tag.WorkflowTaskQueueName(db.queue.PersistenceName()),
+			tag.TaskQueueType(db.queue.TaskType()),
+			tag.TaskQueueName(db.queue.PersistenceName()),
 		)
 	}
 	return n, err
@@ -793,14 +779,15 @@ func (db *taskQueueDB) CompleteFairTasksLessThan(
 		ConditionRangeID: db.rangeID,
 	})
 	// ConditionFailedError means we lost ownership: not a store failure, caller will unload.
-	if _, lostOwnership := errors.AsType[*persistence.ConditionFailedError](err); err != nil && !lostOwnership {
+	// Context canceled is expected if the task queue unloads during a GC.
+	if _, lostOwnership := errors.AsType[*persistence.ConditionFailedError](err); err != nil && !lostOwnership && !common.IsContextCanceledErr(err) {
 		db.logger.Error("Persistent store operation failure",
 			tag.StoreOperationCompleteTasksLessThan,
 			tag.Error(err),
 			tag.Int("subqueue-id", int(subqueue)),
 			tag.AckLevel(exclusiveMaxLevel),
-			tag.WorkflowTaskQueueType(db.queue.TaskType()),
-			tag.WorkflowTaskQueueName(db.queue.PersistenceName()),
+			tag.TaskQueueType(db.queue.TaskType()),
+			tag.TaskQueueName(db.queue.PersistenceName()),
 		)
 	}
 	return n, err
@@ -842,19 +829,26 @@ func (db *taskQueueDB) cachedQueueInfo() *persistencespb.TaskQueueInfo {
 	for i := range db.subqueues {
 		infos[i] = &db.subqueues[i].SubqueueInfo
 	}
-	return &persistencespb.TaskQueueInfo{
-		NamespaceId:             db.queue.NamespaceId(),
-		Name:                    db.queue.PersistenceName(),
-		TaskType:                db.queue.TaskType(),
-		Kind:                    db.queue.Partition().Kind(),
-		AckLevel:                db.subqueues[subqueueZero].AckLevel, // backwards compatibility
-		ExpiryTime:              db.expiryTime(),
-		LastUpdateTime:          timestamp.TimeNowPtrUtc(),
-		ApproximateBacklogCount: db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
-		Subqueues:               infos,
-		OtherHasTasks:           db.otherHasTasks,
-		PartitionScaleState:     db.scaleState,
+	info := &persistencespb.TaskQueueInfo{
+		NamespaceId:               db.queue.NamespaceId(),
+		Name:                      db.queue.PersistenceName(),
+		TaskType:                  db.queue.TaskType(),
+		Kind:                      db.queue.Partition().Kind(),
+		AckLevel:                  db.subqueues[subqueueZero].AckLevel, // backwards compatibility
+		LastUpdateTime:            timestamp.TimeNowPtrUtc(),
+		ApproximateBacklogCount:   db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
+		Subqueues:                 infos,
+		OtherHasTasks:             db.otherHasTasks,
+		PartitionScaleState:       db.scaleState,
+		ExclusiveWorkerAssignment: db.exclusiveWorkerAssignment,
 	}
+	// Retain metadata for assigned exclusive workers so queue reloads cannot allow
+	// the same destination to acquire another workflow, even after its workflow completes.
+	// TODO (Shivam) -- more thinking and discussion required on the scavenging of this task queue metadata.
+	if info.GetExclusiveWorkerAssignment() == nil {
+		info.ExpiryTime = db.expiryTime()
+	}
+	return info
 }
 
 // emitPhysicalBacklogGaugesLocked emits backlog gauges tagged by priority key, along with

@@ -149,6 +149,7 @@ message PollActivityTaskQueueResponse {
   temporal.api.common.v1.RetryPolicy retry_policy = 19;
   // ID of the activity run (applicable for standalone activities only)
   string activity_run_id = 20;
+  temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 21;
 }
 
 message AddWorkflowTaskRequest {
@@ -167,6 +168,8 @@ message AddWorkflowTaskRequest {
   temporal.api.common.v1.Priority priority = 12;
   // Stamp value from when the workflow task was scheduled. Used to validate the task is still relevant.
   int32 stamp = 13;
+  // Session placement associated with this task, if any.
+  temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 14;
 }
 
 message AddWorkflowTaskResponse {
@@ -195,6 +198,8 @@ message AddActivityTaskRequest {
   // necessary start information is carried within this component, obviating the need to use the fields that apply to
   // embedded activities.
   bytes component_ref = 14;
+  // Session placement associated with this task, if any.
+  temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 15;
 }
 
 message AddActivityTaskResponse {
@@ -249,6 +254,11 @@ message QueryWorkflowRequest {
   temporal.server.api.taskqueue.v1.TaskVersionDirective version_directive = 5;
   temporal.server.api.taskqueue.v1.TaskForwardInfo forward_info = 6;
   temporal.api.common.v1.Priority priority = 7;
+  // Session placement associated with this query, if any. History sets it for every query to the sticky queue of a
+  // workflow bound to a worker servicing sessions. Matching waits for an exclusive worker and reports the session to
+  // task-add hooks; for a non-exclusive binding it treats the query like any other sticky query.
+  // Unset means no session (or an older History), and hooks see no session.
+  temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 8;
 }
 
 message QueryWorkflowResponse {
@@ -536,6 +546,8 @@ message ApplyTaskQueueUserDataReplicationEventRequest {
   string namespace_id = 1;
   string task_queue = 2;
   temporal.server.api.persistence.v1.TaskQueueUserData user_data = 3;
+  // Correlation data for replication diagnostics, when available.
+  TaskQueueUserDataReplicationInfo replication_info = 4;
 }
 
 message ApplyTaskQueueUserDataReplicationEventResponse {}
@@ -580,6 +592,14 @@ message ForceUnloadTaskQueuePartitionResponse {
   bool was_loaded = 1;
 }
 
+message DrainSessionWorkerQueueRequest {
+  string namespace_id = 1;
+  // The sticky partition of the dead worker's queue, with its normal task queue name.
+  temporal.server.api.taskqueue.v1.TaskQueuePartition task_queue_partition = 2;
+}
+
+message DrainSessionWorkerQueueResponse {}
+
 // (-- api-linter: core::0134::request-mask-required=disabled
 //     aip.dev/not-precedent: UpdateTaskQueueUserDataRequest doesn't follow Google API format --)
 // (-- api-linter: core::0134::request-resource-required=disabled
@@ -594,6 +614,8 @@ message UpdateTaskQueueUserDataRequest {
   repeated string build_ids_added = 4;
   // List of removed build ids
   repeated string build_ids_removed = 5;
+  // Correlation data for updates caused by a replication task.
+  TaskQueueUserDataReplicationInfo replication_info = 6;
 }
 
 message UpdateTaskQueueUserDataResponse {}
@@ -796,6 +818,7 @@ message DescribeWorkerResponse {
   temporal.api.worker.v1.WorkerInfo worker_info = 1;
 }
 
+// Deprecated. Fairness selection is controlled by dynamic configuration.
 // (-- api-linter: core::0134::request-resource-required=disabled
 //     aip.dev/not-precedent: UpdateFairnessStateRequest RPC doesn't follow Google API format. --)
 // (-- api-linter: core::0134::request-mask-required=disabled
@@ -809,6 +832,7 @@ message UpdateFairnessStateRequest {
   temporal.server.api.enums.v1.FairnessState fairness_state = 4;
 }
 
+// Deprecated. Fairness selection is controlled by dynamic configuration.
 message UpdateFairnessStateResponse {}
 
 message CheckTaskQueueVersionMembershipRequest {
@@ -847,4 +871,23 @@ message PollConditions {
   // response. This is most useful combined with min_priority, to poll for task at a specific
   // priority level on a partition that you think is there.
   bool no_wait = 2;
+}
+
+message TaskQueueUserDataReplicationInfo {
+  // Cluster that published the source task.
+  string source_cluster = 1;
+  // Cluster processing the source task.
+  string target_cluster = 2;
+  // ID assigned by the source namespace replication queue.
+  int64 source_task_id = 3;
+  // Identifies one delivery of the task to the target worker.
+  string delivery_id = 4;
+  // One-based worker attempt within this delivery.
+  int32 worker_attempt = 5;
+  // Host serving the root Matching apply invocation.
+  string root_host = 6;
+  // Identifies one root Matching apply invocation.
+  string call_id = 7;
+  // Namespace name resolved by the worker and refreshed by root Matching.
+  string namespace = 8;
 }

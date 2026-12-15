@@ -9,16 +9,20 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/softassert"
+	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
@@ -51,6 +55,7 @@ func Invoke(
 
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
+	var sessionWorkerHasNoCache bool
 
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -78,6 +83,35 @@ func Invoke(
 				return nil, serviceerrors.NewObsoleteMatchingTask("Workflow task stamp mismatch")
 			}
 
+			workerIsSingleSession := req.PollRequest.GetSessionOptions().GetSingleSession()
+			workerStableIdentity := workerIsSingleSession.GetStableIdentity()
+			// An unbound execution can acquire the polling session's stable identity.
+			// Once bound, every start request, including retries, must identify the same session.
+			workflowIsExclusivelyBound := mutableState.HasExclusiveBinding()
+			if workflowIsExclusivelyBound && (workerStableIdentity == "" || workerStableIdentity != mutableState.SessionWorkerQueue()) {
+				return nil, serviceerrors.NewObsoleteMatchingTask("workflow is bound to another single-session destination")
+			}
+			// Sessions only support a pinned override, and only on a single-session worker. Refuse any other override
+			// before binding, so Matching keeps the task for a worker that can run it.
+			if override := mutableState.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride(); override != nil {
+				switch {
+				case workerIsSingleSession != nil && !worker_versioning.OverrideIsPinned(override):
+					return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override that is not pinned cannot run on a single-session worker")
+				case req.PollRequest.GetSessionOptions().GetMultiSession() != nil:
+					return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override cannot run on a multi-session worker")
+				}
+			}
+			// Session activities wait for a session worker to bind the workflow, and only a session worker starting a
+			// workflow task binds it. Refuse a worker without sessions, so Matching keeps the task for a session worker.
+			// TODO (Shivam): Once the session state machine has been developed, consider updating the Search Attributes so that
+			// the user has more visibility into why their workflow task is not being picked up. Right now, these errors returned
+			// are not very helpful in the case of a user having non-session based pollers as the only type of pollers polling
+			// for a session based workflow.
+			workerHasNoSessions := workerIsSingleSession == nil && req.PollRequest.GetSessionOptions().GetMultiSession() == nil
+			if workerHasNoSessions && mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities() {
+				return nil, serviceerror.NewFailedPrecondition("session activities are waiting for a worker servicing sessions to bind the workflow")
+			}
+
 			metricsScope := shardContext.GetMetricsHandler().WithTags(metrics.OperationTag(metrics.HistoryRecordWorkflowTaskStartedScope))
 
 			// Check to see if mutable cache is stale in some extreme cassandra failure cases.
@@ -98,6 +132,9 @@ func Invoke(
 			if workflowTask.StartedEventID != common.EmptyEventID {
 				// If workflow task is started as part of the current request scope then return a positive response
 				if workflowTask.RequestID == requestID {
+					// A retry of the start, possibly one that bound the workflow.
+					sessionWorkerHasNoCache = mutableState.SessionWorkerQueue() != "" &&
+						req.PollRequest.GetTaskQueue().GetName() != mutableState.CurrentTaskQueue().GetName()
 					resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, req.PollRequest.GetIdentity(), false)
 					if err != nil {
 						return nil, err
@@ -120,8 +157,22 @@ func Invoke(
 			// Sending down partial history will cost the worker an extra fetch to server for the full history.
 			currentTaskQueue := mutableState.CurrentTaskQueue()
 			pollerTaskQueue := req.PollRequest.TaskQueue
+
 			if currentTaskQueue.Kind == enumspb.TASK_QUEUE_KIND_STICKY &&
 				currentTaskQueue.GetName() != pollerTaskQueue.GetName() {
+				if mutableState.SessionWorkerQueue() != "" {
+					// A bound workflow's tasks are only scheduled on its worker's sticky queue, and every path that moves
+					// them elsewhere unbinds the workflow first, so a copy on another queue is unexpected. Drop it: the
+					// bound worker takes the original.
+					softassert.Fail(shardContext.GetLogger(), "workflow task of a session-bound workflow started off its worker's sticky queue",
+						tag.WorkflowNamespaceID(req.GetNamespaceId()),
+						tag.WorkflowID(req.GetWorkflowExecution().GetWorkflowId()),
+						tag.WorkflowRunID(req.GetWorkflowExecution().GetRunId()),
+						tag.WorkflowScheduledEventID(scheduledEventID),
+						tag.TaskQueueName(pollerTaskQueue.GetName()),
+					)
+					return nil, serviceerrors.NewObsoleteMatchingTask("workflow task started off its bound worker's sticky queue")
+				}
 				// For versioned workflows we additionally check for the poller queue to not be a sticky queue itself.
 				// Although it's ideal to check this for unversioned workflows as well, we can't rely on older clients
 				// setting the poller TQ kind.
@@ -132,7 +183,7 @@ func Invoke(
 				}
 				// req.PollRequest.TaskQueue.GetName() may include partition, but we only check when sticky is enabled,
 				// and sticky queue never has partition, so it does not matter.
-				mutableState.ClearStickyTaskQueue()
+				mutableState.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
 			}
 
 			if currentTaskQueue.Kind == enumspb.TASK_QUEUE_KIND_NORMAL &&
@@ -160,6 +211,16 @@ func Invoke(
 				return nil, err
 			}
 
+			var workerControlQueue string
+			if req.PollRequest.GetCapabilities().GetSupportsWorkflowHeartbeatNotification() {
+				workerControlQueue = req.PollRequest.GetWorkerControlTaskQueue()
+			}
+			// The worker this workflow is bound to once this task starts, recorded on the started event. Mutable state
+			// is only updated further below, by BindExclusiveWorker and UpdateNonExclusiveWorkerBinding.
+			var sessionInfo *sessionpb.SessionInfo
+			if workerQueue := taskqueue.SessionWorkerStickyQueue(req.PollRequest.GetSessionOptions(), req.PollRequest.GetWorkerInstanceKey()); workerQueue != "" {
+				sessionInfo = &sessionpb.SessionInfo{ExclusiveWorker: workerIsSingleSession != nil, WorkerQueue: workerQueue}
+			}
 			_, workflowTask, err = mutableState.AddWorkflowTaskStartedEvent(
 				scheduledEventID,
 				requestID,
@@ -171,18 +232,30 @@ func Invoke(
 				false,
 				req.TargetDeploymentVersion,
 				req.TaskDispatchRevisionNumber,
+				workerControlQueue,
+				sessionInfo,
 			)
 			if err != nil {
 				// Unable to add WorkflowTaskStarted event to history
 				return nil, err
 			}
 
-			if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
-				updateAction.Noop = true
-			} else {
-				// If the wft is speculative MS changes are not persisted, so the possibly started
-				// transition by the StartDeploymentTransition call above won't be persisted. This is OK
-				// because once the speculative task completes the transition will be applied
+			newSingleSessionBinding := workerIsSingleSession != nil && !workflowIsExclusivelyBound
+			if newSingleSessionBinding {
+				// Bind only once the started event is added, so a rejected start binds nothing, and the binding commits in
+				// the same transaction as the started event.
+				if err := mutableState.BindExclusiveWorker(workerStableIdentity); err != nil {
+					return nil, err
+				}
+				// TODO (Shivam): A single-session worker can acquire a workflow that already has a non-exclusive binding.
+				// Its session activities stay queued at the previously bound worker. Decide how exclusive and non-exclusive
+				// workers on one task queue interact (reschedule, reject the acquisition, or keep unsupported).
+			}
+
+			if workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
+				// Start the deployment transition here only for a normal WFT. For a speculative WFT,
+				// even when dirty mutable state causes the start to be persisted, the transition can
+				// wait because once the speculative task completes it will be applied
 				// automatically based on wft completion info. If the speculative task fails or times
 				// out, future wft will be redirected by matching again and the transition will
 				// eventually happen. If an activity starts while the speculative is also started on the
@@ -226,6 +299,18 @@ func Invoke(
 				metrics.WorkerDeploymentBuildIDTag(pollerDeployment.GetBuildId(), breakdownMetricsByBuildID),
 			)
 
+			// Runs after the deployment transition, which clears stickiness, so the session follows this worker.
+			var bindingUpdated bool
+			if workerIsSingleSession == nil {
+				bindingUpdated, err = mutableState.UpdateNonExclusiveWorkerBinding(
+					req.PollRequest.GetSessionOptions(),
+					req.PollRequest.GetWorkerInstanceKey(),
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+
 			resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 				ctx,
 				mutableState,
@@ -238,6 +323,16 @@ func Invoke(
 				return nil, err
 			}
 
+			if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
+				// A speculative workflow task can remain in memory only if starting it did not
+				// produce changes that need to be persisted. Otherwise, closing the transaction
+				// converts it to a normal workflow task and persists all of the changes.
+				// A new binding is not tracked by IsDirty, so it is checked explicitly.
+				updateAction.Noop = !newSingleSessionBinding && !bindingUpdated && !mutableState.IsDirty()
+			}
+			// A worker that bound the workflow polled the normal queue, not the sticky queue the binding now points at.
+			sessionWorkerHasNoCache = mutableState.SessionWorkerQueue() != "" &&
+				req.PollRequest.GetTaskQueue().GetName() != mutableState.CurrentTaskQueue().GetName()
 			return updateAction, nil
 		},
 		nil,
@@ -260,6 +355,7 @@ func Invoke(
 		eventNotifier,
 		persistenceVisibilityMgr,
 		resp,
+		sessionWorkerHasNoCache,
 	)
 	if err != nil {
 		return nil, err
@@ -277,11 +373,15 @@ func setHistoryForRecordWfTaskStartedResp(
 	eventNotifier events.Notifier,
 	persistenceVisibilityMgr manager.VisibilityManager,
 	response *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory,
+	sessionWorkerHasNoCache bool,
 ) (retError error) {
 
 	firstEventID := common.FirstEventID
 	nextEventID := response.GetNextEventId()
-	if response.GetStickyExecutionEnabled() {
+	// A session worker that did not poll the workflow's sticky queue, such as one that just bound the workflow from the
+	// normal queue, has nothing cached. Non session workers that use the sticky queue still use the GetStickyExecutionEnabled
+	// to determine if they need partial history.
+	if response.GetStickyExecutionEnabled() && !sessionWorkerHasNoCache {
 		// sticky tasks only need partial history
 		firstEventID = response.GetPreviousStartedEventId() + 1
 	}

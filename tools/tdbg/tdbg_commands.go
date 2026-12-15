@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/urfave/cli/v2"
 	commonpb "go.temporal.io/api/common/v1"
@@ -20,8 +21,14 @@ func getCommands(
 	taskCategoryRegistry tasks.TaskCategoryRegistry,
 	prompterFactory PrompterFactory,
 	taskBlobEncoder TaskBlobEncoder,
+	namespaceReplicationOptions namespaceReplicationOptions,
 ) []*cli.Command {
 	return []*cli.Command{
+		{
+			Name:        "namespace",
+			Usage:       "Run admin operations on namespaces",
+			Subcommands: newNamespaceReplicationCommands(clientFactory, namespaceReplicationOptions, prompterFactory),
+		},
 		{
 			Name:        "execution",
 			Aliases:     []string{"e", "w", "workflow"},
@@ -74,6 +81,18 @@ func getCommands(
 			Name:        "delegated-batch",
 			Usage:       "Delegate workflow or activity termination or deletion from a user namespace to temporal-system",
 			Subcommands: newAdminBatchCommands(clientFactory, prompterFactory),
+		},
+		{
+			Name:        "visibility",
+			Aliases:     []string{"vis"},
+			Usage:       "Run admin operation on visibility",
+			Subcommands: newAdminVisibilityCommands(clientFactory),
+		},
+		{
+			Name:        "worker-deployment",
+			Aliases:     []string{"wd"},
+			Usage:       "Run admin operation on a Worker Deployment",
+			Subcommands: newAdminWorkerDeploymentCommands(clientFactory),
 		},
 		{
 			Name:        "decode",
@@ -181,6 +200,60 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 			},
 		},
 		{
+			Name:  "scan-nexus-chasm",
+			Usage: "Read-only snapshot scan for running workflows with old pending CHASM-backed Nexus operations; results require operator review",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    FlagVisibilityQuery,
+					Aliases: FlagVisibilityQueryAlias,
+					Value:   "ExecutionStatus = 'Running'",
+					Usage:   "Additional Visibility query. The scanner always restricts results to running workflows old enough to contain a qualifying operation.",
+				},
+				&cli.IntFlag{
+					Name:  FlagListRPS,
+					Value: 2,
+					Usage: "Maximum Visibility list requests per second.",
+				},
+				&cli.IntFlag{
+					Name:  FlagRPS,
+					Value: 5,
+					Usage: "Maximum combined DescribeMutableState and history requests per second.",
+				},
+				&cli.IntFlag{
+					Name:  FlagWorkers,
+					Value: 4,
+					Usage: "Maximum executions inspected concurrently.",
+				},
+				&cli.DurationFlag{
+					Name:  FlagMinPendingAge,
+					Value: 10 * time.Minute,
+					Usage: "Minimum age for selecting a pending CHASM Nexus operation as a candidate; age alone does not prove it is stuck.",
+				},
+				&cli.IntFlag{
+					Name:  FlagPageSize,
+					Value: 100,
+					Usage: "Visibility page size. A checkpoint is emitted only after the whole page is processed.",
+				},
+				&cli.IntFlag{
+					Name:  FlagMaxHistoryPages,
+					Value: 100,
+					Usage: "Maximum reverse-history pages read per matching execution.",
+				},
+				&cli.StringFlag{
+					Name:  FlagResumeToken,
+					Usage: "Opaque resume token from a prior checkpoint record. Resume continues the original time-bounded snapshot.",
+				},
+				&cli.StringFlag{
+					Name:  FlagOutput,
+					Value: "jsonl",
+					Usage: "Output format. Only jsonl is supported.",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminScanNexusChasm(c, clientFactory)
+			},
+		},
+		{
 			Name:    "refresh-tasks",
 			Aliases: []string{"rt"},
 			Usage:   "Refreshes all the tasks of a workflow",
@@ -206,7 +279,11 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 				},
 				&cli.StringFlag{
 					Name:  FlagVisibilityQuery,
-					Usage: "Visibility query to select workflows",
+					Usage: "Visibility query to select workflows. With --all-namespaces, the query cannot filter on custom search attributes; only system and predefined search attributes are supported. Set an accurate query (e.g. WorkflowType, TaskQueue, StartTime) so only the necessary executions are selected",
+				},
+				&cli.BoolFlag{
+					Name:  FlagAllNamespaces,
+					Usage: "Select executions in all namespaces, including temporal-system; requires --query. --namespace, TEMPORAL_CLI_NAMESPACE, --workflow-id and --run-id are ignored",
 				},
 				&cli.StringFlag{
 					Name:  FlagReason,
@@ -297,6 +374,35 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 			},
 			Action: func(c *cli.Context) error {
 				return AdminDeleteWorkflow(c, clientFactory, prompterFactory(c))
+			},
+		},
+	}
+}
+
+func newAdminWorkerDeploymentCommands(clientFactory ClientFactory) []*cli.Command {
+	return []*cli.Command{
+		{
+			Name:  "describe",
+			Usage: "Print a Worker Deployment's state as JSON, including its version count, as of the start of its current (or given) run",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagNamespace,
+					Usage:    "Namespace name",
+					Required: true,
+				},
+				&cli.StringFlag{
+					Name:     FlagDeploymentName,
+					Usage:    "Worker Deployment name",
+					Required: true,
+				},
+				&cli.StringFlag{
+					Name:    FlagRunID,
+					Aliases: FlagRunIDAlias,
+					Usage:   "Run ID of the Worker Deployment workflow (default: current run)",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminDescribeWorkerDeployment(c, clientFactory)
 			},
 		},
 	}
@@ -1145,6 +1251,52 @@ func getDLQFlags(taskCategoryRegistry tasks.TaskCategoryRegistry) []cli.Flag {
 		&cli.StringFlag{
 			Name:  FlagTargetCluster,
 			Usage: "Target cluster, v2 only. If not provided, current cluster is used.",
+		},
+	}
+}
+
+func newAdminVisibilityCommands(clientFactory ClientFactory) []*cli.Command {
+	return []*cli.Command{
+		{
+			Name:  "list",
+			Usage: "List executions.",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    FlagVisibilityQuery,
+					Aliases: FlagVisibilityQueryAlias,
+					Usage:   "Visibility query to select workflows",
+				},
+				&cli.IntFlag{
+					Name:  FlagPageSize,
+					Value: 10,
+					Usage: "Result page size",
+				},
+				&cli.BoolFlag{
+					Name:  FlagMore,
+					Usage: "List more pages, default is to list one page of default page size 10",
+				},
+				&cli.BoolFlag{
+					Name:  FlagPrintJSON,
+					Usage: "Print in raw json format",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminListExecutions(c, clientFactory)
+			},
+		},
+		{
+			Name:  "count",
+			Usage: "Count executions.",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    FlagVisibilityQuery,
+					Aliases: FlagVisibilityQueryAlias,
+					Usage:   "Visibility query to select workflows",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminCountExecutions(c, clientFactory)
+			},
 		},
 	}
 }

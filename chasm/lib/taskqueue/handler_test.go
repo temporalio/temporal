@@ -144,9 +144,9 @@ func TestTaskQueueUserDataLogsErrorsExceptNotFound(t *testing.T) {
 					Level:   testlogger.Error,
 					Message: "Failed to read task queue user data from CHASM",
 					Tags: map[string]any{
-						"error":              err.Error(),
-						"wf-namespace-id":    req.NamespaceId,
-						"wf-task-queue-name": req.TaskQueue,
+						"error":           err.Error(),
+						"wf-namespace-id": req.NamespaceId,
+						"task-queue-name": req.TaskQueue,
 					},
 				})
 			}

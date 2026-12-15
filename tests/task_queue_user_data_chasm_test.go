@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -79,8 +80,16 @@ func requireTaskQueueUserDataChasmSnapshot(t *testing.T, env *testcore.TestEnv, 
 	}, 15*time.Second, 50*time.Millisecond)
 }
 
-func TestTaskQueueUserDataChasmBootstrap(t *testing.T) {
-	t.Parallel()
+type TaskQueueUserDataChasmSuite struct {
+	parallelsuite.Suite[*TaskQueueUserDataChasmSuite]
+}
+
+func TestTaskQueueUserDataChasmSuite(t *testing.T) {
+	parallelsuite.Run(t, &TaskQueueUserDataChasmSuite{})
+}
+
+func (s *TaskQueueUserDataChasmSuite) TestBootstrap() {
+	t := s.T()
 	env := newTaskQueueUserDataChasmEnv(t, false, testcore.WithDedicatedCluster())
 	taskQueue := testvars.New(t).TaskQueue().GetName()
 	ctx := testcore.NewContext(t.Context())
@@ -90,13 +99,13 @@ func TestTaskQueueUserDataChasmBootstrap(t *testing.T) {
 		updateTaskQueueUserDataConfig(t, env, taskQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, weight)
 	}
 	db := readTaskQueueUserDataFromDB(t, env, taskQueue)
-	require.Equal(t, int64(3), db.Version)
+	s.Equal(int64(3), db.GetVersion())
 	_, err := client.GetTaskQueueUserData(ctx, taskQueueUserDataSnapshotRequest(env, taskQueue))
-	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+	s.ErrorAs(err, new(*serviceerror.NotFound))
 
 	env.OverrideDynamicConfig(dynamicconfig.MatchingTaskQueueUserDataWriteToChasm, true)
 	reloadTaskQueueUserData(t, env, taskQueue)
-	expected := &taskqueuepb.GetTaskQueueUserDataResponse{Version: 1, PerType: db.Data.PerType, Clock: db.Data.Clock}
+	expected := &taskqueuepb.GetTaskQueueUserDataResponse{Version: 1, PerType: db.GetData().GetPerType(), Clock: db.GetData().GetClock()}
 	requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, expected)
 
 	reloadTaskQueueUserData(t, env, taskQueue)
@@ -108,13 +117,13 @@ func TestTaskQueueUserDataChasmBootstrap(t *testing.T) {
 	_, err = env.GetTestCluster().MatchingClient().GetTaskQueueUserData(ctx, &matchingservice.GetTaskQueueUserDataRequest{
 		NamespaceId: env.NamespaceID().String(), TaskQueue: emptyTaskQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 	_, err = client.GetTaskQueueUserData(ctx, taskQueueUserDataSnapshotRequest(env, emptyTaskQueue))
-	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+	s.ErrorAs(err, new(*serviceerror.NotFound))
 }
 
-func TestTaskQueueUserDataChasmDualWrite(t *testing.T) {
-	t.Parallel()
+func (s *TaskQueueUserDataChasmSuite) TestDualWrite() {
+	t := s.T()
 	env := newTaskQueueUserDataChasmEnv(t, true)
 	taskQueue := testvars.New(t).TaskQueue().GetName()
 	for index, update := range []struct {
@@ -128,13 +137,12 @@ func TestTaskQueueUserDataChasmDualWrite(t *testing.T) {
 		updateTaskQueueUserDataConfig(t, env, taskQueue, update.taskType, update.weight)
 		db := readTaskQueueUserDataFromDB(t, env, taskQueue)
 		requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &taskqueuepb.GetTaskQueueUserDataResponse{
-			Version: int64(index + 1), PerType: db.Data.PerType, Clock: db.Data.Clock,
+			Version: int64(index + 1), PerType: db.GetData().GetPerType(), Clock: db.GetData().GetClock(),
 		})
 	}
 }
 
-func TestTaskQueueUserDataChasmBootstrapClockOrdering(t *testing.T) {
-	t.Parallel()
+func (s *TaskQueueUserDataChasmSuite) TestBootstrapClockOrdering() {
 	for _, testCase := range []struct {
 		name        string
 		offset      int64
@@ -142,26 +150,26 @@ func TestTaskQueueUserDataChasmBootstrapClockOrdering(t *testing.T) {
 	}{
 		{"DB newer", -1, 2}, {"equal clocks", 0, 1}, {"CHASM newer", 1, 1},
 	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(testCase.name, func(s *TaskQueueUserDataChasmSuite) {
+			t := s.T()
 			env := newTaskQueueUserDataChasmEnv(t, false)
 			taskQueue := testvars.New(t).TaskQueue().GetName()
 			updateTaskQueueUserDataConfig(t, env, taskQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
 			db := readTaskQueueUserDataFromDB(t, env, taskQueue)
-			clock := common.CloneProto(db.Data.Clock)
+			clock := common.CloneProto(db.GetData().GetClock())
 			clock.WallClock += testCase.offset
 			client := env.GetTestCluster().TaskQueueUserDataClient()
 			_, err := client.UpsertTaskQueueUserData(testcore.NewContext(t.Context()), &taskqueuepb.UpsertTaskQueueUserDataRequest{
-				NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue, PerType: db.Data.PerType, Clock: clock,
+				NamespaceId: env.NamespaceID().String(), TaskQueue: taskQueue, PerType: db.GetData().GetPerType(), Clock: clock,
 			})
-			require.NoError(t, err)
+			s.NoError(err)
 			env.OverrideDynamicConfig(dynamicconfig.MatchingTaskQueueUserDataWriteToChasm, true)
 			reloadTaskQueueUserData(t, env, taskQueue)
 			if testCase.offset < 0 {
-				clock = db.Data.Clock
+				clock = db.GetData().GetClock()
 			}
 			requireTaskQueueUserDataChasmSnapshot(t, env, taskQueue, &taskqueuepb.GetTaskQueueUserDataResponse{
-				Version: testCase.wantVersion, PerType: db.Data.PerType, Clock: clock,
+				Version: testCase.wantVersion, PerType: db.GetData().GetPerType(), Clock: clock,
 			})
 		})
 	}

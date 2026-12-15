@@ -11,7 +11,6 @@ import (
 	schedulepb "go.temporal.io/api/schedule/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
 	"go.temporal.io/server/chasm/lib/scheduler"
@@ -21,7 +20,6 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/testing/testlogger"
-	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/tasks"
 	legacyscheduler "go.temporal.io/server/service/worker/scheduler"
 	"go.uber.org/mock/gomock"
@@ -38,14 +36,11 @@ const (
 	defaultCatchupWindow = 5 * time.Minute
 )
 
-// newLegacySpecBuilder builds a legacy SpecBuilder with the given warn/max compute-limit bounds.
-// A value of 0 means "use the default" (GetNextTime treats a non-positive bound as its default).
+// A bound of 0 means the default (GetNextTime treats a non-positive bound as its default).
 func newLegacySpecBuilder(warnIter, maxIter int) *legacyscheduler.SpecBuilder {
 	return legacyscheduler.NewSpecBuilder(func() int { return warnIter }, func() int { return maxIter })
 }
 
-// defaultSchedule returns a protobuf definition for a schedule matching this
-// package's other testing defaults.
 func defaultSchedule() *schedulepb.Schedule {
 	return &schedulepb.Schedule{
 		Spec: &schedulepb.ScheduleSpec{
@@ -136,7 +131,6 @@ func newTestLibrary(logger log.Logger, specProcessor scheduler.SpecProcessor) *s
 	)
 }
 
-// testEnv holds all components needed for scheduler tests.
 type testEnv struct {
 	t             *testing.T
 	Ctrl          *gomock.Controller
@@ -146,52 +140,34 @@ type testEnv struct {
 	TimeSource    *clock.EventTimeSource
 	Scheduler     *scheduler.Scheduler
 	SpecProcessor scheduler.SpecProcessor
-	MockEngine    *chasm.MockEngine
 	Logger        log.Logger
 
-	// allowStuckReason, when non-empty, suppresses the stuckness invariant
-	// asserted by CloseTransaction. See AllowStuck.
+	engine  *chasmtest.Engine
+	rootRef chasm.ComponentRef
+
 	allowStuckReason string
 }
 
-// testEnvConfig holds configuration options for testEnv.
 type testEnvConfig struct {
-	specProcessor  scheduler.SpecProcessor
-	withMockEngine bool
-	schedule       *schedulepb.Schedule
+	specProcessor scheduler.SpecProcessor
+	schedule      *schedulepb.Schedule
 }
 
-// testEnvOption is a functional option for configuring testEnv.
 type testEnvOption func(*testEnvConfig)
 
-// withSpecProcessor configures testEnv with a custom SpecProcessor.
-// By default, testEnv uses a real SpecProcessor. Use this option only
-// when you need to mock specific SpecProcessor behavior (e.g., simulating failures).
 func withSpecProcessor(sp scheduler.SpecProcessor) testEnvOption {
 	return func(c *testEnvConfig) {
 		c.specProcessor = sp
 	}
 }
 
-// withMockEngine configures testEnv to include a mock CHASM engine for side-effect tasks.
-func withMockEngine() testEnvOption {
-	return func(c *testEnvConfig) {
-		c.withMockEngine = true
-	}
-}
-
-// withSchedule overrides defaultSchedule(), for tests that need a spec other
-// than the package default 1-minute interval (e.g. an exhausted spec, which is
-// what drives the Generator into its idle branch).
 func withSchedule(schedule *schedulepb.Schedule) testEnvOption {
 	return func(c *testEnvConfig) {
 		c.schedule = schedule
 	}
 }
 
-// expiredSchedule returns a schedule whose spec has already ended, so the
-// Generator finds no next wakeup and takes its idle branch. This is the shape
-// of a real schedule that has run to the end of its subscription window.
+// expiredSchedule's spec has already ended, so the Generator finds no next wakeup and goes idle.
 func expiredSchedule(now time.Time) *schedulepb.Schedule {
 	schedule := defaultSchedule()
 	schedule.Spec.StartTime = timestamppb.New(now.Add(-2 * time.Hour))
@@ -199,7 +175,6 @@ func expiredSchedule(now time.Time) *schedulepb.Schedule {
 	return schedule
 }
 
-// newRealSpecProcessor creates a real SpecProcessor for tests.
 func newRealSpecProcessor(ctrl *gomock.Controller, logger log.Logger) scheduler.SpecProcessor {
 	mockMetrics := metrics.NewMockHandler(ctrl)
 	mockMetrics.EXPECT().Counter(gomock.Any()).Return(metrics.NoopCounterMetricFunc).AnyTimes()
@@ -214,26 +189,20 @@ func newRealSpecProcessor(ctrl *gomock.Controller, logger log.Logger) scheduler.
 	)
 }
 
-// engineTestConfig holds configuration options for newTestEngineContext.
 type engineTestConfig struct {
 	specProcessor scheduler.SpecProcessor
 	timeSource    *clock.EventTimeSource
 	engineOpts    []chasmtest.EngineOption
 }
 
-// engineTestOption is a functional option for configuring newTestEngineContext.
 type engineTestOption func(*engineTestConfig)
 
-// withEngineSpecProcessor configures newTestEngineContext with a custom
-// SpecProcessor, instead of the default real one.
 func withEngineSpecProcessor(sp scheduler.SpecProcessor) engineTestOption {
 	return func(c *engineTestConfig) {
 		c.specProcessor = sp
 	}
 }
 
-// withEngineTimeSource configures the CHASM test engine with a controllable
-// time source, for tests that need to advance time explicitly.
 func withEngineTimeSource(ts *clock.EventTimeSource) engineTestOption {
 	return func(c *engineTestConfig) {
 		c.timeSource = ts
@@ -247,6 +216,12 @@ func withEngineMetricsHandler(handler metrics.Handler) engineTestOption {
 	}
 }
 
+func withEngineNamespaceName(name string) engineTestOption {
+	return func(c *engineTestConfig) {
+		c.engineOpts = append(c.engineOpts, chasmtest.WithNamespaceName(namespaceID, name))
+	}
+}
+
 func newEngineTestConfig(opts ...engineTestOption) *engineTestConfig {
 	config := &engineTestConfig{}
 	for _, opt := range opts {
@@ -255,10 +230,6 @@ func newEngineTestConfig(opts ...engineTestOption) *engineTestConfig {
 	return config
 }
 
-// newTestEngineContext builds a CHASM registry with the core and scheduler
-// libraries registered, wraps it in a chasmtest.Engine, and returns the
-// engine along with an engine-bound context ready for chasm.StartExecution /
-// ReadComponent / etc.
 func newTestEngineContext(t *testing.T, logger log.Logger, opts ...engineTestOption) (*chasmtest.Engine, context.Context) {
 	return newTestEngineContextFromConfig(t, logger, newEngineTestConfig(opts...))
 }
@@ -273,9 +244,7 @@ func newTestEngineContextFromConfig(
 		specProcessor = newRealSpecProcessor(gomock.NewController(t), logger)
 	}
 
-	registry := chasm.NewRegistry(logger)
-	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
-	require.NoError(t, registry.Register(newTestLibrary(logger, specProcessor)))
+	registry := newTestRegistry(t, logger, specProcessor)
 
 	config.engineOpts = append(config.engineOpts, chasmtest.WithInvariantCheck(
 		func(t *testing.T, node *chasm.Node, root chasm.RootComponent) {
@@ -286,9 +255,7 @@ func newTestEngineContextFromConfig(
 	return engine, chasm.NewEngineContext(context.Background(), engine)
 }
 
-// schedulerTestEngine bundles a CHASM test engine, a created Scheduler root
-// component, and convenience accessors, for tests that drive a Scheduler
-// through its actual task handlers rather than the newTestEnv rapid harness.
+// schedulerTestEngine drives a Scheduler through its real task handlers and engine paths, unlike testEnv.
 type schedulerTestEngine struct {
 	engine     *chasmtest.Engine
 	engineCtx  context.Context
@@ -297,10 +264,7 @@ type schedulerTestEngine struct {
 	timeSource *clock.EventTimeSource
 }
 
-// newSchedulerTestEngine builds a schedulerTestEngine and creates a schedule
-// on it via the real CreateSchedule handler path. If no time source is
-// supplied via withEngineTimeSource, a controllable one is created and
-// wired in automatically.
+// If no time source is supplied, a controllable one is wired in.
 func newSchedulerTestEngine(
 	t *testing.T,
 	schedule *schedulepb.Schedule,
@@ -339,8 +303,6 @@ func newSchedulerTestEngine(
 	}
 }
 
-// updateScheduler runs update against the Scheduler root component through
-// the engine's UpdateComponent path.
 func (e *schedulerTestEngine) updateScheduler(
 	update func(*scheduler.Scheduler, chasm.MutableContext) error,
 ) error {
@@ -355,8 +317,6 @@ func (e *schedulerTestEngine) updateScheduler(
 	return err
 }
 
-// readScheduler runs read against the Scheduler root component through the
-// engine's read-only ReadComponent path.
 func (e *schedulerTestEngine) readScheduler(
 	read func(*scheduler.Scheduler, chasm.Context) error,
 ) error {
@@ -371,7 +331,6 @@ func (e *schedulerTestEngine) readScheduler(
 	return err
 }
 
-// newTestEnv creates a new test environment with the given options.
 func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 	config := &testEnvConfig{}
 	for _, opt := range opts {
@@ -380,22 +339,12 @@ func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 
 	ctrl := gomock.NewController(t)
 	logger := testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly)
-	nodePathEncoder := chasm.DefaultPathEncoder
 
-	// Configure spec processor: use custom if provided, otherwise use real.
 	var specProcessor scheduler.SpecProcessor
 	if config.specProcessor != nil {
 		specProcessor = config.specProcessor
 	} else {
 		specProcessor = newRealSpecProcessor(ctrl, logger)
-	}
-
-	registry := chasm.NewRegistry(logger)
-	if err := registry.Register(&chasm.CoreLibrary{}); err != nil {
-		t.Fatalf("failed to register core library: %v", err)
-	}
-	if err := registry.Register(newTestLibrary(logger, specProcessor)); err != nil {
-		t.Fatalf("failed to register scheduler library: %v", err)
 	}
 
 	timeSource := clock.NewEventTimeSource()
@@ -407,102 +356,77 @@ func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 		schedule = defaultSchedule()
 	}
 
-	tv := testvars.New(t)
-	nodeBackend := &chasm.MockNodeBackend{
-		HandleNow:                 timeSource.Now,
-		HandleNextTransitionCount: func() int64 { return 2 },
-		HandleGetCurrentVersion:   func() int64 { return 1 },
-		HandleGetWorkflowKey:      tv.Any().WorkflowKey,
-		HandleIsWorkflow:          func() bool { return false },
-		HandleGetNamespaceEntry:   tv.Namespace,
-		HandleCurrentVersionedTransition: func() *persistencespb.VersionedTransition {
-			return &persistencespb.VersionedTransition{
-				NamespaceFailoverVersion: 1,
-				TransitionCount:          1,
-			}
-		},
-	}
-
-	node := chasm.NewEmptyTree(registry, nodeBackend, nodePathEncoder, logger, metrics.NoopMetricsHandler)
-	ctx := chasm.NewMutableContext(context.Background(), node)
-	sched, err := scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, schedule, nil)
-	if err != nil {
-		t.Fatalf("failed to create scheduler: %v", err)
-	}
-	if err = node.SetRootComponent(sched); err != nil {
-		t.Fatalf("failed to set root component: %v", err)
-	}
-
-	// Advance Generator's high water mark to 'now'.
-	generator := sched.Generator.Get(ctx)
-	generator.LastProcessedTime = timestamppb.New(now)
-
-	_, err = node.CloseTransaction()
-	if err != nil {
-		t.Fatalf("failed to close initial transaction: %v", err)
-	}
-
-	env := &testEnv{
-		t:             t,
-		Ctrl:          ctrl,
-		Registry:      registry,
-		Node:          node,
-		NodeBackend:   nodeBackend,
-		TimeSource:    timeSource,
-		Scheduler:     sched,
-		SpecProcessor: specProcessor,
-		Logger:        logger,
-	}
-
-	if config.withMockEngine {
-		env.MockEngine = chasm.NewMockEngine(ctrl)
-	}
+	env := startTestEnv(t, logger, specProcessor, timeSource, func(ctx chasm.MutableContext) (*scheduler.Scheduler, error) {
+		sched, err := scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, schedule, nil)
+		if err != nil {
+			return nil, err
+		}
+		sched.Generator.Get(ctx).LastProcessedTime = timestamppb.New(now)
+		return sched, nil
+	})
+	env.Ctrl = ctrl
 
 	return env
 }
 
-// MutableContext returns a new mutable CHASM context.
+func startTestEnv(
+	t *testing.T,
+	logger log.Logger,
+	specProcessor scheduler.SpecProcessor,
+	timeSource *clock.EventTimeSource,
+	startFn func(chasm.MutableContext) (*scheduler.Scheduler, error),
+) *testEnv {
+	env := &testEnv{
+		t:             t,
+		TimeSource:    timeSource,
+		SpecProcessor: specProcessor,
+		Logger:        logger,
+	}
+	env.Registry = newTestRegistry(t, logger, specProcessor)
+	env.engine = chasmtest.NewEngine(t, env.Registry,
+		chasmtest.WithTimeSource(timeSource),
+		chasmtest.WithNamespaceName(namespaceID, namespace),
+		chasmtest.WithInvariantCheck(env.checkInvariants),
+	)
+	env.rootRef = startTestExecution(t, env.engine, func(ctx chasm.MutableContext) (*scheduler.Scheduler, error) {
+		sched, err := startFn(ctx)
+		env.Scheduler = sched
+		return sched, err
+	})
+
+	var err error
+	if env.Node, err = env.engine.NodeForRef(env.rootRef); err != nil {
+		t.Fatalf("failed to get execution node: %v", err)
+	}
+	if env.NodeBackend, err = env.engine.BackendForRef(env.rootRef); err != nil {
+		t.Fatalf("failed to get execution backend: %v", err)
+	}
+	return env
+}
+
 func (e *testEnv) MutableContext() chasm.MutableContext {
 	return chasm.NewMutableContext(context.Background(), e.Node)
 }
 
-// ReadContext returns a new read-only CHASM context.
 func (e *testEnv) ReadContext() chasm.Context {
 	return chasm.NewContext(context.Background(), e.Node)
 }
 
-// CloseTransaction closes the current CHASM transaction and then asserts the
-// stuckness invariant: a scheduler that is not in a terminal state must carry
-// at least one live logical task, or nothing will ever wake it again.
-//
-// This runs on every test in the package that closes through testEnv, so the
-// existing suite doubles as a stuckness detector at no extra cost. Tests that
-// deliberately construct a state with no pending work must opt out explicitly
-// via AllowStuck.
-//
-// The invariant is checked only on a successful close, since Node.Snapshot
-// requires a clean tree.
+// CloseTransaction asserts the stuckness invariant on every successful close: a non-terminal scheduler
+// must carry at least one live logical task, or nothing will ever wake it. Opt out with AllowStuck.
 func (e *testEnv) CloseTransaction() error {
 	e.t.Helper()
-
-	_, err := e.Node.CloseTransaction()
-	if err != nil {
-		return err
-	}
-	if e.allowStuckReason == "" {
-		requireNotStuck(e.t, e.Node, e.Scheduler)
-		requireIdleCloseTimeBacked(e.t, e.Registry, e.Node, e.Scheduler)
-	}
-	return nil
+	return e.engine.CloseTransaction(context.Background(), e.rootRef)
 }
 
-// AllowStuck opts this test out of the stuckness invariant asserted by
-// CloseTransaction, for tests that deliberately drive the scheduler into a
-// state with no pending work.
-//
-// reason is mandatory: an unexplained opt-out is indistinguishable from a
-// silently tolerated bug, and the set of tests that need one is itself a
-// finding worth reviewing.
+func (e *testEnv) checkInvariants(t *testing.T, node *chasm.Node, root chasm.RootComponent) {
+	t.Helper()
+	if e.allowStuckReason == "" {
+		requireValidSchedulerState(t, e.Registry, node, root)
+	}
+}
+
+// AllowStuck opts out of the stuckness invariant. reason is mandatory so every opt-out stays reviewable.
 func (e *testEnv) AllowStuck(reason string) {
 	e.t.Helper()
 	if reason == "" {
@@ -511,7 +435,6 @@ func (e *testEnv) AllowStuck(reason string) {
 	e.allowStuckReason = reason
 }
 
-// HasTask returns true if the given task type was added with the given visibilityTime.
 func (e *testEnv) HasTask(task any, visibilityTime time.Time) bool {
 	taskType := reflect.TypeOf(task)
 	for _, categoryTasks := range e.NodeBackend.TasksByCategory {
@@ -525,8 +448,7 @@ func (e *testEnv) HasTask(task any, visibilityTime time.Time) bool {
 	return false
 }
 
-// HasTaskInCategory is like HasTask but scoped to a single queue category, to
-// distinguish tasks that share a physical type but land in different queues.
+// HasTaskInCategory distinguishes tasks that share a physical type but land in different queues.
 func (e *testEnv) HasTaskInCategory(task any, category tasks.Category, visibilityTime time.Time) bool {
 	taskType := reflect.TypeOf(task)
 	for _, t := range e.NodeBackend.TasksByCategory[category] {
@@ -538,85 +460,63 @@ func (e *testEnv) HasTaskInCategory(task any, category tasks.Category, visibilit
 	return false
 }
 
-// EngineContext returns a context with a mock engine. Requires withMockEngine().
 func (e *testEnv) EngineContext() context.Context {
-	if e.MockEngine == nil {
-		e.t.Fatal("EngineContext requires withMockEngine() option")
-	}
-	return chasm.NewEngineContext(context.Background(), e.MockEngine)
+	return chasm.NewEngineContext(context.Background(), e.engine)
 }
 
-// ExpectReadComponent sets up mock expectations for reading a component.
-func (e *testEnv) ExpectReadComponent(ctx chasm.Context, returnedComponent chasm.Component) {
-	if e.MockEngine == nil {
-		e.t.Fatal("ExpectReadComponent requires withMockEngine() option")
-	}
-	e.MockEngine.EXPECT().ReadComponent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ chasm.ComponentRef, readFn func(chasm.Context, chasm.Component) error, _ ...chasm.TransitionOption) error {
-			return readFn(ctx, returnedComponent)
-		}).Times(1)
+func (e *testEnv) ComponentRef(ctx chasm.Context, component chasm.Component) chasm.ComponentRef {
+	e.t.Helper()
+	serialized, err := ctx.Ref(component)
+	require.NoError(e.t, err)
+	ref, err := chasm.DeserializeComponentRef(serialized)
+	require.NoError(e.t, err)
+	return ref
 }
 
-// ExpectUpdateComponent sets up mock expectations for updating a component.
-func (e *testEnv) ExpectUpdateComponent(ctx chasm.MutableContext, componentToUpdate chasm.Component) {
-	if e.MockEngine == nil {
-		e.t.Fatal("ExpectUpdateComponent requires withMockEngine() option")
-	}
-	e.MockEngine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
-			err := updateFn(ctx, componentToUpdate)
-			return nil, err
-		}).Times(1)
-}
-
-type testInfra struct {
-	node        *chasm.Node
-	nodeBackend *chasm.MockNodeBackend
-	logger      log.Logger
-}
-
-// setupTestInfra creates the common test infrastructure for scheduler tests.
-func setupTestInfra(t *testing.T, specProcessor scheduler.SpecProcessor) *testInfra {
-	nodeBackend := &chasm.MockNodeBackend{}
-	logger := testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly)
-	nodePathEncoder := chasm.DefaultPathEncoder
-
+func newTestRegistry(t *testing.T, logger log.Logger, specProcessor scheduler.SpecProcessor) *chasm.Registry {
 	registry := chasm.NewRegistry(logger)
-	err := registry.Register(&chasm.CoreLibrary{})
-	if err != nil {
+	if err := registry.Register(&chasm.CoreLibrary{}); err != nil {
 		t.Fatalf("failed to register core library: %v", err)
 	}
-	err = registry.Register(newTestLibrary(logger, specProcessor))
-	if err != nil {
+	if err := registry.Register(newTestLibrary(logger, specProcessor)); err != nil {
 		t.Fatalf("failed to register scheduler library: %v", err)
 	}
+	return registry
+}
 
+func startTestExecution(
+	t *testing.T,
+	engine *chasmtest.Engine,
+	startFn func(chasm.MutableContext) (*scheduler.Scheduler, error),
+) chasm.ComponentRef {
+	ref := chasm.NewComponentRef[*scheduler.Scheduler](chasm.ExecutionKey{
+		NamespaceID: namespaceID,
+		BusinessID:  scheduleID,
+	})
+	_, err := engine.StartExecution(context.Background(), ref, func(ctx chasm.MutableContext) (chasm.RootComponent, error) {
+		return startFn(ctx)
+	})
+	if err != nil {
+		t.Fatalf("failed to start scheduler execution: %v", err)
+	}
+	return ref
+}
+
+func setupExecutionForTest(
+	t *testing.T,
+	specProcessor scheduler.SpecProcessor,
+	startFn func(chasm.MutableContext) (*scheduler.Scheduler, error),
+) (*scheduler.Scheduler, chasm.MutableContext, *testEnv) {
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly)
 	timeSource := clock.NewEventTimeSource()
 	timeSource.Update(time.Now())
 
-	tv := testvars.New(t)
-	nodeBackend.HandleNow = timeSource.Now
-	nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
-	nodeBackend.HandleGetCurrentVersion = func() int64 { return 1 }
-	nodeBackend.HandleGetWorkflowKey = tv.Any().WorkflowKey
-	nodeBackend.HandleIsWorkflow = func() bool { return false }
-	nodeBackend.HandleGetNamespaceEntry = tv.Namespace
-	nodeBackend.HandleCurrentVersionedTransition = func() *persistencespb.VersionedTransition {
-		return &persistencespb.VersionedTransition{
-			NamespaceFailoverVersion: 1,
-			TransitionCount:          1,
-		}
-	}
-
-	node := chasm.NewEmptyTree(registry, nodeBackend, nodePathEncoder, logger, metrics.NoopMetricsHandler)
-	return &testInfra{
-		node:        node,
-		nodeBackend: nodeBackend,
-		logger:      logger,
-	}
+	env := startTestEnv(t, logger, specProcessor, timeSource, startFn)
+	return env.Scheduler, env.MutableContext(), env
 }
 
-func setupSchedulerForTest(t *testing.T) (*scheduler.Scheduler, chasm.MutableContext, *chasm.Node) {
+// newFixedSpecProcessor always reports the next wakeup an hour from now.
+func newFixedSpecProcessor(t *testing.T) scheduler.SpecProcessor {
 	ctrl := gomock.NewController(t)
 	specProcessor := scheduler.NewMockSpecProcessor(ctrl)
 	specProcessor.EXPECT().ProcessTimeRange(
@@ -629,42 +529,34 @@ func setupSchedulerForTest(t *testing.T) (*scheduler.Scheduler, chasm.MutableCon
 		Next:    time.Now().Add(time.Hour),
 		Nominal: time.Now().Add(time.Hour),
 	}, nil).AnyTimes()
-
-	infra := setupTestInfra(t, specProcessor)
-	ctx := chasm.NewMutableContext(context.Background(), infra.node)
-	sched, err := scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, defaultSchedule(), nil)
-	if err != nil {
-		t.Fatalf("failed to create scheduler: %v", err)
-	}
-	err = infra.node.SetRootComponent(sched)
-	if err != nil {
-		t.Fatalf("failed to set root component: %v", err)
-	}
-	_, err = infra.node.CloseTransaction()
-	if err != nil {
-		t.Fatalf("failed to close initial transaction: %v", err)
-	}
-
-	ctx = chasm.NewMutableContext(context.Background(), infra.node)
-	return sched, ctx, infra.node
+	return specProcessor
 }
 
-func setupSentinelForTest(t *testing.T) (*scheduler.Scheduler, chasm.MutableContext, *chasm.Node) {
+func setupSchedulerForTest(t *testing.T) (*scheduler.Scheduler, chasm.MutableContext, *testEnv) {
+	return setupExecutionForTest(t, newFixedSpecProcessor(t), func(ctx chasm.MutableContext) (*scheduler.Scheduler, error) {
+		return scheduler.NewScheduler(ctx, namespace, namespaceID, scheduleID, defaultSchedule(), nil)
+	})
+}
+
+// inspect runs inside the start transaction, before any immediate tasks run.
+func setupMigratedSchedulerForTest(
+	t *testing.T,
+	req *schedulerpb.CreateFromMigrationStateRequest,
+	inspect func(*scheduler.Scheduler, chasm.MutableContext),
+) (*scheduler.Scheduler, chasm.MutableContext, *testEnv) {
+	return setupExecutionForTest(t, newFixedSpecProcessor(t), func(ctx chasm.MutableContext) (*scheduler.Scheduler, error) {
+		sched, err := scheduler.CreateSchedulerFromMigration(ctx, req)
+		require.NoError(t, err)
+		inspect(sched, ctx)
+		return sched, nil
+	})
+}
+
+func setupSentinelForTest(t *testing.T) (*scheduler.Scheduler, chasm.MutableContext, *testEnv) {
 	ctrl := gomock.NewController(t)
 	specProcessor := scheduler.NewMockSpecProcessor(ctrl)
 
-	infra := setupTestInfra(t, specProcessor)
-	ctx := chasm.NewMutableContext(context.Background(), infra.node)
-	sentinel := scheduler.NewSentinel(ctx, namespace, namespaceID, scheduleID)
-	err := infra.node.SetRootComponent(sentinel)
-	if err != nil {
-		t.Fatalf("failed to set root component: %v", err)
-	}
-	_, err = infra.node.CloseTransaction()
-	if err != nil {
-		t.Fatalf("failed to close initial transaction: %v", err)
-	}
-
-	ctx = chasm.NewMutableContext(context.Background(), infra.node)
-	return sentinel, ctx, infra.node
+	return setupExecutionForTest(t, specProcessor, func(ctx chasm.MutableContext) (*scheduler.Scheduler, error) {
+		return scheduler.NewSentinel(ctx, namespace, namespaceID, scheduleID), nil
+	})
 }

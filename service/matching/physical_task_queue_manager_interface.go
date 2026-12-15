@@ -40,12 +40,6 @@ type (
 		TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, error)
 		// SpoolTask spools a task to persistence to be matched asynchronously when a poller is available.
 		SpoolTask(taskInfo *persistencespb.TaskInfo) error
-		// TODO(pri): old matcher cleanup
-		ProcessSpooledTask(ctx context.Context, task *internalTask) error
-		// DispatchSpooledTask dispatches a task to a poller. When there are no pollers to pick
-		// up the task, this method will return error. Task will not be persisted to db
-		// TODO(pri): old matcher cleanup
-		DispatchSpooledTask(ctx context.Context, task *internalTask, userDataChanged <-chan struct{}) error
 		AddSpooledTask(task *internalTask) error
 		AddSpooledTaskToMatcher(task *internalTask) error
 		UserDataChanged()
@@ -67,6 +61,11 @@ type (
 		NonNegligibleBacklogPriority() priorityKey
 		GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus
 		UnloadFromPartitionManager(unloadCause)
+		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
+		// whether it emptied.
+		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.

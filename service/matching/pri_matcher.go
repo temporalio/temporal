@@ -4,22 +4,30 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/goro"
+	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // priTaskMatcher matches a task producer with a task consumer
@@ -34,14 +42,21 @@ type priTaskMatcher struct {
 	// Background context used for forwarding tasks. Closed when task queue is closed.
 	tqCtx context.Context
 
-	partition        tqid.Partition
-	fwdr             *priForwarder
-	client           matchingservice.MatchingServiceClient
-	validator        taskValidator
-	rateLimitManager *rateLimitManager
-	metricsHandler   metrics.Handler // namespace metric scope
-	logger           log.Logger
-	markAlive        func() // function to mark the physical task queue alive
+	partition                 tqid.Partition
+	fwdr                      *priForwarder
+	client                    matchingservice.MatchingServiceClient
+	validator                 taskValidator
+	rateLimitManager          *rateLimitManager
+	metricsHandler            metrics.Handler // namespace metric scope
+	logger                    log.Logger
+	markAlive                 func() // function to mark the physical task queue alive
+	isExclusiveWorkerAssigned func() bool
+	assignExclusiveWorker     func() error
+
+	// Single Session Acquisition knobs
+	singleSessionAcquisitionMutex      sync.Mutex
+	singleSessionAcquisitionInProgress bool
+	singleSessionAcquisitionCV         *locks.ConditionVariableImpl
 
 	priorityBacklogForwarders *goro.KeyedSet[remotePriorityBacklog]
 }
@@ -75,12 +90,11 @@ type remotePriorityBacklog struct {
 type remotePriorityBacklogSet = map[remotePriorityBacklog]struct{}
 
 var (
-	// TODO(pri): old matcher cleanup, move to here
-	// errNoRecentPoller = status.Error(codes.FailedPrecondition, "no poller seen for task queue recently, worker may be down")
+	errNoRecentPoller = status.Error(codes.FailedPrecondition, "no poller seen for task queue recently, worker may be down")
 
 	// This is a fake error used to force reprocessing of task redirection as used by versioning.
 	// Situations where we do this:
-	// - after validateTasksOnRoot maybe-validates a task (only local backlog)
+	// - after validateTasks maybe-validates a task (only local backlog)
 	// - when userdata changes, on in-mem tasks (may be either sync or local backlog)
 	// This must be an error type that taskReader will treat as transient and re-enqueue the task.
 	errReprocessTask      = serviceerror.NewCanceled("reprocess task")
@@ -101,6 +115,8 @@ func newPriTaskMatcher(
 	rateLimitManager *rateLimitManager,
 	onRateLimited func(),
 	markAlive func(),
+	isExclusiveWorkerAssigned func() bool,
+	assignExclusiveWorker func() error,
 ) *priTaskMatcher {
 	tm := &priTaskMatcher{
 		config:                    config,
@@ -114,31 +130,35 @@ func newPriTaskMatcher(
 		validator:                 validator,
 		rateLimitManager:          rateLimitManager,
 		markAlive:                 markAlive,
+		isExclusiveWorkerAssigned: isExclusiveWorkerAssigned,
+		assignExclusiveWorker:     assignExclusiveWorker,
 		priorityBacklogForwarders: goro.NewKeyedSet[remotePriorityBacklog](tqCtx),
 	}
 
 	return tm
 }
 
-func (tm *priTaskMatcher) Start() {
+// newBacklogTaskRetrier backs off between attempts to process a backlog task, up to BacklogTaskForwardTimeout.
+func (tm *priTaskMatcher) newBacklogTaskRetrier() backoff.Retrier {
 	policy := backoff.NewExponentialRetryPolicy(time.Second).
 		WithMaximumInterval(tm.config.BacklogTaskForwardTimeout()).
 		WithExpirationInterval(backoff.NoInterval)
-	retrier := backoff.NewRetrier(policy, clock.NewRealTimeSource())
-	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.ForwarderMaxRatePerSecond)
+	return backoff.NewRetrier(policy, clock.NewRealTimeSource())
+}
+
+func (tm *priTaskMatcher) Start() {
+	go tm.validateTasks(tm.newBacklogTaskRetrier())
 
 	if tm.fwdr == nil {
-		// Root/sticky doesn't forward. But it does need something to validate tasks.
-		go tm.validateTasksOnRoot(retrier)
 		return
 	}
 
-	// Non-root normal partitions:
+	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.ForwarderMaxRatePerSecond)
 
-	// TODO(pri): ForwarderMaxOutstandingTasks > 1 is not supported: it will cause alternating
-	// tasks to be sent to the validator, which will make the validator not validate anything.
+	// Forwarders share a synchronized per-task validation cache. Each worker owns
+	// its retrier so one worker's success cannot reset another worker's backoff.
 	for range tm.config.ForwarderMaxOutstandingTasks() {
-		go tm.forwardTasks(lim, retrier)
+		go tm.forwardTasks(lim, tm.newBacklogTaskRetrier())
 	}
 
 	if normal, ok := tm.partition.(*tqid.NormalPartition); ok { // always true here, sticky has nil tm.fwdr
@@ -164,7 +184,6 @@ func (tm *priTaskMatcher) Stop() {
 	// when applicable.
 }
 
-// TODO(pri): access to retrier is not synchronized
 func (tm *priTaskMatcher) forwardTasks(lim quotas.RateLimiter, retrier backoff.Retrier) {
 	ctxs := []context.Context{tm.tqCtx}
 	poller := waitingPoller{taskForwarderType: parentTaskForwarder}
@@ -213,7 +232,7 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 		maybeValid := tm.validator.maybeValidate(task.event.AllocatedTaskInfo, tm.fwdr.partition.TaskType())
 		if !maybeValid {
 			// consider this task expired while processing.
-			task.finish(taskFinishResult{dropReason: getDroppedTaskExpiryReason(task)})
+			task.finish(getDroppedTaskExpiryReason(task))
 
 			// Stay alive as long as we're invalidating tasks
 			tm.markAlive()
@@ -229,59 +248,153 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 
 	if task.isQuery() {
 		res, err := tm.fwdr.ForwardQueryTask(ctx, task)
-		task.finishForward(res, err, true)
+		task.finishForward(res, err)
 		return false, err
 	}
 
 	if task.isNexus() {
 		res, err := tm.fwdr.ForwardNexusTask(ctx, task)
-		task.finishForward(res, err, true)
+		task.finishForward(res, err)
 		return false, err
 	}
 
 	// normal wf/activity task
 	err := tm.fwdr.ForwardTask(ctx, task)
-	task.finishForward(nil, err, true)
+	task.finishForward(nil, err)
 
 	return false, err
 }
 
-func (tm *priTaskMatcher) validateTasksOnRoot(retrier backoff.Retrier) {
+func (tm *priTaskMatcher) takeValidatorBatch(ctxs []context.Context, n int) ([]*internalTask, error) {
+	res := tm.data.EnqueuePollerAndWait(ctxs, &waitingPoller{taskForwarderType: validatorTaskForwarder})
+	if res.ctxErr != nil {
+		return nil, res.ctxErr
+	}
+	tasks := []*internalTask{res.task}
+	for len(tasks) < n {
+		more := tm.data.MatchPollerImmediately(&waitingPoller{taskForwarderType: validatorTaskForwarder})
+		if more == nil || more.task == nil {
+			break
+		}
+		tasks = append(tasks, more.task)
+	}
+	return tasks, nil
+}
+
+func (tm *priTaskMatcher) validateTasks(retrier backoff.Retrier) {
 	ctxs := []context.Context{tm.tqCtx}
-	poller := &waitingPoller{taskForwarderType: validatorTaskForwarder}
 	for {
-		res := tm.data.EnqueuePollerAndWait(ctxs, poller)
-		if res.ctxErr != nil {
+		// Avoid evicting validation history because a batch exceeds the cache capacity.
+		n := min(taskValidatorCacheMaxSize, max(1, tm.config.ValidatorBatchSize()))
+		tasks, err := tm.takeValidatorBatch(ctxs, n)
+		if err != nil {
 			return // task queue closing
 		}
-		if !softassert.That(tm.logger, res.task != nil, "expected a task from match") {
+		if len(tasks) == 0 {
+			continue
+		}
+
+		var anyInvalid atomic.Bool
+		var wg sync.WaitGroup
+		for _, task := range tasks {
+			if !softassert.That(tm.logger, task.forwardCtx == nil, "expected non-forwarded task") ||
+				!softassert.That(tm.logger, !task.isSyncMatchTask(), "expected non-sync match task") ||
+				!softassert.That(tm.logger, task.source == enumsspb.TASK_SOURCE_DB_BACKLOG, "expected backlog task") {
+				continue
+			}
+			wg.Go(func() {
+				maybeValid := tm.validator == nil || tm.validator.maybeValidate(task.event.AllocatedTaskInfo, tm.partition.TaskType())
+				if !maybeValid {
+					// We found an invalid one, complete it and go back for another batch immediately.
+					task.finish(getDroppedTaskExpiryReason(task))
+
+					// Stay alive as long as we're invalidating tasks
+					tm.markAlive()
+					anyInvalid.Store(true)
+				} else {
+					// Task was valid, put it back and slow down checking if the whole batch is valid.
+					task.finish(errReprocessTask)
+				}
+			})
+		}
+		wg.Wait()
+
+		if anyInvalid.Load() {
+			retrier.Reset()
+			continue
+		}
+		// retrier's max interval is BacklogTaskForwardTimeout, so for just valid tasks,
+		// this loop will essentially be limited to that interval.
+		_ = util.InterruptibleSleep(tm.tqCtx, retrier.NextBackOff(nil))
+	}
+}
+
+// drainSessionWorkerQueue unbinds each backlog task's workflow from this dead worker in History and drops the task. It
+// calls done(true) once the backlog is empty, or done(false) if the queue closes or History will not release a
+// workflow here (see unbindStopsDrain).
+func (tm *priTaskMatcher) drainSessionWorkerQueue(
+	unbind func(context.Context, *persistencespb.AllocatedTaskInfo) error,
+	isDrained func() bool,
+	done func(drained bool),
+) {
+	retrier := tm.newBacklogTaskRetrier()
+	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.SessionWorkerQueueDrainMaxRatePerSecond)
+	for {
+		// A draining queue has no pollers and refuses new tasks, so it would otherwise be unloaded as idle.
+		tm.markAlive()
+		if lim.Wait(tm.tqCtx) != nil {
+			done(false)
+			return
+		}
+		// Wake up periodically without a task to check whether the backlog is empty.
+		waitCtx, cancel := context.WithTimeout(tm.tqCtx, time.Second)
+		res := tm.data.EnqueuePollerAndWait([]context.Context{tm.tqCtx, waitCtx}, &waitingPoller{taskForwarderType: sessionWorkerQueueDrainTaskForwarder})
+		cancel()
+		if res.ctxErr != nil {
+			if res.ctxErrIdx == 0 {
+				done(false)
+				return
+			}
+			if isDrained() {
+				done(true)
+				return
+			}
 			continue
 		}
 
 		task := res.task
-		if !softassert.That(tm.logger, task.forwardCtx == nil, "expected non-forwarded task") ||
-			!softassert.That(tm.logger, !task.isSyncMatchTask(), "expected non-sync match task") ||
-			!softassert.That(tm.logger, task.source == enumsspb.TASK_SOURCE_DB_BACKLOG, "expected backlog task") {
-			continue
-		}
-
-		maybeValid := tm.validator == nil || tm.validator.maybeValidate(task.event.AllocatedTaskInfo, tm.partition.TaskType())
-		if !maybeValid {
-			// We found an invalid one, complete it and go back for another immediately.
-			task.finish(taskFinishResult{dropReason: getDroppedTaskExpiryReason(task)})
-
-			// Stay alive as long as we're invalidating tasks
-			tm.markAlive()
-
+		err := unbind(tm.tqCtx, task.event.AllocatedTaskInfo)
+		switch {
+		case unbindDropsTask(err):
+			task.finish(dropReasonSessionWorkerQueueDraining)
 			retrier.Reset()
-		} else {
-			// Task was valid, put it back and slow down checking.
-			task.finish(taskFinishResult{err: errReprocessTask, consumedToken: true})
-			// retrier's max interval is backlogTaskForwardTimeout, so for just valid tasks,
-			// this loop will essentially be limited to that interval.
-			util.InterruptibleSleep(tm.tqCtx, retrier.NextBackOff(nil))
+		case unbindStopsDrain(err):
+			// Retrying would not change History's answer, and the drain keeps the partition loaded, so it would retry
+			// indefinitely. Keep the task and stop; the queue takes tasks again.
+			task.finish(err)
+			done(false)
+			return
+		default:
+			// The task reader retries transient errors in memory and re-spools the task on other errors.
+			task.finish(err)
+			_ = util.InterruptibleSleep(tm.tqCtx, retrier.NextBackOff(err))
 		}
 	}
+}
+
+// unbindDropsTask reports whether a drained task can be dropped after History's answer: History moved the workflow's
+// tasks to the normal queue, or the workflow or its namespace is gone.
+func unbindDropsTask(err error) bool {
+	_, namespaceGone := errors.AsType[*serviceerror.NamespaceNotFound](err)
+	return err == nil || common.IsNotFoundError(err) || namespaceGone
+}
+
+// unbindStopsDrain reports whether History will not release the task's workflow here: it is bound to a single-session
+// worker, whose queue is never drained, or this cluster is standby for it.
+func unbindStopsDrain(err error) bool {
+	_, singleSessionBinding := errors.AsType[*serviceerror.FailedPrecondition](err)
+	_, notActive := errors.AsType[*serviceerror.NamespaceNotActive](err)
+	return singleSessionBinding || notActive
 }
 
 func (tm *priTaskMatcher) forwardPolls(
@@ -539,7 +652,101 @@ func (tm *priTaskMatcher) emitDispatchLatency(task *internalTask, forwarded bool
 // On success, the returned task could be a query task or a regular task
 // Returns errNoTasks when context deadline is exceeded
 func (tm *priTaskMatcher) Poll(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, error) {
+	// Assuming that session acquisition (ie for the very first time) via a WFT only. Might change this in the future.
+	if tm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+		tm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_WORKFLOW &&
+		pollMetadata.sessionOptions.GetSingleSession() != nil {
+		return tm.pollForSingleSessionWorker(ctx, pollMetadata)
+	}
 	return tm.poll(ctx, pollMetadata, false)
+}
+
+func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, error) {
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(tm.tqCtx, cancel)
+	defer stop()
+	if err := tm.tqCtx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = callCtx
+
+	shouldAcquire, err := tm.beginSingleSessionAcquisition(ctx, pollMetadata.conditions.GetNoWait())
+	if err != nil {
+		return nil, err
+	}
+	if !shouldAcquire {
+		return tm.poll(ctx, pollMetadata, false)
+	}
+
+	// TODO(Shivam): Reconcile uncertain starts after errors, cancellation, or timeouts
+	// before allowing another acquisition. Failure handling is deferred for now.
+	defer tm.finishSingleSessionAcquisition()
+	acquisitionMetadata := *pollMetadata
+	acquisitionMetadata.singleSessionAcquisitionInProgress = true
+	// This poll, with stable identity set, now has the opportunity to be forwarded to the normal task queue for matching with a task.
+	// Once matched, no more polls with a stable identity are forwarded to the normal task queue.
+	task, err := ForwardPollWithTarget(ctx, &acquisitionMetadata, tm.client, tm.partition, tm.partition.TaskQueue().RootPartition())
+	if err != nil {
+		return nil, err
+	}
+	if err := tm.assignExclusiveWorker(); err != nil {
+		// The workflow is acquired, but persisting this queue's exclusive assignment failed. Returning the error would
+		// drop a task History already started for this worker, so the task is returned and the failure is logged:
+		// until the next metadata write succeeds, the assignment exists only in memory, and losing this partition
+		// before then would let the stable identity acquire a second workflow.
+		tm.logger.Warn("Failed to persist the exclusive worker assignment; it is held in memory until the next metadata write",
+			tag.Error(err))
+	}
+	return task, nil
+}
+
+func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noWait bool) (bool, error) {
+	// The main idea here is to have a sequential allowance of pollers that are polling with the
+	// same stable identity so that we do not have multiple pollers with the same identity acquiring tasks
+	// from different workflows at the same time.
+	if tm.partition.TaskQueue().Name() == "" {
+		return false, serviceerror.NewInvalidArgument("single-session workflow polls require a normal task queue name")
+	}
+	tm.singleSessionAcquisitionMutex.Lock()
+	defer tm.singleSessionAcquisitionMutex.Unlock()
+
+	for {
+		if tm.isExclusiveWorkerAssigned() {
+			// An exclusive worker has already acquired the workflow that is on this sticky task queue.
+			// No new acquisitions are allowed and this poller should only poll the sticky task queue.
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return false, errNoTasks
+		}
+		if !tm.singleSessionAcquisitionInProgress {
+			break
+		}
+		if noWait {
+			return false, errNoTasks
+		}
+		tm.markAlive()
+		if tm.singleSessionAcquisitionCV == nil {
+			tm.singleSessionAcquisitionCV = locks.NewConditionVariable(&tm.singleSessionAcquisitionMutex)
+		}
+		// This poller shall wait until a previous poller completes its acquisition or returns with an empty poll.
+		// Note: Calling Wait here shall release singleSessionAcquisitionMutex so that some other poller can enter
+		// this method
+		tm.singleSessionAcquisitionCV.Wait(ctx.Done())
+	}
+	tm.singleSessionAcquisitionInProgress = true
+	return true, nil
+}
+
+func (tm *priTaskMatcher) finishSingleSessionAcquisition() {
+	tm.singleSessionAcquisitionMutex.Lock()
+	defer tm.singleSessionAcquisitionMutex.Unlock()
+	tm.singleSessionAcquisitionInProgress = false
+	if tm.singleSessionAcquisitionCV != nil {
+		// Wake up all pollers that are waiting for this acquisition to complete
+		tm.singleSessionAcquisitionCV.Broadcast()
+	}
 }
 
 // PollForQuery blocks until a *query* task is found or context deadline is exceeded
@@ -557,7 +764,7 @@ func (tm *priTaskMatcher) ReprocessAllTasks() {
 	// ReprocessTasks will have woken sync tasks, but for backlog we also need to call finish.
 	for _, task := range tasks {
 		if !task.isSyncMatchTask() {
-			task.finish(taskFinishResult{err: errReprocessTask, consumedToken: true})
+			task.finish(errReprocessTask)
 		}
 	}
 }
@@ -574,7 +781,7 @@ func (tm *priTaskMatcher) ReprocessRedirectedTasksAfterStop() {
 			for _, task := range tasks {
 				// these should all be from backlog (not sync-match) but check again to be sure
 				if !task.isSyncMatchTask() {
-					task.finish(taskFinishResult{err: errReprocessTask, consumedToken: true})
+					task.finish(errReprocessTask)
 				}
 			}
 		}()
@@ -624,6 +831,14 @@ func (tm *priTaskMatcher) poll(
 		queryOnly:    queryOnly,
 		forwardCtx:   ctx,
 		pollMetadata: pollMetadata,
+	}
+
+	if pollMetadata.sessionOptions.GetSingleSession() != nil &&
+		(pollMetadata.conditions.GetNoWait() || tm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY) {
+		// Only an acquisition owner may forward. NoWait cannot await an asynchronous forward. In other words,
+		// if the poller is not the acquisition owner, it will not forward the poll, preventing multiple pollers
+		// from acquiring different workflow tasks at the same time for the same stable identity.
+		poller.forwardCtx = nil
 	}
 
 	var res *matchResult

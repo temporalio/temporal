@@ -368,6 +368,9 @@ func queryDirectlyThroughMatching(
 		false,
 	)
 
+	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query does not fall
+	// back to the normal task queue: never for an exclusive worker, and for now not for a multi-session one (MTC-919).
+	sessionBound := msResp.GetSessionState() != nil
 	if msResp.GetIsStickyTaskQueueEnabled() &&
 		len(msResp.GetStickyTaskQueue().GetName()) != 0 &&
 		shard.GetConfig().EnableStickyQuery(queryRequest.GetNamespace()) {
@@ -378,11 +381,20 @@ func queryDirectlyThroughMatching(
 			TaskQueue:        msResp.GetStickyTaskQueue(),
 			VersionDirective: directive,
 			Priority:         priority,
+			SessionDirective: workflow.TaskSessionDirective(msResp.GetSessionState(), msResp.GetStickyTaskQueue()),
 		}
 
 		// using a clean new context in case customer provide a context which has
 		// a really short deadline, causing we clear the stickiness
-		stickyContext, cancel := rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		// Note: A workflow bound to a worker servicing sessions has no sticky timeout, so its query is sent with the
+		// caller's own deadline.
+		var stickyContext context.Context
+		var cancel context.CancelFunc
+		if sessionBound {
+			stickyContext, cancel = context.WithCancel(ctx)
+		} else {
+			stickyContext, cancel = rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		}
 		stickyStartTime := time.Now().UTC()
 		matchingResp, err := rawMatchingClient.QueryWorkflow(stickyContext, stickyMatchingRequest)
 		metrics.DirectQueryDispatchStickyLatency.With(metricsHandler).Record(time.Since(stickyStartTime))
@@ -394,6 +406,16 @@ func queryDirectlyThroughMatching(
 					QueryResult:   matchingResp.GetQueryResult(),
 					QueryRejected: matchingResp.GetQueryRejected(),
 				}}, nil
+		}
+		if sessionBound {
+			// A query never moves a workflow off its bound worker, so its error is returned as is.
+			// TODO (Shivam): For a non-exclusive binding, Matching rejects the query at once when the bound worker has
+			// not polled recently, so the query fails even if the worker is alive, and an idle workflow of a dead worker
+			// stays unqueryable until something else moves it. Agreed approach (MTC-919): Matching checks the worker's
+			// heartbeats for queries as it does for tasks, so a live worker's query waits until the caller's deadline;
+			// only when the worker is dead does History unbind the workflow (unbindsession.UnbindFromDeadWorker)
+			// and retry the query on the normal queue.
+			return nil, err
 		}
 		if !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
 			return nil, err

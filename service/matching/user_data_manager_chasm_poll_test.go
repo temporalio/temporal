@@ -11,7 +11,6 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	clockspb "go.temporal.io/server/api/clock/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
@@ -63,7 +62,7 @@ func TestUserDataChasmPollingKeepsConcurrentUpsert(t *testing.T) {
 			m.lock.Lock()
 			m.upsertUserDataToChasmLocked(ctx, &taskqueuepb.UpsertTaskQueueUserDataRequest{
 				ExpectedVersion: 2,
-				PerType:         map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1}},
+				PerType:         map[int32]*persistencespb.TaskQueueTypeUserData{int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1)},
 			}, userDataChasmWriteReasonUpdate)
 			m.lock.Unlock()
 			await.Snd(t, client.replies, userDataChasmPollReply{
@@ -411,7 +410,7 @@ func TestUserDataChasmPollingAllPartitions(t *testing.T) {
 				snapshot := &taskqueuepb.GetTaskQueueUserDataResponse{
 					Version: 17, LongPollToken: []byte("chasm-state"),
 					PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-						int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {FairnessState: enumsspb.FAIRNESS_STATE_V1},
+						int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): chasmUserDataWithFairnessWeight(1),
 					},
 				}
 				await.Snd(t, client.replies, userDataChasmPollReply{response: snapshot})
