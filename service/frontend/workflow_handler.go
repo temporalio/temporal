@@ -3170,7 +3170,15 @@ func (wh *WorkflowHandler) ShutdownWorker(ctx context.Context, request *workflow
 	// Mark the worker shut down there before unloading the sticky queue.
 	if wh.config.EnableCancelWorkerPollsOnShutdown(request.GetNamespace()) &&
 		request.GetWorkerInstanceKey() != "" && request.GetStickyTaskQueue() != "" {
-		_, err := wh.matchingClient.CancelOutstandingWorkerPolls(ctx, &matchingservice.CancelOutstandingWorkerPollsRequest{
+		// Leave time for the required unload even if the best-effort cancellation stalls.
+		cancelTimeout := 5 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline) / 2; remaining < cancelTimeout {
+				cancelTimeout = remaining
+			}
+		}
+		cancelCtx, cancel := context.WithTimeout(ctx, cancelTimeout)
+		_, err := wh.matchingClient.CancelOutstandingWorkerPolls(cancelCtx, &matchingservice.CancelOutstandingWorkerPollsRequest{
 			NamespaceId: namespaceID.String(),
 			TaskQueue: &taskqueuepb.TaskQueue{
 				Name: request.GetStickyTaskQueue(),
@@ -3180,6 +3188,7 @@ func (wh *WorkflowHandler) ShutdownWorker(ctx context.Context, request *workflow
 			WorkerInstanceKey: request.GetWorkerInstanceKey(),
 			WorkerIdentity:    request.GetIdentity(),
 		})
+		cancel()
 		if err != nil {
 			wh.logger.Warn("Failed to cancel sticky polls for worker.",
 				tag.WorkflowNamespace(request.GetNamespace()),

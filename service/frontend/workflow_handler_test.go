@@ -5791,6 +5791,36 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerCancelsStickyPollBeforeUnload()
 	s.NoError(err)
 }
 
+func (s *WorkflowHandlerSuite) TestShutdownWorkerUnloadsAfterStickyCancellationTimeout() {
+	config := s.newConfig()
+	config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	config.EnableMatchingFanOutForPollCancellation = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	wh := s.getWorkflowHandler(config)
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Eq(s.testNamespace)).Return(s.testNamespaceID, nil).AnyTimes()
+
+	s.mockMatchingClient.EXPECT().CancelOutstandingWorkerPolls(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, req *matchingservice.CancelOutstandingWorkerPollsRequest, _ ...interface{}) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
+			if req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &matchingservice.CancelOutstandingWorkerPollsResponse{}, nil
+		}).AnyTimes()
+	s.mockMatchingClient.EXPECT().ForceUnloadTaskQueuePartition(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, _ *matchingservice.ForceUnloadTaskQueuePartitionRequest, _ ...interface{}) (*matchingservice.ForceUnloadTaskQueuePartitionResponse, error) {
+			s.NoError(ctx.Err())
+			return &matchingservice.ForceUnloadTaskQueuePartitionResponse{}, ctx.Err()
+		})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := wh.ShutdownWorker(ctx, &workflowservice.ShutdownWorkerRequest{
+		Namespace: s.testNamespace.String(), TaskQueue: "normal-task-queue",
+		StickyTaskQueue: "sticky-task-queue", WorkerInstanceKey: "worker-instance", Identity: "worker",
+	})
+	s.NoError(err)
+}
+
 func (s *WorkflowHandlerSuite) TestShutdownWorkerWithEagerPollCancellation() {
 	config := s.newConfig()
 	config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(true)
