@@ -13,9 +13,9 @@ type Event interface {
 }
 
 type Decision struct {
-	Name string
-	// Pattern is the key pattern of the rule that decided, empty for a registered failpoint.
-	Pattern string
+	KeyName string
+	// RulePattern is the key pattern of the rule that decided, empty for a registered failpoint.
+	RulePattern string
 }
 
 // Activation reports whether a rule activated a key name.
@@ -27,9 +27,9 @@ type Activation struct {
 // Fire reports an execution that fired.
 type Fire struct {
 	Decision
-	// Execution counts executions per rule and key. Registered failpoints leave it zero.
-	Execution uint64
-	Action    Action
+	// ExecutionNumber counts executions per rule and key. Registered failpoints leave it zero.
+	ExecutionNumber uint64
+	Action          Action
 	// Err is the error selected for injection by a fire.
 	Err error
 	// Delay is the selected duration of a timed hold. The hold can end early.
@@ -40,9 +40,10 @@ func (Activation) event() {}
 func (Fire) event()       {}
 
 // OnEvent adds fn as a handler of rule activations and of the fires of rules and registered
-// failpoints, and returns a function that removes it. The registry calls fn on the goroutine of the
-// execution, with that execution's context, so fn must be fast and must not block or call back into
-// the registry.
+// failpoints, and returns a function that removes it. A handler in an already loaded snapshot may
+// still run after removal. The registry calls fn on the execution's goroutine with its context.
+// Switch.Trip supplies context.Background(). Calls can run concurrently, so fn must be safe for
+// concurrent use, be fast, and avoid blocking or calling back into the registry.
 func (r *Registry) OnEvent(fn func(context.Context, Event)) (remove func()) {
 	if fn == nil {
 		//nolint:forbidigo // a nil handler is a programming error

@@ -133,9 +133,9 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 
 	list := handlers.snapshot()
 	fire := Fire{
-		Name:   f.key.name,
-		Action: config.action,
-		Delay:  max(config.duration, 0),
+		KeyName: f.key.name,
+		Action:  config.action,
+		Delay:   max(config.duration, 0),
 	}
 	report := func() { list.sendFire(ctx, fire) }
 

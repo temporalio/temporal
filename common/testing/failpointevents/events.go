@@ -28,16 +28,16 @@ func logEvents(logger log.Logger) func(context.Context, failpoint.Event) {
 		switch e := e.(type) {
 		case failpoint.Activation:
 			logger.Info("Failpoint rule activation",
-				tag.FailpointKey(e.Name),
-				tag.FailpointRule(e.Pattern),
+				tag.FailpointKey(e.KeyName),
+				tag.FailpointRule(e.RulePattern),
 				tag.NewBoolTag("active", e.Active),
 			)
 		case failpoint.Fire:
 			tags := []tag.Tag{
-				tag.FailpointKey(e.Name),
+				tag.FailpointKey(e.KeyName),
 				tag.FailpointAction(e.Action.String()),
-				tag.FailpointExecution(e.Execution),
-				tag.FailpointRule(e.Pattern),
+				tag.FailpointExecution(e.ExecutionNumber),
+				tag.FailpointRule(e.RulePattern),
 			}
 			if e.Err != nil {
 				tags = append(tags, tag.FailpointError(e.Err))
