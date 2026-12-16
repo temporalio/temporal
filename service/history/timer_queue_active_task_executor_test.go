@@ -2725,15 +2725,16 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessSingleActivityTimeoutTask
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func() {
+			ctx := s.T().Context()
 			handler := metricstest.NewCaptureHandler()
 			capture := handler.StartCapture()
 			defer handler.StopCapture(capture)
 			s.mockShard.SetMetricsHandler(handler)
 
 			if tc.expectRetryActivity {
-				retryCall := ms.EXPECT().RetryActivity(gomock.Any(), gomock.Any())
+				retryCall := ms.EXPECT().RetryActivity(gomock.Eq(ctx), gomock.Any(), gomock.Any())
 				if tc.clearStartedStateOnRetry {
-					retryCall.Do(func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure) {
+					retryCall.Do(func(_ context.Context, ai *persistencespb.ActivityInfo, _ *failurepb.Failure) {
 						workflow.ClearActivityStartedState(ai)
 					})
 				}
@@ -2749,6 +2750,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessSingleActivityTimeoutTask
 			ms.EXPECT().GetNamespaceEntry().Return(tests.LocalNamespaceEntry).AnyTimes()
 
 			result, err := s.timerQueueActiveTaskExecutor.processSingleActivityTimeoutTask(
+				ctx,
 				ms, tc.timerSequenceID, tc.ai)
 
 			s.NoError(err)

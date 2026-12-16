@@ -69,6 +69,7 @@ func Invoke(
 				response, updatedActivities, err = restoreOriginalOptions(ctx, mutableState, updateRequest, request.GetRequestId())
 			} else {
 				response, updatedActivities, err = processActivityOptionsRequest(
+					ctx,
 					validator,
 					mutableState,
 					updateRequest,
@@ -132,6 +133,7 @@ func Invoke(
 }
 
 func processActivityOptionsRequest(
+	ctx context.Context,
 	validator *api.CommandAttrValidator,
 	mutableState historyi.MutableState,
 	updateRequest *workflowservice.UpdateActivityOptionsRequest,
@@ -166,7 +168,7 @@ func processActivityOptionsRequest(
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
 		}
-		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}

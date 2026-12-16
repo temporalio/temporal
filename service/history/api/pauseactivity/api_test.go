@@ -114,6 +114,6 @@ func (s *pauseActivitySuite) TestPauseActivityAcceptance() {
 	s.mockMutableState.EXPECT().GetActivityByActivityID(gomock.Any()).Return(activityInfo, true)
 	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any())
 
-	err := workflow.PauseActivity(s.mockMutableState, activityId, nil)
+	err := workflow.PauseActivity(s.T().Context(), s.mockMutableState, activityId, nil)
 	s.NoError(err)
 }

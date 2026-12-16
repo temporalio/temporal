@@ -3549,7 +3549,7 @@ func (s *mutableStateSuite) TestRetryActivity_TruncateRetryableFailure() {
 
 	prevStamp := activityInfo.Stamp
 
-	retryState, err := s.mutableState.RetryActivity(activityInfo, activityFailure)
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), activityInfo, activityFailure)
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -3625,7 +3625,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeLimit() {
 	var full, cut int
 	for i := range 20 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		retryState, err := s.mutableState.RetryActivity(ai, activityFailure)
+		retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, activityFailure)
 		s.NoError(err)
 		s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -3659,7 +3659,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeLimitDisabled(
 	activityFailure := stackHeavyActivityFailure(1500)
 	for i := range 10 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		_, err := s.mutableState.RetryActivity(ai, activityFailure)
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ai, activityFailure)
 		s.NoError(err)
 		s.Equal(activityFailure.StackTrace, ai.RetryLastFailure.StackTrace)
 	}
@@ -3674,7 +3674,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeAfterReset() {
 	s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 0 }
 
 	ai := s.scheduleAndStartActivity("activity-0")
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	s.Greater(s.mutableState.activityFailureSize, 1500)
 	s.assertActivityFailureSizeConsistent()
@@ -3699,7 +3699,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizePausedPath() {
 	// Sizes grow then shrink, so the subtraction is exercised in both directions
 	prevStored := 0
 	for i, stackBytes := range []int{200, 900, 300} {
-		retryState, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(stackBytes))
+		retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(stackBytes))
 		s.NoError(err)
 		s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -3729,7 +3729,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 	s.assertActivityFailureSizeConsistent()
 
 	// First failure.
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	afterFirst := s.mutableState.activityFailureSize
 	s.Greater(afterFirst, 1500)
@@ -3740,7 +3740,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 		ai, ai.ScheduledEventId, uuid.NewString(), "worker-identity", nil, nil, nil, "", nil,
 	)
 	s.NoError(err)
-	retryState, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(2500))
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(2500))
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 	s.Greater(s.mutableState.activityFailureSize, afterFirst)
@@ -3756,7 +3756,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 
 	// A second activity's failure, then deleting it.
 	other := s.scheduleAndStartActivity("activity-1")
-	_, err = s.mutableState.RetryActivity(other, stackHeavyActivityFailure(1500))
+	_, err = s.mutableState.RetryActivity(s.T().Context(), other, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	s.Greater(s.mutableState.activityFailureSize, 1500)
 	s.assertActivityFailureSizeConsistent()
@@ -3773,7 +3773,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeFreshLoad() {
 
 	for i := range 3 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 		s.NoError(err)
 	}
 	expected := s.mutableState.activityFailureSize
@@ -3799,7 +3799,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeStateReplicationApply() {
 	s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 0 }
 
 	ai := s.scheduleAndStartActivity("activity-0")
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	before := s.mutableState.activityFailureSize
 	s.Greater(before, 1500)
@@ -3868,7 +3868,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeReplicationReplacesFailure() 
 	// A second activity holds a failure throughout, so the total is never just the activity under test
 	// and a counter that resets rather than adjusts would show up.
 	other := s.scheduleAndStartActivity("activity-1")
-	_, err := s.mutableState.RetryActivity(other, stackHeavyActivityFailure(500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), other, stackHeavyActivityFailure(500))
 	s.NoError(err)
 	otherSize := other.RetryLastFailure.Size()
 
@@ -3931,7 +3931,7 @@ func (s *mutableStateSuite) TestRetryActivity_PausedIncrementsStamp() {
 	activityInfo.Paused = true
 	prevStamp := activityInfo.Stamp
 
-	retryState, err := s.mutableState.RetryActivity(activityInfo, &failurepb.Failure{Message: "activity failure"})
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), activityInfo, &failurepb.Failure{Message: "activity failure"})
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -4011,7 +4011,7 @@ func (s *mutableStateSuite) TestRetryActivity_WorkflowRuleExpirationUsesRealTime
 			_, err = ms.AddActivityTaskStartedEvent(ai, ai.ScheduledEventId, uuid.NewString(), "worker", nil, nil, nil, "", nil)
 			check.NoError(err)
 
-			_, err = ms.RetryActivity(ai, &failurepb.Failure{Message: "activity failure"})
+			_, err = ms.RetryActivity(s.T().Context(), ai, &failurepb.Failure{Message: "activity failure"})
 			check.NoError(err)
 
 			updated, ok := ms.GetActivityInfo(ai.ScheduledEventId)
@@ -10757,7 +10757,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
 
 		ordinary := s.scheduleAndStartActivity("ordinary")
-		_, err := s.mutableState.RetryActivity(ordinary, retained)
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ordinary, retained)
 		r.NoError(err)
 
 		embedded := s.scheduleAndStartActivity("embedded")
@@ -10768,7 +10768,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		r.Equal(2*retained.Size(), s.mutableState.activityFailureSize)
 
 		next := s.scheduleAndStartActivity("another-ordinary")
-		_, err = s.mutableState.RetryActivity(next, retained)
+		_, err = s.mutableState.RetryActivity(s.T().Context(), next, retained)
 		r.NoError(err)
 		r.LessOrEqual(next.RetryLastFailure.Size(), minRetainedActivityFailureSize)
 
@@ -10801,7 +10801,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
 
 		ordinary := s.scheduleAndStartActivity("ordinary")
-		_, err := s.mutableState.RetryActivity(ordinary, retained)
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ordinary, retained)
 		r.NoError(err)
 
 		chasmActivity := s.scheduleAndStartActivity("chasm")

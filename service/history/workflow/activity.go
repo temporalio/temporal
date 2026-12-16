@@ -254,6 +254,7 @@ func GetNextScheduledTime(ai *persistencespb.ActivityInfo) time.Time {
 }
 
 func PauseActivity(
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	activityId string,
 	pauseInfo *persistencespb.ActivityInfo_PauseInfo,
@@ -268,7 +269,7 @@ func PauseActivity(
 		return consts.ErrActivityNotFound
 	}
 
-	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.ScheduledEventId)
+	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.ScheduledEventId)
 	if err != nil {
 		return err
 	}
@@ -467,6 +468,7 @@ func unpauseActivityInfo(ai *persistencespb.ActivityInfo) {
 }
 
 func UnpauseActivity(
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	ai *persistencespb.ActivityInfo,
 	resetAttempts bool,
@@ -474,7 +476,7 @@ func UnpauseActivity(
 	jitter time.Duration,
 	identity, reason, requestID string,
 ) error {
-	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 	if err != nil {
 		return err
 	}
@@ -919,7 +921,7 @@ func (ms *MutableStateImpl) RecordWorkflowActivityHandoff(
 
 // PrepareWorkflowActivity applies existing automatic pause rules inside the child transaction.
 func (ms *MutableStateImpl) PrepareWorkflowActivity(
-	_ context.Context,
+	ctx context.Context,
 	scheduledEventID int64,
 	attempt chasm.WorkflowActivityAttempt,
 ) (bool, error) {
@@ -937,7 +939,7 @@ func (ms *MutableStateImpl) PrepareWorkflowActivity(
 		pauseCheckInfo.ScheduledTime = attempt.ScheduledTime
 		pauseCheckInfo.LastAttemptCompleteTime = attempt.CompleteTime
 		pauseCheckInfo.RetryLastFailure = attempt.LastFailure
-		ActivityMatchWorkflowRules(ms, ms.timeSource, ms.logger, pauseCheckInfo)
+		ActivityMatchWorkflowRules(ctx, ms, ms.timeSource, ms.logger, pauseCheckInfo)
 	}
 
 	return !ai.Paused, nil
