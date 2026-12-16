@@ -27,6 +27,64 @@ func (s *validSuite) TestA() {
 	s.Equal(42, s.Rcv(ch))
 }
 
+type tryChannelSuite struct{ Suite[*tryChannelSuite] }
+
+func TestTryChannel(t *testing.T) {
+	Run(t, &tryChannelSuite{})
+}
+
+func (s *tryChannelSuite) TestTryRcv() {
+	s.Synctest(func(s *tryChannelSuite) {
+		ch := make(chan int, 1)
+		value, ready := s.TryRcv(ch)
+		s.False(ready)
+		s.Zero(value)
+
+		s.Snd(ch, 42)
+		close(ch)
+		value, ready = s.TryRcv(ch)
+		s.True(ready)
+		s.Equal(42, value)
+
+		value, ready = s.TryRcv(ch)
+		s.True(ready)
+		s.Zero(value)
+	})
+}
+
+func (s *tryChannelSuite) TestTrySndBuffered() {
+	s.Synctest(func(s *tryChannelSuite) {
+		ch := make(chan int, 1)
+		s.True(s.TrySnd(ch, 42))
+		s.False(s.TrySnd(ch, 43))
+		s.Equal(42, s.Rcv(ch))
+		s.True(s.TrySnd(ch, 44))
+		s.Equal(44, s.Rcv(ch))
+	})
+}
+
+func (s *tryChannelSuite) TestTrySndUnbuffered() {
+	s.Synctest(func(s *tryChannelSuite) {
+		ch := make(chan int)
+		s.False(s.TrySnd(ch, 42))
+
+		result := make(chan int, 1)
+		defer close(ch)
+		go func() {
+			result <- <-ch
+		}()
+		synctest.Wait()
+		s.True(s.TrySnd(ch, 42))
+		s.Equal(42, s.Rcv(result))
+	})
+}
+
+func (s *tryChannelSuite) TestTrySndClosed() {
+	ch := make(chan int)
+	close(ch)
+	s.Panics(func() { s.TrySnd(ch, 42) })
+}
+
 type synctestSuite struct{ Suite[*synctestSuite] }
 
 func (s *synctestSuite) TestBubbleScope() {
@@ -195,18 +253,12 @@ func (s *contextSuite) TestContextHasDeadline() {
 func (s *contextSuite) TestDone() {
 	var done <-chan struct{}
 	s.T().Cleanup(func() {
-		select {
-		case <-done:
-		default:
-			s.FailNow("Done should close when the test context ends")
-		}
+		_, ready := s.TryRcv(done)
+		s.True(ready, "Done should close when the test context ends")
 	})
 	done = s.Done()
-	select {
-	case <-done:
-		s.FailNow("Done should stay open while the test context is active")
-	default:
-	}
+	_, ready := s.TryRcv(done)
+	s.False(ready, "Done should stay open while the test context is active")
 }
 
 func (s *contextSuite) TestDoneInAwait() {
@@ -216,17 +268,11 @@ func (s *contextSuite) TestDoneInAwait() {
 		done = s.Done()
 		s.Equal(s.Context().Done(), done)
 		s.NotEqual(testDone, done)
-		select {
-		case <-done:
-			s.FailNow("Done should stay open during the await attempt")
-		default:
-		}
+		_, ready := s.TryRcv(done)
+		s.False(ready)
 	})
-	select {
-	case <-done:
-	default:
-		s.FailNow("Done should close when the await attempt ends")
-	}
+	_, ready := s.TryRcv(done)
+	s.True(ready)
 }
 
 func (s *contextSuite) TestAwaitUsesSuiteContext() {
