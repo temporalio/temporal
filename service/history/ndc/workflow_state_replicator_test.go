@@ -104,7 +104,6 @@ func (s *workflowReplicatorSuite) SetupTest() {
 
 	config := tests.NewDynamicConfig()
 	config.ExternalPayloadsEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
-	config.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
 	s.mockShard = shard.NewTestContext(
 		s.controller,
 		&persistencespb.ShardInfo{
