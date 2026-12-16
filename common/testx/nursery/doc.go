@@ -14,7 +14,7 @@
 // The first Go or Context registers a cleanup that joins the goroutines and
 // reports any that are still running. Cleanups run in reverse order, so register
 // the teardown of whatever the goroutines use, such as a server, before starting
-// them. A test framework can join earlier, when the test body returns.
+// them.
 //
 // # Contexts
 //
@@ -32,8 +32,8 @@
 //		}
 //	})
 //
-// A framework that joins when the body returns cancels the context then. For work
-// that has to outlive that cancellation, use [context.WithoutCancel] on the context.
+// For work that has to keep running while the join waits, use
+// [context.WithoutCancel] on the context.
 //
 // # Results
 //
