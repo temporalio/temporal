@@ -43,6 +43,11 @@ var InternalNexusService = struct {
 
 var ErrInternalNexusOperationsDisabled = serviceerror.NewUnimplemented("internal ActivityService Nexus operations are disabled")
 
+// cancelRequestIDSuffix is appended to the start's request ID to form the request ID of the activity cancellation that
+// canceling the start operation requests. It is stable across retries of the cancellation, so the activity
+// deduplicates them, and it is derived from the start, so the caller can recognize the request.
+const cancelRequestIDSuffix = "-cancel"
+
 // internalOperationTokenVersion is the version of the operation token envelope that this server writes.
 const internalOperationTokenVersion = 1
 
@@ -242,7 +247,8 @@ func applyNormalizedStartRequest(validated *workflowservice.StartActivityExecuti
 
 // startActivityExecutionOperation starts a standalone activity. It runs on the history shard that owns the activity.
 // It starts asynchronously once the activity execution is created. The caller's callback is attached to the activity
-// as a completion callback, so the operation completes with the activity's outcome.
+// as a completion callback, so the operation completes with the activity's outcome. Canceling the operation requests
+// cancellation of the activity.
 type startActivityExecutionOperation struct {
 	nexus.UnimplementedOperation[*activitypb.StartActivityRequest, *commonpb.Payload]
 
@@ -320,6 +326,42 @@ func (o *startActivityExecutionOperation) Start(
 	return &nexus.HandlerStartOperationResultAsync{OperationToken: token}, nil
 }
 
+// Cancel requests cancellation of the activity run the operation started. The operation completes when the activity
+// closes, through the callback attached when it started.
+func (o *startActivityExecutionOperation) Cancel(ctx context.Context, token string, _ nexus.CancelOperationOptions) error {
+	ns, err := operationNamespace(ctx)
+	if err != nil {
+		return err
+	}
+	decoded, err := decodeInternalOperationToken(token, ns.ID().String())
+	if err != nil {
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid operation token: %v", err)
+	}
+	// Not gated by activity.enableInternalNexusOperations, which gates only new starts, so a caller can still cancel the
+	// activities it started after the setting is turned off.
+	_, err = o.handler.RequestCancelActivityExecution(ctx, &activitypb.RequestCancelActivityExecutionRequest{
+		NamespaceId: ns.ID().String(),
+		FrontendRequest: &workflowservice.RequestCancelActivityExecutionRequest{
+			Namespace:  ns.Name().String(),
+			ActivityId: decoded.GetActivityId(),
+			// Target the started run, so a delayed cancel can't affect a newer run that reuses the activity ID.
+			RunId:     decoded.GetRunId(),
+			RequestId: decoded.GetRequestId() + cancelRequestIDSuffix,
+			Reason:    "canceled by Nexus operation caller",
+		},
+	})
+	// The run no longer exists, so there is nothing left to cancel.
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil
+	}
+	// Another caller already requested cancellation of the run, so this request's intent is met. The caller learns how
+	// the activity closed from the start operation.
+	if _, ok := errors.AsType[cancelAlreadyRequestedError](err); ok {
+		return nil
+	}
+	return err
+}
+
 // terminateActivityExecutionOperation synchronously terminates a standalone activity run. It runs on the history
 // shard that owns the activity. Its success means the termination was accepted; the caller learns that the activity
 // closed from the operation that started it.
@@ -395,6 +437,17 @@ func (p startActivityExecutionProcessor) ProcessInput(
 		return nil, serviceerror.NewInvalidArgument("Request is empty")
 	}
 	nsID, nsName := ctx.Namespace.ID().String(), ctx.Namespace.Name().String()
+	if ctx.ForCancellation {
+		// Routing a cancellation of an activity this operation already started: only find its shard. Start admission
+		// doesn't apply, and settings it checks may have changed since the start. The cancel handler checks whether
+		// the internal operations are enabled.
+		if req.GetActivityId() == "" {
+			return nil, serviceerror.NewInvalidArgument("ActivityId is required")
+		}
+		return &chasm.NexusOperationProcessorResult{
+			RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: nsID, BusinessID: req.GetActivityId()},
+		}, nil
+	}
 	if err := checkInternalOperationsEnabled(p.validator.config, nsName); err != nil {
 		return nil, err
 	}
