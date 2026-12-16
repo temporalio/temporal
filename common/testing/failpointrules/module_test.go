@@ -196,3 +196,26 @@ func (s *applierSuite) TestModuleWithoutRegistry() {
 	app.RequireStart()
 	app.RequireStop()
 }
+
+func (s *applierSuite) TestModuleAppliesTheRulesWhenTheServerStarts() {
+	client := dynamicconfig.NewMemoryClient()
+	client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 1))
+	registry := failpoint.NewRegistry()
+
+	app := fxtest.New(s.T(),
+		fx.Supply(
+			registry,
+			fx.Annotate(client, fx.As(new(dynamicconfig.Client))),
+			fx.Annotate(log.NewNoopLogger(), fx.As(new(log.Logger))),
+		),
+		Module,
+		fx.Invoke(func(registry *failpoint.Registry) {
+			s.False(testKey.Trip(registry), "the graph is constructed before the rules apply")
+		}),
+	)
+	s.False(testKey.Trip(registry))
+	app.RequireStart()
+	s.True(testKey.Trip(registry))
+	app.RequireStop()
+	s.False(testKey.Trip(registry))
+}

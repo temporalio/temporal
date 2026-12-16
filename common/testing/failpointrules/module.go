@@ -22,6 +22,10 @@ import (
 // registry, if the startup switch enabled failpoints. Without them it installs nothing, subscribes
 // to nothing and does not read the setting. Put it in the server process's graph, before the
 // server's lifecycle hook, so the rules are in place before the services start.
+//
+// The rules apply when the server starts. The construction of the graph, which includes the
+// cluster metadata check against persistence, runs without them. A failpoint that a caller registers
+// on the registry it supplies is already in place then.
 var Module = fx.Options(
 	fx.Provide(NewController, newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
