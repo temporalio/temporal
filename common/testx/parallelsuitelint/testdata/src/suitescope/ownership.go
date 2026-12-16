@@ -85,7 +85,7 @@ func deferred(s *suite) {
 }
 
 func asynchronous(s *suite) {
-	go s.Run("concurrent", func(child *suite) { child.T() }) // want "suite callback parameter must be named s"
+	go s.Run("concurrent", func(child *suite) { child.T() }) // want "suite callback parameter must be named s" "use s.Go instead of a plain goroutine"
 	s.T()
 }
 
@@ -145,4 +145,18 @@ func awaitOwnership(s *suite) {
 		parent.T() // want "use the callback suite inside Await"
 		s.Equal(1, 1)
 	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting"))
+}
+
+func synctestOwnership(s *suite) {
+	parent := s
+	s.Run("child", func(s *suite) {
+		s.Await(func(s *suite) {
+			attempt := s
+			s.Synctest(func(s *suite) {
+				s.Equal(1, 1)
+				attempt.Equal(1, 1)
+				parent.Equal(1, 1) // want "receiver is sealed"
+			})
+		})
+	})
 }

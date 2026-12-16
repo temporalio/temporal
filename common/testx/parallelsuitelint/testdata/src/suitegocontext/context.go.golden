@@ -28,6 +28,23 @@ func captured(s *suite, other *otherSuite) {
 	})
 }
 
+func onlyCaptured(s *suite) {
+	ctx := s.Context()
+	s.Go(func(s *suite) {
+		rpc(ctx) // want "use the callback's s.Context"
+	})
+}
+
+func capturedByMultipleWorkers(s *suite) {
+	var ctx = s.Context()
+	s.Go(func(s *suite) {
+		rpc(ctx) // want "use the callback's s.Context"
+	})
+	s.Go(func(s *suite) {
+		rpc(ctx) // want "use the callback's s.Context"
+	})
+}
+
 func noFix(s *suite) {
 	ctx := s.Context()
 	s.Go(func(worker *suite) {
@@ -59,8 +76,9 @@ func allowed(s *suite, param context.Context) {
 		rpc(s.Context(), local, cancelable, detached, background, param)
 		rpc(reassigned, addressTaken, value.field, packageContext, unnamed)
 		s.Await(func(s *suite) { rpc(body) })
-		s.Synctest(func(s *suite) { rpc(body) })
-		s.Run("nested", func(s *suite) { rpc(body) })
+		other := &suite{}
+		other.Synctest(func(s *suite) { rpc(body) })
+		other.Run("nested", func(s *suite) { rpc(body) })
 	})
 	reassigned = context.Background()
 	s.Await(func(s *suite) { rpc(body) })

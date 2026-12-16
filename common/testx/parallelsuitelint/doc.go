@@ -20,6 +20,7 @@
 // Check: check_suite_goroutines.go. Use the suite's Go method to run assertions in
 // a goroutine, and s.Join(wg) to wait for a sync.WaitGroup through the suite.
 //
+//	go s.Equal(1, 1)                     // reported: use s.Go
 //	s.Go(func(s *suite) { s.Equal(1, 1) })
 //
 // Call s.Context() inside a Go callback so its work stops when the test body
@@ -27,6 +28,26 @@
 // waits for the goroutine.
 //
 //	s.Go(func(s *suite) { rpc(s.Context()) })
+//
+// # Subtests and synctest bubbles in Go callbacks
+//
+// Check: check_suite_goroutines.go. Call Run and RunSequential to start subtests
+// in the test body. Start synctest bubbles in the test body with Synctest.
+//
+//	s.Go(func(s *suite) {
+//		s.Run("child", func(s *suite) {}) // reported
+//		s.Synctest(func(s *suite) {})     // reported
+//	})
+//
+// # Goroutines in Await callbacks
+//
+// Check: check_suite_goroutines.go. Start goroutines before Await and wait for
+// them in the test body. This also applies when an AwaitTrue predicate uses the
+// suite from an enclosing Await callback.
+//
+//	s.Await(func(s *suite) {
+//		s.Go(func(s *suite) {}) // reported
+//	})
 //
 // # Conventions
 //

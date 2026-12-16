@@ -36,7 +36,7 @@ type suiteScopeChecker struct {
 	writes          map[types.Object]int
 	reported        map[token.Pos]bool
 	callbackParents map[types.Object]string
-	goSuites        map[types.Object]bool
+	callbackSuites  map[types.Object]string
 	suiteCallbacks  map[*ast.FuncLit]string
 	suiteContexts   map[types.Object]bool
 	addressTaken    map[types.Object]bool
@@ -153,9 +153,10 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 	}
 }
 
-// node applies the effects of one statement to state in evaluation order. Function
-// literals, defer and go statements are skipped here: a literal passed to Run, Await
-// or Go is walked by call, and the others run at another time.
+// node applies the effects of one statement to state in evaluation order. Suite
+// callbacks are walked by call. Other function literals and go statements run at
+// another time. Deferred calls are checked for a sealed callback parent without
+// applying their effects to state.
 func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool, suite types.Object) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -170,7 +171,11 @@ func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool, sui
 		default:
 		}
 		switch n.(type) {
-		case *ast.FuncLit, *ast.DeferStmt, *ast.GoStmt:
+		case *ast.FuncLit, *ast.GoStmt:
+			return false
+		}
+		if stmt, ok := n.(*ast.DeferStmt); ok {
+			c.reportDeferredSealed(stmt.Call, state)
 			return false
 		}
 		call, ok := n.(*ast.CallExpr)
@@ -180,6 +185,18 @@ func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool, sui
 		c.call(call, state, suite)
 		return false
 	})
+}
+
+func (c *suiteScopeChecker) reportDeferredSealed(call *ast.CallExpr, state map[types.Object]bool) {
+	sel, _ := selectedFunction(c.pass, call)
+	selection := c.pass.TypesInfo.Selections[sel]
+	if selection == nil || selection.Kind() != types.MethodVal {
+		return
+	}
+	obj := c.root(sel.X)
+	if c.callbackParents[obj] != "" {
+		c.reportSealed(call, selection, state, obj)
+	}
 }
 
 // reset unseals a variable that gets a new value. It applies only when that assignment
@@ -200,11 +217,12 @@ func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 }
 
 // call handles one call expression, after its operands. For a method call on a suite
-// receiver it does one of three things:
+// receiver it handles ownership as follows:
 //
 //   - Run or RunSequential seals the receiver and walks the callback with the receiver
 //     sealed. Calls on the receiver inside the callback are reported.
 //   - Await or Go walks the callback with the receiver sealed for that callback.
+//   - Synctest walks the callback with a fresh suite, leaving the receiver unsealed.
 //   - Any other suite method on a sealed receiver is reported.
 //
 // The reports differ by cause:
@@ -229,28 +247,36 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 	if obj == nil {
 		return
 	}
-	path := method.Pkg().Path()
-	if path == suitePath && c.callbackParents[obj] == "" && (method.Name() == "Run" || method.Name() == "RunSequential") {
-		state[obj] = true
-		for _, arg := range call.Args {
-			if fn, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
-				c.body(fn.Body, maps.Clone(state), suiteBinding(c.pass, fn.Type.Params))
-			}
-		}
+	if method.Pkg().Path() == suitePath && c.walkSuiteCall(call, state, obj, method.Name()) {
 		return
 	}
-	if path == suitePath && !state[obj] {
-		switch method.Name() {
-		case "Await":
-			c.scopedCallbacks(call, obj, state, "Await")
-			return
-		case "Go":
-			c.scopedCallbacks(call, obj, state, "Go")
-			return
-		default:
-		}
-	}
 	c.reportSealed(call, selection, state, obj)
+}
+
+func (c *suiteScopeChecker) walkSuiteCall(call *ast.CallExpr, state map[types.Object]bool, obj types.Object, name string) bool {
+	if callbackCallRestriction(c.callbackSuites[obj], name) != "" {
+		return true
+	}
+	if name == "Run" || name == "RunSequential" {
+		if c.callbackParents[obj] != "" {
+			return false
+		}
+		state[obj] = true
+		c.walkCallbacks(call, state)
+		return true
+	}
+	if state[obj] {
+		return false
+	}
+	switch name {
+	case "Await", "Go":
+		c.scopedCallbacks(call, obj, state, name)
+	case "Synctest":
+		c.walkCallbacks(call, state)
+	default:
+		return false
+	}
+	return true
 }
 
 func (c *suiteScopeChecker) reportSealed(call *ast.CallExpr, selection *types.Selection, state map[types.Object]bool, obj types.Object) {
@@ -289,22 +315,25 @@ func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {
 //		s.Equal(1, 1) // expected: the attempt's suite
 //	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 func (c *suiteScopeChecker) scopedCallbacks(call *ast.CallExpr, parent types.Object, state map[types.Object]bool, name string) {
+	childState := maps.Clone(state)
+	childState[parent] = true
+	previous := c.callbackParents[parent]
+	c.callbackParents[parent] = name
+	c.walkCallbacks(call, childState)
+	c.callbackParents[parent] = previous
+}
+
+func (c *suiteScopeChecker) walkCallbacks(call *ast.CallExpr, state map[types.Object]bool) {
 	for _, arg := range call.Args {
 		callback, ok := ast.Unparen(arg).(*ast.FuncLit)
-		if !ok {
-			continue
+		if ok {
+			c.body(callback.Body, state, suiteBinding(c.pass, callback.Type.Params))
 		}
-		childState := maps.Clone(state)
-		childState[parent] = true
-		previous := c.callbackParents[parent]
-		c.callbackParents[parent] = name
-		c.body(callback.Body, childState, suiteBinding(c.pass, callback.Type.Params))
-		c.callbackParents[parent] = previous
 	}
 }
 
 // recordBindings records each variable's writes, aliases and whether it came from a
-// Go callback before any function body is analyzed. It also records address-taking
+// suite callback before any function body is analyzed. It also records address-taking
 // for the context capture check. Increment statements add one write, and range
 // variables add two so that they never count as single-assignment aliases.
 //
@@ -355,7 +384,7 @@ func checkSuiteScope(pass *analysis.Pass) {
 		writes:          make(map[types.Object]int),
 		reported:        make(map[token.Pos]bool),
 		callbackParents: make(map[types.Object]string),
-		goSuites:        make(map[types.Object]bool),
+		callbackSuites:  make(map[types.Object]string),
 		suiteCallbacks:  make(map[*ast.FuncLit]string),
 		suiteContexts:   make(map[types.Object]bool),
 		addressTaken:    make(map[types.Object]bool),
@@ -374,15 +403,5 @@ func checkSuiteScope(pass *analysis.Pass) {
 			}
 		}
 	}
-	for _, file := range pass.Files {
-		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
-			switch node := node.(type) {
-			case *ast.GoStmt:
-				c.plainGoroutine(node)
-			case *ast.Ident:
-				c.checkGoroutineContext(node, stack)
-			}
-			return true
-		})
-	}
+	c.checkGoroutines()
 }

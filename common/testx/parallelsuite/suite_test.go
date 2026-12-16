@@ -937,23 +937,29 @@ func (s *goTopLevelSuite) TestJoinBeforeTopLevelCleanup(_ Sequential, root *goTo
 	checkJoinedBeforeCleanup(&root.Suite)
 }
 
-func checkJoinedBeforeCleanup[T TestingSuite](s *Suite[T]) {
-	t := s.T()
-	t.Helper()
-	finished := make(chan struct{})
-	s.Go(func(T) {
+func checkJoinedBeforeCleanup[T interface {
+	TestingSuite
+	Context() context.Context
+}](s *Suite[T]) {
+	tb := s.T()
+	tb.Helper()
+	type contextErrors struct {
+		callback error
+		test     error
+	}
+	finished := make(chan contextErrors, 1)
+	tb.Cleanup(func() {
 		select {
-		case <-time.After(10 * time.Millisecond):
-			close(finished)
-		case <-t.Context().Done():
+		case errs := <-finished:
+			require.Equal(tb, contextErrors{callback: context.Canceled}, errs)
+		default:
+			require.FailNow(tb, "cleanup ran before the goroutine finished")
 		}
 	})
-	t.Cleanup(func() {
-		select {
-		case <-finished:
-		default:
-			t.Error("cleanup ran before the goroutine finished")
-		}
+	s.Go(func(s T) {
+		ctx := s.Context()
+		<-ctx.Done()
+		finished <- contextErrors{callback: ctx.Err(), test: tb.Context().Err()}
 	})
 }
 
