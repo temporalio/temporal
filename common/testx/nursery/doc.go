@@ -23,8 +23,13 @@
 // A goroutine that only has to run while the test does needs nothing more:
 //
 //	nursery.Go(t, func(t *nursery.T) {
-//		for t.Context().Err() == nil {
-//			poll(t.Context())
+//		for {
+//			select {
+//			case event := <-events:
+//				require.NoError(t, event.Err) // fails the test, ends only this goroutine
+//			case <-t.Context().Done():
+//				return
+//			}
 //		}
 //	})
 //
