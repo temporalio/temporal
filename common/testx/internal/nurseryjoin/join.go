@@ -5,5 +5,5 @@ package nurseryjoin
 import "testing"
 
 // Join stops the contexts of goroutines that nursery started for tb, then waits
-// for those goroutines for at most ten seconds and reports any still running.
+// for those goroutines and reports any still running.
 var Join = func(testing.TB) {}
