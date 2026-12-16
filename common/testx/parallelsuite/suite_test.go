@@ -45,11 +45,11 @@ func TestSynctest(t *testing.T) {
 type isolatedSuite struct{ Suite[*isolatedSuite] }
 
 func (s *isolatedSuite) TestFirst(instances chan<- *isolatedSuite) {
-	instances <- s
+	s.Snd(instances, s)
 }
 
 func (s *isolatedSuite) TestSecond(instances chan<- *isolatedSuite) {
-	instances <- s
+	s.Snd(instances, s)
 }
 
 func TestRunIsolatesMethods(t *testing.T) {

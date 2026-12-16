@@ -46,6 +46,7 @@ type (
 		AddSpooledTask(task *internalTask) error
 		AddSpooledTaskToMatcher(task *internalTask) error
 		UserDataChanged()
+		RefreshLimiters()
 		// DispatchQueryTask will dispatch query to local or remote poller. If forwarded then result or error is returned,
 		// if dispatched to local poller then nil and nil is returned.
 		DispatchQueryTask(ctx context.Context, task *internalTask) (*matchingservice.QueryWorkflowResponse, error)
@@ -69,8 +70,10 @@ type (
 		DrainSessionWorkerQueueAsync(onDone func(drained bool))
 		// UnbindSession asks History to unbind the task's workflow from this queue's multi-session worker.
 		UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error
-		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
-		ExclusiveWorkerAssigned() bool
+		// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker is assigned to, or "" if none.
+		ExclusiveWorkerWorkflowID() string
+		// AssignExclusiveWorker records the workflow this queue's single-session worker is assigned to.
+		AssignExclusiveWorker(workflowID string) error
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.

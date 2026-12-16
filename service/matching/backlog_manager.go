@@ -43,6 +43,8 @@ type (
 		// FinalGC does a final gc pass before unloading.
 		// Used when unloading a draining queue that won't be reloaded.
 		FinalGC()
+		// AssignExclusiveWorker persists the workflow this queue's single-session worker is assigned to.
+		AssignExclusiveWorker(workflowID string) error
 
 		// TODO(pri): remove
 		getDB() *taskQueueDB
