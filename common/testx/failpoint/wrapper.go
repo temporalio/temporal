@@ -66,6 +66,8 @@ type Result[T any] struct {
 // argument of its callbacks. If it injects an error, Wrap returns that error without running call.
 // Then call runs, and the after key gets a Result with what call returned, even when call failed.
 // If it injects an error, Wrap returns it in place of the result of call. Both keys use scope.
+// The after key fires only for a failpoint or rule that addressed it when Wrap started. One that
+// arrives while call runs affects the next call.
 // Explicit scope values override ambient values from ctx for the same dimension.
 //
 // A nil Registry has no failpoints or rules, so Wrap only runs call.
@@ -81,10 +83,14 @@ func (k Wrapper) Wrap[T any](
 	}
 	scope = scopeWithContext(ctx, scope)
 	var zero T
+	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return zero, fault
 	}
 	response, err := call()
+	if !afterAddressed {
+		return response, err
+	}
 	result := Result[T]{Request: request, Response: response, Err: err}
 	if fault := k.after.failWithScope(ctx, registry, result, scope); fault != nil {
 		return zero, fault
@@ -103,10 +109,14 @@ func (k Wrapper) Do(ctx context.Context, registry *Registry, request any, call f
 
 func (k Wrapper) do(ctx context.Context, registry *Registry, request any, call func() error, scope []ScopeValue) error {
 	scope = scopeWithContext(ctx, scope)
+	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return fault
 	}
 	err := call()
+	if !afterAddressed {
+		return err
+	}
 	if fault := k.after.failWithScope(ctx, registry, Result[struct{}]{Request: request, Err: err}, scope); fault != nil {
 		return fault
 	}

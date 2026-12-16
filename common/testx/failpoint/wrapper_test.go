@@ -184,6 +184,39 @@ func (s *wrapperSuite) TestWrap() {
 	})
 }
 
+func (s *wrapperSuite) TestAfterKeyOfFailpointsAddressedAtStart() {
+	for _, tc := range []struct {
+		name string
+		wrap func(context.Context, *failpoint.Registry, func()) error
+	}{
+		{"Wrap", func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+			_, err := testWrapper.Wrap(ctx, registry, "request", func() (int, error) { during(); return 7, nil })
+			return err
+		}},
+		{"Do", func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+			return testWrapper.Do(ctx, registry, "request", func() error { during(); return nil })
+		}},
+	} {
+		s.Run(tc.name, func(s *wrapperSuite) {
+			s.Run("registered during the call", func(s *wrapperSuite) {
+				registry := failpoint.NewRegistry()
+				fp := failpoint.New(testWrapper.After())
+				fp.Return(errWrapperFault)
+				s.NoError(tc.wrap(s.Context(), registry, func() { registry.Set(fp, failpoint.AnyScope) }))
+				s.Zero(fp.TotalFires())
+				s.ErrorIs(tc.wrap(s.Context(), registry, func() {}), errWrapperFault)
+			})
+
+			s.Run("removed during the call", func(s *wrapperSuite) {
+				registry, fp := registryWithFailpoint(testWrapper.After())
+				fp.Return(errWrapperFault)
+				s.NoError(tc.wrap(s.Context(), registry, func() { fp.Disable() }))
+				s.Zero(fp.TotalFires())
+			})
+		})
+	}
+}
+
 func (s *wrapperSuite) TestExactOnlyWrapperRegistered() {
 	for _, key := range []failpoint.FaultKey{exactOnlyWrapper.Before(), exactOnlyWrapper.After()} {
 		s.Run("registered "+key.Name(), func(s *wrapperSuite) {
