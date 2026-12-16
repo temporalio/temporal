@@ -97,37 +97,6 @@ func (s *applierSuite) TestApplier() {
 		s.True(testKey.Trip(registry))
 	})
 
-	s.Run("picks one seed for a setting without one", func(s *applierSuite) {
-		a, _, client := newTestApplier(rulesValue(nil, testKey.Name(), 0.5))
-		s.NoError(a.start(s.Context()))
-		seed := a.seed
-
-		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(nil, "failpointrules.*", 0.5))
-		s.NoError(a.watcher.Update())
-		s.Equal(seed, a.seed, "a change of the rules keeps the seed")
-
-		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(7, testKey.Name(), 0.5))
-		s.NoError(a.watcher.Update())
-		s.EqualValues(7, a.seed, "a seed of the setting wins")
-	})
-
-	s.Run("an absent setting leaves the rules of the registry", func(s *applierSuite) {
-		a, registry, _ := newTestApplier(nil)
-		s.NoError(registry.SetRules(failpoint.RuleSet{
-			Seed: 1,
-			Rules: []failpoint.Rule{{
-				Key:                   failpoint.KeyPattern(testKey.Name()),
-				ActivationProbability: 1,
-				FireProbability:       1,
-				Faults:                []failpoint.Fault{{}},
-			}},
-		}))
-		s.NoError(a.start(s.Context()))
-		s.True(testKey.Trip(registry))
-		s.NoError(a.stop(s.Context()))
-		s.True(testKey.Trip(registry))
-	})
-
 	s.Run("removing the setting removes the rules that it applied", func(s *applierSuite) {
 		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
@@ -136,35 +105,6 @@ func (s *applierSuite) TestApplier() {
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, nil)
 		s.NoError(a.watcher.Update())
 		s.False(testKey.Trip(registry))
-	})
-
-	s.Run("removing the setting leaves replacement rules", func(s *applierSuite) {
-		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
-		s.NoError(a.start(s.Context()))
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{{
-			Key:                   failpoint.KeyPattern(testKey.Name()),
-			ActivationProbability: 1,
-			FireProbability:       1,
-			Faults:                []failpoint.Fault{{}},
-		}}}))
-
-		client.OverrideSetting(dynamicconfig.TestingFailpointRules, nil)
-		s.NoError(a.watcher.Update())
-		s.True(testKey.Trip(registry))
-	})
-
-	s.Run("stop leaves rules that someone else set after the applier", func(s *applierSuite) {
-		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
-		s.NoError(a.start(s.Context()))
-		other := failpoint.Rule{
-			Key:                   failpoint.KeyPattern(testKey.Name()),
-			ActivationProbability: 1,
-			FireProbability:       1,
-			Faults:                []failpoint.Fault{{}},
-		}
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
-		s.NoError(a.stop(s.Context()))
-		s.True(testKey.Trip(registry))
 	})
 
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {
