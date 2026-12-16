@@ -73,6 +73,53 @@ func (s *wrapSuite) TestRequestFaultSkipsCall() {
 	s.Nil(resp)
 }
 
+func (s *wrapSuite) TestRequestFaultClosesRequestBody() {
+	registry := failpoint.NewRegistry()
+	closeErr := errors.New("close")
+	injectedErr := errors.New("injected")
+	body := &trackingBody{closeErr: closeErr}
+	req := s.request()
+	req.Body = body
+	wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+		s.FailNow("the HTTP call ran")
+		return nil, nil
+	})
+	failpointtest.Inject(s.T(), registry, failpointhttp.Call.Before()).Return(injectedErr)
+
+	resp, err := wrapped(req)
+	s.Nil(resp)
+	s.ErrorIs(err, injectedErr)
+	s.ErrorIs(err, closeErr)
+	s.True(body.closed)
+}
+
+func (s *wrapSuite) TestResponseBodyReplacedByCallback() {
+	for _, tc := range []struct {
+		name string
+		// after replaces the body of the response and optionally fails.
+		after func(*http.Response) error
+	}{
+		{name: "replaced body is the callers", after: func(r *http.Response) error { r.Body = http.NoBody; return nil }},
+		{name: "replaced body with an error", after: func(r *http.Response) error { r.Body = http.NoBody; return errors.New("injected") }},
+		{name: "cleared body with an error", after: func(r *http.Response) error { r.Body = nil; return errors.New("injected") }},
+	} {
+		s.Run(tc.name, func(s *wrapSuite) {
+			registry := failpoint.NewRegistry()
+			body := &trackingBody{}
+			original := &http.Response{StatusCode: http.StatusOK, Body: body}
+			wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+				return original, nil
+			})
+			failpointtest.Inject(s.T(), registry, failpointhttp.Call.After()).CallWith(func(_ context.Context, result failpointhttp.Result) error {
+				return tc.after(result.Response)
+			})
+
+			_, _ = wrapped(s.request())
+			s.True(body.closed, "the original body leaked")
+		})
+	}
+}
+
 func (s *wrapSuite) TestResponseFaultClosesBodyAndReplacesResult() {
 	registry := failpoint.NewRegistry()
 	injectedErr := errors.New("injected")

@@ -4,7 +4,9 @@ package failpointhttp
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"reflect"
 
 	"go.temporal.io/testx/failpoint"
 )
@@ -50,20 +52,47 @@ func (w Wrapper) Wrap(inner Caller) Caller {
 		if w.scope != nil {
 			scope = w.scope(req)
 		}
-		var original *http.Response
+		var originalBody io.ReadCloser
+		called := false
 		defer func() {
-			if original == nil || original.Body == nil || original == resp {
+			if !called {
+				// The call never ran, and a RoundTripper closes the request body even when it fails.
+				err = closeBody(req.Body, err)
 				return
 			}
-			// A fault after the call discarded the response, so the original is never read.
-			if closeErr := original.Body.Close(); closeErr != nil {
-				err = errors.Join(err, closeErr)
+			if originalBody == nil || (resp != nil && sameBody(resp.Body, originalBody)) {
+				return
 			}
+			// A fault after the call discarded the response, or a callback replaced its body. Nothing
+			// else reads the original body.
+			err = closeBody(originalBody, err)
 		}()
 		return Call.Wrap(ctx, w.registry, req, func() (*http.Response, error) {
-			var callErr error
-			original, callErr = inner(req)
-			return original, callErr
+			called = true
+			response, callErr := inner(req)
+			if response != nil {
+				originalBody = response.Body
+			}
+			return response, callErr
 		}, scope...)
 	}
+}
+
+// closeBody closes body, if there is one, and joins a failure to err.
+func closeBody(body io.Closer, err error) error {
+	if body == nil {
+		return err
+	}
+	if closeErr := body.Close(); closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	return err
+}
+
+// sameBody reports whether a and b are the same body. Bodies that cannot be compared are never the same.
+func sameBody(a, b io.ReadCloser) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.ValueOf(a).Comparable() && reflect.ValueOf(b).Comparable() && a == b
 }
