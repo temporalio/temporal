@@ -19,6 +19,9 @@ const (
 	kindUnknown keyKind = iota
 	kindSwitch
 	kindFault
+	// kindValue is a key that injects a value of its own type. It exists in the process only: no request
+	// can name a type, so it is not listed and no rule can fire it.
+	kindValue
 	// kindWrapper is the name of a wrapper. It is no key: a rule cannot name it, only the keys under it.
 	kindWrapper
 )
@@ -86,7 +89,7 @@ func Keys() []KeyInfo {
 	defer keysMu.Unlock()
 	keys := make([]KeyInfo, 0, len(declaredKeys))
 	for _, name := range slices.Sorted(maps.Keys(declaredKeys)) {
-		if info := declaredKeys[name]; info.kind != kindWrapper {
+		if info := declaredKeys[name]; info.kind != kindWrapper && info.kind != kindValue {
 			keys = append(keys, info.public(name))
 		}
 	}
@@ -98,7 +101,7 @@ func LookupKey(name string) (KeyInfo, bool) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	info, ok := declaredKeys[name]
-	if !ok || info.kind == kindWrapper {
+	if !ok || info.kind == kindWrapper || info.kind == kindValue {
 		return KeyInfo{}, false
 	}
 	return info.public(name), true
@@ -167,12 +170,13 @@ func declareLocked(name, description string, kind keyKind, opts []KeyOption) {
 func lookupKey(name string) (keyInfo, bool, []string) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	if info, ok := declaredKeys[name]; ok {
+	// A value key exists in the process only, so to a rule it does not exist.
+	if info, ok := declaredKeys[name]; ok && info.kind != kindValue {
 		return info, true, nil
 	}
 	var names []string
 	for name, info := range declaredKeys {
-		if info.kind != kindWrapper {
+		if info.kind != kindWrapper && info.kind != kindValue {
 			names = append(names, name)
 		}
 	}

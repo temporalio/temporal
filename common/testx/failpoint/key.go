@@ -192,3 +192,54 @@ func executeRegistered[T any](ctx context.Context, registry *Registry, key regis
 		skip = append(skip, fp.asEntry())
 	}
 }
+
+// ValueKey is the key of a failpoint that injects a value of type T in place of what the code under test
+// computes, and carries every other action of a failpoint: holds, gates, pauses, panics, callbacks, and
+// recurrence. Use it when the injected result is not an error. To inject an error, use FaultKey.
+//
+// A value key exists in the process only. Remote control and rules address keys by name and cannot
+// name a type, so they cannot see it, and ListFailpoints does not list it.
+type ValueKey[T any] struct {
+	keyBase
+}
+
+// NewValueKey declares a named value key with the same name and description requirements as
+// NewSwitch.
+func NewValueKey[T any](name, description string, opts ...KeyOption) ValueKey[T] {
+	declare(name, description, kindValue, opts)
+	return ValueKey[T]{keyBase{name: name, description: description}}
+}
+
+func (k ValueKey[T]) registryKey() registryKey {
+	return registryKey{name: k.name, kind: kindValue}
+}
+
+func (k ValueKey[T]) newHandle() *Failpoint[T] {
+	return &Failpoint[T]{key: k.registryKey()}
+}
+
+// Execute returns the value that a failpoint injects, and whether one did. The failpoint registered for
+// the scope that is most specific decides, as for FaultKey. A failpoint that holds, gates or pauses the
+// execution lets it go on afterwards without a value, as one that is off does, and one that panics
+// panics.
+//
+// An execution that ctx ends while it is held returns false, and the caller sees ctx.Err(). A value
+// has no place for the error that releases an execution from a gate, so it is dropped: release the
+// gate of a value key with UnblockOne(nil). A nil Registry has no failpoints.
+//
+// Name the type of what the code computes, so that a pair of results is a struct:
+//
+//	if injected, ok := FileOpen.Execute(ctx, registry); ok {
+//		return injected.File, injected.Err
+//	}
+func (k ValueKey[T]) Execute(ctx context.Context, registry *Registry, scope ...ScopeValue) (value T, injected bool) {
+	if registry == nil {
+		return value, false
+	}
+	value, applies, action, err := executeRegistered[T](ctx, registry, k.registryKey(), nil, scopeWithContext(ctx, scope))
+	if !applies || err != nil || (action != ActionReturn && action != ActionCall) {
+		var zero T
+		return zero, false
+	}
+	return value, true
+}

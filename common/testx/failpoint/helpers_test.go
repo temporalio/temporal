@@ -9,6 +9,7 @@ var (
 	testFault       = failpoint.NewFaultKey("test.fault", "test fault key")
 	scopeSwitch     = failpoint.NewSwitch("scope.a", "test key")
 	exactOnlySwitch = failpoint.NewSwitch("test.only", "test key", failpoint.ExactOnly)
+	testValue       = failpoint.NewValueKey[openResult]("test.value", "test value key")
 
 	tenant = failpoint.NewDimension("tenant")
 	region = failpoint.NewDimension("region")
@@ -21,4 +22,10 @@ func registryWithFailpoint[F failpoint.Handle](key failpoint.KeyOf[F]) (*failpoi
 	fp := failpoint.New(key)
 	registry.Set(fp, failpoint.AnyScope)
 	return registry, fp
+}
+
+// openResult is a pair of results, as a value key injects them.
+type openResult struct {
+	Name string
+	Err  error
 }
