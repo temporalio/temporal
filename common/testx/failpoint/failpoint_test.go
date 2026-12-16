@@ -559,6 +559,123 @@ func (s *failpointSuite) TestPause() {
 	})
 }
 
+func (s *failpointSuite) TestFaultKeyExecute() {
+	s.Run("nothing injected", func(s *failpointSuite) {
+		registry, _ := registryWithFailpoint(testFault)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+		err, fired = testFault.Execute(s.Context(), nil)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an injected nil error is injected", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.Return(nil)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.NoError(err)
+		s.NoError(testFault.Fail(s.Context(), registry))
+	})
+
+	s.Run("a hold lets the call go on without an injection", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			type outcome struct {
+				injected bool
+				err      error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				err, injected := testFault.Execute(s.Context(), registry)
+				done <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.Equal(outcome{}, s.Rcv(done))
+
+			// An error that releases the execution is the outcome of the call. Fail returns it too.
+			go func() {
+				err, injected := testFault.Execute(s.Context(), registry)
+				done <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			got := s.Rcv(done)
+			s.True(got.injected)
+			s.ErrorIs(got.err, errBoom)
+			failed := make(chan error, 1)
+			go func() { failed <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(failed), errBoom)
+
+			// A context that ends while the call is held is no injection.
+			ended, cancel := context.WithCancel(s.Context())
+			canceled := make(chan outcome, 1)
+			go func() {
+				err, injected := testFault.Execute(ended, registry)
+				canceled <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			cancel()
+			got = s.Rcv(canceled)
+			s.False(got.injected)
+			s.ErrorIs(got.err, context.Canceled)
+
+			fp.Pause(time.Second)
+			err, fired := testFault.Execute(s.Context(), registry)
+			s.False(fired)
+			s.NoError(err)
+		})
+	})
+
+	s.Run("an injected error", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.Return(errBoom, failpoint.Once)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		// The spent failpoint no longer fires.
+		err, fired = testFault.Execute(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an argument for the callback", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testFault)
+		fp.CallWith(func(_ context.Context, n int) error {
+			if n == 42 {
+				return errBoom
+			}
+			return nil
+		})
+		err, fired := testFault.ExecuteWith(s.Context(), registry, 42)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		err, fired = testFault.ExecuteWith(s.Context(), registry, 1)
+		s.True(fired)
+		s.NoError(err)
+	})
+
+	s.Run("a rule", func(s *failpointSuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testFault.Name()),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Errors: []error{errBoom}}},
+			}},
+		}))
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+	})
+}
+
 func (s *failpointSuite) TestGate() {
 	s.Run("releases one execution at a time", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {

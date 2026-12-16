@@ -68,7 +68,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	}
 	key := k.registryKey()
 	ctx := context.Background()
-	if on, applies, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
+	if on, applies, _, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
 		return on
 	}
 	return registry.fireRule(ctx, key, scope).fired
@@ -119,19 +119,47 @@ func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeVa
 
 // FailWith is Fail with an argument for callbacks configured by CallWith.
 func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) error {
+	err, _ := k.ExecuteWith(ctx, registry, arg, scope...)
+	return err
+}
+
+// Execute is Fail that also reports whether a failpoint or rule injected the outcome of the call: an error,
+// or nil from Return(nil) or from a callback. Fail returns nil both for no injection and for an injected nil.
+// A hold or a pause lets the call go on, so it injects nothing, but an error that releases a held execution
+// is the outcome. It returns the error first, as ValueKey.Execute returns the value first.
+//
+//nolint:revive // the injected outcome comes first, like the value of ValueKey.Execute
+func (k FaultKey) Execute(ctx context.Context, registry *Registry, scope ...ScopeValue) (err error, injected bool) {
+	return k.ExecuteWith(ctx, registry, nil, scope...)
+}
+
+// ExecuteWith is Execute with an argument for callbacks configured by CallWith.
+//
+//nolint:revive // see Execute
+func (k FaultKey) ExecuteWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) (err error, injected bool) {
 	if registry == nil {
-		return nil
+		return nil, false
 	}
-	return k.failWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+	return k.executeWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
 }
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
+	err, _ := k.executeWithScope(ctx, registry, arg, scope)
+	return err
+}
+
+//nolint:revive // see Execute
+func (k FaultKey) executeWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) (error, bool) {
 	key := k.registryKey()
-	if value, applies, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
-		if err != nil {
-			return err
+	if value, applies, action, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
+		if action != ActionReturn && action != ActionCall {
+			return err, false
 		}
-		return value
+		if err != nil {
+			// The release of a gate gave the call this error.
+			return err, true
+		}
+		return value, true
 	}
 	result := registry.fireRule(ctx, key, scope)
 	if result.delay > 0 {
@@ -141,23 +169,23 @@ func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any
 			released: result.released,
 		}
 		if released, err := config.holdUntilReleased(ctx); released || err != nil {
-			return err
+			return err, false
 		}
 	}
-	return result.err
+	return result.err, result.err != nil
 }
 
-func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, error) {
+func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, Action, error) {
 	var skip []entry
 	for {
 		fp, ok := registry.lookup(key, scope, skip).(*Failpoint[T])
 		if !ok {
 			var zero T
-			return zero, false, nil
+			return zero, false, ActionNone, nil
 		}
-		value, applies, err := fp.execute(ctx, &registry.handlers, arg)
+		value, applies, action, err := fp.execute(ctx, &registry.handlers, arg)
 		if applies {
-			return value, true, err
+			return value, true, action, err
 		}
 		// Another execution spent the action after lookup selected it, or a When predicate rejected
 		// this execution: look for a less specific registration.
