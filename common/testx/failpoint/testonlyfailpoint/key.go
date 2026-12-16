@@ -1,4 +1,4 @@
-package testhooks
+package testonlyfailpoint
 
 // keyID is a unique identifier for a key, used as a map key.
 type keyID = int64

@@ -1046,9 +1046,7 @@ func (s *queueBaseSuite) newQueueBase(
 		func() bool {
 			return false
 		},
-		func() string {
-			return ""
-		},
+		nil,
 		nil,
 	)
 	return newQueueBase(

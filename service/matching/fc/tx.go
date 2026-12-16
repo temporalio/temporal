@@ -92,6 +92,8 @@ type Tx struct {
 	cb           ReadinessCallback
 	closed       bool
 	skippedCheck bool // true if SkipCheck was used, so there are no local tokens to return.
+	// hints is a snapshot of cached limiter state taken at Close, for forwarded tasks.
+	hints []*taskqueuespb.LimiterHint
 }
 
 type limiterTx interface {
@@ -101,6 +103,8 @@ type limiterTx interface {
 	commit(context.Context) error
 	cancelReserve(context.Context)
 	close()
+	hint() *taskqueuespb.LimiterHint
+	applyHint(*taskqueuespb.LimiterHint)
 	ref() *taskqueuespb.LimiterRef
 }
 
@@ -295,17 +299,52 @@ func (tx *Tx) Close() {
 		return
 	}
 	tx.closed = true
+	if tx.skippedCheck {
+		// This is a forwarded task, so the forwarding partition will want our latest state.
+		// Take it now, while limiters are still pinned.
+		for _, lim := range tx.limiters {
+			if hint := lim.hint(); hint != nil {
+				tx.hints = append(tx.hints, hint)
+			}
+		}
+	}
 	for _, lim := range tx.limiters {
 		lim.close()
 	}
 }
 
+// Hints returns the state of the shared limiters in this tx, as of when it was closed, to pass
+// back to the partition that forwarded the task. It returns nil if the tx is not closed or
+// wasn't for a forwarded task (SkipCheck).
+func (tx *Tx) Hints() []*taskqueuespb.LimiterHint {
+	if tx == nil {
+		return nil // no limiters
+	}
+	return tx.hints
+}
+
+// ApplyHints updates cached limiter state from hints returned by another partition. Hints for
+// limiters that are not part of this tx are ignored. If the tx is going to be rolled back, call
+// ApplyHints first, so that check tokens are not returned on top of the updated state.
+func (tx *Tx) ApplyHints(hints []*taskqueuespb.LimiterHint) {
+	if tx == nil || tx.closed {
+		return
+	}
+	for _, hint := range hints {
+		for _, lim := range tx.limiters {
+			lim.applyHint(hint)
+		}
+	}
+}
+
 type noopLimiterTx struct{}
 
-func (noopLimiterTx) check(cb ReadinessCallback) error { return nil }
-func (noopLimiterTx) cancelCheck()                     {}
-func (noopLimiterTx) reserve(context.Context) error    { return nil }
-func (noopLimiterTx) commit(context.Context) error     { return nil }
-func (noopLimiterTx) cancelReserve(context.Context)    {}
-func (noopLimiterTx) close()                           {}
-func (noopLimiterTx) ref() *taskqueuespb.LimiterRef    { return nil }
+func (noopLimiterTx) check(cb ReadinessCallback) error    { return nil }
+func (noopLimiterTx) cancelCheck()                        {}
+func (noopLimiterTx) reserve(context.Context) error       { return nil }
+func (noopLimiterTx) commit(context.Context) error        { return nil }
+func (noopLimiterTx) cancelReserve(context.Context)       {}
+func (noopLimiterTx) close()                              {}
+func (noopLimiterTx) hint() *taskqueuespb.LimiterHint     { return nil }
+func (noopLimiterTx) applyHint(*taskqueuespb.LimiterHint) {}
+func (noopLimiterTx) ref() *taskqueuespb.LimiterRef       { return nil }

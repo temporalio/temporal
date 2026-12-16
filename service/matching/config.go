@@ -26,6 +26,7 @@ type (
 		PersistenceQPSBurstRatio             dynamicconfig.FloatPropertyFn
 		RPS                                  dynamicconfig.IntPropertyFn
 		NamespaceRPS                         dynamicconfig.IntPropertyFnWithNamespaceFilter
+		MaxLoadedSingleSessionQueuesGlobal   dynamicconfig.IntPropertyFn
 		OperatorRPSRatio                     dynamicconfig.FloatPropertyFn
 		PollWaitForNamespaceRateLimitToken   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		AlignMembershipChange                dynamicconfig.DurationPropertyFn
@@ -105,6 +106,10 @@ type (
 
 		FairnessKeyRateLimitCacheSize dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		MaxFairnessKeyWeightOverrides dynamicconfig.IntPropertyFnWithTaskQueueFilter
+
+		EnableTaskQueueConcurrencyLimits    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		EnableTaskQueueConcurrencyLimitsSub dynamicconfig.TypedSubscribableWithNamespaceFilter[bool]
+		MaxTaskQueueConcurrencyLimit        dynamicconfig.IntPropertyFnWithNamespaceFilter
 
 		// Time to hold a poll request before returning an empty response if there are no tasks
 		LongPollExpirationInterval   dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -303,6 +308,7 @@ func NewConfig(
 		MaxVersionsInTaskQueue:                   dynamicconfig.MatchingMaxVersionsInTaskQueue.Get(dc),
 		RPS:                                      dynamicconfig.MatchingRPS.Get(dc),
 		NamespaceRPS:                             dynamicconfig.MatchingNamespaceRPS.Get(dc),
+		MaxLoadedSingleSessionQueuesGlobal:       dynamicconfig.MatchingMaxLoadedSingleSessionQueuesGlobal.Get(dc),
 		OperatorRPSRatio:                         dynamicconfig.OperatorRPSRatio.Get(dc),
 		PollWaitForNamespaceRateLimitToken:       dynamicconfig.PollWaitForNamespaceRateLimitToken.Get(dc),
 		RangeSize:                                100000,
@@ -377,6 +383,9 @@ func NewConfig(
 		PriorityLevels:                           dynamicconfig.MatchingPriorityLevels.Get(dc),
 		FairnessKeyRateLimitCacheSize:            dynamicconfig.MatchingFairnessKeyRateLimitCacheSize.Get(dc),
 		MaxFairnessKeyWeightOverrides:            dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
+		EnableTaskQueueConcurrencyLimits:         dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Get(dc),
+		EnableTaskQueueConcurrencyLimitsSub:      dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Subscribe(dc),
+		MaxTaskQueueConcurrencyLimit:             dynamicconfig.MatchingMaxTaskQueueConcurrencyLimit.Get(dc),
 		MaxIDLengthLimit:                         dynamicconfig.MaxIDLengthLimit.Get(dc),
 
 		AdminNamespaceToPartitionDispatchRate:          dynamicconfig.AdminMatchingNamespaceToPartitionDispatchRate.Get(dc),

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,10 +28,12 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite" // needed to register the sqlite plugin
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testtelemetry"
 	"go.temporal.io/server/service/frontend"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testutils"
+	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/freeport"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -362,4 +365,44 @@ func TestErrorLogDetector(t *testing.T) {
 
 func SimpleWorkflow(ctx workflow.Context) (string, error) {
 	return "Hello World", nil
+}
+
+func TestFailpointRegistry(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		enabled      bool
+		option       *failpoint.Registry
+		wantRegistry bool
+	}{
+		{name: "disabled"},
+		{name: "enabled by the config", enabled: true, wantRegistry: true},
+		{name: "supplied by a server option", option: failpoint.NewRegistry(), wantRegistry: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := loadConfig(t)
+			cfg.Failpoints.Enabled = tc.enabled
+			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+			logs := logger.StartCapture()
+			opts := []temporal.ServerOption{temporal.WithConfig(cfg), temporal.WithLogger(logger)}
+			if tc.option != nil {
+				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
+			}
+
+			provider, err := temporal.ServerOptionsProvider(opts)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRegistry, provider.FailpointRegistry != nil)
+			if tc.option != nil {
+				require.Same(t, tc.option, provider.FailpointRegistry)
+			}
+			warned := slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
+				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")
+			})
+			require.Equal(t, tc.wantRegistry, warned)
+		})
+	}
 }
