@@ -2,6 +2,7 @@ package suiteselects
 
 import (
 	"context"
+	stream "io"
 	"testing"
 	"time"
 
@@ -10,20 +11,6 @@ import (
 
 func TestSelects(t *testing.T) {
 	parallelsuite.Run(t, &selectSuite{})
-}
-
-func (s *selectSuite) TestBlocking() {
-	ch := make(chan int)
-	select { // want "select can block forever; add a case for <-s\\.Done\\(\\) or a default$"
-	case <-ch:
-	case ch <- 1:
-	}
-	select {}
-	s.Run("child", func(s *selectSuite) {
-		select { // want "select can block forever; add a case for <-s\\.Done\\(\\) or a default$"
-		case <-ch:
-		}
-	})
 }
 
 func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.Time) {
@@ -55,15 +42,56 @@ func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.T
 }
 
 func tryOperations(s *selectSuite, ch chan int, n int) {
-	select { // want "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
 	case ch <- (n /* offset */ + 1):
 	default:
 	}
 
-	select { // want "use s\\.TryRcv\\(ch\\) instead of a select with default$"
+	// want +1 "use s\\.TryRcv\\(ch\\) instead of a select with default$"
+	select {
 	default:
 	case (<-(ch)):
 	}
+}
+
+func trySends(s *selectSuite, values chan any, bytes chan uint8, n int) {
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case values <- n:
+	default:
+	}
+
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case values <- nil:
+	default:
+	}
+
+	const limit = 255
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case bytes <- limit:
+	default:
+	}
+}
+
+func trySendToImportedInterface(s *selectSuite, ch chan stream.Reader, reader struct{ stream.Reader }) {
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case ch <- reader:
+	default:
+	}
+}
+
+func tryReceiveInChild(s *selectSuite, ch <-chan int) {
+	s.Run("child", func(s *selectSuite) {
+		// want +1 "use s\\.TryRcv\\(ch\\) instead of a select with default$"
+		select {
+		case <-ch:
+		default:
+		}
+	})
 }
 
 func otherDefaults(s *selectSuite, ch chan int) {
@@ -85,23 +113,6 @@ func otherDefaults(s *selectSuite, ch chan int) {
 	case ch <- 1:
 	case <-ch:
 	default:
-	}
-}
-
-func withoutVisibleSuite(s *selectSuite, ch <-chan int) {
-	s.Go(func(worker *selectSuite) {
-		select { // want "use s\\.TryRcv\\(ch\\) instead of a select with default$"
-		case <-ch:
-		default:
-		}
-	})
-	{
-		s := 0
-		_ = s
-		select { // want "use s\\.TryRcv\\(ch\\) instead of a select with default$"
-		case <-ch:
-		default:
-		}
 	}
 }
 

@@ -34,29 +34,33 @@ func TestTryChannel(t *testing.T) {
 }
 
 func (s *tryChannelSuite) TestTryRcv() {
-	ch := make(chan int, 1)
-	value, ready := s.TryRcv(ch)
-	s.False(ready)
-	s.Zero(value)
+	s.Synctest(func(s *tryChannelSuite) {
+		ch := make(chan int, 1)
+		value, ready := s.TryRcv(ch)
+		s.False(ready)
+		s.Zero(value)
 
-	s.Snd(ch, 42)
-	close(ch)
-	value, ready = s.TryRcv(ch)
-	s.True(ready)
-	s.Equal(42, value)
+		s.Snd(ch, 42)
+		close(ch)
+		value, ready = s.TryRcv(ch)
+		s.True(ready)
+		s.Equal(42, value)
 
-	value, ready = s.TryRcv(ch)
-	s.True(ready)
-	s.Zero(value)
+		value, ready = s.TryRcv(ch)
+		s.True(ready)
+		s.Zero(value)
+	})
 }
 
 func (s *tryChannelSuite) TestTrySndBuffered() {
-	ch := make(chan int, 1)
-	s.True(s.TrySnd(ch, 42))
-	s.False(s.TrySnd(ch, 43))
-	s.Equal(42, s.Rcv(ch))
-	s.True(s.TrySnd(ch, 44))
-	s.Equal(44, s.Rcv(ch))
+	s.Synctest(func(s *tryChannelSuite) {
+		ch := make(chan int, 1)
+		s.True(s.TrySnd(ch, 42))
+		s.False(s.TrySnd(ch, 43))
+		s.Equal(42, s.Rcv(ch))
+		s.True(s.TrySnd(ch, 44))
+		s.Equal(44, s.Rcv(ch))
+	})
 }
 
 func (s *tryChannelSuite) TestTrySndUnbuffered() {

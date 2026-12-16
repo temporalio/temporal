@@ -24,7 +24,7 @@ import (
 // Select communications, comma-ok receives, and receives from Done methods or
 // time.Time channels can use the bare operators.
 // The same walk dispatches select statements to checkSuiteSelect.
-func checkSuiteChannels(pass *analysis.Pass) {
+func checkSuiteChannels(pass *analysis.Pass, sealedSelectCases map[*ast.CommClause]bool) {
 	for _, file := range pass.Files {
 		if !suiteTestFile(pass, file) {
 			continue
@@ -36,7 +36,7 @@ func checkSuiteChannels(pass *analysis.Pass) {
 		}
 		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
 			if selectStmt, ok := node.(*ast.SelectStmt); ok {
-				checkSuiteSelect(pass, file, selectStmt, stack)
+				checkSuiteSelect(pass, file, selectStmt, stack, sealedSelectCases)
 				return true
 			}
 			operation, ok := classifySuiteChannelOperation(pass, node)
@@ -106,7 +106,7 @@ func (r *suiteChannelReporter) report(operation suiteChannelOperation, binding t
 	diagnostic := analysis.Diagnostic{Pos: node.Pos(), End: node.End(), Message: operation.message}
 	scope := channelFixScope(r.pass, r.file, binding, node.Pos())
 	fixable := r.pass.ReadFile != nil && scope != nil &&
-		suiteChannelCallCompiles(r.pass, scope, node.Pos(), operation.method, operation.channel, operation.value)
+		suiteChannelCallCompiles(r.pass, scope, node.Pos(), operation.method, operation.channel, operation.value, nil)
 	if fixable && r.source == nil {
 		// Diagnostics remain available if the driver cannot provide source.
 		r.source, _ = r.pass.ReadFile(r.sourceFile.Name())
@@ -322,14 +322,17 @@ func channelFixScope(pass *analysis.Pass, file *ast.File, binding types.Object, 
 	return scope
 }
 
-// suiteChannelCallCompiles checks inference for the proposed generic method call.
+// suiteChannelCallCompiles type-checks the proposed generic method call.
 // This also checks channel direction and confirms the method comes from Suite.
-func suiteChannelCallCompiles(pass *analysis.Pass, scope *types.Scope, pos token.Pos, method string, channel, value ast.Expr) bool {
+func suiteChannelCallCompiles(pass *analysis.Pass, scope *types.Scope, pos token.Pos, method string, channel, value, typeArg ast.Expr) bool {
 	selector := &ast.SelectorExpr{
 		X:   &ast.Ident{NamePos: pos, Name: "s"},
 		Sel: &ast.Ident{NamePos: pos, Name: method},
 	}
 	call := &ast.CallExpr{Fun: selector, Args: []ast.Expr{channel}}
+	if typeArg != nil {
+		call.Fun = &ast.IndexExpr{X: selector, Index: typeArg}
+	}
 	if value != nil {
 		call.Args = append(call.Args, value)
 	}
