@@ -1501,7 +1501,7 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 		}
 	})
 	s.Join(&wg)
-	s.NoError(<-setErr)
+	s.NoError(s.Rcv(setErr))
 	s.EqualValues(want, fired.Load())
 }
 

@@ -96,7 +96,7 @@ func (s *MaxBufferedEventSuite) TestMaxBufferedEventsLimit() {
 	s.NoError(err1)
 
 	// block until workflow task started
-	<-waitStartChan
+	s.Rcv(waitStartChan)
 
 	// now send 100 signals, all of them will be buffered
 	for i := range 100 {
@@ -190,7 +190,7 @@ func (s *MaxBufferedEventSuite) TestBufferedEventsMutableStateSizeLimit() {
 	s.NoError(err1)
 
 	// block until workflow task started
-	<-waitStartChan
+	s.Rcv(waitStartChan)
 
 	// now send signals with 100KB payload each, which will be buffered
 	buf := make([]byte, 100*1024) // 100KB

@@ -231,7 +231,7 @@ func (s *AcquireShardSuite) TestBlockedUpdateShard_AcquiresAfterRelease() {
 	// Check the logs written so far, ensuring we cannot yet acquire the shard
 	// while UpdateShard has not returned.
 	for range len(logs) {
-		record := <-logs
+		record := s.Rcv(logs)
 		s.NotContains(strings.ToLower(record.msg), "acquired shard",
 			"shard was acquired while UpdateShard was blocked")
 	}

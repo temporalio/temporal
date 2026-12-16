@@ -71,7 +71,7 @@ require (
 	go.temporal.io/api v1.64.6-0.20261210223111-92be189c46a6
 	go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475
 	go.temporal.io/sdk v1.49.0
-	go.temporal.io/testx v0.0.0-20261212171719-00b669b8c2b0
+	go.temporal.io/testx v0.0.0-20261215205736-f00aae4ed92e
 	go.uber.org/fx v1.24.0
 	go.uber.org/goleak v1.3.0
 	go.uber.org/mock v0.6.0
