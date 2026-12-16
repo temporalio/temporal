@@ -196,7 +196,7 @@ func (f *Failpoint[T]) begin(arg any) (actionConfig[T], bool) {
 	for {
 		options, revision := f.predicates()
 		matches := options.matches(arg)
-		if config, applies, done := f.claim(revision, len(options.predicates) != 0, matches); done {
+		if config, applies, done := f.claim(revision, matches); done {
 			return config, applies
 		}
 	}
@@ -213,17 +213,16 @@ func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
 }
 
 // claim returns the configuration for an execution and claims one of its fires. It reports false if the
-// configuration changed while the predicates ran, so that the caller evaluates them again.
-func (f *Failpoint[T]) claim(revision uint64, hasPredicates, matches bool) (config actionConfig[T], applies, done bool) {
+// configuration changed since predicates returned it, even one that had no predicates, so that the
+// caller evaluates the predicates of the new configuration.
+func (f *Failpoint[T]) claim(revision uint64, matches bool) (config actionConfig[T], applies, done bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if hasPredicates {
-		if revision != f.revision {
-			return config, false, false
-		}
-		if !matches {
-			return config, false, true
-		}
+	if revision != f.revision {
+		return config, false, false
+	}
+	if !matches {
+		return config, false, true
 	}
 	config = f.config
 	if config.action == ActionNone {
