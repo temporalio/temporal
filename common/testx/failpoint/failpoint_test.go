@@ -353,13 +353,13 @@ func (s *failpointSuite) TestPause() {
 
 			// The first execution is paused.
 			first, second := make(chan error, 1), make(chan error, 1)
-			go func() { first <- testFault.Fail(s.Context(), registry) }()
+			s.Go(func(s *failpointSuite) { s.Snd(first, testFault.Fail(s.Context(), registry)) })
 			synctest.Wait()
 			s.Empty(first)
 
 			// A second execution starts a second later and has its own pause.
 			<-time.After(time.Second)
-			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			s.Go(func(s *failpointSuite) { s.Snd(second, testFault.Fail(s.Context(), registry)) })
 			synctest.Wait()
 
 			// Each pause lasts a minute from its own start.
