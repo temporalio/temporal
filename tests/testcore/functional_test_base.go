@@ -655,13 +655,13 @@ func (s *functionalTestBase) OverrideDynamicConfig(setting dynamicconfig.Generic
 // InjectHook sets a test hook inside the cluster.
 func (s *functionalTestBase) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
-	switch hook.Scope() {
-	case testhooks.ScopeNamespace:
+	switch hook.ScopeOf() {
+	case namespace.ID(""):
 		scope = s.NamespaceID()
-	case testhooks.ScopeGlobal:
+	case testhooks.GlobalScope:
 		scope = testhooks.GlobalScope
 	default:
-		s.T().Fatalf("InjectHook: unknown scope %v", hook.Scope())
+		s.T().Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
 	return s.testCluster.host.injectHook(s.T(), hook, scope)
 }

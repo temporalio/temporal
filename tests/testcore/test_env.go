@@ -450,17 +450,17 @@ func (e *TestEnv) SendSignal(nsName namespace.Name, execution *commonpb.Workflow
 // - For global hooks: requires a dedicated cluster, except for suite-scoped legacy clusters.
 func (e *TestEnv) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
-	switch hook.Scope() {
-	case testhooks.ScopeNamespace:
+	switch hook.ScopeOf() {
+	case namespace.ID(""):
 		scope = e.nsID
-	case testhooks.ScopeGlobal:
+	case testhooks.GlobalScope:
 		if e.functionalTestBase.isShared && !testClusterRouter.hasSuiteScoped(e.t) {
 			e.t.Fatal("InjectHook: global hooks require a dedicated cluster; use testcore.WithDedicatedCluster()")
 		}
 		e.dedicatedGuard.record("global hook injected")
 		scope = testhooks.GlobalScope
 	default:
-		e.t.Fatalf("InjectHook: unknown scope %v", hook.Scope())
+		e.t.Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
 	return e.cluster.host.injectHook(e.t, hook, scope)
 }

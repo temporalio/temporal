@@ -63,8 +63,3 @@ var (
 	HTTPResponseFaultGeneratorByNamespaceID   = testxhooks.NewKey[httpfaults.ResponseCallback, namespace.ID]()
 	HTTPResponseFaultGeneratorByNamespaceName = testxhooks.NewKey[httpfaults.ResponseCallback, namespace.Name]()
 )
-
-const (
-	ScopeNamespace = testxhooks.ScopeValue
-	ScopeGlobal    = testxhooks.ScopeGlobal
-)
