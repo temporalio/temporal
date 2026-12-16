@@ -1,8 +1,8 @@
 // Package nursery runs goroutines whose assertions are safe for Go tests.
 //
-// Like the children of a nursery in structured concurrency, the goroutines belong
-// to the test: none of them outlives it. State is kept per test handle, so
-// subtests have their own.
+// The goroutines belong to the test, and the join reports any goroutine that
+// keeps running past the grace period after cancellation. Each test and subtest
+// has its own state.
 //
 // # Failures
 //
@@ -46,5 +46,10 @@
 //	nursery.Go(t, func(t *nursery.T) {
 //		result <- checkService(t.Context(), server)
 //	})
-//	require.NoError(t, <-result)
+//	select {
+//	case err := <-result:
+//		require.NoError(t, err)
+//	case <-nursery.Context(t).Done():
+//		// A worker can fail before sending its result.
+//	}
 package nursery

@@ -8,9 +8,9 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	testifysuite "github.com/stretchr/testify/suite"
@@ -54,8 +54,7 @@ type Suite[T TestingSuite] struct {
 }
 
 type suiteTestState struct {
-	tb     testing.TB
-	goUsed atomic.Bool
+	tb testing.TB
 }
 
 // copySuite creates a fresh suite instance initialized for the given *testing.T.
@@ -86,7 +85,6 @@ func (s *Suite[T]) initSuite(t *testing.T, parallel bool, assertT require.Testin
 	s.ctx = ctx
 	if testState == nil {
 		s.ownState.tb = t
-		s.ownState.goUsed.Store(false)
 		testState = &s.ownState
 	}
 	s.testState = testState
@@ -149,7 +147,7 @@ func (s *Suite[T]) Context() context.Context {
 func (s *Suite[T]) Rcv[V any](ch <-chan V) V {
 	t := s.T()
 	t.Helper()
-	if !s.testState.goUsed.Load() {
+	if !nurseryjoin.Active(s.testState.tb) {
 		return await.Rcv(t, ch)
 	}
 	ctx, tb := s.goroutineWaitScope()
@@ -161,7 +159,7 @@ func (s *Suite[T]) Rcv[V any](ch <-chan V) V {
 func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	t := s.T()
 	t.Helper()
-	if !s.testState.goUsed.Load() {
+	if !nurseryjoin.Active(s.testState.tb) {
 		await.Snd(t, ch, value)
 		return
 	}
@@ -173,7 +171,7 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()
 	t.Helper()
-	if !s.testState.goUsed.Load() {
+	if !nurseryjoin.Active(s.testState.tb) {
 		await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
 		return
 	}
@@ -200,30 +198,46 @@ func (s *Suite[T]) goroutineWaitScope() (context.Context, blocking.TestingT) {
 // body returns. Use [context.WithoutCancel] on the callback's context if the
 // goroutine needs it to stay live during the join.
 //
+// Start goroutines before calling [Suite.Await] or [Suite.AwaitTrue].
+//
 // See [nursery.Go].
 func (s *Suite[T]) Go(fn func(T)) {
 	t := s.T()
-	s.testState.goUsed.Store(true)
+	if at, ok := s.assertT.(*await.T); ok {
+		t.Helper()
+		t.Error("parallelsuite: s.Go cannot be used inside an Await callback; start the goroutine before Await and wait for it in the body")
+		at.FailNow()
+		return
+	}
 	nursery.GoSkip(s.testState.tb, 1, func(gt *nursery.T) {
 		fn(s.copySuite(t, false, gt, nil).(T))
 	})
 }
 
 func (s *Suite[T]) waitForGoroutines() {
-	if s.testState.goUsed.Load() {
-		nurseryjoin.Join(s.testState.tb)
+	nurseryjoin.Join(s.testState.tb)
+}
+
+func (s *Suite[T]) rejectWorkerCall(method, instruction string) {
+	if gt, ok := s.assertT.(*nursery.T); ok {
+		s.testState.tb.Helper()
+		gt.Fatalf("parallelsuite: %s cannot be used inside a Go callback; %s", method, instruction)
 	}
 }
 
 // Run creates a parallel subtest. The callback receives a fresh copy of the
 // concrete suite type, initialized for the subtest's *testing.T.
+// Start subtests in the test body.
 func (s *Suite[T]) Run(name string, fn func(T)) bool {
+	s.rejectWorkerCall("s.Run", "start subtests in the test body")
 	return s.run(name, s.runParallel, fn)
 }
 
 // RunSequential creates a serialized subtest. Use it when the subtests
 // intentionally share state and/or ordering between tests matters.
+// Start subtests in the test body.
 func (s *Suite[T]) RunSequential(name string, fn func(T)) bool {
+	s.rejectWorkerCall("s.RunSequential", "start subtests in the test body")
 	return s.run(name, false, fn)
 }
 
@@ -238,8 +252,9 @@ func (s *Suite[T]) run(name string, parallel bool, fn func(T)) bool {
 }
 
 // Synctest runs fn with a fresh suite inside a [synctest.Test] bubble.
-// Create subtests outside the bubble.
+// Start the bubble in the test body and create subtests outside the bubble.
 func (s *Suite[T]) Synctest(fn func(T)) {
+	s.rejectWorkerCall("s.Synctest", "start the bubble in the test body")
 	t := s.T()
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -255,7 +270,7 @@ func (s *Suite[T]) Synctest(fn func(T)) {
 // Pass [await.Messagef] to add a formatted message to the timeout failure.
 func (s *Suite[T]) Await(fn func(T), opts ...await.Option) {
 	t := s.T()
-	await.Require(s.Context(), t, func(at *await.T) {
+	await.Require(s.Context(), s.awaitTB(t), func(at *await.T) {
 		fn(s.copySuite(t, false, at, at.Context()).(T))
 	}, opts...)
 }
@@ -267,8 +282,62 @@ func (s *Suite[T]) Await(fn func(T), opts ...await.Option) {
 // [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
 // Pass [await.Messagef] to add a formatted message to the timeout failure.
 func (s *Suite[T]) AwaitTrue(fn func() bool, opts ...await.Option) {
-	t := s.T()
-	await.RequireTrue(t, fn, opts...)
+	await.RequireTrue(s.awaitTB(s.T()), fn, opts...)
+}
+
+func (s *Suite[T]) awaitTB(t *testing.T) testing.TB {
+	if gt, ok := s.assertT.(*nursery.T); ok {
+		// Resolve the worker context before RequireTrue locks the testcontext store.
+		return workerAwaitTB{TB: s.testState.tb, worker: gt, ctx: gt.Context()}
+	}
+	return t
+}
+
+// workerAwaitTB routes await failures through the nursery worker.
+type workerAwaitTB struct {
+	testing.TB
+	worker *nursery.T
+	ctx    context.Context
+}
+
+func (tb workerAwaitTB) Context() context.Context { return tb.ctx }
+
+func (tb workerAwaitTB) Deadline() (time.Time, bool) {
+	return testcontext.GoTestDeadline(tb.TB)
+}
+
+func (tb workerAwaitTB) Fail() { tb.worker.Fail() }
+
+func (tb workerAwaitTB) FailNow() { tb.worker.FailNow() }
+
+func (tb workerAwaitTB) Errorf(format string, args ...any) {
+	tb.TB.Helper()
+	tb.worker.Errorf(format, args...)
+}
+
+func (tb workerAwaitTB) Error(args ...any) {
+	tb.TB.Helper()
+	tb.worker.Error(args...)
+}
+
+func (tb workerAwaitTB) Fatalf(format string, args ...any) {
+	tb.TB.Helper()
+	tb.worker.Fatalf(format, args...)
+}
+
+func (tb workerAwaitTB) Fatal(args ...any) {
+	tb.TB.Helper()
+	tb.worker.Fatal(args...)
+}
+
+func (tb workerAwaitTB) Logf(format string, args ...any) {
+	tb.TB.Helper()
+	tb.worker.Logf(format, args...)
+}
+
+func (tb workerAwaitTB) Log(args ...any) {
+	tb.TB.Helper()
+	tb.worker.Log(args...)
 }
 
 // Run discovers and runs all exported Test* methods on the given suite in parallel.

@@ -96,7 +96,7 @@ func stateFor(tb testing.TB) *testState {
 }
 
 // Go runs fn in a new goroutine whose assertions are safe.
-// The goroutine is always joined before the test is done.
+// The join reports the goroutine if it is still running when the grace period expires.
 // The callback's [T.Context] is canceled before the join, which runs during
 // cleanup for a standalone Go call. Wait in the test body if it needs the
 // goroutine's result. Use [context.WithoutCancel] if the goroutine needs a
@@ -145,6 +145,7 @@ func GoSkip(tb testing.TB, skip int, fn func(t *T)) {
 
 func init() {
 	nurseryjoin.Join = wait
+	nurseryjoin.Active = func(tb testing.TB) bool { return loadState(tb) != nil }
 }
 
 // wait stops the callback contexts and waits for the goroutines started with tb.
@@ -245,26 +246,38 @@ func (s *testState) finished(t *T) {
 	}
 }
 
-// grace returns how long the join waits for goroutines: the grace period, or less
-// when the test context ends sooner, but never less than minGrace.
-// It reads the context that Context or T.Context already created and never creates one.
+// grace caps the grace period by the cached context's deadline and the hard test
+// deadline. It reads the context that Context or T.Context already created.
 func (s *testState) grace() time.Duration {
 	s.contextMu.Lock()
 	ctx := s.joined
 	s.contextMu.Unlock()
-	if ctx == nil {
-		return gracePeriod
+	contextRemaining := gracePeriod
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			contextRemaining = time.Until(deadline)
+		}
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return gracePeriod
+	goTestRemaining := gracePeriod
+	if deadline, ok := testcontext.GoTestDeadline(s.tb); ok {
+		goTestRemaining = time.Until(deadline)
 	}
-	return min(gracePeriod, max(time.Until(deadline), minGrace))
+	return joinGrace(contextRemaining, goTestRemaining)
+}
+
+func joinGrace(contextRemaining, goTestRemaining time.Duration) time.Duration {
+	return min(gracePeriod, max(contextRemaining, minGrace), max(goTestRemaining, 0))
 }
 
 func (s *testState) join(cleanup bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	timedOut := false
+	defer func() {
+		s.mu.Unlock()
+		if timedOut {
+			s.fail()
+		}
+	}()
 	if len(s.running) > 0 && !s.closed {
 		grace := s.grace()
 		timer := time.NewTimer(grace)
@@ -279,6 +292,7 @@ func (s *testState) join(cleanup bool) {
 				s.mu.Lock()
 				if !s.closed && len(s.running) > 0 {
 					s.closed = true
+					timedOut = true
 					for _, site := range s.running {
 						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", site.file, site.line, grace)
 					}

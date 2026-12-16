@@ -131,6 +131,46 @@ func (s *GoroutineSuite) TestErrorfIsNonFatal() {
 	})
 }
 
+func (s *GoroutineSuite) TestFormattingCanLogOnTheSameT() {
+	for _, tc := range []struct {
+		name string
+		call func(*nursery.T, fmt.Stringer)
+	}{
+		{name: "Errorf", call: func(t *nursery.T, arg fmt.Stringer) { t.Errorf("%s", arg) }},
+		{name: "Error", call: func(t *nursery.T, arg fmt.Stringer) { t.Error(arg) }},
+		{name: "Logf", call: func(t *nursery.T, arg fmt.Stringer) { t.Logf("%s", arg) }},
+		{name: "Log", call: func(t *nursery.T, arg fmt.Stringer) { t.Log(arg) }},
+	} {
+		s.Run(tc.name, func(s *GoroutineSuite) {
+			s.Synctest(func(s *GoroutineSuite) {
+				tb := newRecordingTB(s.T())
+				nursery.Go(tb, func(t *nursery.T) {
+					tc.call(t, loggingStringer{t: t})
+				})
+				nurseryjoin.Join(tb)
+
+				logs := []string{"inside String"}
+				if tc.name == "Logf" || tc.name == "Log" {
+					logs = append(logs, "formatted argument")
+					s.Empty(tb.errors())
+				} else {
+					s.Equal([]string{"formatted argument"}, tb.errors())
+				}
+				s.Equal(logs, tb.logs)
+			})
+		})
+	}
+}
+
+type loggingStringer struct {
+	t *nursery.T
+}
+
+func (s loggingStringer) String() string {
+	s.t.Logf("inside %s", "String")
+	return "formatted argument"
+}
+
 func (s *GoroutineSuite) TestFailNowFailsTheTestWithoutAPrecedingErrorf() {
 	s.Synctest(func(s *GoroutineSuite) {
 		tb := newRecordingTB(s.T())
@@ -412,6 +452,31 @@ func (s *GoroutineSuite) TestJoinWaitsNoLongerThanTheTestContext() {
 	})
 }
 
+func (s *GoroutineSuite) TestJoinTimeoutCancelsFailureContext() {
+	s.Synctest(func(s *GoroutineSuite) {
+		tb := newRecordingTB(s.T())
+		ctx := nursery.Context(tb)
+		exited := make(chan error, 1)
+		nursery.Go(tb, func(*nursery.T) {
+			<-ctx.Done()
+			exited <- ctx.Err()
+		})
+		synctest.Wait()
+
+		nurseryjoin.Join(tb)
+		synctest.Wait()
+
+		s.Len(tb.errors(), 1)
+		s.Contains(tb.errors()[0], "did not finish")
+		select {
+		case err := <-exited:
+			s.ErrorIs(err, context.Canceled)
+		default:
+			s.FailNow("worker did not exit after the join timed out")
+		}
+	})
+}
+
 func (s *GoroutineSuite) TestCleanupCancelsAndJoins() {
 	s.Synctest(func(s *GoroutineSuite) {
 		tb := newRecordingTB(s.T())
@@ -465,6 +530,7 @@ type recordingTB struct {
 
 	mu         sync.Mutex
 	messages   []string
+	logs       []string
 	cleanups   []func()
 	failed     bool
 	finished   bool
@@ -499,6 +565,12 @@ func (r *recordingTB) Errorf(format string, args ...any) {
 
 func (r *recordingTB) Error(args ...any) {
 	r.Errorf("%s", fmt.Sprint(args...))
+}
+
+func (r *recordingTB) Logf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logs = append(r.logs, fmt.Sprintf(format, args...))
 }
 
 func (r *recordingTB) Fail() {
