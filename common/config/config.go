@@ -652,6 +652,10 @@ type (
 		// Signing key provider for validating JWT tokens
 		JWTKeyProvider       JWTKeyProvider `yaml:"jwtKeyProvider"`
 		PermissionsClaimName string         `yaml:"permissionsClaimName"`
+		// Exact issuer values accepted by the default JWT claim mapper. An empty list disables the issuer check.
+		AllowedIssuers []string `yaml:"allowedIssuers"`
+		// Require the default JWT claim mapper to reject tokens without a valid expiration claim.
+		RequireExpiration bool `yaml:"requireExpiration"`
 		// Regular expression to parse permissions claim value. The regex should contain named groups "namespace" and "role", for example
 		// `^(?P<role>\w+):(?P<namespace>\w+)$` will match `admin:default` and extract `default` as namespace and `admin` as role.
 		PermissionsRegex string `yaml:"permissionsRegex"`

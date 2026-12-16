@@ -305,6 +305,113 @@ func (s *defaultClaimMapperSuite) TestIgnoreAudience() {
 	s.NoError(err)
 }
 
+func TestDefaultJWTClaimMapperIssuerAndExpiration(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "https://issuer.example.com"
+	const otherIssuer = "https://other.example.com"
+	provider := newTokenGenerator()
+	require.NotNil(t, provider)
+	now := time.Now()
+	tests := []struct {
+		name   string
+		config config.Authorization
+		claims jwt.MapClaims
+		err    string
+	}{
+		{
+			name:   "allowed issuer and expiration preserve namespace roles",
+			config: config.Authorization{AllowedIssuers: []string{otherIssuer, issuer}, RequireExpiration: true},
+			claims: jwt.MapClaims{"iss": issuer, "exp": now.Add(time.Hour).Unix()},
+		},
+		{
+			name:   "issuer comparison is exact",
+			config: config.Authorization{AllowedIssuers: []string{issuer}},
+			claims: jwt.MapClaims{"iss": issuer + "/"},
+			err:    "issuer mismatch",
+		},
+		{
+			name:   "missing issuer is rejected",
+			config: config.Authorization{AllowedIssuers: []string{issuer}},
+			claims: jwt.MapClaims{},
+			err:    "issuer mismatch",
+		},
+		{
+			name:   "non-string issuer is rejected",
+			config: config.Authorization{AllowedIssuers: []string{issuer}},
+			claims: jwt.MapClaims{"iss": []string{issuer}},
+			err:    "issuer mismatch",
+		},
+		{
+			name:   "issuer check alone allows missing expiration",
+			config: config.Authorization{AllowedIssuers: []string{issuer}},
+			claims: jwt.MapClaims{"iss": issuer},
+		},
+		{
+			name:   "expiration check alone allows missing issuer",
+			config: config.Authorization{RequireExpiration: true},
+			claims: jwt.MapClaims{"exp": now.Add(time.Hour).Unix()},
+		},
+		{
+			name:   "missing expiration is rejected",
+			config: config.Authorization{RequireExpiration: true},
+			claims: jwt.MapClaims{},
+			err:    "a valid expiration claim is required",
+		},
+		{
+			name:   "zero expiration is rejected",
+			config: config.Authorization{RequireExpiration: true},
+			claims: jwt.MapClaims{"exp": 0},
+			err:    "a valid expiration claim is required",
+		},
+		{
+			name:   "malformed expiration is rejected",
+			config: config.Authorization{RequireExpiration: true},
+			claims: jwt.MapClaims{"exp": "tomorrow"},
+			err:    "Token is expired",
+		},
+		{
+			name:   "expired token remains rejected by default",
+			claims: jwt.MapClaims{"exp": now.Add(-time.Hour).Unix()},
+			err:    "Token is expired",
+		},
+		{
+			name:   "future not-before remains rejected",
+			config: config.Authorization{AllowedIssuers: []string{issuer}, RequireExpiration: true},
+			claims: jwt.MapClaims{"iss": issuer, "exp": now.Add(time.Hour).Unix(), "nbf": now.Add(time.Minute).Unix()},
+			err:    "Token is not valid yet",
+		},
+		{
+			name:   "defaults allow any issuer and missing expiration",
+			claims: jwt.MapClaims{"iss": otherIssuer},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.claims["sub"] = testSubject
+			tc.claims["permissions"] = []string{"default:read"}
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, tc.claims)
+			token.Header["kid"] = "test-key"
+			signed, err := token.SignedString(provider.rsaPrivateKey)
+			require.NoError(t, err)
+
+			mapper := NewDefaultJWTClaimMapper(provider, &tc.config, log.NewNoopLogger())
+			claims, err := mapper.GetClaims(&AuthInfo{AuthToken: AddBearer(signed)})
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &Claims{
+				AuthType:   "jwt",
+				Subject:    testSubject,
+				Namespaces: map[string]Role{defaultNamespace: RoleReader},
+			}, claims)
+		})
+	}
+}
+
 func (s *defaultClaimMapperSuite) testGetClaimMapperFromConfig(name string, valid bool, cmType reflect.Type) {
 
 	cfg := config.Authorization{}
