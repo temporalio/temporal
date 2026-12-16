@@ -10,7 +10,9 @@ import (
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
@@ -414,4 +416,103 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasksAllNamespa
 		s.Greater(state.GetDatabaseMutableState().GetExecutionInfo().GetTaskGenerationShardClockTimestamp(), execution.clock,
 			"tasks were not refreshed for %s/%s", execution.request.GetNamespace(), execution.request.GetExecution().GetWorkflowId())
 	}
+}
+
+func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasksIncludesScheduleDivision() {
+	env := s.newTestEnv(testcore.WithWorkerService("batch operations"))
+	tv := testvars.New(s.T())
+	env.SdkWorker().RegisterWorkflow(s.simpleWorkflow)
+	workflowRun := s.createWorkflow(env, s.simpleWorkflow)
+
+	scheduleID := tv.WorkflowID()
+	_, err := env.FrontendClient().CreateSchedule(s.Context(), &workflowservice.CreateScheduleRequest{
+		RequestId:  uuid.NewString(),
+		Namespace:  env.Namespace().String(),
+		ScheduleId: scheduleID,
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+			},
+			Action: &schedulepb.ScheduleAction{
+				Action: &schedulepb.ScheduleAction_StartWorkflow{
+					StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+						WorkflowId:   scheduleID + "-target",
+						WorkflowType: tv.WorkflowType(),
+						TaskQueue:    tv.TaskQueue(),
+					},
+				},
+			},
+			State: &schedulepb.ScheduleState{Paused: true},
+		},
+		Identity: "test",
+	})
+	s.NoError(err)
+
+	workflowRequest := &adminservice.DescribeMutableStateRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID(), RunId: workflowRun.GetRunID()},
+		Archetype: chasm.WorkflowArchetype,
+	}
+	workflowState, err := env.AdminClient().DescribeMutableState(s.Context(), workflowRequest)
+	s.NoError(err)
+	workflowClock := workflowState.GetDatabaseMutableState().GetExecutionInfo().GetTaskGenerationShardClockTimestamp()
+	scheduleRequest := &adminservice.DescribeMutableStateRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: scheduleID},
+		Archetype: chasm.SchedulerArchetype,
+	}
+	scheduleState, err := env.AdminClient().DescribeMutableState(s.Context(), scheduleRequest)
+	s.NoError(err)
+	scheduleClock := scheduleState.GetDatabaseMutableState().GetExecutionInfo().GetTaskGenerationShardClockTimestamp()
+	taskClock := func(request *adminservice.DescribeMutableStateRequest) int64 {
+		state, err := env.AdminClient().DescribeMutableState(s.Context(), request)
+		s.NoError(err)
+		return state.GetDatabaseMutableState().GetExecutionInfo().GetTaskGenerationShardClockTimestamp()
+	}
+
+	jobID := tv.WorkflowID()
+	query := fmt.Sprintf("StartTime > '2000-01-01T00:00:00Z' AND (WorkflowId = '%s' OR WorkflowId = '%s')",
+		workflowRun.GetID(), scheduleID)
+	s.Await(func(s *AdminBatchRefreshWorkflowTasksTestSuite) {
+		resp, err := env.AdminClient().ListExecutions(s.Context(), &adminservice.ListExecutionsRequest{
+			Namespace: env.Namespace().String(),
+			Query:     query,
+		})
+		s.NoError(err)
+		s.Len(resp.GetExecutions(), 2)
+	}, await.Timeout(20*time.Second), await.PollBackoff(500*time.Millisecond))
+	s.NoError(s.runTdbg(env,
+		"--"+tdbg.FlagYes,
+		"--"+tdbg.FlagNamespace, env.Namespace().String(),
+		"execution", "refresh-tasks",
+		"--"+tdbg.FlagVisibilityQuery, query,
+		"--"+tdbg.FlagReason, "test refresh includes schedules",
+		"--"+tdbg.FlagJobID, jobID,
+	))
+
+	s.Await(func(s *AdminBatchRefreshWorkflowTasksTestSuite) {
+		resp, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: primitives.SystemLocalNamespace,
+			Execution: &commonpb.WorkflowExecution{WorkflowId: env.Namespace().String() + ":" + jobID},
+		})
+		s.NoError(err)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, resp.GetWorkflowExecutionInfo().GetStatus())
+		var stats batcher.BatchOperationStats
+		s.NoError(payload.Decode(resp.GetWorkflowExecutionInfo().GetMemo().GetFields()[batcher.BatchOperationStatsMemo], &stats))
+		s.Equal(batcher.BatchOperationStats{NumSuccess: 2}, stats)
+		s.Greater(taskClock(scheduleRequest), scheduleClock, "the paused schedule was not refreshed")
+		s.Greater(taskClock(workflowRequest), workflowClock, "the normal workflow was not refreshed")
+	}, await.Timeout(60*time.Second), await.PollBackoff(time.Second))
+
+	systemClient, err := sdkclient.Dial(sdkclient.Options{
+		HostPort:  env.FrontendGRPCAddress(),
+		Namespace: primitives.SystemLocalNamespace,
+	})
+	s.NoError(err)
+	defer systemClient.Close()
+	var hbd batcher.HeartBeatDetails
+	s.NoError(systemClient.GetWorkflow(s.Context(), env.Namespace().String()+":"+jobID, "").Get(s.Context(), &hbd))
+	s.Equal(int64(2), hbd.TotalEstimate)
+	s.Equal(2, hbd.SuccessCount)
+	s.Equal(0, hbd.ErrorCount)
 }
