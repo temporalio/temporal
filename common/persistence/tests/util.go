@@ -70,6 +70,8 @@ func RandomSnapshot(
 		Condition:       rand.Int63(),
 		DBRecordVersion: dbRecordVersion,
 	}
+	// Mutable state keeps the first execution run ID on both ExecutionInfo and ExecutionState, with the same value.
+	snapshot.ExecutionState.FirstExecutionRunId = snapshot.ExecutionInfo.FirstExecutionRunId
 
 	if branchToken == nil {
 		return snapshot, nil
