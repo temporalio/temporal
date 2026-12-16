@@ -117,7 +117,7 @@ func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeVa
 	return k.FailWith(ctx, registry, nil, scope...)
 }
 
-// FailWith is Fail with an argument for CallWith callbacks and When predicates.
+// FailWith is Fail with an argument for callbacks configured by CallWith.
 func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) error {
 	if registry == nil {
 		return nil

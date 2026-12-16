@@ -2,6 +2,7 @@ package failpointevents
 
 import (
 	"context"
+	"sync"
 
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -10,12 +11,37 @@ import (
 	"go.uber.org/fx"
 )
 
+// Detacher removes the observers of Module when the construction of the graph fails, before any stop
+// hook can run. Supply one to the graph, and call Detach if the graph cannot be built.
+type Detacher struct {
+	mu      sync.Mutex
+	removes []func()
+}
+
+// Detach removes the observers added so far. It can be called repeatedly.
+func (d *Detacher) Detach() {
+	d.mu.Lock()
+	removes := d.removes
+	d.removes = nil
+	d.mu.Unlock()
+	for _, remove := range removes {
+		remove()
+	}
+}
+
+func (d *Detacher) add(remove func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.removes = append(d.removes, remove)
+}
+
 type observerParams struct {
 	fx.In
 	Registry  *failpoint.Registry
 	Logger    log.Logger
 	Metrics   metrics.Handler `optional:"true"`
 	Lifecycle fx.Lifecycle
+	Detacher  *Detacher `optional:"true"`
 }
 
 // Module observes the events of the failpoint registry until the server stops. It decorates the
@@ -23,7 +49,11 @@ type observerParams struct {
 // The metrics handler is optional.
 var Module = fx.Decorate(func(p observerParams) *failpoint.Registry {
 	if p.Registry != nil {
-		p.Lifecycle.Append(fx.StopHook(ObserveEvents(p.Registry, p.Logger, p.Metrics)))
+		remove := ObserveEvents(p.Registry, p.Logger, p.Metrics)
+		p.Lifecycle.Append(fx.StopHook(remove))
+		if p.Detacher != nil {
+			p.Detacher.add(remove)
+		}
 	}
 	return p.Registry
 })
