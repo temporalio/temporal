@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	chasmactivity "go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/model"
@@ -39,8 +40,10 @@ import (
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -2260,6 +2263,196 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			finishWorkflow(s, env, wf.runID, task, result, activityTask.GetAttempt(), tv.WorkerIdentity())
 		})
 	}
+
+	s.Run("RepeatedHandoffPreservesWorkflowState", func(s *ActivityTestSuite) {
+		for _, testCase := range []struct {
+			name           string
+			withoutOptions bool
+		}{
+			{name: "WithHandoffOptions"},
+			{name: "WithoutHandoffOptions", withoutOptions: true},
+		} {
+			s.Run(testCase.name, func(s *ActivityTestSuite) {
+				t := s.T()
+				env := testcore.NewEnv(t,
+					testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+					testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+					testcore.WithDynamicConfig(chasmactivity.Enabled, false),
+				)
+				ctx := s.Context()
+				tv := env.Tv()
+				client := env.FrontendClient()
+				wf := startWorkflow(s, env)
+				if testCase.withoutOptions {
+					wf.scheduleActivity.GetScheduleActivityTaskCommandAttributes().HandoffOptions = nil
+				}
+
+				task := wf.pollWorkflow()
+				_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: task.GetTaskToken(),
+					Identity:  tv.WorkerIdentity(),
+					Commands:  []*commandpb.Command{wf.scheduleActivity},
+				})
+				require.NoError(t, err)
+
+				activityTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: tv.TaskQueue(),
+					Identity:  tv.WorkerIdentity(),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, activityTask.GetTaskToken())
+
+				capture := env.StartNamespaceMetricCapture()
+				execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}
+				history := &historypb.History{Events: env.GetHistory(env.Namespace().String(), execution)}
+				handoff := &workflowservice.RespondActivityTaskHandoffRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: activityTask.GetTaskToken(),
+				}
+
+				// Neither the first handoff nor its duplicate may add history or wake the workflow.
+				for range 2 {
+					_, err := client.RespondActivityTaskHandoff(ctx, handoff)
+					require.NoError(t, err)
+
+					response, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: env.Namespace().String(),
+						Execution: execution,
+					})
+					require.NoError(t, err)
+					require.Nil(t, response.GetPendingWorkflowTask())
+					protorequire.ProtoEqual(
+						t,
+						history,
+						&historypb.History{Events: env.GetHistory(env.Namespace().String(), execution)},
+					)
+
+					recordings := capture.Metric(metrics.ActivityHandoff.Name())
+					require.Len(t, recordings, 1)
+					require.EqualValues(t, 1, recordings[0].Value)
+				}
+
+				result := payloads.EncodeString("done")
+				_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: activityTask.GetTaskToken(),
+					Result:    result,
+					Identity:  tv.ClientIdentity(),
+				})
+				require.NoError(t, err)
+
+				finishWorkflow(
+					s,
+					env,
+					wf.runID,
+					wf.pollWorkflow(),
+					result,
+					activityTask.GetAttempt(),
+					tv.WorkerIdentity(),
+				)
+			})
+		}
+	})
+
+	s.Run("RejectMutableStateStart", func(s *ActivityTestSuite) {
+		t := s.T()
+		env := testcore.NewEnv(t,
+			testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+			testcore.WithDynamicConfig(chasmactivity.Enabled, false),
+		)
+		ctx := s.Context()
+		tv := env.Tv()
+		client := env.FrontendClient()
+		wf := startWorkflow(s, env)
+		task := wf.pollWorkflow()
+
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: task.GetTaskToken(),
+			Identity:  tv.WorkerIdentity(),
+			Commands:  []*commandpb.Command{wf.scheduleActivity},
+		})
+		require.NoError(t, err)
+
+		execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}
+		before, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(),
+			Execution: execution,
+		})
+		require.NoError(t, err)
+		require.Len(t, before.GetPendingActivities(), 1)
+		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, before.GetPendingActivities()[0].GetState())
+
+		history := env.GetHistory(env.Namespace().String(), execution)
+		require.NotEmpty(t, history)
+		scheduled := history[len(history)-1]
+		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, scheduled.GetEventType())
+
+		// Omitting the component reference must not let the mutable-state path start the activity.
+		_, err = env.GetTestCluster().HistoryClient().RecordActivityTaskStarted(ctx, &historyservice.RecordActivityTaskStartedRequest{
+			NamespaceId:       env.NamespaceID().String(),
+			WorkflowExecution: execution,
+			ScheduledEventId:  scheduled.GetEventId(),
+			RequestId:         tv.RequestID(),
+			PollRequest: &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(),
+				TaskQueue: tv.TaskQueue(),
+				Identity:  tv.WorkerIdentity(),
+			},
+		})
+		require.ErrorAs(t, err, new(*serviceerrors.ObsoleteMatchingTask))
+
+		after, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(),
+			Execution: execution,
+		})
+		require.NoError(t, err)
+		require.Len(t, after.GetPendingActivities(), 1)
+		protorequire.ProtoEqual(t, before.GetPendingActivities()[0], after.GetPendingActivities()[0])
+		protorequire.ProtoEqual(t,
+			&historypb.History{Events: history},
+			&historypb.History{Events: env.GetHistory(env.Namespace().String(), execution)},
+		)
+
+		// The rejected start must leave the CHASM task available for normal pickup and completion.
+		activityTask, err := client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: tv.TaskQueue(),
+			Identity:  tv.WorkerIdentity(),
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, activityTask.GetTaskToken())
+		require.EqualValues(t, 1, activityTask.GetAttempt())
+		require.NotNil(t, activityTask.GetHandoffOptions())
+
+		_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: activityTask.GetTaskToken(),
+		})
+		require.NoError(t, err)
+
+		result := payloads.EncodeString("done")
+		_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: activityTask.GetTaskToken(),
+			Result:    result,
+			Identity:  tv.ClientIdentity(),
+		})
+		require.NoError(t, err)
+
+		finishWorkflow(
+			s,
+			env,
+			wf.runID,
+			wf.pollWorkflow(),
+			result,
+			activityTask.GetAttempt(),
+			tv.WorkerIdentity(),
+		)
+	})
 
 	s.Run("CompleteWorkflowInScheduleBatch", func(s *ActivityTestSuite) {
 		t := s.T()

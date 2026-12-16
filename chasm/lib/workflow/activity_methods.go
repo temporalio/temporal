@@ -91,7 +91,7 @@ func (w *Workflow) PrepareAddActivityTaskRequest(
 	request.Execution = &commonpb.WorkflowExecution{WorkflowId: key.BusinessID, RunId: key.RunID}
 	request.ScheduledEventId = parentData.GetScheduledEventId()
 	request.Priority = priorities.Merge(w.WorkflowPriority(), child.GetPriority())
-	// TODO(W4): Reuse workflow version directives and deployment-transition routing.
+	// TODO: Reuse workflow version directives and deployment-transition routing.
 
 	return nil
 }

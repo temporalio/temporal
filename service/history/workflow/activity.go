@@ -688,7 +688,7 @@ func (ms *MutableStateImpl) RecordWorkflowActivityEvent(_ context.Context, event
 	}
 
 	if event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED {
-		// TODO(W4): Share version/deployment validation and post-commit pickup rejection.
+		// TODO: Share version/deployment validation and post-commit pickup rejection.
 		clock, err := ms.shard.NewVectorClock()
 		if err != nil {
 			return err

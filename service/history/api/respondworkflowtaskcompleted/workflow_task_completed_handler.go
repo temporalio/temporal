@@ -548,14 +548,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		}
 	}
 
-	// TODO(W5): Integrate workflow time skipping with child retry liveness and phase timers.
+	// TODO: Integrate workflow time skipping with child retry liveness and phase timers.
 	timeSkipping := handler.mutableState.GetExecutionInfo().GetTimeSkippingInfo()
 	if attr.GetHandoffOptions() != nil && (timeSkipping.GetConfig().GetEnabled() || timeSkipping.GetAccumulatedSkippedDuration().AsDuration() != 0) {
 		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
 			serviceerror.NewInvalidArgument("async handoff workflow activities do not support workflow time skipping"))
 	}
 
-	// TODO(W4): Support CHASM-backed workflow activities through the existing worker-versioning adapter.
+	// TODO: Support CHASM-backed workflow activities through the existing worker-versioning adapter.
 	if attr.GetHandoffOptions() != nil && (versioningUsed || handler.mutableState.GetEffectiveVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED) {
 		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
 			serviceerror.NewInvalidArgument("async handoff options are not supported with workflow worker versioning"))
