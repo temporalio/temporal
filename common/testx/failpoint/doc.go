@@ -81,6 +81,14 @@
 //		return nil
 //	})
 //
+// Fail returns nil both when no failpoint fired and when one injected a nil error, as Return(nil) and a
+// callback that returns nil do. A call site that replaces its own work with whatever a failpoint injects must
+// tell the two apart, and uses [FaultKey.Execute], which also reports whether anything was injected:
+//
+//	if err, injected := BeforeLoad.Execute(ctx, s.failpoints); injected {
+//		return nil, err
+//	}
+//
 // # Taking an alternate branch
 //
 // When a test only needs to toggle a branch (such as bypassing a cache), declare a [Switch] instead
