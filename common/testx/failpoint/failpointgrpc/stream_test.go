@@ -32,11 +32,16 @@ type fakeStream struct {
 	sendErr, recvErr error
 	// recv, when set, plays the receive of a message into the destination.
 	recv func(message any) error
+	// onSend, when set, runs while a message is sent.
+	onSend func()
 }
 
 func (f *fakeStream) Context() context.Context { return f.ctx }
 
 func (f *fakeStream) SendMsg(message any) error {
+	if f.onSend != nil {
+		f.onSend()
+	}
 	f.sent = append(f.sent, message)
 	return f.sendErr
 }
@@ -98,6 +103,21 @@ func (s *streamSuite) TestFailpointInstalledAfterStreamOpens() {
 			}))
 		})
 	}
+}
+
+func (s *streamSuite) TestAfterKeyOfFailpointsAddressedAtTheStartOfTheSend() {
+	registry := failpoint.NewRegistry()
+	// An unrelated failpoint makes the registry configured, which must not change what the send sees.
+	failpointtest.Inject(s.T(), registry, failpointgrpc.StreamRecv.Before(), failpointtest.MayNotFire())
+	after := failpoint.New(failpointgrpc.StreamSend.After())
+	after.Return(errors.New("injected"))
+	stream := &fakeStream{ctx: s.Context(), onSend: func() { registry.Set(after, failpoint.AnyScope) }}
+	s.NoError(onStream(registry, nil, stream, func(ss grpc.ServerStream) error {
+		s.NoError(ss.SendMsg("registered during the send"))
+		s.Zero(after.TotalFires())
+		s.Error(ss.SendMsg("registered before the send"))
+		return nil
+	}))
 }
 
 func (s *streamSuite) TestRecvScopeDoesNotOutliveTheRegistrations() {

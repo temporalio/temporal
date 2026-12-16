@@ -76,11 +76,17 @@ func (s *faultStream) SendMsg(message any) error {
 	if !s.registry.Configured() {
 		return s.ServerStream.SendMsg(message)
 	}
+	// Like a wrapper, the after key fires only for a failpoint that addressed it when the send started.
+	afterAddressed := StreamSend.After().HasCandidates(s.registry)
 	scope := s.scopeOf(message)
 	if fault := StreamSend.Before().FailWith(s.ctx, s.registry, message, scope...); fault != nil {
 		return fault
 	}
 	err := s.ServerStream.SendMsg(message)
+	if !afterAddressed {
+		return err
+	}
+	// The message is the caller's own, and gRPC may still read it, so a callback must not change it.
 	if fault := StreamSend.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message, Err: err}, scope...); fault != nil {
 		return fault
 	}
@@ -97,6 +103,7 @@ func (s *faultStream) RecvMsg(message any) error {
 		}
 		return err
 	}
+	afterAddressed := StreamRecv.After().HasCandidates(s.registry)
 	// The receive has yet to fill the destination, so the before key has no message to scope by.
 	if fault := StreamRecv.Before().FailWith(s.ctx, s.registry, message, s.scopeOf(nil)...); fault != nil {
 		return fault
@@ -105,7 +112,10 @@ func (s *faultStream) RecvMsg(message any) error {
 		return err
 	}
 	messageScope := s.scopeOf(message)
-	fault := StreamRecv.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message}, messageScope...)
+	var fault error
+	if afterAddressed {
+		fault = StreamRecv.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message}, messageScope...)
+	}
 	// Stamp the scope on the stream context only for a message that the handler gets.
 	if s.scope != nil {
 		if fault != nil {
