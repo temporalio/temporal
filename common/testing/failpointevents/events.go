@@ -6,6 +6,7 @@ import (
 
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
@@ -39,6 +40,7 @@ type moduleParams struct {
 
 	Registry  *failpoint.Registry
 	Logger    log.Logger
+	Handler   metrics.Handler
 	Lifecycle fx.Lifecycle
 	Detacher  *Detacher `optional:"true"`
 }
@@ -47,7 +49,7 @@ type moduleParams struct {
 // registry, so nothing can use the registry before the observer is in place.
 var Module = fx.Decorate(func(p moduleParams) *failpoint.Registry {
 	if p.Registry != nil {
-		remove := p.Registry.OnEvent(logEvents(p.Logger))
+		remove := ObserveEvents(p.Registry, p.Logger, p.Handler)
 		p.Lifecycle.Append(fx.StopHook(remove))
 		if p.Detacher != nil {
 			p.Detacher.add(remove)
@@ -55,6 +57,16 @@ var Module = fx.Decorate(func(p moduleParams) *failpoint.Registry {
 	}
 	return p.Registry
 })
+
+// ObserveEvents logs and counts the events of registry. It returns a function that stops it.
+func ObserveEvents(registry *failpoint.Registry, logger log.Logger, handler metrics.Handler) (stop func()) {
+	logEvent := logEvents(logger)
+	countEvent := countEvents(handler)
+	return registry.OnEvent(func(ctx context.Context, e failpoint.Event) {
+		logEvent(ctx, e)
+		countEvent(ctx, e)
+	})
+}
 
 // logEvents logs rule activations and every fire, by a rule or by a registered failpoint.
 func logEvents(logger log.Logger) func(context.Context, failpoint.Event) {
@@ -80,6 +92,23 @@ func logEvents(logger log.Logger) func(context.Context, failpoint.Event) {
 				tags = append(tags, tag.FailpointDelay(e.Delay))
 			}
 			logger.Info("Failpoint fired", tags...)
+		default:
+		}
+	}
+}
+
+// countEvents counts the fires of rules and registered failpoints and the keys that rules
+// activated. The tags leave out the key, because the keys are many and would multiply the series.
+// TODO: tag the key.
+func countEvents(handler metrics.Handler) func(context.Context, failpoint.Event) {
+	return func(_ context.Context, e failpoint.Event) {
+		switch e := e.(type) {
+		case failpoint.Activation:
+			if e.Active {
+				metrics.FailpointActivations.With(handler).Record(1)
+			}
+		case failpoint.Fire:
+			metrics.FailpointFires.With(handler).Record(1, metrics.FailpointActionTag(e.Action.String()))
 		default:
 		}
 	}
