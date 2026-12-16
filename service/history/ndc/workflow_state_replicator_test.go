@@ -153,6 +153,7 @@ func (s *workflowReplicatorSuite) TearDownTest() {
 func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 	namespaceID := uuid.NewString()
 	namespaceName := "namespaceName"
+	sourceCluster := "test"
 	branchInfo := &persistencespb.HistoryBranch{
 		TreeId:    s.runID,
 		BranchId:  uuid.NewString(),
@@ -190,7 +191,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 			},
 			NextEventId: nextEventID,
 		},
-		RemoteCluster: "test",
+		RemoteCluster: sourceCluster,
 		NamespaceId:   namespaceID,
 	}
 	we := &commonpb.WorkflowExecution{
@@ -218,14 +219,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 		[]*persistence.WorkflowEvents{},
 		gomock.Any(),
 	).Return(nil)
-	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
-		&persistencespb.NamespaceInfo{Name: namespaceName},
-		nil,
-		false,
-		nil,
-		int64(100),
-	), nil).AnyTimes()
-	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
+	s.mockStandbyNamespace(namespaceID, namespaceName, sourceCluster)
 	var historyBlobs []*commonpb.DataBlob
 	var nodeIDs []int64
 	for _, batch := range [][]*historypb.HistoryEvent{
@@ -278,6 +272,7 @@ func (s *workflowReplicatorSuite) TestApplyWorkflowStateAncestorReuse() {
 func (s *workflowReplicatorSuite) applyWorkflowStateWithAncestors(localVersion int64) {
 	namespaceID := uuid.NewString()
 	namespaceName := "namespaceName"
+	sourceCluster := "test"
 	branchInfo := &persistencespb.HistoryBranch{
 		TreeId:   uuid.NewString(),
 		BranchId: uuid.NewString(),
@@ -326,7 +321,7 @@ func (s *workflowReplicatorSuite) applyWorkflowStateWithAncestors(localVersion i
 			},
 			NextEventId: nextEventID,
 		},
-		RemoteCluster: "test",
+		RemoteCluster: sourceCluster,
 		NamespaceId:   namespaceID,
 	}
 	we := &commonpb.WorkflowExecution{
@@ -364,14 +359,7 @@ func (s *workflowReplicatorSuite) applyWorkflowStateWithAncestors(localVersion i
 		[]*persistence.WorkflowEvents{},
 		gomock.Any(),
 	).Return(nil)
-	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
-		&persistencespb.NamespaceInfo{Name: namespaceName},
-		nil,
-		false,
-		nil,
-		int64(100),
-	), nil).AnyTimes()
-	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
+	s.mockStandbyNamespace(namespaceID, namespaceName, sourceCluster)
 	expectedHistory := []*historypb.History{
 		{
 			Events: []*historypb.HistoryEvent{
@@ -475,6 +463,24 @@ func (s *workflowReplicatorSuite) applyWorkflowStateWithAncestors(localVersion i
 	s.mockEventCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), completionEventBatchId, gomock.Any()).Return(fakeCompletionEvent, nil).AnyTimes()
 	err = s.workflowStateReplicator.SyncWorkflowState(context.Background(), request)
 	s.NoError(err)
+}
+
+// mockStandbyNamespace uses a global namespace because the replicated history has a nonzero failover version.
+// The source cluster owns that version, and the receiving cluster is on standby.
+func (s *workflowReplicatorSuite) mockStandbyNamespace(namespaceID, namespaceName, sourceCluster string) {
+	const failoverVersion int64 = 100
+
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, failoverVersion).Return(sourceCluster).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: namespaceID, Name: namespaceName},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: sourceCluster,
+			Clusters:          []string{sourceCluster, "test-cluster"},
+		},
+		failoverVersion,
+	), nil).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
 }
 
 func (s *workflowReplicatorSuite) TestApplyWorkflowStateBackfillIncomplete() {

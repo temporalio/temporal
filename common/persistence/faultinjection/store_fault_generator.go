@@ -1,18 +1,20 @@
 package faultinjection
 
 import (
+	"context"
+
 	"go.temporal.io/server/common/config"
 )
 
 type (
-	// storeFaultInjector is an implementation of faultGenerator that will inject errors into the persistence layer
-	// using runtime injectors or per-method configuration.
+	// storeFaultInjector injects errors into the persistence layer using failpoints or per-method
+	// configuration.
 	storeFaultInjector struct {
 		storeName config.DataStoreName
 		injectors []faultInjector
 	}
 
-	faultInjector func(config.FaultInjectionTarget) *fault
+	faultInjector func(context.Context, config.FaultInjectionTarget) *fault
 )
 
 // newStoreFaultInjector returns a new instance of a data store fault injector that will inject errors
@@ -20,11 +22,15 @@ type (
 func newStoreFaultInjector(
 	storeName config.DataStoreName,
 	cfg *config.FaultInjectionDataStoreConfig,
-	injector config.FaultInjector,
+	failpointInjector faultInjector,
+	configuredCallback config.FaultInjector,
 ) (*storeFaultInjector, bool) {
 	var injectors []faultInjector
-	if injector != nil {
-		injectors = append(injectors, runtimeFaultInjector(injector))
+	if failpointInjector != nil {
+		injectors = append(injectors, failpointInjector)
+	}
+	if configuredCallback != nil {
+		injectors = append(injectors, runtimeFaultInjector(configuredCallback))
 	}
 	if len(cfg.Methods) > 0 {
 		injectors = append(injectors, configuredFaultInjector(cfg))
@@ -39,7 +45,7 @@ func newStoreFaultInjector(
 }
 
 func runtimeFaultInjector(injector config.FaultInjector) faultInjector {
-	return func(target config.FaultInjectionTarget) *fault {
+	return func(_ context.Context, target config.FaultInjectionTarget) *fault {
 		err := injector(target)
 		if err == nil {
 			return nil
@@ -50,7 +56,7 @@ func runtimeFaultInjector(injector config.FaultInjector) faultInjector {
 }
 
 func configuredFaultInjector(cfg *config.FaultInjectionDataStoreConfig) faultInjector {
-	methodFaultGenerators := make(map[string]faultGenerator, len(cfg.Methods))
+	methodFaultGenerators := make(map[string]*methodFaultGenerator, len(cfg.Methods))
 	for methodName, methodConfig := range cfg.Methods {
 		var faults []fault
 		for errName, errRate := range methodConfig.Errors {
@@ -58,29 +64,35 @@ func configuredFaultInjector(cfg *config.FaultInjectionDataStoreConfig) faultInj
 		}
 		methodFaultGenerators[methodName] = newMethodFaultGenerator(faults, methodConfig.Seed)
 	}
-	return func(target config.FaultInjectionTarget) *fault {
+	return func(_ context.Context, target config.FaultInjectionTarget) *fault {
 		methodGenerator, ok := methodFaultGenerators[target.Method]
 		if !ok {
 			return nil
 		}
-		return methodGenerator.generate(target.Method)
+		return methodGenerator.generate()
 	}
 }
 
 // generate returns a fault from the first injector that chooses to inject one.
 // When this method returns nil, the persistence layer uses the real implementation.
-func (d *storeFaultInjector) generate(methodName string, requests ...any) *fault {
+func (d *storeFaultInjector) generate(ctx context.Context, methodName string, request any) *fault {
 	target := config.FaultInjectionTarget{
-		Store:  d.storeName,
-		Method: methodName,
+		Store:   d.storeName,
+		Method:  methodName,
+		Request: request,
 	}
-	if len(requests) > 0 {
-		target.Request = requests[0]
-	}
+	// The first injector returning an error decides. Keep the after-hook if none does.
+	var afterCall *fault
 	for _, injector := range d.injectors {
-		if f := injector(target); f != nil {
+		f := injector(ctx, target)
+		switch {
+		case f == nil:
+		case f.after == nil:
 			return f
+		case afterCall == nil:
+			afterCall = f
+		default:
 		}
 	}
-	return nil
+	return afterCall
 }
