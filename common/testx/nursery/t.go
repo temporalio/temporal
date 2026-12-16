@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/stretchr/testify/require"
@@ -43,32 +44,23 @@ func (t *T) Helper() { t.state.tb.Helper() }
 
 // Errorf records a failure on the underlying test.
 func (t *T) Errorf(format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
 	s := t.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.tb.Helper()
 		if hint := t.takeStopHint(); hint != "" {
-			s.tb.Errorf("%s\n%s", fmt.Sprintf(format, args...), hint)
-		} else {
-			s.tb.Errorf(format, args...)
+			message += "\n" + hint
 		}
+		s.tb.Errorf("%s", message)
 	}
 }
 
 // Error records a failure on the underlying test.
 func (t *T) Error(args ...any) {
-	s := t.state
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closed {
-		s.tb.Helper()
-		if hint := t.takeStopHint(); hint != "" {
-			s.tb.Errorf("%s%s", fmt.Sprintln(args...), hint)
-		} else {
-			s.tb.Error(args...)
-		}
-	}
+	t.state.tb.Helper()
+	t.Errorf("%s", strings.TrimSuffix(fmt.Sprintln(args...), "\n"))
 }
 
 // Fail marks the underlying test as failed.
@@ -121,22 +113,18 @@ func (t *T) Fatalf(format string, args ...any) {
 
 // Log writes to the underlying test's log.
 func (t *T) Log(args ...any) {
-	s := t.state
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closed {
-		s.tb.Helper()
-		s.tb.Log(args...)
-	}
+	t.state.tb.Helper()
+	t.Logf("%s", strings.TrimSuffix(fmt.Sprintln(args...), "\n"))
 }
 
 // Logf writes to the underlying test's log.
 func (t *T) Logf(format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
 	s := t.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.tb.Helper()
-		s.tb.Logf(format, args...)
+		s.tb.Logf("%s", message)
 	}
 }
