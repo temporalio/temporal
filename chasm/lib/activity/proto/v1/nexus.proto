@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.activity.proto.v1;
+
+import "temporal/api/activity/v1/message.proto";
+import "temporal/api/common/v1/message.proto";
+import "temporal/api/enums/v1/activity.proto";
+import "temporal/api/sdk/v1/user_metadata.proto";
+
+option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypb";
+
+// Input of the internal StartActivityExecution system Nexus operation. It carries only the activity's configuration.
+// The handler takes the rest of the start from the Nexus request and the server:
+// - namespace: the namespace the operation runs in;
+// - request ID: the Nexus request ID;
+// - completion callback: the Nexus callback URL and header;
+// - links: the Nexus request links;
+// - Nexus serialization context: the system endpoint, this service and this operation;
+// - identity: derived from the caller.
+// Eager execution and on-conflict options aren't supported.
+message StartActivityRequest {
+  // Identifier for this activity. Required.
+  string activity_id = 1;
+  temporal.api.common.v1.ActivityType activity_type = 2;
+  // Task queue, timeouts, retry policy, priority and start delay.
+  temporal.api.activity.v1.ActivityOptions options = 3;
+  // Serialized arguments to the activity.
+  temporal.api.common.v1.Payloads input = 4;
+  // Activity header, delivered to the worker with the activity task, for context propagation and tracing. It is not
+  // a Nexus request header.
+  temporal.api.common.v1.Header header = 5;
+  temporal.api.common.v1.SearchAttributes search_attributes = 6;
+  temporal.api.sdk.v1.UserMetadata user_metadata = 7;
+  // Defaults to ALLOW_DUPLICATE.
+  temporal.api.enums.v1.ActivityIdReusePolicy id_reuse_policy = 8;
+  // Defaults to FAIL. USE_EXISTING isn't supported: it returns a running activity without attaching the caller's
+  // completion callback, so the operation would never complete.
+  temporal.api.enums.v1.ActivityIdConflictPolicy id_conflict_policy = 9;
+}
+
+// The operation token of the internal StartActivityExecution system Nexus operation. It identifies the activity run
+// the operation started, and the start's request ID, from which the cancellation request ID is derived. It is neither
+// signed nor encrypted: the handler resolves it only in the namespace the request is authorized for, and rejects a
+// token for another namespace.
+message InternalOperationToken {
+  string namespace_id = 1;
+  string activity_id = 2;
+  string run_id = 3;
+  string request_id = 4;
+}
