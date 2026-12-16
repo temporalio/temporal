@@ -54,6 +54,7 @@ import (
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -6689,7 +6690,7 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 			capture := env.StartNamespaceMetricCapture()
 			logs := env.StartNamespaceLogCapture()
 			sid, wid, wt := testcore.RandomizeStr("aps-recovery"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
-			var runs, rejected atomic.Int32
+			var runs atomic.Int32
 			var firstRequestID atomic.Value
 			firstRequestID.Store("")
 			env.registerCountingWorkflow(wt, &runs)
@@ -6698,18 +6699,13 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 				grpcfaults.UnaryCall.Before(),
 				testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
 			)
-			startFailpoint.CallWith(func(_ context.Context, request *workflowservice.StartWorkflowExecutionRequest) error {
-				id := request.GetRequestId()
-				firstRequestID.CompareAndSwap("", id)
-				if id != firstRequestID.Load().(string) {
-					return nil
-				}
-				rejected.Add(1)
-				return &serviceerror.ResourceExhausted{
-					Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
-					Message: "APS limit",
-				}
-			})
+			startFailpoint.Return(
+				&serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"},
+				failpoint.When(func(request *workflowservice.StartWorkflowExecutionRequest) bool {
+					firstRequestID.CompareAndSwap("", request.GetRequestId())
+					return request.GetRequestId() == firstRequestID.Load().(string)
+				}),
+			)
 			first := time.Now().UTC().Truncate(time.Second).Add(3 * time.Second)
 			second := first.Add(20 * time.Second)
 			sched := &schedulepb.Schedule{
@@ -6735,7 +6731,7 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 					return false
 				}), "expected the terminal retry-exhaustion log")
 			}, await.Timeout(30*time.Second))
-			require.GreaterOrEqual(t, rejected.Load(), int32(chasmscheduler.InvokerMaxStartAttempts))
+			require.GreaterOrEqual(t, startFailpoint.TotalFires(), int64(chasmscheduler.InvokerMaxStartAttempts))
 
 			// The later occurrence must start without a patch/update waking the
 			// schedule, while the original request remains permanently rejected.
