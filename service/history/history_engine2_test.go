@@ -2005,6 +2005,68 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_SameRequestID() 
 	s.Equal(s.tv.RunID(), resp.GetRunId())
 }
 
+// When the conflict error has no FirstExecutionRunID, a deduped Start reads it from the current run's persisted
+// mutable state without waiting on the run's workflow lock. A Describe with no run ID can hold that lock while it
+// waits on the current-execution lock that Start already holds.
+func (s *engine2Suite) TestStartWorkflowExecution_Dedup_FirstExecutionRunIDMissing_RunLocked() {
+	const (
+		stateFirstRunID = "first-run-id-from-state"
+		infoFirstRunID  = "first-run-id-from-info"
+	)
+	cases := []struct {
+		name            string
+		stateFirstRunID string
+		infoFirstRunID  string
+		want            string
+	}{
+		{name: "state and info set", stateFirstRunID: stateFirstRunID, infoFirstRunID: infoFirstRunID, want: stateFirstRunID},
+		{name: "only info set", infoFirstRunID: infoFirstRunID, want: infoFirstRunID},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			conflictErr := makeCurrentWorkflowConditionFailedError(s.tv, nil)
+			conflictErr.FirstExecutionRunID = ""
+			conflictErr.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+			conflictErr.Status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+			s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, conflictErr)
+
+			ms := workflow.TestGlobalMutableState(
+				s.historyEngine.shardContext,
+				s.mockEventsCache,
+				log.NewTestLogger(),
+				tests.Version,
+				s.tv.WorkflowID(),
+				s.tv.RunID(),
+			)
+			ms.GetExecutionState().FirstExecutionRunId = tc.stateFirstRunID
+			ms.GetExecutionInfo().FirstExecutionRunId = tc.infoFirstRunID
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+				Return(&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(s.T().Context(), ms)}, nil)
+
+			_, release, err := s.workflowCache.GetOrCreateWorkflowExecution(
+				metrics.AddMetricsContext(s.T().Context()),
+				s.mockShard,
+				tests.NamespaceID,
+				s.tv.WorkflowExecution(),
+				locks.PriorityHigh,
+			)
+			s.NoError(err)
+			defer release(nil)
+
+			startRequest := makeMockStartRequest(s.tv, enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL)
+			startRequest.StartRequest.RequestId = s.tv.RequestID()
+			ctx, cancel := context.WithTimeout(metrics.AddMetricsContext(s.T().Context()), 5*time.Second)
+			defer cancel()
+
+			resp, err := s.historyEngine.StartWorkflowExecution(ctx, startRequest)
+
+			s.NoError(err)
+			s.Equal(s.tv.RunID(), resp.GetRunId())
+			s.Equal(tc.want, resp.GetFirstExecutionRunId())
+		})
+	}
+}
+
 func (s *engine2Suite) TestStartWorkflowExecution_ReplaceOrphanedChild_RequestDedup() {
 	s.config.EmitReplicationLifecycleEvents = dynamicconfig.GetBoolPropertyFn(true)
 	s.setupStartWorkflowExecutionForRunning()
