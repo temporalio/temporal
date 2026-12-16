@@ -8,15 +8,17 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -26,10 +28,11 @@ import (
 	"go.temporal.io/server/common/codec"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/primitives"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/tasks"
@@ -406,6 +409,243 @@ func (s *DLQSuite) TestListQueues() {
 	s.True(found1, "unable to find %v in %v", &qi1, queueInfos)
 }
 
+// TestDLQErrorRules covers the rule "DLQ tasks of one namespace that fail with the busy workflow error for at least
+// MinAttempts attempts". Each non-target group breaks exactly one of those conditions and must stay out of the DLQ.
+// Workflows that would match the rule run before it is configured and after it is deleted, and must stay out too.
+func (s *DLQSuite) TestDLQErrorRules() {
+	const (
+		minAttempts      = 2
+		overAttempts     = minAttempts + 2
+		underAttempts    = minAttempts - 1
+		numPerGroup      = 3
+		targetPrefix     = "dlq-rule-target-"
+		fewerPrefix      = "dlq-rule-fewer-attempts-"
+		otherErrPrefix   = "dlq-rule-other-error-"
+		otherNSPrefix    = "dlq-rule-other-namespace-"
+		beforeRulePrefix = "dlq-rule-before-rule-"
+		afterRulePrefix  = "dlq-rule-after-rule-"
+	)
+	busyErr := &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "Workflow is busy.",
+	}
+	otherErr := errors.New("dlq-rule-test other failure")
+
+	// Fails the transfer task overAttempts times, and every other caller until the transfer task's own load
+	// succeeds, so no other caller can cache the workflow and let the transfer task skip persistence.
+	mustFailForOverAttempts := func(transferFailures int, kind taskExecutorKind, passed bool) bool {
+		if kind == transferExecutor {
+			return transferFailures < overAttempts
+		}
+		return !passed
+	}
+	// Every caller's load fails while a workflow is failing, so it is never cached and each task attempt reloads it.
+	var mu sync.Mutex
+	failures := map[string]map[taskExecutorKind]int{}
+	transferPassed := map[string]bool{}
+	faultOpt := testcore.InjectPersistenceFault(
+		func(target config.FaultInjectionTarget) error {
+			request, ok := target.Request.(*persistence.GetWorkflowExecutionRequest)
+			if !ok {
+				return nil
+			}
+			id := request.WorkflowID
+			kind := callingTaskExecutor()
+			mu.Lock()
+			defer mu.Unlock()
+			if failures[id] == nil {
+				failures[id] = map[taskExecutorKind]int{}
+			}
+			var injected error
+			switch {
+			case strings.HasPrefix(id, targetPrefix):
+				injected = busyErr
+			case strings.HasPrefix(id, fewerPrefix) && kind != otherCaller && failures[id][kind] < underAttempts:
+				injected = busyErr
+			case strings.HasPrefix(id, otherErrPrefix) && mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
+				injected = otherErr
+			case (strings.HasPrefix(id, otherNSPrefix) || strings.HasPrefix(id, beforeRulePrefix) || strings.HasPrefix(id, afterRulePrefix)) &&
+				mustFailForOverAttempts(failures[id][transferExecutor], kind, transferPassed[id]):
+				injected = busyErr
+			default:
+			}
+			if injected == nil {
+				if kind == transferExecutor {
+					transferPassed[id] = true
+				}
+				return nil
+			}
+			failures[id][kind]++
+			return injected
+		},
+		testcore.WithStore(config.ExecutionStoreName),
+		testcore.WithMethod("GetWorkflowExecution"),
+	)
+	env := s.newTestEnv(
+		faultOpt,
+		// Keep the unexpected-error limit (70 by default) out of the way so only the rule can DLQ a task.
+		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts, 1000),
+	)
+	targetMetrics := env.StartNamespaceMetricCapture()
+	otherNSMetrics := env.StartNamespaceMetricCaptureFor(env.ExternalNamespace().String())
+
+	runUntilTransferPasses := func(prefix string) {
+		var ids []string
+		var runs []sdkclient.WorkflowRun
+		for i := range numPerGroup {
+			run := s.executeWorkflow(env, prefix+env.Tv().WithWorkflowIDNumber(i).WorkflowID())
+			ids = append(ids, run.GetID())
+			runs = append(runs, run)
+		}
+		for _, run := range runs {
+			s.validateWorkflowRun(env, run)
+		}
+		s.Await(func(s *DLQSuite) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, id := range ids {
+				s.True(transferPassed[id], "transfer task of %s has not succeeded", id)
+			}
+		})
+	}
+
+	runUntilTransferPasses(beforeRulePrefix)
+	s.Empty(s.readDLQTasks(env))
+	s.Empty(s.readVisibilityDLQTasks(env))
+	s.Empty(targetMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()))
+
+	rulesPublished := make(chan struct{}, 1)
+	env.InjectHook(testhooks.NewHook(testhooks.HistoryDLQErrorRulesPublished, func() {
+		select {
+		case rulesPublished <- struct{}{}:
+		default:
+		}
+	}))
+	awaitRulesPublished := func() {
+		select {
+		case <-rulesPublished:
+		case <-s.Context().Done():
+			s.FailNow("history did not publish the updated DLQ error rules")
+		}
+	}
+
+	deleteRule := env.OverrideDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules, []dynamicconfig.TaskDLQErrorRule{{
+		ErrorPattern: `^Workflow is busy\.$`,
+		Namespaces:   []string{env.Namespace().String()},
+		MinAttempts:  minAttempts,
+		ExpiryTime:   time.Now().Add(time.Hour),
+	}})
+	awaitRulesPublished()
+
+	otherNSClient, err := sdkclient.Dial(sdkclient.Options{
+		HostPort:  env.FrontendGRPCAddress(),
+		Namespace: env.ExternalNamespace().String(),
+	})
+	s.NoError(err)
+	defer otherNSClient.Close()
+
+	targetRunIDs := make(map[string]bool)
+	var completingRuns []sdkclient.WorkflowRun
+	// Workflows whose transfer task fails more than minAttempts times before it may succeed.
+	var overAttemptsIDs []string
+	for i := range numPerGroup {
+		suffix := env.Tv().WithWorkflowIDNumber(i).WorkflowID()
+		targetRunIDs[s.executeWorkflow(env, targetPrefix+suffix).GetRunID()] = true
+		completingRuns = append(completingRuns, s.executeWorkflow(env, fewerPrefix+suffix))
+		otherErrRun := s.executeWorkflow(env, otherErrPrefix+suffix)
+		completingRuns = append(completingRuns, otherErrRun)
+		overAttemptsIDs = append(overAttemptsIDs, otherErrRun.GetID())
+		otherNSRun, err := otherNSClient.ExecuteWorkflow(s.Context(), sdkclient.StartWorkflowOptions{
+			ID:        otherNSPrefix + suffix,
+			TaskQueue: env.WorkerTaskQueue(),
+		}, s.myWorkflow)
+		s.NoError(err)
+		overAttemptsIDs = append(overAttemptsIDs, otherNSRun.GetID())
+	}
+
+	for _, run := range completingRuns {
+		s.validateWorkflowRun(env, run)
+	}
+	s.Await(func(s *DLQSuite) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range overAttemptsIDs {
+			s.True(transferPassed[id], "transfer task of %s has not succeeded", id)
+		}
+	})
+	s.Await(func(s *DLQSuite) {
+		s.Len(s.readDLQTasks(env), numPerGroup)
+		s.Len(s.readVisibilityDLQTasks(env), numPerGroup)
+	})
+
+	deleteRule()
+	awaitRulesPublished()
+	runUntilTransferPasses(afterRulePrefix)
+
+	transferRunIDs := make(map[string]bool)
+	for _, task := range s.readDLQTasks(env) {
+		s.Equal(enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK, task.Payload.GetTaskType())
+		s.Equal(env.NamespaceID().String(), task.Payload.GetNamespaceId())
+		transferRunIDs[task.Payload.GetRunId()] = true
+	}
+	s.Equal(targetRunIDs, transferRunIDs)
+	visibilityRunIDs := make(map[string]bool)
+	for _, task := range s.readVisibilityDLQTasks(env) {
+		s.Equal(env.NamespaceID().String(), task.Payload.GetNamespaceId())
+		visibilityRunIDs[task.Payload.GetRunId()] = true
+	}
+	s.Equal(targetRunIDs, visibilityRunIDs)
+
+	s.Len(targetMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()), 2*numPerGroup)
+	s.Empty(otherNSMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()))
+
+	mu.Lock()
+	defer mu.Unlock()
+	for id, byKind := range failures {
+		switch {
+		case strings.HasPrefix(id, targetPrefix):
+			s.Equal(minAttempts, byKind[transferExecutor], "transfer attempts of %s", id)
+			s.Equal(minAttempts, byKind[visibilityExecutor], "visibility attempts of %s", id)
+		case strings.HasPrefix(id, fewerPrefix):
+			s.LessOrEqual(byKind[transferExecutor], underAttempts, "transfer attempts of %s", id)
+			s.LessOrEqual(byKind[visibilityExecutor], underAttempts, "visibility attempts of %s", id)
+		case strings.HasPrefix(id, otherErrPrefix), strings.HasPrefix(id, otherNSPrefix),
+			strings.HasPrefix(id, beforeRulePrefix), strings.HasPrefix(id, afterRulePrefix):
+			s.Equal(overAttempts, byKind[transferExecutor], "transfer attempts of %s", id)
+		default:
+		}
+	}
+}
+
+type taskExecutorKind int
+
+const (
+	otherCaller taskExecutorKind = iota
+	transferExecutor
+	visibilityExecutor
+)
+
+// callingTaskExecutor tells which queue's task executor is on the call stack. Persistence faults see only the
+// request, and the transfer and visibility tasks of a workflow load it independently.
+func callingTaskExecutor() taskExecutorKind {
+	pcs := make([]uintptr, 256)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		switch {
+		case strings.Contains(frame.Function, "transferQueueActiveTaskExecutor"):
+			return transferExecutor
+		case strings.Contains(frame.Function, "visibilityQueueTaskExecutor"):
+			return visibilityExecutor
+		default:
+		}
+		if !more {
+			return otherCaller
+		}
+	}
+}
+
 func (s *DLQSuite) validateWorkflowRun(env *dlqTestEnv, run sdkclient.WorkflowRun) {
 	var result string
 	err := run.Get(s.Context(), &result)
@@ -422,7 +662,7 @@ func (s *DLQSuite) executeDoomedWorkflow(env *dlqTestEnv) (sdkclient.WorkflowRun
 
 	// Wait for the workflow task to be added to the DLQ.
 	var found *tdbgtest.DLQMessage[*persistencespb.TransferTaskInfo]
-	await.Require(s.Context(), s.T(), func(t *await.T) {
+	s.Await(func(s *DLQSuite) {
 		dlqTasks := s.readDLQTasks(env)
 		for _, task := range dlqTasks {
 			if task.Payload.RunId == run.GetRunID() {
@@ -430,8 +670,8 @@ func (s *DLQSuite) executeDoomedWorkflow(env *dlqTestEnv) (sdkclient.WorkflowRun
 				return
 			}
 		}
-		require.Failf(t, "workflow task not found in DLQ", "run ID: %s", run.GetRunID())
-	}, 10*time.Second, 100*time.Millisecond)
+		s.Failf("workflow task not found in DLQ", "run ID: %s", run.GetRunID())
+	})
 
 	return run, found.MessageID
 }
@@ -524,6 +764,24 @@ func (s *DLQSuite) readDLQTasks(env *dlqTestEnv) []tdbgtest.DLQMessage[*persiste
 	}
 	s.NoError(env.runTdbg(s.Context(), args))
 	dlqTasks := s.readTransferTasks(file)
+	return dlqTasks
+}
+
+func (s *DLQSuite) readVisibilityDLQTasks(env *dlqTestEnv) []tdbgtest.DLQMessage[*persistencespb.VisibilityTaskInfo] {
+	file := testutils.CreateTemp(s.T(), "", "*")
+	args := []string{
+		"tdbg",
+		"--" + tdbg.FlagYes,
+		"dlq",
+		"read",
+		"--" + tdbg.FlagDLQType, strconv.Itoa(tasks.CategoryVisibility.ID()),
+		"--" + tdbg.FlagOutputFilename, file.Name(),
+	}
+	s.NoError(env.runTdbg(s.Context(), args))
+	dlqTasks, err := tdbgtest.ParseDLQMessages(file, func() *persistencespb.VisibilityTaskInfo {
+		return new(persistencespb.VisibilityTaskInfo)
+	})
+	s.NoError(err)
 	return dlqTasks
 }
 

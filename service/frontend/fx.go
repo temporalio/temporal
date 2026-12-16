@@ -17,6 +17,8 @@ import (
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
+	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
@@ -91,6 +93,7 @@ type (
 var Module = fx.Options(
 	resource.Module,
 	chasmtests.Module,
+	chasmworker.FrontendModule,
 	scheduler.Module,
 	workerdeployment.Module,
 	// Note that with this approach routes may be registered in arbitrary order.
@@ -999,6 +1002,8 @@ func NamespaceHandlerProvider(
 	namespaceReplicationQueue FEReplicatorNamespaceReplicationQueue,
 	archivalMetadata archiver.ArchivalMetadata,
 	archiverProvider provider.ArchiverProvider,
+	visibilityMgr manager.VisibilityManager,
+	saProvider searchattribute.Provider,
 	timeSource clock.TimeSource,
 	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
 	replicationResolverFactory namespace.ReplicationResolverFactory,
@@ -1018,6 +1023,8 @@ func NamespaceHandlerProvider(
 		),
 		archivalMetadata,
 		archiverProvider,
+		visibilityMgr,
+		saProvider,
 		timeSource,
 		configuration,
 		chasmNsReplClient,
@@ -1043,6 +1050,7 @@ func OperatorHandlerProvider(
 	nexusEndpointClient *NexusEndpointClient,
 	nsHandler *namespaceHandler,
 	clientBean client.Bean,
+	authInterceptor *authorization.Interceptor,
 ) *OperatorHandlerImpl {
 	args := NewOperatorHandlerImplArgs{
 		configuration,
@@ -1061,19 +1069,23 @@ func OperatorHandlerProvider(
 		nexusEndpointClient,
 		nsHandler,
 		clientBean,
+		authInterceptor,
 	}
 	return NewOperatorHandlerImpl(args)
 }
 
 // CallbackValidatorProvider creates a callback Validator using the production dynamic config keys
 // so that existing operator configurations (callback.allowedAddresses) are honored.
-func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry) (callbacks.Validator, error) {
+func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry, metricsHandler metrics.Handler, logger log.Logger) (callbacks.Validator, error) {
 	cfg := callbacks.ValidatorConfig{
 		MaxCallbacksPerExecution:         chasmcallback.MaxPerExecution.Get(dc),
 		TotalCallbacksMaxSize:            chasmcallback.TotalMaxSizePerExecution.Get(dc),
 		MaxIDLengthLimit:                 dynamicconfig.MaxIDLengthLimit.Get(dc),
 		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
 		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
+		RejectNexusSystemHeaders:         dynamicconfig.FrontendRejectNexusSystemCallbackHeaders.Get(dc),
+		MetricsHandler:                   metricsHandler,
+		Logger:                           logger,
 		EndpointRules:                    chasmcallback.AllowedAddresses.Get(dc),
 		MaxServiceNameLength:             chasmnexus.MaxServiceNameLength.Get(dc),
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
@@ -1098,6 +1110,7 @@ func HandlerProvider(
 	clientBean client.Bean,
 	historyClient resource.HistoryClient,
 	matchingClient resource.MatchingClient,
+	workerClient workerstatepb.WorkerServiceClient,
 	workerDeploymentStoreClient workerdeployment.Client,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	archiverProvider provider.ArchiverProvider,
@@ -1139,6 +1152,7 @@ func HandlerProvider(
 		clusterMetadataManager,
 		historyClient,
 		matchingClient,
+		workerClient,
 		workerDeploymentStoreClient,
 		schedulerClient,
 		archiverProvider,
@@ -1229,7 +1243,8 @@ func HTTPAPIServerProvider(
 		return nil, nil
 	}
 	rpcConfig := cfg.Services[string(serviceName)].RPC
-	return NewHTTPAPIServer(
+	return newHTTPAPIServer(
+		serviceName,
 		serviceConfig,
 		rpcConfig,
 		grpcListener,

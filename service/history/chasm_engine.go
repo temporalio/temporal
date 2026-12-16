@@ -1394,11 +1394,10 @@ func (e *ChasmEngine) handleReusePolicy(
 
 	// Reject a new run whose version is older than the closed run's. The new run can be prepared
 	// before newer state for this execution is found.
-	if writeVersion := newExecutionParams.mutableState.GetCurrentVersion(); writeVersion < currentRunInfo.LastWriteVersion {
+	if newExecutionParams.mutableState.GetCurrentVersion() < currentRunInfo.LastWriteVersion {
 		return chasm.StartExecutionResult{}, serviceerror.NewUnavailablef(
-			"execution write version %d is older than existing execution version %d",
-			writeVersion,
-			currentRunInfo.LastWriteVersion,
+			"namespace %s information on this host is out of date, retry later",
+			nsEntry.Name().String(),
 		)
 	}
 

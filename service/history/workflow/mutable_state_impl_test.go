@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -36,6 +37,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -51,6 +53,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/transitionhistory"
@@ -58,6 +61,8 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
+	ctasks "go.temporal.io/server/common/tasks"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -450,6 +455,88 @@ func (s *mutableStateSuite) requireReleaseLimiterTask(limiters []*taskqueuespb.L
 	releaseTask, ok := transferTasks[0].(*tasks.ReleaseLimiterTask)
 	s.Require().True(ok)
 	protorequire.ProtoElementsMatch(s.T(), limiters, releaseTask.Limiters)
+}
+
+func (s *mutableStateSuite) TestWorkflowTaskStartedClockLifecycle() {
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	s.createVersionedMutableStateWithCompletedWFT(tq)
+
+	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.NoError(err)
+	s.Nil(wft.StartedClock)
+	_, wft, err = s.mutableState.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID,
+		"",
+		tq,
+		"",
+		worker_versioning.StampFromBuildId("b1"),
+		nil,
+		nil,
+		false,
+		nil,
+		0,
+		"",
+		nil,
+	)
+	s.NoError(err)
+	s.NotNil(wft.StartedClock)
+	protorequire.ProtoEqual(s.T(), wft.StartedClock, s.mutableState.GetExecutionInfo().GetWorkflowTaskStartedClock())
+	protorequire.ProtoEqual(s.T(), wft.StartedClock, s.mutableState.GetStartedWorkflowTask().StartedClock)
+
+	_, err = s.mutableState.AddWorkflowTaskTimedOutEvent(wft)
+	s.NoError(err)
+	s.Nil(s.mutableState.GetExecutionInfo().GetWorkflowTaskStartedClock())
+}
+
+func (s *mutableStateSuite) TestSyncExecutionInfoReplicatesWorkflowTaskStartedClock() {
+	sourceClock := &clockspb.VectorClock{ClusterId: 2, ShardId: 1, Clock: 42}
+	incoming := common.CloneProto(s.mutableState.GetExecutionInfo())
+	incoming.WorkflowTaskScheduledEventId = 5
+	incoming.WorkflowTaskStartedEventId = 6
+	incoming.WorkflowTaskStartedTime = timestamppb.New(time.Unix(100, 0))
+	incoming.WorkflowTaskAttempt = 1
+	incoming.WorkflowTaskVersion = 7
+	incoming.WorkflowTaskStartedClock = sourceClock
+	incoming.WorkflowTaskLastUpdateVersionedTransition = &persistencespb.VersionedTransition{
+		NamespaceFailoverVersion: 7,
+		TransitionCount:          10,
+	}
+	key := s.mutableState.GetWorkflowKey()
+
+	s.NoError(s.mutableState.syncExecutionInfo(s.mutableState.executionInfo, incoming, false))
+
+	sourceToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, incoming)
+	s.NoError(err)
+	replicatedToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, s.mutableState.GetExecutionInfo())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), sourceToken, replicatedToken)
+}
+
+func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication() {
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	s.createVersionedMutableStateWithCompletedWFT(tq)
+	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.NoError(err)
+
+	wft, err = s.mutableState.ApplyWorkflowTaskStartedEvent(
+		wft,
+		wft.Version,
+		wft.ScheduledEventID,
+		wft.ScheduledEventID+1,
+		"request-id",
+		time.Now(),
+		false,
+		0,
+		nil,
+		0,
+		nil,
+	)
+	s.NoError(err)
+	s.NotNil(s.mutableState.GetStartedWorkflowTask())
+	s.Nil(wft.StartedClock)
+	token, err := tasktoken.RebuildCurrentWorkflowTaskToken(s.mutableState.GetWorkflowKey(), s.mutableState.GetExecutionInfo())
+	s.ErrorContains(err, "workflow task started clock is missing")
+	s.Nil(token)
 }
 
 func (s *mutableStateSuite) TestWorkflowTaskWorkerControlQueueLifecycle() {
@@ -2800,6 +2887,62 @@ func (s *mutableStateSuite) TestTransientWorkflowTaskStart_CurrentVersionChanged
 	s.Equal("tq", attrs.TaskQueue.Name)
 }
 
+// After losing active, the old active must only write to flush buffered events; otherwise its write
+// lands on a branch that loses to the new active.
+func (s *mutableStateSuite) TestStartTransactionHandleWorkflowTaskFailover_ActiveToPassive() {
+	version := int64(2000)
+	newVersion := version + 1
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ bool, v int64) string {
+			if v == newVersion {
+				return cluster.TestAlternativeClusterName
+			}
+			return cluster.TestCurrentClusterName
+		}).AnyTimes()
+
+	for _, tc := range []struct {
+		name     string
+		buffered bool
+	}{
+		{name: "NoBufferedEvents"},
+		{name: "BufferedEvents", buffered: true},
+	} {
+		s.Run(tc.name, func() {
+			workflowID, runID := "wf-"+uuid.NewString(), uuid.NewString()
+			s.mutableState = TestGlobalMutableState(s.mockShard, s.mockEventsCache, s.logger, version, workflowID, runID)
+			_, _ = s.prepareTransientWorkflowTaskCompletionFirstBatchApplied(version, workflowID, runID)
+			versionHistory, err := versionhistory.GetCurrentVersionHistory(s.mutableState.GetExecutionInfo().GetVersionHistories())
+			s.NoError(err)
+			s.NoError(versionhistory.AddOrUpdateVersionHistoryItem(versionHistory, &historyspb.VersionHistoryItem{
+				EventId: s.mutableState.GetNextEventID() - 1,
+				Version: version,
+			}))
+			if tc.buffered {
+				s.NoError(s.mutableState.UpdateCurrentVersion(version, true))
+				_, err = s.mutableState.AddWorkflowExecutionSignaled("signal", &commonpb.Payloads{}, "identity", &commonpb.Header{}, "", nil)
+				s.NoError(err)
+				// Persist the buffer, as a load after failover reads buffered events from the DB.
+				_, _, err = s.mutableState.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+				s.NoError(err)
+				s.True(s.mutableState.HasBufferedEvents())
+			}
+			startedTask := s.mutableState.GetStartedWorkflowTask()
+			s.NotNil(startedTask)
+
+			// The namespace failed over to the other cluster.
+			s.NoError(s.mutableState.UpdateCurrentVersion(newVersion, true))
+			flushBeforeReady, err := s.mutableState.startTransactionHandleWorkflowTaskFailover()
+			s.NoError(err)
+
+			s.Equal(tc.buffered, flushBeforeReady)
+			if !tc.buffered {
+				s.Equal(startedTask.ScheduledEventID, s.mutableState.GetStartedWorkflowTask().ScheduledEventID)
+				s.Equal(newVersion, s.mutableState.GetCurrentVersion())
+			}
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestNewMutableStateInChain() {
 	executionTimerTaskStatuses := []int32{
 		TimerTaskStatusNone,
@@ -3476,6 +3619,115 @@ func (s *mutableStateSuite) TestApplyWorkflowExecutionStartedEvent_PersistsChasm
 	}
 }
 
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventDualWritesRequestIDDuringTransition() {
+	registry := chasm.NewRegistry(s.logger)
+	s.NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.NoError(registry.Register(chasmcallback.NewNilLibrary()))
+	s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableCHASMWorkflowRootOnStart = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+
+	for _, tc := range []struct {
+		name                  string
+		enableCHASMCallbacks  bool
+		enableUpdateCallbacks bool
+		wantCHASMRequestID    bool
+	}{
+		{
+			name:                  "CHASM update callbacks enabled",
+			enableCHASMCallbacks:  true,
+			enableUpdateCallbacks: true,
+			wantCHASMRequestID:    true,
+		},
+		{
+			name:                  "CHASM callbacks disabled",
+			enableUpdateCallbacks: true,
+		},
+		{
+			name:                 "Update callbacks disabled",
+			enableCHASMCallbacks: true,
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockConfig.EnableCHASMCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableCHASMCallbacks)
+			s.mockConfig.EnableWorkflowUpdateCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableUpdateCallbacks)
+			ms := NewMutableState(
+				s.mockShard,
+				s.mockEventsCache,
+				s.logger,
+				s.namespaceEntry,
+				tests.WorkflowID,
+				tests.RunID,
+				time.Now().UTC(),
+			)
+			_, err := ms.AddWorkflowExecutionStartedEvent(
+				&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+				&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+			)
+			s.NoError(err)
+
+			const (
+				updateID  = "transition-update-id"
+				requestID = "transition-request-id"
+			)
+			acceptedRequest := &updatepb.Request{
+				Meta:      &updatepb.Meta{UpdateId: updateID},
+				RequestId: requestID,
+				CompletionCallbacks: []*commonpb.Callback{{
+					Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+				}},
+			}
+			_, err = ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, acceptedRequest)
+			s.NoError(err)
+
+			_, legacyRequestIDFound := ms.GetExecutionState().GetRequestIds()[requestID]
+			s.True(legacyRequestIDFound)
+			wf, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+			s.NoError(err)
+			reference, found := wf.CallbackAttachmentEventReference(chasmCtx, updateID, requestID)
+			s.Equal(tc.wantCHASMRequestID, found)
+			if tc.wantCHASMRequestID {
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, reference.EventType)
+			}
+
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventAlwaysReconstructsLegacyRequestID() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any())
+	s.mockConfig.EnableCHASMCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableWorkflowUpdateCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	const (
+		updateID  = "replay-update-id"
+		requestID = "replay-request-id"
+	)
+	event := &historypb.HistoryEvent{
+		EventId:   2,
+		EventTime: timestamppb.Now(),
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{
+			WorkflowExecutionUpdateAcceptedEventAttributes: &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+				ProtocolInstanceId: updateID,
+				AcceptedRequest: &updatepb.Request{
+					Meta:      &updatepb.Meta{UpdateId: updateID},
+					RequestId: requestID,
+					CompletionCallbacks: []*commonpb.Callback{{
+						Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+					}},
+				},
+			},
+		},
+	}
+	s.NoError(s.mutableState.ApplyWorkflowExecutionUpdateAcceptedEvent(event))
+	s.Contains(s.mutableState.GetExecutionState().GetRequestIds(), requestID)
+}
+
 // TestGetNexusUpdateCompletion_TransientReadErrorPropagated verifies that we correctly propagate
 // an update completion event read error if the event was actually recorded in-memory.
 func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropagated() {
@@ -3540,6 +3792,69 @@ func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropa
 	var unavailableErr *serviceerror.Unavailable
 	s.Equal(nexusrpc.CompleteOperationOptions{}, opts)
 	s.ErrorAs(err, &unavailableErr, "expect transientErr to be propagated back to caller")
+}
+
+func (s *mutableStateSuite) TestGetNexusUpdateCompletionPreservesOutcomeOnBacklinkReadError() {
+	ctx := s.T().Context()
+	ms := s.enableChasmCallbacks(10)
+	s.Require().NoError(s.mockShard.ChasmRegistry().Register(chasmcallback.NewNilLibrary()))
+	const updateID, requestID = "update-id", "request-id"
+
+	_, err := ms.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+	)
+	s.Require().NoError(err)
+	accepted, err := ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, &updatepb.Request{
+		Meta:                &updatepb.Meta{UpdateId: updateID},
+		RequestId:           requestID,
+		CompletionCallbacks: testCompletionCallbacks(1),
+	})
+	s.Require().NoError(err)
+	completed, err := ms.AddWorkflowExecutionUpdateCompletedEvent(accepted.GetEventId(), &updatepb.Response{
+		Meta:    &updatepb.Meta{UpdateId: updateID},
+		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: testPayloads}},
+	})
+	s.Require().NoError(err)
+	_, _, err = ms.CloseTransactionAsMutation(ctx, historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.mockEventsCache.EXPECT().GetEvent(
+		gomock.Any(), gomock.Any(),
+		gomock.Cond(func(key events.EventKey) bool { return key.EventID == completed.GetEventId() }),
+		gomock.Any(), gomock.Any(),
+	).Return(completed, nil).Times(2)
+
+	// Remove the legacy mirror so only the CHASM lookup can return the reference.
+	delete(ms.executionState.RequestIds, requestID)
+	workflowLink := &commonpb.Link_WorkflowEvent{
+		Namespace:  ms.GetNamespaceEntry().Name().String(),
+		WorkflowId: ms.executionInfo.GetWorkflowId(),
+		RunId:      ms.executionState.GetRunId(),
+	}
+	attachmentLink := common.CloneProto(workflowLink)
+	attachmentLink.Reference = &commonpb.Link_WorkflowEvent_RequestIdRef{
+		RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
+			RequestId: requestID,
+			EventType: accepted.GetEventType(),
+		},
+	}
+	opts, err := ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(attachmentLink), opts.Links[0])
+
+	// An empty registry cannot resolve the Workflow component, but the outcome is still available.
+	registry := chasm.NewRegistry(s.logger)
+	ms.chasmTree = chasm.NewEmptyTree(registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	_, _, lookupErr := ms.ChasmWorkflowComponentReadOnly(ctx)
+	s.Require().Error(lookupErr)
+
+	opts, err = ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(workflowLink), opts.Links[0])
 }
 
 func (s *mutableStateSuite) TestApplyActivityTaskStartedEvent() {
@@ -3663,7 +3978,8 @@ func (s *mutableStateSuite) TestAddContinueAsNewEvent_Default() {
 TestAddContinueAsNewEventInheritsSessionInfo tests the binding the next run of a workflow bound to a multi-session
 worker takes:
  1. Continue-as-new on the same task queue records the binding on the new run's started event and binds the new run.
- 2. A cron run starts unbound: nothing is recorded and the new run is not bound.
+ 2. A cron run, or a run that upgrades on continue-as-new, starts unbound: nothing is recorded and the new run is not
+    bound.
 */
 func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 	s.mockEventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&historypb.HistoryEvent{}, nil).AnyTimes()
@@ -3674,11 +3990,13 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 		}
 	}).AnyTimes()
 	for _, tc := range []struct {
-		name      string
-		initiator enumspb.ContinueAsNewInitiator
-		inherited *sessionpb.SessionInfo
+		name            string
+		initiator       enumspb.ContinueAsNewInitiator
+		initialBehavior enumspb.ContinueAsNewVersioningBehavior
+		inherited       *sessionpb.SessionInfo
 	}{
 		{name: "continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, inherited: &sessionpb.SessionInfo{WorkerQueue: "X"}},
+		{name: "upgrade on continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, initialBehavior: enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE},
 		{name: "cron", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE},
 	} {
 		s.Run(tc.name, func() {
@@ -3686,7 +4004,7 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			dbState.BufferedEvents = nil
 			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, tests.LocalNamespaceEntry, dbState, 123)
 			s.Require().NoError(err)
-			s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 			completedEvent, err := ms.AddWorkflowTaskCompletedEvent(
 				ms.GetStartedWorkflowTask(), &workflowservice.RespondWorkflowTaskCompletedRequest{}, workflowTaskCompletionLimits)
 			s.Require().NoError(err)
@@ -3694,8 +4012,9 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			newRunStartEvent = nil
 			_, newRun, err := ms.AddContinueAsNewEvent(context.Background(), completedEvent.GetEventId(), "",
 				&commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
-					WorkflowRunTimeout: ms.GetExecutionInfo().WorkflowRunTimeout,
-					Initiator:          tc.initiator,
+					WorkflowRunTimeout:        ms.GetExecutionInfo().WorkflowRunTimeout,
+					Initiator:                 tc.initiator,
+					InitialVersioningBehavior: tc.initialBehavior,
 				}, nil)
 			s.Require().NoError(err)
 
@@ -4778,8 +5097,9 @@ func (s *mutableStateSuite) TestCloseTransactionUpdateTransition() {
 				mockChasmTree := historyi.NewMockChasmTree(s.controller)
 				mockChasmTree.EXPECT().ArchetypeID().Return(chasm.ArchetypeID(1234)).AnyTimes()
 				gomock.InOrder(
+					mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil),
 					mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes(),
-					mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
+					mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
 						UpdatedNodes: map[string]*persistencespb.ChasmNode{
 							"node-path": {
 								Metadata: &persistencespb.ChasmNodeMetadata{
@@ -6324,8 +6644,9 @@ func (s *mutableStateSuite) TestCloseTransactionTrackTombstones() {
 				mockChasmTree := historyi.NewMockChasmTree(s.controller)
 				mockChasmTree.EXPECT().ArchetypeID().Return(chasm.ArchetypeID(1234)).AnyTimes()
 				gomock.InOrder(
+					mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil),
 					mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes(),
-					mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
+					mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
 						DeletedNodes: map[string]struct{}{deletedNodePath: {}},
 					}, nil),
 				)
@@ -6476,7 +6797,8 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_Workf
 	// Is workflow, should not generate retention task
 	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
 	mutation, _, err := mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
 	s.NoError(err)
 	s.Empty(mutation.Tasks[tasks.CategoryTimer])
@@ -6604,7 +6926,8 @@ func (s *mutableStateSuite) TestCloseTransactionIfClean_VerifyOnly() {
 			}
 			mockChasmTree.EXPECT().IsDirty().Return(false).AnyTimes()
 			mockChasmTree.EXPECT().SpeculativeTransitionFailoverVersion().Return(int64(0), false).AnyTimes()
-			mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), true).Return(chasm.NodesMutation{}, nil).Times(1)
+			mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), true).Return(chasm.NodesMutation{}, nil).Times(1)
 			_, _, err = mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
 			s.NoError(err)
 			s.False(mutableState.verifyCleanTransaction)
@@ -6710,7 +7033,8 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_NonWo
 
 	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID + 101).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
 	_, err = mutableState.UpdateWorkflowStateStatus(
 		enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
 		enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
@@ -6748,7 +7072,8 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_NonWo
 
 	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID + 101).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
 	mockChasmTree.EXPECT().ApplyMutation(gomock.Any()).Return(nil).AnyTimes()
 
 	// On standby side, multiple transactions can be applied at the same time,
@@ -8567,7 +8892,8 @@ func (s *mutableStateSuite) TestCHASMNodeSize() {
 
 	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID + 101).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{
 		UpdatedNodes: map[string]*persistencespb.ChasmNode{
 			nodeKeyToUpdate: &updateNode,
 			newNodeKey:      &newNode,
@@ -9120,6 +9446,82 @@ func (s *mutableStateSuite) TestCloseTransaction_PrincipalSkippedCountsBufferedE
 	s.Equal(int64(eventCount)*eventSize, s.principalSizeCounter(metrics.HistoryPrincipalSizeSkipped.Name())-skippedBefore)
 }
 
+func (s *mutableStateSuite) TestCloseTransactionChasmPhaseErrors() {
+	for _, phase := range []string{"Prepare", "Events", "Finish"} {
+		s.Run(phase, func() {
+			r := require.New(s.T())
+			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, s.buildWorkflowMutableState(), 123)
+			r.NoError(err)
+			tree := historyi.NewMockChasmTree(gomock.NewController(s.T()))
+			ms.chasmTree = tree
+			tree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
+			tree.EXPECT().IsStateDirty().Return(false).AnyTimes()
+			expectedErr := errors.New("close transaction phase failed")
+			switch phase {
+			case "Prepare":
+				tree.EXPECT().PrepareCloseTransaction(gomock.Any(), false).Return(expectedErr)
+			case "Events":
+				tree.EXPECT().PrepareCloseTransaction(gomock.Any(), false).DoAndReturn(func(context.Context, bool) error {
+					ms.executionInfo.VersionHistories = &historyspb.VersionHistories{}
+					return nil
+				})
+			case "Finish":
+				tree.EXPECT().PrepareCloseTransaction(gomock.Any(), false).Return(nil)
+				tree.EXPECT().FinishCloseTransaction(gomock.Any(), false).Return(chasm.NodesMutation{}, expectedErr)
+			default:
+				r.FailNow("unknown close transaction phase")
+			}
+
+			_, err = ms.closeTransaction(s.T().Context(), historyi.TransactionPolicyPassive)
+			if phase == "Events" {
+				r.Error(err)
+			} else {
+				r.ErrorIs(err, expectedErr)
+			}
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestCloseTransactionPersistsChasmSignalEventID() {
+	s.mockConfig.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	dbState := s.buildWorkflowMutableState()
+	dbState.ExecutionInfo.WorkflowTaskScheduledEventId = common.EmptyEventID
+	dbState.ExecutionInfo.WorkflowTaskStartedEventId = common.EmptyEventID
+	requestID := testvars.New(s).RequestID()
+	dbState.BufferedEvents[0].GetWorkflowExecutionSignaledEventAttributes().RequestId = requestID
+	ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, dbState, 123)
+	s.NoError(err)
+	s.NoError(ms.UpdateCurrentVersion(s.namespaceEntry.FailoverVersion(tests.WorkflowID), false))
+	registry := chasm.NewRegistry(s.logger)
+	s.NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	tree := chasm.NewEmptyTree(registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	ms.chasmTree = tree
+	ctx := chasm.NewMutableContext(s.T().Context(), tree)
+	wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(ms))
+	s.NoError(tree.SetRootComponent(wf))
+	s.NoError(wf.AddIncomingSignalEvent(ctx, requestID, common.BufferedEventID))
+
+	mutation, workflowEvents, err := ms.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+	s.NoError(err)
+	var signalEventID int64
+	for _, batch := range workflowEvents {
+		for _, event := range batch.Events {
+			if event.GetWorkflowExecutionSignaledEventAttributes().GetRequestId() == requestID {
+				signalEventID = event.GetEventId()
+			}
+		}
+	}
+	s.Positive(signalEventID)
+	reloaded, err := chasm.NewTreeFromDB(mutation.UpsertChasmNodes, registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	s.NoError(err)
+	readCtx := chasm.NewContext(s.T().Context(), reloaded)
+	component, err := reloaded.ComponentByPath(readCtx, nil)
+	s.NoError(err)
+	s.Equal(signalEventID, component.(*chasmworkflow.Workflow).IncomingSignals[requestID].Get(readCtx).EventId,
+		"event-ID updates after preparation must be serialized before finishing")
+}
+
 func (s *mutableStateSuite) TestCloseTransaction_ChasmTreeReceivesPrincipal() {
 	principal := &commonpb.Principal{Type: "user", Name: "alice"}
 	for _, tc := range []struct {
@@ -9142,7 +9544,8 @@ func (s *mutableStateSuite) TestCloseTransaction_ChasmTreeReceivesPrincipal() {
 			mutableState.chasmTree = mockChasmTree
 			mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 			mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
-			mockChasmTree.EXPECT().CloseTransaction(gomock.Cond(func(ctx context.Context) bool {
+			mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Cond(func(ctx context.Context) bool {
 				return proto.Equal(principal, headers.GetPrincipal(ctx))
 			}), tc.expectedIsActive).Return(chasm.NodesMutation{}, nil).Times(1)
 
@@ -9477,6 +9880,123 @@ func (s *mutableStateSuite) TestSetSpeculativeWorkflowTaskTimeoutTask_SubtractsS
 	s.Equal(virtualTime.Add(-skipped), (*captured)[0].GetVisibilityTime())
 }
 
+// expectChasmMemoryTimers captures the CHASM memory timer tasks sent to the shard.
+func (s *mutableStateSuite) expectChasmMemoryTimers() *[]*tasks.ChasmMemoryTimerTask {
+	var captured []*tasks.ChasmMemoryTimerTask
+	engine := historyi.NewMockEngine(s.controller)
+	engine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(byCategory map[tasks.Category][]tasks.Task) {
+		for _, task := range byCategory[tasks.CategoryMemoryTimer] {
+			captured = append(captured, task.(*tasks.ChasmMemoryTimerTask))
+		}
+	}).AnyTimes()
+	engine.EXPECT().Stop().AnyTimes()
+	s.mockShard.SetEngineForTesting(engine)
+	return &captured
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_SubtractsSkip() {
+	skipped := 30 * time.Minute
+	virtualTime := s.mockShard.GetTimeSource().Now().Add(2 * time.Hour)
+
+	s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+		AccumulatedSkippedDuration: durationpb.New(skipped),
+	}
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(virtualTime))
+
+	s.Require().Len(*captured, 1)
+	task := (*captured)[0]
+	s.Equal(s.mutableState.GetWorkflowKey(), task.WorkflowKey)
+	s.Equal(virtualTime.Add(-skipped), task.VisibilityTimestamp)
+	s.NotZero(task.TaskID)
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_OnlyEarlier() {
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.mutableState.timeSource = clock.NewEventTimeSource().Update(now)
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
+	// A fire time in the past fires now.
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(-time.Minute)))
+
+	var fireTimes []time.Time
+	for _, task := range *captured {
+		fireTimes = append(fireTimes, task.VisibilityTimestamp)
+	}
+	s.Equal([]time.Time{now.Add(2 * time.Minute), now.Add(time.Minute), now}, fireTimes)
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_DropsLostTimer() {
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	timeSource := clock.NewEventTimeSource().Update(start)
+	s.mutableState.timeSource = timeSource
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(5 * time.Minute)))
+	// This timer is lost: it never runs.
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start))
+	s.Require().Len(*captured, 2)
+	future, lost := (*captured)[0], (*captured)[1]
+
+	// Within the grace period the lost timer may still be queued.
+	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
+	s.Len(*captured, 2)
+
+	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod + time.Millisecond))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
+	s.Require().Len(*captured, 3)
+	s.Equal([]*tasks.ChasmMemoryTimerTask{future, (*captured)[2]}, s.scheduledChasmMemoryTimers())
+	// A lost timer is only forgotten; it may still be running.
+	s.NotEqual(ctasks.TaskStateCancelled, lost.State())
+}
+
+func (s *mutableStateSuite) TestRemoveDueChasmMemoryTimers() {
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	timeSource := clock.NewEventTimeSource().Update(start)
+	s.mutableState.timeSource = timeSource
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(time.Minute)))
+	s.Require().Len(*captured, 3)
+	later, due, fired := (*captured)[0], (*captured)[1], (*captured)[2]
+
+	// The timer scheduled for +1m runs late, after the +2m one is also due.
+	timeSource.Update(start.Add(2 * time.Minute))
+	s.mutableState.RemoveDueChasmMemoryTimers(fired)
+
+	s.Equal([]*tasks.ChasmMemoryTimerTask{later}, s.scheduledChasmMemoryTimers())
+	s.Equal(ctasks.TaskStateCancelled, due.State())
+	s.NotEqual(ctasks.TaskStateCancelled, fired.State())
+	s.NotEqual(ctasks.TaskStateCancelled, later.State())
+}
+
+func (s *mutableStateSuite) TestCancelChasmMemoryTimers() {
+	captured := s.expectChasmMemoryTimers()
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(s.mutableState.Now().Add(time.Minute)))
+	s.Require().Len(*captured, 1)
+
+	s.mutableState.CancelChasmMemoryTimers()
+
+	s.Empty(s.scheduledChasmMemoryTimers())
+	s.Equal(ctasks.TaskStateCancelled, (*captured)[0].State())
+}
+
+func (s *mutableStateSuite) scheduledChasmMemoryTimers() []*tasks.ChasmMemoryTimerTask {
+	var scheduled []*tasks.ChasmMemoryTimerTask
+	for _, timer := range s.mutableState.chasmMemoryTimers {
+		scheduled = append(scheduled, timer.task)
+	}
+	return scheduled
+}
+
 // TestAccumulatedSkippedDuration_NilSafety pins the contract that the unexported
 // accumulatedSkippedDuration helper never panics regardless of how much of the proto chain is
 // nil, and returns 0 whenever time-skipping is not configured. AddTasks,
@@ -9623,6 +10143,128 @@ func (s *mutableStateSuite) TestCloseTransactionTimeSkipping() {
 		)
 		s.Require().NoError(err)
 		s.Require().True(ms.isStateDirty())
+	}
+
+	for _, tc := range []struct {
+		name          string
+		sideEffect    bool
+		existingTimer bool
+		immediate     bool
+		invalid       bool
+		due           bool
+		expectedSkip  time.Duration
+	}{
+		{name: "PendingChasmPureTimer", expectedSkip: time.Hour},
+		{name: "PendingChasmSideEffectTimerAndOutboundTask", sideEffect: true, expectedSkip: time.Hour},
+		{name: "ExistingAndPendingChasmTimers", sideEffect: true, existingTimer: true, expectedSkip: time.Hour},
+		{name: "ImmediatePureTaskSchedulesTimer", immediate: true, expectedSkip: time.Hour},
+		{name: "InvalidPendingChasmTimerIsIgnored", invalid: true, due: true, expectedSkip: 3 * time.Hour},
+		{name: "DuePendingChasmTimerBlocksSkipping", due: true},
+	} {
+		s.Run(tc.name, func() {
+			r := require.New(s.T())
+			baseTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry,
+				buildEligibleState(baseTime.Add(3*time.Hour)), 1)
+			r.NoError(err)
+			_, err = ms.StartTransaction(s.namespaceEntry)
+			r.NoError(err)
+			ms.timeSource = clock.NewEventTimeSource().Update(baseTime)
+			ms.wrapTimeSourceWithTimeSkipping()
+			controller := gomock.NewController(s.T())
+			pureHandler := chasm.NewMockPureTaskHandler[*chasmworkflow.Workflow, *commonpb.Payload](controller)
+			sideEffectHandler := chasm.NewMockSideEffectTaskHandler[*chasmworkflow.Workflow, *commonpb.Header](controller)
+			registry := chasm.NewRegistry(s.logger)
+			r.NoError(registry.Register(&chasm.CoreLibrary{}))
+			r.NoError(registry.Register(&timeSkippingTestLibrary{
+				Library:      chasmworkflow.NewLibrary(chasmworkflow.NewRegistry()),
+				timerHandler: pureHandler, sideEffectHandler: sideEffectHandler,
+			}))
+			tree := chasm.NewEmptyTree(registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+			ms.chasmTree = tree
+			ctx := chasm.NewMutableContext(s.T().Context(), tree)
+			wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(ms))
+			r.NoError(tree.SetRootComponent(wf))
+			if tc.existingTimer {
+				ms.executionInfo.TimeSkippingInfo.Config.Enabled = false
+				sideEffectHandler.EXPECT().Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+				ctx.AddTask(wf, chasm.TaskAttributes{ScheduledTime: baseTime.Add(3 * time.Hour)}, &commonpb.Header{})
+				_, _, err := ms.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+				r.NoError(err)
+				ms.executionInfo.TimeSkippingInfo.Config.Enabled = true
+				ms.timeSkippingInfoUpdated = true
+				wf, ctx, err = ms.ChasmWorkflowComponent(s.T().Context())
+				r.NoError(err)
+			}
+			timerTime := baseTime.Add(time.Hour)
+			if tc.due {
+				timerTime = baseTime
+			}
+			if tc.sideEffect {
+				validations := 2
+				if tc.existingTimer {
+					validations++
+				}
+				sideEffectHandler.EXPECT().Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(validations)
+				ctx.AddTask(wf, chasm.TaskAttributes{Destination: testvars.New(s).NexusEndpointName()}, &commonpb.Header{})
+				ctx.AddTask(wf, chasm.TaskAttributes{ScheduledTime: timerTime}, &commonpb.Header{})
+			} else if tc.immediate {
+				pureHandler.EXPECT().Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+				pureHandler.EXPECT().Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx chasm.MutableContext, wf *chasmworkflow.Workflow, _ chasm.TaskAttributes, _ *commonpb.Payload) error {
+						ctx.AddTask(wf, chasm.TaskAttributes{ScheduledTime: timerTime}, &commonpb.Payload{})
+						return nil
+					})
+				ctx.AddTask(wf, chasm.TaskAttributes{}, &commonpb.Payload{})
+			} else {
+				pureHandler.EXPECT().Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(!tc.invalid, nil)
+				ctx.AddTask(wf, chasm.TaskAttributes{ScheduledTime: timerTime}, &commonpb.Payload{})
+			}
+
+			mutation, workflowEvents, err := ms.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+			r.NoError(err)
+			r.Equal(tc.expectedSkip, mutation.ExecutionInfo.GetTimeSkippingInfo().GetAccumulatedSkippedDuration().AsDuration())
+			var skipEvents int
+			var chasmTimers []time.Time
+			for _, batch := range workflowEvents {
+				for _, event := range batch.Events {
+					if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED {
+						skipEvents++
+						r.Equal(baseTime.Add(tc.expectedSkip), event.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetTargetTime().AsTime())
+					}
+				}
+			}
+			if tc.expectedSkip > 0 {
+				r.Equal(1, skipEvents)
+			} else {
+				r.Zero(skipEvents)
+			}
+			for _, task := range mutation.Tasks[tasks.CategoryTimer] {
+				switch task.(type) {
+				case *tasks.ChasmTask, *tasks.ChasmTaskPure:
+					chasmTimers = append(chasmTimers, task.GetVisibilityTime())
+				default:
+					continue
+				}
+			}
+			if tc.invalid {
+				r.Zero(chasmTimers)
+			} else {
+				expectedTimes := []time.Time{timerTime.Add(-tc.expectedSkip)}
+				if tc.expectedSkip > 0 {
+					// The pending timer is generated normally, then regenerated for time skipping.
+					expectedTimes = append(expectedTimes, timerTime.Add(-tc.expectedSkip))
+				}
+				if tc.existingTimer {
+					expectedTimes = append(expectedTimes, baseTime.Add(3*time.Hour-tc.expectedSkip))
+				}
+				r.ElementsMatch(expectedTimes, chasmTimers, "timers must use the updated offset")
+			}
+			if tc.sideEffect {
+				r.Len(mutation.Tasks[tasks.CategoryOutbound], 1, "timer regeneration must not suppress pending outbound tasks")
+			}
+			r.False(tree.IsDirty())
+		})
 	}
 
 	s.Run("Active_Eligible_WritesEventAndRegeneratesTimerTask", func() {
@@ -10947,7 +11589,7 @@ func (s *mutableStateSuite) TestFlagSkipDurationUpdateInPassive() {
 
 	s.Run("AdvancedVersionedTransitionFlags", func() {
 		mockChasmTree := historyi.NewMockChasmTree(s.controller)
-		mockChasmTree.EXPECT().ArchetypeID().Return(chasm.ArchetypeID(1234)).Times(1)
+		mockChasmTree.EXPECT().ArchetypeID().Return(chasm.ArchetypeID(1234)).AnyTimes()
 		mockChasmTree.EXPECT().MarkTotalTimeSkippedUpdatedInPassive().Times(1)
 		s.mutableState.chasmTree = mockChasmTree
 		s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
@@ -10958,21 +11600,57 @@ func (s *mutableStateSuite) TestFlagSkipDurationUpdateInPassive() {
 		s.mutableState.flagSkipDurationUpdateInPassive(timeSkippingVT(5), 0)
 	})
 
-	s.Run("NotEffectiveForWorkflows", func() {
-		mockChasmTree := historyi.NewMockChasmTree(s.controller)
-		mockChasmTree.EXPECT().ArchetypeID().Return(chasm.ArchetypeID(chasm.WorkflowArchetypeID)).Times(1)
-		mockChasmTree.EXPECT().MarkTotalTimeSkippedUpdatedInPassive().Times(0)
-		s.mutableState.chasmTree = mockChasmTree
+	s.Run("NotEffectiveForWorkflowsWithNoNexus", func() {
+		s.mutableState.chasmTree = NoopChasmTree
+		s.True(s.mutableState.IsWorkflow())
+		s.False(s.mutableState.ChasmEnabled())
 		s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
 			LastUpdateVersionedTransition: timeSkippingVT(6),
 			AccumulatedSkippedDuration:    durationpb.New(time.Hour),
 		}
+
+		s.mutableState.flagSkipDurationUpdateInPassive(timeSkippingVT(5), 0)
+		s.Empty(s.mutableState.PopTasks())
+	})
+
+	s.Run("EffectiveForWorkflowsWithNexus", func() {
+		mockChasmTree := historyi.NewMockChasmTree(s.controller)
+		mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
+		mockChasmTree.EXPECT().MarkTotalTimeSkippedUpdatedInPassive().Times(1)
+		s.mutableState.chasmTree = mockChasmTree
+		s.True(s.mutableState.ChasmEnabled())
+		s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+			LastUpdateVersionedTransition: timeSkippingVT(6),
+			AccumulatedSkippedDuration:    durationpb.New(time.Hour),
+			Config:                        &commonpb.TimeSkippingConfig{Enabled: true},
+			FastForwardInfo:               &persistencespb.FastForwardInfo{},
+			FastForwardInfoLastUpdateVersionedTransition: timeSkippingVT(6),
+		}
+		s.mutableState.executionInfo.TimeSkippingInfo.FastForwardInfo.TargetTime = timestamppb.New(s.mutableState.Now().Add(time.Hour))
 		// VT advanced and accumulated skip grew from 0 → 1h in this delta.
 		s.mutableState.flagSkipDurationUpdateInPassive(timeSkippingVT(5), 0)
+		s.Empty(s.mutableState.PopTasks(), "TaskRefresher generates the Workflow fast-forward timer")
+	})
+
+	s.Run("NonWorkflowAddsPendingFastForwardTimer", func() {
+		mockChasmTree := historyi.NewMockChasmTree(s.controller)
+		mockChasmTree.EXPECT().ArchetypeID().Return(chasm.SchedulerArchetypeID).AnyTimes()
+		mockChasmTree.EXPECT().MarkTotalTimeSkippedUpdatedInPassive().Times(1)
+		s.mutableState.chasmTree = mockChasmTree
+		s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+			LastUpdateVersionedTransition: timeSkippingVT(6),
+			AccumulatedSkippedDuration:    durationpb.New(time.Hour),
+			Config:                        &commonpb.TimeSkippingConfig{Enabled: true},
+			FastForwardInfo:               &persistencespb.FastForwardInfo{},
+			FastForwardInfoLastUpdateVersionedTransition: timeSkippingVT(6),
+		}
+		s.mutableState.executionInfo.TimeSkippingInfo.FastForwardInfo.TargetTime = timestamppb.New(s.mutableState.Now().Add(time.Hour))
+		s.mutableState.flagSkipDurationUpdateInPassive(timeSkippingVT(5), 0)
+		s.Len(s.mutableState.PopTasks()[tasks.CategoryTimer], 1)
 	})
 }
 
-func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
+func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() {
 	// newChasmTree installs a real workflow CHASM tree whose initial state is already persisted, so any
 	// dirtiness observed afterwards comes from the hook under test.
 	newChasmTree := func(withOperation bool) *chasm.Node {
@@ -11008,7 +11686,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 		s.True(tree.IsStateDirty())
 	})
 
@@ -11016,7 +11694,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 		s.False(tree.IsStateDirty())
 	})
 
@@ -11028,7 +11706,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 		s.True(tree.IsStateDirty())
 
 		// The root's state is unchanged, so skip-persistence keeps it from being rewritten.
@@ -11041,7 +11719,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 		s.False(tree.IsStateDirty())
 	})
 
@@ -11049,7 +11727,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 		s.False(tree.IsStateDirty())
 	})
 
@@ -11057,7 +11735,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		tree := newChasmTree(true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyPassive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyPassive))
 		s.False(tree.IsStateDirty())
 	})
 
@@ -11065,7 +11743,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		s.mutableState.chasmTree = &noopChasmTree{}
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
-		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
 	})
 }
 
@@ -11147,23 +11825,19 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 /*
 TestSetStickyTaskQueuePreservesExclusiveBinding tests writes to a workflow bound to a single-session worker:
  1. Bind the workflow to the single-session worker S.
- 2. Write the same binding, a different queue, a multi-session binding, or a clear.
- 3. Rewriting the same binding is a no-op; anything else fails with Internal. The binding, sticky queue S and the
-    normal workflow task queue are kept every time.
+ 2. The worker asks for its own queue S, or for another queue.
+ 3. Asking for S is a no-op; another queue fails with Internal. The binding, sticky queue S and the normal workflow
+    task queue are kept every time.
 */
 func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
 	t.Parallel()
-	single := &persistencespb.SessionState{ExclusiveWorker: true}
 	for _, tc := range []struct {
 		name    string
 		queue   string
-		state   *persistencespb.SessionState
 		wantErr bool
 	}{
-		{name: "same binding", queue: "S", state: single},
-		{name: "different queue", queue: "other", state: single, wantErr: true},
-		{name: "multi-session binding", queue: "S", state: &persistencespb.SessionState{}, wantErr: true},
-		{name: "cleared", wantErr: true},
+		{name: "same queue", queue: "S"},
+		{name: "different queue", queue: "other", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -11174,7 +11848,7 @@ func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
 			}
 			require.NoError(t, ms.BindExclusiveWorker("S"))
 
-			err := ms.setStickyTaskQueueAndBinding(tc.queue, durationpb.New(time.Second), tc.state)
+			err := ms.SetStickyTaskQueue(tc.queue, durationpb.New(time.Second))
 			if tc.wantErr {
 				var internal *serviceerror.Internal
 				require.ErrorAs(t, err, &internal)
@@ -11214,7 +11888,7 @@ func TestSetStickyTaskQueue(t *testing.T) {
 	t.Run("multi-session binding", func(t *testing.T) {
 		t.Parallel()
 		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-		require.NoError(t, ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{}))
+		ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{})
 		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
 		require.NoError(t, ms.SetStickyTaskQueue("X", durationpb.New(time.Second)))
 		require.Equal(t, "X", ms.SessionWorkerQueue())
@@ -11230,9 +11904,9 @@ func TestSetStickyTaskQueue(t *testing.T) {
 
 /*
 TestClearStickyTaskQueue tests that the clear reason decides only what happens to a multi-session binding:
-1. A workflow that is not bound is cleared for every reason, as on main, and reports false when nothing was sticky.
-2. A multi-session binding is kept for a task failure, a disabled cache or a state rebuild, and released otherwise.
-3. A single-session binding is never cleared.
+ 1. A workflow that is not bound is cleared for every reason, as on main, and reports false when nothing was sticky.
+ 2. A multi-session binding is kept for a task failure, a disabled cache or a state rebuild, and released otherwise.
+ 3. A single-session binding is only cleared by an unbind (bound worker lost).
 */
 func TestClearStickyTaskQueue(t *testing.T) {
 	t.Parallel()
@@ -11271,7 +11945,7 @@ func TestClearStickyTaskQueue(t *testing.T) {
 			require.Nil(t, unbound.executionInfo.GetStickyScheduleToStartTimeout())
 
 			multi := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-			require.NoError(t, multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 			require.Equal(t, !keepsMultiSession, multi.ClearStickyTaskQueue(reason))
 			if keepsMultiSession {
 				require.Equal(t, "X", multi.SessionWorkerQueue())
@@ -11285,9 +11959,9 @@ func TestClearStickyTaskQueue(t *testing.T) {
 				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
 			}
 			require.NoError(t, single.BindExclusiveWorker("S"))
-			require.False(t, single.ClearStickyTaskQueue(reason))
-			require.Equal(t, "S", single.SessionWorkerQueue())
-			require.True(t, single.HasExclusiveBinding())
+			released := reason == historyi.StickyClearForBoundWorkerLost
+			require.Equal(t, released, single.ClearStickyTaskQueue(reason))
+			require.Equal(t, !released, single.HasExclusiveBinding())
 		})
 	}
 }
@@ -11477,7 +12151,8 @@ func (s *mutableStateSuite) TestCloseTransactionStorageUsage_PassiveKeepsOwnCoun
 	mutableState.chasmTree = mockChasmTree
 	mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
 	mockChasmTree.EXPECT().ApplyMutation(gomock.Any()).Return(nil).AnyTimes()
 
 	// The source cluster's clock is 4 minutes ahead and its counter has moved on.
@@ -11508,7 +12183,8 @@ func (s *mutableStateSuite) TestStorageUsage_PassiveThenActive() {
 	mutableState.chasmTree = mockChasmTree
 	mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
-	mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
+	mockChasmTree.EXPECT().PrepareCloseTransaction(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockChasmTree.EXPECT().FinishCloseTransaction(gomock.Any(), gomock.Any()).Return(chasm.NodesMutation{}, nil).AnyTimes()
 	mockChasmTree.EXPECT().ApplyMutation(gomock.Any()).Return(nil).AnyTimes()
 
 	// Replicated from the old active cluster, whose clock is 4 minutes ahead.
@@ -11630,7 +12306,7 @@ func (s *mutableStateSuite) TestNonExclusiveBindingSurvivesWorkflowTaskFailures(
 			},
 		})
 	s.Require().NoError(err)
-	s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+	ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 	requireSessionOnX := func() {
 		s.Equal("X", ms.SessionWorkerQueue())
 		s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
@@ -11784,14 +12460,17 @@ func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Nothin
 }
 
 /*
-TestUpdateNonExclusiveWorkerBinding tests how a task start changes a non-exclusive binding:
+TestUpdateWorkerBinding tests how a task start or an unbind changes the workflow's binding:
  1. Set the session state and sticky queue the workflow had.
- 2. Apply the starting poller's session options and instance key, with one ready session activity pending.
+ 2. Apply the starting poller's session options and instance key (none for an unbind), with one ready session activity
+    pending.
  3. A bind or unbind sets the binding and the sticky queue (the worker's instance key, or none) and invalidates the
     activity's queued copy; a bind also sends it to the new worker, while an unbind leaves it waiting for the next
-    binding. A single-session poller or binding fails with Internal. Everything else changes nothing.
+    binding. An exclusive binding is unbound the same way, even after a completed workflow task, and counted with
+    session_admission_mode single. A single-session poller or a bind over an exclusive binding fails with Internal.
+    Everything else changes nothing.
 */
-func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
+func (s *mutableStateSuite) TestUpdateWorkerBinding() {
 	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
 		MultiSession: &sessionpb.MultiSessionOptions{},
 	}}
@@ -11827,6 +12506,8 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 		{name: "exclusive binding fails", options: multiSession, workerInstanceKey: "Y", sessionState: single,
 			stickyTaskQueue:  "S",
 			wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "exclusive binding is unbound", sessionState: single, stickyTaskQueue: "S", completedWorkflowTask: true,
+			wantUpdated: true, wantReschedule: true, wantUnbound: true},
 		{name: "single-session poller fails", wantErr: true, options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
 		}}, workerInstanceKey: "k"},
@@ -11845,7 +12526,7 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			defer metricsHandler.StopCapture(capture)
 			s.mutableState.metricsHandler = metricsHandler
 
-			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey)
+			updated, err := s.mutableState.UpdateWorkerBinding(tc.options, tc.workerInstanceKey)
 
 			if tc.wantErr {
 				var internal *serviceerror.Internal
@@ -11881,6 +12562,11 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			if tc.wantUnbound {
 				s.Require().Len(unbinds, 1)
 				s.Equal(int64(1), unbinds[0].Value)
+				mode := "multi"
+				if tc.sessionState.GetExclusiveWorker() {
+					mode = "single"
+				}
+				s.Equal(mode, unbinds[0].Tags["session_admission_mode"])
 			} else {
 				s.Empty(unbinds)
 			}
@@ -11945,7 +12631,8 @@ func (s *mutableStateSuite) TestSessionInfo() {
 TestApplySessionInfo tests replaying a history event's binding:
  1. The workflow starts with some binding, or none.
  2. Applying the event's binding replaces a multi-session binding; no binding unbinds a bound workflow and leaves an
-    unbound one, including its ordinary sticky queue, alone. Replacing an exclusive binding fails with Internal.
+    unbound one, including its ordinary sticky queue, alone. An exclusive binding is replaced the same way: history
+    already records that the workflow was unbound from its single-session worker.
  3. The sticky queue is the bound worker's queue, with no sticky timeout.
 */
 func (s *mutableStateSuite) TestApplySessionInfo() {
@@ -11958,7 +12645,6 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 		info             *sessionpb.SessionInfo
 		wantSessionState *persistencespb.SessionState
 		wantSticky       string
-		wantErr          bool
 	}{
 		{name: "no binding unbinds a bound workflow", sessionState: multi, stickyTaskQueue: "X"},
 		{name: "no binding leaves an unbound workflow alone", stickyTaskQueue: "W", wantSticky: "W"},
@@ -11968,21 +12654,18 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}, wantSessionState: single, wantSticky: "S"},
 		{name: "history moves a non-exclusive binding", sessionState: multi, stickyTaskQueue: "X",
 			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
-		{name: "history cannot replace an exclusive binding", sessionState: single, stickyTaskQueue: "S",
-			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "history moves an exclusive binding to another single-session worker", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S2"}, wantSessionState: single, wantSticky: "S2"},
+		{name: "history replaces an exclusive binding", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
+		{name: "no binding unbinds an exclusive binding", sessionState: single, stickyTaskQueue: "S"},
 	} {
 		s.Run(tc.name, func() {
 			s.SetupTest()
 			s.mutableState.executionInfo.SessionState = common.CloneProto(tc.sessionState)
 			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
 
-			err := s.mutableState.ApplySessionInfo(tc.info)
-			if tc.wantErr {
-				var internal *serviceerror.Internal
-				s.Require().ErrorAs(err, &internal)
-			} else {
-				s.Require().NoError(err)
-			}
+			s.Require().NoError(s.mutableState.ApplySessionInfo(tc.info))
 
 			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
 			s.Require().Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())

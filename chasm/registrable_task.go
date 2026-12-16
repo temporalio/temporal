@@ -187,6 +187,28 @@ func (rt *RegistrableTask) GoType() reflect.Type {
 	return rt.goType
 }
 
+// TaskDataType returns the proto message type that deserializeTask unmarshals the task's data into:
+// the task's Go type if it is a proto message, otherwise the type of the struct's proto field.
+// It returns false if the task carries no proto data.
+func (rt *RegistrableTask) TaskDataType() (reflect.Type, bool) {
+	if rt.goType.AssignableTo(protoMessageT) {
+		return rt.goType, true
+	}
+	taskGoType := rt.goType
+	if taskGoType.Kind() == reflect.Pointer {
+		taskGoType = taskGoType.Elem()
+	}
+	if taskGoType.Kind() != reflect.Struct {
+		return nil, false
+	}
+	for field := range taskGoType.Fields() {
+		if field.Type.AssignableTo(protoMessageT) {
+			return field.Type, true
+		}
+	}
+	return nil, false
+}
+
 // taskCountMetricEnabled reports whether the task type opted into the task count metrics.
 func (rt *RegistrableTask) taskCountMetricEnabled() bool {
 	return rt.taskCountMetricThreshold != nil

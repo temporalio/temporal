@@ -46,12 +46,11 @@ type priTaskMatcher struct {
 	fwdr                      *priForwarder
 	client                    matchingservice.MatchingServiceClient
 	validator                 taskValidator
-	rateLimitManager          *rateLimitManager
 	metricsHandler            metrics.Handler // namespace metric scope
 	logger                    log.Logger
 	markAlive                 func() // function to mark the physical task queue alive
-	isExclusiveWorkerAssigned func() bool
-	assignExclusiveWorker     func() error
+	exclusiveWorkerWorkflowID func() string
+	assignExclusiveWorker     func(workflowID string) error
 
 	// Single Session Acquisition knobs
 	singleSessionAcquisitionMutex      sync.Mutex
@@ -112,15 +111,22 @@ func newPriTaskMatcher(
 	validator taskValidator,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
-	rateLimitManager *rateLimitManager,
-	onRateLimited func(),
+	fcManager *fcManager,
+	onBlocked func(syncMatchOutcome),
 	markAlive func(),
-	isExclusiveWorkerAssigned func() bool,
-	assignExclusiveWorker func() error,
+	exclusiveWorkerWorkflowID func() string,
+	assignExclusiveWorker func(workflowID string) error,
 ) *priTaskMatcher {
 	tm := &priTaskMatcher{
-		config:                    config,
-		data:                      newMatcherData(config, logger, clock.NewRealTimeSource(), fwdr != nil, rateLimitManager, onRateLimited),
+		config: config,
+		data: newMatcherData(
+			config,
+			logger,
+			clock.NewRealTimeSource(),
+			fwdr != nil,
+			fcManager,
+			onBlocked,
+		),
 		tqCtx:                     tqCtx,
 		logger:                    logger,
 		metricsHandler:            metricsHandler,
@@ -128,9 +134,8 @@ func newPriTaskMatcher(
 		fwdr:                      fwdr,
 		client:                    client,
 		validator:                 validator,
-		rateLimitManager:          rateLimitManager,
 		markAlive:                 markAlive,
-		isExclusiveWorkerAssigned: isExclusiveWorkerAssigned,
+		exclusiveWorkerWorkflowID: exclusiveWorkerWorkflowID,
 		assignExclusiveWorker:     assignExclusiveWorker,
 		priorityBacklogForwarders: goro.NewKeyedSet[remotePriorityBacklog](tqCtx),
 	}
@@ -246,6 +251,12 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 		defer cancel()
 	}
 
+	// Flow control Check was done on this partition when the task matched the forwarder. The
+	// parent does Reserve and Commit (if it dispatches the task), and returns hints so we can
+	// update our cache. If forwarding fails, we return our check tokens.
+	// TODO(fc): for query and nexus tasks, ForwardQueryTask/ForwardNexusTask should return hints
+	// from the trailer (and DispatchQueryTask/DispatchNexusTask on the parent should send them),
+	// and we should apply them here, as for workflow/activity tasks.
 	if task.isQuery() {
 		res, err := tm.fwdr.ForwardQueryTask(ctx, task)
 		task.finishForward(res, err)
@@ -259,7 +270,9 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 	}
 
 	// normal wf/activity task
-	err := tm.fwdr.ForwardTask(ctx, task)
+	hints, err := tm.fwdr.ForwardTask(ctx, task)
+	// apply hints before rollback, so we don't return a check token on top of fresh state
+	task.fcTx.ApplyHints(hints)
 	task.finishForward(nil, err)
 
 	return false, err
@@ -389,12 +402,10 @@ func unbindDropsTask(err error) bool {
 	return err == nil || common.IsNotFoundError(err) || namespaceGone
 }
 
-// unbindStopsDrain reports whether History will not release the task's workflow here: it is bound to a single-session
-// worker, whose queue is never drained, or this cluster is standby for it.
+// unbindStopsDrain reports whether History will not release the task's workflow here: this cluster is standby for it.
 func unbindStopsDrain(err error) bool {
-	_, singleSessionBinding := errors.AsType[*serviceerror.FailedPrecondition](err)
 	_, notActive := errors.AsType[*serviceerror.NamespaceNotActive](err)
-	return singleSessionBinding || notActive
+	return notActive
 }
 
 func (tm *priTaskMatcher) forwardPolls(
@@ -499,20 +510,22 @@ func (tm *priTaskMatcher) forwardPolls(
 //   - ratelimit is exceeded (does not apply to query task)
 //   - context deadline is exceeded
 //   - task is matched and consumer returns error in response channel
-
-func (tm *priTaskMatcher) Offer(ctx context.Context, task *internalTask) (syncMatchOutcome, error) {
-	finish := func() (syncMatchOutcome, error) {
+//
+// The returned bool reports whether the task was forwarded to another partition, regardless of
+// whether it matched there.
+func (tm *priTaskMatcher) Offer(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error) {
+	finish := func() (syncMatchOutcome, bool, error) {
 		res, ok := task.getResponse()
 		if !softassert.That(tm.logger, ok, "expected a sync match task") {
-			return syncMatchUnspecified, nil
+			return syncMatchUnspecified, false, nil
 		}
 		if res.forwarded {
 			if res.forwardErr == nil {
 				// task was remotely sync matched on the parent partition
 				tm.emitDispatchLatency(task, true)
-				return syncMatchSuccess, nil
+				return syncMatchSuccess, true, nil
 			}
-			return syncMatchNoPoller, nil // forward error, give up here
+			return syncMatchNoPoller, true, nil // forward error, give up here
 		}
 		// TODO(pri): can we just always do this on the parent and simplify this to:
 		// if res.startErr == nil { tm.emitDispatchLatency(task, task.isForwarded) }
@@ -520,9 +533,13 @@ func (tm *priTaskMatcher) Offer(ctx context.Context, task *internalTask) (syncMa
 		if res.startErr == nil && !task.isForwarded() {
 			tm.emitDispatchLatency(task, false)
 		}
+		// A dropped task is reported as a successful match so that it isn't spooled, and the
+		// caller records it as added (or, if it's a forwarded backlog task, the child partition
+		// completes it without a drop), so record the drop here.
+		recordDroppedTask(tm.metricsHandler, res.dropReason)
 		// TODO: when startErr is non-nil (e.g. busy workflow), the task was not actually
 		// dispatched. This should return a failure outcome instead of syncMatchSuccess.
-		return syncMatchSuccess, res.startErr
+		return syncMatchSuccess, false, res.startErr
 	}
 
 	// Fast path if we have a waiting poller (or forwarder).
@@ -533,23 +550,23 @@ func (tm *priTaskMatcher) Offer(ctx context.Context, task *internalTask) (syncMa
 	case syncMatchSuccess:
 		return finish()
 	case syncMatchBacklogPresent:
-		return outcome, nil
+		return outcome, false, nil
 	default:
 		// We only block if we are the root and the task is forwarded from a backlog.
 		// Otherwise, stop here.
 		if tm.isForwardingAllowed() ||
 			task.source != enumsspb.TASK_SOURCE_DB_BACKLOG ||
 			!task.isForwarded() {
-			return outcome, nil
+			return outcome, false, nil
 		}
 	}
 
 	res := tm.data.EnqueueTaskAndWait([]context.Context{ctx, tm.tqCtx}, task)
 	if res.ctxErr != nil {
-		return syncMatchNoPoller, res.ctxErr
+		return syncMatchNoPoller, false, res.ctxErr
 	}
 	if !softassert.That(tm.logger, res.poller != nil, "expeced poller from match") {
-		return syncMatchNoPoller, nil
+		return syncMatchNoPoller, false, nil
 	}
 
 	return finish()
@@ -690,13 +707,12 @@ func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMe
 	if err != nil {
 		return nil, err
 	}
-	if err := tm.assignExclusiveWorker(); err != nil {
-		// The workflow is acquired, but persisting this queue's exclusive assignment failed. Returning the error would
-		// drop a task History already started for this worker, so the task is returned and the failure is logged:
-		// until the next metadata write succeeds, the assignment exists only in memory, and losing this partition
-		// before then would let the stable identity acquire a second workflow.
-		tm.logger.Warn("Failed to persist the exclusive worker assignment; it is held in memory until the next metadata write",
+	if err := tm.assignExclusiveWorker(task.workflowExecution().GetWorkflowId()); err != nil {
+		// The worker is only handed a workflow persisted as its assignment. History started this task, so it times out
+		// and its retry, added to this queue, assigns the worker to the workflow unless the worker acquired another.
+		tm.logger.Warn("Failed to persist the exclusive worker assignment; dropping the acquired workflow task",
 			tag.Error(err))
+		return nil, err
 	}
 	return task, nil
 }
@@ -712,7 +728,7 @@ func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noW
 	defer tm.singleSessionAcquisitionMutex.Unlock()
 
 	for {
-		if tm.isExclusiveWorkerAssigned() {
+		if tm.exclusiveWorkerWorkflowID() != "" {
 			// An exclusive worker has already acquired the workflow that is on this sticky task queue.
 			// No new acquisitions are allowed and this poller should only poll the sticky task queue.
 			return false, nil
@@ -871,19 +887,24 @@ func (tm *priTaskMatcher) poll(
 
 	if !pollWasForwarded {
 		// Only record these metrics on the parent for forwarded polls
-		if !task.isQuery() {
-			if task.isSyncMatchTask() {
-				metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-			}
-			metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-		} else {
-			metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-			metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-		}
+		// The task may still fail to start or be dropped, so poll_success is recorded by
+		// internalTask.finish once the dispatch succeeds.
+		task.pollSuccessMatcher = tm
 		tm.emitForwardedSourceStats(task.isForwarded(), pollMetadata.forwardedFrom)
 	}
 
 	return task, nil
+}
+
+// recordPollSuccess is called by internalTask.finish when a task this matcher handed to a poller
+// was dispatched successfully.
+func (tm *priTaskMatcher) recordPollSuccess(task *internalTask) {
+	// A task never sat in a backlog if it came straight from history. Backlog tasks
+	// forwarded from a child are sync-match tasks here but keep their DB_BACKLOG source.
+	if task.isSyncMatchTask() && task.source == enumsspb.TASK_SOURCE_HISTORY {
+		metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
+	}
+	metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
 }
 
 func (tm *priTaskMatcher) HasWaitingPoller() bool {

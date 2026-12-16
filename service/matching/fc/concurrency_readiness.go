@@ -7,6 +7,8 @@ import (
 
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -16,25 +18,34 @@ import (
 	"go.temporal.io/server/common/util"
 )
 
+const concurrencyBlockedRetention = time.Minute
+
 var ErrConcurrencyBlocked = serviceerror.NewFailedPrecondition("blocked by concurrency limit")
 
 type concurrencyState struct {
-	rs     *readinessShard
-	mapKey string
-	// Namespace IDs are UUIDs; keep their boundary so RPCs can share the map key storage.
-	namespaceLen uint16
+	limiterStateBase
 
 	generation int64
+	lastUsed   int32
 	tokens     int32
 	// tokensSeq is incremented whenever tokens is overwritten from a server hint. When we take
 	// a token in check, we record the sequence number, so that in cancelCheck, we can avoid
 	// returning a token if tokens has been superseded since check.
 	tokensSeq int64
 	// invariant: {len(waiters) > 0} == {Wait goroutine is running} == {goroCancel != nil}
-	// (for now, until we add eviction)
+	// (for now, until we add suspension)
 	goroCancel         context.CancelFunc
 	waiterWakePriority wakePriority // wake priority in use by current call
-
+	// The slots hint is the latest limiter state reported by the concurrency service, either
+	// directly or passed on by another partition. Unlike tokens, it doesn't include Wait
+	// responses, which are wake signals for this node only, or tokens taken locally since. This
+	// is what we pass on to other partitions.
+	// TODO(fc): generation is not enough to really exclude stale hints, it only updates when
+	// slots goes to zero. we could use a server-side "hintSeq" that has more granularity than
+	// generation.
+	slotsHintGeneration int64
+	slotsHint           int32
+	hasSlotsHint        bool
 }
 
 func (r *Readiness) getConcurrencyLimiter(nsID namespace.ID, key string) *concurrencyState {
@@ -47,17 +58,19 @@ func (rs *readinessShard) getConcurrencyLimiter(nsID namespace.ID, key string) *
 
 	mapkey := nsID.String() + key
 	if cs, ok := rs.concurrencyLimiters[mapkey]; ok {
+		rs.pinLocked(cs)
+		cs.lastUsed = rs.r.elapsedSeconds(rs.r.timeSource.Now())
 		return cs
 	}
 	cs := &concurrencyState{
-		rs:           rs,
-		mapKey:       mapkey,
-		namespaceLen: uint16(len(nsID)),
+		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID)), limiterType: uint16(enumsspb.LIMITER_TYPE_CONCURRENCY)},
 		// optimistically assume unknown limiter has one slot, so we call Reserve first.
 		// we'll get the real number of slots as a hint.
-		tokens: 1,
+		tokens:   1,
+		lastUsed: rs.r.elapsedSeconds(rs.r.timeSource.Now()),
 	}
 	rs.concurrencyLimiters[mapkey] = cs
+	rs.created++
 	return cs
 }
 
@@ -94,24 +107,28 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 func (cs *concurrencyState) reserve(
 	ctx context.Context,
 	slotID string,
+	owner *taskqueuespb.SlotOwner,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 ) error {
 	// TODO(fc): consider doing this from history to make invalid tasks cheaper to invalidate
-	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+	req := &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
 		ReserveSlots:        []string{slotID},
 		ConfigUpdate:        configUpdate,
 		ConfigUpdateVersion: configUpdateVersion,
-	})
+	}
+	if owner != nil {
+		req.ReserveSlotOwners = []*taskqueuespb.SlotOwner{owner}
+	}
+	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, req)
 	if err != nil {
 		return err
 	}
 	if len(res.GetReserveSuccess()) != 1 {
 		return serviceerror.NewInternal("invalid concurrency batch response")
 	}
-	cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
 	if !res.ReserveSuccess[0] {
 		return serviceerrors.NewFlowControlBlocked()
 	}
@@ -130,7 +147,6 @@ func (cs *concurrencyState) commit(ctx context.Context, slotID string) error {
 	if len(res.GetCommitSuccess()) != 1 {
 		return serviceerror.NewInternal("invalid concurrency batch response")
 	}
-	cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
 	if !res.CommitSuccess[0] {
 		return errCommitFailure
 	}
@@ -140,23 +156,42 @@ func (cs *concurrencyState) commit(ctx context.Context, slotID string) error {
 func (cs *concurrencyState) cancelReserve(ctx context.Context, slotID string) {
 	// The poll context may already be canceled when rollback runs.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cs.rs.r.config.cancelReservationTimeout())
+	cs.rs.lock.Lock()
+	cs.pins++
+	cs.rs.lock.Unlock()
 	go func() {
+		defer cs.unpin()
 		defer cancel()
-		// best-effort
-		res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+		// best-effort, and the BatchingClient reports limiter state from the response
+		_, _ = cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 			NamespaceId:            cs.namespaceID().String(),
 			Key:                    cs.limiterKey(),
 			CancelReservationSlots: []string{slotID},
 		})
-		if err == nil && res != nil {
-			cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
-		}
 	}()
 }
 
+// reportConcurrencySlotsHint is the BatchingClient's HintHandler. Callers of Batch hold pins on
+// the limiter, so we don't need to create it if it's missing.
+func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int64, slots int32) {
+	rs := r.getShard(namespace.ID(namespaceID))
+	rs.lock.Lock()
+	cs := rs.concurrencyLimiters[namespaceID+key]
+	rs.lock.Unlock()
+	if cs != nil {
+		cs.reportSlotsHint(gen, slots, notifyAsync)
+	}
+}
+
+// reportSlotsHint updates cached state from available slots reported by the concurrency
+// service, either directly or passed on by another partition.
 func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyMode) {
 	_ = cs.rs.update(cs, mode, func() error {
-		cs.updateTokensLocked(gen, slots)
+		if cs.updateTokensLocked(gen, slots) {
+			cs.slotsHintGeneration = gen
+			cs.slotsHint = slots
+			cs.hasSlotsHint = true
+		}
 		return nil
 	})
 }
@@ -171,10 +206,6 @@ func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, mode
 }
 
 // updateTokensLocked returns false if gen is older than our current state.
-//
-// TODO(fc): generation is not enough to really exclude stale hints, it only updates when
-// slots goes to zero. we could use a server-side "hintSeq" that has more granularity than
-// generation.
 func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
 	if gen < cs.generation || tokens < 0 {
 		return false
@@ -183,6 +214,22 @@ func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
 	cs.tokens = tokens
 	cs.tokensSeq++
 	return true
+}
+
+// getSlotsHint returns the slots hint to pass on to other partitions, or nil if we don't have
+// one.
+func (cs *concurrencyState) getSlotsHint() *taskqueuespb.LimiterHint {
+	cs.rs.lock.Lock()
+	defer cs.rs.lock.Unlock()
+	if !cs.hasSlotsHint {
+		return nil
+	}
+	return &taskqueuespb.LimiterHint{
+		LimiterType:        enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:                cs.limiterKey(),
+		Generation:         cs.slotsHintGeneration,
+		AvailableSlotsHint: cs.slotsHint,
+	}
 }
 
 func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
@@ -216,6 +263,7 @@ func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
 	ctx, cs.goroCancel = context.WithCancel(ctx)
 	cs.waiterWakePriority = rsu.waiters[0].pri // set here so we have a not-stale value before callWait runs
 	// Wait result will be reported back through reportWaitResponse
+	cs.pins++
 	go cs.callWait(ctx)
 }
 
@@ -239,6 +287,8 @@ func (cs *concurrencyState) makeWaitRequest() *fcpb.ConcurrencyServiceWaitReques
 }
 
 func (cs *concurrencyState) callWait(ctx context.Context) {
+	defer cs.unpin()
+
 	policy := backoff.NewExponentialRetryPolicy(time.Second).
 		WithExpirationInterval(backoff.NoInterval).
 		WithMaximumInterval(time.Minute)
@@ -272,10 +322,12 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 	}
 }
 
-func (cs *concurrencyState) namespaceID() namespace.ID {
-	return namespace.ID(cs.mapKey[:cs.namespaceLen])
+func (cs *concurrencyState) droppableLocked(params gcParameters) bool {
+	// Subtract in int32 so recent ages remain valid across the seconds counter wrapping.
+	age := cs.rs.r.elapsedSeconds(params.now) - cs.lastUsed
+	return cs.tokens > 0 || time.Duration(age)*time.Second >= params.concurrencyRetention
 }
 
-func (cs *concurrencyState) limiterKey() string {
-	return cs.mapKey[cs.namespaceLen:]
+func (cs *concurrencyState) unpin() {
+	cs.rs.unpin(cs)
 }

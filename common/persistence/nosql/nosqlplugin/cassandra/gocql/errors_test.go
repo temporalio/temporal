@@ -68,6 +68,24 @@ func TestConvertError(t *testing.T) {
 				require.ErrorAs(t, err, &te)
 			},
 		},
+		"context.Canceled": {
+			input: context.Canceled,
+			checkFunc: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, context.Canceled)
+				var unavail *serviceerror.Unavailable
+				require.NotErrorAs(t, err, &unavail)
+				require.Equal(t, "operation "+op+" encountered context canceled", err.Error())
+			},
+		},
+		"wrapped context.Canceled": {
+			input: fmt.Errorf("outer: %w", context.Canceled),
+			checkFunc: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, context.Canceled)
+				var unavail *serviceerror.Unavailable
+				require.NotErrorAs(t, err, &unavail)
+				require.Contains(t, err.Error(), op)
+			},
+		},
 		"gocql.ErrNotFound": {
 			input: gocql.ErrNotFound,
 			checkFunc: func(t *testing.T, err error) {

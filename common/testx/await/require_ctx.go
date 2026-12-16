@@ -2,7 +2,6 @@ package await
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -13,7 +12,7 @@ const requireMisuseHint = "use the *await.T passed to the callback, not s.T() or
 
 // softDeadlockTimeoutEnvVar overrides the default soft-deadlock timeout.
 // Parsed as a Go duration, e.g. "10s".
-const softDeadlockTimeoutEnvVar = "TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT"
+const softDeadlockTimeoutEnvVar = "AWAIT_SOFT_DEADLOCK_TIMEOUT"
 
 // defaultSoftDeadlockTimeout caps how long a single attempt can run before its
 // context is cancelled (soft deadlock). Capped further by the overall await
@@ -26,7 +25,7 @@ func softDeadlockTimeout() time.Duration {
 
 // hardDeadlockTimeoutEnvVar overrides the default hard-deadlock timeout.
 // Parsed as a Go duration, e.g. "100ms".
-const hardDeadlockTimeoutEnvVar = "TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT"
+const hardDeadlockTimeoutEnvVar = "AWAIT_HARD_DEADLOCK_TIMEOUT"
 
 // defaultHardDeadlockTimeout is how long runAttempt waits AFTER cancelling the
 // attempt context (soft deadlock) for the condition goroutine to honor the
@@ -43,20 +42,18 @@ func hardDeadlockTimeout() time.Duration {
 const postAwaitTimeoutReserve = 10 * time.Second
 
 // Require polls condition until it returns without assertion failures, or
-// until ctx is canceled or timeout expires (whichever is earliest).
+// until ctx is canceled or the timeout expires (whichever is earliest). Pass
+// [Timeout] to set the timeout; the default is 10s.
 //
 // Pass the *await.T to require.*/assert.* — failures cause a retry, not a
 // test failure. Use t.Context() inside the callback to honor the timeout.
-func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration) {
+//
+// Polling backs off from 100ms to 2s. Pass [PollBackoff] to change where it starts, or
+// [PollFixed] for a constant interval. Pass [Messagef] to add a formatted message
+// to the timeout failure.
+func Require(ctx context.Context, tb testing.TB, condition func(*T), opts ...Option) {
 	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, pollInterval, ""), "Require", requireMisuseHint, true)
-}
-
-// Requiref is like [Require] but adds a formatted message to the timeout
-// failure.
-func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
-	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, pollInterval, fmt.Sprintf(msg, args...)), "Requiref", requireMisuseHint, true)
+	run(ctx, tb, condition, newConfig().with(opts), "Require", requireMisuseHint, true)
 }
 
 //revive:disable-next-line:cognitive-complexity
@@ -70,6 +67,7 @@ func run(
 	cancellable bool,
 ) {
 	tb.Helper()
+	checkEnv(tb)
 
 	// Skip if the test already failed — no point polling.
 	if tb.Failed() {
@@ -173,7 +171,7 @@ func run(
 		}
 
 		// Wait for pollInterval, or context is canceled or deadline is reached.
-		sleep(awaitCtx, deadline, cfg.pollInterval)
+		sleep(awaitCtx, deadline, cfg.pollAfter(report.attempts))
 	}
 }
 

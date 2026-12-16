@@ -615,6 +615,7 @@ const (
 	TaskTypeTimerActiveTaskDeleteHistoryEvent             = "TimerActiveTaskDeleteHistoryEvent"
 	TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout = "TimerActiveTaskSpeculativeWorkflowTaskTimeout"
 	TaskTypeTimerActiveTaskChasmPureTask                  = "TimerActiveTaskChasmPureTask"
+	TaskTypeTimerActiveTaskChasmMemoryTimer               = "TimerActiveTaskChasmMemoryTimer"
 	TaskTypeTimerActiveTaskTimeSkippingTimer              = "TimerActiveTaskTimeSkippingTimer"
 	TaskTypeTimerStandbyTaskActivityTimeout               = "TimerStandbyTaskActivityTimeout"
 	TaskTypeTimerStandbyTaskWorkflowTaskTimeout           = "TimerStandbyTaskWorkflowTaskTimeout"
@@ -675,6 +676,7 @@ const (
 	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
 	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
 	DroppedTaskReasonInvalid                    = "invalid"
+	DroppedTaskReasonFlowControlCommitFailed    = "fc_commit"
 )
 
 var (
@@ -948,6 +950,10 @@ var (
 	TaskTerminalFailures = NewCounterDef(
 		"task_terminal_failures",
 		WithDescription("The number of times a history task failed with a terminal failure, causing it to be sent to the DLQ."),
+	)
+	TaskDLQErrorRuleMatches = NewCounterDef(
+		"task_dlq_error_rule_matches",
+		WithDescription("The number of history task processing errors that matched a rule in history.TaskDLQErrorRules and caused the task to be marked as terminally failed."),
 	)
 	TaskDLQFailures = NewCounterDef(
 		"task_dlq_failures",
@@ -1409,6 +1415,22 @@ var (
 		"workflow_heartbeat_notification_estimated_first_buffered_input",
 		WithDescription("The first buffered event to initiate a workflow-heartbeat notification."),
 	)
+	WorkflowHeartbeatNotificationResults = NewCounterDef(
+		"workflow_heartbeat_notification_results",
+		WithDescription("Results of workflow heartbeat notification attempts, including failures before dispatch, dispatch failures and timeouts, and worker responses."),
+	)
+	WorkflowHeartbeatNotificationDispatchLatency = NewTimerDef(
+		"workflow_heartbeat_notification_dispatch_latency",
+		WithDescription("Latency of the Matching dispatch call for a workflow heartbeat notification, including errors and timeouts."),
+	)
+	WorkflowHeartbeatNotificationDispatchInflight = NewCounterDef(
+		"workflow_heartbeat_notification_dispatch_inflight",
+		WithDescription("Starts and completions of Workflow Heartbeat Notification dispatch goroutines, distinguished by stage."),
+	)
+	WorkflowTaskHeartbeat = NewCounterDef(
+		"workflow_task_heartbeat",
+		WithDescription("Completed Workflow Task heartbeats, tagged by whether the worker reports a Workflow Heartbeat Notification trigger."),
+	)
 
 	// Matching
 	MatchingClientForwardedCounter            = NewCounterDef("forwarded")
@@ -1457,7 +1479,7 @@ var (
 	TaskQueueStoppedCounter                           = NewCounterDef("task_queue_stopped")
 	TasksAddedCounter                                 = NewCounterDef(
 		"tasks_added",
-		WithDescription("Number of tasks arriving at a physical task queue, broken down by add result, forwarding, and versioning behavior"),
+		WithDescription("Number of tasks added at their origin partition, broken down by add result, forwarding, and versioning behavior"),
 	)
 	TaskWriteThrottlePerTaskQueueCounter = NewCounterDef("task_write_throttle_count")
 	TaskWriteLatencyPerTaskQueue         = NewTimerDef("task_write_latency")
@@ -1590,6 +1612,9 @@ var (
 				"user data replication, which prevents task dispatch to workers on this version."),
 	)
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
+
+	// Flow control
+	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
 
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")
@@ -1929,7 +1954,11 @@ var (
 	)
 	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
 		"workflow_unbound_from_session_worker",
-		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+		WithDescription("Workflows released from their session worker, by the session admission mode of the worker: a dead multi-session worker, or a single-session worker that Matching reports unavailable. Their pending work waits for the next bind."),
+	)
+	SessionQueryFallbackCounter = NewCounterDef(
+		"session_query_fallback",
+		WithDescription("Queries on a workflow bound to a dead multi-session worker, answered from the normal task queue; the workflow stays bound until the drain or a task moves it."),
 	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",

@@ -53,6 +53,16 @@ type (
 		ExporterConfig telemetry.ExportConfig `yaml:"otel"`
 		// Visibility related config
 		Visibility Visibility `yaml:"visibility"`
+		// Failpoints related config
+		Failpoints Failpoints `yaml:"failpoints"`
+	}
+
+	// Failpoints let tests and tools change the behavior of server code at named points.
+	Failpoints struct {
+		// Enabled makes the server create a failpoint registry at startup and log a warning.
+		// It is false by default. A registry passed with temporal.WithFailpointRegistry is used
+		// regardless of it.
+		Enabled bool `yaml:"enabled"`
 	}
 
 	// Service contains the service specific config items
@@ -670,6 +680,8 @@ type (
 	JWTKeyProvider struct {
 		KeySourceURIs   []string      `yaml:"keySourceURIs"`
 		RefreshInterval time.Duration `yaml:"refreshInterval"`
+		// FetchTimeout bounds each request for a key set. Defaults to 30s when not set.
+		FetchTimeout time.Duration `yaml:"fetchTimeout"`
 	}
 	// @@@SNIPEND
 )

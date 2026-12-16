@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 )
@@ -232,7 +231,7 @@ func (s *AcquireShardSuite) TestBlockedUpdateShard_AcquiresAfterRelease() {
 	// Check the logs written so far, ensuring we cannot yet acquire the shard
 	// while UpdateShard has not returned.
 	for range len(logs) {
-		record := <-logs
+		record := s.Rcv(logs)
 		s.NotContains(strings.ToLower(record.msg), "acquired shard",
 			"shard was acquired while UpdateShard was blocked")
 	}
@@ -241,7 +240,7 @@ func (s *AcquireShardSuite) TestBlockedUpdateShard_AcquiresAfterRelease() {
 
 	// Now verify that the shard is successfully acquired.
 	for {
-		record := await.Rcv(s.T(), logs)
+		record := s.Rcv(logs)
 		if strings.Contains(strings.ToLower(record.msg), "acquired shard") {
 			return
 		}

@@ -237,10 +237,11 @@ type WorkerDeploymentLimitType string
 const (
 	workerDeploymentLimitTypeTagName = "limit_type"
 
-	WorkerDeploymentLimitTaskQueuesPerVersion    WorkerDeploymentLimitType = "task_queues"
-	WorkerDeploymentLimitVersionsPerDeployment   WorkerDeploymentLimitType = "versions"
-	WorkerDeploymentLimitVersionsPerTaskQueue    WorkerDeploymentLimitType = "versions_per_task_queue"
-	WorkerDeploymentLimitDeploymentsPerNamespace WorkerDeploymentLimitType = "deployments"
+	WorkerDeploymentLimitTaskQueuesPerVersion      WorkerDeploymentLimitType = "task_queues"
+	WorkerDeploymentLimitVersionsPerDeployment     WorkerDeploymentLimitType = "versions"
+	WorkerDeploymentLimitVersionsPerTaskQueue      WorkerDeploymentLimitType = "versions_per_task_queue"
+	WorkerDeploymentLimitDeploymentsPerNamespace   WorkerDeploymentLimitType = "deployments"
+	WorkerDeploymentLimitWorkerControllerInstances WorkerDeploymentLimitType = "worker_controller_instances"
 )
 
 func WorkerDeploymentLimitTypeTag(limitType WorkerDeploymentLimitType) Tag {
@@ -291,6 +292,16 @@ func EventTypeTag(value string) Tag {
 		value = unknownValue
 	}
 	return Tag{Key: eventType, Value: value}
+}
+
+// WorkflowHeartbeatNotificationBuildErrorTag marks a failed notification construction.
+func WorkflowHeartbeatNotificationBuildErrorTag() Tag {
+	return Tag{Key: "result", Value: "whn_build_error"}
+}
+
+// WorkflowHeartbeatNotificationNotSupportedTag marks a worker without a control queue.
+func WorkflowHeartbeatNotificationNotSupportedTag() Tag {
+	return Tag{Key: "result", Value: "whn_not_supported"}
 }
 
 // Returns a new service role tag.
@@ -375,12 +386,11 @@ func PollResultTag(result string) Tag {
 	return Tag{Key: pollResultTagName, Value: result}
 }
 
+// Values of task_add_result on tasks_added. Rejected adds are counted as errors on the
+// AddWorkflowTask and AddActivityTask RPCs (service_requests, service_error_with_type).
 const (
-	TaskAddResultSyncMatch        = "sync_match"
-	TaskAddResultSyncMatchUnavail = "sync_match_unavailable"
-	TaskAddResultBacklog          = "backlog"
-	TaskAddResultThrottled        = "throttled"
-	TaskAddResultFailure          = "failure"
+	TaskAddResultSyncMatch = "sync_match"
+	TaskAddResultBacklog   = "backlog"
 )
 
 func TaskAddResultTag(result string) Tag {

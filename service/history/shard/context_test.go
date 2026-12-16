@@ -743,6 +743,7 @@ func (s *contextSuite) TestUpdateGetRemoteReaderInfo_8_4() {
 			ShardCount:             4,
 		},
 	}).AnyTimes()
+	clusterMetadata.EXPECT().ClusterNameForClusterID(cluster.TestAlternativeClusterInitialFailoverVersion).Return(cluster.TestAlternativeClusterName, true).AnyTimes()
 	s.mockShard.clusterMetadata = clusterMetadata
 
 	ackTaskID := rand.Int63()
@@ -784,6 +785,7 @@ func (s *contextSuite) TestUpdateGetRemoteReaderInfo_4_8() {
 			ShardCount:             8,
 		},
 	}).AnyTimes()
+	clusterMetadata.EXPECT().ClusterNameForClusterID(cluster.TestAlternativeClusterInitialFailoverVersion).Return(cluster.TestAlternativeClusterName, true).AnyTimes()
 	s.mockShard.clusterMetadata = clusterMetadata
 
 	ack1TaskID := rand.Int63()
