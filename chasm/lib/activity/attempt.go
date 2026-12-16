@@ -389,7 +389,12 @@ func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
 // ResumeScheduledDispatch recreates a dispatch that may have been discarded during parent pause.
 func (a *Activity) ResumeScheduledDispatch(ctx chasm.MutableContext) {
 	if TransitionStarted.Possible(a) {
-		a.reissueDispatch(ctx, a.LastAttempt.Get(ctx))
+		attempt := a.LastAttempt.Get(ctx)
+		if dispatchTime := attempt.GetDispatchTime(); dispatchTime != nil && dispatchTime.AsTime().After(ctx.Now(a)) {
+			ctx.AddTask(a, chasm.TaskAttributes{ScheduledTime: dispatchTime.AsTime()}, a.newActivityDispatchTask(ctx))
+			return
+		}
+		a.reissueDispatch(ctx, attempt)
 	}
 }
 

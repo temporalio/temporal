@@ -11,10 +11,12 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -459,6 +461,33 @@ func TestHandoffRetryPolicySelection(t *testing.T) {
 			}, ctx.Tasks)
 		})
 	}
+}
+
+func TestWorkflowResumePreservesActivityResetDispatchTime(t *testing.T) {
+	t.Parallel()
+	a, ctx := newHandoffRetryTestActivity(t)
+	now := defaultTime.Add(time.Second)
+	ctx.HandleNow = func(chasm.Component) time.Time { return now }
+	a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+	a.ScheduleTime = timestamppb.New(defaultTime)
+	// Workflow pause invalidates the queued Activity dispatch.
+	require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+	// Model an Activity reset whose jitter selected a dispatch 30 seconds from now.
+	resetDispatch := now.Add(30 * time.Second)
+	require.NoError(t, TransitionReset.Apply(a, ctx, resetEvent{req: &workflowservice.ResetActivityExecutionRequest{}, resetTime: resetDispatch, metricsHandler: metrics.NoopMetricsHandler}))
+	require.Equal(t, resetDispatch, a.LastAttempt.Get(ctx).GetDispatchTime().AsTime())
+	now = now.Add(5 * time.Second)
+	ctx.Tasks = nil
+	// Workflow unpause must reissue the Activity dispatch at the reset's saved time.
+	a.ResumeScheduledDispatch(ctx)
+	var dispatches []chasm.MockTask
+	for _, task := range ctx.Tasks {
+		if _, ok := task.Payload.(*activitypb.ActivityDispatchTask); ok {
+			dispatches = append(dispatches, task)
+		}
+	}
+	require.Len(t, dispatches, 1)
+	require.Equal(t, resetDispatch, dispatches[0].Attributes.ScheduledTime, "Workflow unpause must preserve the Activity reset's jittered dispatch time")
 }
 
 func TestWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
