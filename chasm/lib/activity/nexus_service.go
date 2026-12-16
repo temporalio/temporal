@@ -32,11 +32,13 @@ import (
 // StartActivityExecution completes with the activity's outcome: on success, its result is the activity's first result
 // payload, delivered as-is, so its output is typed as an opaque payload.
 var InternalNexusService = struct {
-	ServiceName            string
-	StartActivityExecution nexus.OperationReference[*activitypb.StartActivityRequest, *commonpb.Payload]
+	ServiceName                string
+	StartActivityExecution     nexus.OperationReference[*activitypb.StartActivityRequest, *commonpb.Payload]
+	TerminateActivityExecution nexus.OperationReference[*activitypb.TerminateActivityRequest, *activitypb.TerminateActivityResponse]
 }{
-	ServiceName:            activitypb.ActivityService_ServiceDesc.ServiceName,
-	StartActivityExecution: nexus.NewOperationReference[*activitypb.StartActivityRequest, *commonpb.Payload]("StartActivityExecution"),
+	ServiceName:                activitypb.ActivityService_ServiceDesc.ServiceName,
+	StartActivityExecution:     nexus.NewOperationReference[*activitypb.StartActivityRequest, *commonpb.Payload]("StartActivityExecution"),
+	TerminateActivityExecution: nexus.NewOperationReference[*activitypb.TerminateActivityRequest, *activitypb.TerminateActivityResponse]("TerminateActivityExecution"),
 }
 
 var ErrInternalNexusOperationsDisabled = serviceerror.NewUnimplemented("internal ActivityService Nexus operations are disabled")
@@ -318,6 +320,54 @@ func (o *startActivityExecutionOperation) Start(
 	return &nexus.HandlerStartOperationResultAsync{OperationToken: token}, nil
 }
 
+// terminateActivityExecutionOperation synchronously terminates a standalone activity run. It runs on the history
+// shard that owns the activity. Its success means the termination was accepted; the caller learns that the activity
+// closed from the operation that started it.
+type terminateActivityExecutionOperation struct {
+	nexus.UnimplementedOperation[*activitypb.TerminateActivityRequest, *activitypb.TerminateActivityResponse]
+
+	handler *handler
+}
+
+func (o *terminateActivityExecutionOperation) Name() string {
+	return InternalNexusService.TerminateActivityExecution.Name()
+}
+
+func (o *terminateActivityExecutionOperation) Start(
+	ctx context.Context,
+	req *activitypb.TerminateActivityRequest,
+	options nexus.StartOperationOptions,
+) (nexus.HandlerStartOperationResult[*activitypb.TerminateActivityResponse], error) {
+	ns, err := operationNamespace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// activity.enableInternalNexusOperations gates only new starts, so a caller can still clean up the activities it
+	// started after the setting is turned off.
+	caller, isCHASMCaller, err := callerFromCallbackHeader(ns.ID().String(), options.CallbackHeader)
+	if err != nil {
+		return nil, err
+	}
+	_, err = o.handler.TerminateActivityExecution(ctx, &activitypb.TerminateActivityExecutionRequest{
+		NamespaceId: ns.ID().String(),
+		FrontendRequest: &workflowservice.TerminateActivityExecutionRequest{
+			Namespace:  ns.Name().String(),
+			ActivityId: req.GetActivityId(),
+			RunId:      req.GetRunId(),
+			Reason:     req.GetReason(),
+			// The request ID is the operation's, so the activity deduplicates retries of the operation.
+			RequestId: options.RequestID,
+			Identity:  callerIdentity(ns, caller, isCHASMCaller),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &nexus.HandlerStartOperationResultSync[*activitypb.TerminateActivityResponse]{
+		Value: &activitypb.TerminateActivityResponse{},
+	}, nil
+}
+
 // checkInternalOperationsEnabled returns an error if standalone activities or their internal Nexus operations are
 // disabled for the namespace.
 func checkInternalOperationsEnabled(config *Config, namespaceName string) error {
@@ -421,10 +471,58 @@ func (p startActivityExecutionProcessor) validateSchedulerExtension(
 	return nil
 }
 
+// terminateActivityExecutionProcessor validates TerminateActivityExecution input, with the same validation as
+// WorkflowService.TerminateActivityExecution, and routes the operation to the shard that owns the activity.
+type terminateActivityExecutionProcessor struct {
+	validator startRequestValidator
+}
+
+func (p terminateActivityExecutionProcessor) ProcessInput(
+	ctx chasm.NexusOperationProcessorContext,
+	req *activitypb.TerminateActivityRequest,
+) (*chasm.NexusOperationProcessorResult, error) {
+	if req == nil {
+		return nil, serviceerror.NewInvalidArgument("Request is empty")
+	}
+	config := p.validator.config
+	nsName := ctx.Namespace.Name().String()
+	// Not gated by activity.enableInternalNexusOperations, which gates only new starts. See the handler.
+	if !config.Enabled(nsName) {
+		return nil, ErrStandaloneActivityDisabled
+	}
+	// Target a specific run, so a delayed request can't terminate a newer run that reuses the activity ID.
+	if req.GetRunId() == "" {
+		return nil, serviceerror.NewInvalidArgument("RunId is required")
+	}
+	// Validate the termination as the handler will make it.
+	if err := validateAndNormalizeTerminateActivityExecutionRequest(
+		&workflowservice.TerminateActivityExecutionRequest{
+			Namespace:  nsName,
+			ActivityId: req.GetActivityId(),
+			RunId:      req.GetRunId(),
+			Reason:     req.GetReason(),
+			RequestId:  ctx.RequestID,
+		},
+		config.MaxIDLengthLimit(),
+		config.BlobSizeLimitError,
+		config.BlobSizeLimitWarn,
+		p.validator.logger,
+	); err != nil {
+		return nil, err
+	}
+	return &chasm.NexusOperationProcessorResult{
+		RoutingKey: chasm.NexusOperationRoutingKeyExecution{
+			NamespaceID: ctx.Namespace.ID().String(),
+			BusinessID:  req.GetActivityId(),
+		},
+	}, nil
+}
+
 func newInternalNexusService(h *handler) *nexus.Service {
 	svc := nexus.NewService(InternalNexusService.ServiceName)
 	svc.MustRegister(
 		&startActivityExecutionOperation{handler: h},
+		&terminateActivityExecutionOperation{handler: h},
 	)
 	return svc
 }
@@ -435,6 +533,13 @@ func newInternalNexusServiceProcessor(validator startRequestValidator) *chasm.Ne
 		InternalNexusService.StartActivityExecution.Name(),
 		chasm.NewRegisterableNexusOperationProcessor(
 			startActivityExecutionProcessor{validator: validator},
+			chasm.WithInternalCallersOnly(),
+		),
+	)
+	sp.MustRegisterOperation(
+		InternalNexusService.TerminateActivityExecution.Name(),
+		chasm.NewRegisterableNexusOperationProcessor(
+			terminateActivityExecutionProcessor{validator: validator},
 			chasm.WithInternalCallersOnly(),
 		),
 	)

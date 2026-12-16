@@ -79,6 +79,80 @@ func (this *SchedulerExtension) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type TerminateActivityRequest to the protobuf v3 wire format
+func (val *TerminateActivityRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TerminateActivityRequest from the protobuf v3 wire format
+func (val *TerminateActivityRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TerminateActivityRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TerminateActivityRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TerminateActivityRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TerminateActivityRequest
+	switch t := that.(type) {
+	case *TerminateActivityRequest:
+		that1 = t
+	case TerminateActivityRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type TerminateActivityResponse to the protobuf v3 wire format
+func (val *TerminateActivityResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TerminateActivityResponse from the protobuf v3 wire format
+func (val *TerminateActivityResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TerminateActivityResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TerminateActivityResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TerminateActivityResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TerminateActivityResponse
+	switch t := that.(type) {
+	case *TerminateActivityResponse:
+		that1 = t
+	case TerminateActivityResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type InternalOperationToken to the protobuf v3 wire format
 func (val *InternalOperationToken) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
