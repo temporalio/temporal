@@ -3440,6 +3440,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionPausedEvent(event *historypb.H
 			if err := wf.InvalidateActivityDispatch(wfCtx, ai.GetScheduledEventId()); err != nil {
 				return err
 			}
+			continue
 		}
 		if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			activityInfo.Stamp = activityInfo.Stamp + 1
