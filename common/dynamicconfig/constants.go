@@ -391,6 +391,15 @@ operator API calls (highest priority). Should be >0.0 and <= 1.0 (defaults to 20
 		false,
 		`enableInternodeClientKeepAlive is the config to enable keep alive for inter-node connections on client side.`,
 	)
+	RemoteFrontendGRPCConnectionPoolSize = NewGlobalIntSetting(
+		"system.remoteFrontendGRPCConnectionPoolSize",
+		1,
+		`RemoteFrontendGRPCConnectionPoolSize is the number of gRPC client connections each process opens to a
+remote cluster's frontend for forwarded calls. gRPC opens one HTTP/2 connection per resolved address and
+multiplexes every call onto it, so a remote endpoint behind a load balancer with few IPs gets few
+connections; a pool of N gives N connections per resolved address. Values below 2 use a single shared
+connection. Read at startup, so a change takes effect after a restart.`,
+	)
 
 	PersistenceQPSBurstRatio = NewGlobalFloatSetting(
 		"system.persistenceQPSBurstRatio",
@@ -1292,6 +1301,12 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.MaxExecutionCountBatchOperationPerNamespace",
 		1000,
 		`FrontendMaxExecutionCountBatchOperationPerNamespace is the max execution count batch operation supports per namespace`,
+	)
+	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
+		"frontend.omitBatchOperationExecutionsInMemo",
+		false,
+		`FrontendOmitBatchOperationExecutionsInMemo stops copying a batch's explicit execution list into its memo.
+Keep it off while older frontends, which read the list from the memo, may serve DescribeBatchOperation.`,
 	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",

@@ -4796,7 +4796,7 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 			t.Fatal("DescribeActivityExecution timed out")
 		}
 
-		err = <-taskQueuePollErr
+		err = s.Rcv(taskQueuePollErr)
 		require.NoError(t, err)
 	})
 

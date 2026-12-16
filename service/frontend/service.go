@@ -219,8 +219,9 @@ type Config struct {
 	// Enable batcher RPCs
 	EnableBatcher dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Batch operation dynamic configs
-	MaxConcurrentBatchOperation     dynamicconfig.IntPropertyFnWithNamespaceFilter
-	MaxExecutionCountBatchOperation dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxConcurrentBatchOperation        dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxExecutionCountBatchOperation    dynamicconfig.IntPropertyFnWithNamespaceFilter
+	OmitBatchOperationExecutionsInMemo dynamicconfig.BoolPropertyFn
 	// Admin batch operations only run in the temporal-system namespace, so this limit is global.
 	MaxConcurrentAdminBatchOperation                  dynamicconfig.IntPropertyFn
 	EnableBatchOperationsForStandaloneActivities      dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -438,6 +439,7 @@ func NewConfig(
 		EnableBatcher:                                     dynamicconfig.FrontendEnableBatcher.Get(dc),
 		MaxConcurrentBatchOperation:                       dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace.Get(dc),
 		MaxExecutionCountBatchOperation:                   dynamicconfig.FrontendMaxExecutionCountBatchOperationPerNamespace.Get(dc),
+		OmitBatchOperationExecutionsInMemo:                dynamicconfig.FrontendOmitBatchOperationExecutionsInMemo.Get(dc),
 		MaxConcurrentAdminBatchOperation:                  dynamicconfig.FrontendMaxConcurrentAdminBatchOperation.Get(dc),
 		EnableBatchOperationsForStandaloneActivities:      dynamicconfig.FrontendEnableBatchOperationsForStandaloneActivities.Get(dc),
 		EnableBatchOperationsForStandaloneNexusOperations: dynamicconfig.FrontendEnableBatchOperationsForStandaloneNexusOperations.Get(dc),
