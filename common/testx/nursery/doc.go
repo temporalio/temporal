@@ -4,19 +4,26 @@
 // to the test: none of them outlives it. State is kept per test handle, so
 // subtests have their own.
 //
+// # Failures
+//
 // A failed assertion fails the test at once. A fatal one ends only that goroutine
 // and cancels the contexts of all of them; a panic is reported with its stack.
 //
+// # Joining
+//
 // The first Go or Context registers a cleanup that joins the goroutines and
-// reports any that are still running.
+// reports any that are still running. Cleanups run in reverse order, so register
+// the teardown of whatever the goroutines use, such as a server, before starting
+// them. Parallelsuite joins earlier, when the test method or subtest callback
+// returns.
+//
+// # Contexts
 //
 // [T.Context] is canceled before the join, so a goroutine that watches it exits.
-// A goroutine that must not stop then derives [context.WithoutCancel] from it.
+// Parallelsuite cancels the callback context when the body returns. A goroutine
+// that must not stop then derives [context.WithoutCancel] from it.
 //
-// Cleanups run in reverse order, so register the teardown of whatever the
-// goroutines use, such as a server, before starting them. Parallelsuite joins
-// earlier, when the test method or subtest callback returns, and cancels the
-// callback context then.
+// # Results
 //
 // To get a goroutine's result, wait for it in the test body: the join only cleans
 // up what is still running. For example, a test can run a check concurrently with
