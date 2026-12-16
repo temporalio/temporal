@@ -7,9 +7,8 @@
 // A failed assertion fails the test at once. A fatal one ends only that goroutine
 // and cancels the contexts of all of them; a panic is reported with its stack.
 //
-// The first Go or Context registers a cleanup that joins the goroutines. The join
-// waits at most ten seconds and reports where each goroutine that is still running
-// was started.
+// The first Go or Context registers a cleanup that joins the goroutines and
+// reports any that are still running.
 //
 // [T.Context] is canceled before the join, so a goroutine that watches it exits.
 // A goroutine that must not stop then derives [context.WithoutCancel] from it.
