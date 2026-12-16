@@ -27,14 +27,15 @@ import (
 //	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 //
 // The fields are filled by a first pass over the package (aliases and writes) and
-// updated while walking each function body (reported and awaitParents).
+// updated while walking each function body (reported, awaitParents, and sealedSelectCases).
 type suiteScopeChecker struct {
-	pass         *analysis.Pass
-	aliases      map[types.Object]types.Object
-	handleOwners map[types.Object]types.Object
-	writes       map[types.Object]int
-	reported     map[token.Pos]bool
-	awaitParents map[types.Object]bool
+	pass              *analysis.Pass
+	aliases           map[types.Object]types.Object
+	handleOwners      map[types.Object]types.Object
+	writes            map[types.Object]int
+	reported          map[token.Pos]bool
+	awaitParents      map[types.Object]bool
+	sealedSelectCases map[*ast.CommClause]bool
 }
 
 // alias counts a write to the variable on the left and, when the matching right side is
@@ -116,6 +117,9 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 		block := queue[0]
 		queue = queue[1:]
 		state := maps.Clone(states[block])
+		if block.Kind == cfg.KindSelectCaseBody && len(state) != 0 {
+			c.recordSealedSelectCase(block.Stmt.(*ast.CommClause), state)
+		}
 		for _, node := range block.Nodes {
 			c.node(node, state, suite)
 		}
@@ -136,6 +140,16 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 				queue = append(queue, next)
 			}
 		}
+	}
+}
+
+// recordSealedSelectCase uses the state after the select operands have been
+// evaluated, matching the state a replacement suite call would see.
+func (c *suiteScopeChecker) recordSealedSelectCase(clause *ast.CommClause, state map[types.Object]bool) {
+	scope := c.pass.TypesInfo.Scopes[clause]
+	_, obj := scope.LookupParent("s", clause.Pos())
+	if state[c.rootObject(obj)] {
+		c.sealedSelectCases[clause] = true
 	}
 }
 
@@ -361,14 +375,16 @@ func (c *suiteScopeChecker) recordWrites(n ast.Node) bool {
 
 // checkSuiteScope keeps suite API calls on the active subtest or await attempt.
 // A parent may start further sibling subtests after Run.
-func checkSuiteScope(pass *analysis.Pass) {
+// It returns the select cases where the binding named s is sealed.
+func checkSuiteScope(pass *analysis.Pass) map[*ast.CommClause]bool {
 	c := &suiteScopeChecker{
-		pass:         pass,
-		aliases:      make(map[types.Object]types.Object),
-		handleOwners: make(map[types.Object]types.Object),
-		writes:       make(map[types.Object]int),
-		reported:     make(map[token.Pos]bool),
-		awaitParents: make(map[types.Object]bool),
+		pass:              pass,
+		aliases:           make(map[types.Object]types.Object),
+		handleOwners:      make(map[types.Object]types.Object),
+		writes:            make(map[types.Object]int),
+		reported:          make(map[token.Pos]bool),
+		awaitParents:      make(map[types.Object]bool),
+		sealedSelectCases: make(map[*ast.CommClause]bool),
 	}
 	for _, file := range pass.Files {
 		ast.Inspect(file, c.recordWrites)
@@ -384,4 +400,5 @@ func checkSuiteScope(pass *analysis.Pass) {
 			}
 		}
 	}
+	return c.sealedSelectCases
 }

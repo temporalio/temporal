@@ -130,6 +130,30 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	await.Snd(t, ch, value)
 }
 
+// TryRcv receives a value from ch without blocking.
+// It returns the zero value and false when no receive is ready.
+// A closed and drained ch yields the zero value and true.
+func (s *Suite[T]) TryRcv[V any](ch <-chan V) (V, bool) {
+	select {
+	case value := <-ch:
+		return value, true
+	default:
+		var zero V
+		return zero, false
+	}
+}
+
+// TrySnd sends value to ch without blocking and reports whether it was sent.
+// Like a plain send, it panics if ch is closed.
+func (s *Suite[T]) TrySnd[V any](ch chan<- V, value V) bool {
+	select {
+	case ch <- value:
+		return true
+	default:
+		return false
+	}
+}
+
 // Done returns a channel that closes when the suite's [Suite.Context] ends.
 // On the main suite, this is the test's context. Inside a Run, Await, or Go
 // callback, this is the callback's context.

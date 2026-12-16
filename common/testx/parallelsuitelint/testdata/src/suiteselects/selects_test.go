@@ -2,6 +2,7 @@ package suiteselects
 
 import (
 	"context"
+	stream "io"
 	"testing"
 	"time"
 
@@ -40,6 +41,59 @@ func exits(s *selectSuite, ctx context.Context, ch chan int, ticks <-chan time.T
 	}
 }
 
+func tryOperations(s *selectSuite, ch chan int, n int) {
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case ch <- (n /* offset */ + 1):
+	default:
+	}
+
+	// want +1 "use s\\.TryRcv\\(ch\\) instead of a select with default$"
+	select {
+	default:
+	case (<-(ch)):
+	}
+}
+
+func trySends(s *selectSuite, values chan any, bytes chan uint8, n int) {
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case values <- n:
+	default:
+	}
+
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case values <- nil:
+	default:
+	}
+
+	const limit = 255
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case bytes <- limit:
+	default:
+	}
+}
+
+func trySendToImportedInterface(s *selectSuite, ch chan stream.Reader, reader struct{ stream.Reader }) {
+	// want +1 "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
+	case ch <- reader:
+	default:
+	}
+}
+
+func tryReceiveInChild(s *selectSuite, ch <-chan int) {
+	s.Run("child", func(s *selectSuite) {
+		// want +1 "use s\\.TryRcv\\(ch\\) instead of a select with default$"
+		select {
+		case <-ch:
+		default:
+		}
+	})
+}
+
 func otherDefaults(s *selectSuite, ch chan int) {
 	select {
 	case n := <-ch:
@@ -66,6 +120,10 @@ func foreignScopes(s *selectSuite, ch chan int) {
 	registerWorkflow(func(context.Context) {
 		select {
 		case <-ch:
+		}
+		select {
+		case ch <- 1:
+		default:
 		}
 	})
 	go func() {
