@@ -507,7 +507,7 @@ func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.
 			numAttempts := 2
 			for attempt := 1; attempt <= numAttempts; attempt++ {
 				for range cbs {
-					completion := <-ch.requestCh
+					completion := s.Rcv(ch.requestCh)
 					s.Equal(nexus.OperationStateSucceeded, completion.State)
 					var result int
 					s.NoError(completion.Result.Consume(&result))
@@ -520,7 +520,7 @@ func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.
 						// force retry
 						err = nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "intentional error")
 					}
-					ch.requestCompleteCh <- err
+					s.Snd(ch.requestCompleteCh, err)
 				}
 
 				getHistoryResponse, err := env.FrontendClient().GetWorkflowExecutionHistory(
@@ -834,7 +834,7 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback_ResetToNotBaseRun(op
 	select {
 	case completion := <-ch.requestCh:
 		s.Equal(nexus.OperationStateFailed, completion.State)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-ctx.Done():
 		s.FailNow("timed out waiting for callback")
 	}

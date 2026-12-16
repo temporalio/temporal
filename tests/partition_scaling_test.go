@@ -62,7 +62,7 @@ func TestPartitionScalingSuite(t *testing.T) {
 	parallelsuite.Run(t, &PartitionScalingSuite{})
 }
 
-func (s *PartitionScalingSuite) TestPartitionScaling_Up() {
+func (s *PartitionScalingSuite) TestUp() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately
 	env := testcore.NewEnv(t, scalerEnvOptions(1, scalerShrinkFast)...)
@@ -103,7 +103,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up() {
 	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
-func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
+func (s *PartitionScalingSuite) TestDown() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately
 	env := testcore.NewEnv(t, scalerEnvOptions(1, scalerShrinkFast)...)
@@ -152,10 +152,10 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
 
 	// Note that this test does not test the read count eventually drops!
 	// (i.e. polls will continue to go to 4,5 after they are drained)
-	// That's tested in TestPartitionScaling_Down_AndStopPolling.
+	// That's tested in TestDown_AndStopPolling.
 }
 
-func (s *PartitionScalingSuite) TestPartitionScaling_Up_FromDC() {
+func (s *PartitionScalingSuite) TestUp_FromDC() {
 	t := s.T()
 	// default dynamic config to 3
 	env := testcore.NewEnv(t, scalerEnvOptions(3, scalerShrinkFast)...)
@@ -187,7 +187,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up_FromDC() {
 	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
-func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
+func (s *PartitionScalingSuite) TestDown_FromDC() {
 	t := s.T()
 	// default dynamic config to 6
 	env := testcore.NewEnv(t, scalerEnvOptions(6, scalerShrinkFast)...)
@@ -229,7 +229,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	s.Len(pollsByPartition, 6)
 }
 
-func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
+func (s *PartitionScalingSuite) TestDown_AndStopPolling() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately
 	env := testcore.NewEnv(t, scalerEnvOptions(1, scalerShrinkFast)...)
@@ -278,13 +278,13 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
 	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
-// TestPartitionScaling_Backlog exercises backlog-count-based scaling (as opposed
-// to add-rate-based scaling). Unlike the add-rate tests, this is not timing
+// TestBacklog exercises backlog-count-based scaling (as opposed to
+// add-rate-based scaling). Unlike the add-rate tests, this is not timing
 // sensitive: partitions open once their accumulated backlog crosses BacklogBase,
 // regardless of how fast tasks arrive. We build a backlog by sending tasks
 // without polling, watch the scaler open partitions up to Max, then drain and
 // confirm everything empties out.
-func (s *PartitionScalingSuite) TestPartitionScaling_Backlog() {
+func (s *PartitionScalingSuite) TestBacklog() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately
 	env := testcore.NewEnv(t, scalerEnvOptions(1, scalerShrinkFast)...)
@@ -316,9 +316,9 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Backlog() {
 	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(30*time.Second), await.PollBackoff(time.Second))
 }
 
-// TestPartitionScaling_Disable_ToFewerPartitions checks that disabling the scaler falls back
+// TestDisable_ToFewerPartitions checks that disabling the scaler falls back
 // to the dynamic config settings, even when that's fewer partitions than the scaler had set.
-func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions() {
+func (s *PartitionScalingSuite) TestDisable_ToFewerPartitions() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately.
 	// use slow shrinking so that a regression that leaves backlog state set on disable keeps
@@ -367,9 +367,9 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions()
 	s.Contains(pollsByPartition, 0)
 }
 
-// TestPartitionScaling_Disable_ToMorePartitions is the inverse of FewerPartitions: the scaler
+// TestDisable_ToMorePartitions is the inverse of FewerPartitions: the scaler
 // sets the count below dynamic config count, and disabling it allows tasks/polls to all.
-func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() {
+func (s *PartitionScalingSuite) TestDisable_ToMorePartitions() {
 	t := s.T()
 	// default dynamic config to 4, which is what we should fall back to when disabling
 	env := testcore.NewEnv(t, scalerEnvOptions(4, scalerShrinkFast)...)
@@ -408,11 +408,103 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	t.Log("wait until all are drained")
 	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
-	// As in TestPartitionScaling_Down, tasks get forwarded, so draining alone doesn't prove that
+	// As in TestDown, tasks get forwarded, so draining alone doesn't prove that
 	// polls reached 1,2,3 directly. Check metrics for that.
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts", pollsByPartition)
 	s.Len(pollsByPartition, 4)
+}
+
+// TestFairnessSwitch checks that partition scale state survives switching
+// between fairness and non-fairness modes. The two modes keep separate task queue metadata
+// records, and scale state is stored in metadata, so the root must merge the state from the
+// other mode's record when it switches. Otherwise it would forget about partitions that still
+// have backlog.
+func (s *PartitionScalingSuite) TestFairnessSwitch() {
+	t := s.T()
+	// default dynamic config to 1 to ensure we turn on managed scaling immediately
+	env := testcore.NewEnv(t, append(
+		scalerEnvOptions(1, scalerShrinkFast),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnableFairness, false),
+	)...)
+
+	// scaleUpThenSwitch builds a backlog on partitions [0, high) in the current mode, lowers
+	// the target to 2, and then switches fairness mode. After the switch, the read count must
+	// still cover all partitions with backlog.
+	scaleUpThenSwitch := func(high int, fairnessAfter bool) {
+		t.Logf("set to %d partitions using scaler", high)
+		env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   int32(high),
+		})
+
+		t.Log("start sending 10 tasks/s")
+		stopTasks := scalerBackgroundTasks(env, 10)
+		defer stopTasks()
+
+		allParts := make([]int, high)
+		for i := range allParts {
+			allParts[i] = i
+		}
+		t.Logf("wait until partitions 0-%d have 3 tasks backlog", high-1)
+		s.AwaitTrue(scalerBacklogAtLeast(env, 3, allParts...), await.Timeout(30*time.Second))
+
+		t.Log("stop sending tasks")
+		stopTasks()
+
+		t.Log("set to 2 partitions using scaler (others keep backlog since there are no pollers)")
+		env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   2,
+		})
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			s.Equal(int32(high), res.GetScaleInfo().GetRead())
+			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
+		})
+
+		t.Log("switch fairness to", fairnessAfter)
+		env.OverrideDynamicConfig(dynamicconfig.MatchingEnableFairness, fairnessAfter)
+
+		t.Log("wait until root reloads in the new mode, draining the old one, and has applied target 2")
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			var hasDraining bool
+			for _, v := range res.GetVersionsInfoInternal() {
+				for _, st := range v.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus() {
+					hasDraining = hasDraining || st.GetDraining()
+				}
+			}
+			s.True(hasDraining)
+			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
+		})
+
+		t.Log("read count should still cover all partitions with backlog")
+		res, err := scalerDescribeRoot(env)
+		s.NoError(err)
+		s.Equal(int32(high), res.GetScaleInfo().GetRead())
+
+		t.Log("start background polls")
+		stopPolls := scalerBackgroundPolls(env, 3)
+		defer stopPolls()
+
+		t.Log("wait until all are drained")
+		s.AwaitTrue(scalerBacklogEmpty(env, allParts...), await.Timeout(30*time.Second))
+
+		t.Log("wait until read count drops to 2")
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			s.Equal(int32(2), res.GetScaleInfo().GetRead())
+		})
+	}
+
+	// pri -> fair: fair metadata doesn't exist yet
+	scaleUpThenSwitch(6, true)
+	// fair -> pri: pri metadata exists but has stale scale state (6 partitions)
+	scaleUpThenSwitch(8, false)
 }
 
 func scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {
@@ -542,6 +634,18 @@ func scalerCountPolls(tv *testvars.TestVars, capture *testcore.NamespaceMetricCa
 		out[part]++
 	}
 	return out
+}
+
+func scalerDescribeRoot(env *testcore.TestEnv) (*adminservice.DescribeTaskQueuePartitionResponse, error) {
+	return env.AdminClient().DescribeTaskQueuePartition(testcore.NewContext(), &adminservice.DescribeTaskQueuePartitionRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     env.Tv().TaskQueue().Name,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	})
 }
 
 // Returns "a - b" per-key, removing zeros.

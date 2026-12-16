@@ -1701,3 +1701,76 @@ func (s *ScaleManagerSuite) TestSameTargetAndCapSkipsWrite() {
 	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
 		30*time.Millisecond, time.Millisecond, "no write when both target and cap are unchanged")
 }
+
+func TestMergeScaleStates(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+
+	bits := func(ids ...int32) []uint64 {
+		var bs bitSet
+		for _, i := range ids {
+			bs = bs.set(i)
+		}
+		return bs
+	}
+
+	t.Run("other nil", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3)}
+		merged, changed := mergeScaleStates(active, nil, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+
+		merged, changed = mergeScaleStates(nil, nil, now)
+		require.False(t, changed)
+		require.Nil(t, merged)
+	})
+
+	t.Run("active nil", func(t *testing.T) {
+		// switched to a table with no metadata yet: take other's state but bump version
+		other := &persistencespb.PartitionScaleState{
+			Target: 2, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5),
+			BacklogCounts: []byte{1, 2, 3}, BacklogCap: 7,
+		}
+		merged, changed := mergeScaleStates(nil, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(6), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5), merged.BacklogState)
+		require.Equal(t, []byte{1, 2, 3}, merged.BacklogCounts)
+		require.Equal(t, int32(7), merged.BacklogCap)
+		require.Equal(t, int64(10), other.TargetVersion, "must not modify input")
+	})
+
+	t.Run("active newer, other has extra bits", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 2)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 5)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 5), merged.BacklogState)
+		require.Equal(t, bits(0, 1, 2), active.BacklogState, "must not modify input")
+	})
+
+	t.Run("other newer", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5)}
+		other := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 7), BacklogCap: 3}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, int32(3), merged.BacklogCap)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5, 7), merged.BacklogState)
+	})
+
+	t.Run("active supersedes other", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, MaxTarget: 6, TargetVersion: 20, BacklogState: bits(0, 1, 2, 3, 4)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+	})
+}

@@ -932,6 +932,49 @@ testGetIntPropertyKey:
 	s.ErrorContains(lr.Warnings[0], `constraint "namespace" isn't valid for dynamic config key "testgetintpropertykey"`)
 }
 
+func (s *fileBasedClientSuite) TestWarnUnsupportedTaskQueueConstraintCombinations() {
+	setting := dynamicconfig.NewTaskQueueIntSetting(testGetIntPropertyKey, 0, "")
+	lr := dynamicconfig.LoadYamlFile([]byte(`
+testGetIntPropertyKey:
+- value: 8
+  constraints: {taskType: Activity}
+- value: 8
+  constraints: {namespace: payments, taskType: Activity}
+- value: 8
+  constraints: {taskQueueName: invoices, taskType: Activity}
+- value: 6
+  constraints: {Namespace: payments, taskQueueName: invoices, taskType: Activity}
+- value: 5
+  constraints: {namespace: payments, taskQueueName: invoices}
+- value: 4
+  constraints: {taskQueueName: invoices}
+- value: 3
+  constraints: {namespace: payments}
+- value: 2
+`))
+	s.Empty(lr.Errors)
+	s.Len(lr.Warnings, 3)
+	s.ErrorContains(lr.Warnings[0], `unsupported constraint combination {taskType} for dynamic config key "testgetintpropertykey"`)
+	s.ErrorContains(lr.Warnings[1], `unsupported constraint combination {namespace, taskType} for dynamic config key "testgetintpropertykey"`)
+	s.ErrorContains(lr.Warnings[2], `unsupported constraint combination {taskQueueName, taskType} for dynamic config key "testgetintpropertykey"`)
+
+	client := dynamicconfig.StaticClient{setting.Key(): lr.Map[setting.Key()]}
+	read := setting.Get(dynamicconfig.NewCollection(client, log.NewNoopLogger()))
+	s.Equal(6, read("payments", "invoices", enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+}
+
+func (s *fileBasedClientSuite) TestSkipConstraintCombinationWarningOnInvalidValue() {
+	dynamicconfig.NewTaskQueueIntSetting(testGetIntPropertyKey, 0, "")
+	lr := dynamicconfig.LoadYamlFile([]byte(`
+testGetIntPropertyKey:
+- value: 8
+  constraints: {taskQueueName: 5, taskType: Activity}
+`))
+	s.Len(lr.Errors, 1)
+	s.ErrorContains(lr.Errors[0], "taskQueueName constraint must be string")
+	s.Empty(lr.Warnings)
+}
+
 func (s *fileBasedClientSuite) TestWarnMultiple() {
 	dynamicconfig.NewGlobalIntSetting(testGetIntPropertyKey, 0, "")
 

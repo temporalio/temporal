@@ -46,12 +46,11 @@ type priTaskMatcher struct {
 	fwdr                      *priForwarder
 	client                    matchingservice.MatchingServiceClient
 	validator                 taskValidator
-	rateLimitManager          *rateLimitManager
 	metricsHandler            metrics.Handler // namespace metric scope
 	logger                    log.Logger
 	markAlive                 func() // function to mark the physical task queue alive
-	isExclusiveWorkerAssigned func() bool
-	assignExclusiveWorker     func() error
+	exclusiveWorkerWorkflowID func() string
+	assignExclusiveWorker     func(workflowID string) error
 
 	// Single Session Acquisition knobs
 	singleSessionAcquisitionMutex      sync.Mutex
@@ -112,15 +111,22 @@ func newPriTaskMatcher(
 	validator taskValidator,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
-	rateLimitManager *rateLimitManager,
-	onRateLimited func(),
+	fcManager *fcManager,
+	onBlocked func(syncMatchOutcome),
 	markAlive func(),
-	isExclusiveWorkerAssigned func() bool,
-	assignExclusiveWorker func() error,
+	exclusiveWorkerWorkflowID func() string,
+	assignExclusiveWorker func(workflowID string) error,
 ) *priTaskMatcher {
 	tm := &priTaskMatcher{
-		config:                    config,
-		data:                      newMatcherData(config, logger, clock.NewRealTimeSource(), fwdr != nil, rateLimitManager, onRateLimited),
+		config: config,
+		data: newMatcherData(
+			config,
+			logger,
+			clock.NewRealTimeSource(),
+			fwdr != nil,
+			fcManager,
+			onBlocked,
+		),
 		tqCtx:                     tqCtx,
 		logger:                    logger,
 		metricsHandler:            metricsHandler,
@@ -128,9 +134,8 @@ func newPriTaskMatcher(
 		fwdr:                      fwdr,
 		client:                    client,
 		validator:                 validator,
-		rateLimitManager:          rateLimitManager,
 		markAlive:                 markAlive,
-		isExclusiveWorkerAssigned: isExclusiveWorkerAssigned,
+		exclusiveWorkerWorkflowID: exclusiveWorkerWorkflowID,
 		assignExclusiveWorker:     assignExclusiveWorker,
 		priorityBacklogForwarders: goro.NewKeyedSet[remotePriorityBacklog](tqCtx),
 	}
@@ -246,6 +251,12 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 		defer cancel()
 	}
 
+	// Flow control Check was done on this partition when the task matched the forwarder. The
+	// parent does Reserve and Commit (if it dispatches the task), and returns hints so we can
+	// update our cache. If forwarding fails, we return our check tokens.
+	// TODO(fc): for query and nexus tasks, ForwardQueryTask/ForwardNexusTask should return hints
+	// from the trailer (and DispatchQueryTask/DispatchNexusTask on the parent should send them),
+	// and we should apply them here, as for workflow/activity tasks.
 	if task.isQuery() {
 		res, err := tm.fwdr.ForwardQueryTask(ctx, task)
 		task.finishForward(res, err)
@@ -259,7 +270,9 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 	}
 
 	// normal wf/activity task
-	err := tm.fwdr.ForwardTask(ctx, task)
+	hints, err := tm.fwdr.ForwardTask(ctx, task)
+	// apply hints before rollback, so we don't return a check token on top of fresh state
+	task.fcTx.ApplyHints(hints)
 	task.finishForward(nil, err)
 
 	return false, err
@@ -389,12 +402,10 @@ func unbindDropsTask(err error) bool {
 	return err == nil || common.IsNotFoundError(err) || namespaceGone
 }
 
-// unbindStopsDrain reports whether History will not release the task's workflow here: it is bound to a single-session
-// worker, whose queue is never drained, or this cluster is standby for it.
+// unbindStopsDrain reports whether History will not release the task's workflow here: this cluster is standby for it.
 func unbindStopsDrain(err error) bool {
-	_, singleSessionBinding := errors.AsType[*serviceerror.FailedPrecondition](err)
 	_, notActive := errors.AsType[*serviceerror.NamespaceNotActive](err)
-	return singleSessionBinding || notActive
+	return notActive
 }
 
 func (tm *priTaskMatcher) forwardPolls(
@@ -696,13 +707,12 @@ func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMe
 	if err != nil {
 		return nil, err
 	}
-	if err := tm.assignExclusiveWorker(); err != nil {
-		// The workflow is acquired, but persisting this queue's exclusive assignment failed. Returning the error would
-		// drop a task History already started for this worker, so the task is returned and the failure is logged:
-		// until the next metadata write succeeds, the assignment exists only in memory, and losing this partition
-		// before then would let the stable identity acquire a second workflow.
-		tm.logger.Warn("Failed to persist the exclusive worker assignment; it is held in memory until the next metadata write",
+	if err := tm.assignExclusiveWorker(task.workflowExecution().GetWorkflowId()); err != nil {
+		// The worker is only handed a workflow persisted as its assignment. History started this task, so it times out
+		// and its retry, added to this queue, assigns the worker to the workflow unless the worker acquired another.
+		tm.logger.Warn("Failed to persist the exclusive worker assignment; dropping the acquired workflow task",
 			tag.Error(err))
+		return nil, err
 	}
 	return task, nil
 }
@@ -718,7 +728,7 @@ func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noW
 	defer tm.singleSessionAcquisitionMutex.Unlock()
 
 	for {
-		if tm.isExclusiveWorkerAssigned() {
+		if tm.exclusiveWorkerWorkflowID() != "" {
 			// An exclusive worker has already acquired the workflow that is on this sticky task queue.
 			// No new acquisitions are allowed and this poller should only poll the sticky task queue.
 			return false, nil

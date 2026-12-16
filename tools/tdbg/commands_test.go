@@ -74,6 +74,66 @@ func TestAdminListClusterMembersHeartbeatedWithin(t *testing.T) {
 	}
 }
 
+type deleteWorkflowClient struct {
+	adminservice.AdminServiceClient
+	requests []*adminservice.DeleteWorkflowExecutionRequest
+}
+
+func (c *deleteWorkflowClient) AdminClient(*cli.Context) adminservice.AdminServiceClient {
+	return c
+}
+
+func (c *deleteWorkflowClient) WorkflowClient(*cli.Context) workflowservice.WorkflowServiceClient {
+	panic("unimplemented")
+}
+
+func (c *deleteWorkflowClient) DeleteWorkflowExecution(
+	_ context.Context,
+	request *adminservice.DeleteWorkflowExecutionRequest,
+	_ ...grpc.CallOption,
+) (*adminservice.DeleteWorkflowExecutionResponse, error) {
+	c.requests = append(c.requests, request)
+	return &adminservice.DeleteWorkflowExecutionResponse{}, nil
+}
+
+func TestAdminDeleteWorkflowNamespace(t *testing.T) {
+	testCases := []struct {
+		name              string
+		args              []string
+		expectedNamespace string
+		expectedID        string
+	}{
+		{
+			name:       "namespace ID omits the default name",
+			args:       []string{"workflow", "delete", "--namespace-id", "my-id"},
+			expectedID: "my-id",
+		},
+		{
+			name:              "namespace name and ID",
+			args:              []string{"--namespace", "my-ns", "workflow", "delete", "--namespace-id", "my-id"},
+			expectedNamespace: "my-ns",
+			expectedID:        "my-id",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &deleteWorkflowClient{}
+			app := NewCliApp(func(params *Params) {
+				params.ClientFactory = client
+				params.Writer = io.Discard
+			})
+
+			args := append([]string{"tdbg", "--yes"}, tc.args...)
+			err := app.Run(append(args, "--workflow-id", "wf-id"))
+			require.NoError(t, err)
+			require.Len(t, client.requests, 1)
+			require.Equal(t, tc.expectedNamespace, client.requests[0].GetNamespace())
+			require.Equal(t, tc.expectedID, client.requests[0].GetNamespaceId())
+		})
+	}
+}
+
 func TestGetCategory(t *testing.T) {
 	cat101 := tasks.NewCategory(101, tasks.CategoryTypeImmediate, "CategoryName")
 

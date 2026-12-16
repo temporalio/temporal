@@ -896,6 +896,7 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_Workf
 				attributes,
 				durationpb.New(0),
 				tt.workflowTaskQueue,
+				false, // requireSessionOnWorkflowTaskQueue
 			)
 
 			if tt.expectError {
@@ -915,15 +916,20 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_Workf
 func TestValidateActivitySessionOptions(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name          string
-		useSession    bool
-		activityQueue string
-		wantError     string
+		name                              string
+		useSession                        bool
+		requireSessionOnWorkflowTaskQueue bool
+		activityQueue                     string
+		wantError                         string
 	}{
 		{name: "session", useSession: true, activityQueue: "workflow-queue"},
 		{name: "missing task queue", useSession: true, wantError: "missing task queue name"},
 		{name: "cross queue", useSession: true, activityQueue: "other-queue", wantError: "must use the workflow task queue"},
 		{name: "regular cross queue", activityQueue: "other-queue"},
+		{name: "regular on workflow queue", activityQueue: "workflow-queue"},
+		{name: "single-session session", useSession: true, requireSessionOnWorkflowTaskQueue: true, activityQueue: "workflow-queue"},
+		{name: "single-session regular on workflow queue", requireSessionOnWorkflowTaskQueue: true, activityQueue: "workflow-queue", wantError: "require workflow-session placement"},
+		{name: "single-session regular cross queue", requireSessionOnWorkflowTaskQueue: true, activityQueue: "other-queue"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -940,7 +946,7 @@ func TestValidateActivitySessionOptions(t *testing.T) {
 			if tc.useSession {
 				attr.SessionOptions = &sessionpb.ActivitySessionOptions{Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
 			}
-			cause, err := validator.ValidateActivityScheduleAttributes(tests.NamespaceID, attr, nil, "workflow-queue")
+			cause, err := validator.ValidateActivityScheduleAttributes(tests.NamespaceID, attr, nil, "workflow-queue", tc.requireSessionOnWorkflowTaskQueue)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)

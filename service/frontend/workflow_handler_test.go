@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"testing"
@@ -5989,6 +5990,7 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithPartialCancellationFailure(
 func (s *WorkflowHandlerSuite) TestPatchSchedule_TriggerImmediatelyScheduledTime() {
 	config := s.newConfig()
 	config.EnableSchedules = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	config.EnableCHASMSchedulerCreation = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	config.EnableCHASMSchedulerRouting = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	wh := s.getWorkflowHandler(config)
 	ctx := context.Background()
@@ -6258,6 +6260,44 @@ func TestValidateActivityFailureNextRetryDelays(t *testing.T) {
 // newScheduleSpecHandler builds the minimum WorkflowHandler that canonicalizeScheduleSpec
 // needs: a config, a spec builder, and a logger for the non-enforcing path. configure is
 // nil to exercise the shipped dynamic config defaults.
+func TestCanonicalizeScheduleSpec_ExcludeCalendarValidation(t *testing.T) {
+	testCases := []struct {
+		name        string
+		cal         *schedulepb.StructuredCalendarSpec
+		errContains string
+	}{
+		{name: "valid", cal: &schedulepb.StructuredCalendarSpec{
+			Hour:  []*schedulepb.Range{{Start: 9, End: 17}},
+			Year:  []*schedulepb.Range{{Start: 2030, End: 2040, Step: 2}},
+			Month: []*schedulepb.Range{{Start: 1, End: 12}},
+		}},
+		{name: "year boundaries", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: 2100}}}},
+		{name: "year end too large", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: math.MaxInt32}}}, errContains: "Year End"},
+		{name: "year start too small", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: math.MinInt32}}}, errContains: "Year Start"},
+		{name: "year negative step", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: 2001, Step: -1}}}, errContains: "Year has invalid Step"},
+		{name: "second negative", cal: &schedulepb.StructuredCalendarSpec{Second: []*schedulepb.Range{{Start: -1}}}, errContains: "Second Start"},
+		{name: "second negative step", cal: &schedulepb.StructuredCalendarSpec{Second: []*schedulepb.Range{{End: 10, Step: -1}}}, errContains: "Second has invalid Step"},
+		{name: "minute huge range", cal: &schedulepb.StructuredCalendarSpec{Minute: []*schedulepb.Range{{End: math.MaxInt32}}}, errContains: "Minute End"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			schedule := &schedulepb.Schedule{Spec: &schedulepb.ScheduleSpec{
+				Interval:                  []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{tc.cal},
+			}}
+			err := newScheduleSpecHandler(nil).canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
+			if tc.errContains == "" {
+				require.NoError(t, err)
+				return
+			}
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, "exclude calendar 0")
+			require.ErrorContains(t, err, tc.errContains)
+		})
+	}
+}
+
 func newScheduleSpecHandler(configure func(*Config)) *WorkflowHandler {
 	config := NewConfig(dc.NewNoopCollection(), numHistoryShards)
 	if configure != nil {
@@ -6379,7 +6419,7 @@ func TestCanonicalizeScheduleSpec_IntervalDurationValidation(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains == "" {
 				require.NoError(t, err)
 				return
@@ -6437,7 +6477,7 @@ func TestCanonicalizeScheduleSpec_DurationValidationKillSwitch(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains != "" {
 				var invalidArgument *serviceerror.InvalidArgument
 				require.ErrorAs(t, err, &invalidArgument)
@@ -6548,7 +6588,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 			assertOK: func(t *testing.T, schedule *schedulepb.Schedule) {
 				require.Equal(t, time.Unix(1, 0).UTC(), schedule.GetSpec().GetStartTime().AsTime())
@@ -6563,7 +6603,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				return &schedulepb.Schedule{State: &schedulepb.ScheduleState{RemainingActions: -1}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 		{
@@ -6577,6 +6617,20 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
 				return wh.validateScheduleOverlapPolicies(schedule, nil, "test-namespace")
+			},
+		},
+		{
+			// Out of range but cheap to compile, so it's safe when the validation is disabled.
+			name:       "exclude calendar",
+			validation: scheduleValidationExcludeCalendar,
+			errString:  "exclude calendar 0",
+			schedule: func() *schedulepb.Schedule {
+				return &schedulepb.Schedule{Spec: &schedulepb.ScheduleSpec{
+					ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{{Year: []*schedulepb.Range{{Start: 1999}}}},
+				}}
+			},
+			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 	}

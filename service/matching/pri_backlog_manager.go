@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -137,8 +138,9 @@ func (c *priBacklogManagerImpl) initState(state taskQueueState, err error) {
 
 	// Pass scale info back to physical tq from unversioned (default) queue.
 	// This must be done before c.initializedError.Set().
-	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() && !c.isDraining {
-		c.pqMgr.StartScaleManager(state.scaleState)
+	// If we're going to set up draining, let the draining manager do it, so it can merge state.
+	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() && (c.isDraining || !state.otherHasTasks) {
+		c.pqMgr.StartScaleManager(state.scaleState, c.isDraining)
 	}
 
 	if state.otherHasTasks {
@@ -244,6 +246,10 @@ func (c *priBacklogManagerImpl) signalReaders(resp createTasksResponse) {
 
 func (c *priBacklogManagerImpl) addSpooledTask(task *internalTask) error {
 	return c.pqMgr.AddSpooledTask(task)
+}
+
+func (c *priBacklogManagerImpl) unbindSession(task *persistencespb.AllocatedTaskInfo) error {
+	return c.pqMgr.UnbindSession(c.tqCtx, task)
 }
 
 func (c *priBacklogManagerImpl) BacklogCountHint() (total int64) {
@@ -352,6 +358,34 @@ func (c *priBacklogManagerImpl) InternalStatus() []*taskqueuespb.InternalTaskQue
 		}
 	}
 	return status
+}
+
+func (c *priBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	err := backoff.ThrottleRetryContext(c.tqCtx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+		defer cancel()
+		return c.db.assignExclusiveWorker(ctx, workflowID)
+	}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+		// The queue is assigned to another workflow: nothing failed to persist.
+		return err
+	}
+	if c.signalIfFatal(err) {
+		return err
+	}
+	// The write may have persisted even though it failed, so the queue reloads to read the assignment from
+	// persistence. Skip the final update, which would overwrite it with the in-memory state.
+	c.logger.Error("Persistent store operation failure",
+		tag.StoreOperationUpdateTaskQueue,
+		tag.Error(err),
+		tag.TaskQueueName(c.queueKey().PersistenceName()),
+		tag.TaskQueueType(c.queueKey().TaskType()))
+	c.skipFinalUpdate.Store(true)
+	c.pqMgr.UnloadFromPartitionManager(unloadCauseOtherError)
+	return err
 }
 
 func (c *priBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {
