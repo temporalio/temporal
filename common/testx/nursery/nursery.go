@@ -13,7 +13,12 @@ import (
 	"go.temporal.io/testx/testcontext"
 )
 
-const gracePeriod = 10 * time.Second
+const (
+	gracePeriod = 10 * time.Second
+	// minGrace is the shortest join, so goroutines that were just canceled can exit
+	// even when the test context has already ended.
+	minGrace = time.Second
+)
 
 var (
 	states          sync.Map // testing.TB to *testState
@@ -240,11 +245,29 @@ func (s *testState) finished(t *T) {
 	}
 }
 
+// grace returns how long the join waits for goroutines: the grace period, or less
+// when the test context ends sooner, but never less than minGrace.
+// It reads the context that Context or T.Context already created and never creates one.
+func (s *testState) grace() time.Duration {
+	s.contextMu.Lock()
+	ctx := s.joined
+	s.contextMu.Unlock()
+	if ctx == nil {
+		return gracePeriod
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return gracePeriod
+	}
+	return min(gracePeriod, max(time.Until(deadline), minGrace))
+}
+
 func (s *testState) join(cleanup bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.running) > 0 && !s.closed {
-		timer := time.NewTimer(gracePeriod)
+		grace := s.grace()
+		timer := time.NewTimer(grace)
 		defer timer.Stop()
 		for len(s.running) > 0 && !s.closed {
 			idle := s.idle
@@ -257,7 +280,7 @@ func (s *testState) join(cleanup bool) {
 				if !s.closed && len(s.running) > 0 {
 					s.closed = true
 					for _, site := range s.running {
-						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", site.file, site.line, gracePeriod)
+						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", site.file, site.line, grace)
 					}
 				}
 				return

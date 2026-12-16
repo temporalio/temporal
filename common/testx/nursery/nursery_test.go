@@ -345,7 +345,7 @@ func (s *GoroutineSuite) TestFailureAfterBodyReturnsOmitsHintForExpiredContext()
 			ctx := t.Context()
 			<-ctx.Done()
 			expired <- context.Cause(ctx)
-			<-time.After(time.Second)
+			<-time.After(500 * time.Millisecond)
 			t.Errorf("worker failed")
 		})
 
@@ -386,6 +386,30 @@ func (s *GoroutineSuite) TestJoinTimeoutAndLateError() {
 			})
 		})
 	}
+}
+
+func (s *GoroutineSuite) TestJoinWaitsNoLongerThanTheTestContext() {
+	s.Synctest(func(s *GoroutineSuite) {
+		tb := newRecordingTB(s.T())
+		testcontext.For(tb, testcontext.WithTimeout(3*time.Second))
+		nursery.Context(tb)
+		release, finished := make(chan struct{}, 1), make(chan struct{})
+
+		_, file, line, _ := runtime.Caller(0)
+		nursery.Go(tb, func(t *nursery.T) {
+			defer close(finished)
+			<-release
+		})
+
+		start := time.Now()
+		nurseryjoin.Join(tb)
+		s.Equal(3*time.Second, time.Since(start))
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 3s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
+
+		tb.finish()
+		s.Snd(release, struct{}{})
+		s.Rcv(finished)
+	})
 }
 
 func (s *GoroutineSuite) TestCleanupCancelsAndJoins() {
