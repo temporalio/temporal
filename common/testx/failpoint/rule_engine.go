@@ -1,9 +1,7 @@
 package failpoint
 
 import (
-	"cmp"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -161,7 +159,7 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	if !c.key.activated {
 		return ruleResult{}
 	}
-	n := c.key.next(scope)
+	n := c.key.next()
 	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
 		return ruleResult{}
 	}
@@ -177,67 +175,16 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	return result
 }
 
-// The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
-// Further pairs are ignored.
-// maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
-// their executions fire depends on arrival order.
-const (
-	maxScopeValues = 4
-	maxScopes      = 1 << 14
-)
-
-// scopeKey identifies a scope's counter. The scope is not hashed into a draw, so it needn't be the
-// same across runs; it only has to tell scopes apart within one run.
-type scopeKey [maxScopeValues]ScopeValue
-
 type keyState struct {
-	activated   bool
-	nameMix     uint64
-	counters    syncMap[scopeKey, *atomic.Uint64]
-	admissionMu sync.Mutex
-	scopes      int
-	overflow    atomic.Uint64
+	activated bool
+	nameMix   uint64
+	// executions counts the executions of the key under the rule, over all scopes that the rule
+	// matches. The count is the number of an execution in its draws, so a seed replays the same
+	// decisions only if the executions of a key arrive in the same order.
+	executions atomic.Uint64
 }
 
-// next returns the number of the next execution of the key under the scope.
-func (k *keyState) next(scope Scope) uint64 {
-	return k.counter(scopeKeyOf(scope)).Add(1)
-}
-
-// scopeKeyOf returns the key of the counter of a scope: its first maxScopeValues pairs, sorted. A scope
-// of more pairs is sorted before it is cut, so the same pairs select the same counter in any order.
-func scopeKeyOf(scope Scope) scopeKey {
-	var key scopeKey
-	if len(scope) > len(key) {
-		scope = slices.Clone(scope)
-		slices.SortFunc(scope, compareScopeValues)
-	}
-	n := copy(key[:], scope)
-	slices.SortFunc(key[:n], compareScopeValues)
-	return key
-}
-
-func (k *keyState) counter(key scopeKey) *atomic.Uint64 {
-	if c, ok := k.counters.load(key); ok {
-		return c
-	}
-	k.admissionMu.Lock()
-	defer k.admissionMu.Unlock()
-	if c, ok := k.counters.load(key); ok {
-		return c
-	}
-	if k.scopes >= maxScopes {
-		return &k.overflow
-	}
-	c := new(atomic.Uint64)
-	k.counters.store(key, c)
-	k.scopes++
-	return c
-}
-
-func compareScopeValues(a, b ScopeValue) int {
-	if order := cmp.Compare(a.dimension.name, b.dimension.name); order != 0 {
-		return order
-	}
-	return cmp.Compare(a.value, b.value)
+// next returns the number of the next execution of the key.
+func (k *keyState) next() uint64 {
+	return k.executions.Add(1)
 }
