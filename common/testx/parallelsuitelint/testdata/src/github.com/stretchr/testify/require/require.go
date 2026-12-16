@@ -8,6 +8,7 @@ type TestingT interface {
 }
 
 func (*Assertions) Equal(any, any, ...any) {}
+func (*Assertions) FailNow(string, ...any) {}
 func (*Assertions) NoError(error, ...any)  {}
 func Equal(TestingT, any, any, ...any)     {}
 func NoError(TestingT, error, ...any)      {}
