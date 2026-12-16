@@ -57,7 +57,7 @@ func (k Switch) newHandle() *SwitchFailpoint {
 }
 
 // Trip reports whether the switch is on for the scope. Among the failpoints registered for the key,
-// the one whose matcher matches the scope applies; one without a matcher applies when no other
+// the most specific unspent match applies; one without a matcher applies when no other
 // matches. A failpoint that applies decides, even when it is off. Otherwise the first rule that
 // matches the key and the scope decides; see Registry.SetRules.
 //
@@ -67,11 +67,11 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 		return false
 	}
 	key := k.registryKey()
-	if fp := lookupRegistered[bool](registry, key, scope); fp != nil {
-		on, _ := fp.execute(context.Background(), &registry.handlers, nil)
+	ctx := context.Background()
+	if on, applies, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
 		return on
 	}
-	return registry.fireRule(context.Background(), key, scope).fired
+	return registry.fireRule(ctx, key, scope).fired
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.
@@ -89,8 +89,23 @@ func (k FaultKey) registryKey() registryKey {
 	return registryKey{name: k.name, kind: kindFault}
 }
 
-func (k FaultKey) newHandle() *Failpoint[error] {
-	return &Failpoint[error]{key: k.registryKey()}
+func (k FaultKey) newHandle() *FaultFailpoint {
+	return &FaultFailpoint{key: k.registryKey()}
+}
+
+// HasCandidates reports whether any registration or rule addresses this key, before checking scope.
+func (k FaultKey) HasCandidates(registry *Registry) bool {
+	if registry == nil {
+		return false
+	}
+	key := k.registryKey()
+	snapshot := registry.snapshot()
+	for _, registration := range snapshot.registrations[key] {
+		if !registration.entry.isSpent() {
+			return true
+		}
+	}
+	return snapshot.rules != nil && len(snapshot.rules.candidates(key)) > 0
 }
 
 // Fail returns the configured error, or nil if no error is injected. When no registered failpoint
@@ -112,8 +127,7 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
 	key := k.registryKey()
-	if fp := lookupRegistered[error](registry, key, scope); fp != nil {
-		value, err := fp.execute(ctx, &registry.handlers, arg)
+	if value, applies, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
 		if err != nil {
 			return err
 		}
@@ -133,9 +147,20 @@ func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any
 	return result.err
 }
 
-func lookupRegistered[T any](registry *Registry, key registryKey, scope Scope) *Failpoint[T] {
-	if fp, ok := registry.lookup(key, scope).(*Failpoint[T]); ok {
-		return fp
+func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, error) {
+	var skip []entry
+	for {
+		fp, ok := registry.lookup(key, scope, skip).(*Failpoint[T])
+		if !ok {
+			var zero T
+			return zero, false, nil
+		}
+		value, applies, err := fp.execute(ctx, &registry.handlers, arg)
+		if applies {
+			return value, true, err
+		}
+		// Another execution spent the action after lookup selected it, or a When predicate rejected
+		// this execution: look for a less specific registration.
+		skip = append(skip, fp.asEntry())
 	}
-	return nil
 }

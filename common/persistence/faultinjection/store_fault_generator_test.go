@@ -164,83 +164,72 @@ func (s *storeFaultInjectorSuite) TestStoreNotConfigured() {
 	s.NotNil(resp2)
 }
 
-func (s *storeFaultInjectorSuite) TestRuntimeInjectorPrecedence() {
+func (s *storeFaultInjectorSuite) TestFailpointsAndLegacyInjectionAreExclusive() {
 	request := &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns"}
-	var calls []string
-	record := func(name string, err error) config.FaultInjector {
-		return func(target config.FaultInjectionTarget) error {
-			s.Equal(config.FaultInjectionTarget{Store: config.ExecutionStoreName, Method: "GetWorkflowExecution", Request: request}, target)
-			calls = append(calls, name)
-			return err
+	legacy := errors.New("legacy callback error")
+	cfg := &config.FaultInjection{}
+	//nolint:staticcheck // Tests the deprecated config injector.
+	cfg.Injector = func(target config.FaultInjectionTarget) error {
+		if target.Method != "GetWorkflowExecution" {
+			return nil
 		}
+		return legacy
 	}
-	errExtra := errors.New("extra")
+	newStore := func(s *storeFaultInjectorSuite, registry *failpoint.Registry) persistence.ExecutionStore {
+		ctrl := gomock.NewController(s.T())
+		baseFactory := mock.NewMockDataStoreFactory(ctrl)
+		baseFactory.EXPECT().NewExecutionStore().Return(mock.NewMockExecutionStore(ctrl), nil)
+		store, err := NewFaultInjectionDatastoreFactory(cfg, baseFactory, registry).NewExecutionStore()
+		s.NoError(err)
+		return store
+	}
 
-	ctrl := gomock.NewController(s.T())
-	baseFactory := mock.NewMockDataStoreFactory(ctrl)
-	baseStore := mock.NewMockExecutionStore(ctrl)
-	baseFactory.EXPECT().NewExecutionStore().Return(baseStore, nil)
+	s.Run("a failpoint of the called method panics", func(s *storeFaultInjectorSuite) {
+		registry := failpoint.NewRegistry()
+		failpointtest.Inject(s.T(), registry, FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(), failpointtest.MayNotFire()).
+			Return(errors.New("failpoint error"))
 
-	factory := NewFaultInjectionDatastoreFactory(
-		&config.FaultInjection{Injector: record("config", nil)}, //nolint:staticcheck // Tests the deprecated config injector.
-		baseFactory,
-		nil,
-		record("first", nil),
-		nil,
-		record("second", errExtra),
-		record("third", nil),
-	)
-	store, err := factory.NewExecutionStore()
-	s.NoError(err)
+		s.Panics(func() { _, _ = newStore(s, registry).GetWorkflowExecution(s.Context(), request) })
+	})
 
-	_, err = store.GetWorkflowExecution(s.Context(), request)
-	s.ErrorIs(err, errExtra)
-	s.Equal([]string{"config", "first", "second"}, calls)
+	s.Run("a failpoint of another method leaves the legacy injection", func(s *storeFaultInjectorSuite) {
+		registry := failpoint.NewRegistry()
+		failpointtest.Inject(s.T(), registry, FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before(), failpointtest.MayNotFire()).
+			Return(errors.New("failpoint error"))
+
+		_, err := newStore(s, registry).GetWorkflowExecution(s.Context(), request)
+		s.ErrorIs(err, legacy)
+	})
 }
 
-func (s *storeFaultInjectorSuite) TestFailpointsAndOtherInjectionAreExclusive() {
-	for _, tc := range []struct {
-		name string
-		cfg  *config.FaultInjection
-	}{
-		{
-			name: "config",
-			cfg: &config.FaultInjection{
-				Targets: config.FaultInjectionTargets{
-					DataStores: map[config.DataStoreName]config.FaultInjectionDataStoreConfig{
-						config.ExecutionStoreName: {
-							Methods: map[string]config.FaultInjectionMethodConfig{
-								"GetWorkflowExecution": {Errors: map[string]float64{"Timeout": 1}},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			name: "injector",
-			cfg: &config.FaultInjection{
-				Injector: func(config.FaultInjectionTarget) error { return nil }, //nolint:staticcheck // Tests the deprecated config injector.
-			},
-		},
-	} {
-		s.Run(tc.name, func(s *storeFaultInjectorSuite) {
-			ctrl := gomock.NewController(s.T())
-			baseFactory := mock.NewMockDataStoreFactory(ctrl)
-			baseFactory.EXPECT().NewExecutionStore().Return(mock.NewMockExecutionStore(ctrl), nil)
-			registry := failpoint.NewRegistry()
-			failpointtest.Inject(
-				s.T(),
-				registry,
-				FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(),
-				failpointtest.MayNotFire(),
-			).Return(errors.New("injected"))
-			store, err := NewFaultInjectionDatastoreFactory(tc.cfg, baseFactory, registry).NewExecutionStore()
-			s.NoError(err)
+type scopeCountingRequest struct {
+	scopeReads int
+}
 
-			s.Panics(func() {
-				_, _ = store.GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{})
-			})
-		})
-	}
+func (r *scopeCountingRequest) RequestScope() persistence.RequestScope {
+	r.scopeReads++
+	return persistence.RequestScope{}
+}
+
+func (s *storeFaultInjectorSuite) TestScopeExtractionRequiresKeyCandidate() {
+	registry := failpoint.NewRegistry()
+	inject := failpointFaultInjector(registry, false)
+	const store = config.ExecutionStoreName
+	request := &scopeCountingRequest{}
+	target := config.FaultInjectionTarget{Store: store, Method: "GetWorkflowExecution", Request: request}
+	unrelated := failpoint.New(FailpointWrapper(store, "CreateWorkflowExecution").Before())
+	registry.Set(unrelated, failpoint.AnyScope)
+
+	s.Nil(inject(s.Context(), target))
+	s.Zero(request.scopeReads)
+
+	after := failpoint.New(FailpointWrapper(store, target.Method).After())
+	injected := errors.New("after error")
+	after.Return(injected)
+	registry.Set(after, failpoint.AnyScope)
+
+	fault := inject(s.Context(), target)
+	s.NotNil(fault)
+	s.ErrorIs(fault.after(nil, nil), injected)
+	s.Equal(1, request.scopeReads)
 }

@@ -4,14 +4,14 @@ type (
     // {{$decorator}} implements {{.Interface.Name}} interface with fault injection.
     {{$decorator}} struct {
         {{.Interface.Type}}
-        generator faultGenerator
+        generator *storeFaultInjector
     }
 )
 
 // new{{upFirst $decorator}} returns {{$decorator}}.
 func new{{upFirst $decorator}} (
     baseStore {{.Interface.Type}},
-    generator faultGenerator,
+    generator *storeFaultInjector,
 ) *{{$decorator}} {
     return &{{$decorator}} {
         {{.Interface.Name}}: baseStore,

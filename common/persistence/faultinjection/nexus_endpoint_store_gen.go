@@ -16,14 +16,14 @@ type (
 	// faultInjectionNexusEndpointStore implements NexusEndpointStore interface with fault injection.
 	faultInjectionNexusEndpointStore struct {
 		_sourcePersistence.NexusEndpointStore
-		generator faultGenerator
+		generator *storeFaultInjector
 	}
 )
 
 // newFaultInjectionNexusEndpointStore returns faultInjectionNexusEndpointStore.
 func newFaultInjectionNexusEndpointStore(
 	baseStore _sourcePersistence.NexusEndpointStore,
-	generator faultGenerator,
+	generator *storeFaultInjector,
 ) *faultInjectionNexusEndpointStore {
 	return &faultInjectionNexusEndpointStore{
 		NexusEndpointStore: baseStore,
