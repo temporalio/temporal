@@ -242,7 +242,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		}
 	}
 
-	// TODO(W4): Share versioning transitions with the CHASM workflow activity adapter.
+	// TODO: Share versioning transitions with the CHASM workflow activity adapter.
 	//nolint:staticcheck // Legacy versioned workers also cannot start CHASM-backed workflow activities yet.
 	if (request.GetVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED || request.GetWorkerVersionStamp().GetUseVersioning()) && ms.ChasmEnabled() {
 		wf, _, err := ms.ChasmWorkflowComponentReadOnly(ctx)

@@ -6093,7 +6093,7 @@ func (ms *MutableStateImpl) AddWorkflowExecutionOptionsUpdatedEvent(
 		return nil, err
 	}
 
-	// TODO(W5): Integrate time skipping with CHASM activity clocks before allowing this combination.
+	// TODO: Integrate time skipping with CHASM activity clocks before allowing this combination.
 	if timeSkippingConfig.GetEnabled() && ms.ChasmEnabled() {
 		wf, _, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
 		if err != nil {
@@ -6105,7 +6105,7 @@ func (ms *MutableStateImpl) AddWorkflowExecutionOptionsUpdatedEvent(
 		}
 	}
 
-	// TODO(W4): Allow versioning changes once CHASM-backed activities use workflow routing/deployment rules.
+	// TODO: Allow versioning changes once CHASM-backed activities use workflow routing/deployment rules.
 	if versioningOverride != nil && ms.ChasmEnabled() {
 		wf, _, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
 		if err != nil {
