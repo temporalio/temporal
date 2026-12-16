@@ -74,6 +74,110 @@ func TestActivityClientTestSuite(t *testing.T) {
 	parallelsuite.Run(t, &ActivityClientTestSuite{})
 }
 
+type workflowActivityOperatorSuite struct {
+	parallelsuite.Suite[*workflowActivityOperatorSuite]
+}
+
+func TestWorkflowActivityOperatorSuite(t *testing.T) {
+	parallelsuite.Run(t, &workflowActivityOperatorSuite{})
+}
+
+func (s *workflowActivityOperatorSuite) TestChasmActivityTimeoutAfterHandoffDisabled() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{MaxAttempts: 1, StartToClose: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+	}})
+	a.driveEvent(t, model.StartToCloseElapses)
+	timeout := a.timeoutInfo(t)
+	require.True(t, timeout.terminal)
+	require.Equal(t, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, timeout.timeout)
+	require.Nil(t, a.pendingActivityInfo(t))
+}
+
+func (s *workflowActivityOperatorSuite) TestMixedOwnerPendingActivityLimit() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.NumPendingActivitiesLimitError, 2), testcore.WithDisableTestloggerFailure())
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	client := env.FrontendClient()
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	schedule := func(id string) error {
+		t.Helper()
+		_, err := client.SignalWorkflowExecution(a.testContext(), &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "schedule-" + id,
+		})
+		require.NoError(t, err)
+		task, err := client.PollWorkflowTaskQueue(a.testContext(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue}, Identity: "test",
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, task.GetTaskToken())
+		_, err = client.RespondWorkflowTaskCompleted(a.testContext(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: id, ActivityType: env.Tv().ActivityType(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue},
+					StartToCloseTimeout: durationpb.New(time.Minute),
+				}},
+			}},
+		})
+		return err
+	}
+	require.NoError(t, schedule("legacy"))
+	description, err := client.DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, description.GetPendingActivities(), 2)
+	require.ErrorContains(t, schedule("over-limit"), "PendingActivitiesLimitExceeded")
+	history, err := client.GetWorkflowExecutionHistory(a.testContext(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	foundLimit := false
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetWorkflowTaskFailedEventAttributes().GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_PENDING_ACTIVITIES_LIMIT_EXCEEDED {
+			foundLimit = true
+		}
+	}
+	require.True(t, foundLimit, "legacy and CHASM activities must share the pending activity limit")
+	description, err = client.DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, description.GetPendingActivities(), 2)
+}
+
+func (s *workflowActivityOperatorSuite) TestCompletionTransactionSizeLimit() {
+	for _, tc := range []struct {
+		name  string
+		chasm bool
+	}{{name: "WorkflowActivity"}, {name: "ChasmWorkflowActivity", chasm: true}} {
+		s.Run(tc.name, func(s *workflowActivityOperatorSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t,
+				testcore.WithDynamicConfig(dynamicconfig.TransactionSizeLimit, 4096),
+				testcore.WithDisableTestloggerFailure(),
+			)
+			cfg := activityConfig{MaxAttempts: 1}
+			if tc.chasm {
+				cfg.HandoffOptions = &activitypb.HandoffOptions{}
+			}
+			a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+			_, err := env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(),
+				Result: payloads.EncodeBytes(make([]byte, 10*1024)),
+			})
+			require.ErrorContains(t, err, "transaction size", "a completion larger than the persistence transaction limit must not be accepted")
+			require.NotNil(t, a.pendingActivityInfo(t), "the rejected completion must not partially close the activity")
+			require.NoError(t, a.rpc(t, model.Complete), "the original worker token must remain valid after the rejected completion")
+		})
+	}
+}
+
 func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringBackoff() {
 	env := testcore.NewEnv(s.T())
 	// We have activity that always fails.

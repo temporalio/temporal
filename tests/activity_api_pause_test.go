@@ -19,8 +19,12 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	contextpropagationspb "go.temporal.io/server/api/contextpropagation/v1"
+	"go.temporal.io/server/chasm/lib/activity/model"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/tests/testcore"
@@ -102,6 +106,141 @@ func pauseAPIs() []activityPauseAPI {
 			},
 		},
 	}
+}
+
+func (s *workflowActivityOperatorSuite) TestActivityRequestReplay() {
+	s.Run("UnpauseAfterPause", (*workflowActivityOperatorSuite).runChasmWorkflowUnpauseReplay)
+	s.Run("PauseAfterUnpause", (*workflowActivityOperatorSuite).runChasmWorkflowPauseReplayAfterUnpause)
+	s.Run("UnpauseAfterResponseFailure", (*workflowActivityOperatorSuite).runChasmWorkflowUnpauseReplayAfterResponseFailure)
+	s.Run("UnpauseAfterPersistenceFailure", (*workflowActivityOperatorSuite).runChasmWorkflowUnpausePersistenceFailure)
+}
+
+func (s *workflowActivityOperatorSuite) runChasmWorkflowUnpauseReplay() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+	client := env.FrontendClient()
+	capture := env.StartNamespaceMetricCapture()
+	unpause := &workflowservice.UnpauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "unpause-once", Identity: "test", Reason: "resume",
+	}
+	_, err := client.UnpauseActivityExecution(a.testContext(), unpause)
+	require.NoError(t, err)
+	_, err = client.PauseActivityExecution(a.testContext(), &workflowservice.PauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "later-pause", Identity: "test",
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseActivityExecution(a.testContext(), unpause)
+	require.NoError(t, err)
+	require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, a.activityInfo(t).RunState)
+	require.Len(t, capture.Metric(metrics.ActivityUnpause.Name()), 1, "replay must not record an additional unpause")
+	reset := &workflowservice.ResetActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "reset-once", KeepPaused: true, Identity: "test",
+	}
+	_, err = client.ResetActivityExecution(a.testContext(), reset)
+	require.NoError(t, err)
+	_, err = client.ResetActivityExecution(a.testContext(), reset)
+	require.NoError(t, err, "a replay must not be rejected as a new pending reset")
+	require.Len(t, capture.Metric(metrics.ActivityReset.Name()), 1, "replay must not record an additional reset")
+	reset.RequestId = "different-reset"
+	_, err = client.ResetActivityExecution(a.testContext(), reset)
+	require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition), "a distinct reset must not be mistaken for a replay")
+}
+
+func (s *workflowActivityOperatorSuite) runChasmWorkflowPauseReplayAfterUnpause() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+	client := env.FrontendClient()
+	pause := &workflowservice.PauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "pause-once", Identity: "test", Reason: "inspect replay",
+	}
+	_, err := client.PauseActivityExecution(a.testContext(), pause)
+	require.NoError(t, err)
+	paused := a.pendingActivityInfo(t)
+	require.True(t, paused.GetPaused())
+	require.Equal(t, "test", paused.GetPauseInfo().GetManual().GetIdentity())
+	require.Equal(t, "inspect replay", paused.GetPauseInfo().GetManual().GetReason())
+	_, err = client.UnpauseActivityExecution(a.testContext(), &workflowservice.UnpauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "later-unpause", Identity: "test",
+	})
+	require.NoError(t, err)
+	require.False(t, a.pendingActivityInfo(t).GetPaused())
+	_, err = client.PauseActivityExecution(a.testContext(), pause)
+	require.NoError(t, err)
+	require.False(t, a.pendingActivityInfo(t).GetPaused(), "replaying the original pause must not undo a later unpause")
+	require.NoError(t, a.rpc(t, model.Complete), "replay must preserve the active worker token")
+}
+
+func (s *workflowActivityOperatorSuite) runChasmWorkflowUnpauseReplayAfterResponseFailure() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+	client := env.FrontendClient()
+	request := &workflowservice.UnpauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "unpause-response-failure", Identity: "test",
+	}
+	var injected atomic.Bool
+	removeFault := env.InjectResponseFault(func(req, _ any, handlerErr error) error {
+		frontendRequest, ok := req.(*workflowservice.UnpauseActivityExecutionRequest)
+		if ok && handlerErr == nil && frontendRequest.GetRequestId() == request.GetRequestId() && injected.CompareAndSwap(false, true) {
+			return serviceerror.NewInvalidArgument("injected response failure after unpause")
+		}
+		return nil
+	})
+	_, err := client.UnpauseActivityExecution(a.testContext(), request)
+	require.ErrorContains(t, err, "injected response failure after unpause")
+	removeFault()
+	require.False(t, a.pendingActivityInfo(t).GetPaused(), "the unpause must have committed before the response failed")
+	_, err = client.PauseActivityExecution(a.testContext(), &workflowservice.PauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "pause-after-response-failure", Identity: "test",
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseActivityExecution(a.testContext(), request)
+	require.NoError(t, err)
+	require.True(t, a.pendingActivityInfo(t).GetPaused(), "replaying the committed request must not undo the later pause")
+}
+
+func (s *workflowActivityOperatorSuite) runChasmWorkflowUnpausePersistenceFailure() {
+	t := s.T()
+	var workflowID atomic.Pointer[string]
+	var armed, injected atomic.Bool
+	fault := testcore.InjectPersistenceFault(func(target config.FaultInjectionTarget) error {
+		request, ok := target.Request.(*persistence.InternalUpdateWorkflowExecutionRequest)
+		id := workflowID.Load()
+		if ok && id != nil && request.UpdateWorkflowMutation.WorkflowID == *id && armed.CompareAndSwap(true, false) {
+			injected.Store(true)
+			return serviceerror.NewInvalidArgument("injected failure before workflow persistence")
+		}
+		return nil
+	}, testcore.WithStore(config.ExecutionStoreName), testcore.WithMethod("UpdateWorkflowExecution"))
+	env := newActivityParityEnv(t, fault)
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+	workflowID.Store(&a.workflowID)
+	request := &workflowservice.UnpauseActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		ActivityId: a.activityID, RequestId: "unpause-persistence-failure", Identity: "test",
+	}
+	armed.Store(true)
+	_, err := env.FrontendClient().UnpauseActivityExecution(a.testContext(), request)
+	require.Error(t, err)
+	require.True(t, injected.Load(), "the targeted workflow persistence failure must fire")
+	require.True(t, a.pendingActivityInfo(t).GetPaused(), "a failed persistence write must leave the activity paused")
+	_, err = env.FrontendClient().UnpauseActivityExecution(a.testContext(), request)
+	require.NoError(t, err, "the same request must be retryable after its write failed")
+	require.False(t, a.pendingActivityInfo(t).GetPaused())
+	require.NoError(t, a.rpc(t, model.Complete), "the original worker token must remain valid")
 }
 
 func TestActivityApiPauseClientTestSuite(t *testing.T) {
