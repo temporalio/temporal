@@ -26,8 +26,8 @@ func TestActivityReschedulingUsesVirtualTime(t *testing.T) {
 	}{
 		{
 			name: "Unpause",
-			run: func(_ context.Context, ms historyi.MutableState, ai *persistencespb.ActivityInfo) error {
-				return UnpauseActivity(ms, ai, false, false, 0, "", "", "")
+			run: func(ctx context.Context, ms historyi.MutableState, ai *persistencespb.ActivityInfo) error {
+				return UnpauseActivity(ctx, ms, ai, false, false, 0, "", "", "")
 			},
 		},
 		{

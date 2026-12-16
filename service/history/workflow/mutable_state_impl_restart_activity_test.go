@@ -154,7 +154,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_activity_has_no_retry_policy
 	s.activity.HasRetryPolicy = false
 	s.onActivityCreate.activitySize = s.activity.Size()
 
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 
 	s.NoError(err, "activity which has no retry policy should not be retried but it failed")
 	s.Equal(enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET, state)
@@ -166,7 +166,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_activity_has_pending_cancel_
 	s.activity.CancelRequested = true
 	s.onActivityCreate.activitySize = s.activity.Size()
 
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 
 	s.NoError(err, "activity which has no retry policy should not be retried but it failed")
 	s.Equal(enumspb.RETRY_STATE_CANCEL_REQUESTED, state)
@@ -183,7 +183,7 @@ func (s *retryActivitySuite) TestRetryActivity_should_be_scheduled_when_next_bac
 	s.mutableState.taskGenerator = taskGeneratorMock
 
 	// second := time.Second
-	_, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	_, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 	s.NoError(err)
 	s.Equal(s.onActivityCreate.mutableStateApproximateSize-s.onActivityCreate.activitySize+s.activity.Size(), s.mutableState.approximateSize)
 	s.Equal(s.activity.Version, s.mutableState.currentVersion)
@@ -204,7 +204,7 @@ func (s *retryActivitySuite) TestRetryActivity_should_clear_per_attempt_fields()
 	s.activity.StartedClock = &clockspb.VectorClock{ClusterId: 1, ShardId: 1, Clock: 42}
 	s.activity.StartedTime = timestamppb.Now()
 
-	_, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	_, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 	s.Require().NoError(err)
 
 	s.Nil(s.activity.StartedClock, "StartedClock should be cleared on retry")
@@ -222,7 +222,7 @@ func (s *retryActivitySuite) TestRetryActivity_should_be_scheduled_when_next_ret
 	s.mutableState.taskGenerator = taskGeneratorMock
 
 	s.failure.GetApplicationFailureInfo().NextRetryDelay = durationpb.New(time.Minute)
-	_, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	_, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 	s.NoError(err)
 	s.Equal(s.onActivityCreate.mutableStateApproximateSize-s.onActivityCreate.activitySize+s.activity.Size(), s.mutableState.approximateSize)
 	s.Equal(s.activity.Version, s.mutableState.currentVersion)
@@ -242,7 +242,7 @@ func (s *retryActivitySuite) TestRetryActivity_next_retry_delay_should_override_
 
 	s.failure.GetApplicationFailureInfo().NextRetryDelay = durationpb.New(3 * time.Minute)
 	s.activity.RetryMaximumInterval = durationpb.New(2 * time.Minute) // set retry max interval to be less than next retry delay duration.
-	_, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	_, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 	s.NoError(err)
 	s.Equal(s.activity.Attempt, nextAttempt)
 
@@ -256,7 +256,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_no_next_backoff_interval_sho
 	s.mutableState.timeSource = s.timeSource
 	s.moveClockBeyondActivityExpirationTime()
 
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_TIMEOUT, state, "wrong state")
@@ -278,7 +278,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_task_can_not_be_generated_sh
 	s.mutableState.taskGenerator = taskGeneratorMock
 
 	s.nextBackoffStub.onNextCallReturn(time.Second, enumspb.RETRY_STATE_IN_PROGRESS)
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 	s.Error(err, e.Error())
 	s.Equal(
 		enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR,
@@ -291,7 +291,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_task_can_not_be_generated_sh
 func (s *retryActivitySuite) TestRetryActivity_when_workflow_is_not_mutable_should_fail() {
 	s.mutableState.executionState.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
 
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 
 	s.Error(ErrWorkflowFinished, err.Error(), "when workflow finished should get error stating it")
 	s.Equal(enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, state)
@@ -306,7 +306,7 @@ func (s *retryActivitySuite) TestRetryActivity_when_failure_in_list_of_not_retry
 	s.activity.RetryNonRetryableErrorTypes = []string{"application-failure-type"}
 	s.onActivityCreate.activitySize = s.activity.Size()
 
-	state, err := s.mutableState.RetryActivity(s.activity, s.failure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, s.failure)
 
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, state, "wrong state want NON_RETRYABLE_FAILURE got %v", state)
@@ -330,7 +330,7 @@ func (s *retryActivitySuite) TestRetryActivity_ScheduleToStartTimeout_should_ret
 		},
 	}
 
-	state, err := s.mutableState.RetryActivity(s.activity, scheduleToStartFailure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, scheduleToStartFailure)
 
 	s.Require().NoError(err)
 	s.Equal(enumspb.RETRY_STATE_TIMEOUT, state, "ScheduleToStart timeout should return RETRY_STATE_TIMEOUT, got %v", state)
@@ -354,7 +354,7 @@ func (s *retryActivitySuite) TestRetryActivity_ScheduleToCloseTimeout_should_ret
 		},
 	}
 
-	state, err := s.mutableState.RetryActivity(s.activity, scheduleToCloseFailure)
+	state, err := s.mutableState.RetryActivity(s.T().Context(), s.activity, scheduleToCloseFailure)
 
 	s.Require().NoError(err)
 	s.Equal(enumspb.RETRY_STATE_TIMEOUT, state, "ScheduleToClose timeout should return RETRY_STATE_TIMEOUT, got %v", state)

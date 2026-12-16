@@ -14,6 +14,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
@@ -144,15 +145,12 @@ func (s *activityOptionsSuite) TestLegacyActivityRejectsHandoffOptIn() {
 	}
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
-	s.mockMutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), ai.GetScheduledEventId()).Return(nil, nil, nil).AnyTimes()
-	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
 		Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
 		ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
 		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
 	}, string(tests.NamespaceID), "")
-	s.Error(err, "a legacy-owned activity must not opt into handoff through an options update")
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument), "a legacy-owned activity must not opt into handoff through an options update")
 }
 
 func (s *activityOptionsSuite) TestLegacyActivityIgnoresUnselectedHandoffOptions() {
@@ -167,7 +165,7 @@ func (s *activityOptionsSuite) TestLegacyActivityIgnoresUnselectedHandoffOptions
 	s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
 	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
 	s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
-	_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
 		Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
 		ActivityOptions: &activitypb.ActivityOptions{
 			HandoffOptions: &activitypb.HandoffOptions{}, StartToCloseTimeout: durationpb.New(2 * time.Minute),
@@ -241,7 +239,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsWfNotRunning() {
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false)
 
-	_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 	s.Error(err)
 	s.ErrorAs(err, &consts.ErrWorkflowCompleted)
 }
@@ -263,7 +261,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsWfNoActivity() {
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	s.mockMutableState.EXPECT().GetActivityByActivityID(gomock.Any()).Return(nil, false)
-	_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 	s.Error(err)
 	s.ErrorAs(err, &consts.ErrActivityNotFound)
 }
@@ -327,6 +325,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsAcceptance() {
 	}
 
 	response, _, err := processActivityOptionsRequest(
+		s.T().Context(),
 		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 
 	s.NoError(err)
@@ -428,6 +427,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsRejectsInvalidMergedRet
 	s.mockMutableState.EXPECT().GetActivityByActivityID("activity_id").Return(activityInfo, true)
 
 	_, _, err := processActivityOptionsRequest(
+		s.T().Context(),
 		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 	s.ErrorContains(err, "MaximumInterval cannot be less than InitialInterval")
 }
@@ -590,7 +590,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_PerNSTQ_Blocked() {
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	s.mockMutableState.EXPECT().GetActivityByActivityID("activity_id").Return(activityInfo, true)
 
-	_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 	s.Error(err)
 	s.Contains(err.Error(), "internal per-namespace task queue")
 }
@@ -625,7 +625,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_PerNSTQ_Allowed() {
 	s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
 	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
 
-	resp, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	resp, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
 	s.NoError(err)
 	s.NotNil(resp)
 }

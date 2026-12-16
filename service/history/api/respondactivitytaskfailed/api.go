@@ -121,7 +121,7 @@ func Invoke(
 			hasTimeSkippingClockOffset = workflow.NewTimeSkippingInfoUtil(mutableState.GetExecutionInfo().GetTimeSkippingInfo()).HasTimeSkippingClockOffset()
 			taskQueue = ai.TaskQueue
 			mutableState.RecordLastActivityCompleteTime(ai)
-			retryState, err := mutableState.RetryActivity(ai, failure)
+			retryState, err := mutableState.RetryActivity(ctx, ai, failure)
 			if err != nil {
 				return nil, err
 			}

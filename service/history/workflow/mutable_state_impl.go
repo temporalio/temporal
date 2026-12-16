@@ -7053,6 +7053,7 @@ func (ms *MutableStateImpl) ApplyChildWorkflowExecutionTimedOutEvent(
 }
 
 func (ms *MutableStateImpl) RetryActivity(
+	ctx context.Context,
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
 ) (enumspb.RetryState, error) {
@@ -7091,7 +7092,7 @@ func (ms *MutableStateImpl) RetryActivity(
 
 	// check workflow rules
 	if !ai.Paused {
-		ActivityMatchWorkflowRules(ms, ms.shard.GetTimeSource(), ms.logger, ai)
+		ActivityMatchWorkflowRules(ctx, ms, ms.shard.GetTimeSource(), ms.logger, ai)
 	}
 
 	// if activity is paused
@@ -10410,6 +10411,7 @@ func (ms *MutableStateImpl) SetSuccessorRunID(runID string) {
 // In this case this function return true.
 // If activity was not changed it will return false.
 func ActivityMatchWorkflowRules(
+	ctx context.Context,
 	ms historyi.MutableState,
 	timeSource clock.TimeSource,
 	logger log.Logger,
@@ -10447,7 +10449,7 @@ func ActivityMatchWorkflowRules(
 							RuleId: rule.GetSpec().GetId(),
 						},
 					}
-					if err = PauseActivity(ms, ai.ActivityId, pauseInfo); err != nil {
+					if err = PauseActivity(ctx, ms, ai.ActivityId, pauseInfo); err != nil {
 						logError(logger, "error pausing activity", ms.GetExecutionInfo(), ms.GetExecutionState(), tag.Error(err))
 					}
 					activityChanged = true

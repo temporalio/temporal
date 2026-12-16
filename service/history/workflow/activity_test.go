@@ -369,7 +369,7 @@ func (s *activitySuite) TestResetPausedActivityAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
 	s.NotNil(ai.PauseInfo)
@@ -407,7 +407,7 @@ func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
 	s.NotNil(ai.PauseInfo)
@@ -451,7 +451,7 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 			},
 		},
 	}
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.Require().NoError(err)
 	ai.TimerTaskStatus = TimerTaskStatusCreatedScheduleToClose |
 		TimerTaskStatusCreatedScheduleToStart |
@@ -486,7 +486,7 @@ func (s *activitySuite) TestUnpauseActivityAcceptance() {
 			},
 		},
 	}
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.Require().NoError(err)
 	ai.TimerTaskStatus = TimerTaskStatusCreatedScheduleToClose |
 		TimerTaskStatusCreatedScheduleToStart |
@@ -494,7 +494,7 @@ func (s *activitySuite) TestUnpauseActivityAcceptance() {
 		TimerTaskStatusCreatedHeartbeat
 	prevStamp := ai.Stamp
 
-	err = UnpauseActivity(s.mutableState, ai, false, false, 0, "", "", "")
+	err = UnpauseActivity(s.T().Context(), s.mutableState, ai, false, false, 0, "", "", "")
 	s.Require().NoError(err)
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by unpause")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by unpause")
@@ -511,7 +511,7 @@ func (s *activitySuite) TestUnpauseActivityWithResumeAcceptance() {
 	ai := s.AddActivityInfo()
 
 	prevStamp := ai.Stamp
-	err := PauseActivity(s.mutableState, ai.ActivityId, nil)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, nil)
 	s.NoError(err)
 	s.Nil(ai.PauseInfo)
 
@@ -541,7 +541,7 @@ func (s *activitySuite) TestUnpauseActivityWithNewRun() {
 	ai := s.AddActivityInfo()
 
 	prevStamp := ai.Stamp
-	err := PauseActivity(s.mutableState, ai.ActivityId, nil)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, nil)
 	s.NoError(err)
 
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is shouldn't change")
@@ -571,7 +571,7 @@ func (s *activitySuite) TestUnpauseActivityWithResetAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotNil(ai.PauseInfo)
 	s.Equal("rule_id", ai.PauseInfo.GetRuleId())

@@ -34,7 +34,7 @@ func Invoke(
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			mutableState := workflowLease.GetMutableState()
 			var err error
-			response, activityMetrics, err = processUnpauseActivityRequest(shardContext, mutableState, request)
+			response, activityMetrics, err = processUnpauseActivityRequest(ctx, shardContext, mutableState, request)
 			if err != nil {
 				return nil, err
 			}
@@ -70,6 +70,7 @@ func Invoke(
 }
 
 func processUnpauseActivityRequest(
+	ctx context.Context,
 	shardContext historyi.ShardContext,
 	mutableState historyi.MutableState,
 	request *historyservice.UnpauseActivityRequest,
@@ -112,12 +113,12 @@ func processUnpauseActivityRequest(
 		if !ai.GetPaused() {
 			continue
 		}
-		wf, _, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}
 		err = workflow.UnpauseActivity(
-			mutableState, ai,
+			ctx, mutableState, ai,
 			frontendRequest.GetResetAttempts(),
 			frontendRequest.GetResetHeartbeat(),
 			frontendRequest.GetJitter().AsDuration(), frontendRequest.GetIdentity(), request.GetReason(), request.GetRequestId())

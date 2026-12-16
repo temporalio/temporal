@@ -262,7 +262,7 @@ Loop:
 			continue Loop
 		}
 
-		result, err := t.processSingleActivityTimeoutTask(mutableState, timerSequenceID, activityInfo)
+		result, err := t.processSingleActivityTimeoutTask(ctx, mutableState, timerSequenceID, activityInfo)
 
 		if err != nil {
 			return err
@@ -286,6 +286,7 @@ type processingActivityTimeoutResult struct {
 }
 
 func (t *timerQueueActiveTaskExecutor) processSingleActivityTimeoutTask(
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	timerSequenceID workflow.TimerSequenceID,
 	ai *persistencespb.ActivityInfo,
@@ -307,7 +308,7 @@ func (t *timerQueueActiveTaskExecutor) processSingleActivityTimeoutTask(
 	failureMsg := fmt.Sprintf(common.FailureReasonActivityTimeout, timerSequenceID.TimerType.String())
 	timeoutFailure := failure.NewTimeoutFailure(failureMsg, timerSequenceID.TimerType)
 	activityAttemptStarted := ai.GetStartedEventId() != common.EmptyEventID
-	retryState, err := mutableState.RetryActivity(ai, timeoutFailure)
+	retryState, err := mutableState.RetryActivity(ctx, ai, timeoutFailure)
 	if err != nil {
 		return result, nil
 	}
@@ -1066,7 +1067,7 @@ func (t *timerQueueActiveTaskExecutor) processActivityWorkflowRules(
 		return nil
 	}
 
-	activityChanged := workflow.ActivityMatchWorkflowRules(ms, t.shardContext.GetTimeSource(), t.logger, ai)
+	activityChanged := workflow.ActivityMatchWorkflowRules(ctx, ms, t.shardContext.GetTimeSource(), t.logger, ai)
 	if !activityChanged {
 		return nil
 	}
