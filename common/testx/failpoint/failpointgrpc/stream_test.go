@@ -100,6 +100,34 @@ func (s *streamSuite) TestFailpointInstalledAfterStreamOpens() {
 	}
 }
 
+func (s *streamSuite) TestRecvScopeDoesNotOutliveTheRegistrations() {
+	tenant := failpoint.NewDimension("tenant")
+	scope := func(_ string, message any) failpoint.Scope {
+		if message == nil || *message.(*string) == "" {
+			return nil
+		}
+		return failpoint.Scope{tenant.Is(*message.(*string))}
+	}
+	registry := failpoint.NewRegistry()
+	remove := registry.Set(failpoint.New(failpointgrpc.StreamSend.Before()), failpoint.AnyScope)
+	messages := []string{"first", "second"}
+	stream := &fakeStream{ctx: s.Context(), recv: func(message any) error {
+		*message.(*string) = messages[0]
+		messages = messages[1:]
+		return nil
+	}}
+	s.NoError(onStream(registry, scope, stream, func(ss grpc.ServerStream) error {
+		destination := new("")
+		s.NoError(ss.RecvMsg(destination))
+		s.Equal(failpoint.Scope{tenant.Is("first")}, failpoint.ScopeFrom(ss.Context()))
+		// A message that arrives without a registration has no scope, and does not keep the last one.
+		remove()
+		s.NoError(ss.RecvMsg(destination))
+		s.Empty(failpoint.ScopeFrom(ss.Context()))
+		return nil
+	}))
+}
+
 func (s *streamSuite) TestSendFaults() {
 	injected := errors.New("injected")
 	message := new("message")

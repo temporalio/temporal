@@ -89,7 +89,13 @@ func (s *faultStream) SendMsg(message any) error {
 
 func (s *faultStream) RecvMsg(message any) error {
 	if !s.registry.Configured() {
-		return s.ServerStream.RecvMsg(message)
+		err := s.ServerStream.RecvMsg(message)
+		if err == nil {
+			// The message arrived without a configured registry, so it has no scope. It must not keep
+			// that of the previous message for the failpoints that the handler runs into.
+			s.messageContext.Store(nil)
+		}
+		return err
 	}
 	// The receive has yet to fill the destination, so the before key has no message to scope by.
 	if fault := StreamRecv.Before().FailWith(s.ctx, s.registry, message, s.scopeOf(nil)...); fault != nil {
@@ -99,10 +105,15 @@ func (s *faultStream) RecvMsg(message any) error {
 		return err
 	}
 	messageScope := s.scopeOf(message)
-	// Stamp the scope on the stream context after a successful receive.
+	fault := StreamRecv.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message}, messageScope...)
+	// Stamp the scope on the stream context only for a message that the handler gets.
 	if s.scope != nil {
-		ctx := failpoint.WithScope(s.ServerStream.Context(), messageScope...)
-		s.messageContext.Store(&ctx)
+		if fault != nil {
+			s.messageContext.Store(nil)
+		} else {
+			ctx := failpoint.WithScope(s.ServerStream.Context(), messageScope...)
+			s.messageContext.Store(&ctx)
+		}
 	}
-	return StreamRecv.After().FailWith(s.ctx, s.registry, failpoint.Result[struct{}]{Request: message}, messageScope...)
+	return fault
 }
