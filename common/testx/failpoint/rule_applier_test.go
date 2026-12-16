@@ -1,0 +1,134 @@
+package failpoint_test
+
+import (
+	"testing"
+
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
+)
+
+type applierSuite struct {
+	parallelsuite.Suite[*applierSuite]
+}
+
+func TestApplierSuite(t *testing.T) {
+	parallelsuite.Run(t, &applierSuite{})
+}
+
+func applierValue(seed any, key string, fireProbability any) map[string]any {
+	rule := map[string]any{"key": key, "activationProbability": 1, "fireProbability": fireProbability}
+	value := map[string]any{"rules": []any{rule}}
+	if seed != nil {
+		value["seed"] = seed
+	}
+	return value
+}
+
+func newApplier() (*failpoint.RuleSetApplier, *failpoint.Registry) {
+	registry := failpoint.NewRegistry()
+	return failpoint.NewRuleSetApplier(registry, map[string]failpoint.Dimension{"tenant": tenant}), registry
+}
+
+func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
+	applier, registry := newApplier()
+	s.False(testSwitch.Trip(registry))
+
+	result, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	s.NoError(err)
+	s.Equal(failpoint.ApplyResult{Installed: true, Seed: 1, Rules: 1}, result)
+	s.True(testSwitch.Trip(registry))
+
+	// The same value changes nothing, and a different one replaces the rules.
+	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	s.NoError(err)
+	s.Equal(failpoint.ApplyResult{Seed: 1, Rules: 1}, result)
+	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 0))
+	s.NoError(err)
+	s.True(result.Installed)
+	s.False(testSwitch.Trip(registry))
+}
+
+func (s *applierSuite) TestApplyOfAValueWithoutRules() {
+	s.Run("removes the rules of the applier", func(s *applierSuite) {
+		applier, registry := newApplier()
+		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		s.NoError(err)
+
+		result, err := applier.Apply(nil)
+		s.NoError(err)
+		s.Equal(failpoint.ApplyResult{Removed: true, SeedGenerated: true}, result)
+		s.False(testSwitch.Trip(registry))
+	})
+
+	s.Run("leaves the rules of someone else", func(s *applierSuite) {
+		applier, registry := newApplier()
+		spec, err := failpoint.DecodeRules(applierValue(1, testSwitch.Name(), 1))
+		s.NoError(err)
+		own, err := spec.Resolve(nil, 0)
+		s.NoError(err)
+		s.NoError(registry.SetRules(own))
+
+		result, err := applier.Apply(nil)
+		s.NoError(err)
+		s.Equal(failpoint.ApplyResult{}, result)
+		s.True(testSwitch.Trip(registry))
+		s.NoError(applier.Release())
+		s.True(testSwitch.Trip(registry))
+	})
+}
+
+func (s *applierSuite) TestSeed() {
+	applier, _ := newApplier()
+
+	first, err := applier.Apply(applierValue(nil, testSwitch.Name(), 1))
+	s.NoError(err)
+	s.True(first.SeedGenerated)
+
+	// The seed is picked once, so a change of the rules keeps the draws of the rules that stay.
+	second, err := applier.Apply(applierValue(nil, testSwitch.Name(), 0.5))
+	s.NoError(err)
+	s.True(second.SeedGenerated)
+	s.Equal(first.Seed, second.Seed)
+
+	explicit, err := applier.Apply(applierValue(7, testSwitch.Name(), 0.5))
+	s.NoError(err)
+	s.Equal(failpoint.ApplyResult{Installed: true, Seed: 7, Rules: 1}, explicit)
+}
+
+func (s *applierSuite) TestInvalidValueKeepsThePreviousRules() {
+	applier, registry := newApplier()
+	_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	s.NoError(err)
+
+	_, err = applier.Apply(map[string]any{"rules": []any{map[string]any{"key": "no.such.key"}}})
+	s.Error(err)
+	_, err = applier.Apply("not rules")
+	s.Error(err)
+	s.True(testSwitch.Trip(registry))
+}
+
+func (s *applierSuite) TestRelease() {
+	s.Run("removes the rules of the applier", func(s *applierSuite) {
+		applier, registry := newApplier()
+		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		s.NoError(err)
+
+		s.NoError(applier.Release())
+		s.False(testSwitch.Trip(registry))
+		s.NoError(applier.Release())
+	})
+
+	s.Run("leaves rules that replaced the rules of the applier", func(s *applierSuite) {
+		applier, registry := newApplier()
+		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		s.NoError(err)
+		spec, err := failpoint.DecodeRules(applierValue(2, testSwitch.Name(), 1))
+		s.NoError(err)
+		other, err := spec.Resolve(nil, 0)
+		s.NoError(err)
+		s.NoError(registry.SetRules(other))
+
+		s.NoError(applier.Release())
+		s.True(testSwitch.Trip(registry))
+	})
+}
