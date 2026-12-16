@@ -14,11 +14,11 @@ func New() *analysis.Analyzer {
 		Doc:       "check parallelsuite ownership, naming, assertions, channel operations, selects and test entrypoints",
 		FactTypes: []analysis.Fact{new(suiteRunnerFact)},
 		Run: func(pass *analysis.Pass) (any, error) {
-			sealedSelectCases := checkSuiteScope(pass)
+			checkSuiteScope(pass)
 			checkSuiteConventions(pass)
 			checkSuiteSequential(pass)
 			checkRequiredSuites(pass, allowedPackages)
-			checkSuiteChannels(pass, sealedSelectCases)
+			checkSuiteChannels(pass)
 			return nil, nil //nolint:nilnil // Analysis reports diagnostics and has no result value.
 		},
 	}

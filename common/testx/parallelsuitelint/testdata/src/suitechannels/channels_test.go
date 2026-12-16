@@ -138,7 +138,7 @@ func exemptOperations(s *channelSuite, ctx context.Context, ch chan int, ticks c
 }
 
 func nestedSelectSend(s *channelSuite, ch chan int, values <-chan int) {
-	select { // want "use s\\.TrySnd\\(ch, v\\) instead of a select with default$"
+	select {
 	case ch <- <-values: // want "use s.Rcv.*instead of a bare channel receive$"
 	default:
 	}

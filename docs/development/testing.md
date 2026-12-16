@@ -78,9 +78,8 @@ headers := await.Rcv(t, requestHeaders)
 await.Snd(t, responses, response)
 ```
 
-In a parallelsuite, use `s.TrySnd` or `s.TryRcv` for a single non-blocking
-channel operation. When a `select` waits on multiple channels, include a
-`case <-s.Done():` so it can exit when the suite's context ends.
+In a parallelsuite, include a `case <-s.Done():` when a `select` waits on
+channels so it can exit when the suite's context ends.
 
 ### Parallelization
 
