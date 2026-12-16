@@ -233,6 +233,36 @@ func (s *injectorSuite) TestAfterMultipleResponses() {
 	s.Nil(gotToken)
 }
 
+func (s *injectorSuite) TestShardOwnershipLostRule() {
+	wrapper := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution")
+	request := &persistence.InternalCreateWorkflowExecutionRequest{ShardID: 7}
+	for _, tc := range []struct {
+		name    string
+		key     failpoint.FaultKey
+		request *persistence.InternalCreateWorkflowExecutionRequest
+		shardID int32
+	}{
+		{name: "before write", key: wrapper.Before(), request: request, shardID: 7},
+		{name: "after write", key: wrapper.After(), request: request, shardID: 7},
+		{name: "missing request", key: wrapper.Before()},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			registry := failpoint.NewRegistry()
+			s.NoError(registry.SetRules(errorRules(tc.key.Name(), failpoint.AnyScope, faultinjection.ErrRuleShardOwnershipLost)))
+			store, baseStore := s.executionStore(registry)
+			if tc.key == wrapper.After() {
+				baseStore.EXPECT().CreateWorkflowExecution(gomock.Any(), tc.request).Return(nil, nil)
+			}
+			_, err := store.CreateWorkflowExecution(s.Context(), tc.request)
+			s.Equal(&persistence.ShardOwnershipLostError{
+				ShardID: tc.shardID,
+				Msg:     faultinjection.ErrRuleShardOwnershipLost.Error(),
+			}, err)
+			s.NotSame(faultinjection.ErrRuleShardOwnershipLost, err)
+		})
+	}
+}
+
 func (s *injectorSuite) TestBeforeHookReceivesQueueMessageID() {
 	const messageID int64 = 42
 	errInjected := errors.New("injected")

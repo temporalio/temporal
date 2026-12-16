@@ -85,14 +85,14 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 			scope = append(scope, failpointscope.ShardID.Is(strconv.FormatInt(int64(rs.ShardID), 10)))
 		}
 		if err := wrapper.Before().FailWith(ctx, registry, target.Request, scope...); err != nil {
-			return &fault{err: err}
+			return &fault{err: withRequestShardID(err, rs.ShardID)}
 		}
 		return &fault{after: func(response any, callErr error) error {
 			if !registry.Configured() {
 				return nil
 			}
 			result := failpoint.Result[any]{Request: target.Request, Response: response, Err: callErr}
-			return wrapper.After().FailWith(ctx, registry, result, scope...)
+			return withRequestShardID(wrapper.After().FailWith(ctx, registry, result, scope...), rs.ShardID)
 		}}
 	}
 }
@@ -111,4 +111,13 @@ func scoped[T any, R scopedPointer[T]](request R) persistence.ScopedRequest {
 		return nil
 	}
 	return request
+}
+
+// withRequestShardID gives an injected ShardOwnershipLost the shard of the request. The declared error
+// stays the identity that rules return; the shard ID tells History which shard lost its owner.
+func withRequestShardID(err error, shardID int32) error {
+	if err != ErrRuleShardOwnershipLost {
+		return err
+	}
+	return &persistence.ShardOwnershipLostError{ShardID: shardID, Msg: err.Error()}
 }
