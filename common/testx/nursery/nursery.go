@@ -147,9 +147,9 @@ func init() {
 	nurseryjoin.Join = wait
 }
 
-// wait stops the callback contexts and waits at most 10 seconds for the
-// goroutines started with tb. Parallelsuite calls it when the body returns,
-// before the test's cleanups run.
+// wait stops the callback contexts and waits for the goroutines started with tb.
+// A test framework calls it through nurseryjoin when the test body returns, before
+// the test's cleanups run.
 func wait(tb testing.TB) {
 	if state := loadState(tb); state != nil {
 		state.stopCallbacks()
@@ -280,7 +280,7 @@ func (s *testState) join(cleanup bool) {
 				if !s.closed && len(s.running) > 0 {
 					s.closed = true
 					for _, site := range s.running {
-						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", site.file, site.line, grace)
+						s.tb.Errorf("nursery: goroutine started at %s:%d did not finish within %s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", site.file, site.line, grace)
 					}
 				}
 				return

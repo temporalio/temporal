@@ -160,7 +160,7 @@ func (s *GoroutineSuite) TestGoSkipReportsTheCallerOfTheWrapper() {
 		startWorker(tb, func(*nursery.T) { <-release })
 		tb.finish()
 		synctest.Wait()
-		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 	})
 }
 
@@ -300,7 +300,7 @@ func (s *GoroutineSuite) TestCallbackContextsStopWhenBodyReturns() {
 }
 
 func (s *GoroutineSuite) TestFailureAfterBodyReturnsAddsOneHint() {
-	const hint = "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the body (s.Join/s.Rcv) if its result matters"
+	const hint = "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the test body if its result matters"
 	for _, tc := range []struct {
 		name string
 		fail func(*nursery.T)
@@ -378,7 +378,7 @@ func (s *GoroutineSuite) TestJoinTimeoutAndLateError() {
 				tb.finish()
 				s.Equal(10*time.Second, time.Since(start))
 				synctest.Wait()
-				s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
+				s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 
 				s.Snd(release, struct{}{})
 				s.Rcv(finished)
@@ -404,7 +404,7 @@ func (s *GoroutineSuite) TestJoinWaitsNoLongerThanTheTestContext() {
 		start := time.Now()
 		nurseryjoin.Join(tb)
 		s.Equal(3*time.Second, time.Since(start))
-		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 3s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 3s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 
 		tb.finish()
 		s.Snd(release, struct{}{})
