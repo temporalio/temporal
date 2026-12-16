@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 
-	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -35,48 +34,16 @@ var Module = fx.Options(
 	}),
 )
 
-// Controller serializes rule writes from dynamic config and the remote control service.
+// Controller serializes rule writes from dynamic config.
 type Controller struct {
 	registry *failpoint.Registry
 
-	mu           sync.Mutex
-	configSet    failpoint.RuleSet
-	remoteSet    failpoint.RuleSet
-	remoteClosed bool
+	mu        sync.Mutex
+	configSet failpoint.RuleSet
 }
 
 func NewController(registry *failpoint.Registry) *Controller {
 	return &Controller{registry: registry}
-}
-
-// ApplyRemote applies an RPC rule set when dynamic config has no rules installed.
-func (c *Controller) ApplyRemote(set failpoint.RuleSet) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.remoteClosed {
-		return serviceerror.NewUnavailable("failpoint control is shutting down")
-	}
-	if len(c.configSet.Rules) > 0 {
-		return serviceerror.NewFailedPrecondition("testing.failpointRules owns the failpoint rules")
-	}
-	if err := c.registry.SetRules(set); err != nil {
-		return serviceerror.NewInvalidArgument(err.Error())
-	}
-	c.remoteSet = set
-	return nil
-}
-
-// CloseRemote stops RPC rule writes and releases delays from any rules they installed.
-func (c *Controller) CloseRemote() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.remoteClosed = true
-	if len(c.remoteSet.Rules) > 0 {
-		c.registry.ClearRules(c.remoteSet)
-		c.remoteSet = failpoint.RuleSet{}
-	}
 }
 
 func (c *Controller) applyConfig(set failpoint.RuleSet) error {
@@ -91,7 +58,6 @@ func (c *Controller) applyConfig(set failpoint.RuleSet) error {
 		if err := c.registry.SetRules(set); err != nil {
 			return err
 		}
-		c.remoteSet = failpoint.RuleSet{}
 	}
 	c.configSet = set
 	return nil
