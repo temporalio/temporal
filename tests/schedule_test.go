@@ -2740,6 +2740,92 @@ func (s *ScheduleSuite) TestUpdateIntervalTakesEffect(chasmEnabled bool) {
 	)
 }
 
+// describedDailyAt9 is how DescribeSchedule returns the calendar for "0 9 * * *".
+func describedDailyAt9() *schedulepb.StructuredCalendarSpec {
+	return &schedulepb.StructuredCalendarSpec{
+		Second:     []*schedulepb.Range{{Start: 0, End: 0, Step: 1}},
+		Minute:     []*schedulepb.Range{{Start: 0, End: 0, Step: 1}},
+		Hour:       []*schedulepb.Range{{Start: 9, End: 9, Step: 1}},
+		DayOfMonth: []*schedulepb.Range{{Start: 1, End: 31, Step: 1}},
+		Month:      []*schedulepb.Range{{Start: 1, End: 12, Step: 1}},
+		DayOfWeek:  []*schedulepb.Range{{Start: 0, End: 6, Step: 1}},
+	}
+}
+
+func (s *ScheduleSuite) TestUpdateFromDescribedScheduleKeepsOneCalendar(chasmEnabled bool) {
+	t := s.T()
+	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
+	ctx := s.contextFactoryFor(chasmEnabled)(s.Context())
+	sid := testcore.RandomizeStr("sched-update-from-described")
+	env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
+		Spec:   &schedulepb.ScheduleSpec{CronString: []string{"0 9 * * *"}},
+		Action: env.startWorkflowAction(sid+"-wf", sid+"-wt"),
+		State:  &schedulepb.ScheduleState{Paused: true},
+	})
+
+	// describeAfter waits until the schedule shows the notes the previous update set, so each
+	// round starts from the result of the one before.
+	describeAfter := func(notes string) *schedulepb.Schedule {
+		var sched *schedulepb.Schedule
+		s.Await(func(s *ScheduleSuite) {
+			resp, err := env.FrontendClient().DescribeSchedule(s.contextFactoryFor(chasmEnabled)(s.Context()), &workflowservice.DescribeScheduleRequest{
+				Namespace:  env.Namespace().String(),
+				ScheduleId: sid,
+			})
+			s.NoError(err)
+			s.Equal(notes, resp.GetSchedule().GetState().GetNotes())
+			sched = resp.GetSchedule()
+		}, await.Timeout(awaitTimeout))
+		return sched
+	}
+
+	notes := ""
+	for round := range 3 {
+		sched := describeAfter(notes)
+		notes = fmt.Sprintf("round %d", round)
+		sched.Spec.CronString = []string{"0 9 * * *"}
+		sched.State.Notes = notes
+		_, err := env.FrontendClient().UpdateSchedule(ctx, &workflowservice.UpdateScheduleRequest{
+			Namespace:  env.Namespace().String(),
+			ScheduleId: sid,
+			Schedule:   sched,
+			Identity:   "test",
+			RequestId:  uuid.NewString(),
+		})
+		s.NoError(err)
+	}
+
+	protorequire.ProtoSliceEqual(t,
+		[]*schedulepb.StructuredCalendarSpec{describedDailyAt9()},
+		describeAfter(notes).GetSpec().GetStructuredCalendar(),
+	)
+}
+
+func (s *ScheduleSuite) TestCreateDedupesCalendars(chasmEnabled bool) {
+	t := s.T()
+	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
+	ctx := s.contextFactoryFor(chasmEnabled)(s.Context())
+	sid := testcore.RandomizeStr("sched-create-dedupes-calendars")
+	env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
+		Spec: &schedulepb.ScheduleSpec{
+			StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedDailyAt9()},
+			CronString:         []string{"0 9 * * *", "0 9 * * *"},
+		},
+		Action: env.startWorkflowAction(sid+"-wf", sid+"-wt"),
+		State:  &schedulepb.ScheduleState{Paused: true},
+	})
+
+	resp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+		Namespace:  env.Namespace().String(),
+		ScheduleId: sid,
+	})
+	s.NoError(err)
+	protorequire.ProtoSliceEqual(t,
+		[]*schedulepb.StructuredCalendarSpec{describedDailyAt9()},
+		resp.GetSchedule().GetSpec().GetStructuredCalendar(),
+	)
+}
+
 func (s *ScheduleSuite) TestListScheduleMatchingTimes(chasmEnabled bool) {
 	t := s.T()
 	newContext := s.contextFactoryFor(chasmEnabled)
@@ -3841,7 +3927,7 @@ func testResetWithAdditionalCallback(s *ScheduleCHASMSuite, enableCHASMCallbacks
 	select {
 	case completion := <-ch.requestCh:
 		s.Equal(nexus.OperationStateSucceeded, completion.State)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-time.After(10 * time.Second):
 		s.Fail("timeout waiting for second callback to be delivered")
 	}
@@ -5924,6 +6010,52 @@ func (s *ScheduleSuite) TestUpdateScheduleBlobSizeLimit(chasmEnabled bool) {
 	})
 	var invalidArgBlob *serviceerror.InvalidArgument
 	require.ErrorAs(t, err, &invalidArgBlob)
+}
+
+// TestScheduleCreationDefaultsToCHASM verifies that, with no dynamic config
+// overrides or experiment header, CreateSchedule lands on the CHASM scheduler.
+func (s *ScheduleCHASMSuite) TestScheduleCreationDefaultsToCHASM() {
+	t := s.T()
+	// Bypass newScheduleEnv, which pins V1 creation.
+	env := testcore.NewEnv(t)
+	nsName := env.Namespace().String()
+	sid := testcore.RandomizeStr("sched-default-chasm")
+
+	_, err := env.FrontendClient().CreateSchedule(s.Context(), &workflowservice.CreateScheduleRequest{
+		Namespace:  nsName,
+		ScheduleId: sid,
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(1 * time.Hour)}},
+			},
+			Action: &schedulepb.ScheduleAction{
+				Action: &schedulepb.ScheduleAction_StartWorkflow{
+					StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+						WorkflowId:   testcore.RandomizeStr("wid"),
+						WorkflowType: &commonpb.WorkflowType{Name: testcore.RandomizeStr("wt")},
+						TaskQueue:    &taskqueuepb.TaskQueue{Name: env.WorkerTaskQueue(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+					},
+				},
+			},
+		},
+		Identity:  testcore.RandomizeStr("identity"),
+		RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+
+	s.Await(func(s *ScheduleCHASMSuite) {
+		_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(s.Context(), &schedulerpb.DescribeScheduleRequest{
+			NamespaceId:     env.NamespaceID().String(),
+			FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
+		})
+		s.NoError(err)
+	}, await.Timeout(15*time.Second), await.PollFixed(250*time.Millisecond), await.Messagef("schedule %q should be created on CHASM by default", sid))
+
+	_, err = env.FrontendClient().DeleteSchedule(s.Context(), &workflowservice.DeleteScheduleRequest{
+		Namespace:  nsName,
+		ScheduleId: sid,
+	})
+	require.NoError(t, err)
 }
 
 // TestScheduleCreationRolloutPercent verifies that

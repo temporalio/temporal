@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -166,7 +165,7 @@ type (
 		alertableErrorCauseTag     metrics.Tag
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableParams struct {
 		ThrottleState              *ThrottleState
@@ -174,7 +173,7 @@ type (
 		DLQWriter                  *DLQWriter
 		MaxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		DLQInternalErrors          dynamicconfig.BoolPropertyFn
-		DLQErrorPattern            dynamicconfig.StringPropertyFn
+		DLQErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableOption func(*ExecutableParams)
 
@@ -230,9 +229,6 @@ func NewExecutable(
 		DLQInternalErrors: func() bool {
 			return false
 		},
-		DLQErrorPattern: func() string {
-			return ""
-		},
 	}
 	for _, opt := range opts {
 		opt(&params)
@@ -264,7 +260,7 @@ func NewExecutable(
 		dlqEnabled:                 params.DLQEnabled,
 		maxUnexpectedErrorAttempts: params.MaxUnexpectedErrorAttempts,
 		dlqInternalErrors:          params.DLQInternalErrors,
-		dlqErrorPattern:            params.DLQErrorPattern,
+		dlqErrorRuleMatcher:        params.DLQErrorRuleMatcher,
 		alertableErrorCauseTag:     metrics.LastAttemptCauseTag("none"),
 	}
 	e.refreshMetricsHandlers(nil)
@@ -604,7 +600,7 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 		}
 	}()
 
-	if matchedErr := e.matchDLQErrorPattern(err); matchedErr != nil {
+	if matchedErr := e.matchDLQErrorRules(err); matchedErr != nil {
 		e.clearThrottle()
 		e.incAttempt()
 		return matchedErr
@@ -696,27 +692,20 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 	return err
 }
 
-func (e *executableImpl) matchDLQErrorPattern(err error) error {
-	if len(e.dlqErrorPattern()) <= 0 {
+func (e *executableImpl) matchDLQErrorRules(err error) error {
+	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(e, err)
+	if !ok {
 		return nil
 	}
-	match, mErr := regexp.MatchString(e.dlqErrorPattern(), err.Error())
-	if mErr != nil {
-		e.logger.Error(fmt.Sprintf("Failed to match task processing error with %s", dynamicconfig.HistoryTaskDLQErrorPattern.Key()))
-		return nil
-	}
-	if !match {
-		return nil
-	}
-
 	e.logger.Error(
-		fmt.Sprintf("Error matches with %s. Marking task as terminally failed, will send to DLQ",
-			dynamicconfig.HistoryTaskDLQErrorPattern.Key()),
+		"Error matches a DLQ error rule. Marking task as terminally failed, will send to DLQ",
 		append([]tag.Tag{
+			tag.String("dlq-error-rule", matchedRule),
 			tag.Error(err),
 			tag.ErrorType(err),
 		}, taskErrorLogTags(err)...)...)
 	e.terminalFailureCause = err
+	metrics.TaskDLQErrorRuleMatches.With(e.chasmMetricsHandler).Record(1)
 	metrics.TaskTerminalFailures.With(e.chasmMetricsHandler).Record(1)
 	return fmt.Errorf("%w: %v", ErrTerminalTaskFailure, err)
 }

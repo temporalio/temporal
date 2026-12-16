@@ -152,7 +152,7 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_AcceptComplete() 
 			res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 			s.NoError(err)
 			s.NotNil(res.NewTask)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -289,7 +289,7 @@ func (s *WorkflowUpdateSuite) TestNotEmptySpeculativeWorkflowTask_AcceptComplete
 			res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 			s.NoError(err)
 			s.NotNil(res)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -393,7 +393,7 @@ func (s *WorkflowUpdateSuite) TestFirstNormalScheduledWorkflowTask_AcceptComplet
 			s.NoError(err)
 			s.NotNil(res)
 
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -510,7 +510,7 @@ func (s *WorkflowUpdateSuite) TestNormalScheduledWorkflowTask_AcceptComplete() {
 			s.NoError(err)
 			s.NotNil(res)
 
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -740,7 +740,7 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewEmptySpeculativeWorkflo
 	// Reject update in 2nd WT.
 	wt2Resp, err := poller.HandlePartialWorkflowTask(wt1Resp.GetWorkflowTask(), false)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, wt2Resp.ResetHistoryEventId)
 
@@ -876,7 +876,7 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewNotEmptySpeculativeWork
 	wt2Resp, err := poller.HandlePartialWorkflowTask(wt1Resp.GetWorkflowTask(), false)
 	s.NoError(err)
 	s.NotNil(wt2Resp)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, wt2Resp.ResetHistoryEventId)
 
@@ -986,7 +986,7 @@ func (s *WorkflowUpdateSuite) TestCompletedWorkflow() {
 		s.NoError(err)
 
 		// Receive Update result.
-		updateResult := <-updateResultCh
+		updateResult := s.Rcv(updateResultCh)
 		s.NoError(updateResult.err)
 		updateResult1 := updateResult.response
 		s.NotNil(updateResult1.GetOutcome().GetSuccess())
@@ -1003,7 +1003,7 @@ func (s *WorkflowUpdateSuite) TestCompletedWorkflow() {
 
 		// Send the same Update request again (now completed), receiving the same result and link.
 		updateResultCh = sendUpdateWithRequestID(env.Tv().Sub("request-2").RequestID())
-		updateResult = <-updateResultCh
+		updateResult = s.Rcv(updateResultCh)
 		s.NoError(updateResult.err)
 		protorequire.ProtoEqual(s.T(), updateResult1, updateResult.response)
 	})
@@ -1070,13 +1070,13 @@ func (s *WorkflowUpdateSuite) TestCompletedWorkflow() {
 		s.NoError(err)
 
 		// Receive Update result.
-		updateResult1 := <-updateResultCh
+		updateResult1 := s.Rcv(updateResultCh)
 		s.NoError(updateResult1.err)
 		s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult1.response.GetOutcome().GetFailure().GetMessage())
 
 		// Send same Update request again, receiving the same failure.
 		updateResultCh = sendUpdate(s.Context(), env, env.Tv())
-		updateResult2 := <-updateResultCh
+		updateResult2 := s.Rcv(updateResultCh)
 		s.NoError(updateResult2.err)
 		s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult2.response.GetOutcome().GetFailure().GetMessage())
 	})
@@ -1426,7 +1426,7 @@ func (s *WorkflowUpdateSuite) TestValidateWorkerMessages() {
 
 			// Process update in workflow.
 			_, err := poller.PollAndProcessWorkflowTask()
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			if tc.RespondWorkflowTaskError != "" {
 				s.Error(err, "RespondWorkflowTaskCompleted should return an error contains `%v`", tc.RespondWorkflowTaskError)
 				s.Contains(err.Error(), tc.RespondWorkflowTaskError)
@@ -1583,7 +1583,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 		})
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.ResetHistoryEventId)
 
@@ -1657,7 +1657,7 @@ func (s *WorkflowUpdateSuite) TestFirstNormalScheduledWorkflowTask_Reject() {
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
@@ -1707,7 +1707,7 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_Reject() {
 			}, nil
 		})
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, res.ResetHistoryEventId)
 
@@ -1857,7 +1857,7 @@ func (s *WorkflowUpdateSuite) TestNotEmptySpeculativeWorkflowTask_Reject() {
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with normal workflow task")
 
@@ -2052,7 +2052,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndAccept_2ndComplete_1stComplete() 
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -2063,7 +2063,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndAccept_2ndComplete_1stComplete() 
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult1 := <-updateResultCh1
+	updateResult1 := s.Rcv(updateResultCh1)
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult1.Stage)
 	s.Equal("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
@@ -2219,7 +2219,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndReject_1stComplete() {
 	s.NotNil(res)
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with workflow task which had events")
 
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("rejection-of-"+tv2.UpdateID(), updateResult2.GetOutcome().GetFailure().GetMessage())
 
 	err = poller.PollAndProcessActivityTask(false)
@@ -2229,7 +2229,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndReject_1stComplete() {
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult1 := <-updateResultCh1
+	updateResult1 := s.Rcv(updateResultCh1)
 	s.Equal("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -2304,7 +2304,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	s.Contains(err.Error(), "wasn't found")
 
 	// Update is aborted, speculative WFT failure is recorded into the history.
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	var wfNotReady *serviceerror.WorkflowNotReady
 	s.ErrorAs(updateResult.err, &wfNotReady)
 	s.Contains(updateResult.err.Error(), "Unable to perform workflow execution update due to unexpected workflow task failure.")
@@ -2348,7 +2348,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	s.NoError(err)
 
 	// Update timed out, but stays in the registry and will be delivered again on the new transient WFT.
-	updateResult = <-updateResultCh
+	updateResult = s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), "UpdateWorkflowExecution must timeout after 2 seconds")
 	s.Nil(updateResult.response)
@@ -2514,7 +2514,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_ConvertToNormal
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
@@ -2620,7 +2620,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_ConvertToNorm
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -2769,7 +2769,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_StartToCloseTimeout() 
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 	s.Nil(updateResp.GetWorkflowTask())
@@ -2931,7 +2931,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with normal workflow task")
 
@@ -3039,7 +3039,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_TerminateWorkfl
 			s.ErrorAs(err, new(*serviceerror.NotFound))
 			s.ErrorContains(err, "Workflow task not found.")
 
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Error(updateResult.err)
 			var notFound *serviceerror.NotFound
 			s.ErrorAs(updateResult.err, &notFound)
@@ -3129,7 +3129,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_TerminateWork
 	})
 	s.NoError(err)
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	var notFound *serviceerror.NotFound
 	s.ErrorAs(updateResult.err, &notFound)
@@ -3342,7 +3342,7 @@ func (s *WorkflowUpdateSuite) TestCompleteWorkflow_AbortUpdates() {
 				_, err = poller.PollAndProcessWorkflowTask()
 				s.NoError(err)
 
-				updateResult := <-updateResultCh
+				updateResult := s.Rcv(updateResultCh)
 				expectedUpdateErr := tc.updateErr[wfCC.name]
 				if expectedUpdateErr == "" {
 					expectedUpdateErr = tc.updateErr["*"]
@@ -3433,7 +3433,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Heartbeat() {
 	s.NoError(err)
 	s.NotNil(updateResp)
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId, "no reset of event ID should happened after update rejection because of heartbeat")
 
@@ -3516,7 +3516,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_LostUpdate() 
 
 	halfSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 500*time.Millisecond)
 	defer cancel()
-	updateResult := <-sendUpdate(halfSecondTimeoutCtx, env, env.Tv())
+	updateResult := s.Rcv(sendUpdate(halfSecondTimeoutCtx, env, env.Tv()))
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), updateResult.err.Error())
 	s.Nil(updateResult.response)
@@ -3652,7 +3652,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_LostUpdate() {
 	s.ErrorAs(err, new(*serviceerror.NotFound))
 	s.ErrorContains(err, "Workflow task not found")
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), updateResult.err.Error())
 	s.Nil(updateResult.response)
@@ -3761,7 +3761,7 @@ func (s *WorkflowUpdateSuite) TestFirstNormalWorkflowTask_UpdateResurrectedAfter
 	s.NotNil(res)
 
 	// Client receives resurrected Update outcome.
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
 	// Signal to create new WFT which shouldn't get any updates.
@@ -3861,8 +3861,8 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_DeduplicateID
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
-	updateResult2 := <-updateResultCh2
+	updateResult := s.Rcv(updateResultCh)
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
@@ -3954,11 +3954,11 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_DeduplicateID()
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 
 	s.Equal(2, wtHandlerCalls)
@@ -4071,7 +4071,7 @@ func (s *WorkflowUpdateSuite) TestCompletedSpeculativeWorkflowTask_DeduplicateID
 			// Process update in workflow.
 			_, err = poller.PollAndProcessWorkflowTask()
 			s.NoError(err)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
 			if tc.CloseShard {
@@ -4080,7 +4080,7 @@ func (s *WorkflowUpdateSuite) TestCompletedSpeculativeWorkflowTask_DeduplicateID
 			}
 
 			// Send second update with the same ID. It must return immediately.
-			updateResult2 := <-sendUpdateNoError(env, env.Tv())
+			updateResult2 := s.Rcv(sendUpdateNoError(env, env.Tv()))
 
 			// Ensure, there is no new WT.
 			pollCtx, cancel := context.WithTimeout(s.Context(), common.MinLongPollTimeout*2)
@@ -4619,7 +4619,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_WorkerSkippedProcessin
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("Workflow Update is rejected because it wasn't processed by worker. Probably, Workflow Update is not supported by the worker.", updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, updateResp.ResetHistoryEventId)
 
@@ -4627,7 +4627,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_WorkerSkippedProcessin
 	update2Resp, err := poller.HandlePartialWorkflowTask(updateResp.GetWorkflowTask(), false)
 	s.NoError(err)
 	s.NotNil(update2Resp)
-	update2Result := <-update2ResultCh
+	update2Result := s.Rcv(update2ResultCh)
 	s.Equal("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), update2Result.GetOutcome().GetSuccess()))
 
 	s.Equal(3, wtHandlerCalls)
@@ -4678,7 +4678,7 @@ func (s *WorkflowUpdateSuite) TestLastWorkflowTask_HasUpdateMessage() {
 	updateResultCh := sendUpdateNoErrorWaitPolicyAccepted(env, env.Tv())
 	_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult.GetStage())
 	s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult.GetOutcome().GetFailure().GetMessage())
 
@@ -4791,10 +4791,10 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 	select {
 	case query1Res = <-query1ResultCh:
 		cancelQueries() // Cancel 2nd query to avoid waiting for it after 1st query already failed and cleared WF context.
-		query2Res = <-query2ResultCh
+		query2Res = s.Rcv(query2ResultCh)
 	case query2Res = <-query2ResultCh:
 		cancelQueries() // Cancel 1st query to avoid waiting for it after 2nd query already failed and cleared WF context.
-		query1Res = <-query1ResultCh
+		query1Res = s.Rcv(query1ResultCh)
 	}
 
 	s.Error(query1Res.Err)
@@ -4829,7 +4829,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
@@ -4944,7 +4944,7 @@ func (s *WorkflowUpdateSuite) TestWaitAccepted_GotCompleted() {
 	updateResultCh := sendUpdateNoErrorWaitPolicyAccepted(env, env.Tv())
 	_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	// but Update was accepted and completed on the same WFT, and outcome was returned.
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult.GetStage())
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
@@ -5026,11 +5026,11 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_UpdateIsNotCarriedOver() {
 	_, err = poller2.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
-	update1Response := <-update1ResponseCh
+	update1Response := s.Rcv(update1ResponseCh)
 	s.NoError(update1Response.err)
 	s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", update1Response.response.GetOutcome().GetFailure().GetMessage())
 
-	update2Response := <-update2ResponseCh
+	update2Response := s.Rcv(update2ResponseCh)
 	s.Error(update2Response.err)
 	var resourceExhausted *serviceerror.ResourceExhausted
 	s.ErrorAs(update2Response.err, &resourceExhausted)
@@ -5081,7 +5081,7 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
 			}, nil
 		})
 	s.NoError(err)
-	<-updateResultCh
+	s.Rcv(updateResultCh)
 
 	// send Update #2 - CAN suggested
 	tv2 := env.Tv().WithUpdateIDNumber(2)
@@ -5096,7 +5096,7 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
 			}, nil
 		})
 	s.NoError(err)
-	<-updateResultCh
+	s.Rcv(updateResultCh)
 }
 
 type UpdateWithStartSuite struct {
@@ -5257,7 +5257,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 				updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5300,7 +5300,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 				updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5352,7 +5352,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5414,7 +5414,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5470,7 +5470,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5513,7 +5513,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes1 := <-uwsCh1
+			uwsRes1 := s.Rcv(uwsCh1)
 			s.NoError(uwsRes1.err)
 			startResp1 := uwsRes1.response.Responses[0].GetStartWorkflow()
 			updateRep1 := uwsRes1.response.Responses[1].GetUpdateWorkflow()
@@ -5524,7 +5524,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			// 2nd update-with-start: attaches to update instead of terminating workflow
 			uwsCh2 := s.sendUpdateWithStart(env, startReq, updateReq)
 
-			uwsRes2 := <-uwsCh2
+			uwsRes2 := s.Rcv(uwsCh2)
 			s.NoError(uwsRes2.err)
 			startResp2 := uwsRes2.response.Responses[0].GetStartWorkflow()
 			updateRep2 := uwsRes2.response.Responses[1].GetUpdateWorkflow()
@@ -5549,7 +5549,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 		startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
 		updateReq := updateWorkflowRequest(env, env.Tv(), &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
 		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		s.Equal("Update-with-Start could not be executed.", uwsRes.err.Error())
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
@@ -5580,11 +5580,11 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes1 := <-uwsCh1
+				uwsRes1 := s.Rcv(uwsCh1)
 				s.NoError(uwsRes1.err)
 
 				// 2nd update-with-start: using *same* UpdateID - but *different* RequestID
-				uwsRes2 := <-s.sendUpdateWithStart(env, startReq, updReq)
+				uwsRes2 := s.Rcv(s.sendUpdateWithStart(env, startReq, updReq))
 				s.NoError(uwsRes2.err)
 
 				s.Equal(uwsRes1.response.Responses[0].GetStartWorkflow().RunId, uwsRes2.response.Responses[0].GetStartWorkflow().RunId)
@@ -5629,7 +5629,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes1 := <-uwsCh1
+				uwsRes1 := s.Rcv(uwsCh1)
 				s.NoError(uwsRes1.err)
 
 				// 2nd update-with-start: using *same* RequestID - but *different* UpdateID
@@ -5643,7 +5643,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes2 := <-uwsCh2
+				uwsRes2 := s.Rcv(uwsCh2)
 				s.NoError(uwsRes2.err)
 
 				s.Equal(uwsRes1.response.Responses[0].GetStartWorkflow().RunId, uwsRes2.response.Responses[0].GetStartWorkflow().RunId)
@@ -5686,7 +5686,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 		startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 		updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5732,7 +5732,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 			&updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
 		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		s.Equal("Update-with-Start could not be executed.", uwsRes.err.Error())
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
@@ -5767,7 +5767,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp1 := uwsRes.response.Responses[0].GetStartWorkflow()
 				_ = uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5787,7 +5787,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 				s.NoError(err)
 
 				// 2nd update-with-start (using the same Update ID but different Request ID)
-				uwsRes = <-s.sendUpdateWithStart(env, startReq, updateReq)
+				uwsRes = s.Rcv(s.sendUpdateWithStart(env, startReq, updateReq))
 
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
@@ -5843,7 +5843,7 @@ func (s *UpdateWithStartSuite) TestWorkflowStartConflict() {
 		}
 		s.True(updateHandled, "update not processed in either WFT")
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 	})
 }
@@ -5892,7 +5892,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 	})
 
@@ -5939,7 +5939,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		}
 
 		// ensure update-with-start returns retryable error
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -5975,7 +5975,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -6004,14 +6004,14 @@ func (s *UpdateWithStartSuite) TestReturnUpdateRateLimitError() {
 			}, nil
 		})
 	s.NoError(err)
-	uwsRes := <-uwsCh
+	uwsRes := s.Rcv(uwsCh)
 	s.NoError(uwsRes.err)
 
 	// denies 2nd
 	updateReq = updateWorkflowRequest(env, env.Tv().WithUpdateIDNumber(1), updateReq.WaitPolicy)
 	select {
 	case <-s.sendUpdateWithStart(env, startReq, updateReq):
-		err = (<-s.sendUpdateWithStart(env, startReq, updateReq)).err
+		err = (s.Rcv(s.sendUpdateWithStart(env, startReq, updateReq))).err
 		s.Error(err)
 		errs := err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -6046,7 +6046,7 @@ func (s *UpdateWithStartSuite) TestReturnUpdateInFlightLimitError() {
 			}, nil
 		})
 	s.NoError(err)
-	uwsRes := <-uwsCh
+	uwsRes := s.Rcv(uwsCh)
 	s.NoError(uwsRes.err)
 
 	// Try to send 2nd update-with-start while 1st is still in-flight (not completed)

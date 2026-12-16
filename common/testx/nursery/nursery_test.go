@@ -124,9 +124,9 @@ func (s *GoroutineSuite) TestErrorfIsNonFatal() {
 			continued <- t.Failed() && t.Context().Err() == nil
 			<-release
 		})
-		s.True(<-continued)
+		s.True(s.Rcv(continued))
 		s.Equal([]string{"got 42"}, tb.errors())
-		release <- struct{}{}
+		s.Snd(release, struct{}{})
 		nurseryjoin.Join(tb)
 	})
 }
@@ -261,7 +261,7 @@ func (s *GoroutineSuite) TestCallbackContextsStopWhenBodyReturns() {
 			}
 		})
 
-		first := <-ready
+		first := s.Rcv(ready)
 		s.NoError(first.Err())
 		testcontext.AttachDecorator(tb, "first", func(ctx context.Context) context.Context {
 			return context.WithValue(ctx, key{}, "decorated")
@@ -283,7 +283,7 @@ func (s *GoroutineSuite) TestCallbackContextsStopWhenBodyReturns() {
 		s.NoError(helpers.Err())
 		s.NoError(nursery.Context(tb).Err())
 		s.ErrorIs(first.Err(), context.Canceled)
-		s.ErrorContains(<-stopped, "test body returned")
+		s.ErrorContains(s.Rcv(stopped), "test body returned")
 		s.Same(context.Cause(first), context.Cause(latest))
 
 		testcontext.AttachDecorator(tb, "second", func(ctx context.Context) context.Context {
@@ -349,7 +349,7 @@ func (s *GoroutineSuite) TestFailureAfterBodyReturnsOmitsHintForExpiredContext()
 			t.Errorf("worker failed")
 		})
 
-		s.ErrorIs(<-expired, context.DeadlineExceeded)
+		s.ErrorIs(s.Rcv(expired), context.DeadlineExceeded)
 		nurseryjoin.Join(tb)
 		s.Equal([]string{"worker failed"}, tb.errors())
 	})
@@ -380,8 +380,8 @@ func (s *GoroutineSuite) TestJoinTimeoutAndLateError() {
 				synctest.Wait()
 				s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors())
 
-				release <- struct{}{}
-				<-finished
+				s.Snd(release, struct{}{})
+				s.Rcv(finished)
 				s.Len(tb.errors(), 1)
 			})
 		})
@@ -400,7 +400,7 @@ func (s *GoroutineSuite) TestCleanupCancelsAndJoins() {
 			finished = true
 		})
 
-		ctx := <-ready
+		ctx := s.Rcv(ready)
 		s.NoError(ctx.Err())
 		tb.finish()
 		s.ErrorIs(ctx.Err(), context.Canceled)

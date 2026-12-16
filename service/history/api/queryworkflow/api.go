@@ -368,8 +368,8 @@ func queryDirectlyThroughMatching(
 		false,
 	)
 
-	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query does not fall
-	// back to the normal task queue: never for an exclusive worker, and for now not for a multi-session one (MTC-919).
+	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query waits for a
+	// live worker, and falls back to the normal task queue only when a multi-session worker is dead.
 	sessionBound := msResp.GetSessionState() != nil
 	if msResp.GetIsStickyTaskQueueEnabled() &&
 		len(msResp.GetStickyTaskQueue().GetName()) != 0 &&
@@ -407,20 +407,21 @@ func queryDirectlyThroughMatching(
 					QueryRejected: matchingResp.GetQueryRejected(),
 				}}, nil
 		}
-		if sessionBound {
-			// A query never moves a workflow off its bound worker, so its error is returned as is.
-			// TODO (Shivam): For a non-exclusive binding, Matching rejects the query at once when the bound worker has
-			// not polled recently, so the query fails even if the worker is alive, and an idle workflow of a dead worker
-			// stays unqueryable until something else moves it. Agreed approach (MTC-919): Matching checks the worker's
-			// heartbeats for queries as it does for tasks, so a live worker's query waits until the caller's deadline;
-			// only when the worker is dead does History unbind the workflow (unbindsession.UnbindFromDeadWorker)
-			// and retry the query on the normal queue.
+		// A query doesn't change a bound workflow, not even its sticky queue, so it never moves the workflow off a dead
+		// multi-session worker: the drain or the next task does. Its query is answered from the normal queue, as it is
+		// once the workflow has moved.
+		if sessionBound && (!common.IsStickyWorkerUnavailable(err) || msResp.GetSessionState().GetExclusiveWorker()) {
 			return nil, err
+		}
+		// TODO (Shivam): unbind the workflow here, as resetstickytaskqueue does for a workflow without sessions, once a
+		// persisted write on the query path is acceptable.
+		if sessionBound {
+			metrics.SessionQueryFallbackCounter.With(metricsHandler).Record(1, metrics.NamespaceTag(nsEntry.Name().String()))
 		}
 		if !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
 			return nil, err
 		}
-		if msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		if !sessionBound && msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			resetContext, cancel := rpc.ResetContextTimeout(ctx, 5*time.Second)
 			clearStickinessStartTime := time.Now().UTC()
 			_, err := resetstickytaskqueue.Invoke(resetContext, &historyservice.ResetStickyTaskQueueRequest{

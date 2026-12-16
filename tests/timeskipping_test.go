@@ -1338,7 +1338,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingCHASMNexusOperationBlock
 	s.False(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED))
 	s.False(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED))
 
-	release <- struct{}{}
+	s.Snd(release, struct{}{})
 	_, err = poller.PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
 	s.NoError(err)
 	_, err = poller.PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {

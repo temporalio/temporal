@@ -163,7 +163,7 @@ func (s *ClientMiscTestSuite) TestTooManyPendingActivities() {
 	// wait until all of the activities are started (but not finished) before trying to schedule the last one
 	var activityInfo activity.Info
 	for range testcore.ClientSuiteLimit {
-		activityInfo = <-pendingActivities
+		activityInfo = s.Rcv(pendingActivities)
 	}
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), workflowRun.GetID(), "", readyToScheduleLastActivity, nil))
 
@@ -916,7 +916,7 @@ func (s *ClientMiscTestSuite) TestBufferedSignalCausesUnhandledCommandAndSchedul
 	s.NotEmpty(workflowRun.GetRunID())
 
 	// block until first workflow task started
-	<-sigReadyToSendChan
+	s.Rcv(sigReadyToSendChan)
 
 	err = env.SdkClient().SignalWorkflow(
 		s.Context(),

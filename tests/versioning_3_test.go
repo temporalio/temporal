@@ -410,7 +410,7 @@ func (s *Versioning3Suite) TestSearchByUsedVersion() {
 
 	env.waitForDeploymentDataPropagation(s, tv, versionStatusInactive, false, tqTypeWf)
 	env.startWorkflow(s, tv, tv.VersioningOverridePinned())
-	<-wftCompleted
+	s.Rcv(wftCompleted)
 
 	env.verifyVersioningSAs(s, tv, vbPinned, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, tv)
 
@@ -1716,7 +1716,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 			Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 		}}, []string{}, tqTypeWf)
 	}
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -2249,7 +2249,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectNoInherit(crossTq b
 	// make v2 current for both parent and child and unblock the wf to start the child
 	env.setCurrentDeployment(s, tv2)
 
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -3202,7 +3202,7 @@ func (s *Versioning3Suite) testCan(crossTq bool, behavior enumspb.VersioningBeha
 
 	// make v2 current
 	env.setCurrentDeployment(s, tv2)
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -3616,8 +3616,8 @@ func (s *Versioning3Suite) TestWorkflowTQLags_DependentActivityStartsTransition(
 			return env.respondEmptyWft(tv1, false, vbUnpinned), nil
 		})
 
-	<-workflowTaskCh
-	<-activityTaskCh
+	s.Rcv(workflowTaskCh)
+	s.Rcv(activityTaskCh)
 
 	// Verify that the workflow is running on v1.
 	s.Await(func(s *Versioning3Suite) {
@@ -6266,7 +6266,7 @@ func (s *Versioning3Suite) TestVersioning3_NoWorkerVersionOnStartedEvents() {
 			}, nil
 		})
 
-	<-updateResultCh2
+	s.Rcv(updateResultCh2)
 
 	// Verify: no WorkflowTaskStarted event should have WorkerVersion set.
 	events := env.RequireHistory(s, execution)
@@ -6286,4 +6286,38 @@ func (s *Versioning3Suite) skipBeforeVersion(version workerdeployment.Deployment
 	if versioning3DeploymentWorkflowVersion < version {
 		s.T().Skipf("test supports workflow version %v and newer", version)
 	}
+}
+
+/*
+TestStickyAutoUpgradeWorkflowFollowsRollbackToUnversioned tests that an ordinary sticky auto-upgrade workflow moves to
+unversioned workers as soon as Current is rolled back to unversioned:
+ 1. A versioned worker on v1, the Current version, completes the first workflow task with a sticky queue whose
+    schedule-to-start timeout is a minute.
+ 2. Current is unset, and the worker stays alive on its sticky queue.
+ 3. The next workflow task reaches an unversioned worker on the normal queue well before the sticky timeout: Matching
+    refuses it on the sticky queue at once.
+*/
+func (s *Versioning3Suite) TestStickyAutoUpgradeWorkflowFollowsRollbackToUnversioned() {
+	env := s.setupEnv()
+	tv1 := env.Tv().WithBuildIDNumber(1)
+	env.setTaskQueueRouting(s, tv1, 1, tv1, nil)
+	env.startWorkflow(s, tv1, nil)
+	env.pollWftAndHandle(s, tv1, false, nil, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		response := env.respondEmptyWft(tv1, true, vbUnpinned)
+		response.StickyAttributes.ScheduleToStartTimeout = durationpb.New(time.Minute)
+		return response, nil
+	})
+	env.verifyWorkflowStickyQueue(s, tv1)
+
+	env.setTaskQueueRouting(s, tv1, 2, nil, nil, tv1)
+	env.warmUpSticky(s, tv1)
+	env.triggerNormalWFT(s, tv1, tv1.WorkflowExecution())
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err := poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+		TaskQueue: tv1.TaskQueue(), DeploymentOptions: tv1.WorkerDeploymentOptions(false),
+	}).HandleTask(tv1, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return env.respondEmptyWft(tv1, false, vbUnspecified), nil
+	}, taskpoller.WithTimeout(20*time.Second))
+	s.NoError(err)
+	env.verifyWorkflowVersioning(s, tv1, vbUnspecified, nil, nil, nil)
 }

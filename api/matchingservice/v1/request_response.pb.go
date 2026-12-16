@@ -2101,8 +2101,11 @@ func (x *DescribeVersionedTaskQueuesRequest) GetVersionTaskQueues() []*DescribeV
 type DescribeVersionedTaskQueuesResponse struct {
 	state             protoimpl.MessageState                                  `protogen:"open.v1"`
 	VersionTaskQueues []*DescribeVersionedTaskQueuesResponse_VersionTaskQueue `protobuf:"bytes,1,rep,name=version_task_queues,json=versionTaskQueues,proto3" json:"version_task_queues,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Estimated number of loaded single-session sticky partitions across matching for the namespace.
+	// Only set when the request includes task queues.
+	LoadedSingleSessionQueues int64 `protobuf:"varint,2,opt,name=loaded_single_session_queues,json=loadedSingleSessionQueues,proto3" json:"loaded_single_session_queues,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *DescribeVersionedTaskQueuesResponse) Reset() {
@@ -2140,6 +2143,13 @@ func (x *DescribeVersionedTaskQueuesResponse) GetVersionTaskQueues() []*Describe
 		return x.VersionTaskQueues
 	}
 	return nil
+}
+
+func (x *DescribeVersionedTaskQueuesResponse) GetLoadedSingleSessionQueues() int64 {
+	if x != nil {
+		return x.LoadedSingleSessionQueues
+	}
+	return 0
 }
 
 type DescribeTaskQueuePartitionRequest struct {
@@ -6736,9 +6746,10 @@ const file_temporal_server_api_matchingservice_v1_request_response_proto_rawDesc
 	"\x13version_task_queues\x18\x05 \x03(\v2[.temporal.server.api.matchingservice.v1.DescribeVersionedTaskQueuesRequest.VersionTaskQueueR\x11versionTaskQueues\x1a`\n" +
 	"\x10VersionTaskQueue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x128\n" +
-	"\x04type\x18\x02 \x01(\x0e2$.temporal.api.enums.v1.TaskQueueTypeR\x04type\"\xf4\x04\n" +
+	"\x04type\x18\x02 \x01(\x0e2$.temporal.api.enums.v1.TaskQueueTypeR\x04type\"\xb5\x05\n" +
 	"#DescribeVersionedTaskQueuesResponse\x12\x8c\x01\n" +
-	"\x13version_task_queues\x18\x01 \x03(\v2\\.temporal.server.api.matchingservice.v1.DescribeVersionedTaskQueuesResponse.VersionTaskQueueR\x11versionTaskQueues\x1a\xbd\x03\n" +
+	"\x13version_task_queues\x18\x01 \x03(\v2\\.temporal.server.api.matchingservice.v1.DescribeVersionedTaskQueuesResponse.VersionTaskQueueR\x11versionTaskQueues\x12?\n" +
+	"\x1cloaded_single_session_queues\x18\x02 \x01(\x03R\x19loadedSingleSessionQueues\x1a\xbd\x03\n" +
 	"\x10VersionTaskQueue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x128\n" +
 	"\x04type\x18\x02 \x01(\x0e2$.temporal.api.enums.v1.TaskQueueTypeR\x04type\x12?\n" +

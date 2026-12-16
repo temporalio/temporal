@@ -341,11 +341,20 @@ func handlePredefinedCronStrings(c string) string {
 	}
 }
 
+// Exclude calendars are not range-validated, so matchers must tolerate arbitrary
+// int32 bounds and steps without panicking or doing work proportional to the range.
 func makeBitMatcher(ranges []*schedulepb.Range) func(int) bool {
+	const maxBit = 63
 	var bits uint64
-	add := func(i int) { bits |= 1 << i }
-	iterateRanges(ranges, add)
-	return func(v int) bool { return (1<<v)&bits != 0 }
+	for _, r := range ranges {
+		start, end, step := normalizeRange(r)
+		start = max(start, 0)
+		end = min(end, maxBit)
+		for ; start <= end; start += step {
+			bits |= 1 << start
+		}
+	}
+	return func(v int) bool { return v >= 0 && v <= maxBit && (1<<v)&bits != 0 }
 }
 
 func makeYearMatcher(ranges []*schedulepb.Range) func(int) bool {
@@ -354,12 +363,22 @@ func makeYearMatcher(ranges []*schedulepb.Range) func(int) bool {
 		return func(int) bool { return true }
 	}
 
-	var values []int16
-	add := func(i int) { values = append(values, int16(i)) }
-	iterateRanges(ranges, add)
+	type yearRange struct{ start, end, step int }
+	yrs := make([]yearRange, len(ranges))
+	for i, r := range ranges {
+		start, end, step := normalizeRange(r)
+		yrs[i] = yearRange{start, end, step}
+	}
 	return func(v int) bool {
-		for _, value := range values {
-			if int(value) == v {
+		for _, r := range yrs {
+			// Checks membership arithmetically instead of enumerating the range, which
+			// could be ~4 billion values for unvalidated int32 bounds. v matches if it is
+			// within [start, end] and a whole number of steps from start. For 2001-2100/4
+			// (2001, 2005, 2009, ...):
+			//   2009: in range, (2009-2001)%4 = 8%4 = 0 -> match
+			//   2010: in range, (2010-2001)%4 = 9%4 = 1 -> no match
+			// step is >= 1 after normalizeRange, so % never divides by zero.
+			if v >= r.start && v <= r.end && (v-r.start)%r.step == 0 {
 				return true
 			}
 		}
@@ -367,19 +386,15 @@ func makeYearMatcher(ranges []*schedulepb.Range) func(int) bool {
 	}
 }
 
-func iterateRanges(ranges []*schedulepb.Range, f func(i int)) {
-	for _, r := range ranges {
-		start, end, step := int(r.GetStart()), int(r.GetEnd()), int(r.GetStep())
-		if step == 0 {
-			step = 1
-		}
-		if end < start {
-			end = start
-		}
-		for ; start <= end; start += step {
-			f(start)
-		}
+func normalizeRange(r *schedulepb.Range) (start, end, step int) {
+	start, end, step = int(r.GetStart()), int(r.GetEnd()), int(r.GetStep())
+	if step <= 0 {
+		step = 1
 	}
+	if end < start {
+		end = start
+	}
+	return start, end, step
 }
 
 // Parses the string into a Range.

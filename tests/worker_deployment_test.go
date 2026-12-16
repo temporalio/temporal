@@ -2573,7 +2573,7 @@ func (s *WorkerDeploymentSuite) testConcurrentRequestsResourceExhausted(
 
 	// Expect ResourceExhausted errors to be converted to Internal errors with the appropriate message
 	for range versions {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			case *serviceerror.ResourceExhausted:

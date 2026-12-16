@@ -295,14 +295,15 @@ func TestRecordWorkflowTaskStartedRefusesWorkerWithoutSessions(t *testing.T) {
 }
 
 /*
-TestRecordWorkflowTaskStartedRefusesUnsupportedOverride tests that a session worker cannot take a workflow whose
-versioning override sessions do not support:
+TestRecordWorkflowTaskStartedOverrideAdmission tests which session workers can take a workflow with a versioning
+override:
  1. Give the unbound workflow a pinned or auto-upgrade versioning override.
  2. Start its workflow task from a single-session or multi-session worker.
- 3. Refuse with FailedPrecondition, so Matching keeps the task, unless the override is pinned and the worker is
-    single-session.
+ 3. Refuse with FailedPrecondition, so Matching keeps the task, when the worker is single-session and the override is
+    not pinned. A multi-session worker takes the workflow with any override: the start fails later, on the stale
+    mutable state this test sets up.
 */
-func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
+func TestRecordWorkflowTaskStartedOverrideAdmission(t *testing.T) {
 	pinned := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{
 		Pinned: &workflowpb.VersioningOverride_PinnedOverride{Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED},
 	}}
@@ -317,8 +318,9 @@ func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
 		name     string
 		override *workflowpb.VersioningOverride
 		options  *sessionpb.WorkerSessionOptions
+		refused  bool
 	}{
-		{name: "auto-upgrade override on a single-session worker", override: autoUpgrade, options: singleSession},
+		{name: "auto-upgrade override on a single-session worker", override: autoUpgrade, options: singleSession, refused: true},
 		{name: "pinned override on a multi-session worker", override: pinned, options: multiSession},
 		{name: "auto-upgrade override on a multi-session worker", override: autoUpgrade, options: multiSession},
 	} {
@@ -330,12 +332,18 @@ func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
 				ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 				ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 				ms.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{ScheduledEventID: 42}).AnyTimes()
+				// The task's scheduled event is past the next event ID, so the start stops at the stale state check.
+				ms.EXPECT().GetNextEventID().Return(int64(1)).AnyTimes()
 			}, func(req *historyservice.RecordWorkflowTaskStartedRequest) {
 				req.PollRequest.SessionOptions = tc.options
 			})()
 			require.Nil(t, resp)
-			var failedPrecondition *serviceerror.FailedPrecondition
-			require.ErrorAs(t, err, &failedPrecondition)
+			if tc.refused {
+				var failedPrecondition *serviceerror.FailedPrecondition
+				require.ErrorAs(t, err, &failedPrecondition)
+				return
+			}
+			require.ErrorIs(t, err, consts.ErrStaleState)
 		})
 	}
 }

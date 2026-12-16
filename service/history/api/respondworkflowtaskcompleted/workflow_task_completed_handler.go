@@ -494,6 +494,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 				attr,
 				executionInfo.WorkflowRunTimeout,
 				executionInfo.TaskQueue,
+				handler.mutableState.HasExclusiveBinding(),
 			)
 		},
 	); err != nil || handler.stopProcessing {
@@ -1204,11 +1205,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 		return nil, err
 	}
 
-	// Sessions only support pinned workflows within a single run: a bound workflow cannot ask its next run to upgrade to
-	// another version.
+	// A single-session worker only supports pinned workflows within a single run: a workflow bound to it cannot ask its
+	// next run to upgrade to another version. A multi-session binding is not carried over to such a run, so a worker on
+	// the version it upgrades to binds it.
 	if attr.GetInitialVersioningBehavior() != enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED &&
-		handler.mutableState.SessionWorkerQueue() != "" {
-		err := serviceerror.NewInvalidArgument("upgrade on continue-as-new is not supported for a workflow bound to a worker servicing sessions")
+		handler.mutableState.HasExclusiveBinding() {
+		err := serviceerror.NewInvalidArgument("upgrade on continue-as-new is not supported for a workflow bound to a single-session worker")
 		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, err)
 	}
 

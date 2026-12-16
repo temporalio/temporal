@@ -1480,7 +1480,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteForceCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)
@@ -1512,7 +1512,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteRejectCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)

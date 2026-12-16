@@ -41,8 +41,9 @@ import (
 )
 
 // StickyClearReason is why a caller clears the workflow's sticky queue. It decides whether a binding to a multi-session
-// worker is released. A workflow not bound to a session worker is always cleared, and a binding to a single-session
-// worker is never cleared.
+// worker is released. A workflow not bound to a session worker is always cleared. A binding to a single-session worker
+// is released only when Matching refuses the workflow's task: the worker is assigned to another workflow, or it is no
+// longer on the workflow's target version (to be handled with versioning and sessions, MTC-934).
 type StickyClearReason int
 
 const (
@@ -60,14 +61,13 @@ const (
 	// the sticky worker did not take it. A workflow bound to a session worker never gets here: such a start is
 	// rejected, since a dead bound worker unbinds the workflow first.
 	StickyClearForStartedOffStickyQueue
-	// StickyClearForBoundWorkerLost means the workflow's bound multi-session worker no longer serves it: a worker
+	// StickyClearForBoundWorkerLost means the workflow's bound session worker no longer serves it: a worker
 	// without sessions started one of its tasks, or the bound worker is gone. The binding is released; the caller
 	// reschedules the pending work.
 	StickyClearForBoundWorkerLost
 	// StickyClearForVersioning means the workflow moves to another deployment version or build ID; the bound worker may
-	// be on the old one, so the binding is released.
-	// TODO (Shivam): Multi-session workers do not support worker versioning yet; revisit how a versioning change
-	// releases and reschedules a multi-session binding in public preview (MTC-934).
+	// be on the old one, so the binding is released. A worker on the new version binds the workflow when it starts its
+	// next workflow task.
 	StickyClearForVersioning
 	// StickyClearForResetStickyTaskQueue means the ResetStickyTaskQueue API was called. The API refuses a workflow bound
 	// to a session worker, so this clear only touches ordinary stickiness.
@@ -291,7 +291,7 @@ type (
 		SessionInfo() *sessionpb.SessionInfo
 		// ApplySessionInfo sets the workflow's binding from a replayed history event.
 		ApplySessionInfo(info *sessionpb.SessionInfo) error
-		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
+		UpdateWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
 		TaskQueueScheduleToStartTimeout(name string) (*taskqueuepb.TaskQueue, *durationpb.Duration)
 
 		IsWorkflowExecutionRunning() bool

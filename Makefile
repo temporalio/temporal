@@ -247,6 +247,8 @@ proto-codegen:
 	@go generate -run genroutingkeyextractor ./common/rpc/interceptor/...
 	@printf $(COLOR) "Generate search attributes helpers..."
 	@go generate -run gensearchattributehelpers ./common/searchattribute/...
+	@printf $(COLOR) "Generate admin payload visitor..."
+	@go generate -run genproxy ./proxy/...
 
 update-go-api:
 	@printf $(COLOR) "Update go.temporal.io/api@master..."
@@ -345,7 +347,9 @@ lint-code: $(GOLANGCI_LINT)
 
 $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
-		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
+		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum \
+		common/testx/failpointlint/*.go common/testx/failpointlint/golangci/*.go \
+		common/testx/failpointlint/go.mod common/testx/failpointlint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:

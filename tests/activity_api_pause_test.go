@@ -213,7 +213,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// unblock the activity
-				activityPausedCn <- struct{}{}
+				s.Snd(activityPausedCn, struct{}{})
 				// make sure activity is paused on server and completed on the worker
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -343,7 +343,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// End the activity
-				activityPausedCn <- struct{}{}
+				s.Snd(activityPausedCn, struct{}{})
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -651,7 +651,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, await.Timeout(5*time.Second))
 
 				// let activity finish
-				activityCompleteCn <- struct{}{}
+				s.Snd(activityCompleteCn, struct{}{})
 
 				// wait for workflow to finish
 				var out string
@@ -744,7 +744,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				s.ErrorAs(err, &failedPreconditionErr)
 
 				// unblock the activity
-				activityPausedCn <- struct{}{}
+				s.Snd(activityPausedCn, struct{}{})
 				// make sure activity is paused on server and completed on the worker
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -969,7 +969,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Equal(int32(1), desc.PendingActivities[0].Attempt)
 				}, await.Timeout(5*time.Second))
 
-				activityCompleteCh <- struct{}{}
+				s.Snd(activityCompleteCh, struct{}{})
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
