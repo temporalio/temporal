@@ -51,3 +51,14 @@ func ToServiceError(err error, workflowID, runID string) error {
 		err,
 	)
 }
+
+// UnwrapNonRetryableError returns the underlying ApplicationError when err
+// wraps a non-retryable ApplicationError. Temporal's server retry policy only
+// inspects top-level failures, so wrapper errors such as ActivityError and
+// ChildWorkflowExecutionError are retried unless unwrapped.
+func UnwrapNonRetryableError(err error) error {
+	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.NonRetryable() {
+		return appErr
+	}
+	return err
+}

@@ -48,8 +48,14 @@ var (
 		ScheduleToCloseTimeout: 5 * time.Minute,
 	}
 
+	deleteExecutionsWorkflowRetryPolicy = &temporal.RetryPolicy{
+		InitialInterval: 1 * time.Second,
+		MaximumInterval: 10 * time.Second,
+		MaximumAttempts: 3,
+	}
+
 	deleteExecutionsWorkflowOptions = workflow.ChildWorkflowOptions{
-		RetryPolicy: retryPolicy,
+		RetryPolicy: deleteExecutionsWorkflowRetryPolicy,
 	}
 
 	ensureNoExecutionsActivityRetryPolicy = &temporal.RetryPolicy{
@@ -226,7 +232,7 @@ func deleteWorkflowExecutions(ctx workflow.Context, logger log.Logger, params Re
 	var executionsCount int64
 	err := workflow.ExecuteLocalActivity(ctx4, la.CountExecutionsAdvVisibilityActivity, params.NamespaceID, params.Namespace).Get(ctx, &executionsCount)
 	if err != nil {
-		return result, err
+		return result, errors.UnwrapNonRetryableError(err)
 	}
 	if executionsCount == 0 {
 		return result, nil
@@ -239,7 +245,7 @@ func deleteWorkflowExecutions(ctx workflow.Context, logger log.Logger, params Re
 	err = workflow.ExecuteChildWorkflow(ctx2, deleteexecutions.DeleteExecutionsWorkflow, params.DeleteExecutionsParams).Get(ctx, &der)
 	if err != nil {
 		logger.Error("Child workflow error.", tag.Error(err))
-		return result, err
+		return result, errors.UnwrapNonRetryableError(err)
 	}
 	result.DeleteSuccessCount = der.SuccessCount
 	result.DeleteErrorCount = der.ErrorCount
@@ -261,7 +267,7 @@ func deleteWorkflowExecutions(ctx workflow.Context, logger log.Logger, params Re
 				return result, temporal.NewApplicationError(appErr.Message(), appErr.Type(), notDeletedCount)
 			}
 		}
-		return result, err
+		return result, errors.UnwrapNonRetryableError(err)
 	}
 
 	return result, nil

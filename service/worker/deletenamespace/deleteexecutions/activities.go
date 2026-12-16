@@ -2,6 +2,7 @@ package deleteexecutions
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	workercommon "go.temporal.io/server/service/worker/common"
+	"go.temporal.io/server/service/worker/deletenamespace/errors"
 )
 
 type (
@@ -108,6 +110,9 @@ func (a *LocalActivities) GetNextPageTokenActivity(ctx context.Context, params G
 	resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, req)
 	if err != nil {
 		a.logger.Error("Unable to list all workflows to get next page token.", tag.WorkflowNamespace(params.Namespace.String()), tag.WorkflowNamespaceID(params.NamespaceID.String()), tag.Error(err))
+		if _, ok := stderrors.AsType[*serviceerror.InvalidArgument](err); ok {
+			return nil, errors.NewInvalidArgument(err.Error(), err)
+		}
 		return nil, err
 	}
 
@@ -168,6 +173,9 @@ func (a *Activities) DeleteExecutionsActivity(ctx context.Context, params Delete
 	resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, req)
 	if err != nil {
 		logger.Error("Unable to list all workflow executions.", tag.Error(err))
+		if _, ok := stderrors.AsType[*serviceerror.InvalidArgument](err); ok {
+			return result, errors.NewInvalidArgument(err.Error(), err)
+		}
 		return result, err
 	}
 	var rateLimiter *quotas.RateLimiterImpl

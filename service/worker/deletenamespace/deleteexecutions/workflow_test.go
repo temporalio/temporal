@@ -24,7 +24,9 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/visibility/manager"
+	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/service/worker/deletenamespace/errors"
 	"go.uber.org/mock/gomock"
 )
 
@@ -616,4 +618,109 @@ func Test_DeleteExecutionsWorkflow_QueryStats(t *testing.T) {
 	require.NoError(t, env.GetWorkflowResult(&result))
 	require.Equal(t, 10*4, result.ErrorCount)
 	require.Equal(t, 220*4, result.SuccessCount)
+}
+
+func TestDeleteExecutionsWorkflowVisibilityInvalidArgument(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		setup       func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager)
+		expectedMsg string
+	}{
+		{
+			name: "GetNextPageTokenActivity returns InvalidArgument on page 2",
+			setup: func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager) {
+				page2Token := []byte{1, 2, 3}
+				visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID:   "namespace-id",
+					Namespace:     "namespace",
+					PageSize:      2,
+					NextPageToken: nil,
+					Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(&manager.ListWorkflowExecutionsResponse{
+					NextPageToken: page2Token,
+				}, nil).Times(1)
+				visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID:   "namespace-id",
+					Namespace:     "namespace",
+					PageSize:      2,
+					NextPageToken: page2Token,
+					Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(nil, serviceerror.NewInvalidArgument("bad pagination query")).Times(1)
+
+				var a *Activities
+				la := NewLocalActivities(visibilityManager, metrics.NoopMetricsHandler, log.NewTestLogger())
+				env.RegisterActivity(la.GetNextPageTokenActivity)
+				env.OnActivity(a.DeleteExecutionsActivity, mock.Anything, mock.Anything).
+					Return(DeleteExecutionsActivityResult{SuccessCount: 2}, nil).
+					Maybe()
+			},
+			expectedMsg: "bad pagination query",
+		},
+		{
+			name: "DeleteExecutionsActivity returns InvalidArgument",
+			setup: func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager) {
+				visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID:   "namespace-id",
+					Namespace:     "namespace",
+					PageSize:      2,
+					NextPageToken: nil,
+					Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(nil, serviceerror.NewInvalidArgument("bad list query")).Times(1)
+
+				a := NewActivities(
+					visibilityManager,
+					nil,
+					func(func(int)) (int, func()) { return 100, func() {} },
+					func() bool { return false },
+					metrics.NoopMetricsHandler,
+					log.NewTestLogger(),
+				)
+				var la *LocalActivities
+				env.RegisterActivity(a.DeleteExecutionsActivity)
+				env.OnActivity(la.GetNextPageTokenActivity, mock.Anything, mock.Anything).
+					Return(nil, nil).
+					Once()
+			},
+			expectedMsg: "bad list query",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testSuite := &testsuite.WorkflowTestSuite{}
+			testSuite.SetLogger(log.NewSdkLogger(log.NewTestLogger()))
+			env := testSuite.NewTestWorkflowEnvironment()
+
+			ctrl := gomock.NewController(t)
+			visibilityManager := manager.NewMockVisibilityManager(ctrl)
+			tc.setup(env, visibilityManager)
+
+			env.ExecuteWorkflow(DeleteExecutionsWorkflow, DeleteExecutionsParams{
+				NamespaceID: "namespace-id",
+				Namespace:   "namespace",
+				Config: DeleteExecutionsConfig{
+					PageSize: 2,
+				},
+			})
+
+			ctrl.Finish()
+			require.True(t, env.AssertExpectations(t))
+			require.True(t, env.IsWorkflowCompleted())
+
+			err := env.GetWorkflowError()
+			var wfErr *temporal.WorkflowExecutionError
+			require.ErrorAs(t, err, &wfErr)
+
+			appErr, ok := wfErr.Unwrap().(*temporal.ApplicationError)
+			require.True(t, ok, "expected unwrapped error to be *temporal.ApplicationError, got %T", wfErr.Unwrap())
+			require.True(t, appErr.NonRetryable())
+			require.Equal(t, errors.InvalidArgumentErrType, appErr.Type())
+			require.ErrorContains(t, appErr, tc.expectedMsg)
+			require.False(t, retrypolicy.IsRetryableFailure(temporal.GetDefaultFailureConverter().ErrorToFailure(wfErr.Unwrap()), nil))
+		})
+	}
 }

@@ -162,7 +162,8 @@ func DeleteExecutionsWorkflow(ctx workflow.Context, params DeleteExecutionsParam
 			NextPageToken: nextPageToken,
 		}).Get(ctx, &nextPageToken)
 		if err != nil {
-			return result, err
+			logger.Error("Unable to get next page token.", tag.Error(err))
+			return result, errors.UnwrapNonRetryableError(err)
 		}
 
 		runningDeleteExecutionsActivityCount++
@@ -182,7 +183,8 @@ func DeleteExecutionsWorkflow(ctx workflow.Context, params DeleteExecutionsParam
 			// Wait for one of running activities to complete.
 			runningDeleteExecutionsSelector.Select(ctx)
 			if lastDeleteExecutionsActivityErr != nil {
-				return result, lastDeleteExecutionsActivityErr
+				logger.Error("Unable to delete workflow executions.", tag.Error(lastDeleteExecutionsActivityErr))
+				return result, errors.UnwrapNonRetryableError(lastDeleteExecutionsActivityErr)
 			}
 		}
 
@@ -195,7 +197,8 @@ func DeleteExecutionsWorkflow(ctx workflow.Context, params DeleteExecutionsParam
 	for runningDeleteExecutionsActivityCount > 0 {
 		runningDeleteExecutionsSelector.Select(ctx)
 		if lastDeleteExecutionsActivityErr != nil {
-			return result, lastDeleteExecutionsActivityErr
+			logger.Error("Unable to delete workflow executions.", tag.Error(lastDeleteExecutionsActivityErr))
+			return result, errors.UnwrapNonRetryableError(lastDeleteExecutionsActivityErr)
 		}
 	}
 
