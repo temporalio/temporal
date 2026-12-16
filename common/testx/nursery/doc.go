@@ -20,6 +20,14 @@
 // # Contexts
 //
 // [T.Context] is canceled before the join, so a goroutine that watches it exits.
+// A goroutine that only has to run while the test does needs nothing more:
+//
+//	nursery.Go(t, func(t *nursery.T) {
+//		for t.Context().Err() == nil {
+//			poll(t.Context())
+//		}
+//	})
+//
 // Parallelsuite cancels the callback context when the body returns. For work that
 // has to outlive that cancellation, use [context.WithoutCancel] on the context.
 //
@@ -35,13 +43,4 @@
 //		result <- checkService(t.Context(), server)
 //	})
 //	require.NoError(t, <-result)
-//
-// A goroutine that only has to run while the test does needs no wait. It stops
-// when its context is canceled:
-//
-//	nursery.Go(t, func(t *nursery.T) {
-//		for t.Context().Err() == nil {
-//			poll(t.Context())
-//		}
-//	})
 package nursery
