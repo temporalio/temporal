@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -574,6 +575,115 @@ func (s *failpointSuite) TestPause() {
 			s.NoError(s.Rcv(second))
 			s.Equal(time.Minute+time.Second, time.Since(start))
 		})
+	})
+}
+
+func (s *failpointSuite) TestValueKey() {
+	injected := openResult{Name: "injected", Err: errBoom}
+
+	s.Run("no failpoint injects nothing", func(s *failpointSuite) {
+		registry, _ := registryWithFailpoint(testValue)
+		value, ok := testValue.Execute(s.Context(), registry)
+		s.False(ok)
+		s.Zero(value)
+		value, ok = testValue.Execute(s.Context(), nil)
+		s.False(ok)
+		s.Zero(value)
+	})
+
+	s.Run("return and call inject a value", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testValue)
+		fp.Return(injected)
+		value, ok := testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		s.Equal(injected, value)
+
+		fp.Call(func(context.Context) openResult { return openResult{Name: "computed"} })
+		value, ok = testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		s.Equal(openResult{Name: "computed"}, value)
+		s.EqualValues(2, fp.TotalFires())
+	})
+
+	s.Run("once injects once", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testValue)
+		fp.Return(injected, failpoint.Once)
+		_, ok := testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		_, ok = testValue.Execute(s.Context(), registry)
+		s.False(ok)
+	})
+
+	s.Run("the most specific scope decides", func(s *failpointSuite) {
+		registry, general := registryWithFailpoint(testValue)
+		general.Return(openResult{Name: "general"})
+		scoped := failpoint.New(testValue)
+		scoped.Return(injected)
+		registry.Set(scoped, tenant.Matches("acme"))
+		value, ok := testValue.Execute(s.Context(), registry, tenant.Is("acme"))
+		s.True(ok)
+		s.Equal(injected, value)
+		value, ok = testValue.Execute(s.Context(), registry, tenant.Is("other"))
+		s.True(ok)
+		s.Equal(openResult{Name: "general"}, value)
+	})
+
+	s.Run("a hold lets the execution go on without a value", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testValue)
+			gate := fp.Block()
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := testValue.Execute(s.Context(), registry)
+				done <- ok
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.False(s.Rcv(done))
+
+			fp.Pause(time.Second)
+			_, ok := testValue.Execute(s.Context(), registry)
+			s.False(ok)
+		})
+	})
+
+	s.Run("a canceled context ends a hold without a value", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testValue)
+			waitBlocked := fp.Block().WaitBlocked
+			ctx, cancel := context.WithCancel(s.Context())
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := testValue.Execute(ctx, registry)
+				done <- ok
+			}()
+			s.NoError(waitBlocked(s.Context()))
+			cancel()
+			s.False(s.Rcv(done))
+		})
+	})
+
+	s.Run("a panic panics", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(testValue)
+		fp.Panic("boom")
+		s.PanicsWithValue("boom", func() { _, _ = testValue.Execute(s.Context(), registry) })
+	})
+
+	s.Run("a rule cannot name it", func(s *failpointSuite) {
+		spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{Key: testValue.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)}}}
+		_, err := spec.Resolve(nil, 0)
+		s.ErrorContains(err, "not declared")
+		_, known, found := strings.Cut(err.Error(), "declared keys:")
+		s.True(found)
+		s.NotContains(known, testValue.Name())
+	})
+
+	s.Run("it is declared but neither listed nor looked up", func(s *failpointSuite) {
+		for _, info := range failpoint.Keys() {
+			s.NotEqual(testValue.Name(), info.Name)
+		}
+		_, ok := failpoint.LookupKey(testValue.Name())
+		s.False(ok)
 	})
 }
 
