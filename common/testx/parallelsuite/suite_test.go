@@ -629,7 +629,7 @@ func (s *goSuite) TestCapturedOuterContextCanCauseJoinTimeout() {
 		s.waitForGoroutines()
 		s.Equal(10*time.Second, time.Since(start))
 		s.NoError(outer.Err())
-		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; inside the callback use s.Context(), which stops with the body, not a context captured outside", file, line+1)}, tb.errors)
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", file, line+1)}, tb.errors)
 	})
 }
 

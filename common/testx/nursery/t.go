@@ -93,7 +93,7 @@ func (t *T) takeStopHint() string {
 		return ""
 	}
 	t.hinted = true
-	return "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the body (s.Join/s.Rcv) if its result matters"
+	return "nursery: this goroutine failed after the test body returned and its context was canceled; wait for it in the test body if its result matters"
 }
 
 // FailNow marks the underlying test as failed, cancels the nursery contexts and exits
