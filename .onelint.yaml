@@ -1,4 +1,4 @@
-version: 0.37.0
+version: 0.38.0
 
 allow:
   programs: [actionlint]
@@ -210,7 +210,6 @@ linters:
       unused: false # onelint:override
       # The standalone workflowcheck target checks the system workflow packages.
       workflowcheck/analyzer: false # onelint:override
-    new-only: true
   onelint/gofix:
     settings:
       # embedlit is disabled because it rewrites large parts of the codebase.
@@ -221,6 +220,7 @@ linters:
 
 targets:
   default:
+    new-only: true
     languages:
       go:
         golangci-lint: 2.14.0
