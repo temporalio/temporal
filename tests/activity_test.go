@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
 	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/convert"
@@ -39,10 +40,13 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -2128,6 +2132,93 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			var output string
 			require.NoError(t, env.SdkClient().GetWorkflow(ctx, tv.WorkflowID(), started.GetRunId()).Get(ctx, &output))
 			require.Equal(t, "done", output)
+		})
+	}
+}
+
+func TestWorkflowUnpausePreservesActivityResetJitter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		handoff *activitypb.HandoffOptions
+	}{
+		{name: "MutableState"},
+		{name: "CHASM", handoff: &activitypb.HandoffOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+			a := newWFADriver(t, env, activityConfig{MaxAttempts: 3, HandoffOptions: tc.handoff}).driveTrace(t, nil)
+			client := env.FrontendClient()
+			_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: uuid.NewString(),
+			})
+			require.NoError(t, err)
+
+			loadDispatchTime := func() time.Time {
+				t.Helper()
+				state, err := env.AdminClient().DescribeMutableState(a.testContext(), &adminservice.DescribeMutableStateRequest{
+					Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+				})
+				require.NoError(t, err)
+				if tc.handoff == nil {
+					for _, info := range state.GetDatabaseMutableState().GetActivityInfos() {
+						if info.GetActivityId() == a.activityID {
+							require.NotNil(t, info.GetScheduledTime())
+							return info.GetScheduledTime().AsTime()
+						}
+					}
+					t.Fatal("Mutable State Workflow Activity record not found")
+					return time.Time{}
+				}
+				var attempt *activitystatepb.ActivityAttemptState
+				for path, node := range state.GetDatabaseMutableState().GetChasmNodes() {
+					if strings.HasPrefix(path, "Activities$") && strings.HasSuffix(path, "$LastAttempt") {
+						require.Nil(t, attempt, "expected exactly one Workflow Activity attempt")
+						attempt = &activitystatepb.ActivityAttemptState{}
+						require.NoError(t, serialization.Decode(node.GetData(), attempt))
+					}
+				}
+				require.NotNil(t, attempt, "CHASM Workflow Activity attempt must be persisted")
+				require.NotNil(t, attempt.GetDispatchTime())
+				return attempt.GetDispatchTime().AsTime()
+			}
+
+			// Jitter is random. Retry reset if necessary to obtain a dispatch time that is
+			// comfortably beyond the bounded poll below.
+			var dispatchTime time.Time
+			for i := 0; i < 10; i++ {
+				_, err = client.ResetActivityExecution(a.testContext(), &workflowservice.ResetActivityExecutionRequest{
+					Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+					RequestId: uuid.NewString(), Jitter: durationpb.New(24 * time.Hour),
+				})
+				require.NoError(t, err)
+				dispatchTime = loadDispatchTime()
+				if time.Until(dispatchTime) > time.Minute {
+					break
+				}
+			}
+			require.Greater(t, time.Until(dispatchTime), time.Minute, "Activity reset must select a future dispatch time")
+			description, err := env.SdkClient().DescribeWorkflowExecution(a.testContext(), a.workflowID, a.runID)
+			require.NoError(t, err)
+			require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, description.GetWorkflowExecutionInfo().GetStatus())
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, a.pendingActivityInfo(t).GetState())
+
+			_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: uuid.NewString(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, dispatchTime, loadDispatchTime(), "Workflow unpause must retain the Activity reset dispatch time")
+			pollCtx, cancel := context.WithTimeout(a.testContext(), 10*time.Second)
+			defer cancel()
+			task, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue}, Identity: "activity-reset-jitter-test",
+			})
+			if err != nil {
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+				return
+			}
+			require.Empty(t, task.GetTaskToken(), "Worker must not pick up Workflow Activity before its reset dispatch time")
 		})
 	}
 }
