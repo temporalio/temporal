@@ -471,7 +471,7 @@ func TestWorkflowResumePreservesActivityResetDispatchTime(t *testing.T) {
 	a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
 	a.ScheduleTime = timestamppb.New(defaultTime)
 	// Workflow pause invalidates the queued Activity dispatch.
-	require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+	require.NoError(t, a.OnWorkflowPaused(ctx))
 	// Model an Activity reset whose jitter selected a dispatch 30 seconds from now.
 	resetDispatch := now.Add(30 * time.Second)
 	require.NoError(t, TransitionReset.Apply(a, ctx, resetEvent{req: &workflowservice.ResetActivityExecutionRequest{}, resetTime: resetDispatch, metricsHandler: metrics.NoopMetricsHandler}))
@@ -479,7 +479,7 @@ func TestWorkflowResumePreservesActivityResetDispatchTime(t *testing.T) {
 	now = now.Add(5 * time.Second)
 	ctx.Tasks = nil
 	// Workflow unpause must reissue the Activity dispatch at the reset's saved time.
-	a.ResumeScheduledDispatch(ctx)
+	a.OnWorkflowUnpaused(ctx)
 	var dispatches []chasm.MockTask
 	for _, task := range ctx.Tasks {
 		if _, ok := task.Payload.(*activitypb.ActivityDispatchTask); ok {
@@ -517,7 +517,7 @@ func TestWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
 			attempt := a.LastAttempt.Get(ctx)
 			*attempt = activitypb.ActivityAttemptState{Count: tc.count, Stamp: 7, DispatchTime: timestamppb.New(defaultTime.Add(tc.dispatchOffset)), HandoffState: &activitypb.ActivityAttemptState_HandoffState{Count: 1}}
 			ctx.Tasks = nil
-			require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+			require.NoError(t, a.OnWorkflowPaused(ctx))
 			var timer *activitypb.ScheduleToStartTimeoutTask
 			for _, task := range ctx.Tasks {
 				if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {
@@ -529,7 +529,7 @@ func TestWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
 			require.NotNil(t, timer)
 			now = defaultTime.Add(tc.resumeOffset)
 			ctx.Tasks = nil
-			a.ResumeScheduledDispatch(ctx)
+			a.OnWorkflowUnpaused(ctx)
 			var dispatch *activitypb.ActivityDispatchTask
 			for _, task := range ctx.Tasks {
 				_, isTimer := task.Payload.(*activitypb.ScheduleToStartTimeoutTask)
@@ -552,7 +552,7 @@ func TestWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
 			if tc.resumeOffset < 10*time.Second {
 				now = now.Add(time.Second)
 				ctx.Tasks = nil
-				require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+				require.NoError(t, a.OnWorkflowPaused(ctx))
 				var secondTimer *activitypb.ScheduleToStartTimeoutTask
 				for _, task := range ctx.Tasks {
 					if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {

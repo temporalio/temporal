@@ -361,9 +361,9 @@ func (a *Activity) newActivityDispatchTask(ctx chasm.Context) *activitypb.Activi
 	}
 }
 
-// InvalidateScheduledDispatch rejects queued pickups while the parent workflow is paused.
+// OnWorkflowPaused rejects queued pickups while the parent workflow is paused.
 // Active worker attempts retain their token and timers.
-func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
+func (a *Activity) OnWorkflowPaused(ctx chasm.MutableContext) error {
 	if !TransitionStarted.Possible(a) {
 		return nil
 	}
@@ -386,8 +386,8 @@ func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
 	return nil
 }
 
-// ResumeScheduledDispatch recreates a dispatch that may have been discarded during parent pause.
-func (a *Activity) ResumeScheduledDispatch(ctx chasm.MutableContext) {
+// OnWorkflowUnpaused recreates a dispatch that may have been discarded during parent pause.
+func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	if TransitionStarted.Possible(a) {
 		attempt := a.LastAttempt.Get(ctx)
 		if dispatchTime := attempt.GetDispatchTime(); dispatchTime != nil && dispatchTime.AsTime().After(ctx.Now(a)) {
