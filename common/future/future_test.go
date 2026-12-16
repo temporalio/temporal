@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"go.temporal.io/testx/parallelsuite"
 )
 
 type (
@@ -19,10 +18,6 @@ type (
 		future *FutureImpl[int]
 		value  int
 		err    error
-	}
-
-	futureGoSuite struct {
-		parallelsuite.Suite[*futureGoSuite]
 	}
 )
 
@@ -69,10 +64,6 @@ func TestFutureSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
-func TestFutureGoSuite(t *testing.T) {
-	parallelsuite.Run(t, &futureGoSuite{})
-}
-
 func (s *futureSuite) SetupSuite() {
 	s.Assertions = require.New(s.T())
 }
@@ -101,34 +92,36 @@ func (s *futureSuite) TestSetGetReady_Sequential() {
 	s.Equal(s.err, err)
 }
 
-func (s *futureGoSuite) TestSetGetReady_Parallel() {
-	future := NewFuture[int]()
-	wantValue := 123
+func (s *futureSuite) TestSetGetReady_Parallel() {
 	numGets := 1024
 
-	startWG := &sync.WaitGroup{}
+	startWG := sync.WaitGroup{}
+	endWG := sync.WaitGroup{}
+
 	startWG.Add(numGets)
-	var readers sync.WaitGroup
-	readers.Add(numGets)
+	endWG.Add(numGets)
 
-	s.False(future.Ready())
-	s.Go(func(s *futureGoSuite) {
-		s.Join(startWG)
-		future.Set(wantValue, nil)
-	})
+	s.False(s.future.Ready())
+	go func() {
+		startWG.Wait()
+		s.future.Set(s.value, s.err)
+	}()
 	for range numGets {
-		s.Go(func(s *futureGoSuite) {
-			defer readers.Done()
-			s.Join(startWG)
+		go func() {
+			defer endWG.Done()
 
-			value, err := future.Get(context.Background())
-			s.True(future.Ready())
-			s.Equal(wantValue, value)
-			s.NoError(err)
-		})
+			ctx := context.Background()
+			startWG.Wait()
+
+			value, err := s.future.Get(ctx)
+			s.True(s.future.Ready())
+			s.Equal(s.value, value)
+			s.Equal(s.err, err)
+		}()
 		startWG.Done()
 	}
-	s.Join(&readers)
+
+	endWG.Wait()
 }
 
 func (s *futureSuite) TestSetReadyGet_Sequential() {
@@ -141,37 +134,39 @@ func (s *futureSuite) TestSetReadyGet_Sequential() {
 	s.Equal(s.err, err)
 }
 
-func (s *futureGoSuite) TestSetReadyGet_Parallel() {
-	future := NewFuture[int]()
-	wantValue := 123
+func (s *futureSuite) TestSetReadyGet_Parallel() {
 	numGets := 1024
 
-	startWG := &sync.WaitGroup{}
+	startWG := sync.WaitGroup{}
+	endWG := sync.WaitGroup{}
+
 	startWG.Add(numGets)
-	var readers sync.WaitGroup
-	readers.Add(numGets)
+	endWG.Add(numGets)
 
-	s.False(future.Ready())
-	s.Go(func(s *futureGoSuite) {
-		s.Join(startWG)
-		future.Set(wantValue, nil)
-	})
+	s.False(s.future.Ready())
+	go func() {
+		startWG.Wait()
+		s.future.Set(s.value, s.err)
+	}()
 	for range numGets {
-		s.Go(func(s *futureGoSuite) {
-			defer readers.Done()
-			s.Join(startWG)
+		go func() {
+			defer endWG.Done()
 
-			for !future.Ready() {
+			ctx := context.Background()
+			startWG.Wait()
+
+			for !s.future.Ready() {
 				runtime.Gosched()
 			}
 
-			value, err := future.Get(context.Background())
-			s.Equal(wantValue, value)
-			s.NoError(err)
-		})
+			value, err := s.future.Get(ctx)
+			s.Equal(s.value, value)
+			s.Equal(s.err, err)
+		}()
 		startWG.Done()
 	}
-	s.Join(&readers)
+
+	endWG.Wait()
 }
 
 func (s *futureSuite) TestGetWhenContextCanceled() {
