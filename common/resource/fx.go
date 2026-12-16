@@ -467,6 +467,7 @@ func RPCFactoryProvider(
 	)
 	factory.EnableInternodeServerKeepalive = enableServerKeepalive
 	factory.EnableInternodeClientKeepalive = enableClientKeepalive
+	factory.RemoteFrontendConnPoolSize = dynamicconfig.RemoteFrontendGRPCConnectionPoolSize.Get(dc)()
 	logger.Debug(fmt.Sprintf("RPC factory created. enableServerKeepalive: %v, enableClientKeepalive: %v", enableServerKeepalive, enableClientKeepalive))
 	lc.Append(fx.StopHook(factory.Close))
 	return factory, nil

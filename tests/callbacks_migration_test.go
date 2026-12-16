@@ -133,7 +133,7 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_CHASM_Enabled_Mid_WF() {
 		var callbackResult int
 		s.NoError(completion.Result.Consume(&callbackResult))
 		s.Equal(1, callbackResult)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-time.After(5 * time.Second):
 		s.Fail("timeout waiting for callback")
 	}
@@ -236,7 +236,7 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_CHASM_Disabled_Mid_WF() 
 		var callbackResult int
 		s.NoError(completion.Result.Consume(&callbackResult))
 		s.Equal(1, callbackResult)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-time.After(5 * time.Second):
 		s.Fail("timeout waiting for callback - callback should still be triggered even with EnableCHASMCallbacks disabled")
 	}
@@ -385,14 +385,14 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_MixedCallbacks() {
 			var callbackResult int
 			s.NoError(completion.Result.Consume(&callbackResult))
 			s.Equal(1, callbackResult)
-			ch1.requestCompleteCh <- nil
+			s.Snd(ch1.requestCompleteCh, nil)
 			callbacksReceived++
 		case completion := <-ch2.requestCh:
 			s.Equal(nexus.OperationStateSucceeded, completion.State)
 			var callbackResult int
 			s.NoError(completion.Result.Consume(&callbackResult))
 			s.Equal(1, callbackResult)
-			ch2.requestCompleteCh <- nil
+			s.Snd(ch2.requestCompleteCh, nil)
 			callbacksReceived++
 		case <-time.After(5 * time.Second):
 			s.Failf("timeout waiting for callbacks", "only received %d of 2 callbacks", callbacksReceived)

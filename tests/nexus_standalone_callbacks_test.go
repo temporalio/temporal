@@ -116,7 +116,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			s.Equal(wantLink.URL.String(), completion.Links[0].URL.String())
 			s.Equal(wantLink.Type, completion.Links[0].Type)
 			// Unblock CompleteOperation so it returns 200 OK to the callback library.
-			ch.requestCompleteCh <- nil
+			s.Snd(ch.requestCompleteCh, nil)
 		case <-ctx.Done():
 			s.FailNow("timed out waiting for the completion callback")
 		}
@@ -172,7 +172,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			s.NoError(convErr)
 			s.Equal("OperationError", tFailure.GetApplicationFailureInfo().GetType())
 			s.Equal("deliberate failure", tFailure.GetCause().GetMessage())
-			ch.requestCompleteCh <- nil
+			s.Snd(ch.requestCompleteCh, nil)
 		case <-ctx.Done():
 			s.FailNow("timed out waiting for the completion callback")
 		}
@@ -213,7 +213,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 					s.Nil(cbInfo.GetLastAttemptFailure())
 
 					// Retryable error.
-					ch.requestCompleteCh <- nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "delivery #1")
+					s.Snd[error](ch.requestCompleteCh, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "delivery #1"))
 				} else {
 					// The second delivery attempt: Describe now describes the previous attempt.
 					cbInfo := s.awaitCallbackInfo(env, operationID, enumspb.CALLBACK_STATE_SCHEDULED)
@@ -222,7 +222,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 					s.Contains(cbInfo.GetLastAttemptFailure().GetMessage(), "delivery #1")
 
 					// Unretryable error.
-					ch.requestCompleteCh <- nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "delivery #2")
+					s.Snd[error](ch.requestCompleteCh, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "delivery #2"))
 				}
 			case <-ctx.Done():
 				s.FailNow("timed out waiting for the completion callback")
