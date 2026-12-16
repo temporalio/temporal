@@ -38,6 +38,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/priorities"
 	"go.temporal.io/server/common/protocol"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
@@ -647,12 +648,13 @@ func (handler *workflowTaskCompletedHandler) grantEagerActivityDispatchBatch(
 		return
 	}
 
+	executionInfo := handler.mutableState.GetExecutionInfo()
 	items := make([]*matchingservice.GrantEagerDispatchRequest_Item, len(candidateIndexes))
 	for index, candidateIndex := range candidateIndexes {
 		candidate := handler.eagerActivityCandidates[candidateIndex]
 		items[index] = &matchingservice.GrantEagerDispatchRequest_Item{
 			Count:    1,
-			Priority: candidate.attr.GetPriority(),
+			Priority: priorities.Merge(executionInfo.GetPriority(), candidate.activityInfo.GetPriority()),
 			// As of Sep 2026 SDKs do not ask for Eager cross-TQ. So we can assume activity's version
 			// Is always the same as workflow's, Once/If SDK starts requesting Eager for other task queues,
 			// we should decide if different Deployment Versions are qualified for eager or not, and if so,
@@ -661,7 +663,6 @@ func (handler *workflowTaskCompletedHandler) grantEagerActivityDispatchBatch(
 		}
 	}
 
-	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceName := handler.mutableState.GetNamespaceEntry().Name().String()
 	metrics.EagerDispatchRequestsSent.With(
 		metrics.GetPerActivityEagerExecutionScope(
@@ -769,7 +770,7 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 		HeartbeatDetails:            ai.LastHeartbeatDetails,
 		WorkflowType:                handler.mutableState.GetWorkflowType(),
 		WorkflowNamespace:           handler.mutableState.GetNamespaceEntry().Name().String(),
-		Priority:                    ai.Priority,
+		Priority:                    priorities.Merge(executionInfo.GetPriority(), ai.GetPriority()),
 		RetryPolicy: &commonpb.RetryPolicy{
 			InitialInterval:        ai.RetryInitialInterval,
 			BackoffCoefficient:     ai.RetryBackoffCoefficient,
