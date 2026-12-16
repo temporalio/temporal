@@ -76,6 +76,9 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 		if config.released != nil {
 			close(config.released)
 		}
+		if config.gate != nil {
+			config.gate.close()
+		}
 		config = actionConfig[T]{}
 	}
 	f.mu.Lock()
@@ -84,14 +87,17 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 	if f.config.released != nil {
 		close(f.config.released)
 	}
+	if f.config.gate != nil {
+		f.config.gate.close()
+	}
 	f.config = config
 	f.remaining = int(config.recurrence)
 	f.spent.Store(retired)
 	f.revision++
 }
 
-// Disable turns the failpoint off. Executions that it holds with Block or Pause are released, as by
-// any reconfiguration. It keeps TotalFires and the recorded misses.
+// Disable turns the failpoint off. Executions that it holds with Block, Gate, or Pause are released,
+// as by any reconfiguration. It keeps TotalFires and the recorded misses.
 func (f *Failpoint[T]) Disable() {
 	f.configure(actionConfig[T]{})
 }
@@ -136,6 +142,16 @@ func (f *Failpoint[T]) Block(opts ...Option) (waitBlocked func(context.Context) 
 	return config.waitBlocked
 }
 
+// Gate holds executions so that a test can step them through: it waits until executions are held with
+// [Gate.Wait], [Gate.WaitN] or [Gate.HeldCh], and releases them one at a time or all at once, with an error
+// or none. An execution stays held until it is released, the failpoint is disabled or reconfigured, or its
+// context ends. Block is for a test that releases every execution at once.
+func (f *Failpoint[T]) Gate(opts ...Option) *Gate {
+	gate := &Gate{}
+	f.configure(actionConfig[T]{action: ActionBlock, gate: gate}, opts...)
+	return gate
+}
+
 // Pause delays each execution for duration. The pause can end early just like a block.
 func (f *Failpoint[T]) Pause(duration time.Duration, opts ...Option) {
 	f.configure(actionConfig[T]{action: ActionPause, duration: duration, released: make(chan struct{})}, opts...)
@@ -150,12 +166,16 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
 // another registration.
 func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
-	config, applies := f.begin(arg)
+	config, waiter, applies := f.begin(ctx, arg)
 	if config.action == ActionNone {
 		return value, applies, nil
 	}
 	if config.onLastFire != nil {
 		defer config.onLastFire()
+	}
+	if waiter != nil {
+		// Whatever ends the execution, the gate does not keep it, so that a stale entry cannot take a release.
+		defer config.gate.leave(waiter)
 	}
 	if list := handlers.snapshot(); list != nil {
 		fire := Fire{
@@ -182,7 +202,7 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	case ActionCall:
 		return config.callback(ctx, arg), applies, nil
 	case ActionBlock, ActionPause:
-		_, err = config.holdUntilReleased(ctx)
+		_, err := config.hold(ctx, waiter)
 		return value, applies, err
 	case ActionPanic:
 		//nolint:forbidigo // The failpoint is configured to inject this panic.
@@ -192,12 +212,12 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	}
 }
 
-func (f *Failpoint[T]) begin(arg any) (actionConfig[T], bool) {
+func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *gateWaiter, bool) {
 	for {
 		options, revision := f.predicates()
 		matches := options.matches(arg)
-		if config, applies, done := f.claim(revision, matches); done {
-			return config, applies
+		if config, waiter, applies, done := f.claim(ctx, revision, matches); done {
+			return config, waiter, applies
 		}
 	}
 }
@@ -215,22 +235,24 @@ func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
 // claim returns the configuration for an execution and claims one of its fires. It reports false if the
 // configuration changed since predicates returned it, even one that had no predicates, so that the
 // caller evaluates the predicates of the new configuration.
-func (f *Failpoint[T]) claim(revision uint64, matches bool) (config actionConfig[T], applies, done bool) {
+func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool) (config actionConfig[T], waiter *gateWaiter, applies, done bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if revision != f.revision {
-		return config, false, false
+		return config, nil, false, false
 	}
 	if !matches {
-		return config, false, true
+		return config, nil, false, true
 	}
 	config = f.config
 	if config.action == ActionNone {
 		applies = !f.spent.Load()
-		return config, applies, true
+		return config, nil, applies, true
 	}
 	f.totalFires.Add(1)
-	if config.action == ActionBlock && !config.hasArrived() {
+	if config.gate != nil {
+		waiter = config.gate.arrive(ctx)
+	} else if config.action == ActionBlock && !config.hasArrived() {
 		close(config.arrived)
 	}
 	if f.remaining != 1 {
@@ -239,12 +261,15 @@ func (f *Failpoint[T]) claim(revision uint64, matches bool) (config actionConfig
 	if f.remaining > 0 {
 		f.remaining--
 		if f.remaining == 0 {
-			// Preserve the release channel so Disable or reconfiguration can still end an in-flight hold.
-			f.config = actionConfig[T]{released: config.released}
+			// Preserve the release channel or gate so Disable or reconfiguration can still end an in-flight hold.
+			f.config = actionConfig[T]{released: config.released, gate: config.gate}
 			f.spent.Store(true)
+			if config.gate != nil {
+				config.gate.exhaust()
+			}
 		}
 	}
-	return config, true, true
+	return config, waiter, true, true
 
 }
 

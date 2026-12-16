@@ -119,6 +119,17 @@ type actionConfig[T any] struct {
 	released chan struct{}
 	// arrived is closed by the first execution that reaches a block. The function that Block returns waits for it.
 	arrived chan struct{}
+	gate    *Gate
+}
+
+// hold is what an execution does while a block, gate or pause holds it. injected reports that a release of
+// a gate gave the execution an error, which is then the outcome of the call.
+func (c actionConfig[T]) hold(ctx context.Context, waiter *gateWaiter) (injected bool, err error) {
+	if waiter != nil {
+		return c.gate.wait(waiter)
+	}
+	_, err = c.holdUntilReleased(ctx)
+	return false, err
 }
 
 // holdUntilReleased is what an execution does while a block or pause holds it.
@@ -153,7 +164,8 @@ func (c actionConfig[T]) hasArrived() bool {
 	}
 }
 
-// ErrNotBlocking indicates that the block was released before an execution arrived.
+// ErrNotBlocking indicates that the block was released before an execution arrived,
+// or that the gate was closed before the requested number of arrivals.
 var ErrNotBlocking = errors.New("failpoint is not configured to block")
 
 // waitBlocked returns when an execution has reached the block or ctx ends.
