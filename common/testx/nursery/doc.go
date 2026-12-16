@@ -20,8 +20,8 @@
 // # Contexts
 //
 // [T.Context] is canceled before the join, so a goroutine that watches it exits.
-// Parallelsuite cancels the callback context when the body returns. A goroutine
-// that must not stop then derives [context.WithoutCancel] from it.
+// Parallelsuite cancels the callback context when the body returns. For work that
+// has to outlive that cancellation, use [context.WithoutCancel] on the context.
 //
 // # Results
 //
