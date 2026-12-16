@@ -3,6 +3,7 @@ package history
 import (
 	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/circuitbreaker"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
@@ -11,9 +12,11 @@ import (
 	"go.temporal.io/server/common/namespace"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
+	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/fx"
 )
@@ -33,12 +36,15 @@ type (
 		TracerProvider    trace.TracerProvider
 		Logger            log.SnTaggedLogger
 
-		ExecutorWrapper queues.ExecutorWrapper `optional:"true"`
+		OutboundCircuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
+		ExecutorWrapper            queues.ExecutorWrapper `optional:"true"`
 	}
 
 	memoryScheduledQueueFactory struct {
 		workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task]
 		chasmTimerScheduler          ctasks.Scheduler[ctasks.Task]
+		chasmSideEffectScheduler     ctasks.Scheduler[ctasks.Task]
+		outboundCircuitBreakerPool   *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		priorityAssigner             queues.PriorityAssigner
 
 		namespaceRegistry namespace.Registry
@@ -77,9 +83,19 @@ func NewMemoryScheduledQueueFactory(
 		logger,
 	)
 
+	chasmSideEffectScheduler := ctasks.NewFIFOScheduler[ctasks.Task](
+		&ctasks.FIFOSchedulerOptions{
+			QueueSize:   0,
+			WorkerCount: params.Config.MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount,
+		},
+		logger,
+	)
+
 	return &memoryScheduledQueueFactory{
 		workflowTaskTimeoutScheduler: workflowTaskTimeoutScheduler,
 		chasmTimerScheduler:          chasmTimerScheduler,
+		chasmSideEffectScheduler:     chasmSideEffectScheduler,
+		outboundCircuitBreakerPool:   params.OutboundCircuitBreakerPool,
 		priorityAssigner: queues.NewPriorityAssigner(
 			params.NamespaceRegistry,
 			params.ClusterMetadata.GetCurrentClusterName(),
@@ -100,19 +116,21 @@ func NewMemoryScheduledQueueFactory(
 func (f *memoryScheduledQueueFactory) Start() {
 	f.workflowTaskTimeoutScheduler.Start()
 	f.chasmTimerScheduler.Start()
+	f.chasmSideEffectScheduler.Start()
 }
 
 func (f *memoryScheduledQueueFactory) Stop() {
 	f.workflowTaskTimeoutScheduler.Stop()
 	f.chasmTimerScheduler.Stop()
+	f.chasmSideEffectScheduler.Stop()
 }
 
 func (f *memoryScheduledQueueFactory) CreateQueue(
 	shardCtx historyi.ShardContext,
 ) queues.Queue {
 
-	// Reuse TimerQueueActiveTaskExecutor only for speculative workflow task timeouts and CHASM
-	// memory timers. Unused dependencies are nil.
+	// Reuse TimerQueueActiveTaskExecutor only for speculative workflow task timeouts, CHASM memory timers and
+	// speculative CHASM side-effect tasks. Unused dependencies are nil.
 	speculativeTaskExecutor := newTimerQueueActiveTaskExecutor(
 		shardCtx,
 		f.workflowCache,
@@ -130,6 +148,10 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 	return queues.NewSpeculativeTaskQueue(
 		f.workflowTaskTimeoutScheduler,
 		f.chasmTimerScheduler,
+		f.chasmSideEffectScheduler,
+		func(key tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker {
+			return f.outboundCircuitBreakerPool.Get(key)
+		},
 		f.priorityAssigner,
 		speculativeTaskExecutor,
 		f.namespaceRegistry,

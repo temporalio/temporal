@@ -288,6 +288,11 @@ func (b *readOnlyNodeBackend) CancelChasmMemoryTimers() {
 	b.unsupported("CancelChasmMemoryTimers")
 }
 
+func (b *readOnlyNodeBackend) AddChasmSpeculativeTask(*tasks.ChasmTask) error {
+	b.unsupported("AddChasmSpeculativeTask")
+	return nil
+}
+
 func (b *readOnlyNodeBackend) DeletePhysicalCHASMPureTasks(time.Time) {
 	b.unsupported("DeletePhysicalCHASMPureTasks")
 }

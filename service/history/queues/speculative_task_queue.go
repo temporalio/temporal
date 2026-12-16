@@ -3,9 +3,11 @@ package queues
 import (
 	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/circuitbreaker"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	ctasks "go.temporal.io/server/common/tasks"
@@ -13,13 +15,18 @@ import (
 )
 
 type (
-	// SpeculativeTaskQueue runs in-memory timer tasks: speculative workflow task timeouts and CHASM
-	// memory timers. Each kind has its own scheduler so CHASM timers don't delay workflow task timeouts.
+	// SpeculativeTaskQueue runs in-memory tasks: speculative workflow task timeouts, CHASM memory timers and
+	// the side-effect tasks of speculative CHASM transitions. Each kind has its own scheduler so they don't delay
+	// each other.
 	SpeculativeTaskQueue struct {
 		workflowTaskTimeoutQueue *memoryScheduledQueue
 		chasmTimerQueue          *memoryScheduledQueue
+		chasmSideEffectQueue     *memoryScheduledQueue
 		executor                 Executor // *timerQueueActiveTaskExecutor
 		priorityAssigner         PriorityAssigner
+		// outboundCircuitBreaker returns the outbound queue's circuit breaker for a destination, so speculative
+		// side-effect tasks back off from a destination that durable ones found down, and the reverse.
+		outboundCircuitBreaker func(tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker
 
 		namespaceRegistry namespace.Registry
 		clusterMetadata   cluster.Metadata
@@ -34,6 +41,8 @@ type (
 func NewSpeculativeTaskQueue(
 	workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task],
 	chasmTimerScheduler ctasks.Scheduler[ctasks.Task],
+	chasmSideEffectScheduler ctasks.Scheduler[ctasks.Task],
+	outboundCircuitBreaker func(tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker,
 	priorityAssigner PriorityAssigner,
 	executor Executor,
 	namespaceRegistry namespace.Registry,
@@ -57,26 +66,35 @@ func NewSpeculativeTaskQueue(
 			logger,
 			metricsHandler,
 		),
-		executor:          executor,
-		priorityAssigner:  priorityAssigner,
-		namespaceRegistry: namespaceRegistry,
-		clusterMetadata:   clusterMetadata,
-		timeSource:        timeSource,
-		chasmRegistry:     chasmRegistry,
-		metricsHandler:    metricsHandler,
-		tracer:            tracer,
-		logger:            logger,
+		chasmSideEffectQueue: newMemoryScheduledQueue(
+			chasmSideEffectScheduler,
+			timeSource,
+			logger,
+			metricsHandler,
+		),
+		outboundCircuitBreaker: outboundCircuitBreaker,
+		executor:               executor,
+		priorityAssigner:       priorityAssigner,
+		namespaceRegistry:      namespaceRegistry,
+		clusterMetadata:        clusterMetadata,
+		timeSource:             timeSource,
+		chasmRegistry:          chasmRegistry,
+		metricsHandler:         metricsHandler,
+		tracer:                 tracer,
+		logger:                 logger,
 	}
 }
 
 func (q SpeculativeTaskQueue) Start() {
 	q.workflowTaskTimeoutQueue.Start()
 	q.chasmTimerQueue.Start()
+	q.chasmSideEffectQueue.Start()
 }
 
 func (q SpeculativeTaskQueue) Stop() {
 	q.workflowTaskTimeoutQueue.Stop()
 	q.chasmTimerQueue.Stop()
+	q.chasmSideEffectQueue.Stop()
 }
 
 func (q SpeculativeTaskQueue) Category() tasks.Category {
@@ -90,9 +108,36 @@ func (q SpeculativeTaskQueue) NotifyNewTasks(ts []tasks.Task) {
 			q.workflowTaskTimeoutQueue.Add(newSpeculativeWorkflowTaskTimeoutExecutable(q.newExecutable(t), t))
 		case *tasks.ChasmMemoryTimerTask:
 			q.chasmTimerQueue.Add(newChasmMemoryTimerExecutable(q.newExecutable(t), t))
+		case *tasks.ChasmTask:
+			if t.Speculative != nil {
+				q.chasmSideEffectQueue.Add(q.newChasmSpeculativeSideEffectExecutable(t))
+			}
 		default:
 		}
 	}
+}
+
+// newChasmSpeculativeSideEffectExecutable returns the executable of a speculative CHASM side-effect task. A task with
+// a destination goes through the destination's outbound circuit breaker, as its durable task would.
+func (q SpeculativeTaskQueue) newChasmSpeculativeSideEffectExecutable(task *tasks.ChasmTask) Executable {
+	var executable Executable = newChasmSpeculativeSideEffectExecutable(q.newExecutable(task))
+	if task.Destination == "" {
+		return executable
+	}
+	taskGroup := ""
+	if rt, ok := q.chasmRegistry.TaskByID(task.Info.GetTypeId()); ok {
+		taskGroup = rt.TaskGroup()
+	} else {
+		q.logger.Warn("Unknown CHASM task type for a speculative side-effect task.", tag.TaskType(task.GetType()))
+	}
+	key := tasks.TaskGroupNamespaceIDAndDestination{
+		TaskGroup:   taskGroup,
+		NamespaceID: task.NamespaceID,
+		Destination: task.Destination,
+	}
+	return NewCircuitBreakerExecutable(executable, q.outboundCircuitBreaker(key), q.metricsHandler.WithTags(
+		metrics.DestinationTag(task.Destination),
+	))
 }
 
 func (q SpeculativeTaskQueue) newExecutable(task tasks.Task) Executable {

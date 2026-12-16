@@ -3051,6 +3051,85 @@ func (s *timerQueueActiveTaskExecutorSuite) expectChasmMemoryTimerLoad(
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 }
 
+// expectChasmSpeculativeSideEffectLoad expects a speculative side-effect task to lock its cached execution, and
+// reports through released whether the lock was released.
+func (s *timerQueueActiveTaskExecutorSuite) expectChasmSpeculativeSideEffectLoad(
+	mockCache *wcache.MockCache,
+	chasmTree *historyi.MockChasmTree,
+	released *bool,
+) {
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		State: enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+	}).AnyTimes()
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: tests.WorkflowKey.WorkflowID,
+		RunId:      tests.WorkflowKey.RunID,
+	}
+	mockCache.EXPECT().GetOrCreateChasmExecution(
+		gomock.Any(), s.mockShard, gomock.Any(), execution, tests.ArchetypeID, locks.PriorityLow,
+	).Return(wfCtx, func(err error) {
+		s.NoError(err)
+		*released = true
+	}, nil).Times(1)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) newChasmSpeculativeSideEffectTask() *tasks.ChasmTask {
+	return &tasks.ChasmTask{
+		WorkflowKey:         definition.NewWorkflowKey(s.namespaceID.String(), tests.WorkflowKey.WorkflowID, tests.WorkflowKey.RunID),
+		VisibilityTimestamp: s.now,
+		Category:            tasks.CategoryMemoryTimer,
+		Info:                &persistencespb.ChasmTaskInfo{ArchetypeId: tests.ArchetypeID},
+		Speculative:         &tasks.SpeculativeChasmTask{Epoch: 1},
+	}
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_RunsHandlerAfterReleasingLock() {
+	executor, mockCache, _ := s.newChasmMemoryTimerTest()
+	task := s.newChasmSpeculativeSideEffectTask()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	released := false
+	s.expectChasmSpeculativeSideEffectLoad(mockCache, chasmTree, &released)
+
+	// The task is validated when the handler accesses the component, as for a persisted task on the active cluster.
+	chasmTree.EXPECT().ValidateSideEffectTask(gomock.Any(), gomock.Any()).Times(0)
+	chasmTree.EXPECT().ExecuteSideEffectTask(gomock.Any(), chasm.ExecutionKey{
+		NamespaceID: task.NamespaceID,
+		BusinessID:  task.WorkflowID,
+		RunID:       task.RunID,
+	}, task, gomock.Any()).DoAndReturn(func(context.Context, chasm.ExecutionKey, *tasks.ChasmTask, func(chasm.NodeBackend, chasm.Context, chasm.Component) error) error {
+		s.True(released, "the handler locks the execution itself")
+		return nil
+	})
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_NotCached() {
+	executor, mockCache, _ := s.newChasmMemoryTimerTest()
+	task := s.newChasmSpeculativeSideEffectTask()
+	// The speculative transition was lost with the cached execution, so there is nothing to run.
+	wfCtx := workflow.NewContext(
+		s.config,
+		task.WorkflowKey,
+		tests.ArchetypeID,
+		s.mockShard.GetLogger(),
+		s.mockShard.GetThrottledLogger(),
+		metrics.NoopMetricsHandler,
+		nil,
+		testhooks.TestHooks{},
+	)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
+	s.NoError(resp.ExecutionErr)
+	s.Nil(wfCtx.MutableState)
+}
+
 func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotCached() {
 	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
 	// A context with no mutable state means the execution is not cached; nothing is loaded.

@@ -39,8 +39,15 @@ type (
 	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
 	// transitions.
 	SpeculativeOptions struct {
-		// EnableTasks runs scheduled pure tasks from memory while the execution stays cached.
-		// TODO: Support side-effect tasks.
+		// EnableTasks runs the tasks a speculative transition adds from memory while the execution stays
+		// cached: scheduled pure tasks from a memory wake-up, and side-effect tasks from the shard's in-memory
+		// queue. The options callback must return the same value for the lifetime of an execution.
+		//
+		// The tasks are logical tasks of their components either way, and the transition that persists the
+		// speculative changes creates their durable physical tasks. Running them from memory is best effort:
+		//   - A side-effect task is lost with the cached execution, and runs again from its durable task.
+		//   - A failed side-effect task is retried once.
+		//   - A task may run more than once.
 		EnableTasks bool
 
 		// AutoPersist persists a pending speculative transition after a while. It is read when a

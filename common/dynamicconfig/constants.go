@@ -2607,6 +2607,12 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
 the in memory timer processor.`,
 	)
+	MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmSideEffectSchedulerWorkerCount",
+		16,
+		`MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount is the number of workers that run the side-effect tasks
+of speculative CHASM transitions in the in memory timer processor.`,
+	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
 		"history.transferTaskBatchSize",

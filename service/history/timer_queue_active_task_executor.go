@@ -126,7 +126,11 @@ func (t *timerQueueActiveTaskExecutor) Execute(
 		err = t.executeChasmPureTimerTask(ctx, task)
 	case *tasks.ChasmTask:
 		task.Attempt = executable.Attempt()
-		err = t.executeChasmSideEffectTimerTask(ctx, task)
+		if task.Speculative != nil {
+			err = t.executeChasmSpeculativeSideEffectTask(ctx, task)
+		} else {
+			err = t.executeChasmSideEffectTimerTask(ctx, task)
+		}
 	case *tasks.TimeSkippingFastForwardTimerTask:
 		err = t.executeTimeSkippingTimerTask(ctx, task)
 	case *tasks.ChasmMemoryTimerTask:
@@ -1136,6 +1140,45 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 	)
 }
 
+// executeChasmSpeculativeSideEffectTask runs a side-effect task added by a speculative CHASM transition, as the active
+// executors run persisted side-effect tasks: the task is validated when its handler accesses the component. It then
+// resolves only while the transition that added it is cached and not yet persisted. After that, the persisted task
+// runs instead.
+func (t *timerQueueActiveTaskExecutor) executeChasmSpeculativeSideEffectTask(
+	ctx context.Context,
+	task *tasks.ChasmTask,
+) error {
+	// The memory queue runs tasks for every namespace, so the task checks that this cluster is active.
+	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
+	if err != nil {
+		return err
+	}
+	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: task.WorkflowID}) != t.currentClusterName {
+		return nil
+	}
+
+	timeout := taskTimeout
+	if task.Destination != "" {
+		timeout = outboundTaskTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Without a cached execution, the transition that added the task is gone.
+	_, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	if err != nil || ms == nil {
+		return err
+	}
+	tree := ms.ChasmTree()
+	// The handler takes the lock itself when it accesses the component.
+	release(nil)
+	if tree == nil {
+		return errNoChasmTree
+	}
+
+	return executeChasmSideEffectTask(ctx, t.chasmEngine, tree, task)
+}
+
 // executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. Errors before the
 // execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError].
 func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
@@ -1187,7 +1230,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 // already released.
 func (t *timerQueueActiveTaskExecutor) loadCachedChasmExecution(
 	ctx context.Context,
-	task *tasks.ChasmMemoryTimerTask,
+	task tasks.Task,
 ) (historyi.WorkflowContext, historyi.MutableState, historyi.ReleaseWorkflowContextFunc, error) {
 	wfCtx, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {
