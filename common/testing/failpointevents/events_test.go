@@ -117,3 +117,40 @@ func (s *eventsSuite) TestModule() {
 	s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
 	s.Equal(1, fires())
 }
+
+func (s *eventsSuite) TestDetachAfterFailedConstruction() {
+	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	logs := logger.StartCapture()
+	registry := failpoint.NewRegistry()
+	fp := failpoint.New(testFault)
+	fp.Return(errTest)
+	registry.Set(fp, failpoint.AnyScope)
+	fires := func() int {
+		return len(slices.DeleteFunc(logs.Snapshot(), func(l testlogger.CapturedLog) bool { return l.Message != "Failpoint fired" }))
+	}
+
+	// No stop hook runs when the graph fails, so the observer stays until the detacher removes it.
+	detacher := &Detacher{}
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(registry, detacher),
+		fx.Provide(
+			func() log.Logger { return logger },
+			func() metrics.Handler { return metrics.NoopMetricsHandler },
+		),
+		Module,
+		fx.Invoke(func(r *failpoint.Registry) error {
+			s.ErrorIs(testFault.Fail(s.Context(), r), errTest)
+			return errTest
+		}),
+	)
+	s.ErrorIs(app.Err(), errTest)
+	s.Equal(1, fires(), "the failed construction is still observed")
+	s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+	s.Equal(2, fires())
+
+	detacher.Detach()
+	detacher.Detach()
+	s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+	s.Equal(2, fires())
+}

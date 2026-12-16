@@ -163,13 +163,16 @@ var (
 
 func NewServerFx(topLevelModule fx.Option, opts ...ServerOption) (*ServerFx, error) {
 	var s ServerFx
+	detacher := &failpointevents.Detacher{}
 	s.app = fx.New(
 		topLevelModule,
-		fx.Supply(opts),
+		fx.Supply(opts, detacher),
 		fx.Populate(&s.startupSynchronizationMode),
 		fx.Populate(&s.logger),
 	)
 	if err := s.app.Err(); err != nil {
+		// No stop hook runs for a graph that failed to build.
+		detacher.Detach()
 		return nil, err
 	}
 	return &s, nil
