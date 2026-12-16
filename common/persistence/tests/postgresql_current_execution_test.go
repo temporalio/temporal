@@ -198,7 +198,7 @@ func waitForCurrentExecutionLock(ctx context.Context, t *testing.T, db sqlplugin
 		err := db.(sqlplugin.Conn).GetContext(c.Context(), &blocked, "SELECT $1=ANY(pg_blocking_pids($2))", holder, waiter)
 		require.NoError(c, err)
 		require.True(c, blocked)
-	}, 5*time.Second, 10*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 }
 
 func requireCurrentExecutionRows(t *testing.T, expected, actual []sqlplugin.CurrentExecutionsRow) {
