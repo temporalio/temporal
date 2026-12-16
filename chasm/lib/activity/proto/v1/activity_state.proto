@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.activity.proto.v1;
 
+import "chasm/lib/activity/proto/v1/nexus.proto";
 import "chasm/lib/callback/proto/v1/message.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
@@ -306,6 +307,9 @@ message ActivityRequestData {
   // Serialization context from the Nexus caller that started this activity. Kept for worker
   // retries and for DescribeActivityExecution and PollActivityExecution responses.
   temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 4;
+  // Scheduler metadata of an activity started by a schedule through the internal StartActivityExecution system Nexus
+  // operation.
+  SchedulerExtension scheduler_extension = 5;
 }
 
 message ActivityOutcome {

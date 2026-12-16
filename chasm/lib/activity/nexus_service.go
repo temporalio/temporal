@@ -183,6 +183,17 @@ func callerIdentity(ns *namespace.Namespace, caller internalCaller, ok bool) str
 	return ""
 }
 
+// checkSchedulerExtension checks that the scheduler metadata of a start comes from the schedule it names.
+func checkSchedulerExtension(ext *activitypb.SchedulerExtension, caller internalCaller, ok bool) error {
+	if ext == nil {
+		return nil
+	}
+	if !ok || caller.archetypeID != chasm.SchedulerArchetypeID || caller.businessID != ext.GetScheduleId() {
+		return serviceerror.NewInvalidArgument("SchedulerExtension can only be set by the schedule it names")
+	}
+	return nil
+}
+
 // toFrontendStartRequest builds the WorkflowService.StartActivityExecution request for a start operation's input. The
 // result has no transport data; the caller adds what applies.
 func toFrontendStartRequest(namespaceName string, req *activitypb.StartActivityRequest) *workflowservice.StartActivityExecutionRequest {
@@ -257,6 +268,9 @@ func (o *startActivityExecutionOperation) Start(
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSchedulerExtension(req.GetSchedulerExtension(), caller, isCHASMCaller); err != nil {
+		return nil, err
+	}
 
 	// The processor validated and normalized the input. Add the transport data from the Nexus request. The request ID
 	// is the operation's, so a retried start finds the activity it already created.
@@ -278,8 +292,9 @@ func (o *startActivityExecutionOperation) Start(
 		}}
 	}
 	resp, err := o.handler.StartActivityExecution(ctx, &activitypb.StartActivityExecutionRequest{
-		NamespaceId:     ns.ID().String(),
-		FrontendRequest: frontendReq,
+		NamespaceId:        ns.ID().String(),
+		FrontendRequest:    frontendReq,
+		SchedulerExtension: req.GetSchedulerExtension(),
 	})
 	if err != nil {
 		return nil, err
@@ -339,6 +354,9 @@ func (p startActivityExecutionProcessor) ProcessInput(
 	if req.GetIdConflictPolicy() == enumspb.ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING {
 		return nil, serviceerror.NewInvalidArgument("IdConflictPolicy USE_EXISTING is not supported")
 	}
+	if err := p.validateSchedulerExtension(nsName, req.GetActivityId(), req.GetSchedulerExtension()); err != nil {
+		return nil, err
+	}
 
 	// Validate the start as the handler will make it, with the transport data validation applies to. The handler adds
 	// the completion callback, which the frontend validates against the namespace's allowed callback addresses; the
@@ -370,6 +388,37 @@ func (p startActivityExecutionProcessor) ProcessInput(
 	return &chasm.NexusOperationProcessorResult{
 		RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: nsID, BusinessID: req.GetActivityId()},
 	}, nil
+}
+
+// validateSchedulerExtension checks the scheduler metadata's form. The handler checks that it comes from the schedule
+// it names.
+func (p startActivityExecutionProcessor) validateSchedulerExtension(
+	namespaceName string,
+	activityID string,
+	ext *activitypb.SchedulerExtension,
+) error {
+	if ext == nil {
+		return nil
+	}
+	config := p.validator.config
+	if ext.GetScheduleId() == "" {
+		return serviceerror.NewInvalidArgument("SchedulerExtension.ScheduleId is required")
+	}
+	if len(ext.GetScheduleId()) > config.MaxIDLengthLimit() {
+		return serviceerror.NewInvalidArgument("SchedulerExtension.ScheduleId exceeds length limit")
+	}
+	if err := validateBlobSize(
+		activityID,
+		"StartActivityExecution",
+		config.BlobSizeLimitError,
+		config.BlobSizeLimitWarn,
+		proto.Size(ext),
+		p.validator.logger,
+		namespaceName,
+	); err != nil {
+		return serviceerror.NewInvalidArgument("SchedulerExtension exceeds size limit")
+	}
+	return nil
 }
 
 func newInternalNexusService(h *handler) *nexus.Service {

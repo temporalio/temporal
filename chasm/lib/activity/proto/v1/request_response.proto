@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.activity.proto.v1;
 
+import "chasm/lib/activity/proto/v1/nexus.proto";
 import "temporal/api/workflowservice/v1/request_response.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypb";
@@ -10,6 +11,10 @@ message StartActivityExecutionRequest {
   string namespace_id = 1;
 
   temporal.api.workflowservice.v1.StartActivityExecutionRequest frontend_request = 2;
+
+  // Scheduler metadata, set only by the internal StartActivityExecution system Nexus operation after checking it
+  // against the caller.
+  SchedulerExtension scheduler_extension = 3;
 }
 
 message StartActivityExecutionResponse {

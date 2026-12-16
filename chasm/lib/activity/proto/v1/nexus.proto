@@ -2,9 +2,11 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.activity.proto.v1;
 
+import "google/protobuf/timestamp.proto";
 import "temporal/api/activity/v1/message.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/activity.proto";
+import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypb";
@@ -36,6 +38,21 @@ message StartActivityRequest {
   // Defaults to FAIL. USE_EXISTING isn't supported: it returns a running activity without attaching the caller's
   // completion callback, so the operation would never complete.
   temporal.api.enums.v1.ActivityIdConflictPolicy id_conflict_policy = 9;
+  // Set only when a schedule starts the activity. The handler checks it against the caller.
+  SchedulerExtension scheduler_extension = 10;
+}
+
+// Scheduler metadata of an activity started by a schedule. It is trusted only from the schedule it names: the handler
+// rejects it unless the operation's caller is that schedule.
+message SchedulerExtension {
+  // ID of the schedule that started the activity.
+  string schedule_id = 1;
+  // The time the action was scheduled for.
+  google.protobuf.Timestamp scheduled_time = 2;
+  // Result of the schedule's last successful action.
+  temporal.api.common.v1.Payloads last_completion_result = 3;
+  // Failure of the schedule's last failed action, if no action succeeded since.
+  temporal.api.failure.v1.Failure continued_failure = 4;
 }
 
 // The operation token of the internal StartActivityExecution system Nexus operation. It identifies the activity run

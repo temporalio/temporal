@@ -14,9 +14,11 @@ import (
 	v11 "go.temporal.io/api/activity/v1"
 	v1 "go.temporal.io/api/common/v1"
 	v13 "go.temporal.io/api/enums/v1"
+	v14 "go.temporal.io/api/failure/v1"
 	v12 "go.temporal.io/api/sdk/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -54,8 +56,10 @@ type StartActivityRequest struct {
 	// Defaults to FAIL. USE_EXISTING isn't supported: it returns a running activity without attaching the caller's
 	// completion callback, so the operation would never complete.
 	IdConflictPolicy v13.ActivityIdConflictPolicy `protobuf:"varint,9,opt,name=id_conflict_policy,json=idConflictPolicy,proto3,enum=temporal.api.enums.v1.ActivityIdConflictPolicy" json:"id_conflict_policy,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Set only when a schedule starts the activity. The handler checks it against the caller.
+	SchedulerExtension *SchedulerExtension `protobuf:"bytes,10,opt,name=scheduler_extension,json=schedulerExtension,proto3" json:"scheduler_extension,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *StartActivityRequest) Reset() {
@@ -151,6 +155,87 @@ func (x *StartActivityRequest) GetIdConflictPolicy() v13.ActivityIdConflictPolic
 	return v13.ActivityIdConflictPolicy(0)
 }
 
+func (x *StartActivityRequest) GetSchedulerExtension() *SchedulerExtension {
+	if x != nil {
+		return x.SchedulerExtension
+	}
+	return nil
+}
+
+// Scheduler metadata of an activity started by a schedule. It is trusted only from the schedule it names: the handler
+// rejects it unless the operation's caller is that schedule.
+type SchedulerExtension struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID of the schedule that started the activity.
+	ScheduleId string `protobuf:"bytes,1,opt,name=schedule_id,json=scheduleId,proto3" json:"schedule_id,omitempty"`
+	// The time the action was scheduled for.
+	ScheduledTime *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=scheduled_time,json=scheduledTime,proto3" json:"scheduled_time,omitempty"`
+	// Result of the schedule's last successful action.
+	LastCompletionResult *v1.Payloads `protobuf:"bytes,3,opt,name=last_completion_result,json=lastCompletionResult,proto3" json:"last_completion_result,omitempty"`
+	// Failure of the schedule's last failed action, if no action succeeded since.
+	ContinuedFailure *v14.Failure `protobuf:"bytes,4,opt,name=continued_failure,json=continuedFailure,proto3" json:"continued_failure,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SchedulerExtension) Reset() {
+	*x = SchedulerExtension{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SchedulerExtension) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SchedulerExtension) ProtoMessage() {}
+
+func (x *SchedulerExtension) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SchedulerExtension.ProtoReflect.Descriptor instead.
+func (*SchedulerExtension) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SchedulerExtension) GetScheduleId() string {
+	if x != nil {
+		return x.ScheduleId
+	}
+	return ""
+}
+
+func (x *SchedulerExtension) GetScheduledTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ScheduledTime
+	}
+	return nil
+}
+
+func (x *SchedulerExtension) GetLastCompletionResult() *v1.Payloads {
+	if x != nil {
+		return x.LastCompletionResult
+	}
+	return nil
+}
+
+func (x *SchedulerExtension) GetContinuedFailure() *v14.Failure {
+	if x != nil {
+		return x.ContinuedFailure
+	}
+	return nil
+}
+
 // The operation token of the internal StartActivityExecution system Nexus operation. It identifies the activity run
 // the operation started, and the start's request ID, from which the cancellation request ID is derived. It is neither
 // signed nor encrypted: the handler resolves it only in the namespace the request is authorized for, and rejects a
@@ -167,7 +252,7 @@ type InternalOperationToken struct {
 
 func (x *InternalOperationToken) Reset() {
 	*x = InternalOperationToken{}
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -179,7 +264,7 @@ func (x *InternalOperationToken) String() string {
 func (*InternalOperationToken) ProtoMessage() {}
 
 func (x *InternalOperationToken) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -192,7 +277,7 @@ func (x *InternalOperationToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InternalOperationToken.ProtoReflect.Descriptor instead.
 func (*InternalOperationToken) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDescGZIP(), []int{1}
+	return file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *InternalOperationToken) GetNamespaceId() string {
@@ -227,7 +312,7 @@ var File_temporal_server_chasm_lib_activity_proto_v1_nexus_proto protoreflect.Fi
 
 const file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDesc = "" +
 	"\n" +
-	"7temporal/server/chasm/lib/activity/proto/v1/nexus.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a$temporal/api/enums/v1/activity.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\"\x8b\x05\n" +
+	"7temporal/server/chasm/lib/activity/proto/v1/nexus.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a$temporal/api/enums/v1/activity.proto\x1a%temporal/api/failure/v1/message.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\"\xfd\x05\n" +
 	"\x14StartActivityRequest\x12\x1f\n" +
 	"\vactivity_id\x18\x01 \x01(\tR\n" +
 	"activityId\x12I\n" +
@@ -238,7 +323,15 @@ const file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDesc = "" 
 	"\x11search_attributes\x18\x06 \x01(\v2(.temporal.api.common.v1.SearchAttributesR\x10searchAttributes\x12F\n" +
 	"\ruser_metadata\x18\a \x01(\v2!.temporal.api.sdk.v1.UserMetadataR\fuserMetadata\x12T\n" +
 	"\x0fid_reuse_policy\x18\b \x01(\x0e2,.temporal.api.enums.v1.ActivityIdReusePolicyR\ridReusePolicy\x12]\n" +
-	"\x12id_conflict_policy\x18\t \x01(\x0e2/.temporal.api.enums.v1.ActivityIdConflictPolicyR\x10idConflictPolicy\"\x92\x01\n" +
+	"\x12id_conflict_policy\x18\t \x01(\x0e2/.temporal.api.enums.v1.ActivityIdConflictPolicyR\x10idConflictPolicy\x12p\n" +
+	"\x13scheduler_extension\x18\n" +
+	" \x01(\v2?.temporal.server.chasm.lib.activity.proto.v1.SchedulerExtensionR\x12schedulerExtension\"\x9f\x02\n" +
+	"\x12SchedulerExtension\x12\x1f\n" +
+	"\vschedule_id\x18\x01 \x01(\tR\n" +
+	"scheduleId\x12A\n" +
+	"\x0escheduled_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\rscheduledTime\x12V\n" +
+	"\x16last_completion_result\x18\x03 \x01(\v2 .temporal.api.common.v1.PayloadsR\x14lastCompletionResult\x12M\n" +
+	"\x11continued_failure\x18\x04 \x01(\v2 .temporal.api.failure.v1.FailureR\x10continuedFailure\"\x92\x01\n" +
 	"\x16InternalOperationToken\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vactivity_id\x18\x02 \x01(\tR\n" +
@@ -259,33 +352,40 @@ func file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDescGZIP() 
 	return file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_goTypes = []any{
 	(*StartActivityRequest)(nil),      // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest
-	(*InternalOperationToken)(nil),    // 1: temporal.server.chasm.lib.activity.proto.v1.InternalOperationToken
-	(*v1.ActivityType)(nil),           // 2: temporal.api.common.v1.ActivityType
-	(*v11.ActivityOptions)(nil),       // 3: temporal.api.activity.v1.ActivityOptions
-	(*v1.Payloads)(nil),               // 4: temporal.api.common.v1.Payloads
-	(*v1.Header)(nil),                 // 5: temporal.api.common.v1.Header
-	(*v1.SearchAttributes)(nil),       // 6: temporal.api.common.v1.SearchAttributes
-	(*v12.UserMetadata)(nil),          // 7: temporal.api.sdk.v1.UserMetadata
-	(v13.ActivityIdReusePolicy)(0),    // 8: temporal.api.enums.v1.ActivityIdReusePolicy
-	(v13.ActivityIdConflictPolicy)(0), // 9: temporal.api.enums.v1.ActivityIdConflictPolicy
+	(*SchedulerExtension)(nil),        // 1: temporal.server.chasm.lib.activity.proto.v1.SchedulerExtension
+	(*InternalOperationToken)(nil),    // 2: temporal.server.chasm.lib.activity.proto.v1.InternalOperationToken
+	(*v1.ActivityType)(nil),           // 3: temporal.api.common.v1.ActivityType
+	(*v11.ActivityOptions)(nil),       // 4: temporal.api.activity.v1.ActivityOptions
+	(*v1.Payloads)(nil),               // 5: temporal.api.common.v1.Payloads
+	(*v1.Header)(nil),                 // 6: temporal.api.common.v1.Header
+	(*v1.SearchAttributes)(nil),       // 7: temporal.api.common.v1.SearchAttributes
+	(*v12.UserMetadata)(nil),          // 8: temporal.api.sdk.v1.UserMetadata
+	(v13.ActivityIdReusePolicy)(0),    // 9: temporal.api.enums.v1.ActivityIdReusePolicy
+	(v13.ActivityIdConflictPolicy)(0), // 10: temporal.api.enums.v1.ActivityIdConflictPolicy
+	(*timestamppb.Timestamp)(nil),     // 11: google.protobuf.Timestamp
+	(*v14.Failure)(nil),               // 12: temporal.api.failure.v1.Failure
 }
 var file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_depIdxs = []int32{
-	2, // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.activity_type:type_name -> temporal.api.common.v1.ActivityType
-	3, // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.options:type_name -> temporal.api.activity.v1.ActivityOptions
-	4, // 2: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.input:type_name -> temporal.api.common.v1.Payloads
-	5, // 3: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.header:type_name -> temporal.api.common.v1.Header
-	6, // 4: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.search_attributes:type_name -> temporal.api.common.v1.SearchAttributes
-	7, // 5: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
-	8, // 6: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.id_reuse_policy:type_name -> temporal.api.enums.v1.ActivityIdReusePolicy
-	9, // 7: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.id_conflict_policy:type_name -> temporal.api.enums.v1.ActivityIdConflictPolicy
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	3,  // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.activity_type:type_name -> temporal.api.common.v1.ActivityType
+	4,  // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.options:type_name -> temporal.api.activity.v1.ActivityOptions
+	5,  // 2: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.input:type_name -> temporal.api.common.v1.Payloads
+	6,  // 3: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.header:type_name -> temporal.api.common.v1.Header
+	7,  // 4: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.search_attributes:type_name -> temporal.api.common.v1.SearchAttributes
+	8,  // 5: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
+	9,  // 6: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.id_reuse_policy:type_name -> temporal.api.enums.v1.ActivityIdReusePolicy
+	10, // 7: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.id_conflict_policy:type_name -> temporal.api.enums.v1.ActivityIdConflictPolicy
+	1,  // 8: temporal.server.chasm.lib.activity.proto.v1.StartActivityRequest.scheduler_extension:type_name -> temporal.server.chasm.lib.activity.proto.v1.SchedulerExtension
+	11, // 9: temporal.server.chasm.lib.activity.proto.v1.SchedulerExtension.scheduled_time:type_name -> google.protobuf.Timestamp
+	5,  // 10: temporal.server.chasm.lib.activity.proto.v1.SchedulerExtension.last_completion_result:type_name -> temporal.api.common.v1.Payloads
+	12, // 11: temporal.server.chasm.lib.activity.proto.v1.SchedulerExtension.continued_failure:type_name -> temporal.api.failure.v1.Failure
+	12, // [12:12] is the sub-list for method output_type
+	12, // [12:12] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_init() }
@@ -299,7 +399,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDesc), len(file_temporal_server_chasm_lib_activity_proto_v1_nexus_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

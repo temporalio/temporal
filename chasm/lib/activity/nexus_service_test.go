@@ -13,6 +13,7 @@ import (
 	apiactivitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func newTestStartRequestValidator(t *testing.T, enabled bool) startRequestValidator {
@@ -98,6 +100,23 @@ func TestStartActivityExecutionProcessor(t *testing.T) {
 				r.IdConflictPolicy = enumspb.ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING
 			},
 			wantErr: "IdConflictPolicy USE_EXISTING is not supported",
+		},
+		{
+			name:    "scheduler extension without a schedule ID",
+			enabled: true,
+			mutate:  func(r *activitypb.StartActivityRequest) { r.SchedulerExtension = &activitypb.SchedulerExtension{} },
+			wantErr: "SchedulerExtension.ScheduleId is required",
+		},
+		{
+			name:    "scheduler extension over the size limit",
+			enabled: true,
+			mutate: func(r *activitypb.StartActivityRequest) {
+				r.SchedulerExtension = &activitypb.SchedulerExtension{
+					ScheduleId:           "schedule-id",
+					LastCompletionResult: payloads.EncodeBytes(make([]byte, 2*1024*1024+1)),
+				}
+			},
+			wantErr: "SchedulerExtension exceeds size limit",
 		},
 		// The same validation as WorkflowService.StartActivityExecution applies.
 		{
@@ -507,6 +526,68 @@ func TestStartActivityExecutionOperation(t *testing.T) {
 		_, _, err := startInternalOperation(ctx, op, newTestOperationRequest(), options)
 		require.ErrorContains(t, err, "callback token is for another namespace")
 	})
+}
+
+func TestStartActivityExecutionOperationSchedulerExtension(t *testing.T) {
+	t.Parallel()
+
+	ext := &activitypb.SchedulerExtension{
+		ScheduleId:           "schedule-id",
+		ScheduledTime:        timestamppb.New(time.Unix(1_700_000_000, 0)),
+		LastCompletionResult: payloads.EncodeString("last result"),
+		ContinuedFailure:     &failurepb.Failure{Message: "last failure"},
+	}
+	newRequest := func() *activitypb.StartActivityRequest {
+		req := newTestOperationRequest()
+		req.SchedulerExtension = proto.CloneOf(ext)
+		return req
+	}
+	optionsFrom := func(t *testing.T, archetypeID chasm.ArchetypeID, businessID string) nexus.StartOperationOptions {
+		return nexus.StartOperationOptions{
+			RequestID:   "request-1",
+			CallbackURL: commonnexus.SystemCallbackURL,
+			CallbackHeader: nexus.Header{
+				commonnexus.CallbackTokenHeader: newCallbackToken(t, "namespace-id", archetypeID, businessID),
+			},
+		}
+	}
+	newOperation := func(t *testing.T) (*startActivityExecutionOperation, context.Context) {
+		h, ctx, _ := newStartTestHandler(t)
+		h.config.EnableInternalNexusOperations = func(string) bool { return true }
+		return &startActivityExecutionOperation{handler: h}, chasm.WithNexusOperationNamespace(ctx, testOperationNamespace)
+	}
+
+	t.Run("the schedule it names can set it", func(t *testing.T) {
+		t.Parallel()
+		op, ctx := newOperation(t)
+		_, _, err := startInternalOperation(ctx, op, newRequest(), optionsFrom(t, chasm.SchedulerArchetypeID, "schedule-id"))
+		require.NoError(t, err)
+		stored := readTestActivity(ctx, t, func(a *Activity, ctx chasm.Context) *activitypb.SchedulerExtension {
+			return a.RequestData.Get(ctx).GetSchedulerExtension()
+		})
+		protorequire.ProtoEqual(t, ext, stored)
+	})
+
+	for name, options := range map[string]func(t *testing.T) nexus.StartOperationOptions{
+		"another schedule": func(t *testing.T) nexus.StartOperationOptions {
+			return optionsFrom(t, chasm.SchedulerArchetypeID, "other-schedule-id")
+		},
+		"a caller that isn't a schedule": func(t *testing.T) nexus.StartOperationOptions {
+			return optionsFrom(t, testCallerArchetypeID, "schedule-id")
+		},
+		"a caller without a callback token": func(*testing.T) nexus.StartOperationOptions {
+			return nexus.StartOperationOptions{RequestID: "request-1"}
+		},
+	} {
+		t.Run("rejected from "+name, func(t *testing.T) {
+			t.Parallel()
+			op, ctx := newOperation(t)
+			_, _, err := startInternalOperation(ctx, op, newRequest(), options(t))
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, "SchedulerExtension can only be set by the schedule it names")
+		})
+	}
 }
 
 func TestCallerIdentity(t *testing.T) {

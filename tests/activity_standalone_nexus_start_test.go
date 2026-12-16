@@ -387,3 +387,23 @@ func (s *standaloneActivityNexusStartSuite) TestTransportData() {
 		Operation: activity.InternalNexusService.StartActivityExecution.Name(),
 	}, task.GetPropagatedNexusSerializationContext())
 }
+
+// TestSchedulerExtensionFromOtherCaller covers scheduler metadata from a caller that isn't the schedule it names: the
+// start is rejected and no activity is created.
+func (s *standaloneActivityNexusStartSuite) TestSchedulerExtensionFromOtherCaller() {
+	env := newActivityNexusEnv(s.T(), s.Context(), true)
+	activityID := env.Tv().ActivityID()
+
+	req := env.newStartRequest(activityID)
+	req.SchedulerExtension = &activitypb.SchedulerExtension{ScheduleId: env.callerID}
+	env.scheduleStart("start", env.Tv().RequestID(), req)
+	failed := env.awaitOperationStatus("start", testspb.TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED)
+	s.Contains(failureMessages(failed.GetFailure()), "SchedulerExtension can only be set by the schedule it names")
+
+	_, err := env.FrontendClient().DescribeActivityExecution(env.chasmCtx, &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		ActivityId: activityID,
+	})
+	var notFound *serviceerror.NotFound
+	s.ErrorAs(err, &notFound)
+}

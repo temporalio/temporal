@@ -103,6 +103,9 @@ func (h *handler) StartActivityExecution(ctx context.Context, req *activitypb.St
 		if err != nil {
 			return nil, err
 		}
+		if ext := req.GetSchedulerExtension(); ext != nil {
+			newActivity.RequestData.Get(mutableContext).SchedulerExtension = ext
+		}
 		eagerTaskData = newEagerTaskData
 		return newActivity, nil
 	}
