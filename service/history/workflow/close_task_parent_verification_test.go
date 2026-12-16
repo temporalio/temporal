@@ -9,8 +9,9 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/archiver"
-	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/predicates"
 	"go.temporal.io/server/service/history/hsm"
@@ -65,11 +66,11 @@ func TestRefreshCloseTaskParentVerification(t *testing.T) {
 				}
 				queueStates[int32(tasks.CategoryTransfer.ID())] = queueState
 			}
-			config := tests.NewDynamicConfig()
-			config.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
-			testShard := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{ShardId: 1, QueueStates: queueStates}, config)
+			testShard := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{ShardId: 1, QueueStates: queueStates}, tests.NewDynamicConfig())
 			t.Cleanup(testShard.StopForTest)
 			testShard.Resource.ClusterMetadata.EXPECT().GetClusterID().Return(int64(1)).AnyTimes()
+			testShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
+			testShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(false, common.EmptyVersion).Return(cluster.TestCurrentClusterName).AnyTimes()
 			testShard.Resource.NamespaceCache.EXPECT().GetNamespaceByID(tests.LocalNamespaceEntry.ID()).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
 			testShard.Resource.ArchivalMetadata.EXPECT().GetHistoryConfig().Return(archiver.NewDisabledArchvialConfig()).AnyTimes()
 			testShard.Resource.ArchivalMetadata.EXPECT().GetVisibilityConfig().Return(archiver.NewDisabledArchvialConfig()).AnyTimes()
@@ -83,13 +84,13 @@ func TestRefreshCloseTaskParentVerification(t *testing.T) {
 			ms.executionInfo.CloseTime = timestamppb.Now()
 			ms.executionInfo.TaskGenerationShardClockTimestamp = -1
 			ms.executionInfo.VersionHistories = versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(
-				[]byte("local"), []*historyspb.VersionHistoryItem{{EventId: 5, Version: 1}},
+				[]byte("local"), []*historyspb.VersionHistoryItem{{EventId: 5, Version: common.EmptyVersion}},
 			))
 			snapshot := ms.CloneToProto()
 			snapshot.ExecutionInfo.CloseTransferTaskId = 999
 			snapshot.ExecutionInfo.VersionHistories.Histories[0].BranchToken = []byte("warm")
 			if tc.differentHistory {
-				snapshot.ExecutionInfo.VersionHistories.Histories[0].Items[0].Version = 2
+				snapshot.ExecutionInfo.VersionHistories.Histories[0].Items[0].EventId++
 			}
 			if tc.localRunning {
 				ms.executionState.State = enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING
