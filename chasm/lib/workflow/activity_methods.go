@@ -329,11 +329,11 @@ func (w *Workflow) IsActivityPaused(ctx chasm.Context, scheduledEventID int64) b
 }
 
 func (w *Workflow) InvalidateActivityDispatch(ctx chasm.MutableContext, scheduledEventID int64) error {
-	return w.Activities[scheduledEventID].Get(ctx).InvalidateScheduledDispatch(ctx)
+	return w.Activities[scheduledEventID].Get(ctx).OnWorkflowPaused(ctx)
 }
 
 func (w *Workflow) ResumeActivityDispatch(ctx chasm.MutableContext, scheduledEventID int64) {
-	w.Activities[scheduledEventID].Get(ctx).ResumeScheduledDispatch(ctx)
+	w.Activities[scheduledEventID].Get(ctx).OnWorkflowUnpaused(ctx)
 }
 
 func (w *Workflow) PauseActivity(
