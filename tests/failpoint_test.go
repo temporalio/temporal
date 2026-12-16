@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
-	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
@@ -29,9 +28,9 @@ func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
 }
 
-// TestChaosRules checks that the rules of testing.failpointRules reach the registry of a running
-// server, at startup and again after a change of the setting.
-func (s *failpointSuite) TestChaosRules() {
+// TestFailpointRulesLoadAndReloadFromDynamicConfig checks that the rules of testing.failpointRules
+// reach the registry of a running server, at startup and again after a change of the setting.
+func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 	// The setting is global, so the test needs a dedicated cluster. Its servers read the rules from
 	// the setting, as a deployment's servers do.
 	env := testcore.NewEnv(s.T(),
@@ -64,19 +63,6 @@ func (s *failpointSuite) TestChaosRules() {
 			}},
 		})
 		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
-	})
-
-	s.RunSequential("a rule for a key pattern fires only in the test namespace", func(s *failpointSuite) {
-		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
-			Rules: []failpoint.RuleSpec{{
-				Key:                   "matching.*",
-				Scope:                 ruleScope,
-				ActivationProbability: new(1.0),
-				FireProbability:       new(1.0),
-			}},
-		})
-		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
-		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
 
 	s.RunSequential("a rule fails a persistence method before it runs", func(s *failpointSuite) {

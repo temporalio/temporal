@@ -1,8 +1,6 @@
 package tests
 
 import (
-	"context"
-	"sync/atomic"
 	"testing"
 
 	"go.temporal.io/api/serviceerror"
@@ -32,14 +30,13 @@ func TestPurgeDLQTasksSuite(t *testing.T) {
 }
 
 func (s *PurgeDLQTasksSuite) TestPurgeDLQTasks() {
-	var deleteTasksFaultCount atomic.Int32
 	for _, tc := range []struct {
-		name          string
-		envOptions    []testcore.TestOption
-		mutateRequest func(*adminservice.PurgeDLQTasksRequest)
-		apiErr        string
-		workflowErr   string
-		faultCount    *atomic.Int32
+		name                   string
+		envOptions             []testcore.TestOption
+		mutateRequest          func(*adminservice.PurgeDLQTasksRequest)
+		apiErr                 string
+		workflowErr            string
+		injectDeleteTasksFault bool
 	}{
 		{
 			name:       "HappyPath",
@@ -68,26 +65,24 @@ func (s *PurgeDLQTasksSuite) TestPurgeDLQTasks() {
 			workflowErr: "queue not found",
 		},
 		{
-			name: "DeleteTasksUnavailableError",
-			envOptions: []testcore.TestOption{
-				testcore.WithWorkerService("purge DLQ workflow"),
-				testcore.WithFailpoint(
-					faultinjection.FailpointWrapper(config.QueueV2Name, "RangeDeleteMessages").Before(),
-					func(fp *failpoint.Failpoint[error]) {
-						fp.Call(func(context.Context) error {
-							if deleteTasksFaultCount.CompareAndSwap(0, 1) {
-								return serviceerror.NewUnavailable("DLQ unavailable")
-							}
-							return nil
-						})
-					},
-				),
-			},
-			faultCount: &deleteTasksFaultCount,
+			name:                   "DeleteTasksUnavailableError",
+			envOptions:             []testcore.TestOption{testcore.WithWorkerService("purge DLQ workflow")},
+			injectDeleteTasksFault: true,
 		},
 	} {
 		s.Run(tc.name, func(s *PurgeDLQTasksSuite) {
-			env := testcore.NewEnv(s.T(), tc.envOptions...)
+			var deleteTasksFault *failpoint.FaultFailpoint
+			opts := tc.envOptions
+			if tc.injectDeleteTasksFault {
+				opts = append(opts, testcore.WithFailpoint(
+					faultinjection.FailpointWrapper(config.QueueV2Name, "RangeDeleteMessages").Before(),
+					func(fp *failpoint.FaultFailpoint) {
+						fp.Return(serviceerror.NewUnavailable("DLQ unavailable"), failpoint.Once)
+						deleteTasksFault = fp
+					},
+				))
+			}
+			env := testcore.NewEnv(s.T(), opts...)
 			defaultQueueKey := persistencetest.GetQueueKey(s.T())
 
 			queueKey := persistence.QueueKey{
@@ -139,8 +134,8 @@ func (s *PurgeDLQTasksSuite) TestPurgeDLQTasks() {
 			}
 			s.NoError(err)
 
-			if tc.faultCount != nil {
-				s.Equal(int32(1), tc.faultCount.Load())
+			if tc.injectDeleteTasksFault {
+				s.EqualValues(1, deleteTasksFault.TotalFires())
 			}
 
 			readRawTasksResponse, err := dlq.ReadRawTasks(s.Context(), &persistence.ReadRawTasksRequest{

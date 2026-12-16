@@ -97,12 +97,12 @@ func (s *DLQSuite) startTestEnv(failDoomedWorkflows bool, opts ...testcore.TestO
 		opts = append(opts, testcore.WithFailpoint(
 			faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(),
 			func(fp *failpoint.Failpoint[error]) {
-				fp.CallWith(func(_ context.Context, request *persistence.GetWorkflowExecutionRequest) error {
-					if request == nil || !strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load()) {
-						return nil
-					}
-					return serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error"))
-				})
+				fp.Return(
+					serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error")),
+					failpoint.When(func(request *persistence.GetWorkflowExecutionRequest) bool {
+						return request != nil && strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load())
+					}),
+				)
 			},
 		))
 	}
