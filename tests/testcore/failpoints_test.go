@@ -21,7 +21,7 @@ func TestInjectFailpointIsLimitedToTheNamespace(t *testing.T) {
 	require.Nil(t, registry.Get(matching.SkipSyncMatch, failpoint.AnyScope))
 }
 
-func (s *TestEnvSuite) TestStartupFailpointReplacesTheDefaultFaultInjectionConfig() {
+func (s *TestEnvSuite) TestWithFailpointAndFaultInjectionConfig() {
 	opts := testOptions{t: s.T()}
 	WithFailpoint(matching.SkipSyncMatch, func(*failpoint.SwitchFailpoint) {})(&opts)
 	s.Len(opts.clusterOptions, 1)
