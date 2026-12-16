@@ -479,7 +479,7 @@ func (s *goSuite) TestWorkerContextUsesTestContext() {
 func (s *goSuite) TestWorkerLoopAndPollStopWhenMethodReturns() {
 	ready := make(chan context.Context, 2)
 	s.Go(func(s *goSuite) {
-		ready <- s.Context()
+		s.Snd(ready, s.Context())
 		watchdog := time.After(time.Second)
 		for s.Context().Err() == nil {
 			select {
@@ -493,7 +493,7 @@ func (s *goSuite) TestWorkerLoopAndPollStopWhenMethodReturns() {
 	})
 	s.Go(func(s *goSuite) {
 		ctx := s.Context()
-		ready <- ctx
+		s.Snd(ready, ctx)
 		select {
 		case <-ctx.Done():
 			s.ErrorContains(context.Cause(ctx), "test body returned")
@@ -535,8 +535,8 @@ func (s *goSuite) TestReadersFinishAfterBodyReleasesBarrier() {
 		for range readers {
 			s.Go(func(s *goSuite) {
 				s.Join(&barrier)
-				<-value
-				finished <- struct{}{}
+				s.Rcv(value)
+				s.Snd(finished, struct{}{})
 			})
 		}
 		s.Go(func(s *goSuite) {
@@ -641,7 +641,7 @@ func (s *goSuite) TestWorkerAssertionReportsAtCallSite() {
 		continued := false
 		s.Go(func(s *goSuite) {
 			_, file, line, _ := runtime.Caller(0)
-			location <- fmt.Sprintf("%s:%d", filepath.Base(file), line+2)
+			s.Snd(location, fmt.Sprintf("%s:%d", filepath.Base(file), line+2))
 			s.Equal("want", "got")
 			continued = true
 		})
@@ -649,7 +649,7 @@ func (s *goSuite) TestWorkerAssertionReportsAtCallSite() {
 		s.waitForGoroutines()
 		s.False(continued)
 		s.Len(tb.errors, 1)
-		s.Contains(tb.errors[0], <-location)
+		s.Contains(tb.errors[0], s.Rcv(location))
 		s.Contains(tb.errors[0], "Not equal")
 	})
 }
