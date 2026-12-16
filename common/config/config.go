@@ -470,6 +470,9 @@ type (
 		// This is used for in a sharded sql database such as Vitess for heavy task workloads to minimize scatter gather.
 		// The default value for this param is 1, and should not be configured without a thorough understanding of what this does.
 		TaskScanPartitions int `yaml:"taskScanPartitions"`
+		// AppendHistoryInTransaction writes the history nodes of an existing branch in the
+		// mutable-state transaction, so a workflow update waits for one commit instead of two.
+		AppendHistoryInTransaction bool `yaml:"appendHistoryInTransaction"`
 		// TLS is the configuration for TLS connections
 		TLS *auth.TLS `yaml:"tls"`
 	}

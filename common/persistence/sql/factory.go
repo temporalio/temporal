@@ -119,7 +119,11 @@ func (f *Factory) NewExecutionStore() (p.ExecutionStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewSQLExecutionStore(conn, f.logger, f.serializer)
+	return &sqlExecutionStore{
+		SqlStore:                   NewSQLStore(conn, f.logger, f.serializer),
+		HistoryBranchUtil:          p.NewHistoryBranchUtil(f.serializer),
+		appendHistoryInTransaction: f.cfg.AppendHistoryInTransaction,
+	}, nil
 }
 
 // NewQueue returns a new queue backed by sql

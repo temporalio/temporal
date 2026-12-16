@@ -25,51 +25,21 @@ func (m *sqlExecutionStore) AppendHistoryNodes(
 	ctx context.Context,
 	request *p.InternalAppendHistoryNodesRequest,
 ) error {
-	branchInfo := request.BranchInfo
-	node := request.Node
-
-	treeIDBytes, err := primitives.ParseUUID(branchInfo.GetTreeId())
+	nodeRow, err := newHistoryNodeRow(request)
 	if err != nil {
 		return err
-	}
-	branchIDBytes, err := primitives.ParseUUID(branchInfo.GetBranchId())
-	if err != nil {
-		return err
-	}
-
-	nodeRow := &sqlplugin.HistoryNodeRow{
-		TreeID:       treeIDBytes,
-		BranchID:     branchIDBytes,
-		NodeID:       node.NodeID,
-		PrevTxnID:    node.PrevTransactionID,
-		TxnID:        node.TransactionID,
-		Data:         node.Events.Data,
-		DataEncoding: node.Events.EncodingType.String(),
-		ShardID:      request.ShardID,
 	}
 
 	if !request.IsNewBranch {
 		_, err = m.DB.InsertIntoHistoryNode(ctx, nodeRow)
-		switch err {
-		case nil:
-			return nil
-		case context.DeadlineExceeded, context.Canceled:
-			return &p.AppendHistoryTimeoutError{
-				Msg: err.Error(),
-			}
-		default:
-			if m.DB.IsDupEntryError(err) {
-				return &p.ConditionFailedError{Msg: fmt.Sprintf("AppendHistoryNodes: row already exist: %v", err)}
-			}
-			return serviceerror.NewUnavailablef("AppendHistoryNodes: %v", err)
-		}
+		return m.convertAppendHistoryNodeError(err)
 	}
 
 	treeInfoBlob := request.TreeInfo
 	treeRow := &sqlplugin.HistoryTreeRow{
 		ShardID:      request.ShardID,
-		TreeID:       treeIDBytes,
-		BranchID:     branchIDBytes,
+		TreeID:       nodeRow.TreeID,
+		BranchID:     nodeRow.BranchID,
 		Data:         treeInfoBlob.Data,
 		DataEncoding: treeInfoBlob.EncodingType.String(),
 	}
@@ -106,6 +76,45 @@ func (m *sqlExecutionStore) AppendHistoryNodes(
 			return serviceerror.NewUnavailablef("AppendHistoryNodes: %v", err)
 		}
 	})
+}
+
+func newHistoryNodeRow(request *p.InternalAppendHistoryNodesRequest) (*sqlplugin.HistoryNodeRow, error) {
+	treeIDBytes, err := primitives.ParseUUID(request.BranchInfo.GetTreeId())
+	if err != nil {
+		return nil, err
+	}
+	branchIDBytes, err := primitives.ParseUUID(request.BranchInfo.GetBranchId())
+	if err != nil {
+		return nil, err
+	}
+	return &sqlplugin.HistoryNodeRow{
+		TreeID:       treeIDBytes,
+		BranchID:     branchIDBytes,
+		NodeID:       request.Node.NodeID,
+		PrevTxnID:    request.Node.PrevTransactionID,
+		TxnID:        request.Node.TransactionID,
+		Data:         request.Node.Events.Data,
+		DataEncoding: request.Node.Events.EncodingType.String(),
+		ShardID:      request.ShardID,
+	}, nil
+}
+
+// convertAppendHistoryNodeError keeps the shard contract of an existing-branch append: a timeout
+// is retried without a shard reload, any other unknown outcome reloads the shard.
+func (m *sqlExecutionStore) convertAppendHistoryNodeError(err error) error {
+	switch err {
+	case nil:
+		return nil
+	case context.DeadlineExceeded, context.Canceled:
+		return &p.AppendHistoryTimeoutError{
+			Msg: err.Error(),
+		}
+	default:
+		if m.DB.IsDupEntryError(err) {
+			return &p.ConditionFailedError{Msg: fmt.Sprintf("AppendHistoryNodes: row already exist: %v", err)}
+		}
+		return serviceerror.NewUnavailablef("AppendHistoryNodes: %v", err)
+	}
 }
 
 func (m *sqlExecutionStore) DeleteHistoryNodes(
