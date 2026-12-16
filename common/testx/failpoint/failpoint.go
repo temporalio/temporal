@@ -118,12 +118,11 @@ func (f *Failpoint[T]) Pause(duration time.Duration) {
 }
 
 // execute snapshots the configuration so callbacks and waits run without the failpoint lock.
-func (f *Failpoint[T]) execute(ctx context.Context, arg any) (T, error) {
-	var zero T
+func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, err error) {
 	f.mu.Lock()
 	if f.config.action == ActionNone {
 		f.mu.Unlock()
-		return zero, nil
+		return value, nil
 	}
 	f.totalFires.Add(1)
 	config := f.config
@@ -132,17 +131,40 @@ func (f *Failpoint[T]) execute(ctx context.Context, arg any) (T, error) {
 	}
 	f.mu.Unlock()
 
+	list := handlers.snapshot()
+	fire := Fire{
+		KeyName: f.key.name,
+		Action:  config.action,
+		Delay:   max(config.duration, 0),
+	}
+	report := func() { list.sendFire(ctx, fire) }
+
+	if config.action == ActionCall {
+		// Report after the callback, which gives the error, and also if it panics.
+		defer report()
+		value = config.callback(ctx, arg)
+		fire.Err = errorOf(value)
+		return value, nil
+	}
+	// Report before a hold, so that a handler sees the fire while the execution waits.
+	fire.Err = errorOf(config.value)
+	report()
+
 	switch config.action {
 	case ActionReturn:
 		return config.value, nil
-	case ActionCall:
-		return config.callback(ctx, arg), nil
 	case ActionBlock, ActionPause:
-		_, err := config.holdUntilReleased(ctx)
-		return zero, err
+		_, err = config.holdUntilReleased(ctx)
+		return value, err
 	default:
-		return zero, nil
+		return value, nil
 	}
+}
+
+// errorOf returns v as an error, or nil if it is not one.
+func errorOf(v any) error {
+	err, _ := v.(error) //nolint:revive // a value that is not an error records no error
+	return err
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.

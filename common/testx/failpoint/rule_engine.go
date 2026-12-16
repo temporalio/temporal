@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"context"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -10,15 +11,18 @@ import (
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
+	// handlers returns the handlers that are current when an event is sent, so handlers added after the
+	// rules were applied still receive it.
+	handlers func() *handlerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
-	byKey syncMap[registryKey, []candidate]
+	byKey syncMap[registryKey, []*ruleState]
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList) *ruleList {
-	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
+func newRuleList(set RuleSet, prev *ruleList, handlers func() *handlerList) *ruleList {
+	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules)), handlers: handlers}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
 			next.rules[i] = kept
@@ -46,16 +50,16 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 
 // decide returns the result of the first rule that matches the key and the scope. That rule decides
 // even if it did not activate the key or the draw missed its faults: no later rule gets a say.
-func (l *ruleList) decide(key registryKey, scope Scope) ruleResult {
-	for _, c := range l.candidates(key) {
-		if c.rule.matchesScope(scope) {
-			return c.fire(l.seed, scope)
+func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
+	for _, rule := range l.candidates(key) {
+		if rule.matchesScope(scope) {
+			return rule.fire(ctx, l, key.name)
 		}
 	}
 	return ruleResult{}
 }
 
-func (l *ruleList) candidates(key registryKey) []candidate {
+func (l *ruleList) candidates(key registryKey) []*ruleState {
 	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
@@ -66,12 +70,11 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 	if declared && info.kind != key.kind {
 		return nil
 	}
-	var cs []candidate
+	var cs []*ruleState
 	for _, rule := range l.rules {
-		if !rule.matchesKey(key, declared && info.exactOnly) {
-			continue
+		if rule.matchesKey(key, declared && info.exactOnly) {
+			cs = append(cs, rule)
 		}
-		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})
 	}
 	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
@@ -122,13 +125,14 @@ func (r *ruleState) matchesScope(scope Scope) bool {
 	return r.rule.Scope.matches(scope)
 }
 
-func (r *ruleState) keyState(seed uint64, name string) *keyState {
+// keyState returns the state of the key, and whether this call created it.
+func (r *ruleState) keyState(seed uint64, name string) (*keyState, bool) {
 	if st, ok := r.keys.load(name); ok {
-		return st
+		return st, false
 	}
 	mix := nameMix(name)
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
-	return st
+	st, loaded := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
+	return st, !loaded
 }
 
 // faultFor returns the fault that a pick draw falls in.
@@ -141,11 +145,6 @@ func (r *ruleState) faultFor(d uint64) Fault {
 	return r.rule.Faults[len(r.rule.Faults)-1]
 }
 
-type candidate struct {
-	rule *ruleState
-	key  *keyState
-}
-
 // ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, how long
 // it holds the call and what error it returns.
 type ruleResult struct {
@@ -155,23 +154,39 @@ type ruleResult struct {
 	released chan struct{}
 }
 
-func (c candidate) fire(seed uint64, scope Scope) ruleResult {
-	if !c.key.activated {
+func (r *ruleState) fire(ctx context.Context, list *ruleList, name string) ruleResult {
+	seed := list.seed
+	key, created := r.keyState(seed, name)
+	if created {
+		list.handlers().sendActivation(ctx, Activation{KeyName: name, RulePattern: string(r.rule.Key), Active: key.activated})
+	}
+	if !key.activated {
 		return ruleResult{}
 	}
-	n := c.key.next()
-	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
+	n := key.next()
+	if draw(seed, key.nameMix, n) >= r.fireCutoff {
 		return ruleResult{}
 	}
-	fault := c.rule.rule.Faults[0]
-	if len(c.rule.rule.Faults) > 1 {
-		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
+	fault := r.rule.Faults[0]
+	if len(r.rule.Faults) > 1 {
+		fault = r.faultFor(draw(seed^faultPickSalt, key.nameMix, n))
 	}
-	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
+	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, key.nameMix, n)}
+	// A rule fire is a return of true or of an error, or a pause for a delay.
+	action := ActionReturn
 	if fault.Delay != (Delay{}) {
-		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
-		result.released = c.rule.released
+		action = ActionPause
+		result.delay = sampleDelay(fault.Delay, seed, key.nameMix, n)
+		result.released = r.released
 	}
+	list.handlers().sendFire(ctx, Fire{
+		KeyName:         name,
+		RulePattern:     string(r.rule.Key),
+		ExecutionNumber: n,
+		Action:          action,
+		Err:             result.err,
+		Delay:           result.delay,
+	})
 	return result
 }
 
