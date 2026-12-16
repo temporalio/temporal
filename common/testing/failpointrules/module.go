@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"sync"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -26,7 +25,7 @@ import (
 // cluster metadata check against persistence, runs without them. A failpoint that a caller registers
 // on the registry it supplies is already in place then.
 var Module = fx.Options(
-	fx.Provide(NewController, newApplierFromParams),
+	fx.Provide(newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
 		if a != nil {
 			lc.Append(fx.Hook{OnStart: a.start, OnStop: a.stop})
@@ -34,50 +33,23 @@ var Module = fx.Options(
 	}),
 )
 
-// Controller serializes rule writes from dynamic config.
-type Controller struct {
-	registry *failpoint.Registry
-
-	mu        sync.Mutex
-	configSet failpoint.RuleSet
-}
-
-func NewController(registry *failpoint.Registry) *Controller {
-	return &Controller{registry: registry}
-}
-
-func (c *Controller) applyConfig(set failpoint.RuleSet) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if len(set.Rules) == 0 {
-		if len(c.configSet.Rules) > 0 {
-			c.registry.ClearRules(c.configSet)
-		}
-	} else {
-		if err := c.registry.SetRules(set); err != nil {
-			return err
-		}
-	}
-	c.configSet = set
-	return nil
-}
-
 type params struct {
 	fx.In
-	Controller *Controller
-	Client     dynamicconfig.Client
-	Logger     log.Logger
+	Registry *failpoint.Registry
+	Client   dynamicconfig.Client
+	Logger   log.Logger
 }
 
 type applier struct {
-	controller *Controller
-	client     dynamicconfig.Client
-	logger     log.Logger
-	watcher    *configWatcher
+	registry *failpoint.Registry
+	client   dynamicconfig.Client
+	logger   log.Logger
+	watcher  *configWatcher
 
-	// The fields below are only used by applyValue, which the watcher serializes.
+	// The fields below are only used by applyValue and, once the watcher has stopped, by stop.
 
+	// configSet is the rule set that the applier installed on the registry.
+	configSet failpoint.RuleSet
 	// generated is the seed the server picked for a setting without one. It is picked once, so
 	// changing the rules doesn't change the draws of the rules that stay.
 	generated *uint64
@@ -86,8 +58,8 @@ type applier struct {
 	rules []failpoint.Rule
 }
 
-func newApplier(controller *Controller, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{controller: controller, client: client, logger: logger}
+func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
+	a := &applier{registry: registry, client: client, logger: logger}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -96,10 +68,10 @@ func newApplier(controller *Controller, client dynamicconfig.Client, logger log.
 
 // newApplierFromParams returns nil without a failpoint registry.
 func newApplierFromParams(p params) *applier {
-	if p.Controller.registry == nil {
+	if p.Registry == nil {
 		return nil
 	}
-	return newApplier(p.Controller, p.Client, p.Logger)
+	return newApplier(p.Registry, p.Client, p.Logger)
 }
 
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
@@ -124,7 +96,20 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	return a.controller.applyConfig(failpoint.RuleSet{})
+	return a.applyConfig(failpoint.RuleSet{})
+}
+
+// applyConfig installs set in place of the rules that the applier installed before, if any.
+func (a *applier) applyConfig(set failpoint.RuleSet) error {
+	if len(set.Rules) == 0 {
+		if len(a.configSet.Rules) > 0 {
+			a.registry.ClearRules(a.configSet)
+		}
+	} else if err := a.registry.SetRules(set); err != nil {
+		return err
+	}
+	a.configSet = set
+	return nil
 }
 
 func (a *applier) applyValue(raw any) error {
@@ -142,7 +127,7 @@ func (a *applier) applyValue(raw any) error {
 	if len(rules) == 0 && len(a.rules) == 0 {
 		return nil
 	}
-	if err := a.controller.applyConfig(set); err != nil {
+	if err := a.applyConfig(set); err != nil {
 		return err
 	}
 	switch {
