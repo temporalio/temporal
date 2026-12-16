@@ -821,9 +821,16 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 	}
 	endpointName := env.createRandomExternalNexusServer(ctx, s.T(), h)
 
-	// The first request fails before it reaches the handler. The retry succeeds.
+	// The first request fails before it reaches the handler. The retry succeeds. The failpoint counts
+	// the attempts itself, so a failure that the adapter ignores cannot pass for a retry.
+	var attempts atomic.Int32
 	requestFault := env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation"))
-	requestFault.Return(errors.New("simulated transport failure"), failpoint.Once)
+	requestFault.Call(func(context.Context) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("simulated transport failure")
+		}
+		return nil
+	})
 
 	callerWF := func(ctx workflow.Context) (string, error) {
 		c := workflow.NewNexusClient(endpointName, "service")
@@ -842,7 +849,7 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 	var result string
 	s.NoError(run.Get(ctx, &result))
 	s.Equal("result", result)
-	s.EqualValues(1, requestFault.TotalFires())
+	s.EqualValues(2, attempts.Load())
 	s.EqualValues(1, handlerCalls.Load())
 }
 
