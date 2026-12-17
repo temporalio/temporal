@@ -98,6 +98,8 @@ func (s *NexusWorkflowTestSuite) newTestEnv(chasmEnabled bool, opts ...testcore.
 	)...)
 }
 
+// TestWorkflowPauseDoesNotBlockUnrelatedNexus verifies that pausing a workflow with a
+// CHASM-backed activity does not block completion of an already-started Nexus operation.
 func (s *NexusWorkflowTestSuite) TestWorkflowPauseDoesNotBlockUnrelatedNexus(chasmEnabled bool) {
 	if !chasmEnabled {
 		s.T().Skip("the embedded activity and Nexus operation must share the CHASM workflow")
