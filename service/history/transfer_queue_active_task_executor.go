@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 
+	"go.temporal.io/server/service/history/syncreplication"
+
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -323,11 +325,26 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	timeout := timestamp.DurationValue(ai.ScheduleToStartTimeout)
 	directive := MakeDirectiveForActivityTask(mutableState, ai)
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, ai.Priority)
+	syncKey := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+	syncNamespace := mutableState.GetNamespaceEntry()
+	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+		syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID), t.shardContext.GetTimeSource().Now())
 
 	// NOTE: do not access anything related mutable state after this lock release
 	// release the context lock since we no longer need mutable state and
 	// the rest of logic is making RPC call, which takes time.
 	release(nil)
+
+	// Sync replication: hold the dispatch until the passive confirms the scheduling transition.
+	// Must run without the workflow lock (the passive pulls from this cluster).
+	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+		if syncreplication.DeadlinePassedFail(syncHeld, t.shardContext.GetTimeSource().Now()) {
+			// FAIL mode past the deadline: the activity is failed (never dispatched) and the task is done.
+			return syncreplication.FailUnconfirmedActivity(ctx, t.shardContext,
+				api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
+		}
+		return err
+	}
 
 	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
 }
@@ -383,11 +400,20 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 
 	directive := MakeDirectiveForWorkflowTask(mutableState)
 	priority := mutableState.GetExecutionInfo().Priority
+	syncKey := definition.NewWorkflowKey(transferTask.NamespaceID, transferTask.WorkflowID, transferTask.RunID)
+	syncNamespace := mutableState.GetNamespaceEntry()
+	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+		syncreplication.WorkflowTaskBarriers(mutableState.GetExecutionInfo()), t.shardContext.GetTimeSource().Now())
 
 	// NOTE: Do not access mutableState after this lock is released.
 	// It is important to release the workflow lock here, because pushWorkflowTask will call matching,
 	// which will call history back (with RecordWorkflowTaskStarted), and it will try to get workflow lock again.
 	release(nil)
+
+	// Sync replication: hold the workflow task until the passive confirms the transitions it reacts to.
+	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+		return err
+	}
 
 	err = t.pushWorkflowTask(
 		ctx,
@@ -2327,4 +2353,24 @@ func copyChildWorkflowInfos(
 		result[k] = common.CloneProto(v)
 	}
 	return result
+}
+
+// awaitSyncReplication runs the sync replication barrier for held barriers (workflow lock released).
+// It returns consts.ErrTaskRetry while the passive has not confirmed, so the task is retried with
+// backoff and its consumer stays held.
+func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
+	ctx context.Context,
+	nsEntry *namespace.Namespace,
+	key definition.WorkflowKey,
+	held []syncreplication.Pending,
+) error {
+	if len(held) == 0 {
+		return nil
+	}
+	currentRunID, err := api.NewWorkflowConsistencyChecker(t.shardContext, t.cache).GetCurrentWorkflowRunID(
+		ctx, key.NamespaceID, key.WorkflowID, locks.PriorityLow)
+	if err != nil {
+		currentRunID = ""
+	}
+	return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, currentRunID, held)
 }

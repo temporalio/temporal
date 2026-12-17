@@ -1,0 +1,245 @@
+package syncreplication
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/locks"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	commonsr "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/api"
+	historyi "go.temporal.io/server/service/history/interfaces"
+)
+
+// StartPlan is the pre-commit decision for a sync start.
+type StartPlan struct {
+	// Enabled is false when the request does not get sync replication at all (no header, feature
+	// off, namespace not replicated); the start proceeds normally and no status is reported.
+	Enabled bool
+	// Spec is the start barrier to record; nil when the start proceeds untagged (degraded + ASYNC).
+	Spec *Spec
+	// AsyncDegraded: started without a barrier because the passive is degraded (ASYNC).
+	AsyncDegraded bool
+	Options       commonsr.Options
+	Timeout       time.Duration
+}
+
+// Enabled reports whether sync replication applies to the namespace at all.
+func Enabled(shard historyi.ShardContext, nsEntry *namespace.Namespace) bool {
+	nsName := nsEntry.Name().String()
+	return shard.GetConfig().EnableSyncReplication(nsName) &&
+		shard.GetConfig().EnableTransitionHistory(nsName) &&
+		nsEntry.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster
+}
+
+// PlanStart decides, before commit, how a start request is replicated. Request-id dedupe runs
+// BEFORE the degraded check (G14): a retry of a request whose run exists is never rejected.
+func PlanStart(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	wcc api.WorkflowConsistencyChecker,
+	nsEntry *namespace.Namespace,
+	opts commonsr.Options,
+	workflowID, requestID string,
+) (StartPlan, error) {
+	if !Enabled(shard, nsEntry) {
+		return StartPlan{}, nil
+	}
+	nsName := nsEntry.Name().String()
+	plan := StartPlan{
+		Enabled: true,
+		Options: opts,
+		Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)),
+	}
+	spec := Spec{
+		OnUnavailable: opts.OnUnavailableEnum(),
+		Timeout:       plan.Timeout,
+		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
+	}
+	if shard.GetConfig().SyncReplicationPassiveHealthy(nsName) {
+		plan.Spec = &spec
+		return plan, nil
+	}
+	dedupe, err := requestIDOnCurrentRun(ctx, wcc, nsEntry.ID().String(), workflowID, requestID)
+	if err != nil {
+		return StartPlan{}, err
+	}
+	if dedupe {
+		// Let Invoke dedupe; FinishStart re-runs the barrier of the existing run.
+		plan.Spec = &spec
+		return plan, nil
+	}
+	if spec.OnUnavailable == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		metrics.SyncReplicationRejected.With(shard.GetMetricsHandler()).Record(1, metrics.NamespaceTag(nsName))
+		return StartPlan{}, commonsr.NewUnavailableError("passive replica is degraded; the workflow was not started")
+	}
+	plan.AsyncDegraded = true
+	return plan, nil
+}
+
+func requestIDOnCurrentRun(ctx context.Context, wcc api.WorkflowConsistencyChecker, nsID, workflowID, requestID string) (bool, error) {
+	if requestID == "" {
+		return false, nil
+	}
+	runID, err := currentRunID(ctx, wcc, nsID, workflowID)
+	if err != nil || runID == "" {
+		return false, err
+	}
+	lease, err := wcc.GetWorkflowLease(ctx, nil, definition.NewWorkflowKey(nsID, workflowID, runID), locks.PriorityHigh)
+	if err != nil {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return false, nil
+		}
+		return false, err
+	}
+	defer lease.GetReleaseFn()(nil)
+	_, ok := lease.GetMutableState().GetExecutionState().GetRequestIds()[requestID]
+	return ok, nil
+}
+
+// FinishStart runs after the start committed (or deduped) and the workflow lock is released.
+// It waits for the passive to confirm the run's start transition, up to the barrier deadline.
+func FinishStart(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	wcc api.WorkflowConsistencyChecker,
+	nsEntry *namespace.Namespace,
+	plan StartPlan,
+	workflowID, runID string,
+) (enumsspb.SyncReplicationStatus, error) {
+	nsName := nsEntry.Name().String()
+	handler := shard.GetMetricsHandler()
+	if plan.AsyncDegraded {
+		metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
+	key := definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID)
+	current := shard.GetClusterMetadata().GetCurrentClusterName()
+
+	b, history, err := readStartBarrier(ctx, wcc, key)
+	if err != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
+	}
+	if b == nil {
+		// Deduped to a run that was not started with sync replication.
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
+	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, history, shard.GetTimeSource().Now())); done {
+		return status, nil
+	}
+
+	// ASYNC barriers release at their stored deadline, so wait at most until then. FAIL barriers never
+	// release by time: every attempt (including a dedupe retry long after the original deadline) gets a
+	// full barrier of its own timeout.
+	deadline := b.GetDeadline().AsTime()
+	if b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+		deadline = shard.GetTimeSource().Now().Add(plan.Timeout)
+	}
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
+	}
+	backoff := 25 * time.Millisecond
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		rpcTimeout := min(remaining, shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
+		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
+			Namespace:      nsEntry,
+			Key:            key,
+			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
+			VT:             b.GetVersionedTransition(),
+			CurrentRunID:   runID,
+			CurrentCluster: current,
+			Timeout:        rpcTimeout,
+		})
+		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+			return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
+		}
+		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE {
+			break // another run is current on the passive: this run can never be confirmed (G2)
+		}
+		sleep := min(backoff, time.Until(deadline))
+		if sleep <= 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctx.Err()
+		case <-time.After(sleep):
+		}
+		backoff = min(backoff*2, 400*time.Millisecond)
+	}
+
+	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+		// The deadline-based release is durable; if we reply before the barrier's own deadline
+		// (client deadline shorter), record the fallback durably first (monotonic release).
+		if shard.GetTimeSource().Now().Before(b.GetDeadline().AsTime()) {
+			if err := markAsyncReleased(ctx, shard, wcc, key, KeyStart); err != nil {
+				return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
+			}
+		}
+		metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
+	metrics.SyncReplicationUnconfirmed.With(handler).Record(1, metrics.NamespaceTag(nsName))
+	return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+		"the workflow was committed on the active cluster but the passive did not confirm it in time; " +
+			"the outcome is unknown: retry with the same request id, or describe the workflow")
+}
+
+func statusOf(r ReleaseReason) (enumsspb.SyncReplicationStatus, bool) {
+	switch r {
+	case ReleasedConfirmed, ReleasedReceiverSide:
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, true
+	case ReleasedAsync, ReleasedDeadline:
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, true
+	default:
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, false
+	}
+}
+
+func readStartBarrier(ctx context.Context, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey) (*persistencespb.ReplicationBarrier, []*persistencespb.VersionedTransition, error) {
+	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityHigh)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lease.GetReleaseFn()(nil)
+	info := lease.GetMutableState().GetExecutionInfo()
+	b := info.GetReplicationBarriers()[KeyStart]
+	if b == nil {
+		return nil, nil, nil
+	}
+	return clone(b), append([]*persistencespb.VersionedTransition(nil), info.GetTransitionHistory()...), nil
+}
+
+func clone(b *persistencespb.ReplicationBarrier) *persistencespb.ReplicationBarrier {
+	return &persistencespb.ReplicationBarrier{
+		VersionedTransition: b.GetVersionedTransition(),
+		Deadline:            b.GetDeadline(),
+		OnUnavailable:       b.GetOnUnavailable(),
+		AsyncReleased:       b.GetAsyncReleased(),
+		OriginCluster:       b.GetOriginCluster(),
+		Confirmed:           b.GetConfirmed(),
+	}
+}
+
+func markAsyncReleased(ctx context.Context, shard historyi.ShardContext, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey, barrierKey string) error {
+	return api.GetAndUpdateWorkflowWithNew(ctx, nil, key, func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
+		ms := lease.GetMutableState()
+		b := ms.GetExecutionInfo().GetReplicationBarriers()[barrierKey]
+		if !ms.IsWorkflowExecutionRunning() || b == nil || b.GetAsyncReleased() || b.GetConfirmed() {
+			return &api.UpdateWorkflowAction{Noop: true}, nil
+		}
+		b.AsyncReleased = true
+		return &api.UpdateWorkflowAction{}, nil
+	}, nil, shard, wcc)
+}

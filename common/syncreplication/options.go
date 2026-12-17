@@ -1,0 +1,141 @@
+// Package syncreplication holds the wire contract of synchronous ("sync + hold") replication:
+// the request header that asks for it and the error / status conventions callers rely on.
+//
+// Prototype transport: options travel in the existing Header of the request or command
+// (key HeaderKey, json/plain payload). A first-class proto field replaces this after API review.
+package syncreplication
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+)
+
+const (
+	// HeaderKey is the reserved header key that carries Options.
+	HeaderKey = "__temporal_replication"
+	// ResponseStatusHeader is the gRPC response header the frontend sets on a sync start.
+	ResponseStatusHeader = "temporal-replication-status"
+	// StatusConfirmed and StatusAsyncFallback are the ResponseStatusHeader values.
+	StatusConfirmed     = "confirmed"
+	StatusAsyncFallback = "async_fallback"
+
+	// UnavailablePrefix prefixes the FailedPrecondition message of a pre-commit rejection:
+	// the request was not committed (definitely not started by THIS attempt).
+	UnavailablePrefix = "ReplicationUnavailable:"
+	// UnconfirmedPrefix prefixes the Unavailable message of a post-commit unconfirmed result:
+	// the outcome is unknown; retry with the same request id to resolve it.
+	UnconfirmedPrefix = "ReplicationUnconfirmed:"
+
+	// ActivityUnavailableFailureType is the ApplicationFailure type of a replicated activity that was
+	// never dispatched because the passive could not confirm its scheduling (OnUnavailable=FAIL).
+	ActivityUnavailableFailureType = "ReplicationUnavailable"
+
+	modeSync = "sync"
+)
+
+// Options is the decoded HeaderKey payload.
+type Options struct {
+	Mode          string `json:"mode"`
+	OnUnavailable string `json:"onUnavailable"`
+	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+}
+
+// ErrInvalidOptions is returned (wrapped) for a malformed HeaderKey payload.
+var ErrInvalidOptions = errors.New("invalid sync replication options")
+
+// FromHeader decodes Options from a header. ok is false when the header does not ask for sync
+// replication.
+func FromHeader(header *commonpb.Header) (opts Options, ok bool, err error) {
+	payload := header.GetFields()[HeaderKey]
+	if payload == nil {
+		return Options{}, false, nil
+	}
+	if err := json.Unmarshal(payload.GetData(), &opts); err != nil {
+		return Options{}, false, fmt.Errorf("%w: %v", ErrInvalidOptions, err)
+	}
+	switch strings.ToLower(opts.Mode) {
+	case modeSync:
+	case "", "async":
+		return opts, false, nil
+	default:
+		return Options{}, false, fmt.Errorf("%w: unknown mode %q", ErrInvalidOptions, opts.Mode)
+	}
+	switch strings.ToLower(opts.OnUnavailable) {
+	case "", "fail", "async":
+	default:
+		return Options{}, false, fmt.Errorf("%w: unknown onUnavailable %q", ErrInvalidOptions, opts.OnUnavailable)
+	}
+	if opts.TimeoutMs < 0 {
+		return Options{}, false, fmt.Errorf("%w: negative timeoutMs", ErrInvalidOptions)
+	}
+	return opts, true, nil
+}
+
+// NewHeaderPayload encodes Options as the HeaderKey payload (used by tests and tools).
+func NewHeaderPayload(opts Options) *commonpb.Payload {
+	if opts.Mode == "" {
+		opts.Mode = modeSync
+	}
+	data, _ := json.Marshal(opts)
+	return &commonpb.Payload{
+		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+		Data:     data,
+	}
+}
+
+// OnUnavailableEnum maps the option to its persisted enum (FAIL is the default).
+func (o Options) OnUnavailableEnum() enumsspb.SyncReplicationOnUnavailable {
+	if strings.EqualFold(o.OnUnavailable, "async") {
+		return enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+	}
+	return enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL
+}
+
+// Timeout returns the requested barrier timeout, or def when unset.
+func (o Options) Timeout(def time.Duration) time.Duration {
+	if o.TimeoutMs > 0 {
+		return time.Duration(o.TimeoutMs) * time.Millisecond
+	}
+	return def
+}
+
+// NewUnavailableError is the pre-commit rejection (passive degraded, OnUnavailable=FAIL).
+func NewUnavailableError(detail string) error {
+	return serviceerror.NewFailedPrecondition(UnavailablePrefix + " " + detail)
+}
+
+// NewUnconfirmedError is the post-commit "outcome unknown" error (OnUnavailable=FAIL).
+func NewUnconfirmedError(detail string) error {
+	return serviceerror.NewUnavailable(UnconfirmedPrefix + " " + detail)
+}
+
+// IsUnavailableError reports whether err is a pre-commit rejection.
+func IsUnavailableError(err error) bool {
+	var fp *serviceerror.FailedPrecondition
+	return errors.As(err, &fp) && strings.HasPrefix(fp.Message, UnavailablePrefix)
+}
+
+// IsUnconfirmedError reports whether err is a post-commit unconfirmed result.
+func IsUnconfirmedError(err error) bool {
+	var u *serviceerror.Unavailable
+	return errors.As(err, &u) && strings.HasPrefix(u.Message, UnconfirmedPrefix)
+}
+
+// StatusHeaderValue maps a status enum to its response header value ("" when unset).
+func StatusHeaderValue(s enumsspb.SyncReplicationStatus) string {
+	switch s {
+	case enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED:
+		return StatusConfirmed
+	case enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK:
+		return StatusAsyncFallback
+	default:
+		return ""
+	}
+}

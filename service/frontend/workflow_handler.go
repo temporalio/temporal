@@ -12,6 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+
 	"github.com/google/uuid"
 	"github.com/temporalio/sqlparser"
 	batchpb "go.temporal.io/api/batch/v1"
@@ -580,6 +584,10 @@ func (wh *WorkflowHandler) StartWorkflowExecution(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		// Best effort: a client that doesn't read response headers just doesn't learn the status.
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
 	}
 	return wh.convertToStartWorkflowExecutionResponse(resp, namespaceName)
 }

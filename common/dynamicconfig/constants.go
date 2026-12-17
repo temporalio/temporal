@@ -3613,6 +3613,30 @@ behavior, and will be removed in the future.`,
 current run returns that run instead of starting a second one, and reports Started=true when that
 request ID created the run (matching StartWorkflowExecution).`,
 	)
+	EnableSyncReplication = NewNamespaceBoolSetting(
+		"history.enableSyncReplication",
+		false,
+		`EnableSyncReplication enables synchronous ("sync + hold") replication for requests that ask for it
+through the __temporal_replication header: the consumers of a tagged transition (client response, task
+dispatch) are held until the passive cluster confirms it has the transition. Requires transition history.`,
+	)
+	SyncReplicationPassiveHealthy = NewNamespaceBoolSetting(
+		"history.syncReplicationPassiveHealthy",
+		true,
+		`SyncReplicationPassiveHealthy is the control plane's view of the passive replica's health for sync
+replication. When false, new sync starts are rejected before commit (OnUnavailable=FAIL) or started with
+asynchronous replication (OnUnavailable=ASYNC). Request-id dedupe still happens first.`,
+	)
+	SyncReplicationDefaultTimeout = NewNamespaceDurationSetting(
+		"history.syncReplicationDefaultTimeout",
+		2*time.Second,
+		`SyncReplicationDefaultTimeout is the barrier deadline used when a sync replication request does not set one.`,
+	)
+	SyncReplicationEnsureRPCTimeout = NewNamespaceDurationSetting(
+		"history.syncReplicationEnsureRPCTimeout",
+		2*time.Second,
+		`SyncReplicationEnsureRPCTimeout bounds one EnsureReplicated call from a task executor gate.`,
+	)
 	EnableCrossRunRequestIDDedup = NewNamespaceBoolSetting(
 		"history.enableCrossRunRequestIDDedup",
 		false,

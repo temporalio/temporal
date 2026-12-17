@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/syncreplication"
+
 	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -552,6 +555,17 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
+	// Sync replication: the activity task is held until the passive confirms the scheduling transition,
+	// so it cannot be dispatched eagerly.
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, syncErr)
+	}
+	syncActivity := syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry())
+	if syncActivity {
+		eagerStartActivity = false
+	}
+
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
 	bypassActivityTaskGeneration := eagerStartActivity
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
@@ -566,6 +580,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	)
 	if err != nil {
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
+	}
+
+	if syncActivity {
+		syncreplication.AddBarrier(handler.mutableState, syncreplication.ActDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(namespaceName)),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
 	}
 
 	if !eagerStartActivity {

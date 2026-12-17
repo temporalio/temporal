@@ -8,6 +8,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -35,6 +36,7 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
@@ -99,6 +101,7 @@ import (
 	"go.temporal.io/server/service/history/notification"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication"
+	"go.temporal.io/server/service/history/syncreplication"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
@@ -486,8 +489,35 @@ func (e *historyEngineImpl) StartWorkflowExecution(
 		return nil, err
 	}
 
-	resp, _, err := starter.Invoke(ctx)
-	return resp, err
+	opts, isSync, err := commonsyncreplication.FromHeader(startRequest.GetStartRequest().GetHeader())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if !isSync {
+		resp, _, err := starter.Invoke(ctx)
+		return resp, err
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(startRequest.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	workflowID := startRequest.GetStartRequest().GetWorkflowId()
+	plan, err := syncreplication.PlanStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
+		workflowID, startRequest.GetStartRequest().GetRequestId())
+	if err != nil {
+		return nil, err
+	}
+	starter.SetSyncReplication(plan.Spec)
+	resp, _, err := starter.Invoke(ctx) // workflow locks are released when Invoke returns
+	if err != nil || !plan.Enabled {
+		return resp, err
+	}
+	status, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan, workflowID, resp.GetRunId())
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
 }
 
 func (e *historyEngineImpl) ExecuteMultiOperation(
@@ -1215,6 +1245,25 @@ func (e *historyEngineImpl) StateMachineEnvironment(
 
 func (e *historyEngineImpl) SyncWorkflowState(ctx context.Context, request *historyservice.SyncWorkflowStateRequest) (_ *historyservice.SyncWorkflowStateResponse, retErr error) {
 	return replicationapi.SyncWorkflowState(ctx, request, e.replicationProgressCache, e.syncStateRetriever, e.logger)
+}
+
+// EnsureReplicated answers a sync replication barrier request (passive side).
+func (e *historyEngineImpl) EnsureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+	if testhooks.Enabled {
+		if hook, ok := testhooks.Get(e.testHooks, testhooks.HistorySyncReplicationEnsureInterceptor, namespace.ID(request.GetNamespaceId())); ok {
+			return hook(ctx, request, func(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+				return e.ensureReplicated(ctx, request)
+			})
+		}
+	}
+	return e.ensureReplicated(ctx, request)
+}
+
+func (e *historyEngineImpl) ensureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+	return syncreplication.HandleEnsureReplicated(ctx, request, e.shardContext, e.workflowConsistencyChecker,
+		func(ctx context.Context, archetypeID chasm.ArchetypeID, artifact *replicationspb.VersionedTransitionArtifact, sourceCluster string) error {
+			return e.ReplicateVersionedTransition(ctx, archetypeID, artifact, sourceCluster)
+		}, e.logger)
 }
 
 func (e *historyEngineImpl) UpdateActivityOptions(

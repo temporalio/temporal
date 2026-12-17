@@ -362,6 +362,9 @@ message ReplicationBarrier {
   // Cluster that wrote the barrier. On any other cluster the barrier is satisfied once the
   // transition is present locally (the origin had it when it wrote it).
   string origin_cluster = 5;
+  // Durable record that the passive confirmed the transition (written opportunistically in a later
+  // transaction; a confirmed fact never becomes false).
+  bool confirmed = 6;
 }
 
 // Note: This is experimental and could change in the near future.

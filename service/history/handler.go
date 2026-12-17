@@ -2491,6 +2491,27 @@ func (h *Handler) SyncWorkflowState(ctx context.Context, request *historyservice
 	return response, nil
 }
 
+// EnsureReplicated is the passive side of the sync replication barrier.
+func (h *Handler) EnsureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	if namespaceID == "" {
+		return nil, h.convertError(errNamespaceNotSet)
+	}
+	shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespaceID, request.GetExecution().GetWorkflowId())
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	response, err := engine.EnsureReplicated(ctx, request)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	return response, nil
+}
+
 // markActivityIDForContextMetadata records the activity ID targeted by a request on the context so
 // that mutable state can resolve it to the activity's type and task queue during closeTransaction
 // (see contextutil.ContextMetadataMarkActivityID). activityID is empty when the request targets

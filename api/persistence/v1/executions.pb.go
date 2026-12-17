@@ -1243,6 +1243,9 @@ type ReplicationBarrier struct {
 	// Cluster that wrote the barrier. On any other cluster the barrier is satisfied once the
 	// transition is present locally (the origin had it when it wrote it).
 	OriginCluster string `protobuf:"bytes,5,opt,name=origin_cluster,json=originCluster,proto3" json:"origin_cluster,omitempty"`
+	// Durable record that the passive confirmed the transition (written opportunistically in a later
+	// transaction; a confirmed fact never becomes false).
+	Confirmed     bool `protobuf:"varint,6,opt,name=confirmed,proto3" json:"confirmed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1310,6 +1313,13 @@ func (x *ReplicationBarrier) GetOriginCluster() string {
 		return x.OriginCluster
 	}
 	return ""
+}
+
+func (x *ReplicationBarrier) GetConfirmed() bool {
+	if x != nil {
+		return x.Confirmed
+	}
+	return false
 }
 
 // Note: This is experimental and could change in the near future.
@@ -5559,13 +5569,14 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x18ReplicationBarriersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12L\n" +
 	"\x05value\x18\x02 \x01(\v26.temporal.server.api.persistence.v1.ReplicationBarrierR\x05value:\x028\x01B\x1c\n" +
-	"\x1alast_workflow_task_failureJ\x04\b\b\x10\tJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11J\x04\bp\x10qJ\x04\b,\x10-J\x04\b-\x10.J\x04\b/\x100J\x04\b0\x101J\x04\b1\x102J\x04\b2\x103\"\xe9\x02\n" +
+	"\x1alast_workflow_task_failureJ\x04\b\b\x10\tJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11J\x04\bp\x10qJ\x04\b,\x10-J\x04\b-\x10.J\x04\b/\x100J\x04\b0\x101J\x04\b1\x102J\x04\b2\x103\"\x87\x03\n" +
 	"\x12ReplicationBarrier\x12j\n" +
 	"\x14versioned_transition\x18\x01 \x01(\v27.temporal.server.api.persistence.v1.VersionedTransitionR\x13versionedTransition\x126\n" +
 	"\bdeadline\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\bdeadline\x12a\n" +
 	"\x0eon_unavailable\x18\x03 \x01(\x0e2:.temporal.server.api.enums.v1.SyncReplicationOnUnavailableR\ronUnavailable\x12%\n" +
 	"\x0easync_released\x18\x04 \x01(\bR\rasyncReleased\x12%\n" +
-	"\x0eorigin_cluster\x18\x05 \x01(\tR\roriginCluster\"9\n" +
+	"\x0eorigin_cluster\x18\x05 \x01(\tR\roriginCluster\x12\x1c\n" +
+	"\tconfirmed\x18\x06 \x01(\bR\tconfirmed\"9\n" +
 	"\fSessionState\x12)\n" +
 	"\x10exclusive_worker\x18\x01 \x01(\bR\x0fexclusiveWorker\"\xe4\x05\n" +
 	"\x10TimeSkippingInfo\x12B\n" +

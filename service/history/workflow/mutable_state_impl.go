@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commandpb "go.temporal.io/api/command/v1"
@@ -5030,6 +5032,7 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 	if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -5079,6 +5082,9 @@ func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 	if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
 		return nil, err
 	}
+	// A replicated activity failed for ReplicationUnavailable never ran: nothing to hold.
+	ms.syncReplicationActivityClosed(scheduledEventID,
+		failure.GetApplicationFailureInfo().GetType() != commonsyncreplication.ActivityUnavailableFailureType)
 	return event, nil
 }
 
@@ -5130,6 +5136,7 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 	if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -5341,6 +5348,7 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 	if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -10926,4 +10934,18 @@ func (ms *MutableStateImpl) ToPhysicalTimeWithCurrentTimeSkippingOffset(logicalT
 
 func (ms *MutableStateImpl) ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime time.Time) time.Time {
 	return NewTimeSkippingInfoUtil(ms.GetExecutionInfo().GetTimeSkippingInfo()).ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime)
+}
+
+// syncReplicationActivityClosed moves a replicated activity's dispatch barrier to a completion
+// barrier (hold=true), or drops it (hold=false). No-op for activities without sync replication.
+func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64, hold bool) {
+	if _, ok := ms.executionInfo.GetReplicationBarriers()[commonsyncreplication.ActDispatchKey(scheduledEventID)]; !ok {
+		return
+	}
+	if !hold {
+		delete(ms.executionInfo.ReplicationBarriers, commonsyncreplication.ActDispatchKey(scheduledEventID))
+		return
+	}
+	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
 }

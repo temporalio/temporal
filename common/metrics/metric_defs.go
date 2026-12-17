@@ -681,6 +681,38 @@ const (
 )
 
 var (
+	SyncReplicationBarrierRequests = NewCounterDef(
+		"sync_replication_barrier_requests",
+		WithDescription("EnsureReplicated barrier requests sent by the active cluster."),
+	)
+	SyncReplicationBarrierLatency = NewTimerDef(
+		"sync_replication_barrier_latency",
+		WithDescription("Latency of an EnsureReplicated barrier round trip, as seen by the active cluster."),
+	)
+	SyncReplicationBarrierResult = NewCounterDef(
+		"sync_replication_barrier_result",
+		WithDescription("EnsureReplicated results by result tag."),
+	)
+	SyncReplicationGateHeld = NewCounterDef(
+		"sync_replication_gate_held",
+		WithDescription("Consumers (task dispatch, workflow task start) held by an unconfirmed sync replication barrier."),
+	)
+	SyncReplicationGateReleased = NewCounterDef(
+		"sync_replication_gate_released",
+		WithDescription("Sync replication barriers released, by reason tag."),
+	)
+	SyncReplicationAsyncFallback = NewCounterDef(
+		"sync_replication_async_fallback",
+		WithDescription("Sync replication requests that fell back to asynchronous replication."),
+	)
+	SyncReplicationRejected = NewCounterDef(
+		"sync_replication_rejected",
+		WithDescription("Sync replication starts rejected before commit because the passive is degraded."),
+	)
+	SyncReplicationUnconfirmed = NewCounterDef(
+		"sync_replication_unconfirmed",
+		WithDescription("Sync replication requests that returned ReplicationUnconfirmed (outcome unknown)."),
+	)
 	PrometheusMetricDefinitionConflicts = NewCounterDef(
 		"prometheus_metric_definition_conflicts",
 		WithDescription("Number of Prometheus metric registrations rejected due to conflicting label names or help text."),

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"go.temporal.io/server/service/history/syncreplication"
+
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -53,6 +55,11 @@ func Invoke(
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
 	var sessionWorkerHasNoCache bool
 
+	syncKey := definition.NewWorkflowKey(req.NamespaceId, req.WorkflowExecution.WorkflowId, req.WorkflowExecution.RunId)
+	if err := syncreplication.PreGateWorkflowTask(ctx, shardContext, workflowConsistencyChecker, syncKey); err != nil {
+		return nil, err
+	}
+
 	err := api.GetAndUpdateWorkflowWithNew(
 		ctx,
 		req.Clock,
@@ -73,6 +80,12 @@ func Invoke(
 				//  - WFT is already completed as a result of another call (safe to drop this WFT),
 				//  - Speculative WFT is lost (ScheduleToStart timeout for speculative WFT will recreate it).
 				return nil, serviceerror.NewNotFound("Workflow task not found.")
+			}
+			// Sync replication: the workflow task stays held until its barriers are confirmed.
+			if workflowTask.StartedEventID == common.EmptyEventID {
+				if err := syncreplication.OnWorkflowTaskStarted(shardContext, mutableState, syncKey); err != nil {
+					return nil, err
+				}
 			}
 			if req.GetStamp() != mutableState.GetExecutionInfo().GetWorkflowTaskStamp() {
 				// This happens when the workflow task was rescheduled.
