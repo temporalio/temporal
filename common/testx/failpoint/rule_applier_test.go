@@ -31,12 +31,12 @@ func newApplier() (*failpoint.RuleSetApplier, *failpoint.Registry) {
 
 func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
 	applier, registry := newApplier()
-	s.False(testSwitch.Trip(registry))
+	s.False(testSwitch.Trip(s.Context(), registry))
 
 	result, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
 	s.NoError(err)
 	s.Equal(failpoint.ApplyResult{Installed: true, Seed: 1, Rules: 1}, result)
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 
 	// The same value changes nothing, and a different one replaces the rules.
 	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 1))
@@ -45,7 +45,7 @@ func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
 	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 0))
 	s.NoError(err)
 	s.True(result.Installed)
-	s.False(testSwitch.Trip(registry))
+	s.False(testSwitch.Trip(s.Context(), registry))
 }
 
 func (s *applierSuite) TestApplyOfAValueWithoutRules() {
@@ -57,7 +57,7 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 		result, err := applier.Apply(nil)
 		s.NoError(err)
 		s.Equal(failpoint.ApplyResult{Removed: true, SeedGenerated: true}, result)
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("leaves the rules of someone else", func(s *applierSuite) {
@@ -71,9 +71,9 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 		result, err := applier.Apply(nil)
 		s.NoError(err)
 		s.Equal(failpoint.ApplyResult{}, result)
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 		s.NoError(applier.Release())
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 	})
 }
 
@@ -104,7 +104,7 @@ func (s *applierSuite) TestInvalidValueKeepsThePreviousRules() {
 	s.Error(err)
 	_, err = applier.Apply("not rules")
 	s.Error(err)
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 }
 
 func (s *applierSuite) TestRelease() {
@@ -114,7 +114,7 @@ func (s *applierSuite) TestRelease() {
 		s.NoError(err)
 
 		s.NoError(applier.Release())
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 		s.NoError(applier.Release())
 	})
 
@@ -129,6 +129,6 @@ func (s *applierSuite) TestRelease() {
 		s.NoError(registry.SetRules(other))
 
 		s.NoError(applier.Release())
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 	})
 }

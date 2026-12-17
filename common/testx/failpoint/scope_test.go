@@ -70,7 +70,7 @@ func (s *scopeSuite) TestDimensionValuesAreComparedAsStrings() {
 		},
 	} {
 		s.Run(tc.name, func(s *scopeSuite) {
-			s.Equal(tc.want, testSwitch.Trip(registry, tc.value))
+			s.Equal(tc.want, testSwitch.Trip(s.Context(), registry, tc.value))
 		})
 	}
 }

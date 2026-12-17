@@ -69,11 +69,11 @@ func (s *injectSuite) TestInject() {
 		fp := failpointtest.Inject(rec, registry, injectKey)
 		s.Same(fp, registry.Get(injectKey, failpoint.AnyScope))
 		fp.On()
-		s.True(injectKey.Trip(registry))
+		s.True(injectKey.Trip(s.Context(), registry))
 
 		rec.finish()
 		s.Nil(registry.Get(injectKey, failpoint.AnyScope))
-		s.False(injectKey.Trip(registry))
+		s.False(injectKey.Trip(s.Context(), registry))
 		s.False(rec.failed)
 	})
 
@@ -98,9 +98,9 @@ func (s *injectSuite) TestInject() {
 				rec := &recordingTB{TB: s.T()}
 				fp := failpointtest.Inject(rec, registry, injectKey, tc.options...).On()
 				s.Same(fp, registry.Get(injectKey, tc.matcher))
-				s.True(injectKey.Trip(registry, tc.match...))
+				s.True(injectKey.Trip(s.Context(), registry, tc.match...))
 				for _, scope := range tc.misses {
-					s.False(injectKey.Trip(registry, scope...))
+					s.False(injectKey.Trip(s.Context(), registry, scope...))
 				}
 
 				rec.finish()
@@ -233,7 +233,7 @@ func (s *injectSuite) TestInject() {
 				}
 				failpointtest.Inject(rec, registry, injectKey, opts...).On()
 				for _, value := range tc.execute {
-					injectKey.Trip(registry, value)
+					injectKey.Trip(s.Context(), registry, value)
 				}
 
 				rec.finish()

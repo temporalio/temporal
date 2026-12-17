@@ -8,7 +8,7 @@ import (
 
 func TestUnguardedInTest(t *testing.T) {
 	var r *failpoint.Registry
-	sw.Trip(r)
+	sw.Trip(t.Context(), r)
 }
 
 var testSwitch = failpoint.NewSwitch("a.test", "test package initializer")

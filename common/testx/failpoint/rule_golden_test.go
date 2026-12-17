@@ -41,7 +41,7 @@ func (s *rulesSuite) TestGoldenDecisions() {
 	trip := func(key failpoint.Switch, registry *failpoint.Registry, scope ...failpoint.ScopeValue) string {
 		var out strings.Builder
 		for range executions {
-			out.WriteString(tripped(key.Trip(registry, scope...)))
+			out.WriteString(tripped(key.Trip(context.Background(), registry, scope...)))
 		}
 		return out.String()
 	}
