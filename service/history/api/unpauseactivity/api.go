@@ -113,7 +113,7 @@ func processUnpauseActivityRequest(
 		if !ai.GetPaused() {
 			continue
 		}
-		wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+		chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -125,7 +125,7 @@ func processUnpauseActivityRequest(
 		if err != nil {
 			return nil, nil, err
 		}
-		if wf == nil {
+		if !chasmOwned {
 			activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
 		}
 	}

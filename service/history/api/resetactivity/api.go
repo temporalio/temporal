@@ -73,11 +73,11 @@ func Invoke(
 				if err != nil {
 					return nil, err
 				}
-				wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, activityInfo.GetScheduledEventId())
+				chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, activityInfo.GetScheduledEventId())
 				if err != nil {
 					return nil, err
 				}
-				if wf == nil {
+				if !chasmOwned {
 					activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
 				}
 			}
