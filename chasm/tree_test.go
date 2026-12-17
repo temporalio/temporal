@@ -2312,6 +2312,19 @@ func (s *nodeSuite) TestGetComponent_ClosedTargetSucceeds() {
 	s.NotNil(component)
 }
 
+func (s *nodeSuite) TestComponentByPath_PlaceholderReturnsNotFound() {
+	root, err := s.newTestTree(nil)
+	s.Require().NoError(err)
+	child := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		Attributes: &persistencespb.ChasmNodeMetadata_DataAttributes{DataAttributes: &persistencespb.ChasmDataAttributes{}},
+	}}
+	s.Require().NoError(root.applyUpdates(map[string]*persistencespb.ChasmNode{"parent/child": child}, false))
+
+	component, err := root.ComponentByPath(NewContext(context.Background(), root), []string{"parent"})
+	s.ErrorIs(err, errComponentNotFound)
+	s.Nil(component)
+}
+
 func (s *nodeSuite) TestGetComponent() {
 	errValidation := errors.New("some random validation error")
 
