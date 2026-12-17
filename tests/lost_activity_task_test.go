@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	sdkworker "go.temporal.io/sdk/worker"
@@ -18,11 +17,13 @@ import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -90,39 +91,31 @@ func (e *lostActivityTaskEnv) controlPlaneWorkflow(ctx workflow.Context) error {
 	).Get(ctx, nil)
 }
 
-func (e *lostActivityTaskEnv) stillRunning(ctx context.Context, run sdkclient.WorkflowRun) bool {
-	desc, err := e.SdkClient().DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
-	if err != nil {
-		return true
-	}
-	return desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
-}
-
 func (s *LostActivityTaskSuite) newTestEnv() *lostActivityTaskEnv {
 	e := &lostActivityTaskEnv{}
 	e.TestEnv = testcore.NewEnv(s.T(),
-		testcore.WithPersistenceFaultInjection(&config.FaultInjection{
-			Injector: func(target config.FaultInjectionTarget) error {
-				if target.Store != config.TaskStoreName || target.Method != "CreateTasks" {
-					return nil
-				}
-				req, ok := target.Request.(*persistence.InternalCreateTasksRequest)
-				if !ok {
-					return nil
-				}
-				e.recordCreateTasks(req.TaskQueue)
-				if !strings.Contains(req.TaskQueue, lostTaskActivityTQ) {
-					return nil
-				}
-				if !e.failEnqueue.Load() {
-					return nil
-				}
-				e.injectedCount.Add(1)
-				return errors.New(lostTaskInjectedErr)
+		testcore.WithFailpoint(
+			faultinjection.FailpointWrapper(config.TaskStoreName, "CreateTasks").Before(),
+			func(fp *failpoint.Failpoint[error]) {
+				fp.CallWith(func(_ context.Context, req *persistence.InternalCreateTasksRequest) error {
+					if req == nil {
+						return nil
+					}
+					e.recordCreateTasks(req.TaskQueue)
+					if !strings.Contains(req.TaskQueue, lostTaskActivityTQ) {
+						return nil
+					}
+					if !e.failEnqueue.Load() {
+						return nil
+					}
+					e.injectedCount.Add(1)
+					return errors.New(lostTaskInjectedErr)
+				})
 			},
-		}),
+		),
 		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQEnabled, true),
-		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQErrorPattern, lostTaskInjectedErr),
+		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQErrorRules,
+			[]dynamicconfig.TaskDLQErrorRule{{ErrorPattern: lostTaskInjectedErr}}),
 	)
 	return e
 }
@@ -140,15 +133,15 @@ func (s *LostActivityTaskSuite) startRun(
 }
 
 func (s *LostActivityTaskSuite) awaitActivityLost(env *lostActivityTaskEnv, run sdkclient.WorkflowRun) {
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		require.Positive(t, env.injectedCount.Load(),
+	s.Await(func(s *LostActivityTaskSuite) {
+		s.Positive(env.injectedCount.Load(),
 			"fault was never injected; CreateTasks calls seen: %v", env.createTasksReport())
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
-		require.NoError(t, err)
-		require.Len(t, desc.GetPendingActivities(), 1, "expected exactly one pending activity")
-		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED,
+		s.NoError(err)
+		s.Len(desc.GetPendingActivities(), 1, "expected exactly one pending activity")
+		s.Equal(enumspb.PENDING_ACTIVITY_STATE_SCHEDULED,
 			desc.GetPendingActivities()[0].GetState(), "activity should be SCHEDULED, never started")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 	s.Zero(env.activityRuns.Load(), "activity must never have executed")
 }
 
@@ -167,13 +160,16 @@ func (s *LostActivityTaskSuite) TestLostActivityTask_ControlPlaneOptionsReleaseC
 	s.NoError(w.Start())
 	defer w.Stop()
 
-	s.Eventually(func() bool { return !env.stillRunning(s.Context(), run) },
-		lostTaskReleaseWindow(), time.Second,
+	s.Await(func(s *LostActivityTaskSuite) {
+		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
+		s.NoError(err)
+		s.NotEqual(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.GetWorkflowExecutionInfo().GetStatus())
+	}, await.Timeout(lostTaskReleaseWindow()), await.Messagef(
 		"the activity task was lost and %v bounds no end-to-end deadline, so nothing fails "+
 			"the never-started attempt, the retry policy cannot advance, and the caller waits "+
 			"forever. Set ScheduleToCloseTimeout on DefaultActivityOptions in "+
 			"service/worker/workerdeployment/util.go.",
-		workerdeployment.DefaultActivityOptions)
+		workerdeployment.DefaultActivityOptions))
 
 	s.Zero(env.activityRuns.Load(), "activity must never have executed")
 }
