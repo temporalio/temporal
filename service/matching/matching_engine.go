@@ -65,7 +65,7 @@ import (
 	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/wideevents"
@@ -75,8 +75,11 @@ import (
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+var MatchingIgnoreRoutingConfigRevisionCheck = testonlyfailpoint.NewValueKey[bool]("matching.routing.ignore_routing_config_revision_check", "Allow a routing config update regardless of its revision.")
 
 const (
 	// If sticky poller is not seen in last 10s, we treat it as sticky worker unavailable.
@@ -210,7 +213,6 @@ type (
 		config                        *Config
 		partitionScalerFactory        PartitionScalerFactory
 		versionChecker                headers.VersionChecker
-		testHooks                     testhooks.TestHooks
 		failpointRegistry             *failpoint.Registry
 		// Partitions loaded during a gradual membership change, whose ownership may change
 		// without a membership changed event. watchMembership picks them up from here.
@@ -335,7 +337,6 @@ func NewEngine(
 	namespaceReplicationQueue persistence.NamespaceReplicationQueue,
 	visibilityManager manager.VisibilityManager,
 	nexusEndpointManager persistence.NexusEndpointManager,
-	testHooks testhooks.TestHooks,
 	failpointRegistry *failpoint.Registry,
 	saProvider searchattribute.Provider,
 	saMapperProvider searchattribute.MapperProvider,
@@ -381,7 +382,6 @@ func NewEngine(
 		},
 		config:                    config,
 		versionChecker:            headers.NewDefaultVersionChecker(),
-		testHooks:                 testHooks,
 		failpointRegistry:         failpointRegistry,
 		queryResults:              collection.NewSyncMap[taskResultKey, chan *queryResult](),
 		nexusResults:              collection.NewSyncMap[taskResultKey, chan *nexusResult](),
@@ -2837,7 +2837,10 @@ func (e *matchingEngineImpl) SyncDeploymentUserData(
 				rc := req.GetUpdateRoutingConfig()
 				tqWorkerDeploymentData := deploymentData.GetDeploymentsData()[req.GetDeploymentName()]
 
-				ignoreRevCheck, _ := testhooks.Get(e.testHooks, testhooks.MatchingIgnoreRoutingConfigRevisionCheck, namespace.ID(req.NamespaceId))
+				var ignoreRevCheck bool
+				if testonlyfailpoint.Enabled {
+					ignoreRevCheck, _ = MatchingIgnoreRoutingConfigRevisionCheck.Execute(ctx, e.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(req.GetNamespaceId())))
+				}
 				if ignoreRevCheck || rc.GetRevisionNumber() > tqWorkerDeploymentData.GetRoutingConfig().GetRevisionNumber() {
 					changed = true
 					// Update routing config when newer or equal revision is provided

@@ -32,12 +32,17 @@ import (
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/counter"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+var (
+	MatchingDeploymentRegisterErrorBackoff = testonlyfailpoint.NewValueKey[time.Duration]("matching.deployment.register_error_backoff", "Override the backoff after a deployment registration error.")
+	MatchingSingleSessionAssignmentError   = testonlyfailpoint.NewValueKey[func(workflowID string) error]("matching.single_session.assignment_error", "Run a callback before assigning a workflow to a single-session worker.")
 )
 
 const (
@@ -221,7 +226,7 @@ func newPhysicalTaskQueueManager(
 	var err error
 	if queue.Partition().IsChild() {
 		// Every DB Queue needs its own forwarder so that the throttles do not interfere
-		fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.testHooks)
+		fwdr, err = newPriForwarder(&config.forwarderConfig, queue, e.matchingRawClient, e.failpointRegistry)
 		if err != nil {
 			return nil, err
 		}
@@ -770,8 +775,10 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 	}
 
 	backoff := deploymentRegisterErrorBackoff
-	if testBackoff, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDeploymentRegisterErrorBackoff, c.partitionMgr.ns.ID()); ok {
-		backoff = testBackoff
+	if testonlyfailpoint.Enabled {
+		if testBackoff, ok := MatchingDeploymentRegisterErrorBackoff.Execute(ctx, c.partitionMgr.engine.failpointRegistry, failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())); ok {
+			backoff = testBackoff
+		}
 	}
 
 	limit := c.config.MaxVersionsInTaskQueue()
@@ -1114,9 +1121,11 @@ func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
 }
 
 func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {
-	if inject, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
-		if err := inject(workflowID); err != nil {
-			return err
+	if testonlyfailpoint.Enabled {
+		if inject, ok := MatchingSingleSessionAssignmentError.Execute(context.Background(), c.partitionMgr.engine.failpointRegistry, failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())); ok {
+			if err := inject(workflowID); err != nil {
+				return err
+			}
 		}
 	}
 	return c.backlogMgr.AssignExclusiveWorker(workflowID)

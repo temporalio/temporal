@@ -40,14 +40,17 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/hooks"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+var MatchingTaskHookFactory = testonlyfailpoint.NewValueKey[hooks.TaskHookFactory]("matching.task_hook.factory", "Add a task hook factory when creating a matching partition.")
 
 var (
 	errDefaultQueueNotInit  = serviceerror.NewInternal("defaultQueue is not initializaed")
@@ -155,8 +158,10 @@ func newTaskQueuePartitionManager(
 	)
 
 	factories := e.taskHookFactories
-	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
-		factories = append(slices.Clone(factories), factory)
+	if testonlyfailpoint.Enabled {
+		if factory, ok := MatchingTaskHookFactory.Execute(context.Background(), e.failpointRegistry, failpointscope.NamespaceID.Is(ns.ID())); ok {
+			factories = append(slices.Clone(factories), factory)
+		}
 	}
 	var taskHooks []hooks.TaskHook
 	for _, hookFactory := range factories {

@@ -11,8 +11,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/number"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 func TestTQLoadBalancerMapping(t *testing.T) {
@@ -512,23 +515,35 @@ func TestPickWritePartition_NoBacklogUniform(t *testing.T) {
 }
 
 func TestPickWritePartition_Forced(t *testing.T) {
-	f, err := tqid.NewTaskQueueFamily("fake-namespace-id", "fake-taskqueue")
-	require.NoError(t, err)
-	taskQueue := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
-	testHooks := testhooks.NewTestHooks()
-	lb := &defaultLoadBalancer{
-		namespaceIDToName: func(namespace.ID) (namespace.Name, error) { return "fake-namespace", nil },
-		testHooks:         testHooks,
+	t.Parallel()
+	if !testonlyfailpoint.Enabled {
+		t.Skip("requires test_dep")
 	}
-	pc := PartitionCounts{Read: 4, Write: 4}
 
-	for partitionID, expectedEstimate := range map[int]int{0: 4, 1: 0} {
-		cleanup := testhooks.Set(testHooks, testhooks.MatchingLBForceWritePartition, partitionID, namespace.ID(taskQueue.NamespaceId()))
-		partition, estimatedTasksAllPartitions := lb.PickWritePartition(taskQueue, pc)
-		cleanup()
+	for _, tc := range []struct {
+		name             string
+		partitionID      int
+		expectedEstimate int
+	}{
+		{name: "root partition", partitionID: 0, expectedEstimate: 4},
+		{name: "non-root partition", partitionID: 1, expectedEstimate: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			taskQueue := newTestTaskQueueFamily(t).TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+			namespaceID := namespace.ID(taskQueue.NamespaceId())
+			registry := failpointtest.NewRegistry(t)
+			lb := &defaultLoadBalancer{failpointRegistry: registry}
+			handle := failpoint.New(MatchingLBForceWritePartition)
+			handle.Return(tc.partitionID)
+			registry.Set(handle, failpointscope.NamespaceID.Matches(namespaceID))
 
-		require.Equal(t, partitionID, partition.PartitionId())
-		require.Equal(t, expectedEstimate, estimatedTasksAllPartitions)
+			partition, estimatedTasksAllPartitions := lb.PickWritePartition(taskQueue, PartitionCounts{Read: 4, Write: 4})
+
+			require.EqualValues(t, 1, handle.TotalFires())
+			require.Equal(t, tc.partitionID, partition.PartitionId())
+			require.Equal(t, tc.expectedEstimate, estimatedTasksAllPartitions)
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"context"
 	"math"
 	"math/rand"
 	"sync"
@@ -8,8 +9,17 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/number"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
+)
+
+// Test hook keys with their return type and scope.
+// Try to avoid global scope as it requires a dedicated test cluster.
+var (
+	MatchingLBForceReadPartition  = testonlyfailpoint.NewValueKey[int]("matching.lb.force_read_partition", "Force the load balancer to poll a specific partition.")
+	MatchingLBForceWritePartition = testonlyfailpoint.NewValueKey[int]("matching.lb.force_write_partition", "Force the load balancer to add tasks to a specific partition.")
 )
 
 // Compact8 encodes backlogs below 32 as zero. Using the smallest representable Compact8 as
@@ -49,7 +59,7 @@ type (
 		namespaceIDToName func(id namespace.ID) (namespace.Name, error)
 		nReadPartitions   dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		nWritePartitions  dynamicconfig.IntPropertyFnWithTaskQueueFilter
-		testHooks         testhooks.TestHooks
+		failpointRegistry *failpoint.Registry
 
 		lock         sync.RWMutex
 		taskQueueLBs map[tqid.TaskQueue]*tqLoadBalancer
@@ -73,13 +83,13 @@ type (
 func NewLoadBalancer(
 	namespaceIDToName func(id namespace.ID) (namespace.Name, error),
 	dc *dynamicconfig.Collection,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) LoadBalancer {
 	lb := &defaultLoadBalancer{
 		namespaceIDToName: namespaceIDToName,
 		nReadPartitions:   dynamicconfig.MatchingNumTaskqueueReadPartitions.Get(dc),
 		nWritePartitions:  dynamicconfig.MatchingNumTaskqueueWritePartitions.Get(dc),
-		testHooks:         testHooks,
+		failpointRegistry: failpointRegistry,
 		taskQueueLBs:      make(map[tqid.TaskQueue]*tqLoadBalancer),
 	}
 	return lb
@@ -100,12 +110,14 @@ func (lb *defaultLoadBalancer) PickWritePartition(
 		partitionCount = max(1, lb.nWritePartitions(nsName.String(), taskQueue.Name(), taskQueue.TaskType()))
 	}
 
-	if n, ok := testhooks.Get(lb.testHooks, testhooks.MatchingLBForceWritePartition, namespace.ID(taskQueue.NamespaceId())); ok {
-		partition := taskQueue.NormalPartition(n)
-		if partition.IsRoot() {
-			return partition, partitionCount
+	if testonlyfailpoint.Enabled {
+		if n, ok := MatchingLBForceWritePartition.Execute(context.Background(), lb.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(taskQueue.NamespaceId()))); ok {
+			partition := taskQueue.NormalPartition(n)
+			if partition.IsRoot() {
+				return partition, partitionCount
+			}
+			return partition, 0
 		}
-		return partition, 0
 	}
 
 	partitionID, estimatedTasksAllPartitions := pickWritePartitionByGap(
@@ -205,8 +217,10 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 		partitionCount = max(1, lb.nReadPartitions(string(namespaceName), taskQueue.Name(), taskQueue.TaskType()))
 	}
 
-	if n, ok := testhooks.Get(lb.testHooks, testhooks.MatchingLBForceReadPartition, namespace.ID(taskQueue.NamespaceId())); ok {
-		return tqlb.forceReadPartition(partitionCount, n)
+	if testonlyfailpoint.Enabled {
+		if n, ok := MatchingLBForceReadPartition.Execute(context.Background(), lb.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(taskQueue.NamespaceId()))); ok {
+			return tqlb.forceReadPartition(partitionCount, n)
+		}
 	}
 
 	return tqlb.pickReadPartition(partitionCount, pc.BacklogCount, pc.BacklogCap)
