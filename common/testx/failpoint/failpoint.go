@@ -143,7 +143,7 @@ func (f *Failpoint[T]) Block(opts ...Option) (waitBlocked func(context.Context) 
 }
 
 // Gate holds executions so that a test can step them through: it waits until executions are held with
-// [Gate.Wait], [Gate.WaitN] or [Gate.HeldCh], and releases them one at a time or all at once, with an error
+// [Gate.WaitHeld] or [Gate.WhenHeld], and releases them one at a time or all at once, with an error
 // or none. An execution stays held until it is released, the failpoint is disabled or reconfigured, or its
 // context ends. Block is for a test that releases every execution at once.
 func (f *Failpoint[T]) Gate(opts ...Option) *Gate {
