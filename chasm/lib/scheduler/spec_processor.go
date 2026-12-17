@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/util"
 	legacyscheduler "go.temporal.io/server/service/worker/scheduler"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -106,9 +107,16 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 			return nil, err
 		}
 
+		// Trail end by the jitter so an action whose jittered fire is still pending
+		// survives an unpause; the UpdateTime filter drops fires that passed while paused.
+		lastAction := end
+		if tweakables.EnableGeneratorJitterFix {
+			jitter := scheduler.Schedule.GetSpec().GetJitter().AsDuration()
+			lastAction = util.MaxTime(start, end.Add(-jitter))
+		}
 		return &ProcessedTimeRange{
 			NextWakeupTime: wakeup,
-			LastActionTime: end,
+			LastActionTime: lastAction,
 			BufferedStarts: nil,
 		}, nil
 	}

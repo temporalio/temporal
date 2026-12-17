@@ -198,6 +198,9 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 		checkUntil time.Time
 		// Generated but skipped by overlap policy; still distinguishes it from a silent drop.
 		overlapSkipped int64
+		// Optional second mutation, applied after the first has been processed.
+		followUp   func(*scheduler.Scheduler, chasm.MutableContext) error
+		followUpAt time.Time
 	}{
 		{
 			name:       "unchanged update",
@@ -228,6 +231,24 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 			expected:   []time.Time{time.Date(2026, 10, 26, 22, 16, 0, 0, time.UTC)},
 			checkUntil: time.Date(2026, 10, 26, 22, 16, 0, 0, time.UTC),
 		},
+		{
+			// The paused range is processed before the unpause; the pending fire
+			// must survive it, matching V1.
+			name:       "pause then unpause before fire",
+			mutate:     patch(&schedulepb.SchedulePatch{Pause: "pause"}),
+			followUp:   patch(&schedulepb.SchedulePatch{Unpause: "unpause"}),
+			followUpAt: time.Date(2026, 10, 26, 22, 6, 0, 0, time.UTC),
+			expected:   []time.Time{fire},
+			checkUntil: fire,
+		},
+		{
+			// A fire that passed while paused is dropped on unpause, matching V1.
+			name:       "pause held past fire",
+			mutate:     patch(&schedulepb.SchedulePatch{Pause: "pause"}),
+			followUp:   patch(&schedulepb.SchedulePatch{Unpause: "unpause"}),
+			followUpAt: time.Date(2026, 10, 26, 22, 10, 0, 0, time.UTC),
+			checkUntil: time.Date(2026, 10, 26, 22, 14, 0, 0, time.UTC),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -242,6 +263,14 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 			require.NoError(t, env.updateScheduler(tc.mutate))
 			_, err := env.engine.FirePureTasks(env.rootRef, mutateAt)
 			require.NoError(t, err)
+			if tc.followUp != nil {
+				ts.Update(tc.followUpAt)
+				_, err = env.engine.FirePureTasks(env.rootRef, tc.followUpAt)
+				require.NoError(t, err)
+				require.NoError(t, env.updateScheduler(tc.followUp))
+				_, err = env.engine.FirePureTasks(env.rootRef, tc.followUpAt)
+				require.NoError(t, err)
+			}
 
 			// Deliver every due timer twice to cover duplicate delivery.
 			for _, now := range []time.Time{fire, tc.checkUntil, tc.checkUntil} {
