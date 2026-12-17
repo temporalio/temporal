@@ -32,9 +32,9 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history"
+	"go.temporal.io/server/service/history/replication"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
@@ -213,7 +213,7 @@ func (r *parentChildScenarioRuntime) initialize(ctx context.Context) error {
 		r.gates[clusterIndex] = gate
 		r.removeHooks = append(r.removeHooks, cluster.InjectHook(
 			r.suite.T(),
-			testhooks.NewHook(testhooks.HistoryReplicationTaskInterceptor, gate.intercept),
+			testonlyfailpoint.NewValueHook(replication.HistoryReplicationTaskInterceptor, gate.intercept, testonlyfailpoint.GlobalMatcher),
 			testonlyfailpoint.GlobalScope,
 		))
 

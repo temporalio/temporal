@@ -35,8 +35,8 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/server/tests/testutils"
@@ -521,12 +521,12 @@ func (s *DLQSuite) TestDLQErrorRules() {
 	s.Empty(targetMetrics.Metric(metrics.TaskDLQErrorRuleMatches.Name()))
 
 	rulesPublished := make(chan struct{}, 1)
-	env.InjectHook(testhooks.NewHook(testhooks.HistoryDLQErrorRulesPublished, func() {
+	env.InjectHook(testonlyfailpoint.NewValueHook(queues.HistoryDLQErrorRulesPublished, func() {
 		select {
 		case rulesPublished <- struct{}{}:
 		default:
 		}
-	}))
+	}, testonlyfailpoint.GlobalMatcher))
 	awaitRulesPublished := func() {
 		select {
 		case <-rulesPublished:

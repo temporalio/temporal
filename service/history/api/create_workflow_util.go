@@ -22,7 +22,6 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
-	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -168,7 +167,7 @@ func NewWorkflowLeaseAndContext(
 			shardCtx.GetThrottledLogger(),
 			shardCtx.GetMetricsHandler(),
 			nil, // no pagination buffer limiter as it is a transient context
-			(*failpoint.Registry)(nil),
+			nil,
 		),
 		wcache.NoopReleaseFn,
 		ms,

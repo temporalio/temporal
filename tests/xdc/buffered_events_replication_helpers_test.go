@@ -38,9 +38,10 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protoutils"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -809,7 +810,7 @@ func (s *xdcBaseSuite) blockReplicationForWorkflow(
 	stopped := make(chan struct{})
 	s.clusters[clusterIndex].InjectHook(
 		s.T(),
-		testhooks.NewHook(testhooks.HistoryReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewValueHook(replication.HistoryReplicationTaskInterceptor, func(
 			task *replicationspb.ReplicationTask,
 			execute func() error,
 		) error {
@@ -836,8 +837,8 @@ func (s *xdcBaseSuite) blockReplicationForWorkflow(
 				blockedTask.run()
 			}
 			return blockedTask.err
-		}),
-		testhooks.GlobalScope,
+		}, testonlyfailpoint.GlobalMatcher),
+		testonlyfailpoint.GlobalScope,
 	)
 	s.T().Cleanup(func() {
 		close(stopped)

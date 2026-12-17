@@ -42,7 +42,6 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
-	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -726,7 +725,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				handler.shardContext.GetThrottledLogger(),
 				handler.shardContext.GetMetricsHandler(),
 				nil, // no pagination buffer limiter as it is a transient context
-				(*failpoint.Registry)(nil),
+				nil,
 			),
 			newMutableState,
 		)
