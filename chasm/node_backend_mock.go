@@ -49,7 +49,7 @@ type MockNodeBackend struct {
 	HandleRecordTimeSkippingTransition        func(transition *TimeSkippingTransition)
 	HandleScheduleChasmMemoryTimer            func(fireTime time.Time) error
 	HandleCancelChasmMemoryTimers             func()
-	HandleAddChasmSpeculativeTask             func(task *tasks.ChasmTask) error
+	HandleAddChasmSpeculativeTask             func(task *tasks.ChasmTask) (bool, error)
 
 	HandleChasmDLQScheduledPureTaskOnValidationEnabled func() bool
 
@@ -173,14 +173,14 @@ func (m *MockNodeBackend) CancelChasmMemoryTimers() {
 	}
 }
 
-func (m *MockNodeBackend) AddChasmSpeculativeTask(task *tasks.ChasmTask) error {
+func (m *MockNodeBackend) AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error) {
 	if m.HandleAddChasmSpeculativeTask != nil {
 		return m.HandleAddChasmSpeculativeTask(task)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.SpeculativeTasks = append(m.SpeculativeTasks, task)
-	return nil
+	return true, nil
 }
 
 func (m *MockNodeBackend) DeletePhysicalCHASMPureTasks(maxLogicalScheduledTime time.Time) {

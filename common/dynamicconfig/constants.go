@@ -2613,6 +2613,13 @@ the in memory timer processor.`,
 		`MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount is the number of workers that run the side-effect tasks
 of speculative CHASM transitions in the in memory timer processor.`,
 	)
+	MemoryTimerProcessorChasmSideEffectMaxPendingTasks = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmSideEffectMaxPendingTasks",
+		10000,
+		`MemoryTimerProcessorChasmSideEffectMaxPendingTasks is the number of side-effect tasks of speculative CHASM
+transitions that a shard's in memory timer processor holds. A speculative transition that adds a side-effect task to a
+full queue is persisted right away instead, and the task runs from its durable task. Zero or less means no limit.`,
+	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
 		"history.transferTaskBatchSize",

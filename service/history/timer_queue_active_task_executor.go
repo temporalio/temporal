@@ -1170,10 +1170,17 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSpeculativeSideEffectTask(
 		return err
 	}
 	tree := ms.ChasmTree()
+	if tree == nil {
+		release(nil)
+		return errNoChasmTree
+	}
+	// A handler that doesn't access its component never validates the task, so the task is checked here, as
+	// speculative workflow task timeouts are. A save, a reload or a lost speculative transition makes it stale.
+	current := tree.IsSpeculativeTaskCurrent(task)
 	// The handler takes the lock itself when it accesses the component.
 	release(nil)
-	if tree == nil {
-		return errNoChasmTree
+	if !current {
+		return nil
 	}
 
 	return executeChasmSideEffectTask(ctx, t.chasmEngine, tree, task)

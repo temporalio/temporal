@@ -261,6 +261,20 @@ func (mr *MockChasmTreeMockRecorder) IsDirty() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsDirty", reflect.TypeOf((*MockChasmTree)(nil).IsDirty))
 }
 
+// IsSpeculativeTaskCurrent mocks base method.
+func (m *MockChasmTree) IsSpeculativeTaskCurrent(task *tasks.ChasmTask) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSpeculativeTaskCurrent", task)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSpeculativeTaskCurrent indicates an expected call of IsSpeculativeTaskCurrent.
+func (mr *MockChasmTreeMockRecorder) IsSpeculativeTaskCurrent(task any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSpeculativeTaskCurrent", reflect.TypeOf((*MockChasmTree)(nil).IsSpeculativeTaskCurrent), task)
+}
+
 // IsStale mocks base method.
 func (m *MockChasmTree) IsStale(arg0 chasm.ComponentRef) error {
 	m.ctrl.T.Helper()

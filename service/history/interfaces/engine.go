@@ -104,6 +104,9 @@ type (
 
 		NotifyNewHistoryEvent(event *events.Notification)
 		NotifyNewTasks(tasks map[tasks.Category][]tasks.Task)
+		// AddChasmSpeculativeTask adds the side-effect task of a speculative CHASM transition to the shard's in-memory
+		// queue. It reports false when the queue refuses the task because it is full or stopped.
+		AddChasmSpeculativeTask(task *tasks.ChasmTask) bool
 		NotifyChasmExecution(executionKey chasm.ExecutionKey, componentRef []byte)
 		NotifyFastForwardUpdate(key notification.TimeSkippingNotificationKey, fastforwardNotification *notification.TimeSkippingFastForwardNotification)
 		// TODO(bergundy): This Environment should be host level once shard level workflow cache is deprecated.

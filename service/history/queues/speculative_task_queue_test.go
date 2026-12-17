@@ -46,6 +46,7 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 		newScheduler(workflowTaskTimeoutSubmitted),
 		newScheduler(chasmTimerSubmitted),
 		newScheduler(chasmSideEffectSubmitted),
+		func() int { return 0 },
 		func(tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker {
 			require.FailNow(t, "a task without a destination doesn't use the outbound circuit breaker")
 			return nil

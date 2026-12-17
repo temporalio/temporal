@@ -149,6 +149,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.workflowTaskTimeoutScheduler,
 		f.chasmTimerScheduler,
 		f.chasmSideEffectScheduler,
+		shardCtx.GetConfig().MemoryTimerProcessorChasmSideEffectMaxPendingTasks,
 		func(key tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker {
 			return f.outboundCircuitBreakerPool.Get(key)
 		},

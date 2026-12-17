@@ -1,6 +1,8 @@
 package queues
 
 import (
+	"math"
+
 	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/circuitbreaker"
@@ -42,6 +44,7 @@ func NewSpeculativeTaskQueue(
 	workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task],
 	chasmTimerScheduler ctasks.Scheduler[ctasks.Task],
 	chasmSideEffectScheduler ctasks.Scheduler[ctasks.Task],
+	chasmSideEffectMaxTasks func() int,
 	outboundCircuitBreaker func(tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker,
 	priorityAssigner PriorityAssigner,
 	executor Executor,
@@ -56,18 +59,26 @@ func NewSpeculativeTaskQueue(
 	return &SpeculativeTaskQueue{
 		workflowTaskTimeoutQueue: newMemoryScheduledQueue(
 			workflowTaskTimeoutScheduler,
+			nil,
 			timeSource,
 			logger,
 			metricsHandler,
 		),
 		chasmTimerQueue: newMemoryScheduledQueue(
 			chasmTimerScheduler,
+			nil,
 			timeSource,
 			logger,
 			metricsHandler,
 		),
 		chasmSideEffectQueue: newMemoryScheduledQueue(
 			chasmSideEffectScheduler,
+			func() int {
+				if maxTasks := chasmSideEffectMaxTasks(); maxTasks > 0 {
+					return maxTasks
+				}
+				return math.MaxInt
+			},
 			timeSource,
 			logger,
 			metricsHandler,
@@ -110,11 +121,17 @@ func (q SpeculativeTaskQueue) NotifyNewTasks(ts []tasks.Task) {
 			q.chasmTimerQueue.Add(newChasmMemoryTimerExecutable(q.newExecutable(t), t))
 		case *tasks.ChasmTask:
 			if t.Speculative != nil {
-				q.chasmSideEffectQueue.Add(q.newChasmSpeculativeSideEffectExecutable(t))
+				q.TryAddChasmSpeculativeTask(t)
 			}
 		default:
 		}
 	}
+}
+
+// TryAddChasmSpeculativeTask adds the side-effect task of a speculative CHASM transition, unless the shard already
+// holds the maximum number of them or the queue has stopped. It reports whether it added the task.
+func (q SpeculativeTaskQueue) TryAddChasmSpeculativeTask(task *tasks.ChasmTask) bool {
+	return q.chasmSideEffectQueue.TryAdd(q.newChasmSpeculativeSideEffectExecutable(task))
 }
 
 // newChasmSpeculativeSideEffectExecutable returns the executable of a speculative CHASM side-effect task. A task with

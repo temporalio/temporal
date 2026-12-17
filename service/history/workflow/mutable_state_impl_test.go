@@ -9902,8 +9902,10 @@ func (s *mutableStateSuite) TestAddChasmSpeculativeTask() {
 	}
 	var captured []tasks.Task
 	engine := historyi.NewMockEngine(s.controller)
-	engine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(byCategory map[tasks.Category][]tasks.Task) {
-		captured = append(captured, byCategory[tasks.CategoryMemoryTimer]...)
+	engine.EXPECT().AddChasmSpeculativeTask(gomock.Any()).DoAndReturn(func(task *tasks.ChasmTask) bool {
+		captured = append(captured, task)
+		// The queue refuses the second task.
+		return len(captured) == 1
 	}).Times(2)
 	engine.EXPECT().Stop().AnyTimes()
 	s.mockShard.SetEngineForTesting(engine)
@@ -9915,8 +9917,12 @@ func (s *mutableStateSuite) TestAddChasmSpeculativeTask() {
 		VisibilityTimestamp: logicalNow.Add(time.Hour),
 		Speculative:         &tasks.SpeculativeChasmTask{},
 	}
-	s.NoError(s.mutableState.AddChasmSpeculativeTask(immediate))
-	s.NoError(s.mutableState.AddChasmSpeculativeTask(scheduled))
+	added, err := s.mutableState.AddChasmSpeculativeTask(immediate)
+	s.NoError(err)
+	s.True(added)
+	added, err = s.mutableState.AddChasmSpeculativeTask(scheduled)
+	s.NoError(err)
+	s.False(added)
 
 	// Both go to the in-memory queue, never to the tasks the next transaction persists.
 	s.Equal([]tasks.Task{immediate, scheduled}, captured)

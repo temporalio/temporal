@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
@@ -58,6 +59,7 @@ func (s *memoryScheduledQueueSuite) SetupTest() {
 
 	s.scheduledQueue = newMemoryScheduledQueue(
 		s.mockScheduler,
+		nil,
 		s.mockTimeSource,
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
@@ -147,6 +149,51 @@ func (s *memoryScheduledQueueSuite) Test_1KRandomTasks() {
 
 	// To ensure all timers have fired.
 	s.Eventually(func() bool { return calls.Load() == 0 }, 10*time.Second, 100*time.Millisecond)
+}
+
+func (s *memoryScheduledQueueSuite) Test_AddAfterStopDoesNotBlock() {
+	s.scheduledQueue.Stop()
+
+	added := make(chan bool)
+	go func() {
+		task := s.newSpeculativeWorkflowTaskTimeoutTestExecutable(s.mockTimeSource.Now())
+		s.scheduledQueue.Add(task)
+		added <- s.scheduledQueue.TryAdd(task)
+	}()
+
+	select {
+	case ok := <-added:
+		s.False(ok, "a stopped queue doesn't take tasks")
+	case <-time.After(time.Second):
+		s.FailNow("adding to a stopped queue blocked")
+	}
+	s.Zero(s.scheduledQueue.taskQueue.Len())
+}
+
+func (s *memoryScheduledQueueSuite) Test_TryAddRefusesWhenFull() {
+	s.scheduledQueue.maxTasks = func() int { return 2 }
+	later := s.mockTimeSource.Now().Add(time.Hour)
+
+	s.True(s.scheduledQueue.TryAdd(s.newSpeculativeWorkflowTaskTimeoutTestExecutable(later)))
+	s.True(s.scheduledQueue.TryAdd(s.newSpeculativeWorkflowTaskTimeoutTestExecutable(later)))
+	s.False(s.scheduledQueue.TryAdd(s.newSpeculativeWorkflowTaskTimeoutTestExecutable(later)))
+
+	// Add isn't limited.
+	s.scheduledQueue.Add(s.newSpeculativeWorkflowTaskTimeoutTestExecutable(later))
+	s.Equal(3, s.scheduledQueue.taskQueue.Len())
+}
+
+func (s *memoryScheduledQueueSuite) Test_BusySchedulerRetriesTask() {
+	task := s.newSpeculativeWorkflowTaskTimeoutTestExecutable(s.mockTimeSource.Now())
+
+	submitted := atomic.Bool{}
+	gomock.InOrder(
+		s.mockScheduler.EXPECT().TrySubmit(task).Return(false),
+		s.mockScheduler.EXPECT().TrySubmit(task).Return(true).Do(func(_ ctasks.Task) { submitted.Store(true) }),
+	)
+	s.scheduledQueue.Add(task)
+
+	await.RequireTrue(s.T(), submitted.Load, await.PollFixed(50*time.Millisecond))
 }
 
 func (s *memoryScheduledQueueSuite) newSpeculativeWorkflowTaskTimeoutTestExecutable(

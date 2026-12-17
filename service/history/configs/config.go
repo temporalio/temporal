@@ -192,6 +192,7 @@ type Config struct {
 	MemoryTimerProcessorSchedulerWorkerCount                dynamicconfig.TypedSubscribable[int]
 	MemoryTimerProcessorChasmTimerSchedulerWorkerCount      dynamicconfig.TypedSubscribable[int]
 	MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount dynamicconfig.TypedSubscribable[int]
+	MemoryTimerProcessorChasmSideEffectMaxPendingTasks      dynamicconfig.IntPropertyFn
 
 	// TransferQueueProcessor settings
 	TransferTaskBatchSize                               dynamicconfig.IntPropertyFn
@@ -680,6 +681,7 @@ func NewConfig(
 		MemoryTimerProcessorSchedulerWorkerCount:                dynamicconfig.MemoryTimerProcessorSchedulerWorkerCount.Subscribe(dc),
 		MemoryTimerProcessorChasmTimerSchedulerWorkerCount:      dynamicconfig.MemoryTimerProcessorChasmTimerSchedulerWorkerCount.Subscribe(dc),
 		MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount: dynamicconfig.MemoryTimerProcessorChasmSideEffectSchedulerWorkerCount.Subscribe(dc),
+		MemoryTimerProcessorChasmSideEffectMaxPendingTasks:      dynamicconfig.MemoryTimerProcessorChasmSideEffectMaxPendingTasks.Get(dc),
 
 		TransferTaskBatchSize:                               dynamicconfig.TransferTaskBatchSize.Get(dc),
 		TransferProcessorSchedulerWorkerCount:               dynamicconfig.TransferProcessorSchedulerWorkerCount.Subscribe(dc),

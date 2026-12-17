@@ -3094,7 +3094,12 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_R
 	released := false
 	s.expectChasmSpeculativeSideEffectLoad(mockCache, chasmTree, &released)
 
-	// The task is validated when the handler accesses the component, as for a persisted task on the active cluster.
+	// The task's identity is checked under the lock. The rest is validated when the handler accesses the component,
+	// as for a persisted task on the active cluster.
+	chasmTree.EXPECT().IsSpeculativeTaskCurrent(task).DoAndReturn(func(*tasks.ChasmTask) bool {
+		s.False(released, "the identity is checked under the lock")
+		return true
+	})
 	chasmTree.EXPECT().ValidateSideEffectTask(gomock.Any(), gomock.Any()).Times(0)
 	chasmTree.EXPECT().ExecuteSideEffectTask(gomock.Any(), chasm.ExecutionKey{
 		NamespaceID: task.NamespaceID,
@@ -3107,6 +3112,23 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_R
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
 	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_StaleTaskSkipsHandler() {
+	executor, mockCache, _ := s.newChasmMemoryTimerTest()
+	task := s.newChasmSpeculativeSideEffectTask()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	released := false
+	s.expectChasmSpeculativeSideEffectLoad(mockCache, chasmTree, &released)
+
+	// The transitions that added the task were persisted or lost. A handler that never accesses its component would
+	// otherwise run anyway.
+	chasmTree.EXPECT().IsSpeculativeTaskCurrent(task).Return(false)
+	chasmTree.EXPECT().ExecuteSideEffectTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
+	s.NoError(resp.ExecutionErr)
+	s.True(released)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeSideEffectTask_NotCached() {

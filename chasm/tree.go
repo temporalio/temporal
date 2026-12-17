@@ -224,6 +224,9 @@ type (
 		// lastTaskOffset is the last VersionedTransitionOffset given to a logical task. Speculative transitions and
 		// the CloseTransaction that persists them share one versioned transition, so offsets continue from here.
 		lastTaskOffset int64
+		// speculativeTaskRefused reports that the shard's in-memory queue refused a side-effect task of a pending
+		// speculative transition. The transition is persisted right away, and the task runs from its durable task.
+		speculativeTaskRefused bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
 		// each component's ChasmComponentAttributes during CloseTransaction so
@@ -314,8 +317,9 @@ type (
 		// CancelChasmMemoryTimers cancels every scheduled in-memory timer of the execution.
 		CancelChasmMemoryTimers()
 		// AddChasmSpeculativeTask adds the physical task of a side-effect task added by a speculative
-		// transition to the shard's in-memory queue. The task is never persisted.
-		AddChasmSpeculativeTask(task *tasks.ChasmTask) error
+		// transition to the shard's in-memory queue. The task is never persisted. It reports false when the queue
+		// refuses the task because it is full or stopped.
+		AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error)
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
 		LoadHistoryEvent(ctx context.Context, token []byte) (*historypb.HistoryEvent, error)
@@ -2137,15 +2141,16 @@ func (n *Node) applySpeculativeTransition() error {
 	if err != nil {
 		return err
 	}
-	if prepared.taskListsChanged && n.speculativeTasksEnabled() {
-		if err := n.closeTransactionGeneratePhysicalTasks(physicalTasksInMemory); err != nil {
-			return err
-		}
-	}
 
+	// The deadline is set before the in-memory tasks, which skip side-effect tasks scheduled after it.
 	if !n.speculativeTransitionPending {
 		if autoPersist, ok := n.autoPersistOptions(); ok {
 			n.autoPersistDeadline = n.backend.Now().Add(autoPersist.MaxUnpersistedDuration)
+		}
+	}
+	if prepared.taskListsChanged && n.speculativeTasksEnabled() {
+		if err := n.closeTransactionGeneratePhysicalTasks(physicalTasksInMemory); err != nil {
+			return err
 		}
 	}
 	n.speculativeTransitionPending = true
@@ -2313,7 +2318,8 @@ type TransitionDecision struct {
 func (n *Node) SpeculativeTransitionDecision(_ context.Context) (TransitionDecision, error) {
 	return TransitionDecision{
 		// The execution's state is closed in memory now, which only a persisted transition may do.
-		PersistNow:    n.rootClosed || n.autoPersistDue(n.backend.Now()),
+		// A side-effect task that the in-memory queue refused runs once its durable task exists.
+		PersistNow:    n.rootClosed || n.speculativeTaskRefused || n.autoPersistDue(n.backend.Now()),
 		NotifyPollers: true,
 	}, nil
 }
@@ -3201,6 +3207,11 @@ func (n *Node) closeTransactionGeneratePhysicalSideEffectTask(
 		sideEffectTask.PhysicalTaskStatus = physicalTaskStatusCreated
 		return nil
 	}
+	// The transition is persisted by the deadline, so an in-memory task scheduled after it could only run stale.
+	// The task keeps no physical task, and the save creates its durable one.
+	if !n.autoPersistDeadline.IsZero() && sideEffectTask.ScheduledTime.AsTime().After(n.autoPersistDeadline) {
+		return nil
+	}
 
 	// The component's LastUpdateVersionedTransition isn't persisted yet, so the task's handler checks staleness
 	// against the execution's saved transition instead. The epoch and creation sequence identify the transitions and
@@ -3212,8 +3223,13 @@ func (n *Node) closeTransactionGeneratePhysicalSideEffectTask(
 		Epoch:                n.speculativeTaskEpoch(),
 		ComponentCreationSeq: n.speculativeCreationSeq,
 	}
-	if err := n.backend.AddChasmSpeculativeTask(task); err != nil {
+	added, err := n.backend.AddChasmSpeculativeTask(task)
+	if err != nil {
 		return err
+	}
+	if !added {
+		n.speculativeTaskRefused = true
+		return nil
 	}
 	sideEffectTask.PhysicalTaskStatus = physicalTaskStatusSpeculative
 	return nil
@@ -3429,6 +3445,7 @@ func (s *transactionState) clearTransactionState() {
 	s.speculativeEpoch = 0
 	s.rootLifecycleChanged = false
 	s.rootClosed = false
+	s.speculativeTaskRefused = false
 	if len(s.immediatePureTasks) != 0 {
 		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
 		s.immediatePureTasks = make(map[any][]taskWithAttributes)
@@ -4642,6 +4659,27 @@ func (n *Node) ExecutePureTask(
 		tag.WorkflowRunID(workflowKey.RunID),
 	}, notInvalidatedErr.LogTags()...)...)
 	return true, nil
+}
+
+// IsSpeculativeTaskCurrent reports whether the speculative transitions that added an in-memory side-effect task are
+// still pending, and the task's component is still the one they targeted. The executor checks it under the execution
+// lock before the handler runs, since a handler that doesn't access its component never resolves its ref. A task
+// that isn't current runs from its durable task once the transitions are persisted, or not at all if they are lost.
+func (n *Node) IsSpeculativeTaskCurrent(task *tasks.ChasmTask) bool {
+	spec := task.Speculative
+	if spec == nil || spec.Epoch != n.speculativeEpoch {
+		return false
+	}
+	path := task.Info.GetPath()
+	node, ok := n.findNode(path)
+	if !ok || node.speculativeCreationSeq != spec.ComponentCreationSeq {
+		return false
+	}
+	// The root is identified by the execution key and archetype alone; see refComponentInitialVT.
+	return isRootPath(path) || transitionhistory.Compare(
+		task.Info.GetComponentInitialVersionedTransition(),
+		node.serializedNode.Metadata.InitialVersionedTransition,
+	) == 0
 }
 
 // ValidateSideEffectTask checks whether a side effect task should still be

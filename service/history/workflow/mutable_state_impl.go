@@ -7968,10 +7968,10 @@ func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
 }
 
 // AddChasmSpeculativeTask implements chasm.NodeBackend.
-func (ms *MutableStateImpl) AddChasmSpeculativeTask(task *tasks.ChasmTask) error {
+func (ms *MutableStateImpl) AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error) {
 	taskID, err := ms.shard.GenerateTaskID()
 	if err != nil {
-		return err
+		return false, err
 	}
 	task.TaskID = taskID
 	task.Category = tasks.CategoryMemoryTimer
@@ -7982,7 +7982,7 @@ func (ms *MutableStateImpl) AddChasmSpeculativeTask(task *tasks.ChasmTask) error
 		scheduledTime = now
 	}
 	task.VisibilityTimestamp = ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(scheduledTime)
-	return ms.shard.AddChasmMemoryTask(task)
+	return ms.shard.AddChasmSpeculativeTask(task)
 }
 
 // CancelChasmMemoryTimers implements chasm.NodeBackend.

@@ -4779,6 +4779,106 @@ func (s *nodeSuite) TestApplySpeculativeTransition_SideEffectTaskGoesToMemoryQue
 	}
 }
 
+func (s *nodeSuite) TestApplySpeculativeTransition_RefusedSideEffectTaskPersistsNow() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	// The shard's in-memory queue is full.
+	s.nodeBackend.HandleAddChasmSpeculativeTask = func(*tasks.ChasmTask) (bool, error) { return false, nil }
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	logicalTask := root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()[0]
+	s.Equal(physicalTaskStatusNone, logicalTask.GetPhysicalTaskStatus())
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.True(decision.PersistNow, "the refused task runs from its durable task")
+
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
+	s.Equal(physicalTaskStatusCreated, logicalTask.GetPhysicalTaskStatus())
+	s.False(root.speculativeTaskRefused)
+}
+
+func (s *nodeSuite) TestApplySpeculativeTransition_SideEffectTaskAfterAutoPersistDeadlineStaysOutOfMemory() {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{
+			EnableTasks: true,
+			AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: time.Minute},
+		}
+	})
+	root, _ := s.cleanTestComponentTree()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.nodeBackend.HandleNow = s.timeSource.Now
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: start.Add(30 * time.Second)}, &TestSideEffectTask{Data: []byte("soon")})
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: start.Add(time.Hour)}, &TestSideEffectTask{Data: []byte("later")})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	// The transition is persisted within a minute, so only the task due before then runs from memory.
+	s.Require().Len(s.nodeBackend.SpeculativeTasks, 1)
+	s.Equal(start.Add(30*time.Second), s.nodeBackend.SpeculativeTasks[0].VisibilityTimestamp)
+	statuses := map[time.Time]int32{}
+	for _, logicalTask := range root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks() {
+		statuses[logicalTask.GetScheduledTime().AsTime()] = logicalTask.GetPhysicalTaskStatus()
+	}
+	s.Equal(map[time.Time]int32{
+		start.Add(30 * time.Second): physicalTaskStatusSpeculative,
+		start.Add(time.Hour):        physicalTaskStatusNone,
+	}, statuses)
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow, "a task left for the save isn't refused")
+
+	// The save creates the durable physical tasks of both.
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 2)
+}
+
+func (s *nodeSuite) TestIsSpeculativeTaskCurrent() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+	s.Require().Len(s.nodeBackend.SpeculativeTasks, 1)
+	task := s.nodeBackend.SpeculativeTasks[0]
+	s.True(root.IsSpeculativeTaskCurrent(task))
+
+	otherEpoch := *task
+	otherEpoch.Speculative = &tasks.SpeculativeChasmTask{Epoch: task.Speculative.Epoch + 1}
+	s.False(root.IsSpeculativeTaskCurrent(&otherEpoch))
+	otherComponent := *task
+	otherComponent.Speculative = &tasks.SpeculativeChasmTask{Epoch: task.Speculative.Epoch, ComponentCreationSeq: 1}
+	s.False(root.IsSpeculativeTaskCurrent(&otherComponent))
+	persisted := *task
+	persisted.Speculative = nil
+	s.False(root.IsSpeculativeTaskCurrent(&persisted))
+
+	// The save starts another epoch.
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.False(root.IsSpeculativeTaskCurrent(task))
+}
+
 // speculativeTaskRef returns the ref that the handler of a speculative side-effect task gets.
 func speculativeTaskRef(task *tasks.ChasmTask) ComponentRef {
 	return ComponentRef{
@@ -8619,6 +8719,10 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 		{name: "last task offset", field: "lastTaskOffset", change: func(s *transactionState) {
 			// Only set with logical tasks, which are in the mutation.
 			s.lastTaskOffset = 3
+		}, ignored: true},
+		{name: "speculative task refused", field: "speculativeTaskRefused", change: func(s *transactionState) {
+			// Only set with a pending speculative transition.
+			s.speculativeTaskRefused = true
 		}, ignored: true},
 		{name: "immediate pure tasks", field: "immediatePureTasks", change: func(s *transactionState) {
 			s.immediatePureTasks["component"] = []taskWithAttributes{{}}
