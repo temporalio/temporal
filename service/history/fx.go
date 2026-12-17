@@ -128,6 +128,9 @@ var Module = fx.Options(
 	// Sync replication failpoints are looked up per cluster (in-process multi-cluster tests run
 	// several clusters in one process). The registry is nil unless failpoints are enabled.
 	fx.Invoke(func(registry *failpoint.Registry, clusterMetadata cluster.Metadata) {
+		if registry == nil {
+			return // never clobber a registry an embedder registered directly (e.g. a CDS test node)
+		}
 		syncreplication.SetFailpointRegistry(clusterMetadata.GetCurrentClusterName(), registry)
 		nsregistry.SetFailpointRegistry(clusterMetadata.GetCurrentClusterName(), registry)
 	}),
