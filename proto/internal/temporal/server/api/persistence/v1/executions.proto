@@ -365,6 +365,10 @@ message ReplicationBarrier {
   // Durable record that the passive confirmed the transition (written opportunistically in a later
   // transaction; a confirmed fact never becomes false).
   bool confirmed = 6;
+  // Opt-in fail-fast for a replicated activity's dispatch (failDispatchAfterMs): past this time,
+  // still unconfirmed, the activity is failed with ReplicationUnavailable (never dispatched). Unset
+  // (default): the dispatch stays held until confirmation or the activity's own timeouts.
+  google.protobuf.Timestamp fail_dispatch_at = 7;
 }
 
 // Note: This is experimental and could change in the near future.

@@ -42,6 +42,9 @@ func Unreleased(
 	if planted(current, PlantedGateAlwaysRelease, key.NamespaceID) {
 		return nil // PLANTED BUG (core hold)
 	}
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		return pending // activeOnlyConfirm: a demoted cluster never releases a gate
+	}
 	var out []Pending
 	for _, p := range pending {
 		vt := p.Barrier.GetVersionedTransition()
@@ -94,6 +97,12 @@ func AwaitReleased(
 		metrics.SyncReplicationGateReleased.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("reason", string(ReleasedConfirmed)))
 		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
 			origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: string(ReleasedConfirmed)})
+	}
+	// activeOnlyConfirm: re-check right before releasing (the OKs may have arrived after a demotion).
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, purpose: held[0].Key, result: "demoted",
+			detail: "confirmed, but this cluster is no longer active: not released"})
+		return consts.ErrTaskRetry
 	}
 	return nil
 }
@@ -190,13 +199,35 @@ func FailUnconfirmedActivity(ctx context.Context, shard historyi.ShardContext, w
 	}, nil, shard, wcc)
 }
 
-// DeadlinePassedFail reports whether a held barrier is FAIL-mode and past its deadline.
-func DeadlinePassedFail(held []Pending, now time.Time) bool {
+// FailDispatchDue reports whether a held activity-dispatch barrier opted in to fail-fast
+// (failDispatchAfterMs) and is past its fail-dispatch time. By default (not opted in) an unconfirmed
+// dispatch stays held: only the activity's own ScheduleToStart/ScheduleToClose can time it out.
+func FailDispatchDue(held []Pending, now time.Time) bool {
 	for _, p := range held {
-		if p.Barrier.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL &&
-			p.Barrier.GetDeadline() != nil && !now.Before(p.Barrier.GetDeadline().AsTime()) {
+		if at := p.Barrier.GetFailDispatchAt(); at != nil && !now.Before(at.AsTime()) {
 			return true
 		}
 	}
 	return false
+}
+
+// ActiveHere reports whether this cluster's CURRENT namespace view says it is the active cluster for
+// the workflow (activeOnlyConfirm: only the active may reply CONFIRMED or release a gate).
+func ActiveHere(shard historyi.ShardContext, namespaceID, workflowID string) bool {
+	ns, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(namespaceID))
+	if err != nil {
+		return false
+	}
+	return ns.ActiveClusterName(namespace.RoutingKey{ID: workflowID}) == shard.GetClusterMetadata().GetCurrentClusterName()
+}
+
+// GuardConfirmation applies activeOnlyConfirm to a sync start's outcome: a CONFIRMED status from a
+// cluster that is no longer active becomes ReplicationUnconfirmed (the caller retries; the new
+// active resolves it). Other outcomes pass through.
+func GuardConfirmation(status enumsspb.SyncReplicationStatus, err error, active bool) (enumsspb.SyncReplicationStatus, error) {
+	if err == nil && status == enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED && !active {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+			"this cluster is no longer active for the namespace; retry with the same request id (it resolves on the new active)")
+	}
+	return status, err
 }

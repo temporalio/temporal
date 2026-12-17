@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -763,7 +764,39 @@ func (e *historyEngineImpl) SignalWithStartWorkflowExecution(
 	ctx context.Context,
 	req *historyservice.SignalWithStartWorkflowExecutionRequest,
 ) (_ *historyservice.SignalWithStartWorkflowExecutionResponse, retError error) {
-	return signalwithstartworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	opts, isSync, err := commonsyncreplication.FromHeader(req.GetSignalWithStartRequest().GetHeader())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if !isSync {
+		return signalwithstartworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	workflowID := req.GetSignalWithStartRequest().GetWorkflowId()
+	plan, err := syncreplication.PlanStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
+		workflowID, req.GetSignalWithStartRequest().GetRequestId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := signalwithstartworkflow.Invoke(commonsyncreplication.WithStartSpec(ctx, plan.Spec), req, e.shardContext,
+		e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	if err != nil || !plan.Enabled {
+		return resp, err
+	}
+	if !resp.GetStarted() {
+		// Only signaled an existing run: the signal is replicated asynchronously.
+		resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+		return resp, nil
+	}
+	status, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan, workflowID, resp.GetRunId(), false)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
 }
 
 func (e *historyEngineImpl) UpdateWorkflowExecution(

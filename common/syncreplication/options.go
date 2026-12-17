@@ -22,7 +22,8 @@ import (
 const (
 	// HeaderKey is the reserved header key that carries Options.
 	HeaderKey = "__temporal_replication"
-	// ResponseStatusHeader is the gRPC response header the frontend sets on a sync start.
+	// ResponseStatusHeader is the gRPC response header the frontend sets on a sync start. The DC
+	// redirection interceptor forwards it (interceptor.SyncReplicationStatusHeader, same value).
 	ResponseStatusHeader = "temporal-replication-status"
 	// StatusConfirmed and StatusAsyncFallback are the ResponseStatusHeader values.
 	StatusConfirmed     = "confirmed"
@@ -47,6 +48,9 @@ type Options struct {
 	Mode          string `json:"mode"`
 	OnUnavailable string `json:"onUnavailable"`
 	TimeoutMs     int64  `json:"timeoutMs,omitempty"`
+	// FailDispatchAfterMs (activities only, opt-in): fail an activity whose scheduling the passive has
+	// not confirmed this long after scheduling. Zero (default): hold the dispatch until confirmation.
+	FailDispatchAfterMs int64 `json:"failDispatchAfterMs,omitempty"`
 }
 
 // ErrInvalidOptions is returned (wrapped) for a malformed HeaderKey payload.
@@ -74,8 +78,8 @@ func FromHeader(header *commonpb.Header) (opts Options, ok bool, err error) {
 	default:
 		return Options{}, false, fmt.Errorf("%w: unknown onUnavailable %q", ErrInvalidOptions, opts.OnUnavailable)
 	}
-	if opts.TimeoutMs < 0 {
-		return Options{}, false, fmt.Errorf("%w: negative timeoutMs", ErrInvalidOptions)
+	if opts.TimeoutMs < 0 || opts.FailDispatchAfterMs < 0 {
+		return Options{}, false, fmt.Errorf("%w: negative timeoutMs/failDispatchAfterMs", ErrInvalidOptions)
 	}
 	return opts, true, nil
 }
@@ -140,4 +144,9 @@ func StatusHeaderValue(s enumsspb.SyncReplicationStatus) string {
 	default:
 		return ""
 	}
+}
+
+// FailDispatchAfter returns the opt-in fail-fast duration for an activity dispatch (zero = hold).
+func (o Options) FailDispatchAfter() time.Duration {
+	return time.Duration(o.FailDispatchAfterMs) * time.Millisecond
 }

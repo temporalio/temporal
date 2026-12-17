@@ -196,6 +196,15 @@ func syncActivityCommand(activityID string, tq *taskqueuepb.TaskQueue, onUnavail
 	return cmd
 }
 
+// syncActivityCommandFailAfter opts in to fail-fast dispatch (failDispatchAfterMs).
+func syncActivityCommandFailAfter(activityID string, tq *taskqueuepb.TaskQueue, timeoutMs, failDispatchAfterMs int64) *commandpb.Command {
+	cmd := scheduleActivityCommand(activityID, tq, 5*time.Minute)
+	cmd.GetScheduleActivityTaskCommandAttributes().Header = &commonpb.Header{Fields: map[string]*commonpb.Payload{
+		commonsr.HeaderKey: commonsr.NewHeaderPayload(commonsr.Options{Mode: "sync", OnUnavailable: "fail", TimeoutMs: timeoutMs, FailDispatchAfterMs: failDispatchAfterMs}),
+	}}
+	return cmd
+}
+
 func (s *SyncReplicationTestSuite) newTQ() *taskqueuepb.TaskQueue {
 	return &taskqueuepb.TaskQueue{Name: "sync-repl-" + uuid.NewString(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 }
@@ -371,8 +380,9 @@ func (s *SyncReplicationTestSuite) TestActivityDispatchAndCompletionHeld() {
 	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute), "reacting workflow task released after confirmation")
 }
 
-// FAIL-mode replicated activity past its deadline: failed with a non-retryable ApplicationFailure
-// of type ReplicationUnavailable recorded in history, never dispatched.
+// Opt-in fail-fast (failDispatchAfterMs): a replicated activity whose scheduling is still unconfirmed
+// that long after scheduling is failed with a non-retryable ApplicationFailure of type
+// ReplicationUnavailable recorded in history, never dispatched.
 func (s *SyncReplicationTestSuite) TestActivityFailModeDeadline() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
 	defer cancel()
@@ -386,7 +396,7 @@ func (s *SyncReplicationTestSuite) TestActivityFailModeDeadline() {
 	s.blockReplicationForWorkflow(1, wfID)
 	defer s.passiveDown(1, ns.ID, false)()
 	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: first, Commands: []*commandpb.Command{
-		syncActivityCommand("act-fail", tq, "fail", 500),
+		syncActivityCommandFailAfter("act-fail", tq, 500, 1000),
 	}})
 	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 3*time.Second))
 	await.Require(ctx, s.T(), func(t *await.T) {
@@ -644,4 +654,95 @@ func (s *SyncReplicationTestSuite) TestChildStartAndCompletionHeld() {
 		}
 	}
 	s.True(sawCompleted, "the released task carries the child's result")
+}
+
+func (s *SyncReplicationTestSuite) syncSignalWithStart(ctx context.Context, clusterIdx int, ns, workflowID, requestID string, tq *taskqueuepb.TaskQueue, onUnavailable string, timeoutMs int64) syncStartResult {
+	var md metadata.MD
+	resp, err := s.clusters[clusterIdx].FrontendClient().SignalWithStartWorkflowExecution(ctx, &workflowservice.SignalWithStartWorkflowExecutionRequest{
+		Namespace:           ns,
+		WorkflowId:          workflowID,
+		WorkflowType:        &commonpb.WorkflowType{Name: "sync-replication-xdc"},
+		TaskQueue:           tq,
+		RequestId:           requestID,
+		WorkflowRunTimeout:  durationpb.New(5 * time.Minute),
+		WorkflowTaskTimeout: durationpb.New(time.Minute),
+		SignalName:          "sws",
+		Identity:            "sync-replication-test",
+		Header:              syncHeader(onUnavailable, timeoutMs),
+	}, grpc.Header(&md))
+	r := syncStartResult{err: err}
+	if err == nil {
+		r.runID = resp.GetRunId()
+		if v := md.Get(commonsr.ResponseStatusHeader); len(v) > 0 {
+			r.status = v[0]
+		}
+	}
+	return r
+}
+
+// SignalWithStart that creates a run is a sync start; one that signals an existing run reports
+// async_fallback (signals are not synchronously replicated); degraded + FAIL is rejected.
+func (s *SyncReplicationTestSuite) TestSignalWithStartSync() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-sws-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+
+	created := s.syncSignalWithStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(created.err)
+	s.Equal(commonsr.StatusConfirmed, created.status, "a SignalWithStart that creates the run is a sync start")
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, created.runID)
+	s.True(exists, "only the barrier pull can have delivered it (stream blocked)")
+
+	signaled := s.syncSignalWithStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(signaled.err)
+	s.Equal(created.runID, signaled.runID)
+	s.Equal(commonsr.StatusAsyncFallback, signaled.status, "signal to an existing run is not synchronously replicated")
+
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationPassiveHealthy, false)()
+	rejected := s.syncSignalWithStart(ctx, 0, ns.Name, "sync-sws-rejected-"+uuid.NewString(), uuid.NewString(), tq, "fail", 2000)
+	s.True(commonsr.IsUnavailableError(rejected.err), "%v", rejected.err)
+}
+
+// Default (no failDispatchAfterMs): an unconfirmed replicated activity is HELD — past the old 30s
+// deadline it is neither dispatched nor failed; once the passive is back it is dispatched exactly
+// once and the workflow completes.
+func (s *SyncReplicationTestSuite) TestActivityDefaultHoldsPastDeadline() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-activity-hold-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: first, Commands: []*commandpb.Command{
+		syncActivityCommand("act-hold", tq, "fail", 30_000),
+	}})
+	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 35*time.Second), "held past the old 30s deadline: not dispatched")
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}) {
+		s.NotEqual(enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, e.GetEventType(), "default hold never fails the activity")
+		s.NotEqual(enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, e.GetEventType())
+	}
+	up()
+	at := s.pollATEventually(ctx, 0, ns.Name, tq, 3*time.Minute)
+	s.completeActivityTask(ctx, at)
+	done := s.pollWFTEventually(ctx, 0, ns.Name, tq, 2*time.Minute)
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: done, Commands: []*commandpb.Command{completeWorkflowCommand()}})
+	await.Require(ctx, s.T(), func(t *await.T) {
+		_, _, status := s.runOnCluster(ctx, 0, ns.ID, wfID, r.runID)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, status)
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	started := 0
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}) {
+		if e.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED {
+			started++
+		}
+	}
+	s.Equal(1, started, "dispatched exactly once")
 }

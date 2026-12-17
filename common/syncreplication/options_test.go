@@ -28,11 +28,19 @@ func TestFromHeader(t *testing.T) {
 	require.Equal(t, enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC, opts.OnUnavailableEnum())
 	require.Equal(t, 1500*time.Millisecond, opts.Timeout(time.Second))
 
+	opts, ok, err = FromHeader(header(NewHeaderPayload(Options{OnUnavailable: "fail", FailDispatchAfterMs: 2500})))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 2500*time.Millisecond, opts.FailDispatchAfter())
+	_, _, err = FromHeader(header(&commonpb.Payload{Data: []byte(`{"mode":"sync","failDispatchAfterMs":-1}`)}))
+	require.ErrorIs(t, err, ErrInvalidOptions)
+
 	opts, ok, err = FromHeader(header(NewHeaderPayload(Options{Mode: "sync"})))
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, opts.OnUnavailableEnum(), "FAIL is the default")
 	require.Equal(t, time.Second, opts.Timeout(time.Second), "default timeout")
+	require.Zero(t, opts.FailDispatchAfter(), "default: hold")
 
 	_, ok, err = FromHeader(header(NewHeaderPayload(Options{Mode: "async"})))
 	require.NoError(t, err)

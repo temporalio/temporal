@@ -416,6 +416,11 @@ func (r *registry) watchLoop(ctx context.Context, watchCh <-chan *persistence.Na
 			var err error
 			if ok {
 				if event.Err == nil {
+					// The refresh-pause failpoint holds watch-delivered updates too (Block/Pause only;
+					// an injected error is ignored here so that no update is ever dropped).
+					if fp := failpointRegistry(r.currentClusterName); fp != nil {
+						_ = RefreshPause.Fail(ctx, fp)
+					}
 					err = r.processWatchEvent(event)
 				} else {
 					err = event.Err

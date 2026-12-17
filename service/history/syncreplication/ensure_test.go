@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	commonsr "go.temporal.io/server/common/syncreplication"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeAdmin struct {
@@ -168,4 +170,32 @@ func TestEnsureSendsRequesterCurrentRun(t *testing.T) {
 	rq = req(ns, "z", 1) // current == requested
 	_, _ = Ensure(context.Background(), fakeClients{"B": b}, metrics.NoopMetricsHandler, log.NewNoopLogger(), rq)
 	require.Empty(t, b.last.GetRequesterCurrentRunId())
+}
+
+func TestFailDispatchDue(t *testing.T) {
+	now := time.Unix(1000, 0)
+	hold := Pending{Key: ActDispatchKey(1), Barrier: &persistencespb.ReplicationBarrier{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL}}
+	require.False(t, FailDispatchDue([]Pending{hold}, now.Add(time.Hour)), "default hold never fails")
+	optIn := Pending{Key: ActDispatchKey(2), Barrier: &persistencespb.ReplicationBarrier{
+		OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, FailDispatchAt: timestamppb.New(now.Add(time.Second))}}
+	require.False(t, FailDispatchDue([]Pending{optIn}, now))
+	require.True(t, FailDispatchDue([]Pending{hold, optIn}, now.Add(time.Second)))
+}
+
+func TestGuardConfirmationActiveOnlyConfirm(t *testing.T) {
+	st, err := GuardConfirmation(enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, st, "active: CONFIRMED passes")
+
+	st, err = GuardConfirmation(enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil, false)
+	require.True(t, commonsr.IsUnconfirmedError(err), "demoted: never CONFIRMED")
+	require.Equal(t, enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, st)
+
+	st, err = GuardConfirmation(enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, st, "only CONFIRMED is guarded")
+
+	boom := errors.New("boom")
+	_, err = GuardConfirmation(enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, boom, false)
+	require.ErrorIs(t, err, boom)
 }

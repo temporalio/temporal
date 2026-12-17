@@ -341,8 +341,9 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	// Sync replication: hold the dispatch until the passive confirms the scheduling transition.
 	// Must run without the workflow lock (the passive pulls from this cluster).
 	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
-		if syncreplication.DeadlinePassedFail(syncHeld, t.shardContext.GetTimeSource().Now()) {
-			// FAIL mode past the deadline: the activity is failed (never dispatched) and the task is done.
+		if syncreplication.FailDispatchDue(syncHeld, t.shardContext.GetTimeSource().Now()) {
+			// Opt-in fail-fast (failDispatchAfterMs) is due: the activity is failed (never dispatched).
+			// Default: keep holding (ErrTaskRetry) until confirmation or the activity's own timeouts.
 			return syncreplication.FailUnconfirmedActivity(ctx, t.shardContext,
 				api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
 		}

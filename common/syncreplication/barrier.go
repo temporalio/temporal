@@ -2,6 +2,7 @@
 package syncreplication
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -67,6 +68,8 @@ type Spec struct {
 	OnUnavailable enumsspb.SyncReplicationOnUnavailable
 	Timeout       time.Duration
 	OriginCluster string
+	// FailDispatchAfter (activity dispatch only, opt-in): see ReplicationBarrier.fail_dispatch_at.
+	FailDispatchAfter time.Duration
 }
 
 // AddBarrier records a barrier for the transition the open transaction of ms will commit.
@@ -81,6 +84,9 @@ func AddBarrier(ms MutableState, key string, spec Spec, now time.Time) *persiste
 		Deadline:            timestamppb.New(now.Add(spec.Timeout)),
 		OnUnavailable:       spec.OnUnavailable,
 		OriginCluster:       spec.OriginCluster,
+	}
+	if spec.FailDispatchAfter > 0 {
+		b.FailDispatchAt = timestamppb.New(now.Add(spec.FailDispatchAfter))
 	}
 	info.ReplicationBarriers[key] = b
 	return b
@@ -225,4 +231,21 @@ func KeyKind(k string) string {
 	default:
 		return "other"
 	}
+}
+
+type startSpecKey struct{}
+
+// WithStartSpec carries a start barrier spec into a start path that builds the new run deep inside
+// its own API (SignalWithStart). The barrier is recorded on the run the request creates.
+func WithStartSpec(ctx context.Context, spec *Spec) context.Context {
+	if spec == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, startSpecKey{}, spec)
+}
+
+// StartSpecFrom returns the start barrier spec carried by ctx, or nil.
+func StartSpecFrom(ctx context.Context) *Spec {
+	spec, _ := ctx.Value(startSpecKey{}).(*Spec)
+	return spec
 }

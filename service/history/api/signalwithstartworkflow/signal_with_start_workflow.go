@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -111,6 +113,11 @@ func startAndSignalWorkflow(
 	)
 	if err != nil {
 		return startOutcome{}, err
+	}
+	// Sync replication: the new run's first workflow task (and the caller's reply) is held until the
+	// passive confirms the start.
+	if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+		commonsyncreplication.AddBarrier(newMutableState, commonsyncreplication.KeyStart, *spec, shard.GetTimeSource().Now())
 	}
 
 	newWorkflowLease, err := api.NewWorkflowLeaseAndContext(nil, shard, newMutableState)

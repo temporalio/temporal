@@ -125,6 +125,8 @@ func FinishStart(
 ) (enumsspb.SyncReplicationStatus, error) {
 	started := time.Now()
 	status, err := finishStart(ctx, shard, wcc, nsEntry, plan, workflowID, runID, deduped)
+	// activeOnlyConfirm: re-check right before replying.
+	status, err = GuardConfirmation(status, err, ActiveHere(shard, nsEntry.ID().String(), workflowID))
 	if plan.Enabled {
 		result := statusLogValue(status, err)
 		logDecision(shard.GetLogger(), decision{event: "start.outcome",
@@ -213,6 +215,9 @@ func finishStart(
 		}
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE {
 			break // another run is current on the passive: this run can never be confirmed (G2)
+		}
+		if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+			break // demoted while waiting: fail fast (activeOnlyConfirm)
 		}
 		sleep := min(backoff, time.Until(deadline))
 		if sleep <= 0 {

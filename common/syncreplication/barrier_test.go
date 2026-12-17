@@ -148,3 +148,13 @@ func TestOnChildClosed(t *testing.T) {
 	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildCompleteKey(9), "child never started: nothing to hold")
 	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildDispatchKey(9))
 }
+
+func TestFailDispatchAt(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{}, version: 1}
+	b := AddBarrier(ms, ActDispatchKey(1), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL}, now)
+	require.Nil(t, b.GetFailDispatchAt(), "default: hold, no fail-dispatch time")
+	b = AddBarrier(ms, ActDispatchKey(2), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, FailDispatchAfter: 3 * time.Second}, now)
+	require.True(t, now.Add(3*time.Second).Equal(b.GetFailDispatchAt().AsTime()))
+}

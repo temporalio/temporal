@@ -559,6 +559,9 @@ message SignalWithStartWorkflowExecutionResponse {
   // continuation (continue-as-new, retry, cron, or reset) inherits the original run's ID. May be
   // empty when the server could not determine it.
   string first_execution_run_id = 4;
+  // Set for sync-replication SignalWithStart: CONFIRMED / ASYNC_FALLBACK for a run it started;
+  // ASYNC_FALLBACK when it only signaled an existing run (signals are not synchronously replicated).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 5;
 }
 
 message RemoveSignalMutableStateRequest {

@@ -240,6 +240,9 @@ func (s *SyncReplicationTestSuite) TestFP_AfterCommitBeforeEnsureFailover() {
 	tq := s.newTQ()
 	wfID, reqID := "fp-s1-"+uuid.NewString(), uuid.NewString()
 	s.blockReplicationForWorkflow(1, wfID)
+	// The held first workflow task is a barrier retrier of its own: keep the passive down through the
+	// window, otherwise it gets X onto B before the failover (legitimately CONFIRMED, not S1).
+	up := s.passiveDown(1, ns.ID, false)
 	fp := injectFP(s, 0, ns.ID, syncreplication.ActiveAfterCommitBeforeEnsure)
 	blocked := fp.Block()
 
@@ -249,6 +252,7 @@ func (s *SyncReplicationTestSuite) TestFP_AfterCommitBeforeEnsureFailover() {
 	s.Require().NoError(blocked(ctx))
 	x := s.currentRun(ctx, 0, ns.Name, wfID)
 	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
 	fp.Disable()
 	wg.Wait()
 	s.Require().Error(res.err, "S1: X can't be confirmed once B is active without it")
@@ -270,7 +274,9 @@ func (s *SyncReplicationTestSuite) TestFP_AfterOKBeforeCacheAndBeforeReply() {
 	tq := s.newTQ()
 	wfID, reqID := "fp-okcache-"+uuid.NewString(), uuid.NewString()
 	injectFP(s, 0, ns.ID, syncreplication.ActiveAfterOKBeforeCache).Return(errors.New("failpoint: crash before recording OK"), failpoint.Once)
-	injectFP(s, 0, ns.ID, syncreplication.ActiveBeforeReply).Return(serviceerror.NewUnavailable("failpoint: reply lost"), failpoint.Once)
+	// DeadlineExceeded: a reply lost at the edge. (An Unavailable is retried inside the server, which
+	// dedupes and confirms — also correct, but then the client never sees the loss.)
+	injectFP(s, 0, ns.ID, syncreplication.ActiveBeforeReply).Return(serviceerror.NewDeadlineExceeded("failpoint: reply lost"), failpoint.Once)
 
 	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 5000)
 	s.Require().Error(r.err, "the reply was lost")
@@ -337,9 +343,9 @@ func (s *SyncReplicationTestSuite) TestFP_WFTBetweenPreGateAndRecord() {
 	s.LessOrEqual(s.wftStarts(ctx, 0, ns.Name, wfID, x)+s.wftStarts(ctx, 1, ns.Name, wfID, x), 1)
 }
 
-// (10) Stale namespace view: B's namespace refresh is frozen while the namespace fails over to B.
-// A late barrier for X reaches B (still thinking it is passive): it pulls and applies; after the
-// refresh, X runs exactly once, on B.
+// (10) Stale namespace view: B's namespace updates are frozen while the namespace fails over to B,
+// so B still believes it is passive. A late barrier for X reaches B: it pulls and applies (allowed:
+// its own view says passive). After B notices the promotion, X runs exactly once — on B.
 func (s *SyncReplicationTestSuite) TestFP_StaleViewOnPromotedCluster() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
 	defer cancel()
@@ -351,19 +357,28 @@ func (s *SyncReplicationTestSuite) TestFP_StaleViewOnPromotedCluster() {
 	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 300)
 	s.Require().True(commonsr.IsUnconfirmedError(r.err))
 	x := s.currentRun(ctx, 0, ns.Name, wfID)
-	up()
 
-	refresh := failpointtest.Inject(s.T(), testcore.FailpointRegistry(s.clusters[1]), nsregistry.RefreshPause, failpointtest.MayNotFire())
-	refresh.Block()
+	refresh := failpointtest.Inject(s.T(), testcore.FailpointRegistry(s.clusters[1]), nsregistry.RefreshPause)
+	refreshBlocked := refresh.Block()
 	_, err := s.clusters[0].FrontendClient().UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
 		Namespace: ns.Name, ReplicationConfig: replicationConfigActive(s.clusters[1].ClusterName()),
 	})
 	s.Require().NoError(err)
+	s.Require().NoError(refreshBlocked(ctx), "B's namespace view is now frozen (stale: still passive)")
+	up()
+
+	resp, err := s.clusters[1].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
+		NamespaceId: ns.ID, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: x}, ArchetypeId: chasm.WorkflowArchetypeID,
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1},
+		RequesterCluster:    s.clusters[0].ClusterName(),
+	})
+	s.Require().NoError(err)
+	s.Equal(enumsspb.ENSURE_REPLICATED_RESULT_OK, resp.GetResult(), "stale (passive) view: B pulls X and confirms it")
 	refresh.Disable()
-	s.failoverToNewActiveCluster(ctx, ns.Name) // idempotent: waits until both clusters see B active
+
 	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
-	s.Equal(x, task.GetWorkflowExecution().GetRunId())
-	s.Equal(0, s.wftStarts(ctx, 0, ns.Name, wfID, x))
+	s.Equal(x, task.GetWorkflowExecution().GetRunId(), "X runs on B once B notices the promotion")
+	s.Equal(0, s.wftStarts(ctx, 0, ns.Name, wfID, x), "X never ran on the old active")
 }
 
 // ---------------------------------------------------------------- planted bugs (negative controls)
@@ -511,4 +526,35 @@ func (s *SyncReplicationTestSuite) TestPlanted_NarrowPullIsCaught() {
 
 func replicationConfigActive(cluster string) *replicationpb.NamespaceReplicationConfig {
 	return &replicationpb.NamespaceReplicationConfig{ActiveClusterName: cluster}
+}
+
+// activeOnlyConfirm: the passive's OK arrives, but the active is demoted before it replies. The
+// demoted cluster must answer ReplicationUnconfirmed, never CONFIRMED; a retry on the new active
+// resolves to the same run, CONFIRMED.
+func (s *SyncReplicationTestSuite) TestFP_DemotedWhileWaitingNeverConfirms() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "fp-demoted-"+uuid.NewString(), uuid.NewString()
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationEnsureRPCTimeout, time.Minute)()
+	fp := injectFP(s, 0, ns.ID, syncreplication.ActiveAfterOKBeforeCache)
+	blocked := fp.Block()
+
+	var res syncStartResult
+	var wg sync.WaitGroup
+	wg.Go(func() { res = s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 60_000) })
+	s.Require().NoError(blocked(ctx), "B confirmed; A is frozen before recording it")
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	fp.Disable()
+	wg.Wait()
+	s.Require().Error(res.err, "a demoted cluster never replies CONFIRMED")
+	s.True(commonsr.IsUnconfirmedError(res.err), "%v", res.err)
+
+	x := s.currentRun(ctx, 1, ns.Name, wfID)
+	retry := s.syncStart(ctx, 1, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(retry.err)
+	s.Equal(x, retry.runID, "the retry on the new active dedupes to the same run")
+	s.Equal(commonsr.StatusConfirmed, retry.status)
+	s.requireConfirmedSafe(ctx, ns.ID, wfID, x)
 }

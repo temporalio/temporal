@@ -2448,6 +2448,9 @@ func (wh *WorkflowHandler) SignalWithStartWorkflowExecution(ctx context.Context,
 		return nil, err
 	}
 
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	return &workflowservice.SignalWithStartWorkflowExecutionResponse{
 		RunId:               resp.GetRunId(),
 		FirstExecutionRunId: resp.GetFirstExecutionRunId(),

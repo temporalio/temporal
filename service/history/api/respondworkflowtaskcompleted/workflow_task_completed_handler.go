@@ -584,9 +584,10 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 
 	if syncActivity {
 		syncreplication.AddBarrier(handler.mutableState, syncreplication.ActDispatchKey(event.GetEventId()), syncreplication.Spec{
-			OnUnavailable: syncOpts.OnUnavailableEnum(),
-			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(namespaceName)),
-			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+			OnUnavailable:     syncOpts.OnUnavailableEnum(),
+			Timeout:           syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(namespaceName)),
+			OriginCluster:     handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+			FailDispatchAfter: syncOpts.FailDispatchAfter(),
 		}, handler.shard.GetTimeSource().Now())
 	}
 

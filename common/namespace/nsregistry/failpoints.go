@@ -6,9 +6,10 @@ import (
 	"go.temporal.io/testx/failpoint"
 )
 
-// RefreshPause fires at the start of every namespace registry refresh of a cluster. Block or Pause
-// it to keep one cluster's namespace view stale (e.g. a promoted cluster that has not noticed yet,
-// or an old active that still thinks it is active); an error fails that refresh.
+// RefreshPause fires at the start of every namespace registry refresh (polling) and before every
+// watch-delivered namespace update of a cluster. Block or Pause it to keep one cluster's namespace
+// view stale (e.g. a promoted cluster that has not noticed yet, or an old active that still thinks
+// it is active). An error fails a polling refresh; it is ignored for watch events.
 var RefreshPause = failpoint.NewFaultKey("syncrepl.namespace.refreshPause",
 	"Fires at the start of a namespace registry refresh; Block/Pause keeps the cluster's namespace view stale.")
 
