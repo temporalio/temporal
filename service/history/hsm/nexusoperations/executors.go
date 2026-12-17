@@ -42,8 +42,6 @@ import (
 	"go.uber.org/fx"
 )
 
-var NexusRetainTimedOutOperation = testonlyfailpoint.NewValueKey[bool]("history.nexus.retain_timed_out_operation", "Retain timed-out Nexus operation nodes.")
-
 type operationTimeoutBelowMinError struct {
 	timeoutType enumspb.TimeoutType
 }
@@ -692,6 +690,8 @@ func (e taskExecutor) executeOperationTimeout(node *hsm.Node, timeoutType enumsp
 	emitOperationTimedOut(e.MetricsHandler, e.metricTagConfig(), op, node.NamespaceName(), node.WorkflowTypeName(), timeoutType.String(), node.WorkflowTime())
 	return nil
 }
+
+var NexusRetainTimedOutOperation = testonlyfailpoint.NewValueKey[bool]("history.nexus.retain_timed_out_operation", "Retain timed-out Nexus operation nodes.")
 
 func (e taskExecutor) deleteTimedOutOperation(node *hsm.Node) error {
 	// Tests can retain timeout nodes to reproduce executions persisted by older servers.
