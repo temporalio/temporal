@@ -60,6 +60,7 @@ type ValueKey[T any] struct{ coreValueKey[T] }
 
 // NewValueKey declares a value key in the core catalog.
 func NewValueKey[T any](name, description string, opts ...KeyOption) ValueKey[T] {
+	//nolint:failpointlint // The underlying key is declared at the caller's package level.
 	return ValueKey[T]{failpoint.NewValueKey[T](name, description, opts...)}
 }
 
