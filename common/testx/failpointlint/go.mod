@@ -2,6 +2,9 @@ module go.temporal.io/testx/failpointlint
 
 go 1.27.4
 
+// Only for the tests of this module: one of them compares the analyzer's list of guarded methods with the
+// facade in the testx next to it. A consumer of this module ignores a replace of a dependency, so it needs no
+// version of testx that has the facade to be built, and this line must not be relied on to resolve testx.
 replace go.temporal.io/testx => ..
 
 require (
