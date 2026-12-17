@@ -61,6 +61,7 @@ func collectSuiteDeclarations(pass *analysis.Pass, file *ast.File) map[*types.Ty
 			} else if name := entrypointSuite(pass, decl); name != nil && entry(name).entrypoint == nil {
 				entry(name).entrypoint = decl
 			}
+		default:
 		}
 	}
 	return suites
@@ -119,6 +120,7 @@ func reportSuiteOrder(pass *analysis.Pass, decls *suiteDeclarations) {
 			pass.Reportf(method.Pos(), "declare the suite type before its Test function and methods")
 		case decls.entrypoint != nil && method.Pos() < decls.entrypoint.Pos():
 			pass.Reportf(method.Pos(), "declare the Test function of the suite before its methods")
+		default:
 		}
 	}
 }
