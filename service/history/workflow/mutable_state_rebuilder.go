@@ -136,7 +136,7 @@ func (b *MutableStateRebuilderImpl) removeClosedChasmActivity(ctx context.Contex
 		return err
 	}
 	if chasmWorkflow != nil {
-		chasmWorkflow.RemoveActivity(scheduledEventID)
+		chasmWorkflow.RemoveClosedActivity(scheduledEventID)
 	}
 	return nil
 }

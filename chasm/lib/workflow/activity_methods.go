@@ -103,13 +103,13 @@ func (w *Workflow) HasActivities() bool {
 	return len(w.Activities) != 0
 }
 
-// RemoveActivity removes a reconstructed activity after a terminal history event.
-func (w *Workflow) RemoveActivity(scheduledEventID int64) {
+// RemoveClosedActivity removes a reconstructed activity after a terminal history event.
+func (w *Workflow) RemoveClosedActivity(scheduledEventID int64) {
 	delete(w.Activities, scheduledEventID)
 }
 
-// RebaseActivityForWorkflowReset applies reset timing to a reconstructed activity.
-func (w *Workflow) RebaseActivityForWorkflowReset(ctx chasm.MutableContext, scheduledEventID int64, resetTime time.Time) {
+// RescheduleOnWorkflowReset applies reset timing to a reconstructed activity.
+func (w *Workflow) RescheduleOnWorkflowReset(ctx chasm.MutableContext, scheduledEventID int64, resetTime time.Time) {
 	w.Activities[scheduledEventID].Get(ctx).RescheduleOnWorkflowReset(ctx, resetTime)
 }
 

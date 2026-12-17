@@ -666,7 +666,7 @@ func (r *workflowResetterImpl) failInflightActivity(
 				return err
 			}
 			if chasmWorkflow != nil {
-				chasmWorkflow.RebaseActivityForWorkflowReset(chasmContext, ai.GetScheduledEventId(), now)
+				chasmWorkflow.RescheduleOnWorkflowReset(chasmContext, ai.GetScheduledEventId(), now)
 			}
 
 		case common.TransientEventID:
@@ -690,7 +690,7 @@ func (r *workflowResetterImpl) failInflightActivity(
 				return err
 			}
 			if chasmWorkflow != nil {
-				chasmWorkflow.RemoveActivity(ai.GetScheduledEventId())
+				chasmWorkflow.RemoveClosedActivity(ai.GetScheduledEventId())
 			}
 		}
 	}
