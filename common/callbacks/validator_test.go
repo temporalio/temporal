@@ -69,8 +69,6 @@ func newValidatorConfig() ValidatorConfig {
 		HeaderMaxSize:                    func(string) int { return 4096 },
 		EndpointRules:                    func(string) AddressMatchRules { return allowAllAddresses },
 		RejectNexusSystemHeaders:         func(string) bool { return false },
-		MetricsHandler:                   metrics.NoopMetricsHandler,
-		Logger:                           log.NewNoopLogger(),
 		MaxServiceNameLength:             func(string) int { return 40 },
 		MaxOperationNameLength:           func(string) int { return 40 },
 		NexusHandlerSourceContextMaxSize: func(string) int { return 1000 },
@@ -79,7 +77,7 @@ func newValidatorConfig() ValidatorConfig {
 
 func mustNewValidator(t *testing.T, cfg ValidatorConfig) Validator {
 	t.Helper()
-	v, err := NewValidator(cfg, nil)
+	v, err := NewValidator(cfg, nil, metrics.NoopMetricsHandler, log.NewNoopLogger())
 	require.NoError(t, err)
 	return v
 }
@@ -89,7 +87,7 @@ func TestValidatorConfigValidate(t *testing.T) {
 	cfg.URLMaxLength = nil
 	cfg.EndpointRules = nil
 
-	_, err := NewValidator(cfg, nil)
+	_, err := NewValidator(cfg, nil, metrics.NoopMetricsHandler, log.NewNoopLogger())
 	require.EqualError(t, err, "missing required fields: [URLMaxLength EndpointRules]")
 }
 
@@ -102,7 +100,7 @@ func TestValidatorConfigValidateNamesEveryField(t *testing.T) {
 		fields = append(fields, field.Name)
 	}
 
-	_, err := NewValidator(ValidatorConfig{}, nil)
+	_, err := NewValidator(ValidatorConfig{}, nil, metrics.NoopMetricsHandler, log.NewNoopLogger())
 	require.EqualError(t, err, fmt.Sprintf("missing required fields: %v", fields))
 }
 
@@ -281,14 +279,14 @@ func TestNexusCallbackHeaderPolicy(t *testing.T) {
 			defer metricsHandler.StopCapture(capture)
 			cfg := newValidatorConfig()
 			cfg.RejectNexusSystemHeaders = func(string) bool { return tc.reject }
-			cfg.MetricsHandler = metricsHandler
 			cb := newNexusCallback()
 			if tc.url != "" {
 				cb.GetNexus().Url = tc.url
 			}
 			cb.GetNexus().Header = tc.headers
-			v := mustNewValidator(t, cfg)
-			err := v.Validate(context.Background(), "ns", []*commonpb.Callback{cb}, ValidatorOptions{EnabledKinds: []Kind{KindNexus}})
+			v, err := NewValidator(cfg, nil, metricsHandler, log.NewNoopLogger())
+			require.NoError(t, err)
+			err = v.Validate(context.Background(), "ns", []*commonpb.Callback{cb}, ValidatorOptions{EnabledKinds: []Kind{KindNexus}})
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
@@ -461,7 +459,7 @@ func TestValidateInternalCallbacks(t *testing.T) {
 					}
 					cfg := newValidatorConfig()
 					cfg.RejectNexusSystemHeaders = func(string) bool { return true }
-					v, err := NewValidator(cfg, registry)
+					v, err := NewValidator(cfg, registry, metrics.NoopMetricsHandler, log.NewNoopLogger())
 					require.NoError(t, err)
 					raw := tc.raw
 					if tc.ref != nil {
@@ -512,7 +510,7 @@ func TestValidateInternalCallbacks(t *testing.T) {
 		registry := namespace.NewMockRegistry(gomock.NewController(t))
 		wantErr := serviceerror.NewNamespaceNotFound(namespaceName)
 		registry.EXPECT().GetNamespaceID(namespace.Name(namespaceName)).Return(namespace.EmptyID, wantErr)
-		v, err := NewValidator(newValidatorConfig(), registry)
+		v, err := NewValidator(newValidatorConfig(), registry, metrics.NoopMetricsHandler, log.NewNoopLogger())
 		require.NoError(t, err)
 		raw, err := (&persistencespb.ChasmComponentRef{NamespaceId: namespaceID.String(), BusinessId: "business-id"}).Marshal()
 		require.NoError(t, err)
@@ -718,8 +716,8 @@ func TestCallbackAttachmentLimitMetrics(t *testing.T) {
 			cfg.MaxServiceNameLength = func(string) int { return serviceNameLimit }
 			cfg.MaxOperationNameLength = func(string) int { return operationNameLimit }
 			cfg.NexusHandlerSourceContextMaxSize = func(string) int { return sourceContextLimit }
-			cfg.MetricsHandler = handler
-			validator := mustNewValidator(t, cfg)
+			validator, err := NewValidator(cfg, nil, handler, log.NewNoopLogger())
+			require.NoError(t, err)
 			tc.check(t, validator)
 
 			recordings := capture.SnapshotMetric(metrics.AttachLimitExceeded.Name())
@@ -753,9 +751,9 @@ func TestAttachmentLimitMetricsSharePrometheusLabels(t *testing.T) {
 	const ns = "test-namespace"
 	callbackConfig := newValidatorConfig()
 	callbackConfig.MaxCallbacksPerExecution = func(string) int { return 1 }
-	callbackConfig.MetricsHandler = handler
-	callbackValidator := mustNewValidator(t, callbackConfig)
-	err := callbackValidator.ValidateAdditions(ns, []*commonpb.Callback{newNexusCallback()}, CurrentCallbacksInfo{Count: 1})
+	callbackValidator, err := NewValidator(callbackConfig, nil, handler, log.NewNoopLogger())
+	require.NoError(t, err)
+	err = callbackValidator.ValidateAdditions(ns, []*commonpb.Callback{newNexusCallback()}, CurrentCallbacksInfo{Count: 1})
 	var failedPrecondition *serviceerror.FailedPrecondition
 	require.ErrorAs(t, err, &failedPrecondition)
 
