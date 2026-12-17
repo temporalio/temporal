@@ -22,7 +22,6 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/archival"
 	"go.temporal.io/server/service/history/configs"
@@ -32,7 +31,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/cache"
-	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 )
@@ -72,8 +71,7 @@ func (c *moduleTestCase) Run(t *testing.T) {
 
 	app := fx.New(
 		dependencies,
-		fx.Provide(failpoint.NewRegistry),
-		testhooks.Module,
+		fx.Supply(failpointtest.NewRegistry(t)),
 		QueueModule,
 		fx.Invoke(func(params QueueFactoriesLifetimeHookParams, hostMatcher *queues.DLQErrorRuleMatcher) {
 			factories = params.Factories

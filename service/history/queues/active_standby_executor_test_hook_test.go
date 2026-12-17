@@ -14,9 +14,11 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/service/history/consts"
 	historytasks "go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint/failpointtest"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/mock/gomock"
 )
 
@@ -43,13 +45,10 @@ func TestActiveStandbyExecutor_ForcedStandbyRetryExecutesActiveThenStandby(t *te
 	registry := namespace.NewMockRegistry(ctrl)
 	activeExecutor := NewMockExecutor(ctrl)
 	standbyExecutor := NewMockExecutor(ctrl)
-	testHooks := testhooks.NewTestHooks()
-	t.Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
-		testhooks.HistoryPassiveReplicationTest,
-		activeStandbyPassiveReplicationTestHook{},
-		namespace.ID("namespace_id"),
-	))
+	failpointRegistry := failpointtest.NewRegistry(t)
+	hook := testonlyfailpoint.New(HistoryPassiveReplicationTest)
+	hook.Return(activeStandbyPassiveReplicationTestHook{})
+	failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(namespace.ID("namespace_id")))
 	metricsHandler := metricstest.NewCaptureHandler()
 	capture := metricsHandler.StartCapture()
 	t.Cleanup(func() { metricsHandler.StopCapture(capture) })
@@ -60,7 +59,7 @@ func TestActiveStandbyExecutor_ForcedStandbyRetryExecutesActiveThenStandby(t *te
 		standbyExecutor,
 		log.NewNoopLogger(),
 		metricsHandler,
-		testHooks,
+		failpointRegistry,
 	)
 
 	task := historytasks.NewFakeTask(
@@ -97,13 +96,10 @@ func TestActiveStandbyExecutor_ActiveFailureSkipsSecondStandby(t *testing.T) {
 	registry := namespace.NewMockRegistry(ctrl)
 	activeExecutor := NewMockExecutor(ctrl)
 	standbyExecutor := NewMockExecutor(ctrl)
-	testHooks := testhooks.NewTestHooks()
-	t.Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
-		testhooks.HistoryPassiveReplicationTest,
-		activeStandbyPassiveReplicationTestHook{},
-		namespace.ID("namespace_id"),
-	))
+	failpointRegistry := failpointtest.NewRegistry(t)
+	hook := testonlyfailpoint.New(HistoryPassiveReplicationTest)
+	hook.Return(activeStandbyPassiveReplicationTestHook{})
+	failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(namespace.ID("namespace_id")))
 	executor := NewActiveStandbyExecutor(
 		currentCluster,
 		registry,
@@ -111,7 +107,7 @@ func TestActiveStandbyExecutor_ActiveFailureSkipsSecondStandby(t *testing.T) {
 		standbyExecutor,
 		log.NewNoopLogger(),
 		metrics.NoopMetricsHandler,
-		testHooks,
+		failpointRegistry,
 	)
 
 	task := historytasks.NewFakeTask(
@@ -144,13 +140,10 @@ func TestActiveStandbyExecutor_ForcedStandbySuccessIsReturned(t *testing.T) {
 	registry := namespace.NewMockRegistry(ctrl)
 	activeExecutor := NewMockExecutor(ctrl)
 	standbyExecutor := NewMockExecutor(ctrl)
-	testHooks := testhooks.NewTestHooks()
-	t.Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
-		testhooks.HistoryPassiveReplicationTest,
-		activeStandbyPassiveReplicationTestHook{},
-		namespace.ID("namespace_id"),
-	))
+	failpointRegistry := failpointtest.NewRegistry(t)
+	hook := testonlyfailpoint.New(HistoryPassiveReplicationTest)
+	hook.Return(activeStandbyPassiveReplicationTestHook{})
+	failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(namespace.ID("namespace_id")))
 	metricsHandler := metricstest.NewCaptureHandler()
 	capture := metricsHandler.StartCapture()
 	t.Cleanup(func() { metricsHandler.StopCapture(capture) })
@@ -161,7 +154,7 @@ func TestActiveStandbyExecutor_ForcedStandbySuccessIsReturned(t *testing.T) {
 		standbyExecutor,
 		log.NewNoopLogger(),
 		metricsHandler,
-		testHooks,
+		failpointRegistry,
 	)
 
 	task := historytasks.NewFakeTask(
