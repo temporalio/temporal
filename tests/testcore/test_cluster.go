@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path"
 	"testing"
 	"time"
 
@@ -21,7 +20,6 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -34,18 +32,19 @@ import (
 	persistenceclient "go.temporal.io/server/common/persistence/client"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
 	"go.temporal.io/server/common/persistence/serialization"
-	esclient "go.temporal.io/server/common/persistence/visibility/store/elasticsearch/client"
+	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/pprof"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/freeport"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/temporal/environment"
 	"go.temporal.io/server/tests/testutils"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/freeport"
 	"go.uber.org/multierr"
 )
 
@@ -67,7 +66,7 @@ type (
 		HistoryConfig             HistoryConfig
 		MatchingConfig            MatchingConfig
 		WorkerConfig              WorkerConfig
-		ESConfig                  *esclient.Config
+		ESConfig                  *esconfig.Config
 		MockAdminClient           map[string]adminservice.AdminServiceClient
 		FaultInjection            *config.FaultInjection
 		DCRedirectionPolicy       config.DCRedirectionPolicy
@@ -81,6 +80,8 @@ type (
 		TokenProvider             auth.TokenProvider
 		TLSConfigProvider         *encryption.FixedTLSConfigProvider
 		AdditionalServerOptions   []temporal.ServerOption
+		// Failpoints register failpoints before the services start.
+		Failpoints []func(*failpoint.Registry)
 	}
 
 	TestClusterFactory interface {
@@ -202,9 +203,9 @@ func newClusterWithPersistenceTestBaseFactory(
 	pConfig.NumHistoryShards = clusterConfig.HistoryConfig.NumHistoryShards
 
 	if !UseSQLVisibility() {
-		clusterConfig.ESConfig = &esclient.Config{
+		clusterConfig.ESConfig = &esconfig.Config{
 			Indices: map[string]string{
-				esclient.VisibilityAppName: RandomizeStr("temporal_visibility_v1_test"),
+				esconfig.VisibilityAppName: RandomizeStr("temporal_visibility_v1_test"),
 			},
 			URL: url.URL{
 				Host:   fmt.Sprintf("%s:%d", environment.GetESAddress(), environment.GetESPort()),
@@ -214,7 +215,7 @@ func newClusterWithPersistenceTestBaseFactory(
 			DisableGzip: true, // lowers memory and CPU usage significantly in tests
 		}
 
-		err = setupIndex(clusterConfig.ESConfig, logger)
+		err = persistencetests.SetupEsIndex(clusterConfig.ESConfig, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -266,6 +267,7 @@ func newClusterWithPersistenceTestBaseFactory(
 		testBase.VisibilityStoreFactory,
 		metrics.NoopMetricsHandler,
 		serialization.NewSerializer(),
+		nil, // This cluster setup runs before server failpoints are installed.
 	)
 	if err != nil {
 		return nil, err
@@ -334,115 +336,13 @@ func newClusterWithPersistenceTestBaseFactory(
 		EnableReplicationRecorder: clusterConfig.EnableReplicationRecorder,
 		WorkerConfig:              clusterConfig.WorkerConfig,
 		AdditionalServerOptions:   clusterConfig.AdditionalServerOptions,
+		Failpoints:                clusterConfig.Failpoints,
 	})
 	if err = host.Start(); err != nil {
 		return nil, err
 	}
 
 	return &TestCluster{testBase: testBase, host: host}, nil
-}
-
-func setupIndex(esConfig *esclient.Config, logger log.Logger) error {
-	ctx := context.Background()
-	var esClient esclient.IntegrationTestsClient
-	op := func() error {
-		var err error
-		esClient, err = esclient.NewFunctionalTestsClient(esConfig, logger)
-		if err != nil {
-			return err
-		}
-
-		return esClient.Ping(ctx)
-	}
-
-	err := backoff.ThrottleRetry(
-		op,
-		backoff.NewExponentialRetryPolicy(time.Second).WithExpirationInterval(time.Minute),
-		nil,
-	)
-	if err != nil {
-		logger.Fatal("Failed to connect to elasticsearch", tag.Error(err))
-	}
-
-	exists, err := esClient.IndexExists(ctx, esConfig.GetVisibilityIndex())
-	if err != nil {
-		return err
-	}
-	if exists {
-		logger.Info("Index already exists.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-		err = deleteIndex(esConfig, logger)
-		if err != nil {
-			return err
-		}
-	}
-
-	indexTemplateFile := path.Join(testutils.GetRepoRootDirectory(), "schema/elasticsearch/visibility/index_template_v7.json")
-	logger.Info("Creating index template.", tag.String("templatePath", indexTemplateFile))
-	template, err := os.ReadFile(indexTemplateFile)
-	if err != nil {
-		return err
-	}
-	// Template name doesn't matter.
-	// This operation is idempotent and won't return an error even if template already exists.
-	_, err = esClient.IndexPutTemplate(ctx, "temporal_visibility_v1_template", string(template))
-	if err != nil {
-		return err
-	}
-	logger.Info("Index template created.")
-
-	logger.Info("Creating index.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-	_, err = esClient.CreateIndex(
-		ctx,
-		esConfig.GetVisibilityIndex(),
-		map[string]any{
-			"settings": map[string]any{
-				"index": map[string]any{
-					"number_of_replicas": 0,
-				},
-			},
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if err := waitForYellowStatus(esClient, esConfig.GetVisibilityIndex()); err != nil {
-		return err
-	}
-	logger.Info("Index created.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-
-	logger.Info("Add custom search attributes for tests.")
-	if err := waitForYellowStatus(esClient, esConfig.GetVisibilityIndex()); err != nil {
-		return err
-	}
-	logger.Info("Index setup complete.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-
-	return nil
-}
-
-func waitForYellowStatus(esClient esclient.IntegrationTestsClient, index string) error {
-	status, err := esClient.WaitForYellowStatus(context.Background(), index)
-	if err != nil {
-		return err
-	}
-	if status == "red" {
-		return fmt.Errorf("Elasticsearch index status for %s is red", index)
-	}
-	return nil
-}
-
-func deleteIndex(esConfig *esclient.Config, logger log.Logger) error {
-	esClient, err := esclient.NewFunctionalTestsClient(esConfig, logger)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("Deleting index.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-	_, err = esClient.DeleteIndex(context.Background(), esConfig.GetVisibilityIndex())
-	if err != nil {
-		return err
-	}
-	logger.Info("Index deleted.", tag.ESIndex(esConfig.GetVisibilityIndex()))
-	return nil
 }
 
 func newPProfInitializerImpl(logger log.Logger, port int) *pprof.PProfInitializerImpl {
@@ -491,7 +391,7 @@ func (tc *TestCluster) TearDownCluster() error {
 	tc.testBase.TearDownWorkflowStore()
 	if !UseSQLVisibility() {
 		if esConfig := tc.host.serverConfig.Persistence.DataStores[tc.host.serverConfig.Persistence.VisibilityStore].Elasticsearch; esConfig != nil {
-			if err := deleteIndex(esConfig, tc.host.logger); err != nil {
+			if err := persistencetests.DeleteEsIndex(esConfig, tc.host.logger); err != nil {
 				errs = multierr.Combine(errs, err)
 			}
 		}

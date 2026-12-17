@@ -50,6 +50,8 @@ type (
 	queueState struct {
 		readerScopes                 map[int64][]Scope
 		exclusiveReaderHighWatermark tasks.Key
+		// Counts scopes, not failed lookups: one scope with several bad indexes counts once.
+		lostResolutionOnReadCount int
 	}
 
 	queueBase struct {
@@ -99,6 +101,10 @@ type (
 		MoveGroupTaskCountBase              dynamicconfig.IntPropertyFn
 		MoveGroupTaskCountMultiplier        dynamicconfig.FloatPropertyFn
 		ShrinkPredicateMaxPendingKeys       dynamicconfig.IntPropertyFn
+		RangeCompleteBatchSize              dynamicconfig.IntPropertyFn
+		RangeCompleteTimeout                dynamicconfig.DurationPropertyFn
+		RangeCompleteBelowPersistedState    dynamicconfig.BoolPropertyFn
+		CompactQueueState                   dynamicconfig.BoolPropertyFn
 	}
 )
 
@@ -116,10 +122,25 @@ func newQueueBase(
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 ) *queueBase {
+	if options.CompactQueueState == nil {
+		//nolint:forbidigo // A queue that never compacts could outgrow the shard record, so fail at construction.
+		panic("queues.Options.CompactQueueState must be set, usually from the history config's EnableQueueStateCompaction")
+	}
 	var readerScopes map[int64][]Scope
 	var exclusiveReaderHighWatermark tasks.Key
 	if persistenceState, ok := shard.GetQueueState(category); ok {
 		queueState := FromPersistenceQueueState(persistenceState)
+		if queueState.lostResolutionOnReadCount > 0 {
+			logger.DPanic(
+				"Queue state lost predicate resolution on read",
+				tag.Counter(queueState.lostResolutionOnReadCount),
+				tag.ShardID(shard.GetShardID()),
+			)
+			metrics.QueuePredicateResolutionLoss.With(metricsHandler).Record(
+				int64(queueState.lostResolutionOnReadCount),
+				metrics.ReasonTag(predicateResolutionLossUnresolvedNamespaceIndex),
+			)
+		}
 
 		readerScopes = queueState.readerScopes
 		exclusiveReaderHighWatermark = queueState.exclusiveReaderHighWatermark
@@ -133,7 +154,7 @@ func newQueueBase(
 		exclusiveReaderHighWatermark = ackLevel
 	}
 
-	monitor := newMonitor(category.Type(), shard.GetTimeSource(), &options.MonitorOptions)
+	monitor := newMonitor(category.Type(), shard.GetTimeSource(), logger, metricsHandler, &options.MonitorOptions)
 	readerRateLimiter := newShardReaderRateLimiter(
 		options.MaxPollRPS,
 		hostReaderRateLimiter,
@@ -189,6 +210,11 @@ func newQueueBase(
 		readerGroup.NewReader(readerID, slices...)
 
 		exclusiveDeletionHighWatermark = tasks.MinKey(exclusiveDeletionHighWatermark, scopes[0].Range.InclusiveMin)
+	}
+	if category.Type() == tasks.CategoryTypeScheduled && options.RangeCompleteBelowPersistedState() {
+		// When RangeCompleteBelowPersistedState is on, queue may contain leftover tasks from previous owner.
+		// Set the deletion watermark to the minimum key to delete all completed tasks.
+		exclusiveDeletionHighWatermark = tasks.MinimumKey
 	}
 
 	mitigator := newMitigator(readerGroup, monitor, logger, metricsHandler, options.MaxReaderCount, grouper)
@@ -329,7 +355,12 @@ func (p *queueBase) checkpoint() {
 		}
 	}
 	metrics.QueueReaderCountHistogram.With(p.metricsHandler).Record(int64(len(readerScopes)))
-	metrics.QueueSliceCountHistogram.With(p.metricsHandler).Record(int64(p.monitor.GetTotalSliceCount()))
+	sliceCount := int64(p.monitor.GetTotalSliceCount())
+	categoryTag := metrics.TaskCategoryTag(p.category.Name())
+	// The counter is a true accumulator; the histogram's _sum is not, since tally's Prometheus
+	// reporter replays each sample as its bucket's upper bound, not the recorded value.
+	metrics.QueueSliceCountHistogram.With(p.metricsHandler).Record(sliceCount, categoryTag)
+	metrics.QueueSliceCountTotal.With(p.metricsHandler).Record(sliceCount, categoryTag)
 	metrics.PendingTasksCounter.With(p.metricsHandler).Record(int64(p.monitor.GetTotalPendingTaskCount()))
 
 	// NOTE: Must range-complete task first.
@@ -374,7 +405,7 @@ func (p *queueBase) rangeCompleteTasks(
 		newExclusiveDeletionHighWatermark.TaskID = 0
 	}
 
-	ctx, cancel := newQueueIOContext()
+	ctx, cancel := newQueueIOContextWithTimeout(p.options.RangeCompleteTimeout() * debug.TimeoutMultiplier)
 	defer cancel()
 
 	if err := p.shard.GetExecutionManager().RangeCompleteHistoryTasks(ctx, &persistence.RangeCompleteHistoryTasksRequest{
@@ -382,6 +413,7 @@ func (p *queueBase) rangeCompleteTasks(
 		TaskCategory:        p.category,
 		InclusiveMinTaskKey: oldExclusiveDeletionHighWatermark,
 		ExclusiveMaxTaskKey: newExclusiveDeletionHighWatermark,
+		BatchSize:           p.options.RangeCompleteBatchSize(),
 	}); err != nil {
 		p.logger.Error("Error range completing queue task", tag.Error(err))
 		return err
@@ -400,10 +432,12 @@ func (p *queueBase) updateQueueState(
 		}
 	}
 
+	// Replication state is written through UpdateReplicationQueueReaderState, never here, so compaction
+	// cannot reach the replication code that reads persisted scopes by position.
 	err := p.shard.SetQueueState(p.category, tasksCompleted, ToPersistenceQueueState(&queueState{
 		readerScopes:                 readerScopes,
 		exclusiveReaderHighWatermark: p.nonReadableScope.Range.InclusiveMin,
-	}))
+	}, p.options.CompactQueueState()))
 	if err != nil {
 		metrics.AckLevelUpdateFailedCounter.With(p.metricsHandler).Record(1)
 		p.logger.Error("Error updating queue state", tag.Error(err), tag.OperationFailed)
@@ -454,7 +488,11 @@ func createCheckpointRetryPolicy() backoff.RetryPolicy {
 }
 
 func newQueueIOContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), queueIOTimeout)
+	return newQueueIOContextWithTimeout(queueIOTimeout)
+}
+
+func newQueueIOContextWithTimeout(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	ctx = headers.SetCallerInfo(ctx, headers.SystemBackgroundHighCallerInfo)
 	return ctx, cancel
 }

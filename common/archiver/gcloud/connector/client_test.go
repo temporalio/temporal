@@ -98,6 +98,104 @@ func (s *clientSuite) TestUploadWriterCloseError() {
 	s.Require().EqualError(err, "Not Found")
 }
 
+func (s *clientSuite) TestUploadIfHashChangedSkipsMatchingObject() {
+	ctx := context.Background()
+	mockStorageClient := connector.NewMockGcloudStorageClient(s.controller)
+	mockBucketHandleClient := connector.NewMockBucketHandleWrapper(s.controller)
+	mockObjectHandler := connector.NewMockObjectHandleWrapper(s.controller)
+	storageWrapper, err := connector.NewClientWithParams(mockStorageClient)
+	s.Require().NoError(err)
+	URI, err := archiver.NewURI("gs://my-bucket-cad/temporal_archival/development")
+	s.Require().NoError(err)
+	recordHash := "matching-hash"
+
+	mockStorageClient.EXPECT().Bucket("my-bucket-cad").Return(mockBucketHandleClient)
+	mockBucketHandleClient.EXPECT().Object("temporal_archival/development/myfile.visibility").Return(mockObjectHandler)
+	mockObjectHandler.EXPECT().Attrs(ctx).Return(&storage.ObjectAttrs{Metadata: map[string]string{
+		archiver.VisibilityArchivalRecordHashMetadataKey: recordHash,
+	}}, nil)
+
+	uploaded, err := storageWrapper.UploadIfHashChanged(ctx, URI, "myfile.visibility", []byte("{}"), recordHash)
+	s.Require().NoError(err)
+	s.Require().False(uploaded)
+}
+
+func (s *clientSuite) TestUploadIfHashChangedOverwritesDifferentObject() {
+	ctx := context.Background()
+	mockStorageClient := connector.NewMockGcloudStorageClient(s.controller)
+	mockBucketHandleClient := connector.NewMockBucketHandleWrapper(s.controller)
+	mockObjectHandler := connector.NewMockObjectHandleWrapper(s.controller)
+	mockWriter := connector.NewMockWriterWrapper(s.controller)
+	storageWrapper, err := connector.NewClientWithParams(mockStorageClient)
+	s.Require().NoError(err)
+	URI, err := archiver.NewURI("gs://my-bucket-cad/temporal_archival/development")
+	s.Require().NoError(err)
+	recordHash := "new-hash"
+
+	mockStorageClient.EXPECT().Bucket("my-bucket-cad").Return(mockBucketHandleClient)
+	mockBucketHandleClient.EXPECT().Object("temporal_archival/development/myfile.visibility").Return(mockObjectHandler)
+	mockObjectHandler.EXPECT().Attrs(ctx).Return(&storage.ObjectAttrs{Metadata: map[string]string{
+		archiver.VisibilityArchivalRecordHashMetadataKey: "old-hash",
+	}}, nil)
+	mockObjectHandler.EXPECT().NewWriter(ctx).Return(mockWriter)
+	mockWriter.EXPECT().SetMetadata(map[string]string{
+		archiver.VisibilityArchivalRecordHashMetadataKey: recordHash,
+	})
+	mockWriter.EXPECT().Write([]byte("{}")).Return(2, nil)
+	mockWriter.EXPECT().Close().Return(nil)
+
+	uploaded, err := storageWrapper.UploadIfHashChanged(ctx, URI, "myfile.visibility", []byte("{}"), recordHash)
+	s.Require().NoError(err)
+	s.Require().True(uploaded)
+}
+
+func (s *clientSuite) TestUploadIfHashChangedWritesMissingObject() {
+	ctx := context.Background()
+	mockStorageClient := connector.NewMockGcloudStorageClient(s.controller)
+	mockBucketHandleClient := connector.NewMockBucketHandleWrapper(s.controller)
+	mockObjectHandler := connector.NewMockObjectHandleWrapper(s.controller)
+	mockWriter := connector.NewMockWriterWrapper(s.controller)
+	storageWrapper, err := connector.NewClientWithParams(mockStorageClient)
+	s.Require().NoError(err)
+	URI, err := archiver.NewURI("gs://my-bucket-cad/temporal_archival/development")
+	s.Require().NoError(err)
+	recordHash := "new-hash"
+
+	mockStorageClient.EXPECT().Bucket("my-bucket-cad").Return(mockBucketHandleClient)
+	mockBucketHandleClient.EXPECT().Object("temporal_archival/development/myfile.visibility").Return(mockObjectHandler)
+	mockObjectHandler.EXPECT().Attrs(ctx).Return(nil, storage.ErrObjectNotExist)
+	mockObjectHandler.EXPECT().NewWriter(ctx).Return(mockWriter)
+	mockWriter.EXPECT().SetMetadata(map[string]string{
+		archiver.VisibilityArchivalRecordHashMetadataKey: recordHash,
+	})
+	mockWriter.EXPECT().Write([]byte("{}")).Return(2, nil)
+	mockWriter.EXPECT().Close().Return(nil)
+
+	uploaded, err := storageWrapper.UploadIfHashChanged(ctx, URI, "myfile.visibility", []byte("{}"), recordHash)
+	s.Require().NoError(err)
+	s.Require().True(uploaded)
+}
+
+func (s *clientSuite) TestUploadIfHashChangedFailsWhenMetadataCannotBeRead() {
+	ctx := context.Background()
+	mockStorageClient := connector.NewMockGcloudStorageClient(s.controller)
+	mockBucketHandleClient := connector.NewMockBucketHandleWrapper(s.controller)
+	mockObjectHandler := connector.NewMockObjectHandleWrapper(s.controller)
+	storageWrapper, err := connector.NewClientWithParams(mockStorageClient)
+	s.Require().NoError(err)
+	URI, err := archiver.NewURI("gs://my-bucket-cad/temporal_archival/development")
+	s.Require().NoError(err)
+	accessErr := errors.New("access denied")
+
+	mockStorageClient.EXPECT().Bucket("my-bucket-cad").Return(mockBucketHandleClient)
+	mockBucketHandleClient.EXPECT().Object("temporal_archival/development/myfile.visibility").Return(mockObjectHandler)
+	mockObjectHandler.EXPECT().Attrs(ctx).Return(nil, accessErr)
+
+	uploaded, err := storageWrapper.UploadIfHashChanged(ctx, URI, "myfile.visibility", []byte("{}"), "test-hash")
+	s.Require().ErrorIs(err, accessErr)
+	s.Require().False(uploaded)
+}
+
 func (s *clientSuite) TestExist() {
 	ctx := context.Background()
 	testCases := []struct {
@@ -278,6 +376,91 @@ func (s *clientSuite) TestQueryWithFilter() {
 
 	s.Require().NoError(err)
 	s.Equal("closeTimeout_2020-02-27T09:42:28Z_12851121011173788097_4418294404690464320_15619178330501475177.visibility", strings.Join(fileNames, ", "))
+}
+
+func TestQueryWithFiltersPagination(t *testing.T) {
+	t.Parallel()
+	type page struct {
+		names     []string
+		completed bool
+		offset    int
+	}
+	for _, tc := range []struct {
+		name     string
+		names    []string
+		pageSize int
+		pages    []page
+	}{
+		{
+			name:     "multiple pages",
+			names:    []string{"first", "second"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, false, 1}, {[]string{"second"}, true, 2}},
+		},
+		{
+			name:     "filtered records between pages",
+			names:    []string{"skip", "first", "skip", "second"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, false, 1}, {[]string{"second"}, true, 2}},
+		},
+		{
+			name:     "exactly one page",
+			names:    []string{"first"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, true, 1}},
+		},
+		{
+			name:     "partial page",
+			names:    []string{"first", "second"},
+			pageSize: 3,
+			pages:    []page{{[]string{"first", "second"}, true, 2}},
+		},
+		{
+			name:     "empty results",
+			pageSize: 1,
+			pages:    []page{{[]string{}, true, 0}},
+		},
+		{
+			name:     "unlimited page size",
+			names:    []string{"first", "second"},
+			pageSize: 0,
+			pages:    []page{{[]string{"first", "second"}, true, 2}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			controller := gomock.NewController(t)
+			storageClient := connector.NewMockGcloudStorageClient(controller)
+			bucket := connector.NewMockBucketHandleWrapper(controller)
+			client, err := connector.NewClientWithParams(storageClient)
+			require.NoError(t, err)
+			uri, err := archiver.NewURI("gs://bucket/archive")
+			require.NoError(t, err)
+			storageClient.EXPECT().Bucket("bucket").Return(bucket).Times(len(tc.pages))
+			bucket.EXPECT().Objects(t.Context(), &storage.Query{Prefix: "archive/records"}).DoAndReturn(
+				func(context.Context, *storage.Query) connector.ObjectIteratorWrapper {
+					it := connector.NewMockObjectIteratorWrapper(controller)
+					index := 0
+					it.EXPECT().Next().DoAndReturn(func() (*storage.ObjectAttrs, error) {
+						if index == len(tc.names) {
+							return nil, iterator.Done
+						}
+						name := tc.names[index]
+						index++
+						return &storage.ObjectAttrs{Name: name}, nil
+					}).AnyTimes()
+					return it
+				}).Times(len(tc.pages))
+			filters := []connector.Precondition{func(subject any) bool { return subject != "skip" }}
+			offset := 0
+			for _, expected := range tc.pages {
+				names, completed, nextOffset, err := client.QueryWithFilters(t.Context(), uri, "records", tc.pageSize, offset, filters)
+				require.NoError(t, err)
+				require.Equal(t, expected, page{names, completed, nextOffset})
+				offset = nextOffset
+			}
+		})
+	}
 }
 
 func newWorkflowIDPrecondition(workflowID string) connector.Precondition {

@@ -1460,3 +1460,41 @@ func (mr *MockHistoryTaskQueueManagerMockRecorder) ReadTasks(ctx, request any) *
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadTasks", reflect.TypeOf((*MockHistoryTaskQueueManager)(nil).ReadTasks), ctx, request)
 }
+
+// MockScopedRequest is a mock of ScopedRequest interface.
+type MockScopedRequest struct {
+	ctrl     *gomock.Controller
+	recorder *MockScopedRequestMockRecorder
+	isgomock struct{}
+}
+
+// MockScopedRequestMockRecorder is the mock recorder for MockScopedRequest.
+type MockScopedRequestMockRecorder struct {
+	mock *MockScopedRequest
+}
+
+// NewMockScopedRequest creates a new mock instance.
+func NewMockScopedRequest(ctrl *gomock.Controller) *MockScopedRequest {
+	mock := &MockScopedRequest{ctrl: ctrl}
+	mock.recorder = &MockScopedRequestMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockScopedRequest) EXPECT() *MockScopedRequestMockRecorder {
+	return m.recorder
+}
+
+// RequestScope mocks base method.
+func (m *MockScopedRequest) RequestScope() RequestScope {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RequestScope")
+	ret0, _ := ret[0].(RequestScope)
+	return ret0
+}
+
+// RequestScope indicates an expected call of RequestScope.
+func (mr *MockScopedRequestMockRecorder) RequestScope() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequestScope", reflect.TypeOf((*MockScopedRequest)(nil).RequestScope))
+}

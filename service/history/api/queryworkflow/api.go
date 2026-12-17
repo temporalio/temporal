@@ -37,7 +37,7 @@ func Invoke(
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 	rawMatchingClient matchingservice.MatchingServiceClient,
 	matchingClient matchingservice.MatchingServiceClient,
-) (_ *historyservice.QueryWorkflowResponse, retError error) {
+) (resp *historyservice.QueryWorkflowResponse, retError error) {
 	scope := shardContext.GetMetricsHandler().WithTags(metrics.OperationTag(metrics.HistoryQueryWorkflowScope))
 	namespaceID := namespace.ID(request.GetNamespaceId())
 	err := api.ValidateNamespaceUUID(namespaceID)
@@ -78,6 +78,27 @@ func Invoke(
 		// Do not clear mutable state when query failed. Clear mutable state will fail other buffered pending queries.
 		// Note: QueryWorkflow should not alter mutable state, so it is safe to ignore error and not clear ms.
 		workflowLease.GetReleaseFn()(nil)
+	}()
+	defer func() {
+		if retError != nil || resp.GetResponse() == nil {
+			return
+		}
+		// Add link to Workflow regardless of query status. A rejection on the query is not an RPC error,
+		// so it gets the same link that a processed query would get - only the reason differs.
+		reason := "Query processed"
+		if resp.GetResponse().GetQueryRejected() != nil {
+			reason = "Query rejected"
+		}
+		resp.Response.Link = &commonpb.Link{
+			Variant: &commonpb.Link_Workflow_{
+				Workflow: &commonpb.Link_Workflow{
+					Namespace:  nsEntry.Name().String(),
+					WorkflowId: workflowKey.WorkflowID,
+					RunId:      workflowKey.RunID,
+					Reason:     reason,
+				},
+			},
+		}
 	}()
 
 	// Context metadata is automatically set during mutable state transaction close for operations that mutate state.
@@ -347,6 +368,9 @@ func queryDirectlyThroughMatching(
 		false,
 	)
 
+	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query waits for a
+	// live worker, and falls back to the normal task queue only when a multi-session worker is dead.
+	sessionBound := msResp.GetSessionState() != nil
 	if msResp.GetIsStickyTaskQueueEnabled() &&
 		len(msResp.GetStickyTaskQueue().GetName()) != 0 &&
 		shard.GetConfig().EnableStickyQuery(queryRequest.GetNamespace()) {
@@ -357,11 +381,20 @@ func queryDirectlyThroughMatching(
 			TaskQueue:        msResp.GetStickyTaskQueue(),
 			VersionDirective: directive,
 			Priority:         priority,
+			SessionDirective: workflow.TaskSessionDirective(msResp.GetSessionState(), msResp.GetStickyTaskQueue()),
 		}
 
 		// using a clean new context in case customer provide a context which has
 		// a really short deadline, causing we clear the stickiness
-		stickyContext, cancel := rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		// Note: A workflow bound to a worker servicing sessions has no sticky timeout, so its query is sent with the
+		// caller's own deadline.
+		var stickyContext context.Context
+		var cancel context.CancelFunc
+		if sessionBound {
+			stickyContext, cancel = context.WithCancel(ctx)
+		} else {
+			stickyContext, cancel = rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		}
 		stickyStartTime := time.Now().UTC()
 		matchingResp, err := rawMatchingClient.QueryWorkflow(stickyContext, stickyMatchingRequest)
 		metrics.DirectQueryDispatchStickyLatency.With(metricsHandler).Record(time.Since(stickyStartTime))
@@ -374,10 +407,21 @@ func queryDirectlyThroughMatching(
 					QueryRejected: matchingResp.GetQueryRejected(),
 				}}, nil
 		}
+		// A query doesn't change a bound workflow, not even its sticky queue, so it never moves the workflow off a dead
+		// multi-session worker: the drain or the next task does. Its query is answered from the normal queue, as it is
+		// once the workflow has moved.
+		if sessionBound && (!common.IsStickyWorkerUnavailable(err) || msResp.GetSessionState().GetExclusiveWorker()) {
+			return nil, err
+		}
+		// TODO (Shivam): unbind the workflow here, as resetstickytaskqueue does for a workflow without sessions, once a
+		// persisted write on the query path is acceptable.
+		if sessionBound {
+			metrics.SessionQueryFallbackCounter.With(metricsHandler).Record(1, metrics.NamespaceTag(nsEntry.Name().String()))
+		}
 		if !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
 			return nil, err
 		}
-		if msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		if !sessionBound && msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			resetContext, cancel := rpc.ResetContextTimeout(ctx, 5*time.Second)
 			clearStickinessStartTime := time.Now().UTC()
 			_, err := resetstickytaskqueue.Invoke(resetContext, &historyservice.ResetStickyTaskQueueRequest{

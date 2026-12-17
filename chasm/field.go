@@ -17,6 +17,12 @@ type Field[T any] struct {
 	Internal fieldInternal
 }
 
+// valueType returns the reflect.Type of T. It lets reflection recover the element type of a Field
+// without instantiating it; see [ComponentSchemaOf].
+func (Field[T]) valueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
+
 // re. Data v.s. Component.
 // Components have behavior and has a lifecycle.
 // while Data doesn't and must be attached to a component.
@@ -45,6 +51,7 @@ func NewComponentField[C Component](
 	}
 	internal := newFieldInternalWithValue(fieldTypeComponent, c)
 	internal.detached = opts.detached
+	internal.ephemeral = opts.ephemeral
 	return Field[C]{
 		Internal: internal,
 	}

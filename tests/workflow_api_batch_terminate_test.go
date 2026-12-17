@@ -16,6 +16,7 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/tests/testcore"
@@ -39,6 +40,7 @@ func newWorkflowBatchEnv(t *testing.T) *testcore.TestEnv {
 		t,
 		testcore.WithWorkerService("batch operations"),
 		testcore.WithDynamicConfig(dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace, testcore.ClientSuiteLimit),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true),
 	)
 }
 
@@ -190,11 +192,13 @@ func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_Su
 
 			// Terminate all three workflows with a single batch operation.
 			jobID := uuid.NewString()
+			details := payloads.EncodeString("terminated-by-batch")
 			req := &workflowservice.StartBatchOperationRequest{
 				Namespace: env.Namespace().String(),
 				Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
 					TerminationOperation: &batchpb.BatchOperationTermination{
 						Identity: "batch-terminator",
+						Details:  details,
 					},
 				},
 				JobId:  jobID,
@@ -218,6 +222,25 @@ func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_Su
 					})
 					return err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
 				}, 5*time.Second, 100*time.Millisecond)
+			}
+
+			// The termination must be recorded with the batch's reason and the
+			// requester's identity and details, rather than the batcher worker's
+			// own process identity and no details.
+			for _, e := range executions {
+				history, err := env.FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+					Namespace: env.Namespace().String(),
+					Execution: e,
+				})
+				s.NoError(err)
+				events := history.GetHistory().GetEvents()
+				s.NotEmpty(events)
+				lastEvent := events[len(events)-1]
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, lastEvent.GetEventType())
+				attrs := lastEvent.GetWorkflowExecutionTerminatedEventAttributes()
+				s.Equal("test", attrs.GetReason())
+				s.Equal("batch-terminator", attrs.GetIdentity())
+				protorequire.ProtoEqual(t, details, attrs.GetDetails())
 			}
 		})
 	}
@@ -253,4 +276,51 @@ func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_Ta
 	_, err := env.SdkClient().WorkflowService().StartBatchOperation(ctx, req)
 	s.Error(err)
 	s.Contains(err.Error(), "target_executions[0]")
+}
+
+// TestWorkflowBatchTerminate_ExecutionListLargerThanMemoLimit verifies that an
+// explicit execution list whose encoding exceeds limit.memoSize.error can still
+// start a batch, and that DescribeBatchOperation still reports every execution.
+// The list used to be copied into the batch workflow's memo, which failed the
+// start once it outgrew the memo size limit. Describe reads the list from the
+// batch job's history, so it also runs with frontend.sendRawWorkflowHistory,
+// where history returns events as serialized blobs.
+func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_ExecutionListLargerThanMemoLimit() {
+	for _, rawHistory := range []bool{false, true} {
+		s.Run(fmt.Sprintf("SendRawWorkflowHistory=%t", rawHistory), func(s *WorkflowAPIBatchTerminateClientTestSuite) {
+			const memoSizeLimit = 2 * 1024
+			env := testcore.NewEnv(
+				s.T(),
+				testcore.WithWorkerService("batch operations"),
+				testcore.WithDynamicConfig(dynamicconfig.MemoSizeLimitError, memoSizeLimit),
+				testcore.WithDynamicConfig(dynamicconfig.SendRawWorkflowHistory, rawHistory),
+			)
+			ctx := s.Context()
+
+			// The targets need not exist: the test is about starting and describing
+			// the batch, not about what the batch does to each target.
+			executions := make([]*commonpb.WorkflowExecution, 100)
+			for i := range executions {
+				executions[i] = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+			}
+			targetExecutions := toTargetExecutions(executions)
+			encoded, err := payloads.Encode(targetExecutions)
+			s.NoError(err)
+			s.Greater(encoded.Size(), memoSizeLimit, "the execution list must not fit in the memo")
+
+			jobID := uuid.NewString()
+			_, err = env.FrontendClient().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+				Namespace: env.Namespace().String(),
+				Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+					TerminationOperation: &batchpb.BatchOperationTermination{Identity: "batch-terminator"},
+				},
+				JobId:            jobID,
+				Reason:           "test",
+				TargetExecutions: targetExecutions,
+			})
+			s.NoError(err)
+
+			assertWorkflowBatchOperationType(ctx, s.T(), env, jobID, enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, "", targetExecutions)
+		})
+	}
 }

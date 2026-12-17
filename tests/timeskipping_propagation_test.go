@@ -11,7 +11,7 @@
 //
 // Group 2 — Child workflows.
 //
-//  1. fast-forward is not propagated to children.
+//  1. fast-forward is not propagated to children unless EnableFastForwardPropagation is set.
 //  2. DisablePropagation disables propagation of the enabled flag.
 //  3. the child inherits the parent's accumulated skipped duration in all cases.
 //     Covered by:
@@ -20,6 +20,7 @@
 //     - TestTSPInChildWf_ThreeGenerations
 //     - TestTSPInChildWf_AdmissionTimestampsShifted
 //     - TestTSPInChildWf_PropagationDisabled
+//     - TestTSPInChildWf_FastForwardPropagated
 package tests
 
 import (
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -42,6 +44,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testvars"
 	historytasks "go.temporal.io/server/service/history/tasks"
@@ -625,27 +628,26 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_ThreeGenerations() {
 		"P's initiated event for C carries P's full accumulated at command time (3h = G's 1h + P's pt1 2h)")
 }
 
-// TestTSPInChildWf_AdmissionTimestampsShifted verifies the time-shift block inside
-// initTimeSkippingInfo (mutable_state_impl.go): when a child workflow boots with a
-// non-zero PropagatedSkippedDuration, the boot-time admission timestamps on the
-// child's MS are shifted forward by accum so they live in the virtual frame, while
-// the WorkflowRunTimeoutTask's VisibilityTimestamp stays in the wall frame.
+// TestTSPInChildWf_AdmissionTimestampsShifted verifies that a child workflow with a
+// non-zero PropagatedSkippedDuration is admitted directly in the parent's virtual
+// clock frame, while the WorkflowRunTimeoutTask's VisibilityTimestamp stays in the
+// wall frame.
 //
 // Scenario:
 //   - Parent TSC enabled. Parent runs StartTimer(t1, 1h) → idle → server skips 1h.
 //     Parent's AccumulatedSkippedDuration ≈ 1h.
-//   - Parent issues StartChildWorkflow with WorkflowRunTimeout=2h. The child's
-//     initiated event carries InitialSkippedDuration=1h. On the child MS,
-//     applyTimeSkippingConfig seeds AccumulatedSkippedDuration=1h, and
-//     initTimeSkippingInfo shifts admission timestamps forward by accum=1h.
+//   - Parent issues StartChildWorkflow with WorkflowRunTimeout=2h and
+//     WorkflowExecutionTimeout=4h. The child's initiated event carries
+//     InitialSkippedDuration=1h. On the child MS,
+//     applyTimeSkippingConfig seeds AccumulatedSkippedDuration=1h, and the child
+//     start request uses wallChildBoot+1h as its admission time.
 //
 // Boot-time assertions (virtual frame):
 //   - executionState.StartTime ≈ wallChildBoot + 1h
 //   - executionInfo.StartTime ≈ wallChildBoot + 1h
 //   - executionInfo.ExecutionTime ≈ wallChildBoot + 1h (no first-WT delay)
 //   - executionInfo.WorkflowRunExpirationTime ≈ wallChildBoot + 1h + 2h
-//   - executionInfo.WorkflowExecutionExpirationTime: zero when ExecutionTimeout is
-//     unset on the child; otherwise shifted by the same formula.
+//   - executionInfo.WorkflowExecutionExpirationTime ≈ wallChildBoot + 1h + 4h
 //
 // Wall-clock assertion (the load-bearing one): the child's WorkflowRunTimeoutTask
 // must fire at wallChildBoot + 2h — i.e., virtual_expiration − accum — so a
@@ -700,13 +702,14 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_AdmissionTimestampsS
 				CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
 				Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
 					StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
-						Namespace:           ns,
-						WorkflowId:          childWFID,
-						WorkflowType:        childWFType,
-						TaskQueue:           tq,
-						WorkflowRunTimeout:  durationpb.New(2 * time.Hour),
-						WorkflowTaskTimeout: durationpb.New(10 * time.Second),
-						ParentClosePolicy:   enumspb.PARENT_CLOSE_POLICY_ABANDON,
+						Namespace:                ns,
+						WorkflowId:               childWFID,
+						WorkflowType:             childWFType,
+						TaskQueue:                tq,
+						WorkflowExecutionTimeout: durationpb.New(4 * time.Hour),
+						WorkflowRunTimeout:       durationpb.New(2 * time.Hour),
+						WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
+						ParentClosePolicy:        enumspb.PARENT_CLOSE_POLICY_ABANDON,
 					},
 				},
 			}
@@ -756,6 +759,7 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_AdmissionTimestampsS
 
 	const accum = time.Hour
 	const runTimeout = 2 * time.Hour
+	const executionTimeout = 4 * time.Hour
 	const tol = time.Minute
 
 	expectedStart := wallChildBoot.Add(accum)
@@ -772,15 +776,11 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_AdmissionTimestampsS
 	s.WithinDuration(expectedRunExpiration, childMS.State.ExecutionInfo.WorkflowRunExpirationTime.AsTime(), tol,
 		"WorkflowRunExpirationTime = StartTime + RunTimeout in the virtual frame")
 
-	// WorkflowExecutionExpirationTime: the parent didn't set ExecutionTimeout, so the
-	// child's WorkflowExecutionTimeout is unset and the ExpirationTime is zero. The
-	// shift block in initTimeSkippingInfo only shifts non-nil values, so both branches
-	// are valid: zero is preserved as zero; non-zero is shifted by accum.
 	weExpiration := childMS.State.ExecutionInfo.WorkflowExecutionExpirationTime
-	if weExpiration != nil && !weExpiration.AsTime().IsZero() {
-		s.WithinDuration(expectedRunExpiration, weExpiration.AsTime(), tol,
-			"WorkflowExecutionExpirationTime, when set, lives in the virtual frame and is shifted by accum")
-	}
+	s.NotNil(weExpiration)
+	expectedExecutionExpiration := wallChildBoot.Add(accum + executionTimeout)
+	s.WithinDuration(expectedExecutionExpiration, weExpiration.AsTime(), tol,
+		"transfer request must derive WorkflowExecutionExpirationTime from the virtual child start")
 
 	recorder := env.GetTestCluster().GetHistoryTaskRecorder()
 	s.NotNil(recorder)
@@ -928,6 +928,70 @@ func (s *TimeSkippingPropagationTestSuite) getMutableStateByID(ctx context.Conte
 	})
 	s.NoError(err)
 	return s.getMutableState(env, workflowID, desc.WorkflowExecutionInfo.Execution.RunId)
+}
+
+// drivePollsUntil serves workflow tasks until done reports true or maxIterations is reached.
+func (s *TimeSkippingPropagationTestSuite) drivePollsUntil(
+	env *testcore.TestEnv,
+	tv *testvars.TestVars,
+	handler wftHandler,
+	done func() bool,
+	maxIterations int,
+) {
+	for i := range maxIterations {
+		if done() {
+			return
+		}
+		if _, err := env.TaskPoller().PollAndHandleWorkflowTask(tv, handler); err != nil {
+			s.T().Logf("iter %d: poll error (likely timeout): %v", i, err)
+		}
+	}
+	s.True(done(), "condition not reached after %d workflow task polls", maxIterations)
+}
+
+func (s *TimeSkippingPropagationTestSuite) fastForwardCompleted(ctx context.Context, env *testcore.TestEnv, workflowID string) bool {
+	desc, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
+	})
+	return err == nil && desc.GetWorkflowExtendedInfo().GetTimeSkippingInfo().GetFastForwardInfo().GetHasCompleted()
+}
+
+type fastForwardPollResult struct {
+	resp *workflowservice.PollWorkflowExecutionTimeSkippingResponse
+	err  error
+}
+
+// pollFastForwardAsync long-polls the fast-forward of the current run of workflowID in the
+// background, re-polling on POLL_TIMEOUT so the result is always terminal.
+func pollFastForwardAsync(ctx context.Context, env *testcore.TestEnv, workflowID, ffID string) <-chan fastForwardPollResult {
+	ch := make(chan fastForwardPollResult, 1)
+	go func() {
+		for {
+			resp, err := env.FrontendClient().PollWorkflowExecutionTimeSkipping(ctx, &workflowservice.PollWorkflowExecutionTimeSkippingRequest{
+				Namespace:         env.Namespace().String(),
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
+				FastForwardId:     ffID,
+			})
+			if err != nil || resp.GetFastForwardPollingResult() != enumspb.FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT {
+				ch <- fastForwardPollResult{resp: resp, err: err}
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+func awaitFastForwardPoll(t *testing.T, ch <-chan fastForwardPollResult) *workflowservice.PollWorkflowExecutionTimeSkippingResponse {
+	t.Helper()
+	select {
+	case r := <-ch:
+		require.NoError(t, r.err)
+		return r.resp
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "fast-forward poll did not return")
+		return nil
+	}
 }
 
 // wftHandler is the signature of a per-workflow-type handler used by typeDispatch.
@@ -1185,6 +1249,9 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInReset() {
 	s.Equal(1, optionsUpdatedCount,
 		"reset run should contain exactly one reapplied OPTIONS_UPDATED event")
 	s.NotNil(startedEvent)
+	s.WithinDuration(startedEvent.GetEventTime().AsTime(), resetMS.State.ExecutionState.GetStartTime().AsTime(), 10*time.Second,
+		"reset/rebuild must preserve the already-materialized history start time")
+	s.WithinDuration(startedEvent.GetEventTime().AsTime(), resetMS.State.ExecutionInfo.GetStartTime().AsTime(), 10*time.Second)
 	startedTSC := startedEvent.GetWorkflowExecutionStartedEventAttributes().GetTimeSkippingConfig()
 	s.NotNil(startedTSC, "WorkflowExecutionStarted should carry the original TimeSkippingConfig")
 	s.False(startedTSC.GetEnabled(),
@@ -1303,6 +1370,11 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN() {
 	})
 	s.NoError(err)
 	s.NotEmpty(hist2.History.Events)
+	startedEventTime := hist2.History.Events[0].GetEventTime().AsTime()
+	s.WithinDuration(startedEventTime, run2MS.State.ExecutionState.GetStartTime().AsTime(), 10*time.Second,
+		"continue-as-new constructor time is already virtual and must not be shifted again")
+	s.WithinDuration(startedEventTime, run2MS.State.ExecutionInfo.GetStartTime().AsTime(), 10*time.Second)
+	s.WithinDuration(startedEventTime, run2MS.State.ExecutionInfo.GetExecutionTime().AsTime(), 10*time.Second)
 	startedAttr := hist2.History.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	s.NotNil(startedAttr)
 	s.Equal(run1ID, startedAttr.GetContinuedExecutionRunId(),
@@ -1402,6 +1474,95 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN_SkipSessionPropagated() 
 		"started event TSC carries the propagated budget")
 	s.Equal(int32(1), startedAttr.GetTimeSkippingStatePropagation().GetInitialSkipCount(),
 		"started event carries run 1's SessionSkipCount as InitialSkipCount")
+}
+
+// TestTSPInCaN_ExecutionExpirationRemainsAbsolute verifies that time-skipping state
+// propagation does not extend the workflow execution timeout across runs. The expiration
+// timestamp is already expressed in virtual time and must remain unchanged when the next
+// run inherits the accumulated skipped duration.
+func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN_ExecutionExpirationRemainsAbsolute() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
+	tv := testvars.New(s.T())
+	ctx := s.Context()
+
+	const executionTimeout = 3 * time.Hour
+	wfType := tv.WorkflowType()
+	wfID := tv.WorkflowID()
+	tq := tv.TaskQueue()
+
+	start, err := env.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:                uuid.NewString(),
+		Namespace:                env.Namespace().String(),
+		WorkflowId:               wfID,
+		WorkflowType:             wfType,
+		TaskQueue:                tq,
+		WorkflowExecutionTimeout: durationpb.New(executionTimeout),
+		WorkflowRunTimeout:       durationpb.New(24 * time.Hour),
+		WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
+		TimeSkippingConfig:       &commonpb.TimeSkippingConfig{Enabled: true},
+	})
+	s.NoError(err)
+	run1ID := start.RunId
+
+	state := 0
+	handler := func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		fired := firedTimers(task)
+		switch {
+		case state == 0:
+			state = 1
+			return cmdsResponse(timerCmd("t1", time.Hour)), nil
+		case state == 1 && fired["t1"]:
+			state = 2
+			return cmdsResponse(continueAsNewCmd(wfType, tq)), nil
+		case state == 2:
+			state = 3
+			return cmdsResponse(), nil
+		}
+		return cmdsResponse(), nil
+	}
+
+	for i := range 3 {
+		_, pollErr := env.TaskPoller().PollAndHandleWorkflowTask(tv, handler)
+		if pollErr != nil {
+			s.T().Logf("iter %d: poll error: %v", i, pollErr)
+		}
+	}
+
+	var status enumspb.WorkflowExecutionStatus
+	s.AwaitTrue(func() bool {
+		desc, describeErr := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: wfID},
+		})
+		if describeErr != nil {
+			return false
+		}
+		status = desc.WorkflowExecutionInfo.Status
+		return status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	}, await.Timeout(15*time.Second))
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, status)
+
+	run1MS := s.getMutableState(env, wfID, run1ID)
+	originalExpiration := run1MS.State.ExecutionInfo.GetWorkflowExecutionExpirationTime().AsTime()
+	s.False(originalExpiration.IsZero())
+
+	run2MS := s.getMutableStateByID(ctx, env, wfID)
+	run2ID := run2MS.State.ExecutionState.RunId
+	s.NotEqual(run1ID, run2ID)
+	s.Equal(originalExpiration, run2MS.State.ExecutionInfo.GetWorkflowExecutionExpirationTime().AsTime(),
+		"continue-as-new must preserve the chain's absolute virtual execution-expiration deadline")
+
+	hist2, err := env.FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: run2ID},
+	})
+	s.NoError(err)
+	s.NotEmpty(hist2.History.Events)
+	terminalEvent := hist2.History.Events[len(hist2.History.Events)-1]
+	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, terminalEvent.GetEventType())
+	s.WithinDuration(originalExpiration, terminalEvent.GetEventTime().AsTime(), 10*time.Second,
+		"workflow must time out at the original absolute virtual deadline")
 }
 
 // TestTSPInRetry verifies that a retried run is a same-lineage continuation: it inherits
@@ -1529,6 +1690,10 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInRetry() {
 	s.NotEmpty(hist2.History.Events)
 	startedAttr := hist2.History.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	s.NotNil(startedAttr)
+	expectedAttempt2Start := hist2.History.Events[0].GetEventTime().AsTime()
+	s.WithinDuration(expectedAttempt2Start, attempt2MS.State.ExecutionState.GetStartTime().AsTime(), 10*time.Second,
+		"WFT-completion retry event and mutable state must be constructed in the same virtual frame")
+	s.WithinDuration(expectedAttempt2Start, attempt2MS.State.ExecutionInfo.GetStartTime().AsTime(), 10*time.Second)
 	s.Equal(attempt1ID, startedAttr.GetContinuedExecutionRunId(),
 		"attempt 2 references attempt 1 as its predecessor via ContinuedExecutionRunId")
 	s.Equal(enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY, startedAttr.GetInitiator(),
@@ -1671,6 +1836,10 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCron() {
 	s.NotEmpty(hist2.History.Events)
 	startedAttr := hist2.History.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	s.NotNil(startedAttr)
+	expectedRun2Start := hist2.History.Events[0].GetEventTime().AsTime()
+	s.WithinDuration(expectedRun2Start, run2MS.State.ExecutionState.GetStartTime().AsTime(), 90*time.Second,
+		"cron event and mutable state must be constructed in the same virtual frame")
+	s.WithinDuration(expectedRun2Start, run2MS.State.ExecutionInfo.GetStartTime().AsTime(), 90*time.Second)
 	s.Equal(run1ID, startedAttr.GetContinuedExecutionRunId(),
 		"run 2 references run 1 as its predecessor via ContinuedExecutionRunId")
 	s.Equal(enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE, startedAttr.GetInitiator(),
@@ -1788,7 +1957,7 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN_BudgetCapOverChain() {
 		"chain total: run 1 contributed 2h, run 2 only the remaining 1h — the budget caps the chain, not each run")
 
 	// Run 2's history carries exactly one transition: the cap-hit skip+disable.
-	hist2 := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: run2ID})
+	hist2 := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: run2ID})
 	var transitions []*historypb.HistoryEvent
 	for _, e := range hist2 {
 		if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED {
@@ -1929,4 +2098,115 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_PropagationDisabled(
 	s.Nil(initAttrs.GetTimeSkippingConfig(), "initiated event carries no TimeSkippingConfig when propagation is disabled")
 	s.approxDuration(time.Hour, initAttrs.GetTimeSkippingStatePropagation().GetInitialSkippedDuration().AsDuration(),
 		"initiated event InitialSkippedDuration == parent's AccumulatedSkippedDuration at command time (1h)")
+}
+
+// TestTSPInChildWf_FastForwardPropagated verifies that with EnableFastForwardPropagation the parent's
+// fast-forward target caps the child too, and that each execution's fast-forward is polled separately
+// by its own workflow ID under the same fast_forward_id.
+//
+// Scenario:
+//   - Parent starts with FastForward{3h, EnableFastForwardPropagation} and issues StartChild + StartTimer(t1, 10h).
+//     The pending child keeps the parent from skipping.
+//   - Child inherits the parent's fast-forward target (not a new 3h from its own start), skips to it at start,
+//     and disables time skipping. Its poll completes while the parent's poll is still blocked.
+//   - A signal completes the child; the parent becomes idle, skips to the same target, and its poll completes.
+func (s *TimeSkippingPropagationTestSuite) TestTSPInChildWf_FastForwardPropagated() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
+	tv := testvars.New(s.T())
+	ctx := s.Context()
+
+	parentWFType := tv.WorkflowType()
+	childWFType := &commonpb.WorkflowType{Name: parentWFType.Name + "-child"}
+	parentWFID := tv.WorkflowID()
+	childWFID := parentWFID + "-child"
+	ffID := uuid.NewString()
+
+	parentStart, err := env.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          parentWFID,
+		WorkflowType:        parentWFType,
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowRunTimeout:  durationpb.New(24 * time.Hour),
+		WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		TimeSkippingConfig: &commonpb.TimeSkippingConfig{
+			Enabled: true,
+			FastForwardConfig: &commonpb.FastForwardConfig{
+				Id:                           ffID,
+				Duration:                     durationpb.New(3 * time.Hour),
+				EnableFastForwardPropagation: true,
+			},
+		},
+	})
+	s.NoError(err)
+	parentRunID := parentStart.RunId
+	parentPoll := pollFastForwardAsync(ctx, env, parentWFID, ffID)
+
+	ns := env.Namespace().String()
+	tq := tv.TaskQueue()
+	parentStarted := false
+	parentHandler := func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		if !parentStarted {
+			parentStarted = true
+			return cmdsResponse(childCmd(ns, childWFID, childWFType, tq), timerCmd("t1", 10*time.Hour)), nil
+		}
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	}
+	childHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		for _, e := range task.History.Events {
+			if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+				return cmdsResponse(completeCmd()), nil
+			}
+		}
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	}
+	dispatch := typeDispatch(map[string]wftHandler{
+		parentWFType.Name: parentHandler,
+		childWFType.Name:  childHandler,
+	})
+
+	s.drivePollsUntil(env, tv, dispatch, func() bool { return s.fastForwardCompleted(ctx, env, childWFID) }, 10)
+
+	childPollResp := awaitFastForwardPoll(s.T(), pollFastForwardAsync(ctx, env, childWFID, ffID))
+	s.Equal(enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, childPollResp.GetFastForwardPollingResult())
+	parentBeforeChildCompletion := s.getMutableState(env, parentWFID, parentRunID).State.ExecutionInfo.GetTimeSkippingInfo()
+	s.False(parentBeforeChildCompletion.GetFastForwardInfo().GetHasReached(), "pending child must block parent fast-forward")
+
+	_, err = env.FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace:         ns,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: childWFID},
+		SignalName:        "complete",
+		Identity:          "test",
+		RequestId:         uuid.NewString(),
+	})
+	s.NoError(err)
+	s.drivePollsUntil(env, tv, dispatch, func() bool { return s.fastForwardCompleted(ctx, env, parentWFID) }, 10)
+
+	parentPollResp := awaitFastForwardPoll(s.T(), parentPoll)
+	s.Equal(enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, parentPollResp.GetFastForwardPollingResult())
+	targetTime := parentPollResp.GetFastForwardInfo().GetTargetTime().AsTime()
+	s.Equal(targetTime, childPollResp.GetFastForwardInfo().GetTargetTime().AsTime(), "child inherits the parent's target, not a new duration")
+
+	// Both executions stop at the same 3h target; the parent's 10h timer never fires.
+	parentTSI := s.getMutableState(env, parentWFID, parentRunID).State.ExecutionInfo.GetTimeSkippingInfo()
+	s.False(parentTSI.GetConfig().GetEnabled())
+	s.approxDuration(3*time.Hour, parentTSI.GetAccumulatedSkippedDuration().AsDuration())
+	childMS := s.getMutableStateByID(ctx, env, childWFID)
+	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, childMS.State.ExecutionState.State)
+	childTSI := childMS.State.ExecutionInfo.GetTimeSkippingInfo()
+	s.False(childTSI.GetConfig().GetEnabled())
+	s.approxDuration(3*time.Hour, childTSI.GetAccumulatedSkippedDuration().AsDuration())
+
+	initEvents := s.initiatedChildEvents(ctx, env, parentWFID, parentRunID)
+	s.Len(initEvents, 1)
+	initAttrs := initEvents[0].GetStartChildWorkflowExecutionInitiatedEventAttributes()
+	s.Equal(ffID, initAttrs.GetTimeSkippingConfig().GetFastForwardConfig().GetId())
+	s.Equal(targetTime, initAttrs.GetTimeSkippingStatePropagation().GetFastForwardTargetTime().AsTime())
+
+	_, _ = env.FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace:         ns,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: parentWFID, RunId: parentRunID},
+		Reason:            "test cleanup",
+	})
 }

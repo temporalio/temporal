@@ -6,10 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
-	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -135,7 +133,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelToWorker() {
 
 	// Poll Nexus control queue until we receive the notification request
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -147,7 +145,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelToWorker() {
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for Nexus task")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for Nexus task"))
 
 	// Verify we received the notification request on the control queue
 	s.NotNil(nexusPollResp.Request, "Expected to receive Nexus request on control queue")
@@ -242,7 +240,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 
 	// Poll Nexus control queue - should receive cancel command for the in-flight activity
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -254,7 +252,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after termination")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command on control queue after termination"))
 
 	// Verify the cancel command
 	startOp := nexusPollResp.Request.GetStartOperation()
@@ -365,7 +363,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowReset() {
 
 	// Poll Nexus control queue - should receive cancel command for the in-flight activity
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -377,7 +375,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowReset() {
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after reset")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command on control queue after reset"))
 
 	// Verify the cancel command
 	startOp := nexusPollResp.Request.GetStartOperation()
@@ -456,7 +454,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTimeout() {
 	// Wait for the workflow to time out (3s timeout set above)
 	// Poll Nexus control queue - should receive cancel command after timeout
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -468,7 +466,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTimeout() {
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after workflow timeout")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command on control queue after workflow timeout"))
 
 	// Verify the cancel command
 	startOp := nexusPollResp.Request.GetStartOperation()
@@ -576,7 +574,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
 
 	// Poll Nexus control queue - should receive cancel command for the in-flight activity
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -588,7 +586,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after continue-as-new")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command on control queue after continue-as-new"))
 
 	// Verify the cancel command
 	startOp := nexusPollResp.Request.GetStartOperation()
@@ -611,8 +609,8 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
 // for eagerly dispatched activities. Eager activities are started inline during
 // RespondWorkflowTaskCompleted (bypassing matching/RecordActivityTaskStarted), so the
 // server must set StartedClock in the eager path for worker commands to be dispatched.
-func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
-	env := testcore.NewEnv(t,
+func (s *WorkerCommandsTaskSuite) TestDispatchCancelToWorkerWithEagerActivity() {
+	env := testcore.NewEnv(s.T(),
 		testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 	)
@@ -635,7 +633,7 @@ func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
 		WorkflowExecutionTimeout: durationpb.New(60 * time.Second),
 		WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Poll and complete first workflow task - schedule an eager activity.
 	// WorkerControlTaskQueue is set on the WFT completion request (not the activity poll)
@@ -662,11 +660,11 @@ func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
 			}, nil
 		},
 	)
-	require.NoError(t, err)
-	env.NotEmpty(wftResp.GetActivityTasks(), "Expected eager activity task in WFT completion response")
+	s.NoError(err)
+	s.NotEmpty(wftResp.GetActivityTasks(), "Expected eager activity task in WFT completion response")
 	eagerActivityTaskToken := wftResp.GetActivityTasks()[0].TaskToken
-	env.NotEmpty(eagerActivityTaskToken, "Expected task token from eager activity")
-	t.Log("Activity eagerly dispatched")
+	s.NotEmpty(eagerActivityTaskToken, "Expected task token from eager activity")
+	s.T().Log("Activity eagerly dispatched")
 
 	// Request workflow cancellation
 	_, err = env.FrontendClient().RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
@@ -676,7 +674,7 @@ func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
 			RunId:      startResp.RunId,
 		},
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Poll and complete the workflow task with RequestCancelActivityTask command.
 	_, err = poller.PollAndHandleWorkflowTask(tv,
@@ -701,13 +699,13 @@ func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
 				},
 			}, nil
 		})
-	require.NoError(t, err)
-	t.Log("Workflow task completed with RequestCancelActivityTask command")
+	s.NoError(err)
+	s.T().Log("Workflow task completed with RequestCancelActivityTask command")
 
 	// Poll Nexus control queue - cancel command should be dispatched because
 	// StartedClock is set for the eager activity.
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	await.RequireTruef(t, func() bool {
+	s.AwaitTrue(func() bool {
 		pollCtx, pollCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -720,62 +718,101 @@ func TestDispatchCancelToWorkerWithEagerActivity(t *testing.T) {
 			return true
 		}
 		return false
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command on control queue"))
 
 	// Verify the cancel command
 	startOp := nexusPollResp.Request.GetStartOperation()
-	env.NotNil(startOp)
-	env.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
-	env.Equal("ExecuteCommands", startOp.Operation)
+	s.NotNil(startOp)
+	s.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
+	s.Equal("ExecuteCommands", startOp.Operation)
 
 	var executeReq workerservicepb.ExecuteCommandsRequest
 	err = payload.Decode(startOp.Payload, &executeReq)
-	require.NoError(t, err)
-	env.Len(executeReq.Commands, 1)
+	s.NoError(err)
+	s.Len(executeReq.Commands, 1)
 	cancelCmd := executeReq.Commands[0].GetCancelActivity()
-	env.NotNil(cancelCmd, "Expected CancelActivity command")
-	env.Equal(eagerActivityTaskToken, cancelCmd.TaskToken,
+	s.NotNil(cancelCmd, "Expected CancelActivity command")
+	s.Equal(eagerActivityTaskToken, cancelCmd.TaskToken,
 		"Cancel command task token must match the eager activity's task token")
-	t.Log("SUCCESS: Received cancel command on control queue for eagerly dispatched activity")
+	s.T().Log("SUCCESS: Received cancel command on control queue for eagerly dispatched activity")
 }
 
 // TestPollWorkerCommandsWithDeploymentOptions verifies that cancel commands are delivered
-// when the worker commands poller has DeploymentOptions set in versioned mode.
-// EnableDeploymentVersions is disabled to skip deployment workflow registration in the
-// physical queue layer, which is orthogonal to the versioning skip in the partition manager.
+// when the worker commands poller has DeploymentOptions set in versioned mode, and that
+// the worker commands TQ is NOT registered in the deployment version.
 func (s *WorkerCommandsTaskSuite) TestPollWorkerCommandsWithDeploymentOptions() {
 	env := testcore.NewEnv(s.T(),
+		testcore.WithWorkerService("deployment version registration"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true),
-		testcore.WithDynamicConfig(dynamicconfig.EnableDeploymentVersions, false),
+		testcore.WithDynamicConfig(dynamicconfig.EnableDeploymentVersions, true),
+		testcore.WithDynamicConfig(dynamicconfig.FrontendEnableWorkerVersioningWorkflowAPIs, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
 	)
-	tv := env.Tv()
+	tv := env.Tv().
+		WithTaskQueue("worker-commands-tq").
+		WithDeploymentSeries("worker-commands-deployment").
+		WithBuildID("worker-commands-build")
 	poller := env.TaskPoller()
 	controlQueueName := tv.ControlQueueName(env.Namespace().String())
+	deploymentOptions := tv.WorkerDeploymentOptions(true)
+
+	// Poll workflow TQ with deployment options to register the deployment version.
+	wfPollCtx, wfPollCancel := context.WithCancel(s.Context())
+	defer wfPollCancel()
+	go func() {
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(wfPollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
+			TaskQueue:         tv.TaskQueue(),
+			Identity:          tv.WorkerIdentity(),
+			DeploymentOptions: deploymentOptions,
+		})
+	}()
+
+	// Wait for the deployment version to be created.
+	s.Await(func(s *WorkerCommandsTaskSuite) {
+		resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+			Namespace:         env.Namespace().String(),
+			DeploymentVersion: tv.ExternalDeploymentVersion(),
+		})
+		s.NoError(err)
+		s.NotNil(resp)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("Timed out waiting for deployment version to be created"))
+	wfPollCancel()
 
 	activityPollResp := s.startWorkflowAndCancelActivity(env, tv, poller, controlQueueName)
 
 	// Poll Nexus control queue with DeploymentOptions — should receive cancel command.
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
-			Namespace: env.Namespace().String(),
-			TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
-			Identity:  tv.WorkerIdentity(),
-			DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
-				DeploymentName:       "test-deployment",
-				BuildId:              "test-build-1",
-				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
-			},
+			Namespace:         env.Namespace().String(),
+			TaskQueue:         &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
+			Identity:          tv.WorkerIdentity(),
+			DeploymentOptions: deploymentOptions,
 		})
 		s.NoError(err)
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command"))
 
 	s.verifyCancelCommand(nexusPollResp, activityPollResp.TaskToken)
+
+	// Verify the normal TQ is registered but the worker commands TQ is not.
+	descResp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace:         env.Namespace().String(),
+		DeploymentVersion: tv.ExternalDeploymentVersion(),
+	})
+	s.NoError(err)
+	tqNames := make([]string, 0, len(descResp.GetVersionTaskQueues()))
+	for _, tq := range descResp.GetVersionTaskQueues() {
+		tqNames = append(tqNames, tq.GetName())
+	}
+	s.Contains(tqNames, tv.TaskQueue().GetName(), "normal TQ should be registered in the deployment version")
+	s.NotContains(tqNames, controlQueueName, "worker commands TQ should NOT be registered in the deployment version")
 }
 
 // TestPollWorkerCommandsWithWorkerVersionCapabilities verifies that cancel commands are
@@ -795,7 +832,7 @@ func (s *WorkerCommandsTaskSuite) TestPollWorkerCommandsWithWorkerVersionCapabil
 
 	// Poll Nexus control queue with WorkerVersionCapabilities — should receive cancel command.
 	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+	s.Await(func(s *WorkerCommandsTaskSuite) {
 		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
 		defer pollCancel()
 		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
@@ -811,7 +848,7 @@ func (s *WorkerCommandsTaskSuite) TestPollWorkerCommandsWithWorkerVersionCapabil
 		s.NotNil(resp)
 		s.NotNil(resp.Request)
 		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command")
+	}, await.Timeout(120*time.Second), await.Messagef("Timed out waiting for cancel command"))
 
 	s.verifyCancelCommand(nexusPollResp, activityPollResp.TaskToken)
 }

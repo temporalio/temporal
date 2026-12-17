@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -23,27 +24,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// this retry policy is currently only used for matching persistence operations
-// that, if failed, the entire task queue needs to be reloaded
-// TODO(pri): old matcher cleanup: move here
-// var persistenceOperationRetryPolicy = backoff.NewExponentialRetryPolicy(50 * time.Millisecond).
-// 	WithMaximumInterval(1 * time.Second).
-// 	WithExpirationInterval(30 * time.Second)
-
 type (
-	// backlogManager manages the backlog and persistence of a physical task queue
-	// TODO(pri): old matcher cleanup: move here
-	// backlogManager interface {
-	// 	Start()
-	// 	Stop()
-	// 	WaitUntilInitialized(context.Context) error
-	// 	SpoolTask(taskInfo *persistencespb.TaskInfo) error
-	// 	BacklogCountHint() int64
-	// 	BacklogStatus() *taskqueuepb.TaskQueueStatus
-	// 	TotalApproximateBacklogCount() int64
-	// 	BacklogHeadAge() time.Duration
-	// }
-
 	priBacklogManagerImpl struct {
 		pqMgr      physicalTaskQueueManager
 		config     *taskQueueConfig
@@ -109,8 +90,7 @@ func (c *priBacklogManagerImpl) signalIfFatal(err error) bool {
 	if err == nil {
 		return false
 	}
-	var condfail *persistence.ConditionFailedError
-	if errors.As(err, &condfail) {
+	if _, ok := errors.AsType[*persistence.ConditionFailedError](err); ok {
 		c.metricsHandler.Counter(metrics.ConditionFailedErrorPerTaskQueueCounter.Name()).Record(1)
 		c.skipFinalUpdate.Store(true)
 		c.pqMgr.UnloadFromPartitionManager(unloadCauseConflict)
@@ -158,8 +138,9 @@ func (c *priBacklogManagerImpl) initState(state taskQueueState, err error) {
 
 	// Pass scale info back to physical tq from unversioned (default) queue.
 	// This must be done before c.initializedError.Set().
-	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() && !c.isDraining {
-		c.pqMgr.StartScaleManager(state.scaleState)
+	// If we're going to set up draining, let the draining manager do it, so it can merge state.
+	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() && (c.isDraining || !state.otherHasTasks) {
+		c.pqMgr.StartScaleManager(state.scaleState, c.isDraining)
 	}
 
 	if state.otherHasTasks {
@@ -232,7 +213,7 @@ func (c *priBacklogManagerImpl) periodicSync() {
 		select {
 		case <-c.tqCtx.Done():
 			return
-		case <-time.After(c.config.UpdateAckInterval()):
+		case <-time.After(backoff.Jitter(c.config.UpdateAckInterval(), 0.1)):
 			ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
 			err := c.db.SyncState(ctx)
 			cancel()
@@ -267,6 +248,10 @@ func (c *priBacklogManagerImpl) addSpooledTask(task *internalTask) error {
 	return c.pqMgr.AddSpooledTask(task)
 }
 
+func (c *priBacklogManagerImpl) unbindSession(task *persistencespb.AllocatedTaskInfo) error {
+	return c.pqMgr.UnbindSession(c.tqCtx, task)
+}
+
 func (c *priBacklogManagerImpl) BacklogCountHint() (total int64) {
 	c.subqueueLock.Lock()
 	defer c.subqueueLock.Unlock()
@@ -288,8 +273,8 @@ func (c *priBacklogManagerImpl) BacklogStatsByPriority() map[int32]*taskqueuepb.
 		// Note that there could be more than one subqueue for the same priority.
 		if _, ok := result[pk]; !ok {
 			result[pk] = &taskqueuepb.TaskQueueStats{
-				// TODO(pri): returning 0 to match existing behavior, but maybe emptyBacklogAge would
-				// be more appropriate in the future.
+				// TODO(pri): returning 0 to match existing behavior, but maybe -1 (meaning empty)
+				// would be more appropriate in the future.
 				ApproximateBacklogAge: durationpb.New(0),
 			}
 		}
@@ -307,6 +292,23 @@ func (c *priBacklogManagerImpl) BacklogStatsByPriority() map[int32]*taskqueuepb.
 		}
 	}
 	return result
+}
+
+// NonNegligibleBacklogPriority returns 0 when no priority has a non-negligible backlog.
+func (c *priBacklogManagerImpl) NonNegligibleBacklogPriority() priorityKey {
+	c.subqueueLock.Lock()
+	defer c.subqueueLock.Unlock()
+
+	var highest priorityKey
+	for subqueue, priority := range c.priorityBySubqueue {
+		oldestBacklogTime := c.subqueues[subqueue].getOldestBacklogTime()
+		if !oldestBacklogTime.IsZero() &&
+			time.Since(oldestBacklogTime) >= c.config.BacklogNegligibleAge() &&
+			(highest == 0 || priority < highest) {
+			highest = priority
+		}
+	}
+	return highest
 }
 
 func (c *priBacklogManagerImpl) BacklogStatus() *taskqueuepb.TaskQueueStatus {
@@ -358,6 +360,34 @@ func (c *priBacklogManagerImpl) InternalStatus() []*taskqueuespb.InternalTaskQue
 	return status
 }
 
+func (c *priBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	err := backoff.ThrottleRetryContext(c.tqCtx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+		defer cancel()
+		return c.db.assignExclusiveWorker(ctx, workflowID)
+	}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+		// The queue is assigned to another workflow: nothing failed to persist.
+		return err
+	}
+	if c.signalIfFatal(err) {
+		return err
+	}
+	// The write may have persisted even though it failed, so the queue reloads to read the assignment from
+	// persistence. Skip the final update, which would overwrite it with the in-memory state.
+	c.logger.Error("Persistent store operation failure",
+		tag.StoreOperationUpdateTaskQueue,
+		tag.Error(err),
+		tag.TaskQueueName(c.queueKey().PersistenceName()),
+		tag.TaskQueueType(c.queueKey().TaskType()))
+	c.skipFinalUpdate.Store(true)
+	c.pqMgr.UnloadFromPartitionManager(unloadCauseOtherError)
+	return err
+}
+
 func (c *priBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {
 	// We cannot just remove it from persistence because then it will be lost.
 	// We handle this by writing the task back to persistence with a higher taskID.
@@ -380,21 +410,13 @@ func (c *priBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskI
 	c.logger.Error("Persistent store operation failure",
 		tag.StoreOperationStopTaskQueue,
 		tag.Error(err),
-		tag.WorkflowTaskQueueName(c.queueKey().PersistenceName()),
-		tag.WorkflowTaskQueueType(c.queueKey().TaskType()))
+		tag.TaskQueueName(c.queueKey().PersistenceName()),
+		tag.TaskQueueType(c.queueKey().TaskType()))
 	// Skip final update since persistence is having problems.
 	c.skipFinalUpdate.Store(true)
 	c.pqMgr.UnloadFromPartitionManager(unloadCauseOtherError)
 	return err
 }
-
-// TODO(pri): old matcher cleanup: move here
-// func rangeIDToTaskIDBlock(rangeID int64, rangeSize int64) taskIDBlock {
-// 	return taskIDBlock{
-// 		start: (rangeID-1)*rangeSize + 1,
-// 		end:   rangeID * rangeSize,
-// 	}
-// }
 
 func (c *priBacklogManagerImpl) queueKey() *PhysicalTaskQueueKey {
 	return c.pqMgr.QueueKey()

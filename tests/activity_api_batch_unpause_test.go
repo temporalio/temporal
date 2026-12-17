@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
@@ -229,7 +230,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 			s.Len(description.GetPendingActivities(), 1)
 			s.Positive(internalWorkflow.startedActivityCount.Load())
 		}
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 
 	for _, workflowRun := range workflowRuns {
 		resp, err := env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
@@ -250,7 +251,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 			s.Len(description.PendingActivities, 1)
 			s.True(description.PendingActivities[0].Paused)
 		}
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 
 	query := fmt.Sprintf("WorkflowType='%s' AND ExecutionStatus = 'Running'", workflowTypeName)
 	s.Await(func(s *ActivityApiBatchUnpauseClientTestSuite) {
@@ -261,7 +262,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 		})
 		s.NoError(err)
 		s.Len(listResp.GetExecutions(), workflowCount)
-	}, 5*time.Second, 500*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	jobID := uuid.NewString()
 	_, err := env.SdkClient().WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
@@ -284,7 +285,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 		})
 		s.NoError(err)
 		s.Equal(enumspb.BATCH_OPERATION_STATE_COMPLETED, descResp.GetState())
-	}, 15*time.Second, 100*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 
 	for _, workflowRun := range workflowRuns {
 		description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -338,7 +339,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_Failed
 
 // TestBatchTerminate_NamespaceIsolation verifies that a batch terminate operation
 // scoped to the primary namespace does not affect workflows in a separate namespace.
-// This is an end-to-end complement to the unit-level checkNamespace tests: it
+// This is an end-to-end complement to the unit-level checkAndGetTargetNamespace tests: it
 // exercises the full path from StartBatchOperation through the batcher worker.
 func (s *ActivityApiBatchUnpauseClientTestSuite) TestBatchTerminate_NamespaceIsolation() {
 	env := testcore.NewEnv(s.T())

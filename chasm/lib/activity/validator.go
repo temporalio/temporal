@@ -7,6 +7,8 @@ import (
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common"
@@ -125,6 +127,22 @@ func validateAndNormalizeActivityAttributes(
 		activityType,
 		runTimeout,
 		options)
+}
+
+func validatePropagatedNexusSerializationContext(nexusContext *nexuspb.PropagatedSerializationContext, maxIDLengthLimit int) error {
+	if len(nexusContext.GetEndpoint()) > maxIDLengthLimit {
+		return serviceerror.NewInvalidArgumentf("Nexus serialization context endpoint exceeds length limit. Length=%d Limit=%d",
+			len(nexusContext.GetEndpoint()), maxIDLengthLimit)
+	}
+	if len(nexusContext.GetService()) > maxIDLengthLimit {
+		return serviceerror.NewInvalidArgumentf("Nexus serialization context service exceeds length limit. Length=%d Limit=%d",
+			len(nexusContext.GetService()), maxIDLengthLimit)
+	}
+	if len(nexusContext.GetOperation()) > maxIDLengthLimit {
+		return serviceerror.NewInvalidArgumentf("Nexus serialization context operation exceeds length limit. Length=%d Limit=%d",
+			len(nexusContext.GetOperation()), maxIDLengthLimit)
+	}
+	return nil
 }
 
 func validateStartDelay(startDelay *durationpb.Duration) error {
@@ -365,13 +383,12 @@ func validateAndNormalizePollActivityExecutionRequest(
 
 func validateAndNormalizeStartRequest(
 	req *workflowservice.StartActivityExecutionRequest,
-	maxIDLengthLimit int,
-	blobSizeLimitError dynamicconfig.IntPropertyFnWithNamespaceFilter,
-	blobSizeLimitWarn dynamicconfig.IntPropertyFnWithNamespaceFilter,
+	config *Config,
 	logger log.Logger,
 	saMapperProvider searchattribute.MapperProvider,
 	saValidator *searchattribute.Validator,
 ) error {
+	maxIDLengthLimit := config.MaxIDLengthLimit()
 	if len(req.GetRequestId()) > maxIDLengthLimit {
 		return serviceerror.NewInvalidArgumentf("request ID exceeds length limit. Length=%d Limit=%d",
 			len(req.GetRequestId()), maxIDLengthLimit)
@@ -389,12 +406,19 @@ func validateAndNormalizeStartRequest(
 	if err := validateBlobSize(
 		req.GetActivityId(),
 		"StartActivityExecution",
-		blobSizeLimitError,
-		blobSizeLimitWarn,
+		config.BlobSizeLimitError,
+		config.BlobSizeLimitWarn,
 		req.Input.Size(),
 		logger,
 		req.GetNamespace()); err != nil {
 		return serviceerror.NewInvalidArgument("input exceeds length limit")
+	}
+	if err := validateUserMetadata(
+		req.GetNamespace(),
+		req.GetUserMetadata(),
+		config,
+	); err != nil {
+		return err
 	}
 
 	if req.GetSearchAttributes() != nil {
@@ -403,6 +427,24 @@ func validateAndNormalizeStartRequest(
 		}
 	}
 
+	return nil
+}
+
+func validateUserMetadata(
+	namespaceName string,
+	metadata *sdkpb.UserMetadata,
+	config *Config,
+) error {
+	summarySize := metadata.GetSummary().Size()
+	if limit := config.MaxUserMetadataSummarySize(namespaceName); summarySize > limit {
+		return serviceerror.NewInvalidArgumentf(
+			"user_metadata.summary exceeds size limit. Length=%d Limit=%d", summarySize, limit)
+	}
+	detailsSize := metadata.GetDetails().Size()
+	if limit := config.MaxUserMetadataDetailsSize(namespaceName); detailsSize > limit {
+		return serviceerror.NewInvalidArgumentf(
+			"user_metadata.details exceeds size limit. Length=%d Limit=%d", detailsSize, limit)
+	}
 	return nil
 }
 

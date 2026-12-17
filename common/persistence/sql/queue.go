@@ -165,28 +165,31 @@ func (q *sqlQueue) EnqueueMessageToDLQ(
 	blob *commonpb.DataBlob,
 ) (int64, error) {
 	var lastMessageID int64
+	var insertedMessageID int64
 	err := q.txExecute(ctx, "EnqueueMessageToDLQ", func(tx sqlplugin.Tx) error {
 		var err error
 		lastMessageID, err = tx.GetLastEnqueuedMessageIDForUpdate(ctx, q.getDLQTypeFromQueueType())
 		switch err {
 		case nil:
-			_, err = tx.InsertIntoMessages(ctx, []sqlplugin.QueueMessageRow{
-				newQueueRow(q.getDLQTypeFromQueueType(), lastMessageID+1, blob),
-			})
-			return err
+			insertedMessageID = lastMessageID + 1
 		case sql.ErrNoRows:
-			_, err = tx.InsertIntoMessages(ctx, []sqlplugin.QueueMessageRow{
-				newQueueRow(q.getDLQTypeFromQueueType(), persistence.EmptyQueueMessageID+1, blob),
-			})
-			return err
+			insertedMessageID = persistence.EmptyQueueMessageID + 1
 		default:
 			return fmt.Errorf("failed to get last enqueued message id from DLQ: %v", err)
 		}
+		_, err = tx.InsertIntoMessages(ctx, []sqlplugin.QueueMessageRow{
+			newQueueRow(q.getDLQTypeFromQueueType(), insertedMessageID, blob),
+		})
+		return err
 	})
 	if err != nil {
 		return persistence.EmptyQueueMessageID, serviceerror.NewUnavailable(err.Error())
 	}
-	return lastMessageID + 1, nil
+	messageID := lastMessageID + 1
+	if insertedMessageID != messageID {
+		persistence.RecordNamespaceReplicationDLQMessageID(ctx, insertedMessageID)
+	}
+	return messageID, nil
 }
 
 func (q *sqlQueue) ReadMessagesFromDLQ(

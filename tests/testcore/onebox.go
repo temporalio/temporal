@@ -33,9 +33,10 @@ import (
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/testing/testhooks"
-	"go.temporal.io/server/components/nexusoperations"
+	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testutils"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/multierr"
 )
 
@@ -49,6 +50,7 @@ type (
 
 		dcClient                 *dynamicconfig.MemoryClient
 		testHooks                testhooks.TestHooks
+		failpointRegistry        *failpoint.Registry
 		hostsByProtocolByService map[transferProtocol]map[primitives.ServiceName]static.Hosts
 		baseServerOptions        []temporal.ServerOption
 		workerConfig             WorkerConfig
@@ -109,6 +111,7 @@ type (
 		EnableHistoryTaskRecorder bool
 		EnableReplicationRecorder bool
 		AdditionalServerOptions   []temporal.ServerOption
+		Failpoints                []func(*failpoint.Registry)
 	}
 )
 
@@ -116,6 +119,7 @@ const NamespaceCacheRefreshInterval = time.Second
 
 // newTemporal returns an instance that hosts full temporal in one process
 func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
+	registry := failpoint.NewRegistry()
 	impl := &temporalImpl{
 		logger:                    params.Logger,
 		serverConfig:              params.Config,
@@ -124,10 +128,14 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		tokenProvider:             params.TokenProvider,
 		captureMetricsHandler:     params.CaptureMetricsHandler,
 		dcClient:                  dynamicconfig.NewMemoryClient(),
-		testHooks:                 testhooks.NewTestHooks(),
+		testHooks:                 testhooks.NewTestHooksOn(registry),
+		failpointRegistry:         registry,
 		hostsByProtocolByService:  params.HostsByProtocolByService,
 		workerConfig:              params.WorkerConfig,
 		replicationStreamRecorder: NewReplicationStreamRecorder(),
+	}
+	for _, register := range params.Failpoints {
+		register(impl.failpointRegistry)
 	}
 
 	// Base options are independent of which services this test cluster starts.
@@ -142,7 +150,7 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 			config:          params.Config.ClusterMetadata,
 			mockAdminClient: params.MockAdminClient,
 		}),
-		temporal.WithTestHooks(impl.testHooks),
+		temporal.WithFailpointRegistry(registry),
 		temporal.WithAuthorizer(impl),
 		temporal.WithClaimMapper(func(*config.Config) authorization.ClaimMapper { return impl }),
 		temporal.WithAudienceGetter(func(*config.Config) authorization.JWTAudienceMapper { return nil }),
@@ -428,6 +436,7 @@ func copyPersistenceConfig(cfg config.Persistence) config.Persistence {
 		if newDataStore.FaultInjection == nil {
 			newDataStore.FaultInjection = &config.FaultInjection{}
 		}
+		//nolint:staticcheck // Preserve support for legacy runtime injection.
 		newDataStore.FaultInjection.Injector = dataStore.FaultInjection.Injector
 		newCfg.DataStores[name] = newDataStore
 	}
