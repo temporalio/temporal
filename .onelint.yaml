@@ -4,7 +4,7 @@ allow:
   programs: [actionlint]
 
 sources:
-  canon: github.com/temporalio/canon@v1.13.1#h1:S+lzxPEbbHfIT5+0DNhCBq4rfE33YNdx7RTffJdRqVU=
+  canon: github.com/temporalio/canon@v1.14.0#h1:iVhXo3TqmRP8CwS1Ins9lAS27JzOPQdl8FLy+Qhqvxo=
   failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
