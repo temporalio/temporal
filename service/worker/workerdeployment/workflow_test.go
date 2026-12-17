@@ -2043,6 +2043,48 @@ func (s *WorkerDeploymentSuite) Test_CreateWorkerDeploymentVersion_MaxVersionsLi
 	s.True(s.env.IsWorkflowCompleted())
 }
 
+func (s *WorkerDeploymentSuite) TestSyncVersionSummaryBeforeContinueAsNew() {
+	tv := testvars.New(s.T())
+	version := tv.DeploymentVersionString()
+	requestID := tv.Any().String()
+	s.env.OnUpsertMemo(mock.Anything).Return(nil)
+
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflowSkippingWorkflowTask(SyncVersionSummarySignal, &deploymentspb.WorkerDeploymentVersionSummary{
+			Version: version,
+			DrainageInfo: &deploymentpb.VersionDrainageInfo{
+				Status: enumspb.VERSION_DRAINAGE_STATUS_DRAINED,
+			},
+		})
+		s.env.UpdateWorkflowNoRejection(CreateWorkerDeployment, "", s.T(), &deploymentspb.CreateWorkerDeploymentArgs{
+			RequestId: requestID,
+		})
+	}, time.Millisecond)
+
+	s.env.ExecuteWorkflow(WorkerDeploymentWorkflowType, &deploymentspb.WorkerDeploymentWorkflowArgs{
+		NamespaceName:  tv.NamespaceName().String(),
+		NamespaceId:    tv.NamespaceID().String(),
+		DeploymentName: tv.DeploymentSeries(),
+		State: &deploymentspb.WorkerDeploymentLocalState{
+			CreateRequestId: requestID,
+			Versions: map[string]*deploymentspb.WorkerDeploymentVersionSummary{
+				version: {
+					Version: version,
+					DrainageInfo: &deploymentpb.VersionDrainageInfo{
+						Status: enumspb.VERSION_DRAINAGE_STATUS_DRAINING,
+					},
+				},
+			},
+		},
+	})
+
+	var canErr *workflow.ContinueAsNewError
+	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
+	var nextRunArgs deploymentspb.WorkerDeploymentWorkflowArgs
+	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextRunArgs))
+	s.Require().Equal(enumspb.VERSION_DRAINAGE_STATUS_DRAINED, nextRunArgs.GetState().GetVersions()[version].GetDrainageInfo().GetStatus())
+}
+
 func (s *WorkerDeploymentSuite) Test_SyncSummaryPreservesDeploymentOwnedFields() {
 	tv := testvars.New(s.T())
 	s.env.OnUpsertMemo(mock.Anything).Return(nil)
