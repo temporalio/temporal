@@ -16,7 +16,9 @@ func (s *orderedSuite) TestOne() {}
 
 func (s *orderedSuite) helper() {}
 
-type sharedSuite struct{ parallelsuite.Suite[*sharedSuite] }
+type sharedSuite struct {
+	parallelsuite.Suite[*sharedSuite]
+}
 
 func TestSharedSuiteFirst(t *testing.T) { parallelsuite.Run(t, &sharedSuite{}) }
 

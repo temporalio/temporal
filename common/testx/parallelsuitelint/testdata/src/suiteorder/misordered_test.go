@@ -22,7 +22,9 @@ func (s *methodFirstSuite) TestBeforeEntrypoint() {} // want "declare the Test f
 
 func TestMethodFirstSuite(t *testing.T) { parallelsuite.Run(t, &methodFirstSuite{}) }
 
-type twoEntrypointsSuite struct{ parallelsuite.Suite[*twoEntrypointsSuite] }
+type twoEntrypointsSuite struct {
+	parallelsuite.Suite[*twoEntrypointsSuite]
+}
 
 func (s *twoEntrypointsSuite) TestBeforeBoth() {} // want "declare the Test function of the suite before its methods"
 
