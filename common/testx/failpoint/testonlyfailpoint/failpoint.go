@@ -1,6 +1,10 @@
 package testonlyfailpoint
 
-import "go.temporal.io/testx/failpoint"
+import (
+	"context"
+
+	"go.temporal.io/testx/failpoint"
+)
 
 type (
 	Registry          = failpoint.Registry
@@ -59,6 +63,8 @@ const (
 
 var (
 	NewRegistry       = failpoint.NewRegistry
+	FromCtx           = failpoint.FromCtx
+	Registries        = failpoint.Registries
 	Times             = failpoint.Times
 	OnLastFire        = failpoint.OnLastFire
 	ErrNotBlocked     = failpoint.ErrNotBlocked
@@ -75,6 +81,14 @@ var (
 	ResolveError      = failpoint.ResolveError
 	NewRuleSetApplier = failpoint.NewRuleSetApplier
 )
+
+// WithRegistry appends a registry to the context when enabled. A nil registry is ignored.
+func WithRegistry(ctx context.Context, registry *Registry) context.Context {
+	if !Enabled {
+		return ctx
+	}
+	return failpoint.WithRegistry(ctx, registry)
+}
 
 // DeclareError makes err nameable by rules and returns it unchanged. Call it at package level.
 func DeclareError(name string, err error) error {

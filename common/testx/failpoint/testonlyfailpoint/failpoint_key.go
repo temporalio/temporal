@@ -83,9 +83,9 @@ func NewSwitch(name, description string, opts ...KeyOption) Switch {
 }
 
 // Trip reports whether the switch is on for the scope when enabled.
-func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
+func (k Switch) Trip(ctx context.Context, registry *Registry, scope ...ScopeValue) bool {
 	if !Enabled {
 		return false
 	}
-	return k.coreSwitch.Trip(registry, scope...)
+	return k.coreSwitch.Trip(ctx, registry, scope...)
 }

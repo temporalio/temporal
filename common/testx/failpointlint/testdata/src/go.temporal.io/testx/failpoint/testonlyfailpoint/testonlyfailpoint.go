@@ -1,20 +1,28 @@
 // Package testonlyfailpoint is a stub with the call shapes failpointlint recognizes.
 package testonlyfailpoint
 
-import "context"
+import (
+	"context"
+
+	"go.temporal.io/testx/failpoint"
+)
 
 const Enabled = false
 
-type TestHooks struct{}
-
 type Key[T any, S any] struct{}
 
-func Get[T any, S any](TestHooks, Key[T, S], S) (T, bool) { var zero T; return zero, false }
+func Get[T any, S any](*Registry, Key[T, S], S) (T, bool) { var zero T; return zero, false }
 
-func Call[S any](TestHooks, Key[func(), S], S) {}
+func Call[S any](*Registry, Key[func(), S], S) {}
 
-type Registry struct{}
-type ScopeValue string
+type Registry = failpoint.Registry
+type Dimension = failpoint.Dimension
+type ScopeValue = failpoint.ScopeValue
+
+var (
+	FromCtx      = &Registry{}
+	NewDimension = failpoint.NewDimension
+)
 
 type FaultKey struct{}
 
@@ -30,10 +38,6 @@ func (FaultKey) ExecuteWith(context.Context, *Registry, any, ...ScopeValue) (err
 	return nil, false
 }
 
-func (FaultKey) FailCtx(context.Context, ...ScopeValue) error { return nil }
-
-func (FaultKey) ExecuteCtx(context.Context, ...ScopeValue) (error, bool) { return nil, false }
-
 type ValueKey[T any] struct{}
 
 func NewValueKey[T any](string, string) ValueKey[T] { return ValueKey[T]{} }
@@ -43,17 +47,10 @@ func (ValueKey[T]) Execute(context.Context, *Registry, ...ScopeValue) (T, bool) 
 	return zero, false
 }
 
-func (ValueKey[T]) ExecuteCtx(context.Context, ...ScopeValue) (T, bool) {
-	var zero T
-	return zero, false
-}
-
 type Switch struct{}
 
 func NewSwitch(string, string) Switch { return Switch{} }
 
-func (Switch) Trip(*Registry, ...ScopeValue) bool { return false }
-
-func (Switch) TripCtx(context.Context, ...ScopeValue) bool { return false }
+func (Switch) Trip(context.Context, *Registry, ...ScopeValue) bool { return false }
 
 func DeclareError(_ string, err error) error { return err }

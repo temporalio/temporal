@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
@@ -45,18 +46,25 @@ func TestGuardedFailpointsDisabled(t *testing.T) { //nolint:parallelsuitelint //
 	got, injected := valueKey.Execute(ctx, registry)
 	require.Zero(t, got)
 	require.False(t, injected)
-	require.False(t, switchKey.Trip(registry))
+	require.False(t, switchKey.Trip(ctx, registry))
 
-	require.Same(t, ctx, testonlyfailpoint.WithRegistry(ctx, registry))
-	require.Nil(t, testonlyfailpoint.Registries(ctx))
-	require.NoError(t, faultKey.FailCtx(ctx))
-	err, injected = faultKey.ExecuteCtx(ctx)
+	guardedCtx := testonlyfailpoint.WithRegistry(ctx, registry)
+	require.Same(t, ctx, guardedCtx)
+	require.Empty(t, testonlyfailpoint.Registries(guardedCtx))
+
+	ctx = failpoint.WithRegistry(ctx, registry)
+	require.NoError(t, faultKey.Fail(ctx, testonlyfailpoint.FromCtx))
+	require.NoError(t, faultKey.FailWith(ctx, testonlyfailpoint.FromCtx, "argument"))
+	err, injected = faultKey.Execute(ctx, testonlyfailpoint.FromCtx)
 	require.NoError(t, err)
 	require.False(t, injected)
-	got, injected = valueKey.ExecuteCtx(ctx)
+	err, injected = faultKey.ExecuteWith(ctx, testonlyfailpoint.FromCtx, "argument")
+	require.NoError(t, err)
+	require.False(t, injected)
+	got, injected = valueKey.Execute(ctx, testonlyfailpoint.FromCtx)
 	require.Zero(t, got)
 	require.False(t, injected)
-	require.False(t, switchKey.TripCtx(ctx))
+	require.False(t, switchKey.Trip(ctx, testonlyfailpoint.FromCtx))
 	require.Zero(t, fault.TotalFires())
 	require.Zero(t, value.TotalFires())
 	require.Zero(t, switchFP.TotalFires())

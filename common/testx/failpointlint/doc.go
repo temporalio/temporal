@@ -19,20 +19,20 @@
 //	if r == nil || other { return }      // earlier early exit in an enclosing block
 //
 // Wrap and Do run only their call for a nil registry, so they need no guard when every argument is
-// cheap: a constant, a variable, a field, a getter or a function literal. Build the scope in a
+// cheap, such as a constant, a variable, a field or a function literal. Build the scope in a
 // variable before the call, in a function that returns nil without a registry.
 //
 // The check is syntactic and conservative. The registry expression must be identifiers and field
 // selectors, and a guard stops counting once that expression is reassigned or has its address
 // taken before the call, including anywhere in an enclosing loop or in a closure that may run later.
 //
-// The analyzer also checks the arguments of Get and Call of testonlyfailpoint, and of the server's
-// testhooks package that forwards to it. It also checks the guarded execution methods on
-// testonlyfailpoint keys. Without the test_dep build tag these calls are empty and
-// the compiler removes them, but an argument that does work would still run on every call in
-// production. An argument must be a constant, a variable, a field, a getter (a method of a
-// concrete type without arguments), or a conversion of one of those. A call inside
-// `if testonlyfailpoint.Enabled { ... }` may use any argument, because the compiler removes the block.
+// The analyzer checks the arguments of Get and Call of testonlyfailpoint and of the server's
+// testhooks package that forwards to it. It also checks the receivers and arguments of the
+// guarded execution methods on testonlyfailpoint keys. Without the test_dep build tag the
+// compiler removes these calls, but evaluating a receiver or argument could still do work.
+// Plain expressions include constants, variables, fields, conversions, and Dimension.Is calls
+// with a plain receiver and value. Use `if testonlyfailpoint.Enabled { ... }` or
+// `testonlyfailpoint.Enabled && ...` to guard work needed by the call.
 //
 // Calls to failpoint.NewSwitch and failpoint.NewFaultKey must be part of a package-level var
 // initializer and outside any function literal. The same applies to testonlyfailpoint.NewSwitch,

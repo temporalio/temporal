@@ -2,6 +2,8 @@ module go.temporal.io/testx/failpointlint
 
 go 1.27.4
 
+replace go.temporal.io/testx => ..
+
 require (
 	github.com/golangci/plugin-module-register v0.1.2
 	go.temporal.io/testx v0.0.0-20261126155456-9824fe457ba1

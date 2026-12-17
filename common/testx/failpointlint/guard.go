@@ -23,7 +23,7 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 		" != nil`, so its arguments are not built when failpoints are off"
 	if lazyMethods[c.calledFunc(call).Name()] {
 		msg = "failpoint call must be guarded by `" + types.ExprString(reg) + " != nil`, or its arguments " +
-			"must be identifiers, fields, getters, constants or function literals, so they cost nothing when failpoints are off"
+			"must be plain expressions or function literals, so they cost nothing when failpoints are off"
 	}
 	if !stable(reg) {
 		msg = "failpoint registry `" + types.ExprString(reg) + "` cannot be matched to a guard: " +
