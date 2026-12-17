@@ -25,6 +25,11 @@ func NewDimension(name string) Dimension {
 	return Dimension{name: name}
 }
 
+// Name returns the name of the dimension, which scopes and requests use to refer to it.
+func (d Dimension) Name() string {
+	return d.name
+}
+
 // Is returns the value that a call site reports for the dimension. The value can be of any
 // string-based type, such as a namespace ID, and is compared as a string.
 func (d Dimension) Is[V ~string](value V) ScopeValue {

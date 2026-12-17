@@ -188,6 +188,21 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
 // Setting the same failpoint for the same matcher keeps the existing registration.
 // Set panics if r is FromCtx.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	remove, _ = r.set(fp, matcher, func(Handle) bool { return true })
+	return remove
+}
+
+// TrySet is Set that replaces a failpoint registered for the same key and matcher only if canReplace
+// accepts it. It reports false and registers nothing otherwise, and the check and the registration are one
+// step, so no other writer slips in between. A nil canReplace accepts none.
+func (r *Registry) TrySet[F Handle](fp F, matcher Matcher, canReplace func(existing Handle) bool) (remove func(), ok bool) {
+	if canReplace == nil {
+		canReplace = func(Handle) bool { return false }
+	}
+	return r.set(fp, matcher, canReplace)
+}
+
+func (r *Registry) set[F Handle](fp F, matcher Matcher, canReplace func(existing Handle) bool) (remove func(), ok bool) {
 	if r.ctxSource {
 		//nolint:forbidigo // configuring the marker instead of a registry is a programming error
 		panic("failpoint: cannot register a failpoint on FromCtx")
@@ -209,7 +224,10 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
-		return func() { r.compareAndDelete(key, matcher, registered) }
+		return func() { r.compareAndDelete(key, matcher, registered) }, true
+	}
+	if i >= 0 && !canReplace(regs[i].handle) {
+		return nil, false
 	}
 	registered := &registration{matcher: matcher, entry: e, handle: fp}
 	next.registrations = maps.Clone(next.registrations)
@@ -229,7 +247,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	if replaced != nil {
 		replaced.Disable()
 	}
-	return func() { r.compareAndDelete(key, matcher, registered) }
+	return func() { r.compareAndDelete(key, matcher, registered) }, true
 }
 
 // Delete removes and disables the failpoint registered for key and matcher.
@@ -280,6 +298,8 @@ func (r *Registry) SetRules(set RuleSet) error {
 	if r.ctxSource {
 		return errors.New("failpoint: cannot set rules on FromCtx")
 	}
+	// The registry keeps the rules, so it keeps its own copy: the caller may edit its slices afterwards.
+	set = set.clone()
 	if err := set.validate(); err != nil {
 		return err
 	}

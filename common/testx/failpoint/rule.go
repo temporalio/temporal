@@ -265,3 +265,19 @@ func isComparableValue(value reflect.Value) bool {
 	}
 	return true
 }
+
+// clone returns a copy of the set that shares no slice with it.
+func (s RuleSet) clone() RuleSet {
+	rules := make([]Rule, len(s.Rules))
+	for i, rule := range s.Rules {
+		rule.Faults = slices.Clone(rule.Faults)
+		for j := range rule.Faults {
+			rule.Faults[j].Errors = slices.Clone(rule.Faults[j].Errors)
+		}
+		rules[i] = rule
+	}
+	if s.Rules == nil {
+		rules = nil
+	}
+	return RuleSet{Seed: s.Seed, Rules: rules}
+}

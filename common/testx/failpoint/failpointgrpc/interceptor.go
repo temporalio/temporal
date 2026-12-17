@@ -2,8 +2,10 @@ package failpointgrpc
 
 import (
 	"context"
+	"strings"
 
 	"go.temporal.io/testx/failpoint"
+	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"google.golang.org/grpc"
 )
 
@@ -22,7 +24,8 @@ func UnaryServerInterceptor(
 		return nil
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if !registry.Configured() {
+		// The control service stays out of reach of the faults, so that a test can always clear them.
+		if !registry.Configured() || isControlService(info.FullMethod) {
 			return handler(ctx, req)
 		}
 		var callScope failpoint.Scope
@@ -33,4 +36,9 @@ func UnaryServerInterceptor(
 			return handler(failpoint.WithScope(ctx, callScope...), req)
 		}, callScope...)
 	}
+}
+
+// isControlService reports whether method belongs to the failpoint service, which controls the faults.
+func isControlService(method string) bool {
+	return strings.HasPrefix(method, "/"+failpointservicev1.FailpointService_ServiceDesc.ServiceName+"/")
 }
