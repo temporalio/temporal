@@ -47,7 +47,7 @@ func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 	registry := testcore.FailpointRegistry(env.GetTestCluster())
 	scope := failpointscope.NamespaceScope(env.NamespaceID())
 	ruleScope := map[string]string{failpointscope.NamespaceIDName: env.NamespaceID().String()}
-	tripped := func() bool { return matching.SkipSyncMatch.Trip(registry, scope...) }
+	tripped := func() bool { return matching.SkipSyncMatch.Trip(s.Context(), registry, scope...) }
 
 	s.RunSequential("the rule that the server started with fires", func(s *failpointSuite) {
 		s.True(tripped())
