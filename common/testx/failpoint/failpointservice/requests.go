@@ -1,13 +1,13 @@
 package failpointservice
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"errors"
-	"math"
-	"strings"
 	"time"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -15,58 +15,25 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-const maxScopeBytes = 1024
-
-type target struct {
-	key     failpoint.KeyInfo
-	matcher failpoint.Matcher
-}
-
-func parseTarget(dimensions map[string]failpoint.Dimension, request *failpointservicev1.Target, kind failpoint.KeyKind) (target, error) {
-	name := request.GetKey()
-	if name == "" {
-		return target{}, status.Error(codes.InvalidArgument, "a failpoint key is required")
-	}
-	key, ok := failpoint.LookupKey(name)
-	if !ok {
-		keys := failpoint.Keys()
-		names := make([]string, 0, len(keys))
-		for _, known := range keys {
-			names = append(names, known.Name)
-		}
-		return target{}, status.Errorf(codes.NotFound, "unknown failpoint %q; known keys: %s", name, strings.Join(names, ", "))
-	}
-	if kind != 0 && key.Kind != kind {
-		return target{}, status.Errorf(codes.InvalidArgument, "operation requires a %s key; %q is a %s key", kind, name, key.Kind)
-	}
-	scope := request.GetScope()
-	size := 0
-	for dimension, value := range scope {
-		size += len(dimension) + len(value)
-		if size > maxScopeBytes {
-			return target{}, status.Errorf(codes.InvalidArgument, "scope exceeds %d bytes", maxScopeBytes)
-		}
-	}
-	matcher, err := failpoint.MatchScope(scope, dimensions)
-	if err != nil {
-		return target{}, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return target{key: key, matcher: matcher}, nil
-}
-
-func parseInjection(dimensions map[string]failpoint.Dimension, request *failpointservicev1.Target, recurrence failpointservicev1.FailpointRecurrence, kind failpoint.KeyKind) (target, failpoint.Recurrence, error) {
-	target, err := parseTarget(dimensions, request, kind)
-	if err != nil {
-		return target, 0, err
-	}
+func (h *Service) injectionOptions(target *failpointservicev1.Target, recurrence failpointservicev1.FailpointRecurrence, kind failpoint.KeyKind) ([]failpointcontrol.Option, error) {
+	scope := failpointcontrol.WithScope(target.GetScope())
 	switch recurrence {
 	case failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE:
-		return target, failpoint.Once, nil
+		return []failpointcontrol.Option{scope, failpointcontrol.Once()}, nil
 	case failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS:
-		return target, 0, nil
+		return []failpointcontrol.Option{scope}, nil
 	default:
-		return target, 0, status.Error(codes.InvalidArgument, "recurrence must be ONCE or ALWAYS")
+		err := status.Error(codes.InvalidArgument, "recurrence must be ONCE or ALWAYS")
+		return nil, h.targetError(target, kind, err)
 	}
+}
+
+// targetError gives key and scope validation precedence over wire validation.
+func (h *Service) targetError(target *failpointservicev1.Target, kind failpoint.KeyKind, fallback error) error {
+	if err := h.controller.ValidateTarget(target.GetKey(), target.GetScope(), kind); err != nil {
+		return err
+	}
+	return fallback
 }
 
 func parseReturnError(name, message *wrapperspb.StringValue) (injected, err error) {
@@ -77,11 +44,7 @@ func parseReturnError(name, message *wrapperspb.StringValue) (injected, err erro
 	case (name == nil) == (message == nil):
 		return nil, status.Error(codes.InvalidArgument, "set exactly one of error_name and error_message")
 	case name != nil:
-		injected, err := failpoint.ResolveError(name.GetValue())
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		return injected, nil
+		return failpointcontrol.ErrorName(name.GetValue()), nil
 	default:
 		return errors.New(message.GetValue()), nil
 	}
@@ -99,42 +62,42 @@ func parseDuration(value *durationpb.Duration) (time.Duration, error) {
 	return duration, nil
 }
 
-func parseRules(dimensions map[string]failpoint.Dimension, data string) (failpoint.RuleSet, error) {
+func parseRules(data string) (failpointcontrol.RuleSetSpec, error) {
 	if data == "" {
-		return failpoint.RuleSet{}, nil
+		return failpointcontrol.RuleSetSpec{}, nil
 	}
 	if len(data) > maxRulesBytes {
-		return failpoint.RuleSet{}, status.Errorf(codes.InvalidArgument, "rules exceed %d bytes", maxRulesBytes)
+		return failpointcontrol.RuleSetSpec{}, status.Errorf(codes.InvalidArgument, "rules exceed %d bytes", maxRulesBytes)
 	}
 	value := jsontext.Value(data)
 	if value.Kind() != '{' {
-		return failpoint.RuleSet{}, status.Error(codes.InvalidArgument, "failpoint rules must be a JSON object")
+		return failpointcontrol.RuleSetSpec{}, status.Error(codes.InvalidArgument, "failpoint rules must be a JSON object")
 	}
 	spec, err := failpoint.DecodeRules(value)
 	if err != nil {
-		return failpoint.RuleSet{}, status.Error(codes.InvalidArgument, err.Error())
+		return failpointcontrol.RuleSetSpec{}, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if len(spec.Rules) > maxRules {
-		return failpoint.RuleSet{}, status.Errorf(codes.InvalidArgument, "a rule set has at most %d rules", maxRules)
-	}
-	set, err := spec.Resolve(dimensions, 0)
-	if err != nil {
-		return failpoint.RuleSet{}, status.Error(codes.InvalidArgument, err.Error())
-	}
-	return set, nil
+	return spec, nil
 }
 
-var wireActions = map[failpoint.Action]failpointservicev1.FailpointAction{
-	failpoint.ActionReturn: failpointservicev1.FailpointAction_FAILPOINT_ACTION_RETURN,
-	failpoint.ActionBlock:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_BLOCK,
-	failpoint.ActionPanic:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_PANIC,
-	failpoint.ActionPause:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_PAUSE,
-	failpoint.ActionCall:   failpointservicev1.FailpointAction_FAILPOINT_ACTION_CALL,
+var wireActions = map[failpointcontrol.Action]failpointservicev1.FailpointAction{
+	failpointcontrol.ActionOn:     failpointservicev1.FailpointAction_FAILPOINT_ACTION_ON,
+	failpointcontrol.ActionReturn: failpointservicev1.FailpointAction_FAILPOINT_ACTION_RETURN,
+	failpointcontrol.ActionBlock:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_BLOCK,
+	failpointcontrol.ActionPanic:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_PANIC,
+	failpointcontrol.ActionPause:  failpointservicev1.FailpointAction_FAILPOINT_ACTION_PAUSE,
+	failpointcontrol.ActionCall:   failpointservicev1.FailpointAction_FAILPOINT_ACTION_CALL,
 }
 
-func describeKey(key failpoint.KeyRegistrations) *failpointservicev1.FailpointInfo {
+var wireRecurrences = map[failpointcontrol.Recurrence]failpointservicev1.FailpointRecurrence{
+	failpointcontrol.RecurrenceOnce:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
+	failpointcontrol.RecurrenceAlways: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+	failpointcontrol.RecurrenceTimes:  failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_TIMES,
+}
+
+func describeKey(key failpointcontrol.KeyState) *failpointservicev1.FailpointInfo {
 	info := &failpointservicev1.FailpointInfo{
-		Key: key.Name, Description: key.Description, Kind: failpointservicev1.FailpointKeyKind_FAILPOINT_KEY_KIND_FAULT, KeyClass: failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_CHAOS,
+		Key: key.Key, Description: key.Description, Kind: failpointservicev1.FailpointKeyKind_FAILPOINT_KEY_KIND_FAULT, KeyClass: failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_CHAOS,
 	}
 	if key.Kind == failpoint.KeyKindSwitch {
 		info.Kind = failpointservicev1.FailpointKeyKind_FAILPOINT_KEY_KIND_SWITCH
@@ -143,22 +106,33 @@ func describeKey(key failpoint.KeyRegistrations) *failpointservicev1.FailpointIn
 		info.KeyClass = failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_EXACT_ONLY
 	}
 	for _, state := range key.Registrations {
-		reg := &failpointservicev1.Registration{Scope: state.Scope, Enabled: state.Action != failpoint.ActionNone, Action: wireActions[state.Action]}
-		// A switch that returns true is on.
-		if key.Kind == failpoint.KeyKindSwitch && state.Action == failpoint.ActionReturn {
-			reg.Action = failpointservicev1.FailpointAction_FAILPOINT_ACTION_ON
-		}
-		reg.RemainingFires = int32(min(state.RemainingFires, math.MaxInt32)) //nolint:gosec // clamped
-		switch {
-		case state.Once || state.RemainingFires == 1:
-			reg.Recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE
-		case state.RemainingFires > 1:
-			reg.Recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_TIMES
-		case reg.GetEnabled():
-			reg.Recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS
-		default:
-		}
-		info.Registrations = append(info.Registrations, reg)
+		info.Registrations = append(info.Registrations, &failpointservicev1.Registration{
+			Scope: state.Scope, Enabled: state.Enabled, Action: wireActions[state.Action],
+			Recurrence: wireRecurrences[state.Recurrence], RemainingFires: state.RemainingFires,
+		})
 	}
 	return info
+}
+
+// controlStatus maps a controller error to a status. An existing status and the end of
+// the context stay as they are.
+func controlStatus(err error) error {
+	switch {
+	case errors.Is(err, failpointcontrol.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, failpointcontrol.ErrLimit):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, failpoint.ErrRulesOwned), errors.Is(err, failpointcontrol.ErrProcessOwned), errors.Is(err, failpoint.ErrNotBlocked):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, failpoint.ErrRulesClosed), errors.Is(err, failpointcontrol.ErrClosed):
+		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, failpoint.ErrInvalidRules), errors.Is(err, failpointcontrol.ErrInvalidArgument):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Err()
+	}
+	return status.Error(codes.Internal, err.Error())
 }

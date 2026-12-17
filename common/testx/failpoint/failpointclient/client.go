@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/google/uuid"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -39,48 +39,32 @@ func (c *Client) Close() error {
 }
 
 // ErrorName selects an error from the server's declared-error catalog when passed to Return.
-type ErrorName string
-
-func (e ErrorName) Error() string { return string(e) }
+type ErrorName = failpointcontrol.ErrorName
 
 // RuleSet is the data form of testing.failpointRules.
-type RuleSet = failpoint.RuleSetSpec
+type RuleSet = failpointcontrol.RuleSetSpec
 
-type settings struct {
-	scope      map[string]string
-	recurrence failpointservicev1.FailpointRecurrence
-	requestID  string
-}
+// Option configures a by-name operation.
+type Option = failpointcontrol.Option
 
-type Option func(*settings)
+var (
+	WithScope     = failpointcontrol.WithScope
+	Once          = failpointcontrol.Once
+	WithRequestID = failpointcontrol.WithRequestID
+)
 
-// WithScope selects the exact scope for the operation. An empty scope means any execution.
-func WithScope(scope map[string]string) Option {
-	snapshot := maps.Clone(scope)
-	return func(s *settings) { s.scope = snapshot }
-}
-
-// Once makes an injection fire on the first matching execution.
-func Once() Option {
-	return func(s *settings) { s.recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE }
-}
-
-// WithRequestID sets the ID that makes an injection safe to retry: the service ignores a request whose
-// ID it already handled. Pass the same ID to a retry of a call whose outcome you did not see. Without it,
-// each call gets a new ID, which covers the retries that the gRPC transport makes of the same request.
-func WithRequestID(id string) Option {
-	return func(s *settings) { s.requestID = id }
-}
+var _ failpointcontrol.Control = (*Client)(nil)
 
 func target(key string, opts []Option) (t *failpointservicev1.Target, recurrence failpointservicev1.FailpointRecurrence, requestID string) {
-	s := settings{recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS}
-	for _, opt := range opts {
-		opt(&s)
+	s := failpointcontrol.ResolveOptions(opts...)
+	recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS
+	if s.Once {
+		recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE
 	}
-	if s.requestID == "" {
-		s.requestID = uuid.NewString()
+	if s.RequestID == "" {
+		s.RequestID = uuid.NewString()
 	}
-	return &failpointservicev1.Target{Key: key, Scope: s.scope}, s.recurrence, s.requestID
+	return &failpointservicev1.Target{Key: key, Scope: s.Scope}, recurrence, s.RequestID
 }
 
 // Return injects an error by message or, with ErrorName, by declared name.
@@ -148,15 +132,17 @@ func (c *Client) DisableAll(ctx context.Context) error {
 }
 
 // List returns the declared keys and current registration state.
-func (c *Client) List(ctx context.Context) ([]*failpointservicev1.FailpointInfo, error) {
+func (c *Client) List(ctx context.Context) ([]failpointcontrol.KeyState, error) {
 	request := &failpointservicev1.ListFailpointsRequest{}
-	var keys []*failpointservicev1.FailpointInfo
+	var keys []failpointcontrol.KeyState
 	for {
 		response, err := c.rpc.ListFailpoints(ctx, request)
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, response.GetFailpoints()...)
+		for _, info := range response.GetFailpoints() {
+			keys = append(keys, keyState(info))
+		}
 		request.PageToken = response.GetNextPageToken()
 		if request.GetPageToken() == "" {
 			return keys, nil
@@ -172,4 +158,40 @@ func (c *Client) ApplyRules(ctx context.Context, set RuleSet) error {
 	}
 	_, err = c.rpc.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: string(data)})
 	return err
+}
+
+var actions = map[failpointservicev1.FailpointAction]failpointcontrol.Action{
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_ON:     failpointcontrol.ActionOn,
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_RETURN: failpointcontrol.ActionReturn,
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_BLOCK:  failpointcontrol.ActionBlock,
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_PANIC:  failpointcontrol.ActionPanic,
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_PAUSE:  failpointcontrol.ActionPause,
+	failpointservicev1.FailpointAction_FAILPOINT_ACTION_CALL:   failpointcontrol.ActionCall,
+}
+
+var recurrences = map[failpointservicev1.FailpointRecurrence]failpointcontrol.Recurrence{
+	failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE:   failpointcontrol.RecurrenceOnce,
+	failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS: failpointcontrol.RecurrenceAlways,
+	failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_TIMES:  failpointcontrol.RecurrenceTimes,
+}
+
+func keyState(info *failpointservicev1.FailpointInfo) failpointcontrol.KeyState {
+	key := failpointcontrol.KeyState{Key: info.GetKey(), Description: info.GetDescription()}
+	switch info.GetKind() {
+	case failpointservicev1.FailpointKeyKind_FAILPOINT_KEY_KIND_FAULT:
+		key.Kind = failpoint.KeyKindFault
+	case failpointservicev1.FailpointKeyKind_FAILPOINT_KEY_KIND_SWITCH:
+		key.Kind = failpoint.KeyKindSwitch
+	default:
+	}
+	if info.GetKeyClass() == failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_EXACT_ONLY {
+		key.Class = failpoint.KeyClassExactOnly
+	}
+	for _, reg := range info.GetRegistrations() {
+		key.Registrations = append(key.Registrations, failpointcontrol.RegistrationState{
+			Scope: reg.GetScope(), Enabled: reg.GetEnabled(), Action: actions[reg.GetAction()],
+			Recurrence: recurrences[reg.GetRecurrence()], RemainingFires: reg.GetRemainingFires(),
+		})
+	}
+	return key
 }

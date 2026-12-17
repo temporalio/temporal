@@ -1,4 +1,4 @@
-package failpointservice
+package failpointcontrol
 
 import (
 	"context"
@@ -6,8 +6,6 @@ import (
 	"sync"
 
 	"go.temporal.io/testx/failpoint"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const maxRegistrations = 256
@@ -28,11 +26,11 @@ type registrations struct {
 	closed bool
 }
 
-func (r *registrations) options(target target, handle failpoint.Handle, recurrence failpoint.Recurrence) []failpoint.Option {
-	if recurrence != failpoint.Once {
+func (r *registrations) options(target target, handle failpoint.Handle, once bool) []failpoint.Option {
+	if !once {
 		return nil
 	}
-	return []failpoint.Option{recurrence, failpoint.OnLastFire(func() { r.disable(target, handle) })}
+	return []failpoint.Option{failpoint.Once, failpoint.OnLastFire(func() { r.disable(target, handle) })}
 }
 
 func (r *registrations) set(target target, handle failpoint.Handle, wait func(context.Context) error) error {
@@ -40,18 +38,18 @@ func (r *registrations) set(target target, handle failpoint.Handle, wait func(co
 	defer r.mu.Unlock()
 
 	if r.closed {
-		return status.Error(codes.Unavailable, "failpoint control is shutting down")
+		return ErrClosed
 	}
 	entries := r.owned[target.key.Name]
 	i := indexOf(entries, target.matcher)
 	if i < 0 && r.count >= maxRegistrations {
-		return status.Errorf(codes.ResourceExhausted, "remote failpoint registration limit of %d reached", maxRegistrations)
+		return errorf(ErrLimit, "remote failpoint registration limit of %d reached", maxRegistrations)
 	}
 	// The registry replaces what is registered for the same key and scope, which would disable a
-	// registration of the process itself. Only a registration of this service can be replaced.
+	// registration of the process itself. Only a registration of this controller can be replaced.
 	remove, ok := r.trySet(target, handle, entries, i)
 	if !ok {
-		return status.Errorf(codes.FailedPrecondition, "failpoint %q is registered by the process for this scope", target.key.Name)
+		return errorf(ErrProcessOwned, "failpoint %q is registered by the process for this scope", target.key.Name)
 	}
 	entry := registration{
 		matcher: target.matcher,

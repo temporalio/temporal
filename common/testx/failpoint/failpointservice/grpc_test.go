@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointclient"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	"go.temporal.io/testx/failpoint/failpointgrpc"
 	"go.temporal.io/testx/failpoint/failpointservice"
+	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,12 +27,12 @@ var (
 	remoteTenant = failpoint.NewDimension("tenant")
 )
 
-type remoteSuite struct {
-	parallelsuite.Suite[*remoteSuite]
+type grpcSuite struct {
+	parallelsuite.Suite[*grpcSuite]
 }
 
-func TestRemoteSuite(t *testing.T) {
-	parallelsuite.Run(t, &remoteSuite{})
+func TestGRPCSuite(t *testing.T) {
+	parallelsuite.Run(t, &grpcSuite{})
 }
 
 // start serves a registry on a loopback listener and returns a client of it.
@@ -39,6 +41,12 @@ func start(t *testing.T, opts ...failpointservice.Option) (*failpoint.Registry, 
 	registry := failpoint.NewRegistry()
 	server := grpc.NewServer()
 	closeService := failpointservice.Register(server, registry, opts...)
+	t.Cleanup(closeService)
+	return registry, connect(t, server), closeService
+}
+
+func connect(t *testing.T, server *grpc.Server) *failpointclient.Client {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() { _ = server.Serve(listener) }()
@@ -46,10 +54,10 @@ func start(t *testing.T, opts ...failpointservice.Option) (*failpoint.Registry, 
 	client, err := failpointclient.New(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	return registry, client, closeService
+	return client
 }
 
-func (s *remoteSuite) TestRegister() {
+func (s *grpcSuite) TestRegister() {
 	registry, client, closeService := start(s.T())
 	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
@@ -65,13 +73,13 @@ func (s *remoteSuite) TestRegister() {
 	s.NoError(remoteFault.Fail(ctx, registry))
 }
 
-func (s *remoteSuite) TestRegisterWithoutRegistry() {
+func (s *grpcSuite) TestRegisterWithoutRegistry() {
 	server := grpc.NewServer()
 	failpointservice.Register(server, nil)()
 	s.Empty(server.GetServiceInfo())
 }
 
-func (s *remoteSuite) TestRemoteScopesAndListing() {
+func (s *grpcSuite) TestScopesAndListing() {
 	registry, client, _ := start(s.T(), failpointservice.WithDimensions(map[string]failpoint.Dimension{"tenant": remoteTenant}))
 	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
@@ -88,10 +96,10 @@ func (s *remoteSuite) TestRemoteScopesAndListing() {
 	s.NoError(err)
 	var listed []string
 	for _, info := range infos {
-		listed = append(listed, info.GetKey())
-		if info.GetKey() == remoteFault.Name() {
-			s.Len(info.GetRegistrations(), 1)
-			s.Equal(map[string]string{"tenant": "acme"}, info.GetRegistrations()[0].GetScope())
+		listed = append(listed, info.Key)
+		if info.Key == remoteFault.Name() {
+			s.Len(info.Registrations, 1)
+			s.Equal(map[string]string{"tenant": "acme"}, info.Registrations[0].Scope)
 		}
 	}
 	s.Contains(listed, remoteFault.Name())
@@ -105,14 +113,14 @@ func (s *remoteSuite) TestRemoteScopesAndListing() {
 	s.False(remoteSwitch.Trip(s.Context(), registry))
 }
 
-func (s *remoteSuite) TestRemoteHoldsAndPanic() {
+func (s *grpcSuite) TestHoldsAndPanic() {
 	registry, client, _ := start(s.T())
 	ctx, cancel := context.WithTimeout(s.Context(), 20*time.Second)
 	defer cancel()
 
 	s.NoError(client.Block(ctx, remoteFault.Name()))
 	held := make(chan error, 1)
-	go func() { held <- remoteFault.Fail(s.Context(), registry) }()
+	go func() { held <- remoteFault.Fail(ctx, registry) }()
 	s.NoError(client.WaitForBlock(ctx, remoteFault.Name()))
 	select {
 	case <-held:
@@ -126,7 +134,7 @@ func (s *remoteSuite) TestRemoteHoldsAndPanic() {
 	s.PanicsWithError("boom", func() { _ = remoteFault.Fail(ctx, registry) })
 }
 
-func (s *remoteSuite) TestRemoteRules() {
+func (s *grpcSuite) TestRules() {
 	registry, client, _ := start(s.T())
 	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
@@ -141,7 +149,7 @@ func (s *remoteSuite) TestRemoteRules() {
 	s.False(remoteSwitch.Trip(s.Context(), registry))
 }
 
-func (s *remoteSuite) TestCleanupIsReachableThroughTheFaultInterceptor() {
+func (s *grpcSuite) TestCleanupIsReachableThroughTheFaultInterceptor() {
 	registry := failpoint.NewRegistry()
 	server := grpc.NewServer(grpc.UnaryInterceptor(failpointgrpc.UnaryServerInterceptor(registry, nil)))
 	failpointservice.Register(server, registry)
@@ -163,7 +171,7 @@ func (s *remoteSuite) TestCleanupIsReachableThroughTheFaultInterceptor() {
 	s.False(registry.Configured())
 }
 
-func (s *remoteSuite) TestRemoteDoesNotReplaceARegistrationOfTheProcess() {
+func (s *grpcSuite) TestDoesNotReplaceARegistrationOfTheProcess() {
 	registry, client, _ := start(s.T())
 	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
@@ -172,7 +180,7 @@ func (s *remoteSuite) TestRemoteDoesNotReplaceARegistrationOfTheProcess() {
 	waitBlocked := local.Block().WaitBlocked
 	registry.Set(local, failpoint.AnyScope)
 	held := make(chan error, 1)
-	go func() { held <- remoteFault.Fail(s.Context(), registry) }()
+	go func() { held <- remoteFault.Fail(ctx, registry) }()
 	s.NoError(waitBlocked(ctx))
 
 	err := client.Return(ctx, remoteFault.Name(), errors.New("remote"))
@@ -189,25 +197,94 @@ func (s *remoteSuite) TestRemoteDoesNotReplaceARegistrationOfTheProcess() {
 	s.ErrorContains(remoteFault.Fail(ctx, registry), "second")
 }
 
-func (s *remoteSuite) TestLocalClient() {
-	registry := failpoint.NewRegistry()
-	client, closeLocal, err := failpointservice.NewLocalClient(registry)
-	s.NoError(err)
-	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
-	defer cancel()
-
-	s.NoError(client.Return(ctx, remoteFault.Name(), errors.New("injected locally"), failpointclient.Once()))
-	s.ErrorContains(remoteFault.Fail(ctx, registry), "injected locally")
-	s.NoError(remoteFault.Fail(ctx, registry), "the injection fires once")
-
-	s.NoError(client.Block(ctx, remoteFault.Name()))
-	held := make(chan error, 1)
-	go func() { held <- remoteFault.Fail(ctx, registry) }()
-	s.NoError(client.WaitForBlock(ctx, remoteFault.Name()))
-	s.Empty(held)
-
-	// Closing releases what the client installed.
-	closeLocal()
-	s.NoError(s.Rcv(held))
-	s.NoError(remoteFault.Fail(ctx, registry))
+func (s *grpcSuite) TestControlImplementations() {
+	for _, impl := range []struct {
+		name string
+		make func(*testing.T, *failpointcontrol.Controller) failpointcontrol.Control
+	}{
+		{"in process", func(_ *testing.T, controller *failpointcontrol.Controller) failpointcontrol.Control {
+			return controller
+		}},
+		{"gRPC", func(t *testing.T, controller *failpointcontrol.Controller) failpointcontrol.Control {
+			server := grpc.NewServer()
+			failpointservicev1.RegisterFailpointServiceServer(server, failpointservice.NewFromController(controller))
+			return connect(t, server)
+		}},
+	} {
+		s.Run(impl.name, func(s *grpcSuite) {
+			for _, tc := range []struct {
+				name string
+				test func(*grpcSuite, failpointcontrol.Control, *failpoint.Registry)
+			}{
+				{"scoped one-shot and list", func(s *grpcSuite, control failpointcontrol.Control, registry *failpoint.Registry) {
+					ctx := s.Context()
+					scope := failpointcontrol.WithScope(map[string]string{"tenant": "acme"})
+					s.NoError(control.Return(ctx, remoteFault.Name(), errors.New("injected"), scope, failpointcontrol.Once()))
+					s.NoError(control.EnableSwitch(ctx, remoteSwitch.Name()))
+					keys, err := control.List(ctx)
+					s.NoError(err)
+					s.Contains(keys, failpointcontrol.KeyState{
+						Key: remoteFault.Name(), Kind: failpoint.KeyKindFault, Description: "A fault key of the remote tests.",
+						Registrations: []failpointcontrol.RegistrationState{{
+							Scope: map[string]string{"tenant": "acme"}, Enabled: true, Action: failpointcontrol.ActionReturn,
+							Recurrence: failpointcontrol.RecurrenceOnce, RemainingFires: 1,
+						}},
+					})
+					s.Contains(keys, failpointcontrol.KeyState{
+						Key: remoteSwitch.Name(), Kind: failpoint.KeyKindSwitch, Description: "A switch of the remote tests.",
+						Registrations: []failpointcontrol.RegistrationState{{
+							Enabled: true, Action: failpointcontrol.ActionOn, Recurrence: failpointcontrol.RecurrenceAlways,
+						}},
+					})
+					s.NoError(remoteFault.Fail(ctx, registry, remoteTenant.Is("other")))
+					s.EqualError(remoteFault.Fail(ctx, registry, remoteTenant.Is("acme")), "injected")
+					s.NoError(remoteFault.Fail(ctx, registry, remoteTenant.Is("acme")))
+					s.True(remoteSwitch.Trip(ctx, registry))
+					s.NoError(control.DisableAll(ctx))
+					s.False(remoteSwitch.Trip(ctx, registry))
+				}},
+				{"block and release", func(s *grpcSuite, control failpointcontrol.Control, registry *failpoint.Registry) {
+					ctx := s.Context()
+					s.NoError(control.Block(ctx, remoteFault.Name()))
+					held := make(chan error, 1)
+					go func() { held <- remoteFault.Fail(ctx, registry) }()
+					s.NoError(control.WaitForBlock(ctx, remoteFault.Name()))
+					s.Empty(held)
+					s.NoError(control.Disable(ctx, remoteFault.Name()))
+					s.NoError(s.Rcv(held))
+				}},
+				{"pause and panic", func(s *grpcSuite, control failpointcontrol.Control, registry *failpoint.Registry) {
+					ctx := s.Context()
+					s.NoError(control.Pause(ctx, remoteFault.Name(), time.Hour))
+					handle := registry.Get(remoteFault, failpoint.AnyScope)
+					s.NotNil(handle)
+					held := make(chan error, 1)
+					go func() { held <- remoteFault.Fail(ctx, registry) }()
+					s.AwaitTrue(func() bool { return handle.TotalFires() == 1 })
+					s.Empty(held)
+					s.NoError(control.Panic(ctx, remoteFault.Name(), "boom"))
+					s.NoError(s.Rcv(held))
+					s.PanicsWithError("boom", func() { _ = remoteFault.Fail(ctx, registry) })
+				}},
+				{"rules", func(s *grpcSuite, control failpointcontrol.Control, registry *failpoint.Registry) {
+					ctx := s.Context()
+					s.NoError(control.ApplyRules(ctx, failpointcontrol.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+						Key: remoteSwitch.Name(), Scope: map[string]string{"tenant": "acme"},
+						ActivationProbability: new(1.0), FireProbability: new(1.0),
+					}}}))
+					s.True(remoteSwitch.Trip(ctx, registry, remoteTenant.Is("acme")))
+					s.False(remoteSwitch.Trip(ctx, registry))
+					s.NoError(control.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}))
+					s.False(remoteSwitch.Trip(ctx, registry, remoteTenant.Is("acme")))
+				}},
+			} {
+				s.Run(tc.name, func(s *grpcSuite) {
+					registry := failpoint.NewRegistry()
+					controller := failpointcontrol.NewController(registry, failpointcontrol.WithDimensions(map[string]failpoint.Dimension{"tenant": remoteTenant}))
+					s.T().Cleanup(controller.Close)
+					tc.test(s, impl.make(s.T(), controller), registry)
+				})
+			}
+		})
+	}
 }

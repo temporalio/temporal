@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
@@ -29,7 +30,7 @@ func (s *listSuite) TestListFollowsNextPageToken() {
 	client := &Client{rpc: rpc}
 	keys, err := client.List(s.Context())
 	s.NoError(err)
-	s.Equal([]*failpointservicev1.FailpointInfo{first, last}, keys)
+	s.Equal([]failpointcontrol.KeyState{{Key: first.GetKey()}, {Key: last.GetKey()}}, keys)
 }
 
 type listRPC struct {
