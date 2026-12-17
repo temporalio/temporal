@@ -4,11 +4,14 @@ package authorization
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/util"
 )
 
 const (
@@ -56,6 +59,39 @@ type Authorizer interface {
 }
 
 // @@@SNIPEND
+
+type notFoundError struct {
+	err error
+}
+
+// NewNotFoundError returns an authorization rejection that the caller sees as NotFound,
+// even when ExposeAuthorizerErrors is disabled. It is for missing or hidden resources
+// (such as a Nexus endpoint), not for failures in checking authorization itself, and is
+// counted as unauthorized rather than as an authorizer failure.
+func NewNotFoundError(msg string) error {
+	return &notFoundError{err: serviceerror.NewNotFound(msg)}
+}
+
+func (e *notFoundError) Error() string {
+	return e.err.Error()
+}
+
+func (e *notFoundError) Unwrap() error {
+	return e.err
+}
+
+// ErrorTypeName reports the NotFound's type name so error-type metrics don't see the marker.
+func (e *notFoundError) ErrorTypeName() string {
+	return util.ErrorType(e.err)
+}
+
+// NotFoundError returns the NotFound made with NewNotFoundError in err's chain, or nil.
+func NotFoundError(err error) error {
+	if nfErr, ok := errors.AsType[*notFoundError](err); ok {
+		return nfErr.Unwrap()
+	}
+	return nil
+}
 
 type hasNamespace interface {
 	GetNamespace() string
