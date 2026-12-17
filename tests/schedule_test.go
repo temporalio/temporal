@@ -60,6 +60,18 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+const (
+	// fastInterval is the shortest interval that reliably ticks once per second.
+	fastInterval = 1 * time.Second
+	// noOpInterval is long enough that no spec tick fires during a test.
+	noOpInterval = 1 * time.Hour
+	// shortIdleTime is the CHASM IdleTime used by idle-close tests: short enough
+	// to keep tests fast, long enough to be reached reliably under load.
+	shortIdleTime = 3 * time.Second
+	// neverWindow is how long a Never check waits to confirm a condition stays false.
+	neverWindow = 5 * time.Second
+)
+
 type ScheduleSuite struct {
 	parallelsuite.Suite[*ScheduleSuite]
 }
@@ -89,18 +101,6 @@ func scheduleCommonOpts(t *testing.T) []testcore.TestOption {
 	}
 	return opts
 }
-
-const (
-	// fastInterval is the shortest interval that reliably ticks once per second.
-	fastInterval = 1 * time.Second
-	// noOpInterval is long enough that no spec tick fires during a test.
-	noOpInterval = 1 * time.Hour
-	// shortIdleTime is the CHASM IdleTime used by idle-close tests: short enough
-	// to keep tests fast, long enough to be reached reliably under load.
-	shortIdleTime = 3 * time.Second
-	// neverWindow is how long a Never check waits to confirm a condition stays false.
-	neverWindow = 5 * time.Second
-)
 
 // intervalSpec is the single-interval schedule spec used by most tests.
 func intervalSpec(every time.Duration) *schedulepb.ScheduleSpec {
