@@ -1,6 +1,7 @@
 package testonlyargs
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -59,5 +60,39 @@ func notGuarded(h hooks.TestHooks, i *impl, t task) {
 	}
 	if !hooks.Enabled {
 		hooks.Get(h, key, scope(i.Lookup("a"))) // want `argument of Get runs even when test hooks are off`
+	}
+}
+
+var (
+	faultKey  = hooks.NewFaultKey("testonlyargs.fault", "Inject a fault.")
+	valueKey  = hooks.NewValueKey[int]("testonlyargs.value", "Inject a value.")
+	switchKey = hooks.NewSwitch("testonlyargs.switch", "Enable a branch.")
+)
+
+func keyWork(ctx context.Context, r *hooks.Registry, i *impl) {
+	faultKey.Fail(ctx, r, hooks.ScopeValue(i.Lookup("a")))    // want `argument of Fail runs even when test hooks are off`
+	faultKey.FailWith(ctx, r, i.Lookup("a"))                  // want `argument of FailWith runs even when test hooks are off`
+	faultKey.Execute(ctx, r, hooks.ScopeValue(i.Lookup("a"))) // want `argument of Execute runs even when test hooks are off`
+	faultKey.ExecuteWith(ctx, r, i.Lookup("a"))               // want `argument of ExecuteWith runs even when test hooks are off`
+	faultKey.FailCtx(ctx, hooks.ScopeValue(i.Lookup("a")))    // want `argument of FailCtx runs even when test hooks are off`
+	faultKey.ExecuteCtx(ctx, hooks.ScopeValue(i.Lookup("a"))) // want `argument of ExecuteCtx runs even when test hooks are off`
+	valueKey.Execute(ctx, r, hooks.ScopeValue(i.Lookup("a"))) // want `argument of Execute runs even when test hooks are off`
+	valueKey.ExecuteCtx(ctx, hooks.ScopeValue(i.Lookup("a"))) // want `argument of ExecuteCtx runs even when test hooks are off`
+	switchKey.Trip(r, hooks.ScopeValue(i.Lookup("a")))        // want `argument of Trip runs even when test hooks are off`
+	switchKey.TripCtx(ctx, hooks.ScopeValue(i.Lookup("a")))   // want `argument of TripCtx runs even when test hooks are off`
+}
+
+func guardedKeys(ctx context.Context, r *hooks.Registry, i *impl) {
+	if hooks.Enabled {
+		faultKey.Fail(ctx, r, hooks.ScopeValue(i.Lookup("a")))
+		faultKey.FailWith(ctx, r, i.Lookup("a"))
+		faultKey.Execute(ctx, r, hooks.ScopeValue(i.Lookup("a")))
+		faultKey.ExecuteWith(ctx, r, i.Lookup("a"))
+		faultKey.FailCtx(ctx, hooks.ScopeValue(i.Lookup("a")))
+		faultKey.ExecuteCtx(ctx, hooks.ScopeValue(i.Lookup("a")))
+		valueKey.Execute(ctx, r, hooks.ScopeValue(i.Lookup("a")))
+		valueKey.ExecuteCtx(ctx, hooks.ScopeValue(i.Lookup("a")))
+		switchKey.Trip(r, hooks.ScopeValue(i.Lookup("a")))
+		switchKey.TripCtx(ctx, hooks.ScopeValue(i.Lookup("a")))
 	}
 }

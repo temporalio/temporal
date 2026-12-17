@@ -6,24 +6,36 @@ import (
 	"go/types"
 )
 
+const testOnlyFailpointPath = failpointPath + "/testonlyfailpoint"
+
 // testOnlyPaths are the packages whose Get and Call compile to nothing without the test_dep build
 // tag. The server's testhooks package forwards to the first.
 var testOnlyPaths = map[string]bool{
-	failpointPath + "/testonlyfailpoint":             true,
+	testOnlyFailpointPath:                            true,
 	"go.temporal.io/server/common/testing/testhooks": true,
 }
 
 var testOnlyFuncs = map[string]bool{"Get": true, "Call": true}
+
+var testOnlyMethods = map[string]bool{
+	"Fail": true, "FailWith": true, "FailCtx": true,
+	"Execute": true, "ExecuteWith": true, "ExecuteCtx": true,
+	"Trip": true, "TripCtx": true,
+}
 
 // checkTestOnlyArgs reports an argument of a test-only failpoint call that does work. Without
 // test_dep the call is empty and the compiler removes it, but only an argument that is a plain
 // expression goes with it. A call in `if Enabled { ... }` is exempt, because the block goes.
 func (c *checker) checkTestOnlyArgs(call *ast.CallExpr) {
 	fn := c.calledFunc(call)
-	if fn == nil || fn.Pkg() == nil || !testOnlyPaths[fn.Pkg().Path()] || !testOnlyFuncs[fn.Name()] {
+	if fn == nil || fn.Pkg() == nil || !testOnlyPaths[fn.Pkg().Path()] {
 		return
 	}
-	if fn.Type().(*types.Signature).Recv() != nil || c.inEnabledGuard() {
+	checked := testOnlyFuncs[fn.Name()]
+	if fn.Type().(*types.Signature).Recv() != nil {
+		checked = fn.Pkg().Path() == testOnlyFailpointPath && testOnlyMethods[fn.Name()]
+	}
+	if !checked || c.inEnabledGuard() {
 		return
 	}
 	for _, arg := range call.Args {

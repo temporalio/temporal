@@ -27,14 +27,17 @@
 // taken before the call, including anywhere in an enclosing loop or in a closure that may run later.
 //
 // The analyzer also checks the arguments of Get and Call of testonlyfailpoint, and of the server's
-// testhooks package that forwards to it. Without the test_dep build tag these calls are empty and
+// testhooks package that forwards to it. It also checks the guarded execution methods on
+// testonlyfailpoint keys. Without the test_dep build tag these calls are empty and
 // the compiler removes them, but an argument that does work would still run on every call in
 // production. An argument must be a constant, a variable, a field, a getter (a method of a
 // concrete type without arguments), or a conversion of one of those. A call inside
 // `if testonlyfailpoint.Enabled { ... }` may use any argument, because the compiler removes the block.
 //
 // Calls to failpoint.NewSwitch and failpoint.NewFaultKey must be part of a package-level var
-// initializer and outside any function literal. This registers each key once during package
+// initializer and outside any function literal. The same applies to testonlyfailpoint.NewSwitch,
+// testonlyfailpoint.NewFaultKey, testonlyfailpoint.NewValueKey, the core wrapper constructors,
+// and DeclareError in both packages. This registers each declaration once during package
 // initialization, so it is available when rules are configured. The declaration check includes
 // _test.go files and exempts the failpoint package and its own tests. Silence a declaration with
 // //nolint:failpointlint // followed by a reason.

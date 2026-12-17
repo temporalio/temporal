@@ -4,6 +4,7 @@ import (
 	"unsafe"
 
 	fp "go.temporal.io/testx/failpoint"
+	hooks "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 var packageSwitch = fp.NewSwitch("a.switch", "package-level switch")
@@ -17,6 +18,13 @@ var packageWrapper2 = fp.NewWrapper2("a.wrapper2", "a call", func(int) []fp.Scop
 var (
 	packageFault = fp.NewFaultKey("a.fault", "package-level fault")
 	packageKeys  = []fp.Switch{keepSwitch(fp.NewSwitch("a.nested", "nested initializer"))}
+)
+
+var (
+	packageTestFault  = hooks.NewFaultKey("a.testFault", "package-level fault")
+	packageTestValue  = hooks.NewValueKey[int]("a.testValue", "package-level value")
+	packageTestSwitch = hooks.NewSwitch("a.testSwitch", "package-level switch")
+	packageTestError  = hooks.DeclareError("a.TestErr", nil)
 )
 
 func keepSwitch(key fp.Switch) fp.Switch { return key }
@@ -42,6 +50,13 @@ func localWrappers() {
 
 func localError() {
 	_ = fp.DeclareError("a.LocalErr", nil) // want `declare failpoint keys at package level`
+}
+
+func localTestKeys() {
+	_ = hooks.NewFaultKey("a.localTestFault", "local fault")      // want `declare failpoint keys at package level`
+	_ = hooks.NewValueKey[int]("a.localTestValue", "local value") // want `declare failpoint keys at package level`
+	_ = hooks.NewSwitch("a.localTestSwitch", "local switch")      // want `declare failpoint keys at package level`
+	_ = hooks.DeclareError("a.LocalTestErr", nil)                 // want `declare failpoint keys at package level`
 }
 
 func localVar() {

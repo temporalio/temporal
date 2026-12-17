@@ -8,17 +8,25 @@ import (
 	"strings"
 )
 
-var declarationFuncs = map[string]string{
-	"NewSwitch":    failpointPath,
-	"NewFaultKey":  failpointPath,
-	"DeclareError": failpointPath,
-	"NewWrapper":   failpointPath,
-	"NewWrapper2":  failpointPath,
+var declarationFuncs = map[string]map[string]bool{
+	failpointPath: {
+		"NewSwitch":    true,
+		"NewFaultKey":  true,
+		"DeclareError": true,
+		"NewWrapper":   true,
+		"NewWrapper2":  true,
+	},
+	testOnlyFailpointPath: {
+		"NewSwitch":    true,
+		"NewFaultKey":  true,
+		"NewValueKey":  true,
+		"DeclareError": true,
+	},
 }
 
 func (c *checker) checkDeclaration(call *ast.CallExpr, file *ast.File) {
 	fn := c.calledFunc(call)
-	if fn == nil || fn.Pkg() == nil || declarationFuncs[fn.Name()] != fn.Pkg().Path() || fn.Type().(*types.Signature).Recv() != nil {
+	if fn == nil || fn.Pkg() == nil || !declarationFuncs[fn.Pkg().Path()][fn.Name()] || fn.Type().(*types.Signature).Recv() != nil {
 		return
 	}
 	if c.inPackageInitializer() || c.declarationSuppressed(file) {
