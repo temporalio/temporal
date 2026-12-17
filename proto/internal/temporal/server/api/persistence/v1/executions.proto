@@ -18,6 +18,7 @@ import "temporal/api/worker/v1/message.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/server/api/clock/v1/message.proto";
 import "temporal/server/api/enums/v1/common.proto";
+import "temporal/server/api/enums/v1/replication.proto";
 import "temporal/server/api/enums/v1/nexus.proto";
 import "temporal/server/api/enums/v1/task.proto";
 import "temporal/server/api/enums/v1/workflow.proto";
@@ -341,6 +342,26 @@ message WorkflowExecutionInfo {
 
   // The workflow's session binding. Unset when the workflow is not bound to a worker.
   SessionState session_state = 120;
+
+  // Sync replication barriers, keyed by purpose ("start", "act-dispatch/<scheduled_event_id>",
+  // "act-complete/<scheduled_event_id>"). Consumers of the barrier's transition (task dispatch,
+  // API responses) are held until the passive confirms it has the transition.
+  // Replicated with the rest of the execution info.
+  map<string, ReplicationBarrier> replication_barriers = 200;
+}
+
+// ReplicationBarrier is one sync-replication barrier of a workflow execution.
+message ReplicationBarrier {
+  // The transition whose consumers are held.
+  VersionedTransition versioned_transition = 1;
+  // Barrier deadline. With ON_UNAVAILABLE_ASYNC the barrier is released once the deadline has passed.
+  google.protobuf.Timestamp deadline = 2;
+  temporal.server.api.enums.v1.SyncReplicationOnUnavailable on_unavailable = 3;
+  // Durable, monotonic ASYNC fallback: once true the barrier is released forever.
+  bool async_released = 4;
+  // Cluster that wrote the barrier. On any other cluster the barrier is satisfied once the
+  // transition is present locally (the origin had it when it wrote it).
+  string origin_cluster = 5;
 }
 
 // Note: This is experimental and could change in the near future.

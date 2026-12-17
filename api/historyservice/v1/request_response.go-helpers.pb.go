@@ -6183,3 +6183,77 @@ func (this *OrphanedChildReplacementInfo) Equal(that interface{}) bool {
 
 	return proto.Equal(this, that1)
 }
+
+// Marshal an object of type EnsureReplicatedRequest to the protobuf v3 wire format
+func (val *EnsureReplicatedRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type EnsureReplicatedRequest from the protobuf v3 wire format
+func (val *EnsureReplicatedRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *EnsureReplicatedRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two EnsureReplicatedRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *EnsureReplicatedRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *EnsureReplicatedRequest
+	switch t := that.(type) {
+	case *EnsureReplicatedRequest:
+		that1 = t
+	case EnsureReplicatedRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type EnsureReplicatedResponse to the protobuf v3 wire format
+func (val *EnsureReplicatedResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type EnsureReplicatedResponse from the protobuf v3 wire format
+func (val *EnsureReplicatedResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *EnsureReplicatedResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two EnsureReplicatedResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *EnsureReplicatedResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *EnsureReplicatedResponse
+	switch t := that.(type) {
+	case *EnsureReplicatedResponse:
+		that1 = t
+	case EnsureReplicatedResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}

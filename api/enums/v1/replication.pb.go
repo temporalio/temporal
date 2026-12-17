@@ -257,6 +257,212 @@ func (ReplicationFlowControlCommand) EnumDescriptor() ([]byte, []int) {
 	return file_temporal_server_api_enums_v1_replication_proto_rawDescGZIP(), []int{2}
 }
 
+// SyncReplicationOnUnavailable is the per-request OnUnavailable policy of sync replication:
+// what to do when the passive cannot confirm a replicated transition.
+type SyncReplicationOnUnavailable int32
+
+const (
+	SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED SyncReplicationOnUnavailable = 0
+	// Reject before commit when the passive is known degraded; return an "unconfirmed" error
+	// after commit when the barrier deadline passes. Held consumers stay held.
+	SYNC_REPLICATION_ON_UNAVAILABLE_FAIL SyncReplicationOnUnavailable = 1
+	// Fall back to asynchronous replication (durably recorded) and tell the caller.
+	SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC SyncReplicationOnUnavailable = 2
+)
+
+// Enum value maps for SyncReplicationOnUnavailable.
+var (
+	SyncReplicationOnUnavailable_name = map[int32]string{
+		0: "SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED",
+		1: "SYNC_REPLICATION_ON_UNAVAILABLE_FAIL",
+		2: "SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC",
+	}
+	SyncReplicationOnUnavailable_value = map[string]int32{
+		"SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED": 0,
+		"SYNC_REPLICATION_ON_UNAVAILABLE_FAIL":        1,
+		"SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC":       2,
+	}
+)
+
+func (x SyncReplicationOnUnavailable) Enum() *SyncReplicationOnUnavailable {
+	p := new(SyncReplicationOnUnavailable)
+	*p = x
+	return p
+}
+
+func (x SyncReplicationOnUnavailable) String() string {
+	switch x {
+	case SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED:
+		return "Unspecified"
+	case SYNC_REPLICATION_ON_UNAVAILABLE_FAIL:
+		return "Fail"
+	case SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC:
+		return "Async"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (SyncReplicationOnUnavailable) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_api_enums_v1_replication_proto_enumTypes[3].Descriptor()
+}
+
+func (SyncReplicationOnUnavailable) Type() protoreflect.EnumType {
+	return &file_temporal_server_api_enums_v1_replication_proto_enumTypes[3]
+}
+
+func (x SyncReplicationOnUnavailable) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SyncReplicationOnUnavailable.Descriptor instead.
+func (SyncReplicationOnUnavailable) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_api_enums_v1_replication_proto_rawDescGZIP(), []int{3}
+}
+
+// SyncReplicationStatus is the replication outcome reported to a sync-replication caller.
+type SyncReplicationStatus int32
+
+const (
+	SYNC_REPLICATION_STATUS_UNSPECIFIED SyncReplicationStatus = 0
+	// The passive confirmed it has the transition.
+	SYNC_REPLICATION_STATUS_CONFIRMED SyncReplicationStatus = 1
+	// The request fell back to asynchronous replication.
+	SYNC_REPLICATION_STATUS_ASYNC_FALLBACK SyncReplicationStatus = 2
+)
+
+// Enum value maps for SyncReplicationStatus.
+var (
+	SyncReplicationStatus_name = map[int32]string{
+		0: "SYNC_REPLICATION_STATUS_UNSPECIFIED",
+		1: "SYNC_REPLICATION_STATUS_CONFIRMED",
+		2: "SYNC_REPLICATION_STATUS_ASYNC_FALLBACK",
+	}
+	SyncReplicationStatus_value = map[string]int32{
+		"SYNC_REPLICATION_STATUS_UNSPECIFIED":    0,
+		"SYNC_REPLICATION_STATUS_CONFIRMED":      1,
+		"SYNC_REPLICATION_STATUS_ASYNC_FALLBACK": 2,
+	}
+)
+
+func (x SyncReplicationStatus) Enum() *SyncReplicationStatus {
+	p := new(SyncReplicationStatus)
+	*p = x
+	return p
+}
+
+func (x SyncReplicationStatus) String() string {
+	switch x {
+	case SYNC_REPLICATION_STATUS_UNSPECIFIED:
+		return "Unspecified"
+	case SYNC_REPLICATION_STATUS_CONFIRMED:
+		return "Confirmed"
+	case SYNC_REPLICATION_STATUS_ASYNC_FALLBACK:
+		return "AsyncFallback"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (SyncReplicationStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_api_enums_v1_replication_proto_enumTypes[4].Descriptor()
+}
+
+func (SyncReplicationStatus) Type() protoreflect.EnumType {
+	return &file_temporal_server_api_enums_v1_replication_proto_enumTypes[4]
+}
+
+func (x SyncReplicationStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SyncReplicationStatus.Descriptor instead.
+func (SyncReplicationStatus) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_api_enums_v1_replication_proto_rawDescGZIP(), []int{4}
+}
+
+// EnsureReplicatedResult is the passive's answer to an EnsureReplicated barrier request.
+type EnsureReplicatedResult int32
+
+const (
+	ENSURE_REPLICATED_RESULT_UNSPECIFIED EnsureReplicatedResult = 0
+	// The passive has the requested versioned transition and the run is its current, non-zombie run.
+	ENSURE_REPLICATED_RESULT_OK EnsureReplicatedResult = 1
+	// The receiver is active for the namespace and does not have the transition; it never pulls.
+	ENSURE_REPLICATED_RESULT_NOT_ACTIVE EnsureReplicatedResult = 2
+	// The source could not produce a sync artifact yet (e.g. buffered events).
+	ENSURE_REPLICATED_RESULT_NOT_READY EnsureReplicatedResult = 3
+	// The run exists on the receiver but is a zombie (another run is current).
+	ENSURE_REPLICATED_RESULT_ZOMBIE EnsureReplicatedResult = 4
+	// Any other failure (including NotFound on the source). The receiver never deletes local state.
+	ENSURE_REPLICATED_RESULT_ERROR EnsureReplicatedResult = 5
+)
+
+// Enum value maps for EnsureReplicatedResult.
+var (
+	EnsureReplicatedResult_name = map[int32]string{
+		0: "ENSURE_REPLICATED_RESULT_UNSPECIFIED",
+		1: "ENSURE_REPLICATED_RESULT_OK",
+		2: "ENSURE_REPLICATED_RESULT_NOT_ACTIVE",
+		3: "ENSURE_REPLICATED_RESULT_NOT_READY",
+		4: "ENSURE_REPLICATED_RESULT_ZOMBIE",
+		5: "ENSURE_REPLICATED_RESULT_ERROR",
+	}
+	EnsureReplicatedResult_value = map[string]int32{
+		"ENSURE_REPLICATED_RESULT_UNSPECIFIED": 0,
+		"ENSURE_REPLICATED_RESULT_OK":          1,
+		"ENSURE_REPLICATED_RESULT_NOT_ACTIVE":  2,
+		"ENSURE_REPLICATED_RESULT_NOT_READY":   3,
+		"ENSURE_REPLICATED_RESULT_ZOMBIE":      4,
+		"ENSURE_REPLICATED_RESULT_ERROR":       5,
+	}
+)
+
+func (x EnsureReplicatedResult) Enum() *EnsureReplicatedResult {
+	p := new(EnsureReplicatedResult)
+	*p = x
+	return p
+}
+
+func (x EnsureReplicatedResult) String() string {
+	switch x {
+	case ENSURE_REPLICATED_RESULT_UNSPECIFIED:
+		return "Unspecified"
+	case ENSURE_REPLICATED_RESULT_OK:
+		return "Ok"
+	case ENSURE_REPLICATED_RESULT_NOT_ACTIVE:
+		return "NotActive"
+	case ENSURE_REPLICATED_RESULT_NOT_READY:
+		return "NotReady"
+	case ENSURE_REPLICATED_RESULT_ZOMBIE:
+		return "Zombie"
+	case ENSURE_REPLICATED_RESULT_ERROR:
+		return "Error"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (EnsureReplicatedResult) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_api_enums_v1_replication_proto_enumTypes[5].Descriptor()
+}
+
+func (EnsureReplicatedResult) Type() protoreflect.EnumType {
+	return &file_temporal_server_api_enums_v1_replication_proto_enumTypes[5]
+}
+
+func (x EnsureReplicatedResult) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EnsureReplicatedResult.Descriptor instead.
+func (EnsureReplicatedResult) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_api_enums_v1_replication_proto_rawDescGZIP(), []int{5}
+}
+
 var File_temporal_server_api_enums_v1_replication_proto protoreflect.FileDescriptor
 
 const file_temporal_server_api_enums_v1_replication_proto_rawDesc = "" +
@@ -285,7 +491,22 @@ const file_temporal_server_api_enums_v1_replication_proto_rawDesc = "" +
 	"\x1dReplicationFlowControlCommand\x120\n" +
 	",REPLICATION_FLOW_CONTROL_COMMAND_UNSPECIFIED\x10\x00\x12+\n" +
 	"'REPLICATION_FLOW_CONTROL_COMMAND_RESUME\x10\x01\x12*\n" +
-	"&REPLICATION_FLOW_CONTROL_COMMAND_PAUSE\x10\x02B*Z(go.temporal.io/server/api/enums/v1;enumsb\x06proto3"
+	"&REPLICATION_FLOW_CONTROL_COMMAND_PAUSE\x10\x02*\xa4\x01\n" +
+	"\x1cSyncReplicationOnUnavailable\x12/\n" +
+	"+SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED\x10\x00\x12(\n" +
+	"$SYNC_REPLICATION_ON_UNAVAILABLE_FAIL\x10\x01\x12)\n" +
+	"%SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC\x10\x02*\x93\x01\n" +
+	"\x15SyncReplicationStatus\x12'\n" +
+	"#SYNC_REPLICATION_STATUS_UNSPECIFIED\x10\x00\x12%\n" +
+	"!SYNC_REPLICATION_STATUS_CONFIRMED\x10\x01\x12*\n" +
+	"&SYNC_REPLICATION_STATUS_ASYNC_FALLBACK\x10\x02*\xfd\x01\n" +
+	"\x16EnsureReplicatedResult\x12(\n" +
+	"$ENSURE_REPLICATED_RESULT_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bENSURE_REPLICATED_RESULT_OK\x10\x01\x12'\n" +
+	"#ENSURE_REPLICATED_RESULT_NOT_ACTIVE\x10\x02\x12&\n" +
+	"\"ENSURE_REPLICATED_RESULT_NOT_READY\x10\x03\x12#\n" +
+	"\x1fENSURE_REPLICATED_RESULT_ZOMBIE\x10\x04\x12\"\n" +
+	"\x1eENSURE_REPLICATED_RESULT_ERROR\x10\x05B*Z(go.temporal.io/server/api/enums/v1;enumsb\x06proto3"
 
 var (
 	file_temporal_server_api_enums_v1_replication_proto_rawDescOnce sync.Once
@@ -299,11 +520,14 @@ func file_temporal_server_api_enums_v1_replication_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_enums_v1_replication_proto_rawDescData
 }
 
-var file_temporal_server_api_enums_v1_replication_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_temporal_server_api_enums_v1_replication_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
 var file_temporal_server_api_enums_v1_replication_proto_goTypes = []any{
 	(ReplicationTaskType)(0),           // 0: temporal.server.api.enums.v1.ReplicationTaskType
 	(NamespaceOperation)(0),            // 1: temporal.server.api.enums.v1.NamespaceOperation
 	(ReplicationFlowControlCommand)(0), // 2: temporal.server.api.enums.v1.ReplicationFlowControlCommand
+	(SyncReplicationOnUnavailable)(0),  // 3: temporal.server.api.enums.v1.SyncReplicationOnUnavailable
+	(SyncReplicationStatus)(0),         // 4: temporal.server.api.enums.v1.SyncReplicationStatus
+	(EnsureReplicatedResult)(0),        // 5: temporal.server.api.enums.v1.EnsureReplicatedResult
 }
 var file_temporal_server_api_enums_v1_replication_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
@@ -323,7 +547,7 @@ func file_temporal_server_api_enums_v1_replication_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_enums_v1_replication_proto_rawDesc), len(file_temporal_server_api_enums_v1_replication_proto_rawDesc)),
-			NumEnums:      3,
+			NumEnums:      6,
 			NumMessages:   0,
 			NumExtensions: 0,
 			NumServices:   0,

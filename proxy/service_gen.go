@@ -208,6 +208,10 @@ func (s *adminServiceProxyServer) SyncWorkflowState(ctx context.Context, in0 *ad
 	return s.client.SyncWorkflowState(s.reqCtx(ctx), in0)
 }
 
+func (s *adminServiceProxyServer) EnsureReplicated(ctx context.Context, in0 *adminservice.EnsureReplicatedRequest) (*adminservice.EnsureReplicatedResponse, error) {
+	return s.client.EnsureReplicated(s.reqCtx(ctx), in0)
+}
+
 func (s *adminServiceProxyServer) GenerateLastHistoryReplicationTasks(ctx context.Context, in0 *adminservice.GenerateLastHistoryReplicationTasksRequest) (*adminservice.GenerateLastHistoryReplicationTasksResponse, error) {
 	return s.client.GenerateLastHistoryReplicationTasks(s.reqCtx(ctx), in0)
 }

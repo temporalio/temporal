@@ -23,6 +23,7 @@ import "temporal/server/api/clock/v1/message.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 import "temporal/server/api/enums/v1/cluster.proto";
 import "temporal/server/api/enums/v1/common.proto";
+import "temporal/server/api/enums/v1/replication.proto";
 import "temporal/server/api/enums/v1/workflow.proto";
 import "temporal/server/api/health/v1/message.proto";
 import "temporal/server/api/history/v1/message.proto";
@@ -131,6 +132,8 @@ message StartWorkflowExecutionResponse {
   // continuation (continue-as-new, retry, cron, or reset) inherits the original run's ID. May be
   // empty when the server could not determine it.
   string first_execution_run_id = 7;
+  // Set for sync-replication starts: CONFIRMED or ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 8;
 }
 
 message GetMutableStateRequest {
@@ -1501,4 +1504,28 @@ message PollWorkflowExecutionTimeSkippingResponse {
 // because the existing parent coordinates are also immutable WorkflowExecutionStarted history.
 message OrphanedChildReplacementInfo {
   repeated temporal.server.api.history.v1.VersionHistoryItem parent_current_version_history_items = 1;
+}
+
+message EnsureReplicatedRequest {
+  option (routing).workflow_id = "execution.workflow_id";
+
+  string namespace_id = 1;
+  temporal.api.common.v1.WorkflowExecution execution = 2;
+  // (-- api-linter: core::0141::forbidden-types=disabled --)
+  uint32 archetype_id = 3;
+  // The transition that must be present on this (passive) cluster.
+  temporal.server.api.persistence.v1.VersionedTransition versioned_transition = 4;
+  // Cluster that asks (the source to pull from).
+  string requester_cluster = 5;
+  // The requester's current run for the workflow id, when different from execution.run_id.
+  // The passive syncs it too, so it never answers OK while a run it doesn't know about is
+  // current on the requester (G15).
+  string requester_current_run_id = 6;
+}
+
+message EnsureReplicatedResponse {
+  temporal.server.api.enums.v1.EnsureReplicatedResult result = 1;
+  // The receiver's versioned transition for the run after the check/sync.
+  temporal.server.api.persistence.v1.VersionedTransition local_versioned_transition = 2;
+  string message = 3;
 }

@@ -19,6 +19,7 @@ import "temporal/server/api/cluster/v1/message.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 import "temporal/server/api/enums/v1/cluster.proto";
 import "temporal/server/api/enums/v1/common.proto";
+import "temporal/server/api/enums/v1/replication.proto";
 import "temporal/server/api/enums/v1/dlq.proto";
 import "temporal/server/api/enums/v1/task.proto";
 import "temporal/server/api/health/v1/message.proto";
@@ -911,3 +912,19 @@ message CloseNamespaceRestoreRequest {
 }
 
 message CloseNamespaceRestoreResponse {}
+
+message EnsureReplicatedRequest {
+  string namespace_id = 1;
+  temporal.api.common.v1.WorkflowExecution execution = 2;
+  // (-- api-linter: core::0141::forbidden-types=disabled --)
+  uint32 archetype_id = 3;
+  temporal.server.api.persistence.v1.VersionedTransition versioned_transition = 4;
+  string requester_cluster = 5;
+  string requester_current_run_id = 6;
+}
+
+message EnsureReplicatedResponse {
+  temporal.server.api.enums.v1.EnsureReplicatedResult result = 1;
+  temporal.server.api.persistence.v1.VersionedTransition local_versioned_transition = 2;
+  string message = 3;
+}

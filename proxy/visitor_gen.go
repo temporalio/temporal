@@ -38,6 +38,8 @@ func requestHints(msg proto.Message) (namespaceID string, hasNamespace bool, arc
 		return o.GetNamespaceId(), true, o.GetArchetypeId()
 	case *adminservice.DescribeMutableStateRequest:
 		return "", false, o.GetArchetypeId()
+	case *adminservice.EnsureReplicatedRequest:
+		return o.GetNamespaceId(), true, o.GetArchetypeId()
 	case *adminservice.GenerateLastHistoryReplicationTasksRequest:
 		return "", false, o.GetArchetypeId()
 	case *adminservice.GetWorkflowExecutionRawHistoryRequest:
@@ -94,6 +96,8 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.DescribeMutableStateResponse]():                         {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionRequest]():                    {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionResponse]():                   {},
+	reflect.TypeFor[*adminservice.EnsureReplicatedRequest]():                              {},
+	reflect.TypeFor[*adminservice.EnsureReplicatedResponse]():                             {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionRequest]():                 {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionResponse]():                {},
 	reflect.TypeFor[*adminservice.GenerateLastHistoryReplicationTasksRequest]():           {},
@@ -1763,6 +1767,8 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.DescribeMutableStateRequest,
 			*adminservice.DescribeTaskQueuePartitionRequest,
 			*adminservice.DescribeTaskQueuePartitionResponse,
+			*adminservice.EnsureReplicatedRequest,
+			*adminservice.EnsureReplicatedResponse,
 			*adminservice.ForceUnloadTaskQueuePartitionRequest,
 			*adminservice.ForceUnloadTaskQueuePartitionResponse,
 			*adminservice.GenerateLastHistoryReplicationTasksRequest,

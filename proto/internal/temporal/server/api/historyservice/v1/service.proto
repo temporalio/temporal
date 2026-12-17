@@ -435,6 +435,12 @@ service HistoryService {
   rpc SyncWorkflowState(SyncWorkflowStateRequest) returns (SyncWorkflowStateResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
+
+  // EnsureReplicated is the sync-replication barrier: the passive confirms that it has a workflow's
+  // versioned transition, pulling it from the requester when behind.
+  rpc EnsureReplicated(EnsureReplicatedRequest) returns (EnsureReplicatedResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
   // UpdateActivityOptions is called by the client to update the options of an activity
   // (-- api-linter: core::0134::method-signature=disabled
   // (-- api-linter: core::0134::response-message-name=disabled

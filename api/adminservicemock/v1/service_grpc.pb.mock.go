@@ -363,6 +363,26 @@ func (mr *MockAdminServiceClientMockRecorder) DescribeTaskQueuePartition(ctx, in
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeTaskQueuePartition", reflect.TypeOf((*MockAdminServiceClient)(nil).DescribeTaskQueuePartition), varargs...)
 }
 
+// EnsureReplicated mocks base method.
+func (m *MockAdminServiceClient) EnsureReplicated(ctx context.Context, in *adminservice.EnsureReplicatedRequest, opts ...grpc.CallOption) (*adminservice.EnsureReplicatedResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "EnsureReplicated", varargs...)
+	ret0, _ := ret[0].(*adminservice.EnsureReplicatedResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EnsureReplicated indicates an expected call of EnsureReplicated.
+func (mr *MockAdminServiceClientMockRecorder) EnsureReplicated(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureReplicated", reflect.TypeOf((*MockAdminServiceClient)(nil).EnsureReplicated), varargs...)
+}
+
 // ForceUnloadTaskQueuePartition mocks base method.
 func (m *MockAdminServiceClient) ForceUnloadTaskQueuePartition(ctx context.Context, in *adminservice.ForceUnloadTaskQueuePartitionRequest, opts ...grpc.CallOption) (*adminservice.ForceUnloadTaskQueuePartitionResponse, error) {
 	m.ctrl.T.Helper()
@@ -1483,6 +1503,21 @@ func (m *MockAdminServiceServer) DescribeTaskQueuePartition(arg0 context.Context
 func (mr *MockAdminServiceServerMockRecorder) DescribeTaskQueuePartition(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeTaskQueuePartition", reflect.TypeOf((*MockAdminServiceServer)(nil).DescribeTaskQueuePartition), arg0, arg1)
+}
+
+// EnsureReplicated mocks base method.
+func (m *MockAdminServiceServer) EnsureReplicated(arg0 context.Context, arg1 *adminservice.EnsureReplicatedRequest) (*adminservice.EnsureReplicatedResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureReplicated", arg0, arg1)
+	ret0, _ := ret[0].(*adminservice.EnsureReplicatedResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EnsureReplicated indicates an expected call of EnsureReplicated.
+func (mr *MockAdminServiceServerMockRecorder) EnsureReplicated(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureReplicated", reflect.TypeOf((*MockAdminServiceServer)(nil).EnsureReplicated), arg0, arg1)
 }
 
 // ForceUnloadTaskQueuePartition mocks base method.
