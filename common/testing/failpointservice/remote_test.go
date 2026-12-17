@@ -103,14 +103,14 @@ func (s *controllerSuite) TestDynamicConfigOwnsNonemptyRules() {
 
 	err := remote.ApplyRules(ctx, failpointclient.RuleSet{})
 	s.Equal(codes.FailedPrecondition, status.Code(err))
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 
 	remove()
 	s.AwaitTrue(func() bool { return !registry.Configured() })
 	s.NoError(remote.ApplyRules(ctx, failpointclient.RuleSet{Rules: []failpoint.RuleSpec{
 		{Key: testSwitch.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)},
 	}}))
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 }
 
 func (s *controllerSuite) TestSharedListenersAndShutdown() {
