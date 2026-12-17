@@ -36,7 +36,6 @@ type passiveWorld struct {
 	source      map[string]*runState
 	sourceErr   error
 	pulled      []string
-	deletedRuns []string
 }
 
 type runState struct {
