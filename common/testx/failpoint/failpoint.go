@@ -152,6 +152,41 @@ func (f *Failpoint[T]) Gate(opts ...Option) *Gate {
 	return gate
 }
 
+// ReleaseOne releases the longest-waiting execution that the failpoint holds at its gate, so that its call returns
+// err. It does nothing if the failpoint has no gate or holds no execution, as [Gate.ReleaseOne] does.
+func (f *Failpoint[T]) ReleaseOne(err error) {
+	if gate := f.currentGate(); gate != nil {
+		gate.ReleaseOne(err)
+	}
+}
+
+// WaitHeld waits until the failpoint holds an execution at its gate, like [Gate.WaitHeld]. It returns
+// ErrNotBlocking if the failpoint has no gate: it was never configured with Gate, or has been disabled or
+// reconfigured since.
+func (f *Failpoint[T]) WaitHeld(ctx context.Context) error {
+	gate := f.currentGate()
+	if gate == nil {
+		return ErrNotBlocking
+	}
+	return gate.WaitHeld(ctx)
+}
+
+// WhenHeld returns a channel for a select, like [Gate.WhenHeld]. It is closed at once if the failpoint has no gate.
+func (f *Failpoint[T]) WhenHeld() <-chan struct{} {
+	gate := f.currentGate()
+	if gate == nil {
+		return closedChannel
+	}
+	return gate.WhenHeld()
+}
+
+// currentGate returns the gate of the current configuration, or nil if it has none.
+func (f *Failpoint[T]) currentGate() *Gate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.config.gate
+}
+
 // Pause delays each execution for duration. The pause can end early just like a block.
 func (f *Failpoint[T]) Pause(duration time.Duration, opts ...Option) {
 	f.configure(actionConfig[T]{action: ActionPause, duration: duration, released: make(chan struct{})}, opts...)

@@ -634,6 +634,30 @@ func (s *failpointSuite) TestGate() {
 		})
 	})
 
+	s.Run("the failpoint releases and waits on its current gate", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			s.ErrorIs(fp.WaitHeld(s.Context()), failpoint.ErrNotBlocking)
+			s.Rcv(fp.WhenHeld())
+			fp.ReleaseOne(nil)
+
+			fp.Gate()
+			defer fp.Disable()
+			held := fp.WhenHeld()
+			result := make(chan error, 1)
+			go func() { result <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(fp.WaitHeld(s.Context()))
+			s.Rcv(held)
+			s.Empty(result)
+
+			fp.ReleaseOne(errBoom)
+			s.ErrorIs(s.Rcv(result), errBoom)
+
+			fp.Disable()
+			s.ErrorIs(fp.WaitHeld(s.Context()), failpoint.ErrNotBlocking)
+		})
+	})
+
 	s.Run("drops a canceled execution and disabling releases the rest", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
