@@ -20,13 +20,13 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/quotas"
 	ctasks "go.temporal.io/server/common/tasks"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
 
@@ -88,7 +88,7 @@ func eagerNamespaceRefresherProvider(
 	dataMerger nsreplication.NamespaceDataMerger,
 	admitter nsreplication.NamespaceReplicationAdmitter,
 	metricsHandler metrics.Handler,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	resolverFactory namespace.ReplicationResolverFactory,
 	eventLogger otellog.Logger,
 ) EagerNamespaceRefresher {
@@ -103,7 +103,7 @@ func eagerNamespaceRefresherProvider(
 			dataMerger,
 			admitter,
 			logger,
-			testHooks,
+			failpointRegistry,
 		),
 		resolverFactory,
 		clusterMetadata.GetCurrentClusterName(),
