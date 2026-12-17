@@ -746,3 +746,50 @@ func (s *SyncReplicationTestSuite) TestActivityDefaultHoldsPastDeadline() {
 	}
 	s.Equal(1, started, "dispatched exactly once")
 }
+
+// F-E2E-3: a FAIL-mode sync start that resolves (USE_EXISTING) to a RUNNING run started without
+// replication must never succeed with async_fallback: it barriers the run's current state.
+func (s *SyncReplicationTestSuite) TestFailUseExistingOnUnreplicatedRun() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-useexisting-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	plain, err := s.clusters[0].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowId: wfID, WorkflowType: &commonpb.WorkflowType{Name: "sync-replication-xdc"},
+		TaskQueue: tq, RequestId: uuid.NewString(), WorkflowRunTimeout: durationpb.New(5 * time.Minute),
+	})
+	s.Require().NoError(err)
+
+	useExisting := func(timeoutMs int64) syncStartResult {
+		var md metadata.MD
+		resp, err := s.clusters[0].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+			Namespace: ns.Name, WorkflowId: wfID, WorkflowType: &commonpb.WorkflowType{Name: "sync-replication-xdc"},
+			TaskQueue: tq, RequestId: uuid.NewString(), WorkflowRunTimeout: durationpb.New(5 * time.Minute),
+			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+			Header:                   syncHeader("fail", timeoutMs),
+		}, grpc.Header(&md))
+		r := syncStartResult{err: err}
+		if err == nil {
+			r.runID = resp.GetRunId()
+			if v := md.Get(commonsr.ResponseStatusHeader); len(v) > 0 {
+				r.status = v[0]
+			}
+		}
+		return r
+	}
+
+	up := s.passiveDown(1, ns.ID, false)
+	down := useExisting(500)
+	s.Require().Error(down.err, "FAIL mode never succeeds with a fallback status")
+	s.True(commonsr.IsUnconfirmedError(down.err), "%v", down.err)
+	up()
+
+	ok := useExisting(5000)
+	s.Require().NoError(ok.err)
+	s.Equal(plain.GetRunId(), ok.runID)
+	s.Equal(commonsr.StatusConfirmed, ok.status)
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, ok.runID)
+	s.True(exists, "CONFIRMED: the passive has the run (pulled by the barrier; stream blocked)")
+}

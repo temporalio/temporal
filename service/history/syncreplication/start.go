@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -162,13 +164,23 @@ func finishStart(
 	key := definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID)
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
 
-	b, history, err := readStartBarrier(ctx, wcc, key)
+	b, history, currentVT, err := readStartBarrier(ctx, wcc, key)
 	if err != nil {
 		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
 	}
 	if b == nil {
-		// Deduped to a run that was not started with sync replication.
-		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+		// The request resolved to an existing run that was not started with sync replication (USE_EXISTING
+		// or a dedupe). A FAIL-mode request must never succeed with a fallback status: barrier the run's
+		// CURRENT state instead (no barrier is recorded, so the run's own consumers are not affected).
+		if currentVT == nil {
+			return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil // transition history off: nothing to barrier
+		}
+		b = &persistencespb.ReplicationBarrier{
+			VersionedTransition: currentVT,
+			Deadline:            timestamppb.New(shard.GetTimeSource().Now().Add(plan.Timeout)),
+			OnUnavailable:       plan.Options.OnUnavailableEnum(),
+			OriginCluster:       current,
+		}
 	}
 	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, history, shard.GetTimeSource().Now())); done {
 		return status, nil
@@ -259,18 +271,23 @@ func statusOf(r ReleaseReason) (enumsspb.SyncReplicationStatus, bool) {
 	}
 }
 
-func readStartBarrier(ctx context.Context, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey) (*persistencespb.ReplicationBarrier, []*persistencespb.VersionedTransition, error) {
+// readStartBarrier returns the run's start barrier (nil if the run was not started with sync
+// replication), its transition history, and its current versioned transition.
+func readStartBarrier(ctx context.Context, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey) (*persistencespb.ReplicationBarrier, []*persistencespb.VersionedTransition, *persistencespb.VersionedTransition, error) {
 	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityHigh)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer lease.GetReleaseFn()(nil)
-	info := lease.GetMutableState().GetExecutionInfo()
+	ms := lease.GetMutableState()
+	info := ms.GetExecutionInfo()
+	history := append([]*persistencespb.VersionedTransition(nil), info.GetTransitionHistory()...)
+	currentVT := ms.CurrentVersionedTransition()
 	b := info.GetReplicationBarriers()[KeyStart]
 	if b == nil {
-		return nil, nil, nil
+		return nil, history, currentVT, nil
 	}
-	return clone(b), append([]*persistencespb.VersionedTransition(nil), info.GetTransitionHistory()...), nil
+	return clone(b), history, currentVT, nil
 }
 
 func clone(b *persistencespb.ReplicationBarrier) *persistencespb.ReplicationBarrier {
