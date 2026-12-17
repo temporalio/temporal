@@ -22,6 +22,7 @@ type (
 		adminservice.AdminServiceClient
 		currentCluster string
 		lastRequest    *adminservice.StartAdminBatchOperationRequest
+		countRequests  []*adminservice.CountExecutionsRequest
 		workflowID     string
 	}
 
@@ -95,6 +96,7 @@ func (t *batchTestAdminClient) CountExecutions(
 	request *adminservice.CountExecutionsRequest,
 	_ ...grpc.CallOption,
 ) (*adminservice.CountExecutionsResponse, error) {
+	t.countRequests = append(t.countRequests, request)
 	return &adminservice.CountExecutionsResponse{Count: 2}, nil
 }
 
@@ -373,6 +375,7 @@ func (s *batchCommandTestSuite) TestAdminBatchRefreshTasksConfirmationShowsClust
 	for _, tc := range tests {
 		s.Run(tc.name, func() {
 			s.output.Reset()
+			s.client.admin.countRequests = nil
 			s.client.workflow.isGlobalNamespace = tc.isGlobalNamespace
 			s.client.workflow.activeCluster = tc.activeCluster
 			flags := flag.NewFlagSet("refresh-tasks", flag.ContinueOnError)
@@ -391,8 +394,11 @@ func (s *batchCommandTestSuite) TestAdminBatchRefreshTasksConfirmationShowsClust
 			s.Require().NoError(AdminBatchRefreshWorkflowTasks(ctx, s.client, prompter))
 			s.Contains(s.output.String(), "This cluster is "+tc.wantRole+" for namespace \"target-ns\"")
 			s.Contains(s.output.String(), "A batch workflow will be started in \"temporal-system\"")
+			s.Contains(s.output.String(), "refresh tasks for 2 execution(s)")
 			s.Contains(s.output.String(), "Continue? [y/N]:")
 			s.Equal("my-job", s.client.admin.lastRequest.GetJobId())
+			s.Require().Len(s.client.admin.countRequests, 1)
+			s.Equal(&adminservice.CountExecutionsRequest{Namespace: "target-ns", Query: "A=B"}, s.client.admin.countRequests[0])
 		})
 	}
 }
