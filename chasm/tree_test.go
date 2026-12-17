@@ -4031,23 +4031,70 @@ func (s *nodeSuite) TestCloseTransaction_NewComponentTasks() {
 }
 
 func (s *nodeSuite) TestApplyUpdates_ChildBeforeParentResetsTaskStatus() {
-	root, err := s.newTestTree(nil)
-	s.Require().NoError(err)
-
-	child := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
-		Attributes: &persistencespb.ChasmNodeMetadata_DataAttributes{DataAttributes: &persistencespb.ChasmDataAttributes{}},
-	}}
-	s.Require().NoError(root.applyUpdates(map[string]*persistencespb.ChasmNode{"parent/child": child}, false))
-
+	transition := &persistencespb.VersionedTransition{TransitionCount: 1}
 	parent := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		InitialVersionedTransition:    transition,
+		LastUpdateVersionedTransition: transition,
 		Attributes: &persistencespb.ChasmNodeMetadata_ComponentAttributes{ComponentAttributes: &persistencespb.ChasmComponentAttributes{
-			SideEffectTasks: []*persistencespb.ChasmComponentAttributes_Task{{PhysicalTaskStatus: physicalTaskStatusCreated}},
-			PureTasks:       []*persistencespb.ChasmComponentAttributes_Task{{PhysicalTaskStatus: physicalTaskStatusCreated}},
+			TypeId: testSubComponent1TypeID,
+			SideEffectTasks: []*persistencespb.ChasmComponentAttributes_Task{{
+				TypeId: testSideEffectTaskTypeID, VersionedTransition: transition, VersionedTransitionOffset: 1,
+			}},
+			PureTasks: []*persistencespb.ChasmComponentAttributes_Task{{
+				TypeId: testPureTaskTypeID, ScheduledTime: timestamppb.New(s.timeSource.Now().Add(time.Hour)),
+				VersionedTransition: transition, VersionedTransitionOffset: 2,
+			}},
 		}},
 	}}
-	s.Require().NoError(root.applyUpdates(map[string]*persistencespb.ChasmNode{"parent": parent}, false))
-	s.Equal(physicalTaskStatusNone, parent.GetMetadata().GetComponentAttributes().GetSideEffectTasks()[0].GetPhysicalTaskStatus())
-	s.Equal(physicalTaskStatusNone, parent.GetMetadata().GetComponentAttributes().GetPureTasks()[0].GetPhysicalTaskStatus())
+	child := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		InitialVersionedTransition: transition, LastUpdateVersionedTransition: transition,
+		Attributes: &persistencespb.ChasmNodeMetadata_DataAttributes{DataAttributes: &persistencespb.ChasmDataAttributes{}},
+	}}
+
+	root := &persistencespb.ChasmNode{Metadata: &persistencespb.ChasmNodeMetadata{
+		InitialVersionedTransition: transition, LastUpdateVersionedTransition: transition,
+		Attributes: &persistencespb.ChasmNodeMetadata_ComponentAttributes{ComponentAttributes: &persistencespb.ChasmComponentAttributes{TypeId: testComponentTypeID}},
+	}}
+	// Cluster A generates its physical tasks before the component is replicated.
+	source, err := s.newTestTree(map[string]*persistencespb.ChasmNode{"": root, "parent": parent, "parent/child": child})
+	s.Require().NoError(err)
+	_, err = source.CloseTransaction(context.Background(), true)
+	s.Require().NoError(err)
+	sourceTasks := s.nodeBackend.TasksByCategory
+	s.Require().Len(sourceTasks[tasks.CategoryTransfer], 1)
+	s.Require().Len(sourceTasks[tasks.CategoryTimer], 1)
+	sourceParentNode, ok := source.findNode([]string{"parent"})
+	s.Require().True(ok)
+	sourceParent := proto.Clone(sourceParentNode.serializedNode).(*persistencespb.ChasmNode)
+	s.Equal(physicalTaskStatusCreated, sourceParent.GetMetadata().GetComponentAttributes().GetSideEffectTasks()[0].GetPhysicalTaskStatus())
+	s.Equal(physicalTaskStatusCreated, sourceParent.GetMetadata().GetComponentAttributes().GetPureTasks()[0].GetPhysicalTaskStatus())
+
+	// Cluster B receives the child first, creating a placeholder for the parent.
+	s.nodeBackend.TasksByCategory = nil
+	destination, err := s.newTestTree(map[string]*persistencespb.ChasmNode{"": proto.Clone(root).(*persistencespb.ChasmNode)})
+	s.Require().NoError(err)
+	s.Require().NoError(destination.applyUpdates(map[string]*persistencespb.ChasmNode{"parent/child": proto.Clone(child).(*persistencespb.ChasmNode)}, false))
+	s.Require().NoError(destination.applyUpdates(map[string]*persistencespb.ChasmNode{"parent": proto.Clone(sourceParent).(*persistencespb.ChasmNode)}, false))
+	destinationParentNode, ok := destination.findNode([]string{"parent"})
+	s.Require().True(ok)
+	destinationAttrs := destinationParentNode.serializedNode.GetMetadata().GetComponentAttributes()
+	s.Equal(physicalTaskStatusNone, destinationAttrs.GetSideEffectTasks()[0].GetPhysicalTaskStatus())
+	s.Equal(physicalTaskStatusNone, destinationAttrs.GetPureTasks()[0].GetPhysicalTaskStatus())
+	_, err = destination.CloseTransaction(context.Background(), true)
+	s.Require().NoError(err)
+
+	// The destination creates equivalent physical tasks and reaches the same task state.
+	destinationTasks := s.nodeBackend.TasksByCategory
+	s.Require().Len(destinationTasks[tasks.CategoryTransfer], 1)
+	s.Require().Len(destinationTasks[tasks.CategoryTimer], 1)
+	sourceSideEffect := sourceTasks[tasks.CategoryTransfer][0].(*tasks.ChasmTask)
+	destinationSideEffect := destinationTasks[tasks.CategoryTransfer][0].(*tasks.ChasmTask)
+	s.Equal(sourceSideEffect.WorkflowKey, destinationSideEffect.WorkflowKey)
+	s.Equal(sourceSideEffect.VisibilityTimestamp, destinationSideEffect.VisibilityTimestamp)
+	s.Equal(sourceSideEffect.Destination, destinationSideEffect.Destination)
+	s.ProtoEqual(sourceSideEffect.Info, destinationSideEffect.Info)
+	s.Equal(sourceTasks[tasks.CategoryTimer][0], destinationTasks[tasks.CategoryTimer][0])
+	s.ProtoEqual(sourceParent.GetMetadata().GetComponentAttributes(), destinationParentNode.serializedNode.GetMetadata().GetComponentAttributes())
 }
 
 func (s *nodeSuite) TestCloseTransaction_ApplyMutation_SideEffectTasks() {
