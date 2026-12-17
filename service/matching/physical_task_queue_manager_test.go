@@ -39,6 +39,8 @@ import (
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -214,7 +216,7 @@ func TestReaderSignaling(t *testing.T) {
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
 		CreateTime: timestamp.TimePtr(time.Now().UTC()),
 	}, nil)
-	outcome, err := s.tqMgr.TrySyncMatch(context.TODO(), task)
+	outcome, _, err := s.tqMgr.TrySyncMatch(context.TODO(), task)
 	require.NoError(t, err)
 	require.Equal(t, syncMatchSuccess, outcome)
 	require.Len(t, readerNotifications, 0,
@@ -245,7 +247,7 @@ func runOneShotPoller(ctx context.Context, t testing.TB, tqm *physicalTaskQueueM
 		out <- task
 		return nil
 	})
-	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, time.Second, time.Millisecond)
+	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	return handle, out
 }
 
@@ -310,7 +312,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 			defer cancel()
 			ctx = context.WithValue(ctx, identityKey, tv.WorkerIdentity())
 			ctx = context.WithValue(ctx, pollerIDKey, tv.Any().String())
-			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token"), WorkflowExecution: tv.WorkflowExecution()}
 			if tc.empty {
 				response.TaskToken = nil
 			}
@@ -334,7 +336,11 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 			require.Equal(t, initialRangeID, queue.backlogMgr.getDB().RangeID())
 			require.Same(t, queue.partitionMgr, queue.partitionMgr.engine.partitions[partition.Key()], "assignment must not unload the partition")
 			require.NoError(t, queue.tqCtx.Err())
-			require.Equal(t, !tc.empty && tc.err == nil, queue.ExclusiveWorkerAssigned())
+			var assigned string
+			if !tc.empty && tc.err == nil {
+				assigned = tv.WorkflowID()
+			}
+			require.Equal(t, assigned, queue.ExclusiveWorkerWorkflowID())
 			clock.Advance(30 * time.Second)
 			require.False(t, idle, "the acquisition poll must refresh the sticky queue's idle timer")
 			clock.Advance(30 * time.Second)
@@ -490,7 +496,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMDoesNotDoFinalUpdateOnOwnersh
 	// capture the resulting write count as our baseline.
 	await.RequireTrue(s.T(), func() bool {
 		return s.tqMgr.getDrainBacklogMgr() == nil
-	}, 5*time.Second, 20*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(20*time.Millisecond))
 	baseline := tm.getUpdateCount(s.physicalTaskQueueKey)
 
 	// simulate stolen lock
@@ -979,7 +985,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(metadata *pollMetad
 		CreateTime: timestamppb.New(time.Now()),
 	}, forwardInfo, 0, nil)
 
-	outcome, err := s.tqMgr.TrySyncMatch(ctx, task)
+	outcome, _, err := s.tqMgr.TrySyncMatch(ctx, task)
 	s.Require().NoError(err)
 	s.Require().Equal(syncMatchSuccess, outcome)
 	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
@@ -1029,6 +1035,35 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTa
 	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
 	s.Zero(addRate, "a forwarded task is not an add on this partition")
 	s.Zero(syncMatchRate, "a forwarded task must not count toward the sync match rate")
+}
+
+// With the failpoint on, a task does not match a waiting poller. With it off, it does.
+func (s *PhysicalTaskQueueManagerTestSuite) TestSkipSyncMatchFailpoint() {
+	fpRegistry := failpoint.NewRegistry()
+	s.tqMgr.partitionMgr.engine.failpointRegistry = fpRegistry
+	skip := failpointtest.Inject(s.T(), fpRegistry, SkipSyncMatch).On()
+
+	// A poller is waiting.
+	ctx := s.T().Context()
+	poller, pollResult := runOneShotPoller(ctx, s.T(), s.tqMgr, makePollMetadata(rpsInf))
+	defer poller.Cancel()
+	newTask := func() *internalTask {
+		return newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
+			CreateTime: timestamppb.New(time.Now()),
+		}, nil, 0, nil)
+	}
+
+	// With the failpoint, the task does not match.
+	outcome, _, err := s.tqMgr.TrySyncMatch(ctx, newTask())
+	s.Require().NoError(err)
+	s.Require().Equal(syncMatchNoPoller, outcome)
+
+	// Without it, the task matches the poller.
+	skip.Disable()
+	outcome, _, err = s.tqMgr.TrySyncMatch(ctx, newTask())
+	s.Require().NoError(err)
+	s.Require().Equal(syncMatchSuccess, outcome)
+	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
 }
 
 // useSignalsV2ForPollerScaling sets matching.useSignalsV2ForPollerScaling for the manager under

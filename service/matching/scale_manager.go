@@ -538,6 +538,39 @@ func totalBacklogFromDescribeResponse(res *matchingservice.DescribeTaskQueuePart
 	return
 }
 
+// mergeScaleStates merges the scale state from the active table's metadata with the scale
+// state from the other table's metadata, when switching between fairness and non-fairness.
+// Each table has its own metadata record, so either may be stale or missing. Partitions with
+// backlog in either must not be forgotten, so take the union of the backlog bits. Take the
+// target and other scaler state from whichever was most recently changed.
+//
+// If the result differs from active, the target version is set to now so that the drain path
+// waits for the full buffer time before using the new state to drain partitions.
+// Returns the merged state and whether it's different from active.
+func mergeScaleStates(
+	active, other *persistencespb.PartitionScaleState,
+	now time.Time,
+) (*persistencespb.PartitionScaleState, bool) {
+	if other == nil {
+		return active, false
+	}
+	newer, older := active, other
+	if other.GetTargetVersion() > active.GetTargetVersion() {
+		newer, older = other, active
+	}
+	merged := common.CloneProto(newer)
+	if merged == nil {
+		merged = &persistencespb.PartitionScaleState{}
+	}
+	merged.MaxTarget = max(merged.MaxTarget, older.GetMaxTarget())
+	merged.BacklogState = bitSet(merged.BacklogState).union(older.GetBacklogState())
+	if proto.Equal(merged, active) {
+		return active, false
+	}
+	merged.TargetVersion = now.UnixNano()
+	return merged, true
+}
+
 func scaleStateToReadCount(scaleState *persistencespb.PartitionScaleState) int32 {
 	return max(scaleState.GetTarget(), bitSet(scaleState.GetBacklogState()).len())
 }

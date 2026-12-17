@@ -13,6 +13,17 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// SentinelRequestID derives the request ID of the dummy workflow a CHASM-path
+// CreateSchedule writes at the V1 key. It differs from the request's own ID so
+// the dummy and a real V1 scheduler never dedup into each other. Returns "" for
+// an empty request ID (history then assigns a random one).
+func SentinelRequestID(requestID string) string {
+	if requestID == "" {
+		return ""
+	}
+	return "schedule-sentinel:" + requestID
+}
+
 func generateRequestID(scheduler *Scheduler, backfillID string, nominal, actual time.Time) string {
 	return schedulerinternal.GenerateRequestID(
 		scheduler.NamespaceId,

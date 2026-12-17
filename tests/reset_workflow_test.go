@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,13 +32,16 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/api/resetworkflow"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -365,16 +369,16 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflow_HistoryTransactionIDsAboveSha
 			// Shard IDs start at 1, so 0 matches no shard.
 			var staleShardID atomic.Int32
 			if tc.staleOwner {
-				opts = append(opts, testcore.InjectPersistenceFault(
-					func(target config.FaultInjectionTarget) error {
-						request := target.Request.(*persistence.AssertShardOwnershipRequest)
-						if !staleShardID.CompareAndSwap(request.ShardID, 0) {
-							return nil
-						}
-						return &persistence.ShardOwnershipLostError{ShardID: request.ShardID, Msg: "injected shard ownership lost"}
+				opts = append(opts, testcore.WithFailpoint(
+					faultinjection.FailpointWrapper(config.ShardStoreName, "AssertShardOwnership").Before(),
+					func(fp *failpoint.Failpoint[error]) {
+						fp.CallWith(func(_ context.Context, request *persistence.AssertShardOwnershipRequest) error {
+							if request == nil || !staleShardID.CompareAndSwap(request.ShardID, 0) {
+								return nil
+							}
+							return &persistence.ShardOwnershipLostError{ShardID: request.ShardID, Msg: "injected shard ownership lost"}
+						})
 					},
-					testcore.WithStore(config.ShardStoreName),
-					testcore.WithMethod("AssertShardOwnership"),
 				))
 			}
 			env := testcore.NewEnv(s.T(), opts...)
@@ -1176,7 +1180,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 		}
 		info := desc.GetWorkflowExecutionInfo()
 		return info.GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING && info.GetExecution().GetRunId() != baseRunID
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), "", "reapply-me", "payload"))
 
 	// Wait for the whole chain (A, B, C) to stop running.
@@ -1186,7 +1190,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 			Query:     fmt.Sprintf("WorkflowId = \"%s\" AND ExecutionStatus != \"Running\"", run.GetID()),
 		})
 		return err == nil && resp.GetCount() >= 3
-	}, 30*time.Second, time.Second)
+	}, await.Timeout(30*time.Second), await.PollBackoff(time.Second))
 
 	// Delete the current run (C). This clears the current_executions record while run A and run B
 	// survive — the "no current execution, older run exists" condition.
@@ -1211,7 +1215,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 		})
 		var notFound *serviceerror.NotFound
 		return errors.As(err, &notFound)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 
 	// Sanity: run A still exists and is addressable by its runId. Find its reset point (last completed
 	// workflow task) while we are here.

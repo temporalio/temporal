@@ -212,6 +212,7 @@ func GenerateFirstWorkflowTask(
 	return 0, nil
 }
 
+// NewWorkflowVersionCheck rejects a new run whose version is older than the previous run's.
 func NewWorkflowVersionCheck(
 	shard historyi.ShardContext,
 	prevLastWriteVersion int64,
@@ -221,17 +222,22 @@ func NewWorkflowVersionCheck(
 		return nil
 	}
 
-	if prevLastWriteVersion > newMutableState.GetCurrentVersion() {
-		clusterMetadata := shard.GetClusterMetadata()
-		namespaceEntry := newMutableState.GetNamespaceEntry()
-		clusterName := clusterMetadata.ClusterNameForFailoverVersion(namespaceEntry.IsGlobalNamespace(), prevLastWriteVersion)
-		return serviceerror.NewNamespaceNotActive(
-			namespaceEntry.Name().String(),
-			clusterMetadata.GetCurrentClusterName(),
-			clusterName,
-		)
+	newVersion := newMutableState.GetCurrentVersion()
+	if prevLastWriteVersion <= newVersion {
+		return nil
 	}
-	return nil
+	clusterMetadata := shard.GetClusterMetadata()
+	namespaceEntry := newMutableState.GetNamespaceEntry()
+	activeCluster := clusterMetadata.ClusterNameForFailoverVersion(namespaceEntry.IsGlobalNamespace(), prevLastWriteVersion)
+	currentCluster := clusterMetadata.GetCurrentClusterName()
+	if activeCluster != currentCluster {
+		return serviceerror.NewNamespaceNotActive(namespaceEntry.Name().String(), currentCluster, activeCluster)
+	}
+	// This cluster owns the workflow, so only this host's namespace cache is behind.
+	return serviceerror.NewUnavailablef(
+		"namespace %s information on this host is out of date, retry later",
+		namespaceEntry.Name().String(),
+	)
 }
 
 func ValidateStart(

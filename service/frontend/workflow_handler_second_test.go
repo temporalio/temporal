@@ -84,6 +84,17 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 	}
 }
 
+func TestCHASMSchedulerCreationEnabledByDefault(t *testing.T) {
+	t.Parallel()
+
+	wh := &WorkflowHandler{config: NewConfig(dc.NewNoopCollection(), 1)}
+	ctx := context.Background()
+
+	require.True(t, wh.chasmSchedulerCreationEnabled(ctx, "test-namespace", "test-schedule"))
+	require.True(t, wh.chasmSchedulerEnabled(ctx, "test-namespace"))
+	require.True(t, wh.scheduleSentinelsEnabled("test-namespace"))
+}
+
 func TestListSchedulesChasmPreservesV2ScheduleIDs(t *testing.T) {
 	controller := gomock.NewController(t)
 	chasmVisibilityManager := chasm.NewMockVisibilityManager(controller)
@@ -109,7 +120,7 @@ func TestListSchedulesChasmPreservesV2ScheduleIDs(t *testing.T) {
 		}}, nil,
 	)
 
-	wh := &WorkflowHandler{}
+	wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(true)}}
 	response, err := wh.listSchedulesChasm(
 		chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
 		&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
@@ -123,6 +134,88 @@ func TestListSchedulesChasmPreservesV2ScheduleIDs(t *testing.T) {
 		response.Schedules[1].ScheduleId,
 		response.Schedules[2].ScheduleId,
 	})
+}
+
+func TestListSchedulesChasmStripsScheduleInfoMemo(t *testing.T) {
+	v2ListInfo, err := payload.Encode(&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}})
+	require.NoError(t, err)
+	v1ChasmMemo, err := payload.Encode(&schedulepb.ScheduleListInfo{})
+	require.NoError(t, err)
+	v1ListInfoBytes, err := (&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}}).Marshal()
+	require.NoError(t, err)
+	scheduleInfo := payload.EncodeBytes(v1ListInfoBytes)
+	userValue := payload.EncodeString("v")
+
+	for _, tc := range []struct {
+		name          string
+		chasmMemo     *commonpb.Payload
+		memo          map[string]*commonpb.Payload
+		stripDisabled bool
+		wantFields    map[string]*commonpb.Payload
+	}{
+		{
+			name:       "v2 migrated with leaked ScheduleInfo only",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo},
+			wantFields: map[string]*commonpb.Payload{},
+		},
+		{
+			name:       "v2 migrated with leaked ScheduleInfo and user memo",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:       "v2 with user memo only",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{"k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:          "v2 migrated with leaked ScheduleInfo, kill switch off",
+			chasmMemo:     v2ListInfo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+		},
+		{
+			name:          "v1 with ScheduleInfo, kill switch off",
+			chasmMemo:     v1ChasmMemo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:       "v1 with ScheduleInfo and user memo",
+			chasmMemo:  v1ChasmMemo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chasmVisibilityManager := chasm.NewMockVisibilityManager(gomock.NewController(t))
+			chasmVisibilityManager.EXPECT().ListExecutions(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&visibilityservice.ListChasmExecutionsResponse{Executions: []*chasmspb.VisibilityExecutionInfo{{
+					BusinessId: "sched",
+					ChasmMemo:  tc.chasmMemo,
+					Memo:       &commonpb.Memo{Fields: tc.memo},
+				}}}, nil,
+			)
+
+			wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(!tc.stripDisabled)}}
+			response, err := wh.listSchedulesChasm(
+				chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
+				&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
+				"test-namespace",
+				"test-namespace-id",
+				"",
+			)
+			require.NoError(t, err)
+			require.Len(t, response.Schedules, 1)
+			require.Equal(t, tc.wantFields, response.Schedules[0].GetMemo().GetFields())
+			require.NotNil(t, response.Schedules[0].GetInfo().GetSpec())
+		})
+	}
 }
 
 func TestDescribeScheduleAnnotatesScheduledWorkflowWithTypes(t *testing.T) {

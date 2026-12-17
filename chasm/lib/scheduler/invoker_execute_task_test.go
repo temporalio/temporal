@@ -192,6 +192,32 @@ func TestExecuteTask_Basic(t *testing.T) {
 	})
 }
 
+func TestExecuteTask_ForwardsLastCompletionPayload(t *testing.T) {
+	env := newInvokerExecuteTestEnv(t)
+	env.Scheduler.LastCompletionResult = chasm.NewDataField(env.MutableContext(), &schedulerpb.LastCompletionResult{
+		Success: &commonpb.Payload{Data: []byte("result")},
+	})
+	startTime := timestamppb.New(env.TimeSource.Now())
+	env.mockFrontendClient.EXPECT().
+		StartWorkflowExecution(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *workflowservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*workflowservice.StartWorkflowExecutionResponse, error) {
+			payloads := req.GetLastCompletionResult().GetPayloads()
+			require.Len(t, payloads, 1)
+			require.Equal(t, []byte("result"), payloads[0].Data)
+			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-id"}, nil
+		})
+
+	runExecuteTestCase(t, env, &executeTestCase{
+		InitialBufferedStarts: []*schedulespb.BufferedStart{{
+			NominalTime: startTime, ActualTime: startTime, DesiredTime: startTime,
+			RequestId: "req", OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP, Attempt: 1,
+		}},
+		ExpectedBufferedStarts:   1,
+		ExpectedRunningWorkflows: 1,
+		ExpectedActionCount:      1,
+	})
+}
+
 func TestExecuteTask_AllowAllRemovedAcrossEngineTransaction(t *testing.T) {
 	logger := testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly)
 	engine, engineCtx := newTestEngineContext(t, logger)
@@ -831,6 +857,62 @@ func TestExecuteTask_AlreadyStarted(t *testing.T) {
 		ExpectedRunningWorkflows: 0,
 		ExpectedActionCount:      0,
 	})
+}
+
+func TestExecuteTask_BusyWorkflowNotCountedAsActionError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		manual bool
+	}{
+		{name: "Manual", manual: true},
+		{name: "Automatic", manual: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newInvokerExecuteTestEnv(t)
+			recorder := metricstest.NewCaptureHandler()
+			capture := recorder.StartCapture()
+			defer recorder.StopCapture(capture)
+			env.handler = scheduler.NewInvokerExecuteTaskHandler(scheduler.InvokerTaskHandlerOptions{
+				Config:         defaultConfig(),
+				MetricsHandler: recorder,
+				BaseLogger:     env.Logger,
+				SpecProcessor:  env.SpecProcessor,
+				HistoryClient:  env.mockHistoryClient,
+				FrontendClient: env.mockFrontendClient,
+			})
+
+			startTime := timestamppb.New(env.TimeSource.Now())
+			env.mockFrontendClient.EXPECT().
+				StartWorkflowExecution(gomock.Any(), startWorkflowExecutionRequestIDMatches("req")).
+				Times(1).
+				Return(nil, &serviceerror.ResourceExhausted{
+					Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+					Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+					Message: "Too many starts for workflow wf. Time since last start: 716 ms",
+				})
+
+			runExecuteTestCase(t, env, &executeTestCase{
+				InitialBufferedStarts: []*schedulespb.BufferedStart{{
+					NominalTime:   startTime,
+					ActualTime:    startTime,
+					DesiredTime:   startTime,
+					Manual:        tc.manual,
+					RequestId:     "req",
+					WorkflowId:    "wf",
+					OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+					Attempt:       1,
+				}},
+				ExpectedBufferedStarts: 1,
+				ValidateInvoker: func(t *testing.T, invoker *scheduler.Invoker, env *invokerExecuteTestEnv) {
+					start := invoker.GetBufferedStarts()[0]
+					require.Equal(t, int64(2), start.GetAttempt(), "BUSY_WORKFLOW is retried")
+					require.True(t, start.GetBackoffTime().AsTime().After(env.TimeSource.Now()))
+				},
+			})
+
+			require.Empty(t, capture.Snapshot()[metrics.ScheduleActionErrors.Name()])
+		})
+	}
 }
 
 // InvokerMaxStartAttempts is an inclusive bound on the 1-based attempt number.

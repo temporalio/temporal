@@ -39,6 +39,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// awaitQuickly polls in-memory state every 10ms for up to 5s.
+var awaitQuickly = await.Options(await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+
 type BacklogManagerTestSuite struct {
 	suite.Suite
 
@@ -96,7 +99,7 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 	s.ptqMgr = NewMockphysicalTaskQueueManager(s.controller)
 	s.ptqMgr.EXPECT().QueueKey().Return(queue).AnyTimes()
 	s.ptqMgr.EXPECT().GetFairnessWeightOverrides().AnyTimes().Return(fairnessWeightOverrides{ /* To avoid deadlock with gomock method */ })
-	s.ptqMgr.EXPECT().StartScaleManager(gomock.Any()).AnyTimes()
+	s.ptqMgr.EXPECT().StartScaleManager(gomock.Any(), gomock.Any()).AnyTimes()
 	// New task queues assume the other table may have tasks (to allow migration), so draining gets set up.
 	s.ptqMgr.EXPECT().SetupDraining().AnyTimes()
 
@@ -167,6 +170,32 @@ func (s *BacklogManagerTestSuite) TestTaskWriterShutdown() {
 
 	err = s.blm.SpoolTask(&persistencespb.TaskInfo{})
 	s.Error(err)
+}
+
+// TestAssignExclusiveWorker tests that assigning another workflow to an assigned queue fails with FailedPrecondition
+// and keeps the queue loaded.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker() {
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.Require().NoError(s.blm.AssignExclusiveWorker("workflow"))
+	s.Require().ErrorAs(s.blm.AssignExclusiveWorker("other-workflow"), new(*serviceerror.FailedPrecondition))
+	s.Equal("workflow", s.blm.getDB().ExclusiveWorkerWorkflowID())
+}
+
+// TestAssignExclusiveWorker_PersistenceFailure tests that a failed assignment write leaves the queue unassigned in
+// memory and unloads it, so a reload reads the assignment from persistence.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_PersistenceFailure() {
+	s.logger.Expect(testlogger.Error, "Persistent store operation failure")
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.taskMgr.addFault("UpdateTaskQueue", "Internal", 1.0)
+	s.ptqMgr.EXPECT().UnloadFromPartitionManager(unloadCauseOtherError).Times(1)
+	s.Require().Error(s.blm.AssignExclusiveWorker("workflow"))
+	s.Empty(s.blm.getDB().ExclusiveWorkerWorkflowID())
 }
 
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpoolTask() {
@@ -720,12 +749,12 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 		CreateTime: timestamp.TimeNowPtrUtc(),
 		ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
 	}))
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
 	task1 := s.capturedTasks()[0]
 
 	task1.finish(errors.New("failed to start"))
 
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, awaitQuickly)
 	task2 := s.capturedTasks()[1]
 	protorequire.ProtoEqual(s.T(), task1.event.Data, task2.event.Data)
 	s.NotEqual(task1.event.TaskId, task2.event.TaskId)
@@ -733,7 +762,7 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 
 	// the original task gets acked and deleted, leaving only the respooled copy
 	queue := s.blm.getDB().queue
-	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, awaitQuickly)
 
 	task2.finish(nil)
 	s.Zero(totalApproximateBacklogCount(s.blm))
@@ -757,7 +786,7 @@ func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
 			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
 		}))
 	}
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == taskCount }, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == taskCount }, awaitQuickly)
 	tasks := s.capturedTasks()
 	slices.SortFunc(tasks, func(a, b *internalTask) int {
 		if a.fairLevel().less(b.fairLevel()) {
@@ -778,7 +807,7 @@ func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
 
 		// The third one reaches the batch size.
 		tasks[3*batch+2].finish(nil)
-		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, 5*time.Second, 10*time.Millisecond)
+		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, awaitQuickly)
 	}
 }
 
@@ -952,7 +981,7 @@ func (s *BacklogManagerTestSuite) TestExpiredTasksOnRead_EmitTasksDropped() {
 	// Wait for the expired tasks to be read and dropped.
 	await.RequireTrue(s.T(), func() bool {
 		return len(droppedReasons()) == numExpired
-	}, 2*time.Second, 10*time.Millisecond)
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
 
 	for _, reason := range droppedReasons() {
 		s.Equal(dropReasonExpiredRead.tag().Value, reason)
@@ -1418,8 +1447,8 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 				ExpiryTime:     timestamppb.New(time.Now().Add(time.Hour)),
 			}
 			if tc.assigned {
-				info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
-				unknownField := protowire.AppendTag(nil, 1, protowire.BytesType)
+				info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: "workflow-id"}
+				unknownField := protowire.AppendTag(nil, 2, protowire.BytesType)
 				unknownField = protowire.AppendString(unknownField, "future-session-reference")
 				info.GetExclusiveWorkerAssignment().ProtoReflect().SetUnknown(unknownField)
 			}
@@ -1455,9 +1484,9 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 
 /*
 TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
- 1. Load an unassigned sticky workflow queue and persist its assignment.
- 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
-    changes nothing.
+ 1. Load an unassigned sticky workflow queue. A failed write leaves it unassigned; then persist its assignment.
+ 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating it for the same workflow succeeds; for
+    another workflow it fails with FailedPrecondition and changes nothing.
  3. Reload the queue and verify its assignment is still present.
 */
 func TestSingleSessionAssignmentPersists(t *testing.T) {
@@ -1471,27 +1500,34 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
 	_, err := db.RenewLease(t.Context())
 	require.NoError(t, err)
-	require.False(t, db.ExclusiveWorkerAssigned())
+	require.Empty(t, db.ExclusiveWorkerWorkflowID())
 	rangeID := db.RangeID()
 
-	err = db.assignExclusiveWorker(t.Context())
+	failed, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = db.assignExclusiveWorker(failed, "lost-workflow")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, db.ExclusiveWorkerWorkflowID(), "a failed write leaves the worker unassigned")
+
+	err = db.assignExclusiveWorker(t.Context(), tv.WorkflowID())
 	require.NoError(t, err)
 	persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
 		NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
 	})
 	require.NoError(t, err)
-	require.NotNil(t, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+	require.Equal(t, tv.WorkflowID(), persisted.TaskQueueInfo.GetExclusiveWorkerAssignment().GetWorkflowId())
 	require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
 	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
 
-	err = db.assignExclusiveWorker(t.Context())
-	require.ErrorAs(t, err, new(*serviceerror.Internal))
-	require.True(t, db.ExclusiveWorkerAssigned())
+	require.NoError(t, db.assignExclusiveWorker(t.Context(), tv.WorkflowID()))
+	err = db.assignExclusiveWorker(t.Context(), "other-workflow")
+	require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
+	require.Equal(t, tv.WorkflowID(), db.ExclusiveWorkerWorkflowID(), "the assignment is never changed")
 	require.Equal(t, persisted.RangeID, db.RangeID())
 
 	reloaded := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
 	_, err = reloaded.RenewLease(t.Context())
 	require.NoError(t, err)
-	require.True(t, reloaded.ExclusiveWorkerAssigned())
+	require.Equal(t, tv.WorkflowID(), reloaded.ExclusiveWorkerWorkflowID())
 	require.NoError(t, reloaded.SyncState(t.Context()))
 }

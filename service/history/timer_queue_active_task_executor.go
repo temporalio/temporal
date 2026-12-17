@@ -129,6 +129,8 @@ func (t *timerQueueActiveTaskExecutor) Execute(
 		err = t.executeChasmSideEffectTimerTask(ctx, task)
 	case *tasks.TimeSkippingFastForwardTimerTask:
 		err = t.executeTimeSkippingTimerTask(ctx, task)
+	case *tasks.ChasmMemoryTimerTask:
+		err = t.executeChasmMemoryTimerTask(ctx, task)
 	default:
 		err = queueserrors.NewUnprocessableTaskError("unknown task type")
 	}
@@ -1134,6 +1136,75 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 	)
 }
 
+// executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. Errors before the
+// execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError].
+func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+) (retErr error) {
+	// The memory queue runs tasks for every namespace, so the timer checks that this cluster is active.
+	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
+	if err != nil {
+		return queues.NewChasmMemoryTimerPreLockError(err)
+	}
+	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: task.WorkflowID}) != t.currentClusterName {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
+	defer cancel()
+
+	wfCtx, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	if err != nil || ms == nil {
+		return err
+	}
+	defer func() { release(retErr) }()
+
+	ms.RemoveDueChasmMemoryTimers(task)
+	tree := ms.ChasmTree()
+	result, err := tree.RunMemoryWakeup(ctx, ms.Now())
+	if err != nil {
+		return err
+	}
+	if result.PersistNow {
+		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
+	}
+	if result.NotifyPollers {
+		if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
+			return err
+		}
+		t.chasmEngine.NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: task.NamespaceID,
+			BusinessID:  task.WorkflowID,
+			RunID:       task.RunID,
+		})
+	}
+	return tree.ScheduleMemoryWakeup()
+}
+
+// loadCachedChasmExecution locks the execution and returns its mutable state only if it is already
+// cached. In-memory work lives only in the cached copy. A nil mutable state means the lock is
+// already released.
+func (t *timerQueueActiveTaskExecutor) loadCachedChasmExecution(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+) (historyi.WorkflowContext, historyi.MutableState, historyi.ReleaseWorkflowContextFunc, error) {
+	wfCtx, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
+	if err != nil {
+		return nil, nil, nil, queues.NewChasmMemoryTimerPreLockError(err)
+	}
+	if wfCtxImpl, ok := wfCtx.(*workflow.ContextImpl); ok && wfCtxImpl.MutableState == nil {
+		release(nil)
+		return nil, nil, nil, nil
+	}
+	ms, err := wfCtx.LoadMutableState(ctx, t.shardContext)
+	if err != nil {
+		release(err)
+		return nil, nil, nil, err
+	}
+	return wfCtx, ms, release, nil
+}
+
 func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 	ctx context.Context,
 	task *tasks.ChasmTaskPure,
@@ -1176,9 +1247,11 @@ func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 		return err
 	}
 
-	// Commit changes only if we processed any timers.
 	if processedTimers == 0 {
-		return nil
+		// A speculative transition may have removed the task that armed this timer.
+		if _, pending := ms.ChasmTree().SpeculativeTransitionFailoverVersion(); !pending {
+			return nil
+		}
 	}
 
 	if t.config.EnableUpdateWorkflowModeIgnoreCurrent() {

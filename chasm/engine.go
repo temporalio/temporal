@@ -172,17 +172,18 @@ type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struc
 // WithSpeculative applies the transition to the memory only.
 //
 // A speculative transition is persisted when the next normal transition comes in. The caller must make that
-// a non speculative transition to persist.
+// a non speculative transition to persist. An archetype registered with [SpeculativeOptions.AutoPersist] also
+// persists it about [AutoPersistOptions.MaxUnpersistedDuration] after the first unpersisted speculative
+// transition, while the execution stays cached.
 //   - The transition is not durable. Cache eviction, a shard move, a host restart, or any error
 //     from a later transition on the execution drops it. Report normal rejections from the update
 //     function as output rather than as an error.
 //   - Reads and PollComponent waiters see the transition while the execution is cached, so a
 //     waiter can see state that is later lost.
-//   - Immediate pure tasks run. Other tasks added by the transition are created when it is persisted.
+//   - Immediate pure tasks run during the transition. Scheduled pure tasks can run from memory
+//     when the archetype sets [SpeculativeOptions.EnableTasks].
 //   - Ref returns ErrSpeculativeComponentRef for a component the transition created until it is persisted.
-//   - Replication ignores states
-//
-// TODO: Add option to support all task.
+//   - Replication sees the transition once it is persisted.
 func WithSpeculative() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.Speculative = true
