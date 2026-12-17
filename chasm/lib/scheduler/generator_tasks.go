@@ -79,6 +79,9 @@ func (g *GeneratorTaskHandler) Execute(
 	// actual time, so only advance the nominal cursor to UpdateTime-Jitter: a
 	// nominal time at or before that can't fire at or after UpdateTime. Jumping
 	// to UpdateTime would drop an action whose jittered fire is still pending.
+	// Known gap: the cursor persists, so an Update that lowers the jitter and a
+	// later one that raises it can drop a pending action that V1 fires. See
+	// TestJitterPauseUpdateParityV1V2.
 	skipBefore := scheduler.Info.GetUpdateTime().AsTime()
 	if tweakables.EnableGeneratorJitterFix {
 		skipBefore = skipBefore.Add(-scheduler.Schedule.GetSpec().GetJitter().AsDuration())
