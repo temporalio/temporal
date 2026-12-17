@@ -2,6 +2,7 @@ package ndc
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/wideevents"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
@@ -124,6 +126,82 @@ func (s *transactionMgrSuite) TestUpdateWorkflow() {
 
 	err := s.transactionMgr.UpdateWorkflow(ctx, isWorkflowRebuilt, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
 	s.NoError(err)
+}
+
+// Conflict events queued while applying are emitted once the update commits, and dropped if it fails.
+func (s *transactionMgrSuite) TestUpdateWorkflow_FlushesConflictEventsOnCommit() {
+	for _, tc := range []struct {
+		name        string
+		commitErr   error
+		expectEmits int
+	}{
+		{name: "committed", expectEmits: 1},
+		{name: "failed", commitErr: errors.New("commit failed")},
+	} {
+		s.Run(tc.name, func() {
+			capture := &replicationEventCapture{}
+			ctx, _ := withTestConflictEvents(context.Background(), newConflictEventsTestShard(s.T(), s.controller, true, capture))
+			winner, loser := newSupersedeTestWorkflows(s.controller)
+			targetWorkflow := NewMockWorkflow(s.controller)
+
+			s.mockUpdateMgr.EXPECT().dispatchForExistingWorkflow(
+				ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, nil,
+			).DoAndReturn(func(ctx context.Context, _ bool, _ chasm.ArchetypeID, _ Workflow, _ Workflow) error {
+				addRunSupersededEvent(ctx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+				return tc.commitErr
+			})
+
+			err := s.transactionMgr.UpdateWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, nil)
+			s.Equal(tc.commitErr, err)
+			s.Len(capture.records, tc.expectEmits)
+		})
+	}
+}
+
+// A panic before commit propagates without emitting the queued conflict events.
+func (s *transactionMgrSuite) TestUpdateWorkflow_PanicEmitsNoConflictEvents() {
+	capture := &replicationEventCapture{}
+	ctx, _ := withTestConflictEvents(context.Background(), newConflictEventsTestShard(s.T(), s.controller, true, capture))
+	winner, loser := newSupersedeTestWorkflows(s.controller)
+	targetWorkflow := NewMockWorkflow(s.controller)
+
+	s.mockUpdateMgr.EXPECT().dispatchForExistingWorkflow(
+		ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, nil,
+	).DoAndReturn(func(ctx context.Context, _ bool, _ chasm.ArchetypeID, _ Workflow, _ Workflow) error {
+		addRunSupersededEvent(ctx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+		panic("panic before commit")
+	})
+
+	s.PanicsWithValue("panic before commit", func() {
+		_ = s.transactionMgr.UpdateWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, nil)
+	})
+	s.Empty(capture.records)
+}
+
+// A panic before the backfill commits releases the workflow and emits no conflict events.
+func (s *transactionMgrSuite) TestBackfillWorkflow_PanicEmitsNoConflictEvents() {
+	capture := &replicationEventCapture{}
+	ctx, _ := withTestConflictEvents(context.Background(), newConflictEventsTestShard(s.T(), s.controller, true, capture))
+	winner, loser := newSupersedeTestWorkflows(s.controller)
+	addRunSupersededEvent(ctx, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+
+	var releaseErr error
+	targetWorkflow := NewMockWorkflow(s.controller)
+	weContext := historyi.NewMockWorkflowContext(s.controller)
+	targetWorkflow.EXPECT().GetContext().Return(weContext).AnyTimes()
+	targetWorkflow.EXPECT().GetReleaseFn().Return(historyi.ReleaseWorkflowContextFunc(func(err error) { releaseErr = err })).AnyTimes()
+	workflowEvents := &persistence.WorkflowEvents{Events: []*historypb.HistoryEvent{{EventId: 1}}}
+	weContext.EXPECT().PersistWorkflowEvents(gomock.Any(), s.mockShard, workflowEvents).DoAndReturn(
+		func(context.Context, historyi.ShardContext, ...*persistence.WorkflowEvents) (int64, error) {
+			panic("panic before commit")
+		},
+	)
+
+	s.PanicsWithValue("panic before commit", func() {
+		_ = s.transactionMgr.BackfillWorkflow(ctx, targetWorkflow, workflowEvents)
+	})
+	s.ErrorIs(releaseErr, errPanic)
+	s.Empty(capture.records)
 }
 
 func (s *transactionMgrSuite) TestBackfillWorkflow_CurrentWorkflow_Active_Open() {
