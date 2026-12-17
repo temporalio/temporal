@@ -72,14 +72,6 @@ func TestScheduleCHASMSharedSuite(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleSuite{}, true)
 }
 
-type ScheduleCHASMSuite struct {
-	parallelsuite.Suite[*ScheduleCHASMSuite]
-}
-
-func TestScheduleCHASMSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleCHASMSuite{})
-}
-
 func (s *ScheduleSuite) contextFactoryFor(chasmEnabled bool) contextFactory {
 	if chasmEnabled {
 		return chasmContextFactory
@@ -288,6 +280,14 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 	require.False(t, pausedAfter,
 		"a %s workflow must not pause a PauseOnFailure schedule by default "+
 			"(CanceledTerminatedCountAsFailures defaults to false)", wantStatus)
+}
+
+type ScheduleCHASMSuite struct {
+	parallelsuite.Suite[*ScheduleCHASMSuite]
+}
+
+func TestScheduleCHASMSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
 func (s *ScheduleCHASMSuite) TestPauseOnFailureCancelDoesNotPause() {
