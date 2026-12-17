@@ -59,9 +59,10 @@ type (
 
 	// Failpoints let tests and tools change the behavior of server code at named points.
 	Failpoints struct {
-		// Enabled makes the server create a failpoint registry at startup and log a warning.
-		// It is false by default. A registry passed with temporal.WithFailpointRegistry is used
-		// regardless of it.
+		// Enabled makes the server create a failpoint registry at startup and log a warning. A server
+		// with a registry also serves the failpoint service of testx on the gRPC listeners of its
+		// services, so keep them off any untrusted network. It is false by default. A registry passed
+		// with temporal.WithFailpointRegistry is used regardless of it.
 		Enabled bool `yaml:"enabled"`
 	}
 

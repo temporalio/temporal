@@ -23,7 +23,7 @@ import (
 // cluster metadata check against persistence, runs without them. A failpoint that a caller registers
 // on the registry it supplies is already in place then.
 var Module = fx.Options(
-	fx.Provide(newApplierFromParams),
+	fx.Provide(newRuleController, newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
 		if a != nil {
 			lc.Append(fx.Hook{OnStart: a.start, OnStop: a.stop})
@@ -31,26 +31,29 @@ var Module = fx.Options(
 	}),
 )
 
+// newRuleController returns the controller of the rules of the process's registry, which the dynamic config
+// and the remote control service write.
+func newRuleController(registry *failpoint.Registry) *failpoint.RuleController {
+	return failpoint.NewRuleController(registry, failpointscope.RuleDimensions)
+}
+
 type params struct {
 	fx.In
-	Registry *failpoint.Registry
-	Client   dynamicconfig.Client
-	Logger   log.Logger
+	Registry   *failpoint.Registry
+	Controller *failpoint.RuleController
+	Client     dynamicconfig.Client
+	Logger     log.Logger
 }
 
 type applier struct {
-	rules   *failpoint.RuleSetApplier
-	client  dynamicconfig.Client
-	logger  log.Logger
-	watcher *configWatcher
+	controller *failpoint.RuleController
+	client     dynamicconfig.Client
+	logger     log.Logger
+	watcher    *configWatcher
 }
 
-func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{
-		rules:  failpoint.NewRuleSetApplier(registry, failpointscope.RuleDimensions),
-		client: client,
-		logger: logger,
-	}
+func newApplier(controller *failpoint.RuleController, client dynamicconfig.Client, logger log.Logger) *applier {
+	a := &applier{controller: controller, client: client, logger: logger}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -62,7 +65,7 @@ func newApplierFromParams(p params) *applier {
 	if p.Registry == nil {
 		return nil
 	}
-	return newApplier(p.Registry, p.Client, p.Logger)
+	return newApplier(p.Controller, p.Client, p.Logger)
 }
 
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
@@ -87,11 +90,11 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	return a.rules.Release()
+	return a.controller.ReleaseConfig()
 }
 
 func (a *applier) applyValue(raw any) error {
-	result, err := a.rules.Apply(raw)
+	result, err := a.controller.ApplyConfig(raw)
 	if err != nil {
 		return err
 	}

@@ -35,7 +35,7 @@ func newTestApplier(value any) (*applier, *failpoint.Registry, *dynamicconfig.Me
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, value)
 	}
 	// The applier gets a client that can't notify, so the tests apply changes by hand.
-	return newApplier(registry, struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
+	return newApplier(failpoint.NewRuleController(registry, failpointscope.RuleDimensions), struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
 }
 
 // constrainedClient has only a namespace-constrained value for every setting.

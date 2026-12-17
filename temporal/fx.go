@@ -49,6 +49,7 @@ import (
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/failpointevents"
 	"go.temporal.io/server/common/testing/failpointrules"
+	"go.temporal.io/server/common/testing/failpointservice"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/frontend"
@@ -158,6 +159,7 @@ var (
 		// The failpoint rules start before the services.
 		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
+		failpointservice.ProcessModule,
 	)
 )
 
@@ -393,6 +395,7 @@ type (
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
 		FailpointRegistry               *failpoint.Registry
+		FailpointController             *failpointservice.Controller `optional:"true"`
 	}
 )
 
@@ -477,6 +480,9 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 			func() *failpoint.Registry {
 				return params.FailpointRegistry
 			},
+			func() *failpointservice.Controller {
+				return params.FailpointController
+			},
 		),
 		ServiceTracingModule,
 		resource.DefaultOptions,
@@ -545,6 +551,7 @@ func MatchingServiceProvider(
 	app := fx.New(
 		params.GetCommonServiceOptions(serviceName),
 		matching.Module,
+		failpointservice.InternodeModule,
 	)
 
 	return NewService(app, serviceName, params.Logger), app.Err()
