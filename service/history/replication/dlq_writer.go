@@ -8,11 +8,8 @@ import (
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/testx/failpoint"
-	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 )
-
-var HistoryReplicationDLQWriteInterceptor = testonlyfailpoint.NewValueKey[func(*persistencespb.ReplicationTaskInfo, func() error) error]("history.replication.dlq_write_interceptor", "Intercept a write to the history replication DLQ.")
 
 type (
 	// DLQWriter is an interface that can be implemented easily by the two different queue solutions that we have.

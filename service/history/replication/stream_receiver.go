@@ -21,11 +21,8 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives/timestamp"
 	ctasks "go.temporal.io/server/common/tasks"
-	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-var HistoryReplicationTaskInterceptor = testonlyfailpoint.NewValueKey[func(*replicationspb.ReplicationTask, func() error) error]("history.replication.task_interceptor", "Intercept execution of a history replication task.")
 
 const (
 	ReceiverModeUnset       ReceiverMode = 0
