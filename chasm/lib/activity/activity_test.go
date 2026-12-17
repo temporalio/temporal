@@ -1720,8 +1720,8 @@ func TestParentPauseDispatchPreservesRetryAndActiveAttempts(t *testing.T) {
 				},
 				LastAttempt: chasm.NewDataField(ctx, attempt),
 			}
-			require.NoError(t, a.InvalidateScheduledDispatch(ctx))
-			a.ResumeScheduledDispatch(ctx)
+			require.NoError(t, a.OnWorkflowPaused(ctx))
+			a.OnWorkflowUnpaused(ctx)
 			if tc.status != activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED {
 				require.Equal(t, int32(7), attempt.GetStamp())
 				require.Empty(t, ctx.Tasks)

@@ -10967,17 +10967,17 @@ func (s *mutableStateSuite) TestUnpauseChasmWorkflowActivity() {
 	s.Equal(ai.GetActivityId(), pending.GetActivityId())
 
 	for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
-		s.Require().Error(UnpauseActivity(s.mutableState, ai, flags.attempts, flags.heartbeat, 0, "", "", ""))
+		s.Require().Error(UnpauseActivity(context.Background(), s.mutableState, ai, flags.attempts, flags.heartbeat, 0, "", "", ""))
 		s.True(child.IsPaused())
 		s.True(ai.GetPaused())
 	}
-	s.Require().NoError(UnpauseActivity(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
+	s.Require().NoError(UnpauseActivity(context.Background(), s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
 	s.False(child.IsPaused(), "unpause must update the activity owner, not only the workflow index")
 	s.False(ai.GetPaused())
 
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	ai.Paused = true
-	s.Require().NoError(UnpauseActivity(s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
+	s.Require().NoError(UnpauseActivity(context.Background(), s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
 	s.True(child.IsPaused(), "a replay must not undo a later pause")
 	s.True(ai.GetPaused())
 	child.LastAttempt.Get(ctx).Count = 5

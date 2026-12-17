@@ -746,6 +746,15 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
 			})
 			require.NoError(t, err)
+			// An ordinary timeout update must not turn a CHASM activity into a legacy activity.
+			timeoutUpdate, err := client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
+				Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+				Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: tv.ActivityID()},
+				ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},
+				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, 2*time.Hour, timeoutUpdate.GetActivityOptions().GetStartToCloseTimeout().AsDuration())
 			describe := &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
 			}
@@ -770,6 +779,15 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 			}
 			activeState, err := s.clusters[0].ExecutionManager().GetWorkflowExecution(ctx, persistedRequest)
 			require.NoError(t, err)
+			require.Len(t, activeState.State.ActivityInfos, 1)
+			var scheduledID int64
+			for _, info := range activeState.State.ActivityInfos {
+				scheduledID = info.GetScheduledEventId()
+				require.Zero(t, info.GetStartToCloseTimeout().AsDuration())
+				require.Zero(t, info.GetScheduleToCloseTimeout().AsDuration())
+			}
+			activityPath := fmt.Sprintf("Activities#%d", scheduledID)
+			require.Contains(t, activeState.State.ChasmNodes, activityPath, "options update must preserve the CHASM activity")
 			activeTimers := timerSchedules(t, activeState.State.ChasmNodes)
 			require.NotEmpty(t, activeTimers, "the active activity must have scheduled timers")
 			before, err := client.DescribeWorkflowExecution(ctx, describe)
@@ -800,11 +818,13 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 				persisted, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(t.Context(), persistedRequest)
 				require.NoError(t, err)
 				require.Len(t, persisted.State.ActivityInfos, 1)
-				var scheduledID int64
 				for _, info := range persisted.State.ActivityInfos {
 					require.Equal(t, tv.ActivityID(), info.GetActivityId())
-					scheduledID = info.GetScheduledEventId()
+					require.Equal(t, scheduledID, info.GetScheduledEventId())
+					require.Zero(t, info.GetStartToCloseTimeout().AsDuration())
+					require.Zero(t, info.GetScheduleToCloseTimeout().AsDuration())
 				}
+				require.Contains(t, persisted.State.ChasmNodes, activityPath, "replication must preserve the CHASM activity")
 				history, err := s.clusters[1].FrontendClient().GetWorkflowExecutionHistory(standbyCtx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 					Namespace: ns, Execution: describe.GetExecution(),
 				})
@@ -897,6 +917,9 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 			}
 			newActiveState, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, persistedRequest)
 			require.NoError(t, err)
+			require.Contains(t, newActiveState.State.ChasmNodes, activityPath, "failover must preserve the CHASM activity")
+			require.Zero(t, newActiveState.State.ActivityInfos[scheduledID].GetStartToCloseTimeout().AsDuration())
+			require.Zero(t, newActiveState.State.ActivityInfos[scheduledID].GetScheduleToCloseTimeout().AsDuration())
 			require.Equal(t, activeTimers, timerSchedules(t, newActiveState.State.ChasmNodes), "failover must preserve logical timer deadlines")
 			after, err := s.clusters[1].FrontendClient().DescribeWorkflowExecution(ctx, describe)
 			require.NoError(t, err)

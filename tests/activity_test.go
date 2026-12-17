@@ -4639,12 +4639,13 @@ func (m *corruptRefreshManager) AddHistoryTasks(ctx context.Context, request *pe
 	return err
 }
 
-func TestTaskRefreshRejectsInvalidChasmActivity(t *testing.T) {
+func TestTaskRefreshWithInvalidChasmActivity(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		missing  bool
-		rootOnly bool
-	}{{name: "missing", missing: true}, {name: "missing-component-only", missing: true, rootOnly: true}, {name: "corrupt"}} {
+		name        string
+		missing     bool
+		rootOnly    bool
+		afterUpdate bool
+	}{{name: "missing", missing: true}, {name: "missing-after-options-update", missing: true, afterUpdate: true}, {name: "missing-component-only", missing: true, rootOnly: true}, {name: "corrupt"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
@@ -4714,10 +4715,33 @@ func TestTaskRefreshRejectsInvalidChasmActivity(t *testing.T) {
 			capture.armed.Store(true)
 			_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
 			require.NoError(t, err)
+			if tc.afterUpdate {
+				// A missing membership entry sends the options update through the legacy path.
+				_, err = client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
+					Namespace: ns, Execution: execution,
+					Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: "chasm"},
+					ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
+				})
+				require.NoError(t, err)
+				require.True(t, capture.loaded.Load(), "the options update must reload the workflow with the CHASM activity removed")
+				state, err = cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
+				require.NoError(t, err)
+				info := state.GetDatabaseMutableState().GetActivityInfos()[capture.scheduledID]
+				require.NotNil(t, info)
+				require.Equal(t, 2*time.Hour, info.GetStartToCloseTimeout().AsDuration())
+				capture.legacyWrites.Store(0)
+			}
 			_, err = cluster.AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
 				NamespaceId: nsInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
 			})
 			require.True(t, capture.loaded.Load(), "the refresh must read the damaged child")
+			if tc.missing && !tc.rootOnly {
+				// With no CHASM entry, refresh follows the legacy owner path.
+				require.NoError(t, err)
+				require.Positive(t, capture.legacyWrites.Load())
+				return
+			}
 			require.Zero(t, capture.legacyWrites.Load(), "refresh must not create legacy dispatch or retry tasks for the CHASM activity; refresh error: %v", err)
 			require.ErrorAs(t, err, new(*serviceerror.Internal))
 			if tc.missing {
