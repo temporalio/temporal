@@ -45,6 +45,25 @@ func (s *SyncReplicationTestSuite) requireConfirmedSafe(ctx context.Context, nsI
 	}
 }
 
+// wftStartsAtVersion counts WorkflowTaskStarted events written at a failover version (i.e. by the
+// cluster that owned that version), as seen in clusterIdx's copy of the history. Events replicate,
+// so counting all events in one cluster's copy does not say where the task ran.
+func (s *SyncReplicationTestSuite) wftStartsAtVersion(ctx context.Context, clusterIdx int, ns, workflowID, runID string, version int64) int {
+	n := 0
+	resp, err := s.clusters[clusterIdx].FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID},
+	})
+	if err != nil {
+		return 0
+	}
+	for _, e := range resp.GetHistory().GetEvents() {
+		if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED && e.GetVersion() == version {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *SyncReplicationTestSuite) wftStarts(ctx context.Context, clusterIdx int, ns, workflowID, runID string) int {
 	n := 0
 	resp, err := s.clusters[clusterIdx].FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
@@ -335,12 +354,12 @@ func (s *SyncReplicationTestSuite) TestFP_WFTBetweenPreGateAndRecord() {
 		wg.Wait()
 		s.Nil(task, "no workflow task starts on the old active after failover")
 		s.NotNil(s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute))
+		s.Equal(0, s.wftStartsAtVersion(ctx, 1, ns.Name, wfID, x, 1), "no workflow task of X started at the old active's version")
 	} else {
 		fp.Disable() // the in-memory confirmation was re-established before the poll: the window wasn't hit
 		wg.Wait()
 	}
 	bcancel()
-	s.LessOrEqual(s.wftStarts(ctx, 0, ns.Name, wfID, x)+s.wftStarts(ctx, 1, ns.Name, wfID, x), 1)
 }
 
 // (10) Stale namespace view: B's namespace updates are frozen while the namespace fails over to B,
@@ -378,7 +397,7 @@ func (s *SyncReplicationTestSuite) TestFP_StaleViewOnPromotedCluster() {
 
 	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
 	s.Equal(x, task.GetWorkflowExecution().GetRunId(), "X runs on B once B notices the promotion")
-	s.Equal(0, s.wftStarts(ctx, 0, ns.Name, wfID, x), "X never ran on the old active")
+	s.Equal(0, s.wftStartsAtVersion(ctx, 1, ns.Name, wfID, x, 1), "X never ran on the old active (no task started at A's version)")
 }
 
 // ---------------------------------------------------------------- planted bugs (negative controls)
