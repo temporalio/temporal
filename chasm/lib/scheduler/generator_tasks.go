@@ -83,7 +83,7 @@ func (g *GeneratorTaskHandler) Execute(
 	// later one that raises it can drop a pending action that V1 fires. See
 	// TestJitterPauseUpdateParityV1V2.
 	skipBefore := scheduler.Info.GetUpdateTime().AsTime()
-	if tweakables.EnableGeneratorJitterFix {
+	if tweakables.EnableGeneratorJitterFix && tweakables.EnableGeneratorMutationJitterFix {
 		skipBefore = skipBefore.Add(-scheduler.Schedule.GetSpec().GetJitter().AsDuration())
 	}
 	generator.LastProcessedTime = timestamppb.New(

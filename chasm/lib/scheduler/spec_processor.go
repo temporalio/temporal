@@ -110,7 +110,7 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 		// Trail end by the jitter so an action whose jittered fire is still pending
 		// survives an unpause; the UpdateTime filter drops fires that passed while paused.
 		lastAction := end
-		if tweakables.EnableGeneratorJitterFix {
+		if tweakables.EnableGeneratorJitterFix && tweakables.EnableGeneratorMutationJitterFix {
 			jitter := scheduler.Schedule.GetSpec().GetJitter().AsDuration()
 			lastAction = util.MaxTime(start, end.Add(-jitter))
 		}
