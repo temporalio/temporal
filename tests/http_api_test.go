@@ -343,6 +343,8 @@ func (s *HttpApiTestSuite) TestHTTPAPIHeaders() {
 	req.Header.Set("This-Header-Prefix-Forwarded-Foo", "foo")
 	req.Header.Set("This-Header-Prefix-Forwarded-Bar", "bar")
 	req.Header.Set("This-Header-Not-Forwarded", "some-value")
+	// The gateway drops Grpc-Metadata- headers to prevent clients from setting arbitrary gRPC metadata.
+	req.Header.Set("Grpc-Metadata-This-Header-Not-Forwarded", "some-value")
 	s.httpRequest(env, http.StatusOK, req)
 
 	// Confirm the claims got my auth token

@@ -1186,6 +1186,7 @@ func (s *controllerSuite) readMetricsCounter(name string, nonSystemTags ...metri
 	expectedSystemTags := []metrics.Tag{
 		metrics.StringTag("otel_scope_name", "temporal"),
 		metrics.StringTag("otel_scope_version", ""),
+		metrics.StringTag("otel_scope_schema_url", ""),
 	}
 	snapshot, err := s.metricsTestHandler.Snapshot()
 	s.NoError(err)

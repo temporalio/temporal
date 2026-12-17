@@ -16,6 +16,7 @@ func TestHandler(t *testing.T) {
 	systemTags := []metrics.Tag{
 		metrics.StringTag("otel_scope_name", "temporal"),
 		metrics.StringTag("otel_scope_version", ""),
+		metrics.StringTag("otel_scope_schema_url", ""),
 	}
 
 	t.Run("counter", func(t *testing.T) {
@@ -68,7 +69,7 @@ func TestHandler(t *testing.T) {
 		snap, err := handler.Snapshot()
 		require.NoError(t, err)
 
-		buckets, err := snap.Histogram("my_histogram_ratio", append(systemTags, tags...)...)
+		buckets, err := snap.Histogram("my_histogram", append(systemTags, tags...)...)
 		require.NoError(t, err)
 		assert.Equal(t, []HistogramBucket{
 			{value: 1, upperBound: 1},
