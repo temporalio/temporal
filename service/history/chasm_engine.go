@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
-	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/locks"
@@ -22,7 +21,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
@@ -1394,11 +1392,10 @@ func (e *ChasmEngine) handleReusePolicy(
 
 	// Reject a new run whose version is older than the closed run's. The new run can be prepared
 	// before newer state for this execution is found.
-	if writeVersion := newExecutionParams.mutableState.GetCurrentVersion(); writeVersion < currentRunInfo.LastWriteVersion {
+	if newExecutionParams.mutableState.GetCurrentVersion() < currentRunInfo.LastWriteVersion {
 		return chasm.StartExecutionResult{}, serviceerror.NewUnavailablef(
-			"execution write version %d is older than existing execution version %d",
-			writeVersion,
-			currentRunInfo.LastWriteVersion,
+			"namespace %s information on this host is out of date, retry later",
+			nsEntry.Name().String(),
 		)
 	}
 
@@ -1607,10 +1604,7 @@ func (e *ChasmEngine) convertError(
 	if solErr, ok := errors.AsType[*persistence.ShardOwnershipLostError](err); ok {
 		hostInfo := e.hostInfoProvider.HostInfo()
 		e.logger.Error("chasm ShardOwnershipLostError", tag.Error(err), tag.RequestID(requestID))
-		if ownerInfo, lookupErr := e.historyServiceResolver.Lookup(convert.Int32ToString(solErr.ShardID)); lookupErr == nil {
-			return serviceerrors.NewShardOwnershipLost(ownerInfo.GetAddress(), hostInfo.GetAddress())
-		}
-		return serviceerrors.NewShardOwnershipLost("", hostInfo.GetAddress())
+		return shardOwnershipLostError(solErr.ShardID, e.historyServiceResolver, hostInfo)
 	}
 	if _, ok := errors.AsType[*persistence.AppendHistoryTimeoutError](err); ok {
 		e.logger.Error("chasm AppendHistoryTimeoutError", tag.Error(err), tag.RequestID(requestID))

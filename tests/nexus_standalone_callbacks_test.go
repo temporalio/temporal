@@ -4,11 +4,9 @@ import (
 	"context"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
-	"github.com/stretchr/testify/require"
 	callbackpb "go.temporal.io/api/callback/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -22,7 +20,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexustest"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -69,13 +66,13 @@ func (s *NexusStandaloneCallbacksTestSuite) awaitCallbackInfo(
 	s.T().Helper()
 
 	var cbInfo *callbackpb.CallbackInfo
-	await.Require(s.Context(), s.T(), func(c *await.T) {
-		cbs := env.describeNexusOperation(c.Context(), c, operationID).GetCompletionCallbacks()
-		require.Len(c, cbs, 1)
+	s.Await(func(s *NexusStandaloneCallbacksTestSuite) {
+		cbs := env.describeNexusOperation(s.Context(), s.AssertionT(), operationID).GetCompletionCallbacks()
+		s.Len(cbs, 1)
 		cbInfo = cbs[0].GetInfo()
-		require.NotNil(c, cbInfo)
-		require.Equal(c, wantState, cbInfo.GetState())
-	}, 10*time.Second, 100*time.Millisecond)
+		s.NotNil(cbInfo)
+		s.Equal(wantState, cbInfo.GetState())
+	})
 	return cbInfo
 }
 
@@ -119,7 +116,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			s.Equal(wantLink.URL.String(), completion.Links[0].URL.String())
 			s.Equal(wantLink.Type, completion.Links[0].Type)
 			// Unblock CompleteOperation so it returns 200 OK to the callback library.
-			ch.requestCompleteCh <- nil
+			s.Snd(ch.requestCompleteCh, nil)
 		case <-ctx.Done():
 			s.FailNow("timed out waiting for the completion callback")
 		}
@@ -175,7 +172,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 			s.NoError(convErr)
 			s.Equal("OperationError", tFailure.GetApplicationFailureInfo().GetType())
 			s.Equal("deliberate failure", tFailure.GetCause().GetMessage())
-			ch.requestCompleteCh <- nil
+			s.Snd(ch.requestCompleteCh, nil)
 		case <-ctx.Done():
 			s.FailNow("timed out waiting for the completion callback")
 		}
@@ -216,7 +213,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 					s.Nil(cbInfo.GetLastAttemptFailure())
 
 					// Retryable error.
-					ch.requestCompleteCh <- nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "delivery #1")
+					s.Snd[error](ch.requestCompleteCh, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "delivery #1"))
 				} else {
 					// The second delivery attempt: Describe now describes the previous attempt.
 					cbInfo := s.awaitCallbackInfo(env, operationID, enumspb.CALLBACK_STATE_SCHEDULED)
@@ -225,7 +222,7 @@ func (s *NexusStandaloneCallbacksTestSuite) TestCompletionCallbacks() {
 					s.Contains(cbInfo.GetLastAttemptFailure().GetMessage(), "delivery #1")
 
 					// Unretryable error.
-					ch.requestCompleteCh <- nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "delivery #2")
+					s.Snd[error](ch.requestCompleteCh, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "delivery #2"))
 				}
 			case <-ctx.Done():
 				s.FailNow("timed out waiting for the completion callback")

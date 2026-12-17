@@ -117,16 +117,19 @@ func (t *transferQueueActiveTaskExecutor) Execute(
 	task := executable.GetTask()
 
 	// Tests use this hook to intercept tasks.
-	if hook, ok := testhooks.Get(
-		t.testHooks,
-		testhooks.HistoryTransferTaskInterceptor,
-		namespace.ID(task.GetNamespaceID()),
-	); ok {
-		var response queues.ExecuteResponse
-		hook(task, func() {
-			response = t.execute(ctx, executable, task)
-		})
-		return response
+	if testhooks.Enabled {
+		hook, ok := testhooks.Get(
+			t.testHooks,
+			testhooks.HistoryTransferTaskInterceptor,
+			namespace.ID(task.GetNamespaceID()),
+		)
+		if ok {
+			var response queues.ExecuteResponse
+			hook(task, func() {
+				response = t.execute(ctx, executable, task)
+			})
+			return response
+		}
 	}
 
 	return t.execute(ctx, executable, task)
@@ -358,6 +361,12 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		release(nil) // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference
 	}
+	if workflowTask.StartedEventID != common.EmptyEventID {
+		// A duplicate push, as when this task is retried after Matching took it. If Matching refused this push, a session
+		// workflow would be unbound while its worker runs the task and moved to another worker for no reason.
+		release(nil) // release(nil) so that the mutable state is not unloaded from cache
+		return nil
+	}
 	err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), workflowTask.Version, transferTask.Version, transferTask)
 	if err != nil {
 		return err
@@ -395,14 +404,10 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		return err
 	}
 	switch sessionDirective := workflow.TaskSessionDirective(sessionState, taskQueue); {
-	case workflow.IsSingleSessionDirective(sessionDirective):
-		// A single-session workflow never leaves its worker. Matching only reports that worker unavailable when the
-		// sticky queue does not belong to the task's deployment version, which is not handled yet; retry rather than
-		// send the task elsewhere.
-		// TODO (Shivam): handle exclusive bindings on versioned task queues, for workflow tasks and session activities
-		// alike (MTC-934).
-		return err
-	case workflow.IsMultiSessionDirective(sessionDirective):
+	case workflow.IsSingleSessionDirective(sessionDirective), workflow.IsMultiSessionDirective(sessionDirective):
+		// The bound worker can't take the task: a multi-session worker is dead, or a single-session worker is assigned
+		// to another workflow or no longer on the workflow's target version (to be handled with versioning and
+		// sessions, MTC-934). Unbind, so the task goes to the normal queue.
 		return unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
 			NamespaceId: transferTask.NamespaceID,
 			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},

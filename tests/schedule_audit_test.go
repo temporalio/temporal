@@ -8,6 +8,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/server/tools/tdbg/scheduleaudit"
@@ -37,9 +38,9 @@ func (s *ScheduleAuditSuite) TestVisibility(newContext contextFactory) {
 	}, workflow.RegisterOptions{Name: wt})
 	first := time.Now().UTC().Truncate(time.Second).Add(5 * time.Second)
 	second := first.Add(5 * time.Second)
-	createSchedule(ctx, t, env, sid, &schedulepb.Schedule{
+	env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
 		Spec:     &schedulepb.ScheduleSpec{Calendar: []*schedulepb.CalendarSpec{calendarSpec(first), calendarSpec(second)}},
-		Action:   startWorkflowAction(env, wid, wt),
+		Action:   env.startWorkflowAction(wid, wt),
 		Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL},
 	})
 	loader := scheduleaudit.NewGRPCExecutionLoader(env.FrontendClient(), io.Discard, nil)
@@ -50,8 +51,8 @@ func (s *ScheduleAuditSuite) TestVisibility(newContext contextFactory) {
 		s.Len(rows[sid], 1)
 		blocker = rows[sid][0]
 		s.Equal(first, blocker.NominalTime)
-	}, 30*time.Second, pollInterval)
-	s.AwaitTrue(func() bool { return time.Now().After(second.Add(time.Second)) }, 30*time.Second, pollInterval)
+	}, await.Timeout(30*time.Second))
+	s.AwaitTrue(func() bool { return time.Now().After(second.Add(time.Second)) }, await.Timeout(30*time.Second))
 	rows, err := loader.ListExecutions(ctx, env.Namespace().String(), []string{sid}, second.Add(-time.Second), second.Add(time.Second))
 	s.NoError(err)
 	s.Len(rows[sid], 1)
@@ -70,7 +71,7 @@ func (s *ScheduleAuditSuite) TestVisibility(newContext contextFactory) {
 			}
 		}
 		return false
-	}, 30*time.Second, pollInterval)
+	}, await.Timeout(30*time.Second))
 	s.True(delayed.StartTime.After(second.Add(time.Second)), "in-window nominal matches even when the buffered workflow starts after window end")
 	s.NotEqual(blocker.RunID, delayed.RunID)
 }

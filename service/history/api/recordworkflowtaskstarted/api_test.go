@@ -68,7 +68,87 @@ func TestRecordWorkflowTaskStarted_Errors(t *testing.T) {
 	})
 }
 
+// After an MCN handover, a cell that is no longer active for a workflow may still hold matching tasks
+// for it. Those tasks must be validated against this cell's copy of the workflow before the active
+// check, so that obsolete tasks are dropped by matching instead of being redispatched forever.
+func TestRecordWorkflowTaskStarted_NotActiveCluster(t *testing.T) {
+	t.Run("Task already started elsewhere is reported as started", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, withoutSession(func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{
+				ScheduledEventID: 42,
+				StartedEventID:   43,
+				RequestID:        "other-request",
+			}).Times(1)
+		}))()
+
+		require.Nil(t, resp)
+		var alreadyStartedErr *serviceerrors.TaskAlreadyStarted
+		require.ErrorAs(t, err, &alreadyStartedErr)
+	})
+
+	t.Run("Stamp mismatch is reported as obsolete", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, withoutSession(func(mutableState *historyi.MockMutableState) {
+			executionInfo := &persistencespb.WorkflowExecutionInfo{WorkflowTaskStamp: 1}
+			mutableState.EXPECT().GetExecutionInfo().Return(executionInfo).Times(1)
+		}))()
+
+		require.Nil(t, resp)
+		var obsoleteErr *serviceerrors.ObsoleteMatchingTask
+		require.ErrorAs(t, err, &obsoleteErr)
+	})
+
+	t.Run("Workflow completed is reported as completed", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, withoutSession(func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).Times(1)
+		}))()
+
+		require.Nil(t, resp)
+		require.Equal(t, consts.ErrWorkflowCompleted, err)
+	})
+
+	t.Run("Valid task is rejected as namespace not active", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, withoutSession(func(*historyi.MockMutableState) {}))()
+
+		require.Nil(t, resp)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
+
+	t.Run("Retry of a start recorded by the same request is rejected as namespace not active", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, withoutSession(func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{
+				ScheduledEventID: 42,
+				StartedEventID:   43,
+				RequestID:        "test-request",
+			}).Times(1)
+		}))()
+
+		require.Nil(t, resp)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
+}
+
+// withoutSession sets up an unbound workflow with no pending session activities, so the session checks pass.
+func withoutSession(modify mutableStateModifier) mutableStateModifier {
+	return func(ms *historyi.MockMutableState) {
+		modify(ms)
+		ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
+		ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
+		ms.EXPECT().HasPendingSessionActivities().Return(false).AnyTimes()
+	}
+}
+
 func invoke(t *testing.T, modifyMutableState mutableStateModifier, modifyRequest ...func(*historyservice.RecordWorkflowTaskStartedRequest)) func() (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
+	return invokeInCluster(t, cluster.TestCurrentClusterName, modifyMutableState, modifyRequest...)
+}
+
+func invokeInCluster(
+	t *testing.T,
+	currentClusterName string,
+	modifyMutableState mutableStateModifier,
+	modifyRequest ...func(*historyservice.RecordWorkflowTaskStartedRequest),
+) func() (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
@@ -102,7 +182,7 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier, modifyRequest
 	mockNamespaceRegistry := namespace.NewMockRegistry(ctrl)
 	mockNamespaceRegistry.EXPECT().GetNamespaceByID(testNamespaceID).Return(tests.GlobalNamespaceEntry, nil).AnyTimes()
 	mockClusterMetadata := cluster.NewMockMetadata(ctrl)
-	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("active").AnyTimes()
+	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(currentClusterName).AnyTimes()
 	shardContext := historyi.NewMockShardContext(ctrl)
 	shardContext.EXPECT().GetNamespaceRegistry().Return(mockNamespaceRegistry).AnyTimes()
 	shardContext.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
@@ -117,6 +197,9 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier, modifyRequest
 	}).AnyTimes()
 	mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
 	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+
+	mutableState.EXPECT().GetNextEventID().Return(scheduledEventID + 1).AnyTimes()
+	mutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(testNamespaceID.String(), workflowID, runID)).AnyTimes()
 
 	mockWorkflowContext := historyi.NewMockWorkflowContext(ctrl)
 	mockWorkflowContext.EXPECT().UpdateRegistry(gomock.Any()).Return(nil).AnyTimes()
@@ -212,14 +295,15 @@ func TestRecordWorkflowTaskStartedRefusesWorkerWithoutSessions(t *testing.T) {
 }
 
 /*
-TestRecordWorkflowTaskStartedRefusesUnsupportedOverride tests that a session worker cannot take a workflow whose
-versioning override sessions do not support:
+TestRecordWorkflowTaskStartedOverrideAdmission tests which session workers can take a workflow with a versioning
+override:
  1. Give the unbound workflow a pinned or auto-upgrade versioning override.
  2. Start its workflow task from a single-session or multi-session worker.
- 3. Refuse with FailedPrecondition, so Matching keeps the task, unless the override is pinned and the worker is
-    single-session.
+ 3. Refuse with FailedPrecondition, so Matching keeps the task, when the worker is single-session and the override is
+    not pinned. A multi-session worker takes the workflow with any override: the start fails later, on the stale
+    mutable state this test sets up.
 */
-func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
+func TestRecordWorkflowTaskStartedOverrideAdmission(t *testing.T) {
 	pinned := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{
 		Pinned: &workflowpb.VersioningOverride_PinnedOverride{Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED},
 	}}
@@ -234,8 +318,9 @@ func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
 		name     string
 		override *workflowpb.VersioningOverride
 		options  *sessionpb.WorkerSessionOptions
+		refused  bool
 	}{
-		{name: "auto-upgrade override on a single-session worker", override: autoUpgrade, options: singleSession},
+		{name: "auto-upgrade override on a single-session worker", override: autoUpgrade, options: singleSession, refused: true},
 		{name: "pinned override on a multi-session worker", override: pinned, options: multiSession},
 		{name: "auto-upgrade override on a multi-session worker", override: autoUpgrade, options: multiSession},
 	} {
@@ -247,12 +332,18 @@ func TestRecordWorkflowTaskStartedRefusesUnsupportedOverride(t *testing.T) {
 				ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 				ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 				ms.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{ScheduledEventID: 42}).AnyTimes()
+				// The task's scheduled event is past the next event ID, so the start stops at the stale state check.
+				ms.EXPECT().GetNextEventID().Return(int64(1)).AnyTimes()
 			}, func(req *historyservice.RecordWorkflowTaskStartedRequest) {
 				req.PollRequest.SessionOptions = tc.options
 			})()
 			require.Nil(t, resp)
-			var failedPrecondition *serviceerror.FailedPrecondition
-			require.ErrorAs(t, err, &failedPrecondition)
+			if tc.refused {
+				var failedPrecondition *serviceerror.FailedPrecondition
+				require.ErrorAs(t, err, &failedPrecondition)
+				return
+			}
+			require.ErrorIs(t, err, consts.ErrStaleState)
 		})
 	}
 }

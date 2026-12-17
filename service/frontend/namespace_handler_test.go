@@ -24,6 +24,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/archiver/provider"
+	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
@@ -36,6 +37,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -725,8 +727,9 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationNexusHandlerCallbacks)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
-	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
+	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscaling)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowTaskCompletionPagination)
@@ -774,6 +777,28 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Equal(int64(512), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(4096), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)
 
+	// NexusHandler callbacks on standalone Nexus operations require both standalone Nexus operations and the
+	// NexusHandler callback kind to be enabled.
+	for _, tc := range []struct {
+		standaloneEnabled bool
+		kinds             []callbacks.Kind
+		expected          bool
+	}{
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus}, expected: false},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus, callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: false, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: false},
+	} {
+		s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+		s.config.StandaloneNexusOperationEnabledCallbackKinds = dc.GetTypedPropertyFnFilteredByNamespace(tc.kinds)
+		resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+			Namespace: "ns",
+		})
+		s.Require().NoError(err)
+		s.Equal(tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetStandaloneNexusOperationNexusHandlerCallbacks(),
+			"standaloneEnabled=%v kinds=%v", tc.standaloneEnabled, tc.kinds)
+	}
+
 	s.config.Activity.StartDelayEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.Activity.EnableStandaloneActivityOperatorCommands = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
@@ -794,6 +819,58 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Require().NoError(err)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+}
+
+func TestDescribeNamespaceWorkflowUpdateCallbacks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                   string
+		chasmEnabled           bool
+		chasmCallbacksEnabled  bool
+		updateCallbacksEnabled bool
+		expected               bool
+	}{
+		{name: "all disabled"},
+		{name: "only CHASM enabled", chasmEnabled: true},
+		{name: "only CHASM callbacks enabled", chasmCallbacksEnabled: true},
+		{name: "only Update callbacks enabled", updateCallbacksEnabled: true},
+		{name: "CHASM disabled", chasmCallbacksEnabled: true, updateCallbacksEnabled: true},
+		{name: "CHASM callbacks disabled", chasmEnabled: true, updateCallbacksEnabled: true},
+		{name: "Update callbacks disabled", chasmEnabled: true, chasmCallbacksEnabled: true},
+		{name: "all enabled", chasmEnabled: true, chasmCallbacksEnabled: true, updateCallbacksEnabled: true, expected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tv := testvars.New(t)
+			collection := dc.NewCollection(dc.StaticClient{
+				dc.EnableChasm.Key():                   tc.chasmEnabled,
+				dc.EnableCHASMCallbacks.Key():          tc.chasmCallbacksEnabled,
+				dc.EnableWorkflowUpdateCallbacks.Key(): tc.updateCallbacksEnabled,
+			}, log.NewNoopLogger())
+			metadataMgr := persistence.NewMockMetadataManager(gomock.NewController(t))
+			metadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{
+				Name: tv.NamespaceName().String(),
+			}).Return(&persistence.GetNamespaceResponse{
+				Namespace: &persistencespb.NamespaceDetail{
+					Info:              &persistencespb.NamespaceInfo{Name: tv.NamespaceName().String()},
+					Config:            &persistencespb.NamespaceConfig{},
+					ReplicationConfig: &persistencespb.NamespaceReplicationConfig{},
+				},
+			}, nil)
+			handler := &namespaceHandler{
+				metadataMgr: metadataMgr,
+				config:      NewConfig(collection, 1024),
+			}
+
+			resp, err := handler.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{
+				Namespace: tv.NamespaceName().String(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetWorkflowUpdateCallbacks())
+		})
+	}
 }
 
 func (s *namespaceHandlerCommonSuite) TestRegisterNamespace_WithOneCluster() {

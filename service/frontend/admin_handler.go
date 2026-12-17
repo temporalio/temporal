@@ -2011,9 +2011,20 @@ func (adh *AdminHandler) DeleteWorkflowExecution(
 		return nil, err
 	}
 
-	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
-	if err != nil {
-		return nil, err
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	if request.GetNamespace() == "" && namespaceID.IsEmpty() {
+		return nil, errNamespaceNotSet
+	}
+	// A name is resolved to its ID. An ID alone is used as given, because its namespace may have been deleted.
+	if request.GetNamespace() != "" {
+		resolvedID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+		if err != nil {
+			return nil, err
+		}
+		if !namespaceID.IsEmpty() && namespaceID != resolvedID {
+			return nil, serviceerror.NewInvalidArgument("Namespace and namespace ID refer to different namespaces.")
+		}
+		namespaceID = resolvedID
 	}
 
 	archetypeID, err := adh.validateAndResolveArchetypeID(request.GetArchetype(), request.GetArchetypeId())

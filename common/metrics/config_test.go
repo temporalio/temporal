@@ -210,7 +210,7 @@ prometheus_metric_definition_conflicts %d
 `, wantDefinitionConflicts)),
 					"prometheus_metric_definition_conflicts",
 				))
-			}, 5*time.Second, 10*time.Millisecond)
+			}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 		})
 	}
 }
@@ -248,7 +248,7 @@ func TestPrometheusScrapeWithInvalidTagValue(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		require.Contains(t, string(body), `test_counter_total{operation="valid",`)
 		require.NotContains(t, string(body), `operation="invalid`)
-	}, 5*time.Second, 10*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 
 	require.GreaterOrEqual(t, expected.MatchCount(), int64(1))
 }

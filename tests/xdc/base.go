@@ -36,9 +36,16 @@ const (
 	namespaceCacheWaitTime      = 2 * testcore.NamespaceCacheRefreshInterval
 	namespaceCacheCheckInterval = testcore.NamespaceCacheRefreshInterval / 2
 	replicationWaitTime         = 15 * time.Second
-	replicationCheckInterval    = 500 * time.Millisecond
+	// replicationCheckInterval is polled at a fixed rate: some awaits release a replication task on every attempt.
+	replicationCheckInterval = 500 * time.Millisecond
 
 	testTimeout = 30 * time.Second
+)
+
+// replicationAwait waits for replication, polling at a fixed rate; see replicationCheckInterval.
+var replicationAwait = await.Options(
+	await.Timeout(replicationWaitTime),
+	await.PollFixed(replicationCheckInterval),
 )
 
 type (
@@ -211,7 +218,7 @@ func (s *xdcBaseSuite) waitForClusterConnected(
 			require.NotNil(c, standbyAckInfo.AckedTaskVisibilityTime)
 			require.WithinRange(c, standbyAckInfo.AckedTaskVisibilityTime.AsTime(), s.startTime, time.Now())
 		}
-	}, 90*time.Second, time.Second)
+	}, await.Timeout(90*time.Second), await.PollBackoff(time.Second))
 	s.logger.Info("clusters synced", tag.SourceCluster(sourceCluster.ClusterName()), tag.TargetCluster(targetClusterName))
 }
 

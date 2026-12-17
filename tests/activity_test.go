@@ -128,23 +128,27 @@ func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringActivit
 	var activityFinishedAt time.Time
 	var workflowFinishedAt time.Time
 
+	const expectedActivityAttempts = 3 // activity should be executed 3 times
 	var activityCompleted atomic.Int32
 	var wg sync.WaitGroup
+	wg.Add(1)
+	releaseActivityWait := sync.OnceFunc(wg.Done)
+	defer releaseActivityWait() // Release the waiter if the expected activity never finishes.
 
 	// we need schedule_to_close timeout to fire when 3rd retry is running
 	// with 2 sec run time and 1 sec between retries 3rd retry will start around 2+1+2+1=6 sec
 	// with 2 sec run time it will finish at 8 sec
 	// schedule to close is set to 7 sec. This way schedule to close timeout should fire.
 	activityFunction := func() (string, error) {
-		defer wg.Done()
 		activityErr := errors.New("bad-luck-please-retry") //nolint:err113
 		time.Sleep(2 * time.Second)                        //nolint:forbidigo
-		activityCompleted.Add(1)
-		activityFinishedAt = time.Now().UTC()
+		if activityCompleted.Add(1) == expectedActivityAttempts {
+			activityFinishedAt = time.Now().UTC()
+			releaseActivityWait()
+		}
 		return "", activityErr
 	}
 
-	wg.Add(3) // activity should be executed 3 times
 	workflowFn := func(ctx workflow.Context) (string, error) {
 		var ret string
 		err := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -179,8 +183,8 @@ func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringActivit
 
 	// we expect activities to be executed 3 times. Wait for the last activity to finish
 	workflowFinishedAt = time.Now().UTC()
-	wg.Wait() // Wait for activity to finish
-	s.Equal(int32(3), activityCompleted.Load())
+	s.Join(&wg) // Wait for activity to finish
+	s.Equal(int32(expectedActivityAttempts), activityCompleted.Load())
 	s.True(activityFinishedAt.After(workflowFinishedAt))
 }
 
@@ -1429,15 +1433,15 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 			},
 		})
 	}
-	<-activityStartedSignal // wait for the activity to start
+	s.Rcv(activityStartedSignal) // wait for the activity to start
 
 	// Verify that the worker identity is empty.
 	descRespBeforeHeartbeat, err := describeWorkflowExecution()
 	s.NoError(err)
 	s.Empty(descRespBeforeHeartbeat.PendingActivities[0].LastWorkerIdentity)
 
-	heartbeatSignalChan <- true // ask the activity to send a heartbeat.
-	<-heartbeatSignalChan       // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
+	s.Snd(heartbeatSignalChan, true) // ask the activity to send a heartbeat.
+	s.Rcv(heartbeatSignalChan)       // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
 
 	// Verify that the worker identity is set now.
 	descRespAfterHeartbeat, err := describeWorkflowExecution()
@@ -1445,7 +1449,7 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 	s.Equal(workerIdentity, descRespAfterHeartbeat.PendingActivities[0].LastWorkerIdentity)
 
 	// unblock the activity task
-	endActivityTask <- true
+	s.Snd(endActivityTask, true)
 
 	// ensure that the workflow is complete.
 	_, err = poller.PollAndProcessWorkflowTask(testcore.WithDumpHistory)
@@ -1467,7 +1471,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteForceCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)
@@ -1499,7 +1503,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteRejectCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)

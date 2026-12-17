@@ -45,6 +45,10 @@ func NewActiveStandbyExecutor(
 	}
 }
 
+func (e *activeStandbyExecutor) ActiveExecutor() Executor {
+	return e.activeExecutor
+}
+
 func (e *activeStandbyExecutor) Execute(
 	ctx context.Context,
 	executable Executable,

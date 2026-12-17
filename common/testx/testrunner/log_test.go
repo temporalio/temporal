@@ -4,26 +4,34 @@ import (
 	"os"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestParseTestTimeouts(t *testing.T) {
+type logSuite struct {
+	parallelsuite.Suite[*logSuite]
+}
+
+func TestLog(t *testing.T) {
+	parallelsuite.Run(t, &logSuite{})
+}
+
+func (s *logSuite) TestParseTestTimeouts() {
 	logInput, err := os.ReadFile("testdata/timeout-input.log")
-	require.NoError(t, err)
+	s.NoError(err)
 	logOutput, err := os.ReadFile("testdata/timeout-output.log")
-	require.NoError(t, err)
+	s.NoError(err)
 
 	stacktrace, tests := parseTestTimeouts(string(logInput))
-	require.Equal(t, []string{
+	s.Equal([]string{
 		"TestActivityApiResetClientTestSuite",
 		"TestNDCFuncTestSuite",
 		"TestActivityApiStateReplicationSuite",
 	}, tests)
-	require.Equal(t, string(logOutput), stacktrace)
+	s.Equal(string(logOutput), stacktrace)
 }
 
-func TestParseFailedTestsFromOutput(t *testing.T) {
-	t.Run("ExtractsFailedTestNames", func(t *testing.T) {
+func (s *logSuite) TestParseFailedTestsFromOutput() {
+	s.Run("ExtractsFailedTestNames", func(s *logSuite) {
 		stdout := `
 === RUN   TestFoo
 === RUN   TestFoo/SubTest1
@@ -38,55 +46,55 @@ func TestParseFailedTestsFromOutput(t *testing.T) {
 FAIL
 `
 		got := parseFailedTestsFromOutput(stdout)
-		require.Equal(t, []string{"TestFoo/SubTest1", "TestFoo", "TestBaz"}, got)
+		s.Equal([]string{"TestFoo/SubTest1", "TestFoo", "TestBaz"}, got)
 	})
 
-	t.Run("DeduplicatesDuplicateLines", func(t *testing.T) {
+	s.Run("DeduplicatesDuplicateLines", func(s *logSuite) {
 		stdout := `
 --- FAIL: TestDupe (0.10s)
 --- FAIL: TestDupe (0.10s)
 --- FAIL: TestOther (0.20s)
 `
 		got := parseFailedTestsFromOutput(stdout)
-		require.Equal(t, []string{"TestDupe", "TestOther"}, got)
+		s.Equal([]string{"TestDupe", "TestOther"}, got)
 	})
 
-	t.Run("ReturnsEmptyWhenNoFailures", func(t *testing.T) {
+	s.Run("ReturnsEmptyWhenNoFailures", func(s *logSuite) {
 		stdout := `
 === RUN   TestPass
 --- PASS: TestPass (0.01s)
 ok  	go.temporal.io/server/tests
 `
 		got := parseFailedTestsFromOutput(stdout)
-		require.Empty(t, got)
+		s.Empty(got)
 	})
 
-	t.Run("ReturnsEmptyOnEmptyInput", func(t *testing.T) {
-		require.Empty(t, parseFailedTestsFromOutput(""))
+	s.Run("ReturnsEmptyOnEmptyInput", func(s *logSuite) {
+		s.Empty(parseFailedTestsFromOutput(""))
 	})
 }
 
-func TestParseAlerts_DataRaceAndPanic(t *testing.T) {
+func (s *logSuite) TestParseAlerts_DataRaceAndPanic() {
 	input, err := os.ReadFile("testdata/alerts-input.log")
-	require.NoError(t, err)
+	s.NoError(err)
 
 	alerts := parseAlerts(string(input))
-	require.NotEmpty(t, alerts)
-	require.Len(t, alerts, 2)
+	s.NotEmpty(alerts)
+	s.Len(alerts, 2)
 
-	require.Contains(t, alerts[0].Details, "WARNING: DATA RACE")
-	require.Contains(t, alerts[0].Tests[0], "test.TestDataRaceExample")
-	require.Contains(t, primaryTestName(alerts[0].Tests), "test.TestDataRaceExample")
-	require.Contains(t, alerts[1].Details, "panic: ")
-	require.Contains(t, alerts[1].Tests[0], "test.TestPanicExample")
-	require.Contains(t, primaryTestName(alerts[1].Tests), "TestPanicExample")
+	s.Contains(alerts[0].Details, "WARNING: DATA RACE")
+	s.Contains(alerts[0].Tests[0], "test.TestDataRaceExample")
+	s.Contains(primaryTestName(alerts[0].Tests), "test.TestDataRaceExample")
+	s.Contains(alerts[1].Details, "panic: ")
+	s.Contains(alerts[1].Tests[0], "test.TestPanicExample")
+	s.Contains(primaryTestName(alerts[1].Tests), "TestPanicExample")
 
 	// Ensure dedupe works
 	deduped := dedupeAlerts(append(alerts, alerts...))
-	require.Len(t, alerts, len(deduped))
+	s.Len(alerts, len(deduped))
 }
 
-func TestParseFailureDetails(t *testing.T) {
+func (s *logSuite) TestParseFailureDetails() {
 	tests := []struct {
 		name        string
 		data        string
@@ -201,17 +209,17 @@ FAIL`,
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		s.Run(tt.name, func(s *logSuite) {
 			got := parseFailureDetails(tt.data)
 			if tt.exact != "" {
-				require.Equal(t, tt.exact, got)
+				s.Equal(tt.exact, got)
 				return
 			}
 			for _, want := range tt.contains {
-				require.Contains(t, got, want)
+				s.Contains(got, want)
 			}
 			for _, unwanted := range tt.notContains {
-				require.NotContains(t, got, unwanted)
+				s.NotContains(got, unwanted)
 			}
 		})
 	}

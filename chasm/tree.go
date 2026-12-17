@@ -81,6 +81,10 @@ const (
 	physicalTaskStatusCreated
 )
 
+// autoPersistWakeupBuffer delays the auto persist wake-up past the deadline, so a busy execution's
+// next speculative transition persists before the wake-up competes for the execution lock.
+const autoPersistWakeupBuffer = 200 * time.Millisecond
+
 type (
 	// Node is the in-memory representation of a persisted CHASM node.
 	//
@@ -187,6 +191,8 @@ type (
 
 		newTasks           map[any][]taskWithAttributes // component value -> task & attributes
 		immediatePureTasks map[any][]taskWithAttributes // similar to newTasks, but will be executed at the end of the transaction
+		// Nodes whose logical task removals must be persisted at close.
+		speculativeTaskRemovals map[*Node]bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
 		// each component's ChasmComponentAttributes during CloseTransaction so
@@ -196,7 +202,10 @@ type (
 
 		needsPointerResolution bool
 
-		totalTimeSkippedUpdatedInPassive bool
+		preparedCloseTransaction *preparedCloseTransaction
+
+		totalTimeSkippedUpdatedInPassive       bool
+		needsTimeSkippingTaskRegenForWorkflows bool
 
 		// speculativeTransitionPending is set when a speculative transition left changes in the tree that
 		// aren't persisted. The next active CloseTransaction persists them.
@@ -204,11 +213,34 @@ type (
 		// speculativeTransitionFailoverVersion is the namespace failover version of the pending
 		// speculative transition. It is only read while speculativeTransitionPending is set.
 		speculativeTransitionFailoverVersion int64
+		// autoPersistDeadline is when the pending speculative transition must be persisted, in the
+		// execution's logical time. Zero when nothing is pending or the archetype has no
+		// [SpeculativeOptions.AutoPersist].
+		autoPersistDeadline time.Time
+	}
+
+	// MemoryWakeupResult is what [Node.RunMemoryWakeup] leaves for the caller to do.
+	MemoryWakeupResult struct {
+		// PersistNow requires the caller to persist the pending speculative transition.
+		PersistNow bool
+		// NotifyPollers reports that pure tasks changed state that stays in memory.
+		NotifyPollers bool
+	}
+
+	preparedCloseTransaction struct {
+		immutableContext Context
+		rootCreated      bool
+		rootClosed       bool
 	}
 
 	taskWithAttributes struct {
 		task       any
 		attributes TaskAttributes
+	}
+
+	speculativePureTask struct {
+		node *Node
+		taskWithAttributes
 	}
 
 	// NodesMutation is a set of mutations for all nodes rooted at a given node n,
@@ -246,6 +278,11 @@ type (
 		CurrentVersionedTransition() *persistencespb.VersionedTransition
 		GetWorkflowKey() definition.WorkflowKey
 		AddTasks(...tasks.Task)
+		// ScheduleChasmMemoryTimer schedules an in-memory timer for the execution at fireTime, in the
+		// execution's logical time, unless a scheduled timer fires at or before it.
+		ScheduleChasmMemoryTimer(fireTime time.Time) error
+		// CancelChasmMemoryTimers cancels every scheduled in-memory timer of the execution.
+		CancelChasmMemoryTimers()
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
 		LoadHistoryEvent(ctx context.Context, token []byte) (*historypb.HistoryEvent, error)
@@ -1747,12 +1784,12 @@ func (n *Node) closeTransactionRecordPrincipals(
 	rootCreated bool,
 	rootClosed bool,
 ) error {
-	if !isActive || (!rootCreated && !rootClosed) || !n.recordsPrincipals() {
+	if !isActive || (!rootCreated && !rootClosed) {
 		// Standby clusters receive the principals through replication.
 		return nil
 	}
 	principal := headers.GetPrincipal(ctx)
-	if principal == nil {
+	if principal == nil || !n.recordsPrincipals() {
 		return nil
 	}
 	root := n.root()
@@ -1778,15 +1815,14 @@ func (n *Node) closeTransactionRecordPrincipals(
 	return n.markMetadataUpdated(root)
 }
 
-// recordsPrincipals reports whether the execution's archetype was registered with
-// WithRecordPrincipals.
+// recordsPrincipals reports whether the execution's archetype should record principals.
 func (n *Node) recordsPrincipals() bool {
 	archetypeID := n.ArchetypeID()
 	if archetypeID == UnspecifiedArchetypeID {
 		return false
 	}
 	rc, ok := n.registry.ComponentByID(archetypeID)
-	return ok && rc.recordPrincipals
+	return ok && rc.recordPrincipals != nil && rc.recordPrincipals(n.backend.GetNamespaceEntry())
 }
 
 // applyPendingComponentMetadata writes staged per-component framework metadata
@@ -1898,25 +1934,44 @@ func (n *Node) AddTask(
 // active transaction creates or closes the execution; standby clusters receive it
 // through replication.
 func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutation, error) {
+	if err := n.PrepareCloseTransaction(ctx, isActive); err != nil {
+		return NodesMutation{}, err
+	}
+	return n.FinishCloseTransaction(ctx, isActive)
+}
+
+// PrepareCloseTransaction synchronizes and serializes component state, removes invalid
+// logical tasks, and adds pending logical tasks. Physical tasks are generated by
+// FinishCloseTransaction. A successful preparation must be followed by
+// FinishCloseTransaction. Callers must discard the tree on error, except when a passive transaction is
+// rejected because speculative changes are pending. That rejection leaves the tree unchanged.
+func (n *Node) PrepareCloseTransaction(ctx context.Context, isActive bool) (retErr error) {
 	// Speculative changes are never replicated, so a passive transaction must not persist them.
 	// The tree is left unchanged.
 	if !isActive && n.speculativeTransitionPending {
-		return NodesMutation{}, serviceerror.NewUnavailable("passive transaction cannot persist a pending speculative CHASM transition")
+		return serviceerror.NewUnavailable("passive transaction cannot persist a pending speculative CHASM transition")
 	}
 
-	defer n.cleanupTransaction()
+	defer func() {
+		if retErr != nil {
+			n.cleanupTransaction()
+		}
+	}()
 
+	if n.preparedCloseTransaction != nil {
+		return softassert.UnexpectedInternalErr(n.logger, "CHASM close transaction is already prepared", nil)
+	}
 	if err := n.executeImmediatePureTasks(); err != nil {
-		return NodesMutation{}, err
+		return err
 	}
 
 	if err := n.syncSubComponents(); err != nil {
-		return NodesMutation{}, err
+		return err
 	}
 
 	if n.needsPointerResolution {
 		if err := n.resolveDeferredPointers(); err != nil {
-			return NodesMutation{}, err
+			return err
 		}
 	}
 
@@ -1928,12 +1983,12 @@ func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutati
 	immutableContext := NewContext(context.TODO(), n)
 	rootLifecycleChanged, rootClosed, err := n.closeTransactionHandleRootLifecycleChange(immutableContext)
 	if err != nil {
-		return NodesMutation{}, err
+		return err
 	}
 
 	if n.subtreeIsDirty {
 		if err := n.closeTransactionForceUpdateVisibility(immutableContext, rootLifecycleChanged); err != nil {
-			return NodesMutation{}, err
+			return err
 		}
 	}
 
@@ -1942,10 +1997,39 @@ func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutati
 	rootCreated := n.root().serializedNode.GetMetadata().GetLastUpdateVersionedTransition() == nil
 
 	if err := n.closeTransactionSerializeNodes(); err != nil {
-		return NodesMutation{}, err
+		return err
 	}
 
 	if err := n.closeTransactionUpdateComponentTasks(nextVersionedTransition); err != nil {
+		return err
+	}
+
+	n.preparedCloseTransaction = &preparedCloseTransaction{
+		immutableContext: immutableContext,
+		rootCreated:      rootCreated,
+		rootClosed:       rootClosed,
+	}
+	return nil
+}
+
+// FinishCloseTransaction serializes event-ID bookkeeping, applies pending metadata, and
+// generates physical tasks using the final time-skipping offset. It returns the mutation
+// before clearing transaction state and requires a successful PrepareCloseTransaction.
+// Workflow event-ID bookkeeping may update component state after preparation.
+// Callers must not add tasks or change component structure between the two phases.
+// Callers must discard the tree on error.
+func (n *Node) FinishCloseTransaction(ctx context.Context, isActive bool) (NodesMutation, error) {
+	defer n.cleanupTransaction()
+
+	prepared := n.preparedCloseTransaction
+	if prepared == nil {
+		return NodesMutation{}, softassert.UnexpectedInternalErr(n.logger, "CHASM close transaction is not prepared", nil)
+	}
+	// Event preparation may have filled in CHASM signal event IDs since preparation.
+	if err := n.syncSubComponents(); err != nil {
+		return NodesMutation{}, err
+	}
+	if err := n.closeTransactionSerializeNodes(); err != nil {
 		return NodesMutation{}, err
 	}
 
@@ -1953,11 +2037,16 @@ func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutati
 		return NodesMutation{}, err
 	}
 
-	if err := n.closeTransactionRecordPrincipals(ctx, isActive, rootCreated, rootClosed); err != nil {
+	if err := n.closeTransactionRecordPrincipals(ctx, isActive, prepared.rootCreated, prepared.rootClosed); err != nil {
 		return NodesMutation{}, err
 	}
 
-	if err := n.closeTransactionHandleTimeSkipping(immutableContext); err != nil {
+	if err := n.closeTransactionGeneratePhysicalTasks(); err != nil {
+		return NodesMutation{}, err
+	}
+	// Physical task generation scans backward and stops at the first created task, assuming all earlier tasks are created.
+	// Run time skipping afterward so timer regeneration does not break this assumption.
+	if err := n.closeTransactionHandleTimeSkipping(prepared.immutableContext, isActive); err != nil {
 		return NodesMutation{}, err
 	}
 
@@ -1970,6 +2059,16 @@ func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutati
 
 // ApplySpeculativeTransition runs the in-memory part of CloseTransaction for a transition.
 func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
+	if err := n.applySpeculativeTransition(); err != nil {
+		return err
+	}
+	if n.autoPersistDue(n.backend.Now()) {
+		return nil
+	}
+	return n.ScheduleMemoryWakeup()
+}
+
+func (n *Node) applySpeculativeTransition() error {
 	if err := n.executeImmediatePureTasks(); err != nil {
 		return err
 	}
@@ -1985,15 +2084,290 @@ func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
 		}
 	}
 
+	if len(n.newTasks) != 0 && n.speculativePureTasksEnabled() {
+		if err := n.pruneSpeculativePureTasks(); err != nil {
+			return err
+		}
+	}
+
+	if !n.speculativeTransitionPending {
+		if autoPersist, ok := n.autoPersistOptions(); ok {
+			n.autoPersistDeadline = n.backend.Now().Add(autoPersist.MaxUnpersistedDuration)
+		}
+	}
 	n.speculativeTransitionPending = true
 	n.speculativeTransitionFailoverVersion = n.backend.GetCurrentVersion()
 	return nil
+}
+
+// pruneSpeculativePureTasks drops invalid or superseded scheduled pure tasks.
+func (n *Node) pruneSpeculativePureTasks() error {
+	validateContext := NewContext(NewContextWithOperationIntent(context.Background(), OperationIntentProgress), n)
+	for component, componentTasks := range n.newTasks {
+		node, ok := n.findAttachedNode(component)
+		if !ok {
+			delete(n.newTasks, component)
+			continue
+		}
+
+		validTasks, err := node.validateSpeculativePureTasks(validateContext, componentTasks)
+		if err != nil {
+			return err
+		}
+		kept, err := node.filterSpeculativePureTasks(validateContext, validTasks)
+		if err != nil {
+			return err
+		}
+		if len(kept) == 0 {
+			delete(n.newTasks, component)
+		} else {
+			n.newTasks[component] = kept
+		}
+	}
+	return nil
+}
+
+func (n *Node) validateSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
+	validTasks := componentTasks[:0]
+	for _, task := range componentTasks {
+		registeredTask, ok := n.registry.taskFor(task.task)
+		if ok && !registeredTask.isPureTask {
+			validTasks = append(validTasks, task)
+			continue
+		}
+		valid, err := n.validateNewTask(ctx, task)
+		if err != nil {
+			return nil, err
+		}
+		if valid {
+			validTasks = append(validTasks, task)
+		}
+	}
+	clear(componentTasks[len(validTasks):])
+	return validTasks, nil
+}
+
+func (n *Node) filterSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
+	kept := componentTasks[:0]
+	singletons := make(map[uint32]int)
+	for _, task := range componentTasks {
+		rt, ok := n.registry.taskFor(task.task)
+		if !ok || !rt.isPureTask || rt.singletonMode == 0 {
+			kept = append(kept, task)
+			continue
+		}
+		index, exists := singletons[rt.taskTypeID]
+		if !exists {
+			skip, err := n.resolveSpeculativePureSingleton(ctx, rt)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
+				continue
+			}
+			singletons[rt.taskTypeID] = len(kept)
+			kept = append(kept, task)
+		} else if rt.singletonMode == SingletonTaskModeReplace {
+			kept[index] = task
+		}
+	}
+	clear(componentTasks[len(kept):])
+	return kept, nil
+}
+
+// resolveSpeculativePureSingleton applies a valid scheduled singleton to the cached pure task list.
+func (n *Node) resolveSpeculativePureSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
+	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
+	taskList := &componentAttr.PureTasks
+	index := singletonTaskIndex(*taskList, rt)
+	if index < 0 {
+		return false, nil
+	}
+
+	existingTask := (*taskList)[index]
+	if rt.singletonMode == SingletonTaskModeIgnore {
+		valid, err := n.validatePersistedTask(ctx, existingTask)
+		if err != nil || valid {
+			return valid, err
+		}
+	}
+
+	n.removeLogicalTask(taskList, index)
+	if n.speculativeTaskRemovals == nil {
+		n.speculativeTaskRemovals = make(map[*Node]bool)
+	}
+	n.speculativeTaskRemovals[n] = true
+	n.markSubtreeDirty()
+	return false, nil
+}
+
+// findAttachedNode returns the component's indexed node if it still occupies its tree path.
+func (n *Node) findAttachedNode(component any) (*Node, bool) {
+	node, ok := n.valueToNode[component]
+	if !ok {
+		return nil, false
+	}
+	if found, ok := n.findNode(node.path()); !ok || found != node {
+		return nil, false
+	}
+	return node, true
+}
+
+// autoPersistOptions returns the [SpeculativeOptions.AutoPersist] of the execution's archetype for its
+// namespace. The bool is false when auto persist is off.
+func (n *Node) autoPersistOptions() (AutoPersistOptions, bool) {
+	archetypeID := n.ArchetypeID()
+	if archetypeID == UnspecifiedArchetypeID {
+		return AutoPersistOptions{}, false
+	}
+	rc, ok := n.registry.ComponentByID(archetypeID)
+	if !ok {
+		return AutoPersistOptions{}, false
+	}
+	autoPersist := rc.SpeculativeOptions(n.backend.GetNamespaceEntry()).AutoPersist
+	return autoPersist, autoPersist.MaxUnpersistedDuration > 0
+}
+
+// autoPersistDue reports whether the pending speculative transition has reached its auto persist
+// deadline.
+func (n *Node) autoPersistDue(now time.Time) bool {
+	deadline := n.autoPersistDeadline
+	return n.speculativeTransitionPending && !deadline.IsZero() && !deadline.After(now)
 }
 
 // SpeculativeTransitionFailoverVersion returns the namespace failover version of the pending speculative
 // transition. The bool is false when none is pending.
 func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
+}
+
+// takeDueSpeculativePureTasks removes scheduled pure tasks that are ready to run.
+func (n *Node) takeDueSpeculativePureTasks(now time.Time) ([]speculativePureTask, error) {
+	if len(n.newTasks) == 0 || !n.speculativePureTasksEnabled() {
+		return nil, nil
+	}
+	if err := n.syncSubComponents(); err != nil {
+		return nil, err
+	}
+	var due []speculativePureTask
+	for component, componentTasks := range n.newTasks {
+		node, ok := n.findAttachedNode(component)
+		if !ok {
+			delete(n.newTasks, component)
+			continue
+		}
+		remaining := slices.DeleteFunc(componentTasks, func(task taskWithAttributes) bool {
+			if task.attributes.ScheduledTime.After(now) || !n.isPureTask(task) {
+				return false
+			}
+			due = append(due, speculativePureTask{node: node, taskWithAttributes: task})
+			return true
+		})
+		if len(remaining) == 0 {
+			delete(n.newTasks, component)
+		} else {
+			n.newTasks[component] = remaining
+		}
+	}
+	slices.SortStableFunc(due, func(a, b speculativePureTask) int {
+		return a.attributes.ScheduledTime.Compare(b.attributes.ScheduledTime)
+	})
+	return due, nil
+}
+
+// nextSpeculativePureTaskTime returns the earliest time a scheduled pure task is due.
+func (n *Node) nextSpeculativePureTaskTime() (time.Time, bool) {
+	var next time.Time
+	if len(n.newTasks) == 0 || !n.speculativePureTasksEnabled() {
+		return next, false
+	}
+	for _, componentTasks := range n.newTasks {
+		for _, task := range componentTasks {
+			if n.isPureTask(task) && (next.IsZero() || task.attributes.ScheduledTime.Before(next)) {
+				next = task.attributes.ScheduledTime
+			}
+		}
+	}
+	return next, !next.IsZero()
+}
+
+func (n *Node) isPureTask(task taskWithAttributes) bool {
+	registeredTask, ok := n.registry.taskFor(task.task)
+	return ok && registeredTask.isPureTask
+}
+
+// ScheduleMemoryWakeup asks the backend for an in-memory timer at the execution's next in-memory work.
+func (n *Node) ScheduleMemoryWakeup() error {
+	fireTime, ok := n.nextMemoryWakeupTime()
+	if !ok {
+		return nil
+	}
+	return n.backend.ScheduleChasmMemoryTimer(fireTime)
+}
+
+// RunMemoryWakeup runs due scheduled pure tasks and returns the persistence decision.
+func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time) (MemoryWakeupResult, error) {
+	if n.autoPersistDue(now) {
+		return MemoryWakeupResult{PersistNow: true}, nil
+	}
+
+	due, err := n.takeDueSpeculativePureTasks(now)
+	if err != nil {
+		return MemoryWakeupResult{}, err
+	}
+
+	var result MemoryWakeupResult
+	pureTasksRan := false
+	// Sync the tree again after a task changes it.
+	needsSync := false
+	for _, task := range due {
+		// An earlier pure task may have removed this task's component.
+		if needsSync {
+			if err := n.syncSubComponents(); err != nil {
+				return MemoryWakeupResult{}, err
+			}
+		}
+		// Skip tasks whose component was removed or replaced.
+		if node, ok := n.findAttachedNode(task.node.value); !ok || node != task.node {
+			continue
+		}
+		executed, err := task.node.ExecutePureTask(ctx, task.attributes, task.task)
+		if err != nil {
+			return MemoryWakeupResult{}, err
+		}
+		needsSync = executed
+		pureTasksRan = pureTasksRan || executed
+	}
+
+	if pureTasksRan {
+		if err := n.applySpeculativeTransition(); err != nil {
+			return MemoryWakeupResult{}, err
+		}
+		decision, err := n.SpeculativeTransitionDecision(ctx)
+		if err != nil {
+			return MemoryWakeupResult{}, err
+		}
+		result.PersistNow = decision.PersistNow
+		result.NotifyPollers = decision.NotifyPollers
+	}
+	return result, nil
+}
+
+// nextMemoryWakeupTime returns the earliest time of pending in-memory work.
+func (n *Node) nextMemoryWakeupTime() (time.Time, bool) {
+	next, hasTask := n.nextSpeculativePureTaskTime()
+	if n.speculativeTransitionPending && !n.autoPersistDeadline.IsZero() {
+		autoPersistAt := n.autoPersistDeadline.Add(autoPersistWakeupBuffer)
+		if !hasTask || autoPersistAt.Before(next) {
+			return autoPersistAt, true
+		}
+	}
+	return next, hasTask
+}
+
+func (n *Node) speculativePureTasksEnabled() bool {
+	rc, ok := n.registry.ComponentByID(n.ArchetypeID())
+	return ok && rc.speculativeOptions != nil && rc.SpeculativeOptions(n.backend.GetNamespaceEntry()).EnableTasks
 }
 
 // TransitionDecision describes the engine's actions for a transition.
@@ -2011,7 +2385,10 @@ func (n *Node) SpeculativeTransitionDecision(ctx context.Context) (TransitionDec
 	if err != nil {
 		return TransitionDecision{}, err
 	}
-	return TransitionDecision{PersistNow: closes, NotifyPollers: true}, nil
+	return TransitionDecision{
+		PersistNow:    closes || n.autoPersistDue(n.backend.Now()),
+		NotifyPollers: true,
+	}, nil
 }
 
 // speculativeTransitionClosesExecution reports whether the root is closed in memory while the
@@ -2417,7 +2794,7 @@ func (n *Node) closeTransactionSerializeNodes() error {
 		// multiple times in one transaction, if node at the same path was previously deleted, have structure synced,
 		// then get re-created, the same encoded path will exists in both UpdatedNodes and DeletedNodes maps.
 		//
-		// serializeNode only happens once at the end of a transaction, and here we know the node at this encoded path exists,
+		// The node at this encoded path exists after serialization,
 		// remove it from the DeletedNodes map.
 		delete(n.mutation.DeletedNodes, encodedPath)
 	}
@@ -2425,22 +2802,15 @@ func (n *Node) closeTransactionSerializeNodes() error {
 	return nil
 }
 
+// closeTransactionUpdateComponentTasks removes invalid logical tasks and adds pending logical tasks.
+// It does not generate physical tasks; FinishCloseTransaction calls closeTransactionGeneratePhysicalTasks.
 func (n *Node) closeTransactionUpdateComponentTasks(
 	nextVersionedTransition *persistencespb.VersionedTransition,
 ) error {
 	taskOffset := int64(1)
 	taskValidationContext := NewContext(NewContextWithOperationIntent(context.Background(), OperationIntentProgress), n)
 
-	archetypeID := n.ArchetypeID()
-
-	var firstPureTask *persistencespb.ChasmComponentAttributes_Task
-	var firstPureTaskNode *Node
-
-	// Keyed by task type ID and aggregated across the whole execution. Stays nil unless a
-	// type opted in.
-	var taskCounts map[uint32]int
-
-	for nodePath, node := range n.andAllChildren() {
+	for _, node := range n.andAllChildren() {
 		// no-op if node is not a component
 		componentAttr := node.serializedNode.Metadata.GetComponentAttributes()
 		if componentAttr == nil {
@@ -2476,18 +2846,9 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 				return err
 			}
 
-			if cleanedUp {
-				// add the current node to UpdatedNodes map if it's not already there
-				encodedPath, err := node.getEncodedPath()
-				if err != nil {
+			if cleanedUp || n.speculativeTaskRemovals[node] {
+				if err := n.markMetadataUpdated(node); err != nil {
 					return err
-				}
-				if _, exists := n.mutation.UpdatedNodes[encodedPath]; !exists {
-					// Mark the node as updated so changes will get replicated.
-					node.updateLastUpdateVersionedTransition()
-
-					n.mutation.UpdatedNodes[encodedPath] = node.serializedNode
-					delete(n.mutation.DeletedNodes, encodedPath)
 				}
 			}
 		}
@@ -2509,6 +2870,29 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 			); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// closeTransactionGeneratePhysicalTasks generates physical tasks for pending logical tasks.
+// The reverse scan of side-effect tasks assumes that all tasks preceding the first created task
+// are also created.
+func (n *Node) closeTransactionGeneratePhysicalTasks() error {
+	archetypeID := n.ArchetypeID()
+
+	var firstPureTask *persistencespb.ChasmComponentAttributes_Task
+	var firstPureTaskNode *Node
+
+	// Keyed by task type ID and aggregated across the whole execution. Stays nil unless a
+	// type opted in.
+	var taskCounts map[uint32]int
+
+	for nodePath, node := range n.andAllChildren() {
+		// no-op if node is not a component
+		componentAttr := node.serializedNode.Metadata.GetComponentAttributes()
+		if componentAttr == nil {
+			continue
 		}
 
 		// Invalid tasks are removed and new tasks added by this point, so counts are final.
@@ -2655,7 +3039,7 @@ func (n *Node) validateTask(
 		return false, softassert.UnexpectedInternalErr(
 			n.logger,
 			"task type for goType is not registered",
-			fmt.Errorf("%s", reflect.TypeOf(taskInstance).Name()))
+			fmt.Errorf("%T", taskInstance))
 	}
 
 	// checkPaused=true: a single ancestor walk invalidates tasks for both
@@ -2678,29 +3062,23 @@ func (n *Node) validateTask(
 	)
 }
 
-func (n *Node) closeTransactionCleanupInvalidTasks(
-	validateContext Context,
-) (bool, error) {
+func (n *Node) validatePersistedTask(ctx Context, task *persistencespb.ChasmComponentAttributes_Task) (bool, error) {
+	instance, err := n.deserializeComponentTask(task)
+	if err != nil {
+		return false, err
+	}
+	return n.validateTask(ctx, TaskInvocation{TaskAttributes: TaskAttributes{
+		ScheduledTime: task.GetScheduledTime().AsTime(),
+		Destination:   task.GetDestination(),
+	}}, instance)
+}
+
+func (n *Node) closeTransactionCleanupInvalidTasks(validateContext Context) (bool, error) {
 	// Validate existing tasks and remove invalid ones.
 	var validationErr error
 	cleanedUp := false
 	deleteFunc := func(existingTask *persistencespb.ChasmComponentAttributes_Task) bool {
-		existingTaskInstance, err := n.deserializeComponentTask(existingTask)
-		if err != nil {
-			validationErr = err
-			return false
-		}
-
-		valid, err := n.validateTask(
-			validateContext,
-			TaskInvocation{
-				TaskAttributes: TaskAttributes{
-					ScheduledTime: existingTask.ScheduledTime.AsTime(),
-					Destination:   existingTask.Destination,
-				},
-			},
-			existingTaskInstance,
-		)
+		valid, err := n.validatePersistedTask(validateContext, existingTask)
 		if err != nil {
 			validationErr = err
 			return false
@@ -2735,23 +3113,41 @@ func (n *Node) applySingletonMode(
 		return false
 	}
 
-	idx := slices.IndexFunc(*taskList, func(t *persistencespb.ChasmComponentAttributes_Task) bool {
-		return t.TypeId == rt.taskTypeID
-	})
+	idx := singletonTaskIndex(*taskList, rt)
 	if idx == -1 {
 		return false
 	}
 
 	switch rt.singletonMode {
 	case SingletonTaskModeReplace:
-		delete(n.taskValueCache, (*taskList)[idx].Data)
-		*taskList = slices.Delete(*taskList, idx, idx+1)
+		n.removeLogicalTask(taskList, idx)
 		return false
 	case SingletonTaskModeIgnore:
 		return true
 	default:
 		return false
 	}
+}
+
+func singletonTaskIndex(taskList []*persistencespb.ChasmComponentAttributes_Task, rt *RegistrableTask) int {
+	return slices.IndexFunc(taskList, func(task *persistencespb.ChasmComponentAttributes_Task) bool {
+		return task.GetTypeId() == rt.taskTypeID
+	})
+}
+
+func (n *Node) removeLogicalTask(taskList *[]*persistencespb.ChasmComponentAttributes_Task, index int) {
+	delete(n.taskValueCache, (*taskList)[index].GetData())
+	*taskList = slices.Delete(*taskList, index, index+1)
+}
+
+func (n *Node) validateNewTask(ctx Context, task taskWithAttributes) (bool, error) {
+	if !task.attributes.IsValid() {
+		return false, softassert.UnexpectedInternalErr(
+			n.logger,
+			"task attributes cannot have both destination and scheduled specified",
+			fmt.Errorf("attributes: %v", task.attributes))
+	}
+	return n.validateTask(ctx, TaskInvocation{TaskAttributes: task.attributes}, task.task)
 }
 
 func (n *Node) closeTransactionHandleNewTasks(
@@ -2768,18 +3164,7 @@ func (n *Node) closeTransactionHandleNewTasks(
 	sortPureTasks := false
 
 	for _, newTask := range newTasks {
-		if !newTask.attributes.IsValid() {
-			return softassert.UnexpectedInternalErr(
-				n.logger,
-				"task attributes cannot have both destination and scheduled specified",
-				fmt.Errorf("attributes: %v", newTask.attributes))
-		}
-
-		valid, err := n.validateTask(
-			validateContext,
-			TaskInvocation{TaskAttributes: newTask.attributes},
-			newTask.task,
-		)
+		valid, err := n.validateNewTask(validateContext, newTask)
 		if err != nil {
 			return err
 		}
@@ -2995,6 +3380,9 @@ func (n *Node) andAllChildren() iter.Seq2[[]string, *Node] {
 
 func (n *Node) cleanupTransaction() {
 	n.clearTransactionState()
+	// The shard's in-memory queue retains timer tasks even when the mutable state is discarded.
+	// Cancel them on both success and failure. Scheduled fire times may also use an old time-skipping offset.
+	n.backend.CancelChasmMemoryTimers()
 
 	// Reset per-node transaction state on all nodes in the tree.
 	for _, node := range n.andAllChildren() {
@@ -3035,6 +3423,7 @@ func (s *transactionState) clearTransactionState() {
 	}
 
 	s.newTasks = make(map[any][]taskWithAttributes)
+	s.speculativeTaskRemovals = nil
 	if len(s.immediatePureTasks) != 0 {
 		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
 		s.immediatePureTasks = make(map[any][]taskWithAttributes)
@@ -3046,10 +3435,13 @@ func (s *transactionState) clearTransactionState() {
 		s.pendingUserMetadata = make(map[any]*sdkpb.UserMetadata)
 	}
 
+	s.preparedCloseTransaction = nil
 	s.needsPointerResolution = false
 	s.totalTimeSkippedUpdatedInPassive = false
+	s.needsTimeSkippingTaskRegenForWorkflows = false
 	s.speculativeTransitionPending = false
 	s.speculativeTransitionFailoverVersion = 0
+	s.autoPersistDeadline = time.Time{}
 }
 
 // hasPendingWrites reports whether the transaction has anything to persist other than changed node values.
@@ -3059,11 +3451,14 @@ func (s *transactionState) hasPendingWrites() bool {
 		len(s.systemMutation.UpdatedNodes) != 0 ||
 		len(s.systemMutation.DeletedNodes) != 0 ||
 		len(s.newTasks) != 0 ||
+		len(s.speculativeTaskRemovals) != 0 ||
 		len(s.immediatePureTasks) != 0 ||
 		len(s.pendingRequestLinks) != 0 ||
 		len(s.pendingUserMetadata) != 0 ||
+		s.preparedCloseTransaction != nil ||
 		s.needsPointerResolution ||
 		s.totalTimeSkippedUpdatedInPassive ||
+		s.needsTimeSkippingTaskRegenForWorkflows ||
 		s.speculativeTransitionPending
 }
 
@@ -3478,6 +3873,7 @@ func (n *Node) RefreshTasks() error {
 	// therefore subsumes any pending replication-driven time-skipping re-stamp, so clear the
 	// flag to avoid generating those timer tasks twice in the same CloseTransaction.
 	n.totalTimeSkippedUpdatedInPassive = false
+	n.needsTimeSkippingTaskRegenForWorkflows = false
 
 	for _, node := range n.andAllChildren() {
 		// Only reset task status here, the actual task generation will be done when
@@ -3502,8 +3898,14 @@ func (n *Node) RefreshTasks() error {
 	return nil
 }
 
+// MarkTotalTimeSkippedUpdatedInPassive marks timer tasks for regeneration after
+// passive replication updates the accumulated skip duration.
 func (n *Node) MarkTotalTimeSkippedUpdatedInPassive() {
 	n.totalTimeSkippedUpdatedInPassive = true
+}
+
+func (n *Node) MarkNeedsTimeSkippingTaskRegenForWorkflows() {
+	n.needsTimeSkippingTaskRegenForWorkflows = true
 }
 
 func (n *Node) resetTaskStatus() bool {
@@ -4550,10 +4952,11 @@ func encodeChasmBlob(m proto.Message) (*commonpb.DataBlob, error) {
 	return serialization.Encode(m, serialization.WithDeterministicProto3)
 }
 
-func (n *Node) closeTransactionHandleTimeSkipping(immutableContext Context) error {
-	// Replication does not mark the subtree dirty. Re-stamp timers only when the
-	// replicated accumulated skip changed.
-	if !n.subtreeIsDirty {
+func (n *Node) closeTransactionHandleTimeSkipping(immutableContext Context, isActive bool) error {
+
+	if !isActive {
+		// task regeneration works both for pure chasm-based executions
+		// and workflows that is only partially on chasm
 		if n.totalTimeSkippedUpdatedInPassive {
 			if err := n.regenerateTimerTasksForTimeSkipping(); err != nil {
 				return err
@@ -4562,11 +4965,22 @@ func (n *Node) closeTransactionHandleTimeSkipping(immutableContext Context) erro
 		return nil
 	}
 
+	// the following steps are long executed in active clusters:
 	if n.parent != nil {
 		n.logger.Warn("time skipping handler called on non-root component is no-op")
 		return nil
 	}
+
 	if n.ArchetypeID() == WorkflowArchetypeID {
+		// Mutable state handles Workflow time skipping and requests CHASM timer regeneration when needed.
+		if n.needsTimeSkippingTaskRegenForWorkflows {
+			return n.regenerateTimerTasksForTimeSkipping()
+		}
+		return nil
+	}
+
+	// early return for clean transactions
+	if !n.subtreeIsDirty {
 		return nil
 	}
 
@@ -4602,7 +5016,8 @@ func (n *Node) closeTransactionHandleTimeSkipping(immutableContext Context) erro
 			tag.Archetype(archetypeName))
 		return nil
 	}
-	transition := n.defaultFindNextTargetTime()
+	// immutableContext.Now() was frozen at PrepareCloseTransaction.
+	transition := n.FindTimeSkippingTarget(NewContext(immutableContext.goContext(), n))
 	if !transition.IsValid() {
 		return nil
 	}
@@ -4677,12 +5092,12 @@ func (n *Node) regenerateTimerTasksForTimeSkipping() error {
 	return n.closeTransactionGeneratePhysicalPureTask(firstPureTask, firstPureTaskNode, archetypeID)
 }
 
-// defaultFindNextTargetTime finds the earliest timer task from both pure and side-effect tasks
-// and applies the fast-forward bound. Invalidated tasks are removed before this method runs.
-// A timer still scheduled at or before now is pending and blocks time skipping until it runs.
-func (n *Node) defaultFindNextTargetTime() *TimeSkippingTransition {
-	transition := NewTimeSkippingTransition(n.Now(nil))
-	now := transition.CurrentTime
+// FindTimeSkippingTarget finds the earliest timer task from both pure and side-effect tasks
+// and applies the fast-forward bound. Call after PrepareCloseTransaction has materialized
+// pending tasks and removed invalid tasks. A due timer blocks skipping and returns nil.
+// A non-nil invalid transition means there is no skip target.
+func (n *Node) FindTimeSkippingTarget(ctx Context) *TimeSkippingTransition {
+	transition := NewTimeSkippingTransition(ctx.Now(nil))
 	for _, node := range n.andAllChildren() {
 		componentAttr := node.serializedNode.GetMetadata().GetComponentAttributes()
 		if componentAttr == nil {
@@ -4697,7 +5112,7 @@ func (n *Node) defaultFindNextTargetTime() *TimeSkippingTransition {
 					continue
 				}
 				scheduledTime := task.GetScheduledTime().AsTime()
-				if !scheduledTime.After(now) {
+				if !scheduledTime.After(transition.CurrentTime) {
 					taskType, _ := n.registry.TaskFqnByID(task.GetTypeId())
 					archetypeName, _ := n.registry.ArchetypeDisplayName(n.ArchetypeID())
 					n.logger.Debug("a pending task blocks chasm time skipping",
