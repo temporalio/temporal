@@ -52,6 +52,8 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type (
@@ -81,7 +83,7 @@ type (
 		logger                       log.Logger
 		eventLogger                  otellog.Logger
 		taskRefresher                workflow.TaskRefresher
-		testHooks                    testhooks.TestHooks
+		failpointRegistry            *failpoint.Registry
 	}
 
 	replicationTaskInfoContextKey struct{}
@@ -102,7 +104,7 @@ func NewWorkflowStateReplicator(
 	persistenceRateLimiter quotas.RequestRateLimiter,
 	logger log.Logger,
 	eventLogger otellog.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) *WorkflowStateReplicatorImpl {
 
 	logger = log.With(logger, tag.ComponentWorkflowStateReplicator)
@@ -119,7 +121,7 @@ func NewWorkflowStateReplicator(
 		logger:                       logger,
 		eventLogger:                  eventLogger,
 		taskRefresher:                workflow.NewTaskRefresher(shardContext),
-		testHooks:                    testHooks,
+		failpointRegistry:            failpointRegistry,
 	}
 }
 
@@ -254,8 +256,8 @@ func (r *WorkflowStateReplicatorImpl) getWorkflowContext(
 	execution *commonpb.WorkflowExecution,
 	archetypeID chasm.ArchetypeID,
 ) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error) {
-	hook, ok := testhooks.Get(
-		r.testHooks,
+	hook, ok := testonlyfailpoint.Get(
+		r.failpointRegistry,
 		testhooks.HistoryPassiveReplicationTest,
 		namespaceID,
 	)
@@ -272,7 +274,7 @@ func (r *WorkflowStateReplicatorImpl) getWorkflowContext(
 			r.shardContext.GetThrottledLogger(),
 			r.shardContext.GetMetricsHandler(),
 			nil,
-			r.testHooks,
+			r.failpointRegistry,
 		)
 		if err := wfCtx.Lock(ctx, locks.PriorityHigh); err != nil {
 			return nil, nil, err
@@ -1367,7 +1369,7 @@ func (r *WorkflowStateReplicatorImpl) getNewRunWorkflow(
 		r.shardContext.GetThrottledLogger(),
 		r.shardContext.GetMetricsHandler(),
 		nil, // no pagination buffer limiter as it is a transient context
-		testhooks.TestHooks{},
+		(*failpoint.Registry)(nil),
 	)
 
 	return NewWorkflow(
