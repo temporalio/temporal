@@ -2194,6 +2194,18 @@ func (s *standaloneActivityTestSuite) TestFail() {
 	env := s.newTestEnv()
 	t := s.T()
 
+	// A nil worker failure must still produce a consumable terminal failure after retries are exhausted.
+	t.Run("NilFailureWithRetriesExhausted", func(t *testing.T) {
+		env := newActivityParityEnv(t)
+		cfg := activityConfig{MaxAttempts: 1}
+		trace := []model.Event{model.Poll, {Type: model.RespondFailedType}}
+
+		h := newSAADriver(t, env, cfg).driveTrace(t, trace)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, h.terminalOutcome(t).status)
+		require.NotNil(t, h.describe(t).GetOutcome().GetFailure(),
+			"a standalone activity that failed without worker-supplied details must still expose a terminal failure")
+	})
+
 	t.Run("ByToken", func(t *testing.T) {
 		activityID := testcore.RandomizeStr(t.Name())
 		taskQueue := testcore.RandomizeStr(t.Name())
@@ -15767,21 +15779,4 @@ func (s *standaloneActivityTestSuite) TestHandoff() {
 		require.NoError(t, err)
 		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, response.GetInfo().GetStatus())
 	})
-}
-
-// A standalone activity that exhausts its retries after failing without a Failure must still close
-// with a consumable terminal failure. Otherwise PollActivityExecution returns a nil outcome and a
-// client cannot tell the closed activity apart from one that simply has no result yet, so it polls
-// forever. Workflow activities have no equivalent gap because the SDK surfaces an ActivityError even
-// for a nil cause, so this is a standalone-only assertion.
-func TestStandaloneActivityNilFailureExhaustedClosesWithConsumableOutcome(t *testing.T) {
-	t.Parallel()
-	env := newActivityParityEnv(t)
-	cfg := activityConfig{MaxAttempts: 1}
-	trace := []model.Event{model.Poll, {Type: model.RespondFailedType}}
-
-	h := newSAADriver(t, env, cfg).driveTrace(t, trace)
-	require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, h.terminalOutcome(t).status)
-	require.NotNil(t, h.describe(t).GetOutcome().GetFailure(),
-		"a standalone activity that failed without worker-supplied details must still expose a terminal failure")
 }
