@@ -260,7 +260,7 @@ func (f *outboundQueueFactory) CreateQueue(
 		standbyExecutor,
 		logger,
 		metricsHandler,
-		f.TestHooks,
+		f.FailpointRegistry,
 	)
 
 	if f.ExecutorWrapper != nil {
