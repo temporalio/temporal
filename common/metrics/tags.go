@@ -437,6 +437,10 @@ func QueueReaderIDTag(readerID int64) Tag {
 	return Tag{Key: QueueReaderIDTagName, Value: strconv.Itoa(int(readerID))}
 }
 
+func FailpointActionTag(value string) Tag {
+	return Tag{Key: FailpointActionTagName, Value: value}
+}
+
 func QueueActionTag(value string) Tag {
 	if len(value) == 0 {
 		value = unknownValue

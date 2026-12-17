@@ -76,7 +76,7 @@ func (b MatchingBehavior) InjectHooks(env hookInjector) {
 	}
 	if b.ForceAsync {
 		// The failpoint may not fire because tests don't always add a task from history.
-		InjectFailpointIn(env.T(), env.GetTestCluster(), env.NamespaceID(),
+		injectFailpointIn(env.T(), env.GetTestCluster(), env.NamespaceID(),
 			matching.SkipSyncMatch, failpointtest.MayNotFire()).On()
 	}
 }

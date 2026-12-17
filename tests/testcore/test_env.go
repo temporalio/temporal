@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -31,8 +30,6 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/rpc/grpcfaults"
-	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testcontext"
@@ -105,7 +102,6 @@ type testOptions struct {
 	clusterOptions           []TestClusterOption
 	testVars                 func(*testvars.TestVars) *testvars.TestVars
 	historyTaskRecorder      bool
-	persistenceFaults        []PersistenceFault
 	// t is the test passed to NewEnv. This allows testOptions hooks to
 	// be able to access t, i.e., to register a t.Cleanup(...) hook in
 	// an option function
@@ -451,17 +447,17 @@ func (e *TestEnv) SendSignal(nsName namespace.Name, execution *commonpb.Workflow
 // - For global hooks: requires a dedicated cluster, except for suite-scoped legacy clusters.
 func (e *TestEnv) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
-	switch hook.Scope() {
-	case testhooks.ScopeNamespace:
+	switch hook.ScopeOf() {
+	case namespace.ID(""):
 		scope = e.nsID
-	case testhooks.ScopeGlobal:
+	case testhooks.GlobalScope:
 		if e.functionalTestBase.isShared && !testClusterRouter.hasSuiteScoped(e.t) {
 			e.t.Fatal("InjectHook: global hooks require a dedicated cluster; use testcore.WithDedicatedCluster()")
 		}
 		e.dedicatedGuard.record("global hook injected")
 		scope = testhooks.GlobalScope
 	default:
-		e.t.Fatalf("InjectHook: unknown scope %v", hook.Scope())
+		e.t.Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
 	return e.cluster.host.injectHook(e.t, hook, scope)
 }
@@ -513,80 +509,6 @@ func (e *TestEnv) T() *testing.T {
 
 func (e *TestEnv) Tv() *testvars.TestVars {
 	return e.tv
-}
-
-// InjectRequestFault registers a pre-handler gRPC fault injection scoped to this test's namespace.
-// Requests match either the namespace ID or name filter, depending on which
-// namespace field they expose. Requests without either field are ignored.
-// Returns a cleanup function that disables the fault.
-func (e *TestEnv) InjectRequestFault(fault RequestFault) func() {
-	scope := grpcfaults.Scope{
-		NamespaceID:   e.nsID,
-		NamespaceName: e.nsName,
-	}
-	tracker := newFaultTracker(e.t)
-	unregister := e.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(scope, func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
-		if injectedErr := fault(req); injectedErr != nil {
-			tracker.markFired(req)
-			return &grpcfaults.Outcome{Error: injectedErr}
-		}
-		return nil
-	})
-	return tracker.attach(unregister)
-}
-
-// InjectResponseFault registers a post-handler gRPC fault injection scoped to this test's namespace.
-// Requests match either the namespace ID or name filter, depending on which
-// namespace field they expose. Requests without either field are ignored.
-// Returns a cleanup function that disables the fault.
-func (e *TestEnv) InjectResponseFault(fault ResponseFault) func() {
-	scope := grpcfaults.Scope{
-		NamespaceID:   e.nsID,
-		NamespaceName: e.nsName,
-	}
-	tracker := newFaultTracker(e.t)
-	unregister := e.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterResponseCallback(scope, func(_ context.Context, _ string, req, resp any, err error) *grpcfaults.Outcome {
-		if injectedErr := fault(req, resp, err); injectedErr != nil {
-			tracker.markFired(req)
-			return &grpcfaults.Outcome{Error: injectedErr}
-		}
-		return nil
-	})
-	return tracker.attach(unregister)
-}
-
-// InjectHTTPRequestFault registers a fault for HTTP requests in this namespace.
-func (e *TestEnv) InjectHTTPRequestFault(fault HTTPRequestFault) func() {
-	scope := httpfaults.Scope{
-		NamespaceID:   e.nsID,
-		NamespaceName: e.nsName,
-	}
-	tracker := newFaultTracker(e.t)
-	unregister := e.GetTestCluster().Host().GetHTTPFaultGenerator().RegisterRequestCallback(scope, func(ctx context.Context, _ string, req *httpfaults.Request) *httpfaults.Outcome {
-		if outcome := fault(ctx, req.Raw); outcome != nil {
-			tracker.markFired(req.Raw)
-			return outcome
-		}
-		return nil
-	})
-	return tracker.attach(unregister)
-}
-
-// InjectHTTPResponseFault registers a fault for HTTP results in this namespace.
-func (e *TestEnv) InjectHTTPResponseFault(fault HTTPResponseFault) func() {
-	scope := httpfaults.Scope{
-		NamespaceID:   e.nsID,
-		NamespaceName: e.nsName,
-	}
-	tracker := newFaultTracker(e.t)
-	unregister := e.GetTestCluster().Host().GetHTTPFaultGenerator().RegisterResponseCallback(scope, func(ctx context.Context, _ string, req *httpfaults.Request, resp *http.Response, callErr error) *httpfaults.Outcome {
-		if outcome := fault(ctx, req.Raw, resp, callErr); outcome != nil {
-			tracker.markFired(req.Raw)
-			return outcome
-		}
-		return nil
-	})
-	return tracker.attach(unregister)
 }
 
 // Context returns the test-level timeout context with RPC version headers already included.
