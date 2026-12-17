@@ -1258,98 +1258,96 @@ func (s *activityParityTestSuite) TestHandoff() {
 			})
 		})
 		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-			t := s.T()
-			env := newActivityParityEnv(t)
-			env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
-			options := &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(time.Hour)}
-			a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, []model.Event{model.Poll})
-			client := env.FrontendClient()
-			update := func(options *activitypb.ActivityOptions, restore bool, id string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
-				request := &workflowservice.UpdateActivityExecutionOptionsRequest{
-					Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
-					ActivityId: a.activityID, ActivityOptions: options, RestoreOriginal: restore, RequestId: id,
-				}
-				if !restore {
-					request.UpdateMask = &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}
-				}
-				return client.UpdateActivityExecutionOptions(a.testContext(), request)
-			}
-			env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
-			require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented), "a disabled WFA handoff flag must reject new handoff reports")
-			require.False(t, a.handoffInfo(t).handedOff, "a rejected handoff must not change the activity phase")
-			_, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "edit-disabled")
-			require.NoError(t, err)
-			_, err = update(nil, true, "restore-existing-disabled")
-			require.NoError(t, err)
-			_, err = update(&activitypb.ActivityOptions{}, false, "remove")
-			require.NoError(t, err)
-			require.Nil(t, a.handoffInfo(t).options)
-			heartbeat := func() *workflowservice.RecordActivityTaskHeartbeatResponse {
+			setup := func(t *testing.T) (*testcore.TestEnv, *wfaHandle, *activitypb.HandoffOptions, func(*activitypb.ActivityOptions, bool, string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error)) {
 				t.Helper()
-				response, err := client.RecordActivityTaskHeartbeat(a.testContext(), &workflowservice.RecordActivityTaskHeartbeatRequest{
-					Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(),
-				})
-				require.NoError(t, err)
-				return response
+				env := newActivityParityEnv(t)
+				env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+				options := &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(time.Hour)}
+				a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, []model.Event{model.Poll})
+				update := func(options *activitypb.ActivityOptions, restore bool, id string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
+					request := &workflowservice.UpdateActivityExecutionOptionsRequest{Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID, ActivityOptions: options, RestoreOriginal: restore, RequestId: id}
+					if !restore {
+						request.UpdateMask = &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}
+					}
+					return env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), request)
+				}
+				return env, a, options, update
 			}
-			_, err = client.PauseActivityExecution(a.testContext(), &workflowservice.PauseActivityExecutionRequest{
-				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
-				ActivityId: a.activityID, RequestId: "pause-after-removal",
+			disable := func(t *testing.T, env *testcore.TestEnv) {
+				t.Helper()
+				env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+			}
+			s.Run("Admission", func(s *activityParityTestSuite) {
+				t := s.T()
+				env, a, options, update := setup(t)
+				disable(t, env)
+				require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented), "a disabled WFA handoff flag must reject new handoff reports")
+				require.False(t, a.handoffInfo(t).handedOff)
+				_, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "edit-disabled")
+				require.NoError(t, err)
+				_, err = update(nil, true, "restore-existing-disabled")
+				require.NoError(t, err)
+				_, err = update(&activitypb.ActivityOptions{}, false, "remove")
+				require.NoError(t, err)
+				require.Nil(t, a.handoffInfo(t).options)
+				_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd-disabled")
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				_, err = update(nil, true, "restore-disabled")
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument), "restoring absent handoff options is a new admission")
+				require.Nil(t, a.handoffInfo(t).options)
+				_, err = env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+					ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: options, HeartbeatTimeout: durationpb.New(time.Hour)},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}, RequestId: "unselected-handoff-disabled",
+				})
+				require.NoError(t, err, "unselected handoff options must not request admission")
+				require.Nil(t, a.handoffInfo(t).options)
+				env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true}})
+				response, err := update(nil, true, "restore")
+				require.NoError(t, err)
+				require.NotNil(t, response.GetActivityOptions().GetHandoffOptions())
+				require.NotNil(t, a.handoffInfo(t).options)
+				_, err = update(nil, true, "restore")
+				require.NoError(t, err)
+				a.driveEvent(t, model.Complete)
 			})
-			require.NoError(t, err)
-			require.True(t, a.pendingActivityInfo(t).GetPaused(), "the CHASM owner must handle pause after options are removed")
-			require.True(t, heartbeat().GetActivityPaused(), "the active token must observe the CHASM pause")
-			_, err = client.UnpauseActivityExecution(a.testContext(), &workflowservice.UnpauseActivityExecutionRequest{
-				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
-				ActivityId: a.activityID, RequestId: "unpause-after-removal",
+			s.Run("RoutingAfterOptionsRemoval", func(s *activityParityTestSuite) {
+				t := s.T()
+				env, a, _, update := setup(t)
+				disable(t, env)
+				_, err := update(&activitypb.ActivityOptions{}, false, "remove")
+				require.NoError(t, err)
+				require.Nil(t, a.handoffInfo(t).options)
+				heartbeat := func() *workflowservice.RecordActivityTaskHeartbeatResponse {
+					t.Helper()
+					response, err := env.FrontendClient().RecordActivityTaskHeartbeat(a.testContext(), &workflowservice.RecordActivityTaskHeartbeatRequest{Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken()})
+					require.NoError(t, err)
+					return response
+				}
+				require.NoError(t, a.rpc(t, model.Pause))
+				require.True(t, a.pendingActivityInfo(t).GetPaused())
+				require.True(t, heartbeat().GetActivityPaused())
+				require.NoError(t, a.rpc(t, model.Unpause))
+				require.False(t, a.pendingActivityInfo(t).GetPaused())
+				require.False(t, heartbeat().GetActivityPaused())
+				require.NoError(t, a.rpc(t, model.Complete))
 			})
-			require.NoError(t, err)
-			require.False(t, a.pendingActivityInfo(t).GetPaused(), "the CHASM owner must handle unpause while the flag is disabled")
-			require.False(t, heartbeat().GetActivityPaused(), "the active token must observe the CHASM unpause")
-			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
-			_, err = client.PauseActivity(a.testContext(), &workflowservice.PauseActivityRequest{
-				Namespace: env.Namespace().String(), Execution: execution,
-				Activity: &workflowservice.PauseActivityRequest_Type{Type: a.taskResponse().GetActivityType().GetName()},
+			s.Run("UpdateReplay", func(s *activityParityTestSuite) {
+				t := s.T()
+				env, a, options, update := setup(t)
+				_, err := update(&activitypb.ActivityOptions{}, false, "remove")
+				require.NoError(t, err)
+				require.Nil(t, a.handoffInfo(t).options)
+				capture := env.StartNamespaceMetricCapture()
+				accepted, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd")
+				require.NoError(t, err)
+				disable(t, env)
+				response, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd")
+				require.NoError(t, err, "a replay of an accepted update must survive feature disablement")
+				protorequire.ProtoEqual(t, accepted.GetActivityOptions().GetHandoffOptions(), response.GetActivityOptions().GetHandoffOptions())
+				require.Len(t, capture.Metric(metrics.ActivityUpdateOptions.Name()), 1, "the replay must not record another update")
+				a.driveEvent(t, model.Complete)
 			})
-			require.NoError(t, err)
-			require.True(t, heartbeat().GetActivityPaused(), "bulk pause must reach the CHASM owner after options are removed")
-			_, err = client.UnpauseActivity(a.testContext(), &workflowservice.UnpauseActivityRequest{
-				Namespace: env.Namespace().String(), Execution: execution,
-				Activity: &workflowservice.UnpauseActivityRequest_UnpauseAll{UnpauseAll: true},
-			})
-			require.NoError(t, err)
-			require.False(t, heartbeat().GetActivityPaused(), "bulk unpause must reach the CHASM owner after options are removed")
-			_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd-disabled")
-			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-			_, err = update(nil, true, "restore-disabled")
-			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument), "restoring absent handoff options is a new admission")
-			require.Nil(t, a.handoffInfo(t).options)
-			_, err = client.UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
-				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
-				ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: options, HeartbeatTimeout: durationpb.New(time.Hour)},
-				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}, RequestId: "unselected-handoff-disabled",
-			})
-			require.NoError(t, err, "unselected handoff options must not request admission")
-			require.Nil(t, a.handoffInfo(t).options)
-			env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true}})
-			response, err := update(nil, true, "restore")
-			require.NoError(t, err)
-			require.NotNil(t, response.GetActivityOptions().GetHandoffOptions())
-			require.NotNil(t, a.handoffInfo(t).options)
-			_, err = update(nil, true, "restore")
-			require.NoError(t, err)
-			_, err = update(&activitypb.ActivityOptions{}, false, "remove-again")
-			require.NoError(t, err)
-			require.Nil(t, a.handoffInfo(t).options)
-			capture := env.StartNamespaceMetricCapture()
-			accepted, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd")
-			require.NoError(t, err)
-			env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
-			response, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "readd")
-			require.NoError(t, err, "a replay of an accepted update must survive feature disablement")
-			protorequire.ProtoEqual(t, accepted.GetActivityOptions().GetHandoffOptions(), response.GetActivityOptions().GetHandoffOptions())
-			require.Len(t, capture.Metric(metrics.ActivityUpdateOptions.Name()), 1, "the replay must not record another update")
-			require.NoError(t, a.rpc(t, model.Complete))
 		})
 
 		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
@@ -2046,14 +2044,12 @@ func (s *activityParityTestSuite) TestHandoff() {
 				}
 
 				check := func(t *testing.T, a parityActivity) {
+					t.Helper()
 					require.Equal(t, expected, a.terminalOutcome(t))
-					require.Equal(t, activityTimeoutInfo{
-						timeout:        testCase.expectedTimeout,
-						outcomeTimeout: testCase.expectedTimeout,
-						attempt:        1,
-						terminal:       true,
-						handoffAttempt: 1,
-					}, a.timeoutInfo(t))
+					timeout := a.timeoutInfo(t)
+					require.True(t, timeout.terminal)
+					require.Equal(t, testCase.expectedTimeout, timeout.timeout)
+					require.Equal(t, testCase.expectedTimeout, timeout.outcomeTimeout)
 					require.False(t, a.handoffInfo(t).handedOff)
 				}
 
@@ -2061,18 +2057,17 @@ func (s *activityParityTestSuite) TestHandoff() {
 					t := s.T()
 					env := newActivityParityEnv(t)
 					a := newWFADriver(t, env, cfg).driveTrace(t, testCase.trace)
-					require.Equal(t, expected, a.terminalOutcome(t))
-					timeout := a.timeoutInfo(t)
-					require.True(t, timeout.terminal)
-					require.Equal(t, testCase.expectedTimeout, timeout.timeout)
-					require.Equal(t, testCase.expectedTimeout, timeout.outcomeTimeout)
-					require.False(t, a.handoffInfo(t).handedOff)
+					check(t, a)
 				})
 
 				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 					t := s.T()
 					env := newActivityParityEnv(t)
-					check(t, newSAADriver(t, env, cfg).driveTrace(t, testCase.trace))
+					a := newSAADriver(t, env, cfg).driveTrace(t, testCase.trace)
+					check(t, a)
+					timeout := a.timeoutInfo(t)
+					require.EqualValues(t, 1, timeout.attempt)
+					require.EqualValues(t, 1, timeout.handoffAttempt)
 				})
 			})
 		}

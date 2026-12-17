@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	contextpropagationspb "go.temporal.io/server/api/contextpropagation/v1"
+	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/contextutil"
@@ -1217,4 +1218,40 @@ func contextMetadataFromTrailer(t *testing.T, trailer metadata.MD) map[string]st
 	var metadataProto contextpropagationspb.ContextMetadata
 	require.NoError(t, proto.Unmarshal([]byte(values[0]), &metadataProto))
 	return metadataProto.GetEntries()
+}
+
+func (s *workflowActivityOperatorSuite) TestBulkPauseAfterHandoffOptionsRemoval() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+	options := &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(time.Hour)}
+	a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, []model.Event{model.Poll})
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+	client := env.FrontendClient()
+	_, err := client.UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+		ActivityOptions: &activitypb.ActivityOptions{}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove",
+	})
+	require.NoError(t, err)
+	require.Nil(t, a.handoffInfo(t).options)
+	heartbeat := func() *workflowservice.RecordActivityTaskHeartbeatResponse {
+		t.Helper()
+		response, err := client.RecordActivityTaskHeartbeat(a.testContext(), &workflowservice.RecordActivityTaskHeartbeatRequest{Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken()})
+		require.NoError(t, err)
+		return response
+	}
+	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+	_, err = client.PauseActivity(a.testContext(), &workflowservice.PauseActivityRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+		Activity: &workflowservice.PauseActivityRequest_Type{Type: a.taskResponse().GetActivityType().GetName()},
+	})
+	require.NoError(t, err)
+	require.True(t, heartbeat().GetActivityPaused(), "bulk pause must reach the CHASM owner after options are removed")
+	_, err = client.UnpauseActivity(a.testContext(), &workflowservice.UnpauseActivityRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+		Activity: &workflowservice.UnpauseActivityRequest_UnpauseAll{UnpauseAll: true},
+	})
+	require.NoError(t, err)
+	require.False(t, heartbeat().GetActivityPaused(), "bulk unpause must reach the CHASM owner after options are removed")
+	a.driveEvent(t, model.Complete)
 }
