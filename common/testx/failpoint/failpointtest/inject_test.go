@@ -49,6 +49,7 @@ func (r *recordingTB) finish() {
 var (
 	injectKey = failpoint.NewSwitch("failpointtest.inject", "test key")
 	otherKey  = failpoint.NewSwitch("failpointtest.other", "test key")
+	faultKey  = failpoint.NewFaultKey("failpointtest.fault", "test key")
 	tenant    = failpoint.NewDimension("tenant")
 )
 
@@ -118,6 +119,17 @@ func (s *injectSuite) TestInject() {
 		s.True(rec.failed)
 	})
 
+	s.Run("fails the test if When never matches", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		fp := failpointtest.Inject(rec, registry, faultKey)
+		fp.Return(nil, failpoint.When(func(arg string) bool { return arg == "match" }))
+		s.NoError(faultKey.FailWith(s.Context(), registry, "miss"))
+
+		rec.finish()
+		s.True(rec.failed)
+	})
+
 	s.Run("MayNotFire lets the test pass", func(s *injectSuite) {
 		registry := failpoint.NewRegistry()
 		rec := &recordingTB{TB: s.T()}
@@ -145,7 +157,7 @@ func (s *injectSuite) TestInject() {
 			defer close(done)
 			failpointtest.Inject(rec, nil, otherKey)
 		}()
-		<-done
+		s.Rcv(done)
 		s.True(rec.failed)
 	})
 

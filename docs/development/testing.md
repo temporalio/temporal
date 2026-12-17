@@ -199,98 +199,122 @@ You'll find a fully initialized task poller in any functional test suite, look f
 
 _NOTE: The previous `testcore.TaskPoller` has been deprecated and should not be used in new code._
 
-### gRPC fault injection
+### Fault injection
 
-The `testcore` package injects faults into gRPC calls by intercepting requests and responses.
-The fault function determines which RPCs trigger a fault and returns the error to inject.
-It returns a cleanup function that can be used to remove the fault again.
+Failpoints inject faults at named places in the server. Test clusters supply the registry that holds
+them, and a server enables its own with the static `failpoints.enabled` setting.
 
-**Example:**
+`env.InjectFailpoint` registers a failpoint in the test's namespace and removes it at cleanup.
+The test fails if the failpoint never fires unless you pass `failpointtest.MayNotFire()`.
+Use `testcore.OnEndpoint` to select a full gRPC method or an HTTP method and escaped path.
+
+Set a process's rules with the `testing.failpointRules` dynamic config setting. Rules are read
+at startup and reloaded when the dynamic config client sends a change notification. With a client
+that cannot notify, changes take effect at the next restart. Invalid updates preserve the previous
+rules.
+
+### RPC fault injection
+
+The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
+outbound HTTP calls.
+
+#### gRPC fault injection
 
 ```go
-env.InjectRequestFault(
-    func(req any) error {
-        if _, ok := req.(*matchingservice.AddWorkflowTaskRequest); ok {
-            return serviceerror.NewNotFound("injected fault")
-        }
-        return nil
-    })
+env.InjectFailpoint(
+    grpcfaults.UnaryCall.Before(),
+    testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName),
+).Return(serviceerror.NewNotFound("injected fault"))
 ```
 
-`InjectRequestFault` runs _before_ the handler, so an injected error prevents the operation from
-executing. `InjectResponseFault` runs _after_ the handler, so an injected error can model an
-operation that executed but whose response was lost. The test fails if the fault never triggers.
-Only unary RPCs are intercepted; streaming RPCs are unaffected.
+`grpcfaults.UnaryCall.Before()` selects `grpc.unary.before`. An error skips the unary handler.
+`grpcfaults.UnaryCall.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
+model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
+the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
+when a failpoint can match several request types. These keys apply to unary RPCs.
 
-The `env` methods scope faults to the test's namespace.
+`grpcfaults.StreamSend` and `grpcfaults.StreamRecv` select `grpc.stream.send.before`,
+`grpc.stream.send.after`, `grpc.stream.recv.before`, and `grpc.stream.recv.after`. The send
+keys use the outgoing message's scope. The before-receive key has only the method scope, and
+the after-receive key runs only after a successful receive and uses the received message's scope.
+Each message checks whether the registry is configured when the send or receive starts. Rules
+and registrations added after a stream opens can affect subsequent messages.
 
-### HTTP fault injection
+#### HTTP fault injection
 
-`InjectHTTPRequestFault` and `InjectHTTPResponseFault` inject faults into HTTP clients that install
-the test fault generator. Callback delivery and Nexus operation clients support these faults. The
-faults are scoped to the test namespace and are unavailable in builds without `test_dep`.
+Callback delivery and Nexus operation clients support `httpfaults.Call.Before()` (`http.call.before`)
+and `httpfaults.Call.After()` (`http.call.after`). A `CallWith` callback takes `context.Context` and
+`*http.Request` before the call, or `httpfaults.Result` after it. Both callbacks return an error
+to inject a transport failure. Returning `nil` lets the request proceed or preserves the result
+of the call. Both result types expose `Request`, `Response`, and `Err`. An HTTP after callback
+can modify the returned response in place.
 
-Return an `httpfaults.Outcome` with one action:
-
-- `Response` returns a synthetic HTTP response.
-- `Error` returns a transport error.
+Use `failpointhttp.NewWrapper` to instrument another HTTP client call with a registry and
+an optional request scope function.
 
 ```go
-env.InjectHTTPRequestFault(func(ctx context.Context, req *http.Request) *httpfaults.Outcome {
-    if req.URL.Path != "/callback" {
-        return nil
+env.InjectFailpoint(
+    httpfaults.Call.After(),
+    testcore.OnEndpoint("POST /callback"),
+).CallWith(func(_ context.Context, result httpfaults.Result) error {
+    if result.Response != nil {
+        httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
     }
-    return &httpfaults.Outcome{
-        Response: httpfaults.NewResponse(http.StatusServiceUnavailable, "injected"),
-    }
+    return nil
 })
 ```
 
 ### Persistence fault injection
 
-Use `testcore.InjectPersistenceFault` to return custom errors from persistence calls. The fault is
-active before the test cluster starts. You can filter it by store and method.
+Use `env.InjectFailpoint` to inject a fault into persistence calls scoped to the test's namespace.
+`faultinjection.FailpointWrapper(store, method)` selects the persistence method. Use its `Before()`
+key to return an error without running the method, or its `After()` key to replace the method's
+result with an error after it runs.
 
 ```go
-option := testcore.InjectPersistenceFault(
-    func(config.FaultInjectionTarget) error {
-        return context.DeadlineExceeded
-    },
-    testcore.WithStore(config.ShardStoreName),
-    testcore.WithMethod("UpdateShard"),
-)
-env := testcore.NewEnv(t, option)
+env := testcore.NewEnv(t)
+key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
 ```
 
-The test fails if no matching call reaches the faulty path. This ensures that if we end up refactoring
-the code (i.e., "UpdateShard" doesn't exist anymore), and the path isn't reachable, that the test
-that injects fault there will intentionally fail.
+`Return` injects the error on every matching call by default. Pass `failpoint.Once` to inject it
+on the first matching call.
+
+```go
+env := testcore.NewEnv(t)
+key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"), failpoint.Once)
+```
+
+The `testcore.WithFailpoint` option configures a failpoint before services start on a dedicated
+cluster. It can target startup calls and calls without a namespace, such as `UpdateShard`.
+By default, the test fails if an injected failpoint never fires.
 
 ### Persistence order enforcement
 
-Use `testcore.NewPersistenceCallGate` when a test must control call order. It returns a
-`*testcore.PersistenceCallGate` and a `TestOption` that installs the gate. Matching calls block at
-the gate. Call `WaitForPersistenceCall` before you check other state. Call `Release` on the gate to
-continue the persistence operation. Call `ReleaseWithError` to return an error from the blocked
-operation. 
+Use `Block()` to hold matching calls at the selected before or after key. It returns a
+`waitBlocked` function that takes a context and reports when a call reaches the block. Use
+`Disable()` to release the blocked calls and turn off the failpoint. A blocked call can also end
+when its own context is canceled.
 
 ```go
-gate, option := testcore.NewPersistenceCallGate(
-    testcore.WithStore(config.ShardStoreName),
-    testcore.WithMethod("UpdateShard"),
+key := faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before()
+var updateShard *failpoint.Failpoint[error]
+var waitBlocked func(context.Context) error
+testcore.NewEnv(t,
+	testcore.WithHistoryShardCount(1),
+	testcore.WithFailpoint(key, func(fp *failpoint.Failpoint[error]) {
+		updateShard = fp
+		waitBlocked = fp.Block()
+	}),
 )
-env := testcore.NewEnv(t, option)
+defer updateShard.Disable()
 
-// Wait until one UpdateShard call blocks at the gate.
-testcore.WaitForPersistenceCall(t, gate, 10*time.Second)
+require.NoError(t, waitBlocked(testcontext.For(t)))
 
-// Check state, do work, make assertions, etc... while the call is blocked.
-
-// Later, release the gate manually.
-gate.Release() // Or gate.ReleaseWithError(err) to fail the blocked call.
+// Check state while UpdateShard is blocked.
+updateShard.Disable()
 ```
-
-The test fails if no matching call reaches the gate.
 
 ### testhooks package
 

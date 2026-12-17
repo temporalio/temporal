@@ -112,6 +112,20 @@ func (mr *MockRPCFactoryMockRecorder) CreateRemoteFrontendGRPCConnection(rpcAddr
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateRemoteFrontendGRPCConnection", reflect.TypeOf((*MockRPCFactory)(nil).CreateRemoteFrontendGRPCConnection), rpcAddress)
 }
 
+// CreateRemoteFrontendGRPCConnectionPool mocks base method.
+func (m *MockRPCFactory) CreateRemoteFrontendGRPCConnectionPool(rpcAddress string) grpc.ClientConnInterface {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateRemoteFrontendGRPCConnectionPool", rpcAddress)
+	ret0, _ := ret[0].(grpc.ClientConnInterface)
+	return ret0
+}
+
+// CreateRemoteFrontendGRPCConnectionPool indicates an expected call of CreateRemoteFrontendGRPCConnectionPool.
+func (mr *MockRPCFactoryMockRecorder) CreateRemoteFrontendGRPCConnectionPool(rpcAddress any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateRemoteFrontendGRPCConnectionPool", reflect.TypeOf((*MockRPCFactory)(nil).CreateRemoteFrontendGRPCConnectionPool), rpcAddress)
+}
+
 // GetFrontendGRPCServerOptions mocks base method.
 func (m *MockRPCFactory) GetFrontendGRPCServerOptions() ([]grpc.ServerOption, error) {
 	m.ctrl.T.Helper()

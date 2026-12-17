@@ -1,9 +1,8 @@
 package failpoint
 
 import (
-	"cmp"
+	"context"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -12,15 +11,18 @@ import (
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
+	// handlers returns the handlers that are current when an event is sent, so handlers added after the
+	// rules were applied still receive it.
+	handlers func() *handlerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
-	byKey syncMap[registryKey, []candidate]
+	byKey syncMap[registryKey, []*ruleState]
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList) *ruleList {
-	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
+func newRuleList(set RuleSet, prev *ruleList, handlers func() *handlerList) *ruleList {
+	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules)), handlers: handlers}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
 			next.rules[i] = kept
@@ -48,16 +50,16 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 
 // decide returns the result of the first rule that matches the key and the scope. That rule decides
 // even if it did not activate the key or the draw missed its faults: no later rule gets a say.
-func (l *ruleList) decide(key registryKey, scope Scope) ruleResult {
-	for _, c := range l.candidates(key) {
-		if c.rule.matchesScope(scope) {
-			return c.fire(l.seed, scope)
+func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
+	for _, rule := range l.candidates(key) {
+		if rule.matchesScope(scope) {
+			return rule.fire(ctx, l, key.name)
 		}
 	}
 	return ruleResult{}
 }
 
-func (l *ruleList) candidates(key registryKey) []candidate {
+func (l *ruleList) candidates(key registryKey) []*ruleState {
 	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
@@ -68,12 +70,11 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 	if declared && info.kind != key.kind {
 		return nil
 	}
-	var cs []candidate
+	var cs []*ruleState
 	for _, rule := range l.rules {
-		if !rule.matchesKey(key, declared && info.exactOnly) {
-			continue
+		if rule.matchesKey(key, declared && info.exactOnly) {
+			cs = append(cs, rule)
 		}
-		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})
 	}
 	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
@@ -124,13 +125,14 @@ func (r *ruleState) matchesScope(scope Scope) bool {
 	return r.rule.Scope.matches(scope)
 }
 
-func (r *ruleState) keyState(seed uint64, name string) *keyState {
+// keyState returns the state of the key, and whether this call created it.
+func (r *ruleState) keyState(seed uint64, name string) (*keyState, bool) {
 	if st, ok := r.keys.load(name); ok {
-		return st
+		return st, false
 	}
 	mix := nameMix(name)
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
-	return st
+	st, loaded := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
+	return st, !loaded
 }
 
 // faultFor returns the fault that a pick draw falls in.
@@ -143,11 +145,6 @@ func (r *ruleState) faultFor(d uint64) Fault {
 	return r.rule.Faults[len(r.rule.Faults)-1]
 }
 
-type candidate struct {
-	rule *ruleState
-	key  *keyState
-}
-
 // ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, how long
 // it holds the call and what error it returns.
 type ruleResult struct {
@@ -157,87 +154,52 @@ type ruleResult struct {
 	released chan struct{}
 }
 
-func (c candidate) fire(seed uint64, scope Scope) ruleResult {
-	if !c.key.activated {
+func (r *ruleState) fire(ctx context.Context, list *ruleList, name string) ruleResult {
+	seed := list.seed
+	key, created := r.keyState(seed, name)
+	if created {
+		list.handlers().sendActivation(ctx, Activation{KeyName: name, RulePattern: string(r.rule.Key), Active: key.activated})
+	}
+	if !key.activated {
 		return ruleResult{}
 	}
-	n := c.key.next(scope)
-	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
+	n := key.next()
+	if draw(seed, key.nameMix, n) >= r.fireCutoff {
 		return ruleResult{}
 	}
-	fault := c.rule.rule.Faults[0]
-	if len(c.rule.rule.Faults) > 1 {
-		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
+	fault := r.rule.Faults[0]
+	if len(r.rule.Faults) > 1 {
+		fault = r.faultFor(draw(seed^faultPickSalt, key.nameMix, n))
 	}
-	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
+	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, key.nameMix, n)}
+	// A rule fire is a return of true or of an error, or a pause for a delay.
+	action := ActionReturn
 	if fault.Delay != (Delay{}) {
-		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
-		result.released = c.rule.released
+		action = ActionPause
+		result.delay = sampleDelay(fault.Delay, seed, key.nameMix, n)
+		result.released = r.released
 	}
+	list.handlers().sendFire(ctx, Fire{
+		KeyName:         name,
+		RulePattern:     string(r.rule.Key),
+		ExecutionNumber: n,
+		Action:          action,
+		Err:             result.err,
+		Delay:           result.delay,
+	})
 	return result
 }
 
-// The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
-// Further pairs are ignored.
-// maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
-// their executions fire depends on arrival order.
-const (
-	maxScopeValues = 4
-	maxScopes      = 1 << 14
-)
-
-// scopeKey identifies a scope's counter. The scope is not hashed into a draw, so it needn't be the
-// same across runs; it only has to tell scopes apart within one run.
-type scopeKey [maxScopeValues]ScopeValue
-
 type keyState struct {
-	activated   bool
-	nameMix     uint64
-	counters    syncMap[scopeKey, *atomic.Uint64]
-	admissionMu sync.Mutex
-	scopes      int
-	overflow    atomic.Uint64
+	activated bool
+	nameMix   uint64
+	// executions counts the executions of the key under the rule, over all scopes that the rule
+	// matches. The count is the number of an execution in its draws, so a seed replays the same
+	// decisions only if the executions of a key arrive in the same order.
+	executions atomic.Uint64
 }
 
-// next returns the number of the next execution of the key under the scope.
-func (k *keyState) next(scope Scope) uint64 {
-	return k.counter(scopeKeyOf(scope)).Add(1)
-}
-
-// scopeKeyOf returns the key of the counter of a scope: its first maxScopeValues pairs, sorted. A scope
-// of more pairs is sorted before it is cut, so the same pairs select the same counter in any order.
-func scopeKeyOf(scope Scope) scopeKey {
-	var key scopeKey
-	if len(scope) > len(key) {
-		scope = slices.Clone(scope)
-		slices.SortFunc(scope, compareScopeValues)
-	}
-	n := copy(key[:], scope)
-	slices.SortFunc(key[:n], compareScopeValues)
-	return key
-}
-
-func (k *keyState) counter(key scopeKey) *atomic.Uint64 {
-	if c, ok := k.counters.load(key); ok {
-		return c
-	}
-	k.admissionMu.Lock()
-	defer k.admissionMu.Unlock()
-	if c, ok := k.counters.load(key); ok {
-		return c
-	}
-	if k.scopes >= maxScopes {
-		return &k.overflow
-	}
-	c := new(atomic.Uint64)
-	k.counters.store(key, c)
-	k.scopes++
-	return c
-}
-
-func compareScopeValues(a, b ScopeValue) int {
-	if order := cmp.Compare(a.dimension.name, b.dimension.name); order != 0 {
-		return order
-	}
-	return cmp.Compare(a.value, b.value)
+// next returns the number of the next execution of the key.
+func (k *keyState) next() uint64 {
+	return k.executions.Add(1)
 }

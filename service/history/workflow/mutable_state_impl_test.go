@@ -2886,6 +2886,62 @@ func (s *mutableStateSuite) TestTransientWorkflowTaskStart_CurrentVersionChanged
 	s.Equal("tq", attrs.TaskQueue.Name)
 }
 
+// After losing active, the old active must only write to flush buffered events; otherwise its write
+// lands on a branch that loses to the new active.
+func (s *mutableStateSuite) TestStartTransactionHandleWorkflowTaskFailover_ActiveToPassive() {
+	version := int64(2000)
+	newVersion := version + 1
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ bool, v int64) string {
+			if v == newVersion {
+				return cluster.TestAlternativeClusterName
+			}
+			return cluster.TestCurrentClusterName
+		}).AnyTimes()
+
+	for _, tc := range []struct {
+		name     string
+		buffered bool
+	}{
+		{name: "NoBufferedEvents"},
+		{name: "BufferedEvents", buffered: true},
+	} {
+		s.Run(tc.name, func() {
+			workflowID, runID := "wf-"+uuid.NewString(), uuid.NewString()
+			s.mutableState = TestGlobalMutableState(s.mockShard, s.mockEventsCache, s.logger, version, workflowID, runID)
+			_, _ = s.prepareTransientWorkflowTaskCompletionFirstBatchApplied(version, workflowID, runID)
+			versionHistory, err := versionhistory.GetCurrentVersionHistory(s.mutableState.GetExecutionInfo().GetVersionHistories())
+			s.NoError(err)
+			s.NoError(versionhistory.AddOrUpdateVersionHistoryItem(versionHistory, &historyspb.VersionHistoryItem{
+				EventId: s.mutableState.GetNextEventID() - 1,
+				Version: version,
+			}))
+			if tc.buffered {
+				s.NoError(s.mutableState.UpdateCurrentVersion(version, true))
+				_, err = s.mutableState.AddWorkflowExecutionSignaled("signal", &commonpb.Payloads{}, "identity", &commonpb.Header{}, "", nil)
+				s.NoError(err)
+				// Persist the buffer, as a load after failover reads buffered events from the DB.
+				_, _, err = s.mutableState.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+				s.NoError(err)
+				s.True(s.mutableState.HasBufferedEvents())
+			}
+			startedTask := s.mutableState.GetStartedWorkflowTask()
+			s.NotNil(startedTask)
+
+			// The namespace failed over to the other cluster.
+			s.NoError(s.mutableState.UpdateCurrentVersion(newVersion, true))
+			flushBeforeReady, err := s.mutableState.startTransactionHandleWorkflowTaskFailover()
+			s.NoError(err)
+
+			s.Equal(tc.buffered, flushBeforeReady)
+			if !tc.buffered {
+				s.Equal(startedTask.ScheduledEventID, s.mutableState.GetStartedWorkflowTask().ScheduledEventID)
+				s.Equal(newVersion, s.mutableState.GetCurrentVersion())
+			}
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestNewMutableStateInChain() {
 	executionTimerTaskStatuses := []int32{
 		TimerTaskStatusNone,
