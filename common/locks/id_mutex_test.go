@@ -6,7 +6,6 @@ import (
 
 	"github.com/dgryski/go-farm"
 	"github.com/stretchr/testify/suite"
-	"go.temporal.io/testx/parallelsuite"
 )
 
 type (
@@ -15,10 +14,6 @@ type (
 
 		numShard uint32
 		idMutex  IDMutex
-	}
-
-	sameIDMutexSuite struct {
-		parallelsuite.Suite[*sameIDMutexSuite]
 	}
 
 	testIdentifier struct {
@@ -116,10 +111,6 @@ func TestIDMutexSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
-func TestSameIDMutexSuite(t *testing.T) {
-	parallelsuite.Run(t, &sameIDMutexSuite{})
-}
-
 func (s *idMutexSuite) SetupSuite() {
 }
 
@@ -129,11 +120,7 @@ func (s *idMutexSuite) TearDownSuite() {
 
 func (s *idMutexSuite) SetupTest() {
 	s.numShard = 32
-	s.idMutex = newTestIDMutex(s.numShard)
-}
-
-func newTestIDMutex(numShard uint32) IDMutex {
-	return NewIDMutex(numShard, func(key any) uint32 {
+	s.idMutex = NewIDMutex(s.numShard, func(key any) uint32 {
 		id, ok := key.(string)
 		if !ok {
 			return 0
@@ -161,8 +148,7 @@ func (s *idMutexSuite) TestLockOnDiffIDs() {
 	s.idMutex.UnlockID(identifier2)
 }
 
-func (s *sameIDMutexSuite) TestLockOnSameID() {
-	idMutex := newTestIDMutex(32)
+func (s *idMutexSuite) TestLockOnSameID() {
 	count := 0
 	identifier := "some random identifier"
 
@@ -172,18 +158,18 @@ func (s *sameIDMutexSuite) TestLockOnSameID() {
 	waitGroupEnd := &sync.WaitGroup{}
 	waitGroupEnd.Add(1)
 
-	idMutex.LockID(identifier)
-	s.Go(func(s *sameIDMutexSuite) {
-		defer waitGroupEnd.Done()
+	s.idMutex.LockID(identifier)
+	go func() {
 		waitGroupBegin.Done()
-		idMutex.LockID(identifier)
-		defer idMutex.UnlockID(identifier)
+		s.idMutex.LockID(identifier)
 		s.Equal(1, count)
-	})
-	s.Join(waitGroupBegin)
+		s.idMutex.UnlockID(identifier)
+		waitGroupEnd.Done()
+	}()
+	waitGroupBegin.Wait()
 	count = 1
-	idMutex.UnlockID(identifier)
-	s.Join(waitGroupEnd)
+	s.idMutex.UnlockID(identifier)
+	waitGroupEnd.Wait()
 }
 
 func (s *idMutexSuite) TestConcurrentAccess() {
