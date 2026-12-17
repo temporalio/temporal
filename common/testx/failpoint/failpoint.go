@@ -134,7 +134,7 @@ func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T, opts ...Op
 }
 
 // Block holds executions so that a test can step them through: it waits until executions are held with
-// [Gate.WaitHeld] or [Gate.WhenHeld], and releases them one at a time or all at once, with an error
+// [Gate.WaitBlocked] or [Gate.Blocked], and releases them one at a time or all at once, with an error
 // or none. An execution stays held until it is released, the failpoint is disabled or reconfigured, or its
 // context ends.
 func (f *Failpoint[T]) Block(opts ...Option) *Gate {
@@ -143,32 +143,32 @@ func (f *Failpoint[T]) Block(opts ...Option) *Gate {
 	return gate
 }
 
-// ReleaseOne releases the longest-waiting execution that the failpoint holds at its gate, so that its call returns
-// err. It does nothing if the failpoint has no gate or holds no execution, as [Gate.ReleaseOne] does.
-func (f *Failpoint[T]) ReleaseOne(err error) {
+// UnblockOne releases the longest-waiting execution that the failpoint holds at its gate, so that its call returns
+// err. It does nothing if the failpoint has no gate or holds no execution, as [Gate.UnblockOne] does.
+func (f *Failpoint[T]) UnblockOne(err error) {
 	if gate := f.currentGate(); gate != nil {
-		gate.ReleaseOne(err)
+		gate.UnblockOne(err)
 	}
 }
 
-// WaitHeld waits until the failpoint holds an execution at its gate, like [Gate.WaitHeld]. It returns
-// ErrNotBlocking if the failpoint has no gate: it was never configured with Gate, or has been disabled or
+// WaitBlocked waits until the failpoint holds an execution at its gate, like [Gate.WaitBlocked]. It returns
+// ErrNotBlocked if the failpoint has no gate: it was never configured with Gate, or has been disabled or
 // reconfigured since.
-func (f *Failpoint[T]) WaitHeld(ctx context.Context) error {
+func (f *Failpoint[T]) WaitBlocked(ctx context.Context) error {
 	gate := f.currentGate()
 	if gate == nil {
-		return ErrNotBlocking
+		return ErrNotBlocked
 	}
-	return gate.WaitHeld(ctx)
+	return gate.WaitBlocked(ctx)
 }
 
-// WhenHeld returns a channel for a select, like [Gate.WhenHeld]. It is closed at once if the failpoint has no gate.
-func (f *Failpoint[T]) WhenHeld() <-chan struct{} {
+// Blocked returns a channel for a select, like [Gate.Blocked]. It is closed at once if the failpoint has no gate.
+func (f *Failpoint[T]) Blocked() <-chan struct{} {
 	gate := f.currentGate()
 	if gate == nil {
 		return closedChannel
 	}
-	return gate.WhenHeld()
+	return gate.Blocked()
 }
 
 // currentGate returns the gate of the current configuration, or nil if it has none.

@@ -51,11 +51,11 @@
 //	gate := fp.Block()
 //
 //	go svc.Load(ctx, "acct-1")
-//	require.NoError(t, gate.WaitHeld(ctx)) // Load is now paused at BeforeLoad
+//	require.NoError(t, gate.WaitBlocked(ctx)) // Load is now paused at BeforeLoad
 //
 //	// Inspect in-flight state or trigger a concurrent operation here.
 //
-//	gate.ReleaseOne(nil) // Load carries on
+//	gate.UnblockOne(nil) // Load carries on
 //
 // Use [Failpoint.Pause] to inject a fixed delay on each execution:
 //
