@@ -17,6 +17,7 @@ var packageWrapper2 = fp.NewWrapper2("a.wrapper2", "a call", func(int) []fp.Scop
 
 var (
 	packageFault = fp.NewFaultKey("a.fault", "package-level fault")
+	packageValue = fp.NewValueKey[int]("a.value", "package-level value")
 	packageKeys  = []fp.Switch{keepSwitch(fp.NewSwitch("a.nested", "nested initializer"))}
 )
 
@@ -46,6 +47,10 @@ func init() {
 func localWrappers() {
 	_ = fp.NewWrapper("a.localWrapper", "a call")                                                                                          // want `declare failpoint keys at package level`
 	_ = fp.NewWrapper2("a.localWrapper2", "a call", func(int) []fp.ScopeValue { return nil }, func(string) []fp.ScopeValue { return nil }) // want `declare failpoint keys at package level`
+}
+
+func localCoreValue() {
+	_ = fp.NewValueKey[int]("a.localValue", "local value") // want `declare failpoint keys at package level`
 }
 
 func localError() {

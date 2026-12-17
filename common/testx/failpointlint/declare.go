@@ -8,20 +8,23 @@ import (
 	"strings"
 )
 
+// keyDeclarations are the constructors that both packages have: each declares a key or an error in the catalog of
+// the process, which panics on a second declaration.
+var keyDeclarations = []string{"NewSwitch", "NewFaultKey", "NewValueKey", "DeclareError"}
+
+// declarationFuncs are the declaring functions by package. The failpoint package also declares whole-call wrappers,
+// which the facade does not offer.
 var declarationFuncs = map[string]map[string]bool{
-	failpointPath: {
-		"NewSwitch":    true,
-		"NewFaultKey":  true,
-		"DeclareError": true,
-		"NewWrapper":   true,
-		"NewWrapper2":  true,
-	},
-	testOnlyFailpointPath: {
-		"NewSwitch":    true,
-		"NewFaultKey":  true,
-		"NewValueKey":  true,
-		"DeclareError": true,
-	},
+	failpointPath:         declarations(append(slices.Clone(keyDeclarations), "NewWrapper", "NewWrapper2")...),
+	testOnlyFailpointPath: declarations(keyDeclarations...),
+}
+
+func declarations(names ...string) map[string]bool {
+	set := make(map[string]bool, len(names))
+	for _, name := range names {
+		set[name] = true
+	}
+	return set
 }
 
 func (c *checker) checkDeclaration(call *ast.CallExpr, file *ast.File) {

@@ -15,6 +15,10 @@ type FaultKey struct{}
 
 func NewFaultKey(string, string) FaultKey { return FaultKey{} }
 
+type ValueKey[T any] struct{}
+
+func NewValueKey[T any](string, string) ValueKey[T] { return ValueKey[T]{} }
+
 func DeclareError(string, error) error { return nil }
 
 func (FaultKey) Fail(context.Context, *Registry) error { return nil }
