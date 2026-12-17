@@ -113,8 +113,8 @@ func GetPendingActivityInfo(
 	}
 	if chasmWorkflow != nil && chasmWorkflow.HasActivity(ai.ScheduledEventId) {
 		info := chasmWorkflow.PendingActivityInfo(chasmContext, ai.ScheduledEventId, ai.ActivityId)
-		// A reset can rebuild a scheduled child with a pending cancellation in ActivityInfo.
-		if ai.GetCancelRequested() && info.GetState() == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED {
+		// A cancellation in ActivityInfo takes precedence over the CHASM activity state.
+		if ai.GetCancelRequested() {
 			info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
 		}
 		if info.GetPaused() && ai.GetPauseInfo() != nil {
