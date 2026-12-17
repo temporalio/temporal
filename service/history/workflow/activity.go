@@ -692,21 +692,34 @@ func activityPauseInfo(
 	return info
 }
 
+// IsChasmOwnedActivity checks ownership without marking the workflow component dirty.
+func IsChasmOwnedActivity(
+	ctx context.Context,
+	mutableState historyi.MutableState,
+	scheduledEventID int64,
+) (bool, error) {
+	if !mutableState.ChasmEnabled() {
+		return false, nil
+	}
+
+	wf, _, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return wf.HasActivity(scheduledEventID), nil
+}
+
 // ChasmWorkflowForActivity returns the parent workflow component if CHASM manages the activity.
 func (ms *MutableStateImpl) ChasmWorkflowForActivity(
 	ctx context.Context,
 	scheduledEventID int64,
 ) (*chasmworkflow.Workflow, chasm.MutableContext, error) {
-	if !ms.ChasmEnabled() {
-		return nil, nil, nil
-	}
-
-	wf, _, err := ms.ChasmWorkflowComponentReadOnly(ctx)
+	owned, err := IsChasmOwnedActivity(ctx, ms, scheduledEventID)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	if !wf.HasActivity(scheduledEventID) {
+	if !owned {
 		return nil, nil, nil
 	}
 

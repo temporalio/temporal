@@ -112,19 +112,19 @@ func processUnpauseActivityRequest(
 		if !ai.GetPaused() {
 			continue
 		}
-		wf, _, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}
 		err = workflow.UnpauseActivity(
-			mutableState, ai,
+			ctx, mutableState, ai,
 			frontendRequest.GetResetAttempts(),
 			frontendRequest.GetResetHeartbeat(),
 			frontendRequest.GetJitter().AsDuration(), frontendRequest.GetIdentity(), request.GetReason(), request.GetRequestId())
 		if err != nil {
 			return nil, nil, err
 		}
-		if wf == nil {
+		if !chasmOwned {
 			activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
 		}
 	}
