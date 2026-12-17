@@ -15,11 +15,6 @@ import (
 // inside NewDefaultTokenKeyProvider via initialize, so without a bounded fetch an endpoint that
 // accepts the connection and never responds blocks construction indefinitely.
 func TestJWKSFetchTimesOut(t *testing.T) {
-	// Shorten the fetch timeout so the test does not wait out the production default.
-	prev := jwksHTTPClient
-	jwksHTTPClient = &http.Client{Timeout: 200 * time.Millisecond}
-	t.Cleanup(func() { jwksHTTPClient = prev })
-
 	hang := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-hang // accept the request, then never respond
@@ -30,6 +25,8 @@ func TestJWKSFetchTimesOut(t *testing.T) {
 	cfg := &config.Authorization{
 		JWTKeyProvider: config.JWTKeyProvider{
 			KeySourceURIs: []string{srv.URL},
+			// Shorten the fetch timeout so the test does not wait out the default.
+			FetchTimeout: 200 * time.Millisecond,
 		},
 	}
 
