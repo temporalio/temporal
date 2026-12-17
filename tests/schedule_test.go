@@ -60,6 +60,26 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type ScheduleSuite struct {
+	parallelsuite.Suite[*ScheduleSuite]
+}
+
+func TestScheduleV1SharedSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleSuite{}, false)
+}
+
+func TestScheduleCHASMSharedSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleSuite{}, true)
+}
+
+type ScheduleCHASMSuite struct {
+	parallelsuite.Suite[*ScheduleCHASMSuite]
+}
+
+func TestScheduleCHASMSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleCHASMSuite{})
+}
+
 func (s *ScheduleSuite) contextFactoryFor(chasmEnabled bool) contextFactory {
 	if chasmEnabled {
 		return chasmContextFactory
@@ -6464,18 +6484,6 @@ func testBackfillOnPausedSchedule(t *testing.T, newContext contextFactory) {
 		await.Messagef("backfill should fire actions on a paused schedule"))
 }
 
-type ScheduleSuite struct {
-	parallelsuite.Suite[*ScheduleSuite]
-}
-
-func TestScheduleV1SharedSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleSuite{}, false)
-}
-
-func TestScheduleCHASMSharedSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleSuite{}, true)
-}
-
 // TestJitteredWakeupSurvivesCompletion runs the same public-API assertions against
 // V1 and CHASM. A completion inside a jitter delay must preserve the pending
 // action deadline, and the action must actually fire at that slot.
@@ -6610,14 +6618,6 @@ func (s *ScheduleSuite) TestBackfill(chasmEnabled bool) {
 	s.Run("RangeSmallerThanInterval", func(s *ScheduleSuite) {
 		testBackfillRangeSmallerThanInterval(s.T(), newContext)
 	})
-}
-
-type ScheduleCHASMSuite struct {
-	parallelsuite.Suite[*ScheduleCHASMSuite]
-}
-
-func TestScheduleCHASMSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
 // Backfills of the same time share a workflow ID, so the second start gets "Too many starts".
