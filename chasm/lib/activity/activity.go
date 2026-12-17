@@ -821,7 +821,7 @@ func (a *Activity) HandleHandoff(
 		return nil, err
 	}
 
-	if input.Token.GetWorkflowId() != "" && !WorkflowHandoffEnabled(ctx) && !a.GetHandedOff() && a.GetHandoffOptions() == nil {
+	if !a.GetHandedOff() && a.GetHandoffOptions() == nil && !a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 		return nil, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
 	}
 

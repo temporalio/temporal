@@ -1454,10 +1454,12 @@ func TestHandleHandoff(t *testing.T) {
 	t.Parallel()
 
 	for _, testCase := range []struct {
-		name   string
-		status activitypb.ActivityExecutionStatus
+		name     string
+		status   activitypb.ActivityExecutionStatus
+		disabled bool
 	}{
 		{name: "without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED},
+		{name: "disabled without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, disabled: true},
 		{name: "pending pause", status: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED},
 		{name: "pending cancellation", status: activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED},
 		{name: "pending reset", status: activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED},
@@ -1472,6 +1474,7 @@ func TestHandleHandoff(t *testing.T) {
 				GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{
 					config: &Config{
 						BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false),
+						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!testCase.disabled),
 					},
 				}),
 			}}
@@ -1496,6 +1499,12 @@ func TestHandleHandoff(t *testing.T) {
 			// A valid task token records handoff without changing the status or activity attempt.
 			input.Request.NamespaceId = "namespace-id"
 			result, err := act.HandleHandoff(ctx, input)
+			if testCase.disabled {
+				require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
+				require.Nil(t, result)
+				require.False(t, act.GetHandedOff())
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, result.NewlyRecorded)
 			require.True(t, act.GetHandedOff())
