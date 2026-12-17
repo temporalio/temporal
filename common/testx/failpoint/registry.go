@@ -2,6 +2,7 @@ package failpoint
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -32,11 +33,48 @@ type registrySnapshot struct {
 type Registry struct {
 	registryExt
 
+	ctxSource bool
+
 	writeMu sync.Mutex
 	// state is nil when empty. Executions read it without a lock.
 	state atomic.Pointer[registrySnapshot]
 
 	handlers eventHandlers
+}
+
+// FromCtx is a marker value passed where a registry is expected, not a function.
+// Pass it to a FaultKey, ValueKey, or Switch execution to use the registries attached to its context.
+var FromCtx = &Registry{ctxSource: true}
+
+type registryContextKey struct{}
+
+// WithRegistry attaches r after any registries already attached to ctx.
+// It ignores a nil registry and panics if r is FromCtx.
+func WithRegistry(ctx context.Context, r *Registry) context.Context {
+	if r == nil {
+		return ctx
+	}
+	if r.ctxSource {
+		//nolint:forbidigo // attaching the marker instead of a registry is a programming error
+		panic("failpoint: cannot attach FromCtx to a context")
+	}
+	return context.WithValue(ctx, registryContextKey{}, slices.Concat(contextRegistries(ctx), []*Registry{r}))
+}
+
+// Registries returns a copy of the registries attached to ctx in attachment order, or nil if none.
+func Registries(ctx context.Context) []*Registry {
+	return slices.Clone(contextRegistries(ctx))
+}
+
+func contextRegistries(ctx context.Context) []*Registry {
+	if ctx == nil {
+		return nil
+	}
+	registries, ok := ctx.Value(registryContextKey{}).([]*Registry)
+	if !ok {
+		return nil
+	}
+	return registries
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -148,7 +186,12 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
+// Set panics if r is FromCtx.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	if r.ctxSource {
+		//nolint:forbidigo // configuring the marker instead of a registry is a programming error
+		panic("failpoint: cannot register a failpoint on FromCtx")
+	}
 	e := fp.asEntry()
 	if e == nil {
 		//nolint:forbidigo // registering a nil failpoint is a programming error
@@ -232,7 +275,11 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
 // Any other rule starts with fresh counters and fresh activation decisions.
 // Replacing or removing a rule state releases its in-flight delays.
+// SetRules returns an error if r is FromCtx.
 func (r *Registry) SetRules(set RuleSet) error {
+	if r.ctxSource {
+		return errors.New("failpoint: cannot set rules on FromCtx")
+	}
 	if err := set.validate(); err != nil {
 		return err
 	}

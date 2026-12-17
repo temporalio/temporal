@@ -58,7 +58,7 @@ func (s *registrySuite) TestSetGetDelete() {
 		registry.Set(fp.On(), matcher)
 		remove()
 		s.Same(fp, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("keeps a replacement registered and enabled", func(s *registrySuite) {
@@ -69,7 +69,7 @@ func (s *registrySuite) TestSetGetDelete() {
 
 		remove()
 		s.Same(replacement, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("registering the same failpoint twice keeps the first cleanup valid", func(s *registrySuite) {
@@ -77,7 +77,7 @@ func (s *registrySuite) TestSetGetDelete() {
 		fp := failpoint.New(testSwitch).On()
 		remove := registry.Set(fp, matcher)
 		registry.Set(fp, matcher)
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 
 		remove()
 		s.Nil(registry.Get(testSwitch, matcher))
@@ -150,7 +150,7 @@ func (s *registrySuite) TestLookupSpecificity() {
 			registry.Set(first, tc.matchers[0])
 			registry.Set(second, tc.matchers[1])
 
-			s.True(testSwitch.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+			s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
 			fires := [2]int64{first.TotalFires(), second.TotalFires()}
 			s.Equal(tc.wantFires, fires)
 		})
@@ -299,7 +299,7 @@ func (s *registrySuite) TestSwitchAndFaultWithSameName() {
 	s.Same(switchFP, registry.Get(switchKey, failpoint.AnyScope))
 	s.Same(faultFP, registry.Get(testFault, failpoint.AnyScope))
 	// Trip uses the switch. Fail uses the fault key.
-	s.True(switchKey.Trip(registry))
+	s.True(switchKey.Trip(s.Context(), registry))
 	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
 }
 
@@ -345,7 +345,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		})
 		wg.Go(func() {
 			for range iterations {
-				_ = testSwitch.Trip(registry, tenant.Is("acme"))
+				_ = testSwitch.Trip(s.Context(), registry, tenant.Is("acme"))
 			}
 		})
 	}

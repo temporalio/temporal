@@ -13,9 +13,9 @@
 //
 // The registry expression must be known to be non-nil at the call, by one of:
 //
-//	if r != nil && K.Trip(r) {}          // left operand of &&; also r == nil || K.Trip(r)
-//	if r := x.reg; r != nil && K.Trip(r) // bound in the if statement
-//	if r != nil { K.Trip(r) }            // enclosing if body; "if r == nil {} else { ... }" too
+//	if r != nil && K.Trip(ctx, r) {}          // left operand of &&; also r == nil || K.Trip(ctx, r)
+//	if r := x.reg; r != nil && K.Trip(ctx, r) // bound in the if statement
+//	if r != nil { K.Trip(ctx, r) }            // enclosing if body; "if r == nil {} else { ... }" too
 //	if r == nil || other { return }      // earlier early exit in an enclosing block
 //
 // Wrap and Do run only their call for a nil registry, so they need no guard when every argument is

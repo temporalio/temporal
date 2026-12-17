@@ -62,16 +62,35 @@ func (k Switch) newHandle() *SwitchFailpoint {
 // matches the key and the scope decides; see Registry.SetRules.
 //
 // A nil Registry has no failpoints and no rules.
-func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
+func (k Switch) Trip(ctx context.Context, registry *Registry, scope ...ScopeValue) bool {
 	if registry == nil {
 		return false
 	}
-	key := k.registryKey()
-	ctx := context.Background()
-	if on, applies, _, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
-		return on
+	if registry.ctxSource {
+		scope := scopeWithContext(ctx, scope)
+		for _, r := range contextRegistries(ctx) {
+			if !r.Configured() {
+				continue
+			}
+			// The first registry with a failpoint or a rule for the switch decides, even when it is off.
+			if on, decided := k.tripWithScope(ctx, r, scope); decided {
+				return on
+			}
+		}
+		return false
 	}
-	return registry.fireRule(ctx, key, scope).fired
+	on, _ := k.tripWithScope(ctx, registry, scopeWithContext(ctx, scope))
+	return on
+}
+
+// tripWithScope reports whether the switch is on, and whether a failpoint or a rule of registry decided it.
+func (k Switch) tripWithScope(ctx context.Context, registry *Registry, scope Scope) (on, decided bool) {
+	key := k.registryKey()
+	if on, applies, _, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
+		return on, true
+	}
+	fired := registry.fireRule(ctx, key, scope).fired
+	return fired, fired
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.
@@ -114,13 +133,26 @@ func (k FaultKey) HasCandidates(registry *Registry) bool {
 // A wait interrupted by ctx returns ctx.Err().
 // A nil Registry has no failpoints or rules.
 func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeValue) error {
-	return k.FailWith(ctx, registry, nil, scope...)
+	if registry == nil {
+		return nil
+	}
+	if registry.ctxSource {
+		err, _ := k.executeFromContext(ctx, nil, scope)
+		return err
+	}
+	return k.failWithScope(ctx, registry, nil, scopeWithContext(ctx, scope))
 }
 
 // FailWith is Fail with an argument for callbacks configured by CallWith.
 func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) error {
-	err, _ := k.ExecuteWith(ctx, registry, arg, scope...)
-	return err
+	if registry == nil {
+		return nil
+	}
+	if registry.ctxSource {
+		err, _ := k.executeFromContext(ctx, arg, scope)
+		return err
+	}
+	return k.failWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
 }
 
 // Execute is Fail that also reports whether a failpoint or rule injected the outcome of the call: an error,
@@ -130,7 +162,13 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 //
 //nolint:revive // the injected outcome comes first, like the value of ValueKey.Execute
 func (k FaultKey) Execute(ctx context.Context, registry *Registry, scope ...ScopeValue) (err error, injected bool) {
-	return k.ExecuteWith(ctx, registry, nil, scope...)
+	if registry == nil {
+		return nil, false
+	}
+	if registry.ctxSource {
+		return k.executeFromContext(ctx, nil, scope)
+	}
+	return k.executeWithScope(ctx, registry, nil, scopeWithContext(ctx, scope))
 }
 
 // ExecuteWith is Execute with an argument for callbacks configured by CallWith.
@@ -140,7 +178,24 @@ func (k FaultKey) ExecuteWith(ctx context.Context, registry *Registry, arg any, 
 	if registry == nil {
 		return nil, false
 	}
+	if registry.ctxSource {
+		return k.executeFromContext(ctx, arg, scope)
+	}
 	return k.executeWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+}
+
+//nolint:revive // see Execute
+func (k FaultKey) executeFromContext(ctx context.Context, arg any, scope Scope) (error, bool) {
+	scope = scopeWithContext(ctx, scope)
+	for _, r := range contextRegistries(ctx) {
+		if !r.Configured() {
+			continue
+		}
+		if err, injected := k.executeWithScope(ctx, r, arg, scope); err != nil || injected {
+			return err, injected
+		}
+	}
+	return nil, false
 }
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
@@ -236,10 +291,27 @@ func (k ValueKey[T]) Execute(ctx context.Context, registry *Registry, scope ...S
 	if registry == nil {
 		return value, false
 	}
-	value, applies, action, err := executeRegistered[T](ctx, registry, k.registryKey(), nil, scopeWithContext(ctx, scope))
+	if registry.ctxSource {
+		scope := scopeWithContext(ctx, scope)
+		for _, r := range contextRegistries(ctx) {
+			if !r.Configured() {
+				continue
+			}
+			if value, injected, err := k.executeWithScope(ctx, r, scope); err != nil || injected {
+				return value, injected
+			}
+		}
+		return value, false
+	}
+	value, injected, _ = k.executeWithScope(ctx, registry, scopeWithContext(ctx, scope))
+	return value, injected
+}
+
+func (k ValueKey[T]) executeWithScope(ctx context.Context, registry *Registry, scope Scope) (T, bool, error) {
+	value, applies, action, err := executeRegistered[T](ctx, registry, k.registryKey(), nil, scope)
 	if !applies || err != nil || (action != ActionReturn && action != ActionCall) {
 		var zero T
-		return zero, false
+		return zero, false, err
 	}
-	return value, true
+	return value, true, nil
 }
