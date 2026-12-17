@@ -47,6 +47,30 @@ func Invoke(
 	persistenceVisibilityMgr manager.VisibilityManager,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 ) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
+	resp, err := invokeOnce(ctx, req, shardContext, config, eventNotifier, persistenceVisibilityMgr, workflowConsistencyChecker)
+	if held, ok := errors.AsType[*syncreplication.HeldError](err); ok {
+		// Sync replication: run the barrier with the workflow lock released (the passive pulls from
+		// this cluster), then retry once. While unconfirmed, Matching keeps the task (BUSY_WORKFLOW).
+		if awaitErr := syncreplication.AwaitHeldWorkflowTask(ctx, shardContext, workflowConsistencyChecker, held); awaitErr != nil {
+			return nil, awaitErr
+		}
+		resp, err = invokeOnce(ctx, req, shardContext, config, eventNotifier, persistenceVisibilityMgr, workflowConsistencyChecker)
+		if _, stillHeld := errors.AsType[*syncreplication.HeldError](err); stillHeld {
+			return nil, syncreplication.ErrWorkflowTaskHeld
+		}
+	}
+	return resp, err
+}
+
+func invokeOnce(
+	ctx context.Context,
+	req *historyservice.RecordWorkflowTaskStartedRequest,
+	shardContext historyi.ShardContext,
+	config *configs.Config,
+	eventNotifier events.Notifier,
+	persistenceVisibilityMgr manager.VisibilityManager,
+	workflowConsistencyChecker api.WorkflowConsistencyChecker,
+) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
 	var namespaceEntry *namespace.Namespace
 	scheduledEventID := req.GetScheduledEventId()
 	requestID := req.GetRequestId()
@@ -56,9 +80,6 @@ func Invoke(
 	var sessionWorkerHasNoCache bool
 
 	syncKey := definition.NewWorkflowKey(req.NamespaceId, req.WorkflowExecution.WorkflowId, req.WorkflowExecution.RunId)
-	if err := syncreplication.PreGateWorkflowTask(ctx, shardContext, workflowConsistencyChecker, syncKey); err != nil {
-		return nil, err
-	}
 
 	err := api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -80,12 +101,6 @@ func Invoke(
 				//  - WFT is already completed as a result of another call (safe to drop this WFT),
 				//  - Speculative WFT is lost (ScheduleToStart timeout for speculative WFT will recreate it).
 				return nil, serviceerror.NewNotFound("Workflow task not found.")
-			}
-			// Sync replication: the workflow task stays held until its barriers are confirmed.
-			if workflowTask.StartedEventID == common.EmptyEventID {
-				if err := syncreplication.OnWorkflowTaskStarted(shardContext, mutableState, syncKey); err != nil {
-					return nil, err
-				}
 			}
 			if req.GetStamp() != mutableState.GetExecutionInfo().GetWorkflowTaskStamp() {
 				// This happens when the workflow task was rescheduled.
@@ -235,6 +250,12 @@ func Invoke(
 			var sessionInfo *sessionpb.SessionInfo
 			if workerQueue := taskqueue.SessionWorkerStickyQueue(req.PollRequest.GetSessionOptions(), req.PollRequest.GetWorkerInstanceKey()); workerQueue != "" {
 				sessionInfo = &sessionpb.SessionInfo{ExclusiveWorker: workerIsSingleSession != nil, WorkerQueue: workerQueue}
+			}
+			// Sync replication: the workflow task stays held until its barriers are confirmed.
+			if workflowTask.StartedEventID == common.EmptyEventID {
+				if err := syncreplication.OnWorkflowTaskStarted(shardContext, mutableState, syncKey); err != nil {
+					return nil, err
+				}
 			}
 			_, workflowTask, err = mutableState.AddWorkflowTaskStartedEvent(
 				scheduledEventID,

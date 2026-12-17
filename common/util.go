@@ -302,6 +302,9 @@ func IsPersistenceTransientError(err error) bool {
 
 // IsServiceTransientError checks if the error is a retryable error.
 func IsServiceTransientError(err error) bool {
+	if IsSyncReplicationUnconfirmedError(err) {
+		return false
+	}
 	switch err.(type) {
 	case *serviceerror.NotFound,
 		*serviceerror.NamespaceNotFound,
@@ -357,6 +360,11 @@ func IsServiceClientTransientError(err error) bool {
 
 func IsServiceHandlerRetryableError(err error) bool {
 	if IsNamespaceHandoverError(err) {
+		return false
+	}
+	if IsSyncReplicationUnconfirmedError(err) {
+		// The caller (SDK) retries with the same request id; retrying inside the server would
+		// re-run the barrier once per internal attempt and multiply the caller's latency.
 		return false
 	}
 
@@ -853,4 +861,15 @@ func IsRetryableRPCError(err error) bool {
 	default:
 		return false
 	}
+}
+
+// SyncReplicationUnconfirmedPrefix prefixes the Unavailable message of a sync replication request
+// whose barrier was not confirmed in time (outcome unknown). Such errors are retried by the caller,
+// never inside the server.
+const SyncReplicationUnconfirmedPrefix = "ReplicationUnconfirmed:"
+
+// IsSyncReplicationUnconfirmedError reports whether err is a sync replication "unconfirmed" error.
+func IsSyncReplicationUnconfirmedError(err error) bool {
+	var u *serviceerror.Unavailable
+	return errors.As(err, &u) && strings.HasPrefix(u.Message, SyncReplicationUnconfirmedPrefix)
 }

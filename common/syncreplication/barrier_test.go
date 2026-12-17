@@ -1,0 +1,126 @@
+package syncreplication
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+type fakeMS struct {
+	info    *persistencespb.WorkflowExecutionInfo
+	version int64
+}
+
+func (f *fakeMS) GetExecutionInfo() *persistencespb.WorkflowExecutionInfo { return f.info }
+func (f *fakeMS) GetCurrentVersion() int64                                 { return f.version }
+func (f *fakeMS) NextTransitionCount() int64 {
+	h := f.info.GetTransitionHistory()
+	if len(h) == 0 {
+		return 1
+	}
+	return h[len(h)-1].GetTransitionCount() + 1
+}
+
+func vt(v, c int64) *persistencespb.VersionedTransition {
+	return &persistencespb.VersionedTransition{NamespaceFailoverVersion: v, TransitionCount: c}
+}
+
+func TestAddBarrierUsesNextTransition(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{}, version: 1}
+	b := AddBarrier(ms, KeyStart, Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, Timeout: 2 * time.Second, OriginCluster: "A"}, now)
+	require.Equal(t, vt(1, 1), b.GetVersionedTransition(), "a brand-new run commits as transition 1")
+	require.True(t, now.Add(2*time.Second).Equal(b.GetDeadline().AsTime()))
+	require.Equal(t, "A", b.GetOriginCluster())
+
+	ms.info.TransitionHistory = []*persistencespb.VersionedTransition{vt(1, 7)}
+	ms.version = 2 // after failover
+	b = AddBarrier(ms, ActDispatchKey(5), Spec{Timeout: time.Second}, now)
+	require.Equal(t, vt(2, 8), b.GetVersionedTransition(), "next transition: current version, count+1")
+}
+
+func TestOnActivityClosed(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{TransitionHistory: []*persistencespb.VersionedTransition{vt(1, 3)}}, version: 1}
+
+	OnActivityClosed(ms, 9, time.Second, now)
+	require.Empty(t, ms.info.GetReplicationBarriers(), "non-replicated activity: no-op")
+
+	AddBarrier(ms, ActDispatchKey(9), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC, OriginCluster: "A"}, now)
+	ms.info.TransitionHistory = []*persistencespb.VersionedTransition{vt(1, 4)}
+	OnActivityClosed(ms, 9, time.Second, now)
+	require.NotContains(t, ms.info.GetReplicationBarriers(), ActDispatchKey(9))
+	c := ms.info.GetReplicationBarriers()[ActCompleteKey(9)]
+	require.NotNil(t, c, "completion barrier holds the reacting workflow task")
+	require.Equal(t, vt(1, 5), c.GetVersionedTransition())
+	require.Equal(t, enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC, c.GetOnUnavailable(), "mode carries over")
+	require.Equal(t, "A", c.GetOriginCluster())
+
+	got := WorkflowTaskBarriers(ms.info)
+	require.Len(t, got, 1)
+	require.Equal(t, ActCompleteKey(9), got[0].Key)
+	require.Empty(t, ActivityTaskBarriers(ms.info, 9))
+}
+
+func TestLocalReleaseRules(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	history := []*persistencespb.VersionedTransition{vt(1, 5), vt(2, 9)}
+	base := func(mut func(b *persistencespb.ReplicationBarrier)) *persistencespb.ReplicationBarrier {
+		b := &persistencespb.ReplicationBarrier{
+			VersionedTransition: vt(1, 3),
+			Deadline:            timestamppb.New(now.Add(time.Second)),
+			OnUnavailable:       enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+			OriginCluster:       "A",
+		}
+		if mut != nil {
+			mut(b)
+		}
+		return b
+	}
+
+	require.Equal(t, NotReleased, LocalRelease(base(nil), false, "A", history, now), "origin, unconfirmed, FAIL: held")
+	require.Equal(t, ReleasedConfirmed, LocalRelease(base(nil), true, "A", history, now))
+	require.Equal(t, ReleasedConfirmed, LocalRelease(base(func(b *persistencespb.ReplicationBarrier) { b.Confirmed = true }), false, "A", history, now), "durable confirmation")
+	require.Equal(t, ReleasedAsync, LocalRelease(base(func(b *persistencespb.ReplicationBarrier) { b.AsyncReleased = true }), false, "A", history, now))
+
+	// FAIL never releases by time.
+	require.Equal(t, NotReleased, LocalRelease(base(nil), false, "A", history, now.Add(time.Hour)))
+	// ASYNC releases at its deadline (monotonic: time only moves forward).
+	async := base(func(b *persistencespb.ReplicationBarrier) { b.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC })
+	require.Equal(t, NotReleased, LocalRelease(async, false, "A", history, now))
+	require.Equal(t, ReleasedDeadline, LocalRelease(async, false, "A", history, now.Add(time.Second)))
+
+	// G13: receiving side — written by another cluster and present locally.
+	require.Equal(t, ReleasedReceiverSide, LocalRelease(base(nil), false, "B", history, now))
+	notHere := base(func(b *persistencespb.ReplicationBarrier) { b.VersionedTransition = vt(1, 6) }) // not on this lineage
+	require.Equal(t, NotReleased, LocalRelease(notHere, false, "B", history, now), "missing locally: still held")
+	diverged := base(func(b *persistencespb.ReplicationBarrier) { b.VersionedTransition = vt(3, 4) })
+	require.Equal(t, NotReleased, LocalRelease(diverged, false, "B", history, now))
+}
+
+func TestHasTransition(t *testing.T) {
+	t.Parallel()
+	history := []*persistencespb.VersionedTransition{vt(1, 5), vt(2, 9)}
+	require.True(t, HasTransition(history, vt(1, 1)))
+	require.True(t, HasTransition(history, vt(1, 5)))
+	require.True(t, HasTransition(history, vt(2, 9)))
+	require.False(t, HasTransition(history, vt(2, 10)), "behind")
+	require.False(t, HasTransition(history, vt(1, 6)), "count beyond the version's range: other lineage")
+	require.False(t, HasTransition(history, vt(3, 1)), "newer version")
+	require.False(t, HasTransition(nil, vt(1, 1)))
+}
+
+func TestKeyKind(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "start", KeyKind(KeyStart))
+	require.Equal(t, "act-dispatch", KeyKind(ActDispatchKey(5)))
+	require.Equal(t, "act-complete", KeyKind(ActCompleteKey(5)))
+	require.Equal(t, "other", KeyKind("x"))
+}

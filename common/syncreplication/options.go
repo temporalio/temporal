@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/server/common"
+
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -31,7 +33,7 @@ const (
 	UnavailablePrefix = "ReplicationUnavailable:"
 	// UnconfirmedPrefix prefixes the Unavailable message of a post-commit unconfirmed result:
 	// the outcome is unknown; retry with the same request id to resolve it.
-	UnconfirmedPrefix = "ReplicationUnconfirmed:"
+	UnconfirmedPrefix = common.SyncReplicationUnconfirmedPrefix
 
 	// ActivityUnavailableFailureType is the ApplicationFailure type of a replicated activity that was
 	// never dispatched because the passive could not confirm its scheduling (OnUnavailable=FAIL).

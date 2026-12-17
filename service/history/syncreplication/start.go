@@ -146,12 +146,14 @@ func FinishStart(
 		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
 	}
 	backoff := 25 * time.Millisecond
-	for {
+	for attempt := 0; ; attempt++ {
 		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if remaining <= 0 && attempt > 0 {
 			break
 		}
-		rpcTimeout := min(remaining, shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
+		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
+		// request's own deadline.
+		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Namespace:      nsEntry,
 			Key:            key,

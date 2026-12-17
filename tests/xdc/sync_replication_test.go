@@ -1,0 +1,587 @@
+package xdc
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
+	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
+	commonsr "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history/syncreplication"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// SyncReplicationTestSuite proves the sync replication ("sync + hold") protocol end to end on two
+// in-process clusters: cluster 0 starts active, cluster 1 is the passive.
+type SyncReplicationTestSuite struct {
+	xdcBaseSuite
+}
+
+func TestSyncReplicationTestSuite(t *testing.T) {
+	t.Parallel()
+	s := &SyncReplicationTestSuite{}
+	s.enableTransitionHistory = true
+	s.dynamicConfigOverrides = map[dynamicconfig.Key]any{
+		dynamicconfig.EnableSyncReplication.Key():           true,
+		dynamicconfig.SyncReplicationEnsureRPCTimeout.Key(): 2 * time.Second,
+	}
+	suite.Run(t, s)
+}
+
+func (s *SyncReplicationTestSuite) SetupSuite()    { s.setupSuite() }
+func (s *SyncReplicationTestSuite) SetupTest()     { s.setupTest() }
+func (s *SyncReplicationTestSuite) TearDownSuite() { s.tearDownSuite() }
+
+// ---------------------------------------------------------------- helpers
+
+type syncStartResult struct {
+	runID  string
+	status string
+	err    error
+}
+
+func syncHeader(onUnavailable string, timeoutMs int64) *commonpb.Header {
+	return &commonpb.Header{Fields: map[string]*commonpb.Payload{
+		commonsr.HeaderKey: commonsr.NewHeaderPayload(commonsr.Options{Mode: "sync", OnUnavailable: onUnavailable, TimeoutMs: timeoutMs}),
+	}}
+}
+
+func (s *SyncReplicationTestSuite) syncStart(ctx context.Context, clusterIdx int, ns, workflowID, requestID string, tq *taskqueuepb.TaskQueue, onUnavailable string, timeoutMs int64) syncStartResult {
+	var md metadata.MD
+	resp, err := s.clusters[clusterIdx].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:           ns,
+		WorkflowId:          workflowID,
+		WorkflowType:        &commonpb.WorkflowType{Name: "sync-replication-xdc"},
+		TaskQueue:           tq,
+		RequestId:           requestID,
+		WorkflowRunTimeout:  durationpb.New(5 * time.Minute),
+		WorkflowTaskTimeout: durationpb.New(time.Minute),
+		Identity:            "sync-replication-test",
+		Header:              syncHeader(onUnavailable, timeoutMs),
+	}, grpc.Header(&md))
+	r := syncStartResult{err: err}
+	if err == nil {
+		r.runID = resp.GetRunId()
+		if v := md.Get(commonsr.ResponseStatusHeader); len(v) > 0 {
+			r.status = v[0]
+		}
+	}
+	return r
+}
+
+// passiveDown makes the passive's EnsureReplicated fail (applyFirst: apply the pull, then report
+// an error — "the passive has it but the reply was lost").
+func (s *SyncReplicationTestSuite) passiveDown(passiveIdx int, nsID string, applyFirst bool) func() {
+	return s.clusters[passiveIdx].InjectHook(s.T(), testhooks.NewHook(testhooks.HistorySyncReplicationEnsureInterceptor,
+		func(ctx context.Context, req *historyservice.EnsureReplicatedRequest, next func(context.Context, *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error)) (*historyservice.EnsureReplicatedResponse, error) {
+			if applyFirst {
+				_, _ = next(ctx, req)
+			}
+			return nil, serviceerror.NewUnavailable("test: passive down")
+		}), namespace.ID(nsID))
+}
+
+func (s *SyncReplicationTestSuite) runOnCluster(ctx context.Context, clusterIdx int, nsID, workflowID, runID string) (exists bool, state enumsspb.WorkflowExecutionState, status enumspb.WorkflowExecutionStatus) {
+	resp, err := s.clusters[clusterIdx].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace:   s.nsName(ctx, nsID),
+		Execution:   &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID},
+		ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	if err != nil {
+		var nf *serviceerror.NotFound
+		s.Require().True(errors.As(err, &nf), "describe mutable state: %v", err)
+		return false, 0, 0
+	}
+	ms := resp.GetDatabaseMutableState()
+	return true, ms.GetExecutionState().GetState(), ms.GetExecutionState().GetStatus()
+}
+
+func (s *SyncReplicationTestSuite) nsName(ctx context.Context, nsID string) string {
+	resp, err := s.clusters[0].FrontendClient().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Id: nsID})
+	s.Require().NoError(err)
+	return resp.GetNamespaceInfo().GetName()
+}
+
+func (s *SyncReplicationTestSuite) currentRun(ctx context.Context, clusterIdx int, ns, workflowID string) string {
+	resp, err := s.clusters[clusterIdx].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID}, ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	if err != nil {
+		return ""
+	}
+	return resp.GetDatabaseMutableState().GetExecutionState().GetRunId()
+}
+
+// pollWFT polls a workflow task for up to wait; nil when nothing was dispatched.
+func (s *SyncReplicationTestSuite) pollWFT(ctx context.Context, clusterIdx int, ns string, tq *taskqueuepb.TaskQueue, wait time.Duration) *workflowservice.PollWorkflowTaskQueueResponse {
+	pctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	resp, err := s.clusters[clusterIdx].FrontendClient().PollWorkflowTaskQueue(pctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: ns, TaskQueue: tq, Identity: "sync-replication-test",
+	})
+	if err != nil || len(resp.GetTaskToken()) == 0 {
+		return nil
+	}
+	return resp
+}
+
+func (s *SyncReplicationTestSuite) pollAT(ctx context.Context, clusterIdx int, ns string, tq *taskqueuepb.TaskQueue, wait time.Duration) *workflowservice.PollActivityTaskQueueResponse {
+	pctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	resp, err := s.clusters[clusterIdx].FrontendClient().PollActivityTaskQueue(pctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: ns, TaskQueue: tq, Identity: "sync-replication-test",
+	})
+	if err != nil || len(resp.GetTaskToken()) == 0 {
+		return nil
+	}
+	return resp
+}
+
+// pollWFTEventually polls repeatedly (held tasks are retried with backoff) until a task arrives.
+func (s *SyncReplicationTestSuite) pollWFTEventually(ctx context.Context, clusterIdx int, ns string, tq *taskqueuepb.TaskQueue, within time.Duration) *workflowservice.PollWorkflowTaskQueueResponse {
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if t := s.pollWFT(ctx, clusterIdx, ns, tq, 5*time.Second); t != nil {
+			return t
+		}
+	}
+	s.FailNow("workflow task was never dispatched")
+	return nil
+}
+
+func (s *SyncReplicationTestSuite) pollATEventually(ctx context.Context, clusterIdx int, ns string, tq *taskqueuepb.TaskQueue, within time.Duration) *workflowservice.PollActivityTaskQueueResponse {
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if t := s.pollAT(ctx, clusterIdx, ns, tq, 5*time.Second); t != nil {
+			return t
+		}
+	}
+	s.FailNow("activity task was never dispatched")
+	return nil
+}
+
+func syncActivityCommand(activityID string, tq *taskqueuepb.TaskQueue, onUnavailable string, timeoutMs int64) *commandpb.Command {
+	cmd := scheduleActivityCommand(activityID, tq, 5*time.Minute)
+	cmd.GetScheduleActivityTaskCommandAttributes().Header = syncHeader(onUnavailable, timeoutMs)
+	return cmd
+}
+
+func (s *SyncReplicationTestSuite) newTQ() *taskqueuepb.TaskQueue {
+	return &taskqueuepb.TaskQueue{Name: "sync-repl-" + uuid.NewString(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+}
+
+// ---------------------------------------------------------------- tests
+
+// A sync start is CONFIRMED only once the passive has the run: with the async stream blocked, the
+// run can only have reached the passive through the barrier pull.
+func (s *SyncReplicationTestSuite) TestSyncStartConfirmed() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-start-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	exists, state, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, r.runID)
+	s.True(exists, "a CONFIRMED start must already exist on the passive")
+	s.NotEqual(enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE, state)
+	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "confirmed start must dispatch its first workflow task")
+}
+
+// Passive degraded + FAIL: rejected before commit — nothing exists anywhere.
+func (s *SyncReplicationTestSuite) TestDegradedFailRejectsBeforeCommit() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationPassiveHealthy, false)()
+	wfID := "sync-reject-" + uuid.NewString()
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), s.newTQ(), "fail", 2000)
+	s.Require().Error(r.err)
+	s.True(commonsr.IsUnavailableError(r.err), "want ReplicationUnavailable, got %v", r.err)
+	s.Equal("", s.currentRun(ctx, 0, ns.Name, wfID), "rejected start must not commit")
+}
+
+// Passive degraded + ASYNC: started with async replication and told so.
+func (s *SyncReplicationTestSuite) TestDegradedAsyncFallsBack() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationPassiveHealthy, false)()
+	tq := s.newTQ()
+
+	r := s.syncStart(ctx, 0, ns.Name, "sync-async-"+uuid.NewString(), uuid.NewString(), tq, "async", 2000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusAsyncFallback, r.status)
+	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "async fallback start is not held")
+}
+
+// Degraded passive + FAIL, but the request id already has a run: dedupe wins over rejection (G14).
+func (s *SyncReplicationTestSuite) TestDedupeBeforeDegradedRejection() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "sync-dedupe-degraded-"+uuid.NewString(), uuid.NewString()
+	first := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(first.err)
+	s.Equal(commonsr.StatusConfirmed, first.status)
+
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationPassiveHealthy, false)()
+	retry := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(retry.err, "a retry of an existing run must never be rejected")
+	s.Equal(first.runID, retry.runID)
+	s.Equal(commonsr.StatusConfirmed, retry.status)
+}
+
+// The barrier times out (passive down): ReplicationUnconfirmed, the first workflow task stays held;
+// a retry with the same request id dedupes and, once the passive is back, confirms the SAME run.
+func (s *SyncReplicationTestSuite) TestUnconfirmedHoldsThenRetryDedupes() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "sync-unconfirmed-"+uuid.NewString(), uuid.NewString()
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	_ = blocked
+	up := s.passiveDown(1, ns.ID, false)
+
+	startedAt := time.Now()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 500)
+	elapsed := time.Since(startedAt)
+	s.Require().Error(r.err)
+	s.True(commonsr.IsUnconfirmedError(r.err), "want ReplicationUnconfirmed, got %v", r.err)
+	// F1: the server must not retry an unconfirmed start internally (each retry re-runs the barrier).
+	s.Less(elapsed, 500*time.Millisecond+2500*time.Millisecond, "FAIL start against a down passive must return within timeout+epsilon, took %v", elapsed)
+	committed := s.currentRun(ctx, 0, ns.Name, wfID)
+	s.Require().NotEmpty(committed, "unconfirmed start is committed on the active")
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "first workflow task must stay held while unconfirmed")
+
+	// Retry while still down re-runs the barrier (never blind success).
+	again := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 500)
+	s.True(commonsr.IsUnconfirmedError(again.err), "dedupe path must re-run the barrier, got %v", again.err)
+
+	up()
+	retry := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(retry.err)
+	s.Equal(committed, retry.runID, "retry must dedupe to the committed run")
+	s.Equal(commonsr.StatusConfirmed, retry.status)
+	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute), "held workflow task is released after confirmation")
+}
+
+// The dedupe path re-runs the barrier: after a restart (cache lost) and with the passive down, a
+// retry must not report CONFIRMED from memory... unless durably confirmed.
+func (s *SyncReplicationTestSuite) TestDedupeReRunsBarrier() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "sync-rebarrier-"+uuid.NewString(), uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 300)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err))
+	syncreplication.ResetConfirmedCacheForTest()
+	again := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 300)
+	s.True(commonsr.IsUnconfirmedError(again.err), "dedupe must re-run the barrier: %v", again.err)
+	up()
+	ok := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(ok.err)
+	s.Equal(commonsr.StatusConfirmed, ok.status)
+}
+
+// ASYNC with the passive down: after the deadline the caller is told ASYNC_FALLBACK and the run
+// proceeds (durable, monotonic release).
+func (s *SyncReplicationTestSuite) TestAsyncFallbackAfterDeadline() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-async-deadline-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	defer s.passiveDown(1, ns.ID, false)()
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "async", 500)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusAsyncFallback, r.status)
+	syncreplication.ResetConfirmedCacheForTest() // release must not depend on memory
+	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute), "ASYNC fallback releases the run")
+}
+
+// A replicated activity is not dispatched before the passive confirms its scheduling, and the
+// workflow task that reacts to its result is held until the passive has the result.
+func (s *SyncReplicationTestSuite) TestActivityDispatchAndCompletionHeld() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-activity-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: first, Commands: []*commandpb.Command{
+		syncActivityCommand("act-1", tq, "fail", 60_000),
+	}})
+	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 8*time.Second), "replicated activity must not be dispatched before confirmation")
+	up()
+	at := s.pollATEventually(ctx, 0, ns.Name, tq, time.Minute)
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, r.runID)
+	s.True(exists)
+
+	up = s.passiveDown(1, ns.ID, false)
+	s.completeActivityTask(ctx, at)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "workflow task reacting to a replicated result must be held")
+	up()
+	s.NotNil(s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute), "reacting workflow task released after confirmation")
+}
+
+// FAIL-mode replicated activity past its deadline: failed with a non-retryable ApplicationFailure
+// of type ReplicationUnavailable recorded in history, never dispatched.
+func (s *SyncReplicationTestSuite) TestActivityFailModeDeadline() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-activity-fail-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	s.blockReplicationForWorkflow(1, wfID)
+	defer s.passiveDown(1, ns.ID, false)()
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: first, Commands: []*commandpb.Command{
+		syncActivityCommand("act-fail", tq, "fail", 500),
+	}})
+	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 3*time.Second))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		history := s.getWorkflowHistory(ctx, t, 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID})
+		var failed bool
+		for _, e := range history {
+			if attrs := e.GetActivityTaskFailedEventAttributes(); attrs != nil {
+				info := attrs.GetFailure().GetApplicationFailureInfo()
+				require.Equal(t, commonsr.ActivityUnavailableFailureType, info.GetType())
+				require.True(t, info.GetNonRetryable())
+				failed = true
+			}
+			require.NotEqual(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, e.GetEventType(), "activity must never be dispatched")
+		}
+		require.True(t, failed, "activity must be failed with ReplicationUnavailable")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+}
+
+// S1: forced failover while the start never reached the passive. The client was told
+// "unconfirmed"; its retry (same request id) on the new active creates a fresh run; the old run
+// never ran and loses (terminated on the old active, zombie on the new one).
+func (s *SyncReplicationTestSuite) TestForcedFailoverStartNotOnPassive() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "sync-s1-"+uuid.NewString(), uuid.NewString()
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	x := s.currentRun(ctx, 0, ns.Name, wfID)
+	s.Require().NotEmpty(x)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second), "X must be held")
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, x)
+	s.Require().False(exists, "S1: the passive never got X")
+
+	// Keep the passive "down" until the failover is done: otherwise X's held workflow task (the
+	// retrier) would get X confirmed and this is no longer S1.
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	retry := s.syncStart(ctx, 1, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(retry.err)
+	s.Equal(commonsr.StatusConfirmed, retry.status)
+	s.NotEqual(x, retry.runID, "S1: the new active creates a fresh run")
+	s.NotNil(s.pollWFTEventually(ctx, 1, ns.Name, tq, time.Minute))
+
+	// Let X's replication through: it must lose everywhere.
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, retry.runID, s.currentRun(ctx, 0, ns.Name, wfID), "old active converges on Y")
+		require.Equal(t, retry.runID, s.currentRun(ctx, 1, ns.Name, wfID))
+		_, _, status := s.runOnCluster(ctx, 0, ns.ID, wfID, x)
+		require.NotEqual(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, status, "X is closed on the old active")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: x}) {
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, e.GetEventType(), "X never ran")
+	}
+}
+
+// S2: forced failover after the passive applied the start but the confirmation was lost. The retry
+// on the new active dedupes to the SAME run and is CONFIRMED by the receiving-side release (G13),
+// and the run's held workflow task is released on the new active.
+func (s *SyncReplicationTestSuite) TestForcedFailoverStartOnPassive() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, reqID := "sync-s2-"+uuid.NewString(), uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, true) // apply, then "lose" the reply
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	x := s.currentRun(ctx, 0, ns.Name, wfID)
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, x)
+	s.Require().True(exists, "S2: the passive has X")
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second), "X held on the old active")
+
+	up()
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	retry := s.syncStart(ctx, 1, ns.Name, wfID, reqID, tq, "fail", 5000)
+	s.Require().NoError(retry.err)
+	s.Equal(x, retry.runID, "S2: dedupe to X")
+	s.Equal(commonsr.StatusConfirmed, retry.status)
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, time.Minute)
+	s.Equal(x, task.GetWorkflowExecution().GetRunId(), "X runs on the new active")
+}
+
+// G1: a NotFound from the source during the barrier pull is an error and never deletes the
+// passive's copy.
+func (s *SyncReplicationTestSuite) TestNotFoundNeverDeletes() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-notfound-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	_, err := s.clusters[0].AdminClient().DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
+		Namespace: ns.Name, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}, ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	s.Require().NoError(err)
+
+	resp, err := s.clusters[1].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
+		NamespaceId:         ns.ID,
+		Execution:           &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+		ArchetypeId:         chasm.WorkflowArchetypeID,
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1000},
+		RequesterCluster:    s.clusters[0].ClusterName(),
+	})
+	s.Require().NoError(err)
+	s.Equal(enumsspb.ENSURE_REPLICATED_RESULT_ERROR, resp.GetResult())
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, r.runID)
+	s.True(exists, "G1: the passive must keep its copy on a NotFound pull")
+}
+
+// G5: a cluster that is active for the namespace never pulls; it answers from local state.
+func (s *SyncReplicationTestSuite) TestActiveReceiverNeverPulls() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	resp, err := s.clusters[0].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
+		NamespaceId:         ns.ID,
+		Execution:           &commonpb.WorkflowExecution{WorkflowId: "missing-" + uuid.NewString(), RunId: uuid.NewString()},
+		ArchetypeId:         chasm.WorkflowArchetypeID,
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1},
+		RequesterCluster:    s.clusters[1].ClusterName(),
+	})
+	s.Require().NoError(err)
+	s.Equal(enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, resp.GetResult())
+}
+
+// G15 / TLA F-3/F-4: two starters race on one workflow id across a forced failover. c1's start X
+// is unconfirmed on the old active; after failover c2 starts Y on the new active (CONFIRMED). c1's
+// retry must not be confirmed for X, X must never run, and both clusters converge on Y.
+func (s *SyncReplicationTestSuite) TestTwoStartersRaceAcrossFailover() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, req1, req2 := "sync-race-"+uuid.NewString(), uuid.NewString(), uuid.NewString()
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	c1 := s.syncStart(ctx, 0, ns.Name, wfID, req1, tq, "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(c1.err), "%v", c1.err)
+	x := s.currentRun(ctx, 0, ns.Name, wfID)
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	c2 := s.syncStart(ctx, 1, ns.Name, wfID, req2, tq, "fail", 5000)
+	s.Require().NoError(c2.err)
+	s.Equal(commonsr.StatusConfirmed, c2.status)
+	y := c2.runID
+	s.NotEqual(x, y)
+
+	// The old active (now passive) must have Y as its current run: confirmed means current there.
+	s.Equal(y, s.currentRun(ctx, 0, ns.Name, wfID), "CONFIRMED Y must be current on the passive")
+
+	c1retry := s.syncStart(ctx, 1, ns.Name, wfID, req1, tq, "fail", 2000)
+	s.Require().Error(c1retry.err, "c1 must not be told X (or Y) was started for its request")
+	var already *serviceerror.WorkflowExecutionAlreadyStarted
+	s.True(errors.As(c1retry.err, &already), "c1 learns the workflow id is taken: %v", c1retry.err)
+
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, y, s.currentRun(ctx, 0, ns.Name, wfID))
+		require.Equal(t, y, s.currentRun(ctx, 1, ns.Name, wfID))
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, time.Minute)
+	s.Equal(y, task.GetWorkflowExecution().GetRunId(), "only Y runs")
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: x}) {
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, e.GetEventType(), "X never ran")
+	}
+}
+
+// drainBlocked releases blocked replication tasks (current and future) in the background.
+func drainBlocked(ch <-chan *blockedReplicationTask) {
+	go func() {
+		for t := range ch {
+			t.run()
+		}
+	}()
+}
+
+// The held first workflow task is itself the retrier: once the passive is back, X gets confirmed
+// and dispatched without any client retry (the client was told "unknown", not "failed").
+func (s *SyncReplicationTestSuite) TestHeldTaskRetriesBarrierItself() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-self-retry-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 300)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	x := s.currentRun(ctx, 0, ns.Name, wfID)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second))
+	syncreplication.ResetConfirmedCacheForTest() // simulate a restart: the retrier must not rely on memory
+	up()
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 2*time.Minute)
+	s.Equal(x, task.GetWorkflowExecution().GetRunId())
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, x)
+	s.True(exists, "dispatched only after the passive has it")
+}

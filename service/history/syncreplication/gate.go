@@ -10,7 +10,6 @@ import (
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/service/history/api"
 
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -95,31 +94,28 @@ var ErrWorkflowTaskHeld = &serviceerror.ResourceExhausted{
 	Message: "workflow task is held by a sync replication barrier",
 }
 
-// PreGateWorkflowTask runs before RecordWorkflowTaskStarted takes the workflow lock: if the next
-// workflow task is held, it runs the barrier (lock released) and fails with ErrWorkflowTaskHeld
-// when it cannot be confirmed. This closes the window where a completion barrier is added after
-// the workflow task's transfer task was already pushed to Matching.
-func PreGateWorkflowTask(ctx context.Context, shard historyi.ShardContext, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey) error {
-	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityHigh)
-	if err != nil {
-		return nil // let the real API report it
-	}
-	ms := lease.GetMutableState()
-	nsEntry := ms.GetNamespaceEntry()
-	held := Unreleased(shard, nsEntry, key, ms.GetExecutionInfo(), WorkflowTaskBarriers(ms.GetExecutionInfo()), shard.GetTimeSource().Now())
-	lease.GetReleaseFn()(nil)
-	if len(held) == 0 {
-		return nil
-	}
-	cur, _ := currentRunID(ctx, wcc, key.NamespaceID, key.WorkflowID)
-	if err := AwaitReleased(ctx, shard, nsEntry, key, cur, held); err != nil {
+// HeldError is returned from inside the RecordWorkflowTaskStarted transaction when the workflow
+// task is held; it carries what the caller needs to run the barrier once the lock is released.
+type HeldError struct {
+	Namespace *namespace.Namespace
+	Key       definition.WorkflowKey
+	Pending   []Pending
+}
+
+func (e *HeldError) Error() string { return ErrWorkflowTaskHeld.Error() }
+
+// AwaitHeldWorkflowTask runs the barrier for a HeldError (workflow lock released). It returns nil
+// when the barrier is now confirmed (the caller retries the API once), else ErrWorkflowTaskHeld.
+func AwaitHeldWorkflowTask(ctx context.Context, shard historyi.ShardContext, wcc api.WorkflowConsistencyChecker, held *HeldError) error {
+	cur, _ := currentRunID(ctx, wcc, held.Key.NamespaceID, held.Key.WorkflowID)
+	if err := AwaitReleased(ctx, shard, held.Namespace, held.Key, cur, held.Pending); err != nil {
 		return ErrWorkflowTaskHeld
 	}
 	return nil
 }
 
-// OnWorkflowTaskStarted runs inside the RecordWorkflowTaskStarted transaction. It re-checks the
-// gate with local information only and, when released, durably records confirmations and drops
+// OnWorkflowTaskStarted runs inside the RecordWorkflowTaskStarted transaction. It checks the gate
+// with local information only (returning *HeldError while held) and, when released, durably records confirmations and drops
 // completion barriers whose consumer (this workflow task) is now running.
 func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState, key definition.WorkflowKey) error {
 	info := ms.GetExecutionInfo()
@@ -128,8 +124,8 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 		return nil
 	}
 	nsEntry := ms.GetNamespaceEntry()
-	if len(Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now())) != 0 {
-		return ErrWorkflowTaskHeld
+	if held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now()); len(held) != 0 {
+		return &HeldError{Namespace: nsEntry, Key: key, Pending: held}
 	}
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
 	for _, p := range pending {
