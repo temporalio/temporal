@@ -50,3 +50,17 @@ jobs:
             )
             echo "::endgroup::"
           done
+
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        with:
+          install_args: go go:github.com/bufbuild/buf/cmd/buf go:google.golang.org/protobuf/cmd/protoc-gen-go go:google.golang.org/grpc/cmd/protoc-gen-go-grpc
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
+
+      - name: Check the protos of testx
+        shell: bash
+        run: |
+          make -C common/testx proto-lint
+          make -C common/testx proto
+          git diff --exit-code -- common/testx
