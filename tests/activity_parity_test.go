@@ -178,20 +178,20 @@ func (s *activityParityTestSuite) TestNonRetryableErrorTypes() {
 			MaxAttempts:            2,
 			NonRetryableErrorTypes: []string{exclusion},
 		}
+		check := func(t *testing.T, a parityActivity) {
+			t.Helper()
+			require.Equalf(t, activityTerminalOutcome{
+				status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
+				retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
+			}, a.terminalOutcome(t),
+				"a %s timeout marked non-retryable must fail the activity terminally, not retry it", timeoutType(timeout))
+		}
 
 		t.Run("WorkflowActivity", func(t *testing.T) {
-			require.Equalf(t, activityTerminalOutcome{
-				status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
-				retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-			}, newWFADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t),
-				"a %s timeout marked non-retryable must fail the activity terminally, not retry it", timeoutType(timeout))
+			check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 		})
 		t.Run("StandaloneActivity", func(t *testing.T) {
-			require.Equalf(t, activityTerminalOutcome{
-				status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
-				retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-			}, newSAADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t),
-				"a %s timeout marked non-retryable must fail the activity terminally, not retry it", timeoutType(timeout))
+			check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 		})
 	}
 
@@ -265,16 +265,19 @@ func (s *activityParityTestSuite) TestRetryableServerFailureIsRetried() {
 		CurrentRetryInterval:       activityLongDuration,
 		NextAttemptScheduleTimeSet: true,
 	}
+	check := func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, expected, a.activityInfo(t),
+			"a retryable ServerFailure must schedule another attempt, not fail terminally")
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, expected, newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t),
-			"a retryable ServerFailure must schedule another attempt, not fail terminally")
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, expected, newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t),
-			"a retryable ServerFailure must schedule another attempt, not fail terminally")
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 	})
 }
 
@@ -304,13 +307,17 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 				model.Poll,
 				{Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: tc.failureType}},
 			}
+			check := func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equal(t, wantRetry, a.activityInfo(t))
+			}
 			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 				t := s.T()
-				require.Equal(t, wantRetry, newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+				check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 			})
 			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 				t := s.T()
-				require.Equal(t, wantRetry, newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+				check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 			})
 		})
 	}
@@ -476,14 +483,18 @@ func (s *activityParityTestSuite) TestNilFailureIsRetryable() {
 		CurrentRetryInterval:       activityLongDuration,
 		NextAttemptScheduleTimeSet: true,
 	}
+	check := func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, want, a.activityInfo(t))
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, want, newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, want, newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 	})
 }
 
@@ -495,11 +506,15 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 
 	// both drives a trace through both implementations, asserting each reports expected.
 	both := func(t *testing.T, cfg activityConfig, trace []model.Event, expected activityInfo) {
+		check := func(t *testing.T, a parityActivity) {
+			t.Helper()
+			require.Equal(t, expected, a.activityInfo(t))
+		}
 		t.Run("WorkflowActivity", func(t *testing.T) {
-			require.Equal(t, expected, newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+			check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 		})
 		t.Run("StandaloneActivity", func(t *testing.T) {
-			require.Equal(t, expected, newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t))
+			check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 		})
 	}
 
@@ -612,23 +627,24 @@ func (s *activityParityTestSuite) TestPauseRequestedAfterResetKeepPaused() {
 	env := newActivityParityEnv(s.T())
 	trace := []model.Event{model.Poll, model.Pause, model.ResetKeepPaused}
 	cfg := activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}
+	check := func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, a.activityInfo(t).RunState)
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED,
-			newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).RunState)
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
 	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
 		chasmCfg := cfg
 		chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
-		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED,
-			newWFADriver(t, env, chasmCfg).driveTrace(t, trace).activityInfo(t).RunState)
+		check(t, newWFADriver(t, env, chasmCfg).driveTrace(t, trace))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED,
-			newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).RunState)
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 	})
 	s.Run("DeferredResetAfterFailure", func(s *activityParityTestSuite) {
 		trace := []model.Event{model.Poll, model.Pause, model.ResetKeepPaused, model.FailRetryably}
@@ -661,52 +677,62 @@ func (s *activityParityTestSuite) TestCancel() {
 	trace := []model.Event{model.Poll, model.RequestCancel, model.RespondCanceled}
 	cfg := activityConfig{MaxAttempts: 1}
 	expected := activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED}
+	check := func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, expected, a.terminalOutcome(t))
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, expected, newWFADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t))
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
 	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
 		chasmCfg := cfg
 		chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
-		require.Equal(t, expected, newWFADriver(t, env, chasmCfg).driveTrace(t, trace).terminalOutcome(t))
+		check(t, newWFADriver(t, env, chasmCfg).driveTrace(t, trace))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		require.Equal(t, expected, newSAADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t))
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 	})
 }
 
 func (s *activityParityTestSuite) TestRespondCanceledWithoutRequest() {
 	env := newActivityParityEnv(s.T())
 	cfg := activityConfig{MaxAttempts: 1}
+	check := func(t *testing.T, a interface {
+		rpc(testing.TB, model.Event) error
+	}) {
+		t.Helper()
+		assertActivityTaskNotCancelRequested(t, a.rpc(t, model.RespondCanceled))
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		handle := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertActivityTaskNotCancelRequested(t, handle.rpc(t, model.RespondCanceled))
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		handle := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertActivityTaskNotCancelRequested(t, handle.rpc(t, model.RespondCanceled))
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
 	})
 }
 
 func (s *activityParityTestSuite) TestRespondCanceledByIDWithoutRequest() {
 	env := newActivityParityEnv(s.T())
 	cfg := activityConfig{MaxAttempts: 1}
+	check := func(t *testing.T, a interface{ respondCanceledByID() error }) {
+		t.Helper()
+		assertActivityTaskNotCancelRequested(t, a.respondCanceledByID())
+	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		handle := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertActivityTaskNotCancelRequested(t, handle.respondCanceledByID())
+		check(t, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
 	})
 	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 		t := s.T()
-		handle := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertActivityTaskNotCancelRequested(t, handle.respondCanceledByID())
+		check(t, newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
 	})
 }
 
@@ -819,14 +845,18 @@ func (s *activityParityTestSuite) TestCompleteByID() {
 	env := newActivityParityEnv(s.T())
 	for _, tc := range testCases {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
+			check := func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, a.terminalOutcome(t).status)
+			}
 			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 				t := s.T()
-				require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, newWFADriver(t, env, cfg).driveTrace(t, tc.trace).terminalOutcome(t).status)
+				check(t, newWFADriver(t, env, cfg).driveTrace(t, tc.trace))
 			})
 			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 				t := s.T()
 				a := newSAADriver(t, env, cfg).driveTrace(t, tc.trace)
-				require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, a.terminalOutcome(t).status)
+				check(t, a)
 				require.NotNil(t, a.describe(t).GetInfo().GetLastStartedTime(),
 					"a force-completed activity must still record a started time, even though no worker ever started it")
 			})
@@ -844,15 +874,17 @@ func (s *activityParityTestSuite) TestLastHeartbeatDetailsPersistedOnAttemptFail
 	for _, eventType := range []model.EventType{model.RespondFailedType, model.RespondFailedByIDType} {
 		s.Run(eventType.String(), func(s *activityParityTestSuite) {
 			trace := []model.Event{model.Poll, {Type: eventType, Failure: &model.Failure{}, HasHeartbeatDetails: true}}
+			check := func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equal(t, expected, a.activityInfo(t).LastHeartbeatDetails)
+			}
 			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 				t := s.T()
-				require.Equal(t, expected,
-					newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).LastHeartbeatDetails)
+				check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 			})
 			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 				t := s.T()
-				require.Equal(t, expected,
-					newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).LastHeartbeatDetails)
+				check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 			})
 		})
 	}
@@ -880,36 +912,37 @@ func (s *activityParityTestSuite) TestResetHeartbeatDetails() {
 			// Reset with no attempt in progress: takes effect at once.
 			s.Run("WhileScheduled", func(s *activityParityTestSuite) {
 				trace := []model.Event{model.Poll, model.Heartbeat, model.FailRetryably, tc.resetEvent}
+				check := func(t *testing.T, a parityActivity) {
+					t.Helper()
+					require.Equal(t, tc.expectedHeartbeatDetails, a.activityInfo(t).LastHeartbeatDetails)
+				}
 				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 					t := s.T()
-					require.Equal(t, tc.expectedHeartbeatDetails,
-						newWFADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).LastHeartbeatDetails)
+					check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 				})
 				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 					t := s.T()
-					require.Equal(t, tc.expectedHeartbeatDetails,
-						newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).LastHeartbeatDetails)
+					check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 				})
 			})
 			// Reset while a worker owns the attempt: deferred until that worker yields
 			s.Run("WhileStarted", func(s *activityParityTestSuite) {
 				trace := []model.Event{model.Poll, model.Heartbeat, tc.resetEvent}
+				check := func(t *testing.T, a parityActivity) {
+					t.Helper()
+					require.Equal(t, recorded, a.activityInfo(t).LastHeartbeatDetails,
+						"the running attempt must keep reporting its checkpoint until it yields")
+					a.driveEvent(t, model.FailRetryably)
+					require.Equal(t, tc.expectedHeartbeatDetails, a.activityInfo(t).LastHeartbeatDetails)
+				}
 				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 					t := s.T()
 					t.Skip("WFA Reset currently has known differences from SAA Reset")
-					handle := newWFADriver(t, env, cfg).driveTrace(t, trace)
-					require.Equal(t, recorded, handle.activityInfo(t).LastHeartbeatDetails,
-						"the running attempt must keep reporting its checkpoint until it yields")
-					handle.driveEvent(t, model.FailRetryably)
-					require.Equal(t, tc.expectedHeartbeatDetails, handle.activityInfo(t).LastHeartbeatDetails)
+					check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 				})
 				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 					t := s.T()
-					handle := newSAADriver(t, env, cfg).driveTrace(t, trace)
-					require.Equal(t, recorded, handle.activityInfo(t).LastHeartbeatDetails,
-						"the running attempt must keep reporting its checkpoint until it yields")
-					handle.driveEvent(t, model.FailRetryably)
-					require.Equal(t, tc.expectedHeartbeatDetails, handle.activityInfo(t).LastHeartbeatDetails)
+					check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 				})
 			})
 		})
@@ -1016,43 +1049,45 @@ func (s *activityParityTestSuite) TestRetryableFailureTruncation() {
 }
 
 func (s *activityParityTestSuite) TestCompletionResultSizeLimit() {
-	for _, tc := range []struct {
-		name       string
-		standalone bool
-		chasm      bool
-	}{
-		{name: "WorkflowActivity"},
-		{name: "ChasmWorkflowActivity", chasm: true},
-		{name: "StandaloneActivity", standalone: true},
-	} {
-		s.Run(tc.name, func(s *activityParityTestSuite) {
-			t := s.T()
-			env := newActivityParityEnv(t)
-			env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitError, []dynamicconfig.ConstrainedValue{{
-				Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 1000,
-			}})
-			env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitWarn, []dynamicconfig.ConstrainedValue{{
-				Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 500,
-			}})
-			cfg := activityConfig{MaxAttempts: 1}
-			if tc.chasm {
-				cfg.HandoffOptions = &activitypb.HandoffOptions{}
-			}
-			var a parityActivity
-			if tc.standalone {
-				a = newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-			} else {
-				a = newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-			}
-			_, err := env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
-				Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(),
-				Result: payloads.EncodeBytes(make([]byte, 2000)),
-			})
-			require.NoError(t, err)
-			require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, a.terminalOutcome(t).status)
-			require.Equal(t, common.FailureReasonCompleteResultExceedsLimit, a.terminalFailureInfo(t).recordedOutcome.GetFailure().GetMessage())
-		})
+	setup := func(t *testing.T) *testcore.TestEnv {
+		t.Helper()
+		env := newActivityParityEnv(t)
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitError, []dynamicconfig.ConstrainedValue{{
+			Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 1000,
+		}})
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitWarn, []dynamicconfig.ConstrainedValue{{
+			Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 500,
+		}})
+		return env
 	}
+	check := func(t *testing.T, env *testcore.TestEnv, a parityActivity) {
+		t.Helper()
+		_, err := env.FrontendClient().RespondActivityTaskCompleted(testcontext.For(t), &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(),
+			Result: payloads.EncodeBytes(make([]byte, 2000)),
+		})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, a.terminalOutcome(t).status)
+		require.Equal(t, common.FailureReasonCompleteResultExceedsLimit, a.terminalFailureInfo(t).recordedOutcome.GetFailure().GetMessage())
+	}
+	cfg := activityConfig{MaxAttempts: 1}
+	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := setup(t)
+		check(t, env, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
+	})
+	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := setup(t)
+		chasmCfg := cfg
+		chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
+		check(t, env, newWFADriver(t, env, chasmCfg).driveTrace(t, []model.Event{model.Poll}))
+	})
+	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := setup(t)
+		check(t, env, newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
+	})
 }
 
 func (s *activityParityTestSuite) TestTerminalRetryState() {
@@ -1205,11 +1240,15 @@ func (s *activityParityTestSuite) TestTerminalRetryState() {
 	for _, tc := range testCases {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
 			t := s.T()
+			check := func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equal(t, tc.expected, a.terminalOutcome(t))
+			}
 			t.Run("WorkflowActivity", func(t *testing.T) {
-				require.Equal(t, tc.expected, newWFADriver(t, env, tc.cfg).driveTrace(t, tc.trace).terminalOutcome(t))
+				check(t, newWFADriver(t, env, tc.cfg).driveTrace(t, tc.trace))
 			})
 			t.Run("StandaloneActivity", func(t *testing.T) {
-				require.Equal(t, tc.expected, newSAADriver(t, env, tc.cfg).driveTrace(t, tc.trace).terminalOutcome(t))
+				check(t, newSAADriver(t, env, tc.cfg).driveTrace(t, tc.trace))
 			})
 		})
 	}
@@ -1273,18 +1312,35 @@ func (s *activityParityTestSuite) TestHandoff() {
 		require.NoError(t, a.rpc(t, model.Complete))
 		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, a.terminalEvent().GetEventType())
 	})
-	s.Run("WorkflowActivityWithoutOptionsWhenEnabled", func(s *activityParityTestSuite) {
-		t := s.T()
-		env := newActivityParityEnv(t)
-		a := newWFADriver(t, env, activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}).driveTrace(t, []model.Event{model.Poll})
-		_, err := env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
-			ActivityId: a.activityID, ActivityOptions: &activitypb.ActivityOptions{},
-			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove-before-handoff",
+	s.Run("WithoutOptionsWhenEnabled", func(s *activityParityTestSuite) {
+		cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+		check := func(t *testing.T, env *testcore.TestEnv, a interface {
+			rpc(testing.TB, model.Event) error
+			handoffInfo(require.TestingT) activityHandoffInfo
+		}, workflowID, runID, activityID string) {
+			t.Helper()
+			_, err := env.FrontendClient().UpdateActivityExecutionOptions(testcontext.For(t), &workflowservice.UpdateActivityExecutionOptionsRequest{
+				Namespace: env.Namespace().String(), WorkflowId: workflowID, RunId: runID,
+				ActivityId: activityID, ActivityOptions: &activitypb.ActivityOptions{},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "remove-before-handoff",
+			})
+			require.NoError(t, err)
+			require.Nil(t, a.handoffInfo(t).options)
+			require.NoError(t, a.rpc(t, model.Handoff))
+			require.NoError(t, a.rpc(t, model.Complete))
+		}
+		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+			check(t, env, a, a.workflowID, a.runID, a.activityID)
 		})
-		require.NoError(t, err)
-		require.NoError(t, a.rpc(t, model.Handoff))
-		require.NoError(t, a.rpc(t, model.Complete))
+		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			a := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+			check(t, env, a, "", a.runID, a.activityID)
+		})
 	})
 	s.Run("StandaloneActivityWithWfaHandoffDisabled", func(s *activityParityTestSuite) {
 		t := s.T()
