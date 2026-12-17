@@ -1457,6 +1457,7 @@ func (s *activityParityTestSuite) TestHandoff() {
 				trace = append(trace, model.FailRetryably)
 				type retryInfo interface {
 					GetAttempt() int32
+					GetHandoffAttempt() int32
 					GetCurrentRetryInterval() *durationpb.Duration
 					GetLastAttemptCompleteTime() *timestamppb.Timestamp
 					GetNextAttemptScheduleTime() *timestamppb.Timestamp
@@ -1465,6 +1466,7 @@ func (s *activityParityTestSuite) TestHandoff() {
 					t.Helper()
 					ctx := testcontext.For(t)
 					before := read()
+					expectedHandoffAttempt := before.GetHandoffAttempt()
 					require.Equal(t, time.Hour, before.GetCurrentRetryInterval().AsDuration())
 					update := func(options *activitypb.ActivityOptions, path string) {
 						t.Helper()
@@ -1474,6 +1476,8 @@ func (s *activityParityTestSuite) TestHandoff() {
 					if tc.removeAndReadd {
 						update(&activitypb.ActivityOptions{}, "handoff_options")
 						update(&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}}, "handoff_options")
+						expectedHandoffAttempt = 1
+						require.Equal(t, expectedHandoffAttempt, read().GetHandoffAttempt())
 						require.Equal(t, time.Hour, read().GetCurrentRetryInterval().AsDuration())
 					}
 					policy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Minute)}
@@ -1484,6 +1488,7 @@ func (s *activityParityTestSuite) TestHandoff() {
 					}
 					after := read()
 					require.Equal(t, before.GetAttempt(), after.GetAttempt())
+					require.Equal(t, expectedHandoffAttempt, after.GetHandoffAttempt())
 					require.Equal(t, tc.expectedInterval, after.GetCurrentRetryInterval().AsDuration())
 					protorequire.ProtoEqual(t, before.GetLastAttemptCompleteTime(), after.GetLastAttemptCompleteTime())
 					require.Equal(t, before.GetLastAttemptCompleteTime().AsTime().Add(tc.expectedInterval), after.GetNextAttemptScheduleTime().AsTime())
@@ -1500,12 +1505,7 @@ func (s *activityParityTestSuite) TestHandoff() {
 					t := s.T()
 					env := newActivityParityEnv(t)
 					a := newSAADriver(t, env, cfg).driveTrace(t, trace)
-					before := a.describe(t).GetInfo().GetHandoffAttempt()
 					check(t, env, a, "", a.runID, a.activityID, func() retryInfo { return a.describe(t).GetInfo() })
-					if tc.removeAndReadd {
-						before = 1
-					}
-					require.Equal(t, before, a.describe(t).GetInfo().GetHandoffAttempt())
 				})
 			})
 		}
