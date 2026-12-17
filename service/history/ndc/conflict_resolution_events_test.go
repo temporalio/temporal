@@ -213,3 +213,21 @@ func TestConflictEvents_DiscardRun(t *testing.T) {
 	// Without a collector there is nothing to discard.
 	conflictEventsFor(t.Context()).discardRun("loser-run-id")
 }
+
+// The winning run of a source-side termination is unknown, so the receiver's current run is
+// recorded as current_run_id, not as the superseding run.
+func TestConflictEvents_TerminatedBySource(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	shardContext := newConflictEventsTestShard(t, controller, true, nil)
+	current, terminated := newSupersedeTestWorkflows(controller)
+
+	ctx, events := withTestConflictEvents(t.Context(), shardContext)
+	addRunTerminatedBySourceEvent(ctx, current, terminated)
+	require.Len(t, events.payloads, 1)
+	requireConflictEvent(t, events.payloads[0], wideevents.ConflictResolutionPhaseRunSuperseded, "loser-run-id", map[string]any{
+		"current_run_id": "winner-run-id",
+		"outcome":        wideevents.ConflictResolutionOutcomeTerminatedBySource,
+	})
+	require.NotContains(t, events.payloads[0].Details, "superseding_run_id")
+}

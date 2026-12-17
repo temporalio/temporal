@@ -184,6 +184,8 @@ func (e *ExecutableSyncVersionedTransitionTask) HandleErr(err error) error {
 		}
 		ctx, cancel := newTaskContext(namespaceName, e.Config.ReplicationTaskApplyTimeout(), callerInfo)
 		defer cancel()
+		// The resent events are fetched from the source, not carried by the task.
+		ctx = setReplicationTaskOrigin(ctx, e.ExecutableTask, "")
 		var mutation *replicationspb.SyncWorkflowStateMutationAttributes
 		var snapshot *replicationspb.SyncWorkflowStateSnapshotAttributes
 		switch artifactType := e.taskAttr.VersionedTransitionArtifact.StateAttributes.(type) {

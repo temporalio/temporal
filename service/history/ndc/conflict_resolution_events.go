@@ -220,6 +220,25 @@ func addRunSupersededEvent(
 	events.add(ctx, loser.GetMutableState(), wideevents.ConflictResolutionPhaseRunSuperseded, details)
 }
 
+// addRunTerminatedBySourceEvent records a run that the cluster that wrote it had already terminated
+// for a conflict. Its termination names only the winning failover version, not the winning run, so
+// the receiver's current run is recorded as current_run_id rather than as the superseding run.
+func addRunTerminatedBySourceEvent(
+	ctx context.Context,
+	current Workflow,
+	terminated Workflow,
+) {
+	events := conflictEventsFor(ctx)
+	if events == nil {
+		return
+	}
+	details := map[string]any{
+		"current_run_id": current.GetMutableState().GetExecutionState().GetRunId(),
+		"outcome":        wideevents.ConflictResolutionOutcomeTerminatedBySource,
+	}
+	events.add(ctx, terminated.GetMutableState(), wideevents.ConflictResolutionPhaseRunSuperseded, details)
+}
+
 func addLastItemDetails(details map[string]any, prefix string, versionHistory *historyspb.VersionHistory) {
 	if lastItem, err := versionhistory.GetLastVersionHistoryItem(versionHistory); err == nil {
 		details[prefix+"_last_event_id"] = lastItem.GetEventId()

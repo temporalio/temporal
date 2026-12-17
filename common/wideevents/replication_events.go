@@ -151,7 +151,8 @@ const (
 	ConflictResolutionOutcomeTerminated = "terminated"
 	ConflictResolutionOutcomeZombie     = "zombie"
 	// ConflictResolutionOutcomeTerminatedBySource: the cluster that wrote the run had already
-	// terminated it for the same conflict before it arrived here.
+	// terminated it for the same conflict before it arrived here. The winning run is not known, so
+	// the event carries current_run_id instead of superseding_run_id.
 	ConflictResolutionOutcomeTerminatedBySource = "terminated_by_source"
 )
 

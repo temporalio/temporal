@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -229,7 +228,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	}
 	// Superseded on the cluster that wrote it before it arrived here, so SuppressBy had nothing to end.
 	if conflictEventsFor(ctx) != nil && terminatedByVersionConflict(ctx, targetWorkflow.GetMutableState()) {
-		addRunSupersededEvent(ctx, currentWorkflow, targetWorkflow, wideevents.ConflictResolutionOutcomeTerminatedBySource)
+		addRunTerminatedBySourceEvent(ctx, currentWorkflow, targetWorkflow)
 	}
 
 	// release lock on current workflow, since current cluster maybe the active cluster
@@ -299,7 +298,8 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) persistBypassCurrent(
 	case nil:
 		return nil
 	case *persistence.WorkflowConditionFailedError:
-		// workflow already created
+		// workflow already created; nothing was written, so its conflict events did not take effect
+		conflictEventsFor(ctx).discardRun(ms.GetExecutionState().GetRunId())
 		return nil
 	default:
 		return err
