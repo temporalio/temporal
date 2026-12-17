@@ -629,11 +629,26 @@ func (s *activityParityTestSuite) TestPauseRequestedAfterResetKeepPaused() {
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED,
 			newSAADriver(t, env, cfg).driveTrace(t, trace).activityInfo(t).RunState)
 	})
-	s.Run("StandaloneDeferredResetAfterFailure", func(s *activityParityTestSuite) {
-		t := s.T()
-		a := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause, model.ResetKeepPaused, model.FailRetryably})
-		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, a.activityInfo(t).RunState)
-		require.EqualValues(t, 1, a.activityInfo(t).Attempt)
+	s.Run("DeferredResetAfterFailure", func(s *activityParityTestSuite) {
+		trace := []model.Event{model.Poll, model.Pause, model.ResetKeepPaused, model.FailRetryably}
+		check := func(t *testing.T, a parityActivity) {
+			t.Helper()
+			info := a.activityInfo(t)
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, info.RunState)
+			require.EqualValues(t, 1, info.Attempt)
+		}
+		s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			chasmCfg := cfg
+			chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
+			check(t, newWFADriver(t, env, chasmCfg).driveTrace(t, trace))
+		})
+		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
+		})
 	})
 }
 
