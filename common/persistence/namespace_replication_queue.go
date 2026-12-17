@@ -17,9 +17,33 @@ import (
 
 const (
 	localNamespaceReplicationCluster = "namespaceReplication"
+
+	namespaceReplicationDLQStageSerialize = "serialize"
+	NamespaceReplicationDLQStageEnqueue   = "enqueue"
 )
 
 var _ NamespaceReplicationQueue = (*namespaceReplicationQueueImpl)(nil)
+
+// NamespaceReplicationDLQWriteObservation describes one call to publish to the namespace DLQ.
+// It is populated synchronously before the call returns.
+type NamespaceReplicationDLQWriteObservation struct {
+	Stage     string
+	MessageID *int64
+}
+
+type namespaceReplicationDLQWriteObservationKey struct{}
+
+func WithNamespaceReplicationDLQWriteObservation(ctx context.Context, observation *NamespaceReplicationDLQWriteObservation) context.Context {
+	return context.WithValue(ctx, namespaceReplicationDLQWriteObservationKey{}, observation)
+}
+
+// RecordNamespaceReplicationDLQMessageID overrides the observation when the store must preserve an
+// existing return value that differs from the inserted message ID.
+func RecordNamespaceReplicationDLQMessageID(ctx context.Context, id int64) {
+	if observation, ok := ctx.Value(namespaceReplicationDLQWriteObservationKey{}).(*NamespaceReplicationDLQWriteObservation); ok {
+		observation.MessageID = &id
+	}
+}
 
 // NewNamespaceReplicationQueue creates a new NamespaceReplicationQueue instance
 func NewNamespaceReplicationQueue(
@@ -105,13 +129,23 @@ func (q *namespaceReplicationQueueImpl) Publish(ctx context.Context, task *repli
 }
 
 func (q *namespaceReplicationQueueImpl) PublishToDLQ(ctx context.Context, task *replicationspb.ReplicationTask) error {
+	observation, observed := ctx.Value(namespaceReplicationDLQWriteObservationKey{}).(*NamespaceReplicationDLQWriteObservation)
+	if observed {
+		observation.Stage = namespaceReplicationDLQStageSerialize
+	}
 	blob, err := q.serializer.ReplicationTaskToBlob(task)
 	if err != nil {
 		return fmt.Errorf("failed to encode message: %v", err)
 	}
+	if observed {
+		observation.Stage = NamespaceReplicationDLQStageEnqueue
+	}
 	messageID, err := q.queue.EnqueueMessageToDLQ(ctx, blob)
 	if err != nil {
 		return err
+	}
+	if observed && observation.MessageID == nil {
+		observation.MessageID = &messageID
 	}
 
 	metrics.NamespaceReplicationDLQMaxLevelGauge.With(q.metricsHandler).

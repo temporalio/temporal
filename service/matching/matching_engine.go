@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -67,10 +68,13 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -136,8 +140,17 @@ type (
 	}
 
 	userDataUpdate struct {
-		taskQueue string
-		update    persistence.SingleTaskQueueUserDataUpdate
+		taskQueue       string
+		update          persistence.SingleTaskQueueUserDataUpdate
+		replicationInfo *matchingservice.TaskQueueUserDataReplicationInfo
+	}
+
+	userDataReplicationApplyObservation struct {
+		info           *matchingservice.TaskQueueUserDataReplicationInfo
+		details        map[string]any
+		stage          string
+		cachedUserData *persistencespb.TaskQueueUserData
+		mergedUserData *persistencespb.TaskQueueUserData
 	}
 
 	// routeCheck is a time at which ownership of a loaded partition, or of the Nexus endpoints
@@ -175,6 +188,7 @@ type (
 		tokenSerializer               *tasktoken.Serializer
 		historySerializer             serialization.Serializer
 		logger                        log.Logger
+		eventLogger                   otellog.Logger
 		throttledLogger               log.ThrottledLogger
 		namespaceRegistry             namespace.Registry
 		hostInfoProvider              membership.HostInfoProvider
@@ -190,12 +204,14 @@ type (
 		metricsHandler                metrics.Handler
 		partitionsLock                sync.RWMutex // locks mutation of partitions
 		partitions                    map[tqid.PartitionKey]taskQueuePartitionManager
+		singleSessionPartitions       map[namespace.ID]map[tqid.PartitionKey]struct{} // guarded by partitionsLock
 		namespaceStateUnloads         sync.WaitGroup
 		gaugeMetrics                  gaugeMetrics // per-namespace task queue counters
 		config                        *Config
 		partitionScalerFactory        PartitionScalerFactory
 		versionChecker                headers.VersionChecker
 		testHooks                     testhooks.TestHooks
+		failpointRegistry             *failpoint.Registry
 		// Partitions loaded during a gradual membership change, whose ownership may change
 		// without a membership changed event. watchMembership picks them up from here.
 		routeChecksLock   sync.Mutex
@@ -230,6 +246,9 @@ type (
 		reachabilityCache reachabilityCache
 		// Rate limiter to limit the task dispatch
 		rateLimiter TaskDispatchRateLimiter
+
+		// Flow control readiness client
+		fcReadiness *fc.Readiness
 
 		taskHookFactories []hooks.TaskHookFactory
 	}
@@ -275,6 +294,10 @@ var (
 
 	errNoTasks       = errors.New("no tasks")
 	errQueryNotFound = serviceerror.NewNotFound("query task not found, or already expired")
+	// errUserDataUpdateSuperseded is the result of a user data update that was not written because
+	// a later update for the same task queue was in the same batch. A retry is checked against the
+	// current user data version.
+	errUserDataUpdateSuperseded = serviceerror.NewUnavailable("task queue user data update was superseded by another update in the same batch, please try again")
 
 	pollerIDKey pollerIDCtxKey = "pollerID"
 	identityKey identityCtxKey = "identity"
@@ -313,12 +336,15 @@ func NewEngine(
 	visibilityManager manager.VisibilityManager,
 	nexusEndpointManager persistence.NexusEndpointManager,
 	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	saProvider searchattribute.Provider,
 	saMapperProvider searchattribute.MapperProvider,
 	rateLimiter TaskDispatchRateLimiter,
 	historySerializer serialization.Serializer,
 	taskHookFactories []hooks.TaskHookFactory,
 	partitionScalerFactory PartitionScalerFactory,
+	eventLogger otellog.Logger,
+	fcReadiness *fc.Readiness,
 ) Engine {
 	scopedMetricsHandler := metricsHandler.WithTags(metrics.OperationTag(metrics.MatchingEngineScope))
 	e := &matchingEngineImpl{
@@ -331,6 +357,7 @@ func NewEngine(
 		workerDeploymentClient: workerDeploymentClient,
 		historySerializer:      historySerializer,
 		logger:                 log.With(logger, tag.ComponentMatchingEngine),
+		eventLogger:            eventLogger,
 		throttledLogger:        log.With(throttledLogger, tag.ComponentMatchingEngine),
 		namespaceRegistry:      namespaceRegistry,
 		hostInfoProvider:       hostInfoProvider,
@@ -355,6 +382,7 @@ func NewEngine(
 		config:                    config,
 		versionChecker:            headers.NewDefaultVersionChecker(),
 		testHooks:                 testHooks,
+		failpointRegistry:         failpointRegistry,
 		queryResults:              collection.NewSyncMap[taskResultKey, chan *queryResult](),
 		nexusResults:              collection.NewSyncMap[taskResultKey, chan *nexusResult](),
 		outstandingPollers:        collection.NewSyncMap[string, context.CancelFunc](),
@@ -364,8 +392,9 @@ func NewEngine(
 		rateLimiter:               rateLimiter,
 		taskHookFactories:         taskHookFactories,
 		partitionScalerFactory:    partitionScalerFactory,
+		fcReadiness:               fcReadiness,
 	}
-	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,
 		userDataBatcherOptions,
 		e.timeSource,
@@ -431,7 +460,7 @@ func (e *matchingEngineImpl) onNamespaceStateChange(ns *namespace.Namespace, del
 		}
 		stateChanged := e.namespaceStateTagValue(pm.Namespace()) != e.namespaceStateTagValue(ns)
 		if deletedFromDB || stateChanged {
-			delete(e.partitions, key)
+			e.removeTaskQueuePartitionLocked(key, ns.ID())
 			unloaded = append(unloaded, pm)
 		}
 	}
@@ -672,24 +701,45 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	partition tqid.Partition,
 	create bool,
 	loadCause loadCause,
-) (retPM taskQueuePartitionManager, retCreated bool, retErr error) {
-	defer func() {
-		if retErr != nil || retPM == nil {
-			return
-		}
-		// Runs after the deferred partitionsLock.Unlock below, so Start is outside the lock.
-		if retCreated {
-			retPM.Start()
-			e.watchRouteChange(partition)
-		}
-		if retErr = retPM.WaitUntilInitialized(ctx); retErr != nil {
-			e.unloadTaskQueuePartition(retPM, unloadCauseInitError)
-		}
-	}()
+) (taskQueuePartitionManager, bool, error) {
+	return e.getOrLoadTaskQueuePartitionManager(ctx, partition, create, loadCause, false)
+}
 
+func (e *matchingEngineImpl) getOrLoadTaskQueuePartitionManager(
+	ctx context.Context,
+	partition tqid.Partition,
+	create bool,
+	loadCause loadCause,
+	singleSessionPoll bool,
+) (taskQueuePartitionManager, bool, error) {
+	pm, created, err := e.lookupOrCreateTaskQueuePartitionManager(partition, create, loadCause, singleSessionPoll)
+	if err != nil || pm == nil {
+		return pm, created, err
+	}
+	if created {
+		pm.Start()
+		e.watchRouteChange(partition)
+	}
+	if err := pm.WaitUntilInitialized(ctx); err != nil {
+		e.unloadTaskQueuePartition(pm, unloadCauseInitError)
+		return pm, created, err
+	}
+	return pm, created, nil
+}
+
+func (e *matchingEngineImpl) lookupOrCreateTaskQueuePartitionManager(
+	partition tqid.Partition,
+	create bool,
+	loadCause loadCause,
+	singleSessionPoll bool,
+) (taskQueuePartitionManager, bool, error) {
 	key := partition.Key()
+	namespaceID := namespace.ID(partition.NamespaceId())
 	e.partitionsLock.RLock()
 	pm, ok := e.partitions[key]
+	if ok && singleSessionPoll {
+		_, ok = e.singleSessionPartitions[namespaceID][key]
+	}
 	e.partitionsLock.RUnlock()
 	if ok {
 		return pm, false, nil
@@ -701,7 +751,6 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 
 	// Outside the lock because this may read through to persistence. It also makes the cache-only
 	// read below succeed, since a readthrough populates the cache.
-	namespaceID := namespace.ID(partition.NamespaceId())
 	if _, err := e.namespaceRegistry.GetNamespaceByID(namespaceID); err != nil {
 		return nil, false, err
 	}
@@ -711,6 +760,14 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	defer e.partitionsLock.Unlock()
 	pm, ok = e.partitions[key]
 	if ok {
+		if singleSessionPoll {
+			if pm.Partition().Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
+				return nil, false, serviceerror.NewInvalidArgument("single-session poll requires a sticky task queue partition")
+			}
+			if err := e.admitSingleSessionPartitionLocked(key, namespaceID); err != nil {
+				return nil, false, err
+			}
+		}
 		return pm, false, nil
 	}
 
@@ -724,12 +781,62 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	if err != nil {
 		return nil, false, err
 	}
+	if singleSessionPoll {
+		if err := e.admitSingleSessionPartitionLocked(key, namespaceID); err != nil {
+			return nil, false, err
+		}
+	}
 	newPM, err := e.buildTaskQueuePartitionManager(namespaceEntry, partition, loadCause)
 	if err != nil {
+		e.removeTaskQueuePartitionLocked(key, namespaceID)
 		return nil, false, err
 	}
 	e.partitions[key] = newPM
 	return newPM, true, nil
+}
+
+// admitSingleSessionPartitionLocked reserves capacity before the partition starts accepting polls.
+func (e *matchingEngineImpl) admitSingleSessionPartitionLocked(key tqid.PartitionKey, nsID namespace.ID) error {
+	partitions := e.singleSessionPartitions[nsID]
+	if _, counted := partitions[key]; counted {
+		return nil
+	}
+	globalLimit := e.config.MaxLoadedSingleSessionQueuesGlobal()
+	if globalLimit > 0 && len(partitions) >= globalLimit/max(1, e.serviceResolver.MemberCount()) {
+		return &serviceerror.ResourceExhausted{
+			Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT,
+			Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+			Message: "This matching node has reached its share of the namespace's single-session sticky partition limit.",
+		}
+	}
+	if partitions == nil {
+		if e.singleSessionPartitions == nil {
+			e.singleSessionPartitions = make(map[namespace.ID]map[tqid.PartitionKey]struct{})
+		}
+		partitions = make(map[tqid.PartitionKey]struct{})
+		e.singleSessionPartitions[nsID] = partitions
+	}
+	partitions[key] = struct{}{}
+	return nil
+}
+
+func (e *matchingEngineImpl) removeTaskQueuePartitionLocked(key tqid.PartitionKey, nsID namespace.ID) {
+	delete(e.partitions, key)
+	partitions := e.singleSessionPartitions[nsID]
+	delete(partitions, key)
+	if len(partitions) == 0 {
+		delete(e.singleSessionPartitions, nsID)
+	}
+}
+
+func (e *matchingEngineImpl) EstimateLoadedSingleSessionQueues(nsID namespace.ID) int64 {
+	e.partitionsLock.RLock()
+	localCount := len(e.singleSessionPartitions[nsID])
+	e.partitionsLock.RUnlock()
+	if localCount == 0 {
+		return 0
+	}
+	return int64(localCount) * int64(e.serviceResolver.MemberCount())
 }
 
 func (e *matchingEngineImpl) buildTaskQueuePartitionManager(
@@ -783,6 +890,10 @@ func (e *matchingEngineImpl) loggerAndMetricsForPartition(
 		tag.TaskQueueName(partition.RpcName()),
 		tag.TaskQueueType(partition.TaskType()),
 		tag.WorkflowNamespace(nsName))
+	if partition.TaskType() == enumspb.TASK_QUEUE_TYPE_NEXUS {
+		logger = log.With(logger, tag.NexusStageHandlerTaskDelivery)
+		throttledLogger = log.With(throttledLogger, tag.NexusStageHandlerTaskDelivery)
+	}
 	metricsHandler := metrics.GetPerTaskQueuePartitionIDScope(
 		e.metricsHandler,
 		nsName,
@@ -818,7 +929,6 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 	// Session context permits loading a sticky partition even if there are no pollers, since session workflow tasks
 	// should be spooled to the backlog
 	sessionDirective := addRequest.GetSessionDirective()
-	exclusiveSession := sessionDirective.GetIsExclusiveWorkerAssigned()
 	// TODO (Shivam): for a multi-session task, load with create=false first, run checkBoundWorker, and load with
 	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseTask)
@@ -826,18 +936,29 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !exclusiveSession:
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
+		if !sessionDirective.GetIsExclusiveWorkerAssigned() {
+			if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
 				return "", false, err
 			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		} else {
+			workflowID := addRequest.GetExecution().GetWorkflowId()
+			switch pm.ExclusiveWorkerWorkflowID() {
+			case workflowID:
+				// An exclusive binding's tasks wait for their worker, so it is never checked.
+			case "":
+				// History bound the workflow to this worker, but the worker's assignment was lost. Recording it here
+				// makes the worker poll this queue, so it is handed the workflow instead of acquiring another one.
+				if err := pm.AssignExclusiveWorker(workflowID); err != nil {
+					if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+						// The worker acquired another workflow while this one was being assigned.
+						return "", false, serviceerrors.NewStickyWorkerUnavailable()
+					}
+					return "", false, err
+				}
+			default:
+				// The worker acquired another workflow, so it was never handed this one: History unbinds it.
+				return "", false, serviceerrors.NewStickyWorkerUnavailable()
+			}
 		}
 	}
 
@@ -859,6 +980,7 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		VersionDirective: addRequest.VersionDirective,
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -897,18 +1019,8 @@ func (e *matchingEngineImpl) AddActivityTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !sessionDirective.GetIsExclusiveWorkerAssigned():
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
-				return "", false, err
-			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return "", false, err
 		}
 	}
 
@@ -930,6 +1042,7 @@ func (e *matchingEngineImpl) AddActivityTask(
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
 		ComponentRef:     addRequest.ComponentRef,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -1024,9 +1137,17 @@ pollLoop:
 			return nil, err
 		}
 		if task.isStarted() {
-			// tasks received from remote are already started. So, simply forward the response
-			// no need to emit task dispatch latency metric because the parent partition already did it.
-			return e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// The remote partition already started the task and recorded dispatch latency.
+			response, err := e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// Use the backlog hint from the partition that received the poll.
+			// This is especially important for sticky polls with priority backlog
+			// forwarding. If a normal partition supplies the task, returning its
+			// hint can make the worker mistake normal backlog for sticky backlog
+			// and divert polls from the normal queue to an empty sticky queue.
+			if response != nil && task.backlogCountHint != nil {
+				response.BacklogCountHint = task.backlogCountHint()
+			}
+			return response, err
 		}
 
 		if task.isQuery() {
@@ -1086,9 +1207,6 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		// TODO (Shivam): Consider the edge case in the case of exclusive workers where the call to recordWorkflowTaskStarted succeeded
-		// but the response never reached matching. You could have a world in where workflow execution A has a worker queue of S
-		// and so does workflow execution B.
 		resp, err := e.recordWorkflowTaskStarted(ctx, requestClone, task)
 		if err != nil {
 			switch err := err.(type) {
@@ -1250,6 +1368,25 @@ func (e *matchingEngineImpl) nonRetryableErrorsDropTask(task *internalTask, task
 	metrics.NonRetryableTasks.With(e.metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
 }
 
+func (e *matchingEngineImpl) flowControlCommitFailed(task *internalTask, tqName string, tqType enumspb.TaskQueueType, err error) {
+	// TODO(fc): these should use the logger and metrics handler from the tqpm that we polled
+	e.logger.Error("flow control commit failed",
+		tag.WorkflowNamespace(task.namespace.String()),
+		tag.WorkflowNamespaceID(task.event.Data.GetNamespaceId()),
+		tag.WorkflowID(task.event.Data.GetWorkflowId()),
+		tag.WorkflowRunID(task.event.Data.GetRunId()),
+		tag.TaskQueueName(tqName),
+		tag.TaskQueueType(tqType),
+		tag.TaskID(task.event.GetTaskId()),
+		tag.WorkflowScheduledEventID(task.event.Data.GetScheduledEventId()),
+		tag.Error(err))
+
+	metrics.FlowControlCommitFailed.With(e.metricsHandler).Record(1,
+		metrics.NamespaceTag(task.namespace.String()),
+		metrics.ServiceErrorTypeTag(err),
+	)
+}
+
 // PollActivityTaskQueue takes one task from the task manager, update workflow execution history, mark task as
 // completed and return it to user. If a task from task manager is already started, return an empty response, without
 // error. Timeouts handled by the timer queue.
@@ -1309,6 +1446,14 @@ pollLoop:
 			// tasks received from remote are already started. So, simply forward the response
 			return task.pollActivityTaskQueueResponse(), nil
 		}
+
+		// The task returned by pollTask is likely to be allowed by flow control.
+		// We need to run the flow control commit protocol.
+		if err = task.fcTx.Reserve(ctx); err != nil {
+			task.finish(err)
+			continue pollLoop
+		}
+
 		requestClone := request
 		if versionSetUsed {
 			// We remove build ID from workerVersionCapabilities so History can differentiate between
@@ -1317,8 +1462,10 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task)
+		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task, task.fcTx.LimiterRefs())
 		if err != nil {
+			task.fcTx.Rollback(ctx)
+
 			switch err := err.(type) {
 			case *serviceerror.Internal:
 				e.nonRetryableErrorsDropTask(task, taskQueueName, err)
@@ -1410,6 +1557,17 @@ pollLoop:
 
 			continue pollLoop
 		}
+
+		if err = task.fcTx.Commit(ctx); err != nil {
+			// TODO(fc): consider fast recovery protocol
+			e.flowControlCommitFailed(task, taskQueueName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, err)
+			// We should drop the task here! (RecordStarted already succeeded, so matching
+			// can't retry it, and also shouldn't dispatch it without a committed slot. The
+			// activity will be retried by history after its start-to-close/heartbeat timeout.)
+			task.finish(dropReasonFlowControlCommitFailed)
+			continue pollLoop
+		}
+
 		task.finish(nil)
 		e.emitTaskDispatchLatency(task, partition, req.GetNamespaceId(), request.Namespace, pollMetadata)
 		return e.createPollActivityTaskQueueResponse(task, resp, opMetrics), nil
@@ -1443,24 +1601,23 @@ func (e *matchingEngineImpl) QueryWorkflow(
 		"QueryWorkflow called with unexpected partition kind") {
 		return nil, serviceerror.NewInternal("QueryWorkflow called with unexpected partition kind")
 	}
-	// Assigned sessions accept queries even without recent pollers.
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky, loadCauseQuery)
+	// A bound workflow's query waits for its live worker, so its sticky partition is loaded even if there are no pollers.
+	sessionDirective := queryRequest.GetSessionDirective()
+	// TODO (Shivam): for a multi-session query, load with create=false first, run checkBoundWorker, and load with
+	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
+	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseQuery)
 	if err != nil {
 		return nil, err
 	}
-	if sticky && !stickyWorkerAvailable(pm) {
-		// Only a workflow bound to a single-session worker waits for it; other sticky queries are reported unavailable.
-		// TODO (Shivam): A query on a workflow bound to a multi-session worker fails here instead of waiting for a live worker (MTC-919).
-		if !queryRequest.GetSessionDirective().GetIsExclusiveWorkerAssigned() {
-			return nil, serviceerrors.NewStickyWorkerUnavailable()
-		}
-		if pm == nil {
-			pm, _, err = e.getTaskQueuePartitionManager(ctx, partition, true, loadCauseQuery)
-			if err != nil {
-				return nil, err
-			}
+	if sticky {
+		// History answers a dead multi-session worker's query from the normal queue; a live one's query waits for it.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return nil, err
 		}
 	}
+	// TODO (Shivam): After a failover, a single-session sticky queue can be assigned to a workflow other than the one
+	// queried, since assignments are not replicated. Refuse such a query, here and when it is polled. Without failover it
+	// cannot happen: History only queries directly once the worker was handed the workflow.
 
 	taskID := uuid.NewString()
 	queryResultCh := make(chan *queryResult, 1)
@@ -1573,13 +1730,7 @@ func (e *matchingEngineImpl) CancelOutstandingWorkerPolls(
 		return nil, err
 	}
 	if request.WorkerInstanceKey != "" {
-		// Mark the worker as shut down before the fan-out. Matching skips that fan-out
-		// when the root partition isn't loaded, and this host still needs to refuse
-		// late polls on their way. Shutdown state is local to each matching host.
-		// Without the fan-out, other hosts don't learn about the shutdown and still
-		// accept late polls on their partitions.
-		// This also runs before active poll cancellation. Poll registration uses the
-		// opposite order, so a concurrent poll can't miss both.
+		// Reject late polls on this host even if we cannot notify the other hosts.
 		e.shutdownWorkers.Put(request.WorkerInstanceKey, struct{}{})
 	}
 	if e.config.EnableMatchingFanOutForPollCancellation(ns.String()) {
@@ -1604,20 +1755,9 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	request *matchingservice.CancelOutstandingWorkerPollsRequest,
 	rootPartition tqid.Partition,
 ) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
-	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, false, loadCauseOtherWrite)
+	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseOtherWrite)
 	if err != nil {
 		return nil, err
-	}
-	if rootPM == nil {
-		// Root not loaded means no pending polls anywhere — child partitions loading
-		// triggers root to load via user data fetch chain.
-		e.logger.Debug("Skipping poll cancellation fan-out: root partition not loaded",
-			tag.WorkflowNamespaceID(request.GetNamespaceId()),
-			tag.TaskQueueName(rootPartition.TaskQueue().Name()),
-			tag.TaskQueueType(request.GetTaskQueueType()),
-			tag.NewStringTag("worker-instance-key", request.GetWorkerInstanceKey()),
-		)
-		return &matchingservice.CancelOutstandingWorkerPollsResponse{}, nil
 	}
 	// Ephemeral data carries the real read partition count once dynamic partitioning is active.
 	numPartitions := int(rootPM.GetUserDataManager().PartitionScale().GetRead())
@@ -1957,6 +2097,7 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 	if err != nil {
 		return nil, err
 	}
+	descrResp.DescResponse.FairnessEnabled = pm.GetConfig().EnableFairness
 
 	if req.ReportStats && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
 		// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
@@ -1964,7 +2105,7 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 		if err := pm.WaitUntilInitialized(ctx); err != nil {
 			return nil, err
 		}
-		if !pm.ExclusiveWorkerAssigned() {
+		if pm.ExclusiveWorkerWorkflowID() == "" {
 			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue assigned to a single-session worker")
 		}
 		partitionResp, err := pm.Describe(ctx, map[string]bool{"": true}, false, true, false, false, false)
@@ -2104,6 +2245,9 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 	ctx context.Context,
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (*matchingservice.DescribeVersionedTaskQueuesResponse, error) {
+	if len(request.GetVersionTaskQueues()) == 0 {
+		return &matchingservice.DescribeVersionedTaskQueuesResponse{}, nil
+	}
 	partition, err := tqid.PartitionFromProto(request.TaskQueue, request.GetNamespaceId(), request.TaskQueueType)
 	if err != nil {
 		return nil, err
@@ -2793,11 +2937,24 @@ func (e *matchingEngineImpl) SyncDeploymentUserData(
 func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 	ctx context.Context,
 	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
-) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+) (response *matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, retErr error) {
+	observation := e.newUserDataReplicationApplyObservation(req)
+	if observation != nil {
+		defer func() {
+			// A panic leaves both return values unset and is handled by the caller.
+			if response != nil || retErr != nil {
+				e.emitUserDataReplicationRootApply(req, observation, retErr)
+			}
+		}()
+	}
 	namespaceID := namespace.ID(req.GetNamespaceId())
 	ns, err := e.namespaceRegistry.GetNamespaceByID(namespaceID)
 	if err != nil {
 		return nil, err
+	}
+	if observation != nil {
+		observation.info.Namespace = ns.Name().String()
+		observation.stage = "partition_load"
 	}
 	taskQueueFamily, err := tqid.NewTaskQueueFamily(req.NamespaceId, req.GetTaskQueue())
 	if err != nil {
@@ -2811,11 +2968,21 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 		// Avoid setting a limit to allow the replication event to always be applied
 		TaskQueueLimitPerBuildId: 0,
 		Source:                   "ApplyTaskQueueUserDataReplicationEvent",
+		replicationObservation:   observation,
 	}
 	_, err = pm.GetUserDataManager().UpdateUserData(ctx, updateOptions, func(current *persistencespb.TaskQueueUserData) (*persistencespb.TaskQueueUserData, bool, error) {
 		incoming := req.GetUserData()
 		currentVersioningData := current.GetVersioningData()
 		incomingVersioningData := incoming.GetVersioningData()
+		if observation != nil {
+			observation.stage = "build_id_revival_visibility_check"
+			if incomingClock := incoming.GetClock(); incomingClock != nil {
+				observation.details["incoming_hlc"] = taskQueueUserDataClockDetails(incomingClock)
+			}
+			if currentClock := current.GetClock(); currentClock != nil {
+				observation.details["current_hlc"] = taskQueueUserDataClockDetails(currentClock)
+			}
+		}
 		_, buildIdsRemoved := GetBuildIdDeltas(currentVersioningData, incomingVersioningData)
 		var buildIdsToRevive []string
 		for _, buildId := range buildIdsRemoved {
@@ -2856,6 +3023,12 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			otherUserData = nil
 		}
 		mergedUserData, mergeConflicts := mergeTaskQueueUserDataDeployments(baseUserData, otherUserData)
+		if observation != nil {
+			observation.details["base_selection_reason"] = string(selectionReason)
+			observation.details["revision_merge_enabled"] = revisionMergeEnabled
+			observation.details["merge_deployment_data"] = shouldMergeDeploymentData
+			observation.details["merge_conflict_count"] = len(mergeConflicts)
+		}
 
 		// Merge V1 sets.
 		mergedVersioningData := MergeVersioningData(currentVersioningData, incomingVersioningData)
@@ -2874,6 +3047,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			incoming.GetClock(),
 		)
 
+		revivedBuildIDs := 0
 		for _, buildId := range buildIdsToRevive {
 			setIdx, buildIDIdx := worker_versioning.FindBuildId(mergedVersioningData, buildId)
 			if setIdx == -1 {
@@ -2881,6 +3055,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			}
 			set := mergedVersioningData.VersionSets[setIdx]
 			set.BuildIds[buildIDIdx] = e.reviveBuildId(ns, req.GetTaskQueue(), set.GetBuildIds()[buildIDIdx])
+			revivedBuildIDs++
 			mergedUserData.Clock = hlc.Max(mergedUserData.Clock, set.BuildIds[buildIDIdx].StateUpdateTimestamp)
 
 			setDefault := set.BuildIds[len(set.BuildIds)-1]
@@ -2889,6 +3064,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 				// x. We discovered we're still using the other one, so we revive it. now we also have to revive the default
 				// for set x, or it will be left with the wrong default.
 				set.BuildIds[len(set.BuildIds)-1] = e.reviveBuildId(ns, req.GetTaskQueue(), setDefault)
+				revivedBuildIDs++
 				mergedUserData.Clock = hlc.Max(mergedUserData.Clock, setDefault.StateUpdateTimestamp)
 			}
 		}
@@ -2897,9 +3073,75 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			// No need to keep the v1 tombstones around after replication.
 			mergedUserData.VersioningData = ClearTombstones(mergedVersioningData)
 		}
+		if observation != nil {
+			observation.details["revived_build_id_count"] = revivedBuildIDs
+			// Capture immutable snapshots while the cache is locked. Compare them when emitting the event.
+			observation.cachedUserData = current
+			observation.mergedUserData = mergedUserData
+		}
 		return mergedUserData, len(buildIdsToRevive) > 0, nil
 	})
 	return &matchingservice.ApplyTaskQueueUserDataReplicationEventResponse{}, err
+}
+
+func (e *matchingEngineImpl) userDataReplicationEventsEnabled() bool {
+	return e.eventLogger != nil && e.config.TaskQueueUserDataReplicationEvents != nil &&
+		e.config.TaskQueueUserDataReplicationEvents()
+}
+
+func (e *matchingEngineImpl) newUserDataReplicationApplyObservation(
+	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
+) *userDataReplicationApplyObservation {
+	if !e.userDataReplicationEventsEnabled() {
+		return nil
+	}
+	info := common.CloneProto(req.GetReplicationInfo())
+	if info == nil {
+		info = &matchingservice.TaskQueueUserDataReplicationInfo{
+			TargetCluster: e.clusterMeta.GetCurrentClusterName(),
+		}
+	}
+	info.CallId = uuid.NewString()
+	info.RootHost = e.hostInfoProvider.HostInfo().Identity()
+	return &userDataReplicationApplyObservation{
+		info:    info,
+		stage:   "namespace_lookup",
+		details: make(map[string]any),
+	}
+}
+
+func (e *matchingEngineImpl) emitUserDataReplicationRootApply(
+	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
+	observation *userDataReplicationApplyObservation,
+	err error,
+) {
+	if observation.mergedUserData != nil {
+		if summary := summarizeDeploymentMerge(req.GetUserData(), observation.cachedUserData, observation.mergedUserData); summary != nil {
+			observation.details["deployment_merge"] = summary
+		}
+	}
+	if err != nil {
+		observation.details["outcome"] = "failed"
+		observation.details["failure_stage"] = observation.stage
+	} else {
+		observation.details["outcome"] = "acknowledged"
+	}
+	wideevents.Emit(e.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataRootApply,
+		NamespaceID: req.GetNamespaceId(),
+		TaskQueue:   req.GetTaskQueue(),
+		Info:        observation.info,
+		Details:     observation.details,
+		Error:       err,
+	})
+}
+
+func taskQueueUserDataClockDetails(snapshot *clockspb.HybridLogicalClock) map[string]any {
+	return map[string]any{
+		"wall_clock": snapshot.GetWallClock(),
+		"version":    snapshot.GetVersion(),
+		"cluster_id": snapshot.GetClusterId(),
+	}
 }
 
 func (e *matchingEngineImpl) recordTaskQueueUserDataMergeConflicts(
@@ -3072,7 +3314,7 @@ func recordSessionWorkerQueueDrain(handler metrics.Handler, namespaceName string
 func (e *matchingEngineImpl) UpdateTaskQueueUserData(ctx context.Context, request *matchingservice.UpdateTaskQueueUserDataRequest) (*matchingservice.UpdateTaskQueueUserDataResponse, error) {
 	namespaceId := namespace.ID(request.NamespaceId)
 	var applied, conflicting bool
-	persistenceErr, ctxErr := e.userDataUpdateBatcher.Add(ctx, namespaceId, &userDataUpdate{
+	update := &userDataUpdate{
 		taskQueue: request.GetTaskQueue(),
 		update: persistence.SingleTaskQueueUserDataUpdate{
 			UserData:        request.UserData,
@@ -3081,7 +3323,13 @@ func (e *matchingEngineImpl) UpdateTaskQueueUserData(ctx context.Context, reques
 			Applied:         &applied,
 			Conflicting:     &conflicting,
 		},
-	})
+	}
+	if info := request.GetReplicationInfo(); info.GetCallId() != "" && e.userDataReplicationEventsEnabled() {
+		conflictVersion := int64(-1)
+		update.replicationInfo = info
+		update.update.ConflictVersion = &conflictVersion
+	}
+	persistenceErr, ctxErr := e.userDataUpdateBatcher.Add(ctx, namespaceId, update)
 	if ctxErr != nil {
 		// Return context errors as-is.
 		return nil, ctxErr
@@ -3161,6 +3409,16 @@ type nexusResult struct {
 	internalError            error
 }
 
+func (e *matchingEngineImpl) minDispatchTaskTimeout(nsName string, request *matchingservice.DispatchNexusTaskRequest) time.Duration {
+	// All worker commands allow the shorter dispatch buffer. Currently only WHN uses a
+	// short dispatch deadline: it is entirely in memory and fire-and-forget. Activity
+	// cancellation is persisted in the History task queue and keeps its longer dispatch timeout.
+	if request.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
+		return e.config.LatencySensitiveMinDispatchTimeout(nsName)
+	}
+	return e.config.MinDispatchTaskTimeout(nsName)
+}
+
 func (e *matchingEngineImpl) DispatchNexusTask(ctx context.Context, request *matchingservice.DispatchNexusTaskRequest) (*matchingservice.DispatchNexusTaskResponse, error) {
 	partition, err := tqid.PartitionFromProto(request.GetTaskQueue(), request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_NEXUS)
 	if err != nil {
@@ -3179,7 +3437,7 @@ func (e *matchingEngineImpl) DispatchNexusTask(ctx context.Context, request *mat
 		return nil, err
 	}
 	// Buffer the deadline so we can still respond with timeout if we hit the deadline while dispatching
-	ctx, cancel := contextutil.WithDeadlineBuffer(ctx, matching.DefaultTimeout, e.config.MinDispatchTaskTimeout(ns.Name().String()))
+	ctx, cancel := contextutil.WithDeadlineBuffer(ctx, matching.DefaultTimeout, e.minDispatchTaskTimeout(ns.Name().String(), request))
 	defer cancel()
 
 	// First allocate a result channel and register it so that when the task is completed locally (without forwarding) the
@@ -3470,10 +3728,12 @@ func (e *matchingEngineImpl) notifyNexusEndpointsOwnershipChange() {
 	e.nexusEndpointClient.notifyOwnershipChanged(isOwner)
 }
 
-func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, batch []*userDataUpdate) error {
+// applyUserDataUpdateBatch writes a batch of user data updates in one persistence request and
+// returns one result per item, in the same order as batch.
+func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceID namespace.ID, batch []*userDataUpdate) []error {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	// TODO: should use namespace name here
-	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceId.String()))
+	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceID.String()))
 	defer cancel()
 
 	// convert to map
@@ -3482,10 +3742,67 @@ func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, 
 		updatesMap[update.taskQueue] = &update.update
 	}
 
-	// now apply the batch of updates
-	return e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
-		NamespaceID: namespaceId.String(),
+	// If the batch has several updates for one task queue, only the last one is in the map.
+	// The others are not written.
+	results := make([]error, len(batch))
+	for i, update := range batch {
+		if updatesMap[update.taskQueue] != &update.update {
+			results[i] = errUserDataUpdateSuperseded
+		}
+	}
+
+	err := e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: namespaceID.String(),
 		Updates:     updatesMap,
+	})
+	for _, update := range batch {
+		if update.replicationInfo != nil {
+			e.emitUserDataReplicationTargetWrite(namespaceID, update, updatesMap[update.taskQueue] == &update.update, err)
+		}
+	}
+	for i := range results {
+		if results[i] == nil {
+			results[i] = err
+		}
+	}
+	return results
+}
+
+func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(
+	namespaceID namespace.ID,
+	input *userDataUpdate,
+	submitted bool,
+	batchErr error,
+) {
+	if !e.userDataReplicationEventsEnabled() {
+		return
+	}
+	update := &input.update
+	expectedVersion := update.UserData.GetVersion()
+	details := map[string]any{"expected_storage_version": expectedVersion}
+	switch {
+	case !submitted:
+		details["outcome"] = "overwritten_in_batch"
+	case *update.Applied:
+		details["outcome"] = "committed"
+		details["committed_storage_version"] = expectedVersion + 1
+	case *update.Conflicting:
+		details["outcome"] = "conditional_write_conflict"
+		if version := *update.ConflictVersion; version >= 0 {
+			details["observed_storage_version"] = version
+		}
+	default:
+		details["outcome"] = "unknown"
+		if batchErr != nil {
+			details["batch_error_code"] = wideevents.TaskQueueUserDataReplicationErrorCode(batchErr).String()
+		}
+	}
+	wideevents.Emit(e.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataTargetWrite,
+		NamespaceID: namespaceID.String(),
+		TaskQueue:   input.taskQueue,
+		Info:        input.replicationInfo,
+		Details:     details,
 	})
 }
 
@@ -3524,7 +3841,13 @@ func (e *matchingEngineImpl) pollTask(
 	partition tqid.Partition,
 	pollMetadata *pollMetadata,
 ) (*internalTask, bool, error) {
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, true, loadCausePoll)
+	singleSessionPoll := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+		pollMetadata.sessionOptions.GetSingleSession() != nil
+	// Check shutdown before partition admission so a late poll from a stopped worker instance cannot claim a slot.
+	if singleSessionPoll && pollMetadata.workerInstanceKey != "" && e.shutdownWorkers.Get(pollMetadata.workerInstanceKey) != nil {
+		return nil, false, errNoTasks
+	}
+	pm, _, err := e.getOrLoadTaskQueuePartitionManager(ctx, partition, true, loadCausePoll, singleSessionPoll)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3667,7 +3990,7 @@ func (e *matchingEngineImpl) unloadTaskQueuePartitionByKey(
 		e.partitionsLock.Unlock()
 		return false
 	}
-	delete(e.partitions, key)
+	e.removeTaskQueuePartitionLocked(key, namespace.ID(partition.NamespaceId()))
 	e.partitionsLock.Unlock()
 	foundTQM.Stop(unloadCause)
 	return true
@@ -4040,8 +4363,8 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 	ctx context.Context,
 	pollReq *workflowservice.PollActivityTaskQueueRequest,
 	task *internalTask,
+	limiters []*taskqueuespb.LimiterRef,
 ) (*historyservice.RecordActivityTaskStartedResponse, error) {
-
 	metrics.OperationCounter.With(e.metricsHandler).Record(
 		1,
 		metrics.OperationTag("RecordActivityTaskStarted"),
@@ -4077,6 +4400,7 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 		VersionDirective:           task.event.Data.VersionDirective,
 		TaskDispatchRevisionNumber: task.taskDispatchRevisionNumber,
 		ComponentRef:               task.event.Data.GetComponentRef(),
+		Limiters:                   limiters,
 	}
 
 	return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
@@ -4125,21 +4449,38 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 	return pm != nil && pm.HasPollerAfter("", time.Now().Add(-stickyPollerUnavailableWindow))
 }
 
-// checkBoundWorker returns StickyWorkerUnavailable when the multi-session worker that owns this sticky queue is dead,
-// so History unbinds the workflow. The worker counts as alive if it polled the queue recently, or if it still appears
-// in the worker heartbeat registry.
-func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager) error {
-	if stickyWorkerAvailable(pm) {
+// checkBoundWorker returns StickyWorkerUnavailable when the worker that owns this sticky queue is gone, so History
+// sends the task or query elsewhere:
+//   - no session directive: an ordinary sticky worker is gone if it has not polled the queue recently.
+//   - multi-session binding: the worker is alive if it polled the queue recently, or if it still appears in the worker
+//     heartbeat registry; otherwise History unbinds the workflow for a task, and answers a query from the normal queue.
+//   - exclusive binding: never checked; its activity tasks and queries wait for their worker. AddWorkflowTask checks an
+//     exclusive binding's workflow tasks against the queue's assigned workflow instead.
+func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
+	switch {
+	case sessionDirective == nil:
+		// No session directive
+		if !stickyWorkerAvailable(pm) {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
+		return nil
+	case sessionDirective.GetIsExclusiveWorkerAssigned():
+		// Exclusive workers: activity tasks and queries
+		return nil
+	default:
+		// Multi-session workers
+		if stickyWorkerAvailable(pm) {
+			return nil
+		}
+		available, err := e.boundWorkerAvailable(ctx, pm)
+		if err != nil {
+			return err
+		}
+		if !available {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
 		return nil
 	}
-	available, err := e.boundWorkerAvailable(ctx, pm)
-	if err != nil {
-		return err
-	}
-	if !available {
-		return serviceerrors.NewStickyWorkerUnavailable()
-	}
-	return nil
 }
 
 // boundWorkerAvailable reports whether the worker that owns this sticky queue is alive according to its heartbeats.
@@ -4154,7 +4495,8 @@ func (e *matchingEngineImpl) boundWorkerAvailable(ctx context.Context, pm taskQu
 	// A multi-session worker's sticky queue is named after its instance key.
 	workerInstanceKey := pm.Partition().RpcName()
 
-	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips
+	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips; every query on a workflow whose worker
+	// hasn't polled recently also makes one.
 	_, err := e.matchingRawClient.DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
 		NamespaceId: pm.Namespace().ID().String(),
 		Request: &workflowservice.DescribeWorkerRequest{
@@ -4181,6 +4523,21 @@ func buildRateLimitConfig(update *workflowservice.UpdateTaskQueueConfigRequest_R
 	}
 	return &taskqueuepb.RateLimitConfig{
 		RateLimit: rateLimit,
+		Metadata: &taskqueuepb.ConfigMetadata{
+			Reason:         update.GetReason(),
+			UpdateTime:     updateTime,
+			UpdateIdentity: updateIdentity,
+		},
+	}
+}
+
+func buildConcurrencyLimitConfig(update *workflowservice.UpdateTaskQueueConfigRequest_ConcurrencyLimitUpdate, updateTime *timestamppb.Timestamp, updateIdentity string) *taskqueuepb.ConcurrencyLimitConfig {
+	var concurrencyLimit *taskqueuepb.ConcurrencyLimit
+	if limit := update.GetConcurrencyLimit(); limit != nil {
+		concurrencyLimit = &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: limit.GetConcurrentTasks()}
+	}
+	return &taskqueuepb.ConcurrencyLimitConfig{
+		ConcurrencyLimit: concurrencyLimit,
 		Metadata: &taskqueuepb.ConfigMetadata{
 			Reason:         update.GetReason(),
 			UpdateTime:     updateTime,
@@ -4262,6 +4619,17 @@ func (e *matchingEngineImpl) UpdateTaskQueueConfig(
 		return nil, err
 	}
 	taskQueueType := request.UpdateTaskqueueConfig.GetTaskQueueType()
+	if lim := request.GetUpdateTaskqueueConfig().GetUpdateQueueConcurrencyLimit().GetConcurrencyLimit(); lim != nil {
+		if taskQueueType != enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits can only be set on activity task queues")
+		} else if ns, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(request.GetNamespaceId())); err != nil {
+			return nil, err
+		} else if !e.config.EnableTaskQueueConcurrencyLimits(ns.String()) {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits are disabled for this namespace")
+		} else if maxLimit := e.config.MaxTaskQueueConcurrencyLimit(ns.String()); lim.GetConcurrentTasks() < 0 || int(lim.GetConcurrentTasks()) > maxLimit {
+			return nil, serviceerror.NewInvalidArgumentf("Task queue concurrency limit must be between 0 and %d", maxLimit)
+		}
+	}
 	// Get the partition manager for the root workflow partition of the task queue family.
 	// Configuration updates are applied here and eventually propagate,
 	// to all partitions and associated activity task queues of the same task queue family.
@@ -4306,6 +4674,11 @@ func (e *matchingEngineImpl) UpdateTaskQueueConfig(
 			// Fairness Queue Rate Limit
 			if fkrl := updateTaskQueueConfig.GetUpdateFairnessKeyRateLimitDefault(); fkrl != nil {
 				cfg.FairnessKeysRateLimitDefault = buildRateLimitConfig(fkrl, protoTs, updateIdentity)
+			}
+
+			// Queue Concurrency Limit
+			if qcl := updateTaskQueueConfig.GetUpdateQueueConcurrencyLimit(); qcl != nil {
+				cfg.QueueConcurrencyLimit = buildConcurrencyLimitConfig(qcl, protoTs, updateIdentity)
 			}
 
 			// Fairness Weight Overrides

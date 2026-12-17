@@ -7,12 +7,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/junit"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestRunnerSanitizeAndParseArgs(t *testing.T) {
-	t.Run("Passthrough", func(t *testing.T) {
+type runnerSuite struct {
+	parallelsuite.Suite[*runnerSuite]
+}
+
+func TestRunner(t *testing.T) {
+	parallelsuite.Run(t, &runnerSuite{})
+}
+
+func (s *runnerSuite) TestRunnerSanitizeAndParseArgs() {
+	s.Run("Passthrough", func(s *runnerSuite) {
 		r := newRunner()
 		args, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -24,8 +32,8 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.NoError(t, err)
-		require.Equal(t, []string{
+		s.NoError(err)
+		s.Equal([]string{
 			"--junitfile=test.xml",
 			"-foo",
 			"bar",
@@ -34,12 +42,12 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		}, args)
-		require.Equal(t, "test.xml", r.junitOutputPath)
-		require.Equal(t, 3, r.maxAttempts)
-		require.Equal(t, "test.cover.out", r.coverProfilePath)
+		s.Equal("test.xml", r.junitOutputPath)
+		s.Equal(3, r.maxAttempts)
+		s.Equal("test.cover.out", r.coverProfilePath)
 	})
 
-	t.Run("TotalTimeout", func(t *testing.T) {
+	s.Run("TotalTimeout", func(s *runnerSuite) {
 		r := newRunner()
 		args, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -49,13 +57,13 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-timeout=35m",
 			"-coverprofile=test.cover.out",
 		})
-		require.NoError(t, err)
-		require.Equal(t, 39*time.Minute, r.totalTimeout)
-		require.NotContains(t, args, "--total-timeout=39m")
-		require.Contains(t, args, "-timeout=35m")
+		s.NoError(err)
+		s.Equal(39*time.Minute, r.totalTimeout)
+		s.NotContains(args, "--total-timeout=39m")
+		s.Contains(args, "-timeout=35m")
 	})
 
-	t.Run("TotalTimeoutNotSetWhenNoGoTestTimeout", func(t *testing.T) {
+	s.Run("TotalTimeoutNotSetWhenNoGoTestTimeout", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -63,11 +71,11 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"--",
 			"-coverprofile=test.cover.out",
 		})
-		require.NoError(t, err)
-		require.Zero(t, r.totalTimeout)
+		s.NoError(err)
+		s.Zero(r.totalTimeout)
 	})
 
-	t.Run("TotalTimeoutInvalid", func(t *testing.T) {
+	s.Run("TotalTimeoutInvalid", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -76,10 +84,10 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"--",
 			"-coverprofile=test.cover.out",
 		})
-		require.ErrorContains(t, err, `invalid argument "--total-timeout="`)
+		s.ErrorContains(err, `invalid argument "--total-timeout="`)
 	})
 
-	t.Run("GoTestSumPathMissing", func(t *testing.T) {
+	s.Run("GoTestSumPathMissing", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--junitfile=test.xml",
@@ -91,10 +99,10 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.ErrorContains(t, err, `missing required argument "--gotestsum-path="`)
+		s.ErrorContains(err, `missing required argument "--gotestsum-path="`)
 	})
 
-	t.Run("AttemptsInvalid1", func(t *testing.T) {
+	s.Run("AttemptsInvalid1", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -106,10 +114,10 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.ErrorContains(t, err, `invalid argument "--max-attempts=": must be greater than zero`)
+		s.ErrorContains(err, `invalid argument "--max-attempts=": must be greater than zero`)
 	})
 
-	t.Run("AttemptsInvalid2", func(t *testing.T) {
+	s.Run("AttemptsInvalid2", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -121,12 +129,12 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.ErrorContains(t, err, `invalid argument "--max-attempts=": strconv.Atoi: parsing "invalid"`)
+		s.ErrorContains(err, `invalid argument "--max-attempts=": strconv.Atoi: parsing "invalid"`)
 	})
 
-	t.Run("FullRerunThreshold", func(t *testing.T) {
+	s.Run("FullRerunThreshold", func(s *runnerSuite) {
 		r := newRunner()
-		require.Equal(t, defaultFullRerunThreshold, r.fullRerunThreshold)
+		s.Equal(defaultFullRerunThreshold, r.fullRerunThreshold)
 		args, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
 			"--junitfile=test.xml",
@@ -134,12 +142,12 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"--",
 			"-coverprofile=test.cover.out",
 		})
-		require.NoError(t, err)
-		require.Equal(t, 5, r.fullRerunThreshold)
-		require.Equal(t, []string{"--junitfile=test.xml", "--", "-coverprofile=test.cover.out"}, args) // the flag is stripped
+		s.NoError(err)
+		s.Equal(5, r.fullRerunThreshold)
+		s.Equal([]string{"--junitfile=test.xml", "--", "-coverprofile=test.cover.out"}, args) // the flag is stripped
 	})
 
-	t.Run("FullRerunThresholdInvalid", func(t *testing.T) {
+	s.Run("FullRerunThresholdInvalid", func(s *runnerSuite) {
 		for _, tc := range []struct{ value, want string }{
 			{"invalid", `invalid argument "--full-rerun-threshold=": strconv.Atoi: parsing "invalid"`},
 			{"-1", `invalid argument "--full-rerun-threshold=": must not be negative`},
@@ -152,21 +160,21 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 				"--",
 				"-coverprofile=test.cover.out",
 			})
-			require.ErrorContains(t, err, tc.want)
+			s.ErrorContains(err, tc.want)
 		}
 	})
 
-	t.Run("FullRerunThresholdOnlyForTest", func(t *testing.T) {
+	s.Run("FullRerunThresholdOnlyForTest", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(summaryCommand, []string{
 			"--junit-glob=*.xml",
 			"--summary-output-dir=out",
 			"--full-rerun-threshold=5",
 		})
-		require.ErrorContains(t, err, `argument "--full-rerun-threshold=" is only valid for command "test"`)
+		s.ErrorContains(err, `argument "--full-rerun-threshold=" is only valid for command "test"`)
 	})
 
-	t.Run("JunitfileMissing", func(t *testing.T) {
+	s.Run("JunitfileMissing", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			// missing:
@@ -178,10 +186,10 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			"-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.ErrorContains(t, err, `missing required argument "--junitfile="`)
+		s.ErrorContains(err, `missing required argument "--junitfile="`)
 	})
 
-	t.Run("CoverprofileMissing", func(t *testing.T) {
+	s.Run("CoverprofileMissing", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
 			"--gotestsum-path=/bin/gotestsum",
@@ -194,73 +202,73 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 			// "-coverprofile=test.cover.out",
 			"baz",
 		})
-		require.ErrorContains(t, err, `missing required argument "-coverprofile="`)
+		s.ErrorContains(err, `missing required argument "-coverprofile="`)
 	})
 
-	t.Run("WriteSummaryRequiresJunitGlob", func(t *testing.T) {
+	s.Run("WriteSummaryRequiresJunitGlob", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(summaryCommand, nil)
-		require.ErrorContains(t, err, `missing required argument "--junit-glob="`)
+		s.ErrorContains(err, `missing required argument "--junit-glob="`)
 	})
 
-	t.Run("ReportCrashRequiresJunitfile", func(t *testing.T) {
+	s.Run("ReportCrashRequiresJunitfile", func(s *runnerSuite) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(crashReportCommand, []string{
 			"--crashreportname=my-test",
 		})
-		require.ErrorContains(t, err, `missing required argument "--junitfile="`)
+		s.ErrorContains(err, `missing required argument "--junitfile="`)
 	})
 }
 
-func TestStripRunFromArgs(t *testing.T) {
-	t.Run("OneArg", func(t *testing.T) {
+func (s *runnerSuite) TestStripRunFromArgs() {
+	s.Run("OneArg", func(s *runnerSuite) {
 		args := stripRunFromArgs([]string{"-foo", "bar", "-run=A"})
-		require.Equal(t, []string{"-foo", "bar"}, args)
+		s.Equal([]string{"-foo", "bar"}, args)
 	})
 
-	t.Run("TwoArgs", func(t *testing.T) {
+	s.Run("TwoArgs", func(s *runnerSuite) {
 		args := stripRunFromArgs([]string{"-foo", "bar", "-run", "A"})
-		require.Equal(t, []string{"-foo", "bar"}, args)
+		s.Equal([]string{"-foo", "bar"}, args)
 	})
 }
 
-func TestWriteCurrentReport(t *testing.T) {
+func (s *runnerSuite) TestWriteCurrentReport() {
 	out, err := os.CreateTemp("", "junit-report-*.xml")
-	require.NoError(t, err)
+	s.NoError(err)
 	defer func() { _ = os.Remove(out.Name()) }()
 
 	r := newRunner()
 	r.junitOutputPath = out.Name()
 
 	// Simulate attempt 1 completing with failures.
-	j1 := mustReadReportFixture(t, "testdata/junit-attempt-1.xml")
+	j1 := mustReadReportFixture(s.T(), "testdata/junit-attempt-1.xml")
 	a1 := r.newAttempt()
 	a1.junitReport = j1
 
 	r.writeCurrentReport()
 
 	result, err := readReport(out.Name())
-	require.NoError(t, err)
-	require.Equal(t, 2, result.Failures)
-	require.Len(t, result.Suites, 1)
+	s.NoError(err)
+	s.Equal(2, result.Failures)
+	s.Len(result.Suites, 1)
 
 	// Simulate attempt 2 also completing. The intermediate write should now
 	// contain failures from both attempts, so that if the process is killed
 	// before attempt 3 the file on disk already has the full picture.
-	j2 := mustReadReportFixture(t, "testdata/junit-attempt-2.xml")
+	j2 := mustReadReportFixture(s.T(), "testdata/junit-attempt-2.xml")
 	a2 := r.newAttempt()
 	a2.junitReport = j2
 
 	r.writeCurrentReport()
 
 	result2, err := readReport(out.Name())
-	require.NoError(t, err)
-	require.Equal(t, 4, result2.Failures) // 2 from attempt 1 + 2 from attempt 2
-	require.Len(t, result2.Suites, 2)
+	s.NoError(err)
+	s.Equal(4, result2.Failures) // 2 from attempt 1 + 2 from attempt 2
+	s.Len(result2.Suites, 2)
 }
 
-func TestRunnerReportCrash(t *testing.T) {
-	dir := t.TempDir()
+func (s *runnerSuite) TestRunnerReportCrash() {
+	dir := s.T().TempDir()
 	out := filepath.Join(dir, "junit-report.xml")
 
 	r := newRunner()
@@ -268,26 +276,26 @@ func TestRunnerReportCrash(t *testing.T) {
 		"--junitfile=" + out,
 		"--crashreportname=my-test",
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	r.reportCrash()
-	requireReportEquals(t, "testdata/junit-crash-output.xml", out)
+	requireReportEquals(s.T(), "testdata/junit-crash-output.xml", out)
 }
 
-func TestRunnerPrintSummary(t *testing.T) {
-	dir := t.TempDir()
-	report1 := mustReadReportFixture(t, "testdata/junit-single-failure.xml")
+func (s *runnerSuite) TestRunnerPrintSummary() {
+	dir := s.T().TempDir()
+	report1 := mustReadReportFixture(s.T(), "testdata/junit-single-failure.xml")
 	report1.Suites[0].Name = "SuiteA"
 	report1.Suites[0].Testcases[0].Name = "TestAlpha"
 	report1.Suites[0].Testcases[0].Failure.Type = string(failureTypeFailed)
 	report1.Suites[0].Testcases[0].Failure.Data = "alpha failure"
-	require.NoError(t, junit.Write(filepath.Join(dir, "junit.alpha.xml"), &report1.Testsuites))
-	report2 := mustReadReportFixture(t, "testdata/junit-single-failure.xml")
+	s.NoError(junit.Write(filepath.Join(dir, "junit.alpha.xml"), &report1.Testsuites))
+	report2 := mustReadReportFixture(s.T(), "testdata/junit-single-failure.xml")
 	report2.Suites[0].Name = "SuiteB"
 	report2.Suites[0].Testcases[0].Name = "TestBeta"
 	report2.Suites[0].Testcases[0].Failure.Type = string(failureTypeFailed)
 	report2.Suites[0].Testcases[0].Failure.Data = "beta failure"
-	require.NoError(t, junit.Write(filepath.Join(dir, "junit.beta.xml"), &report2.Testsuites))
+	s.NoError(junit.Write(filepath.Join(dir, "junit.beta.xml"), &report2.Testsuites))
 
 	r := newRunner()
 	summaryMarkdownPath := filepath.Join(dir, "test-summary.md")
@@ -296,34 +304,34 @@ func TestRunnerPrintSummary(t *testing.T) {
 		"--junit-glob=" + filepath.Join(dir, "junit.*.xml"),
 		"--summary-output-dir=" + dir,
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
-	require.NoError(t, r.generateSummary())
+	s.NoError(r.generateSummary())
 	body, err := os.ReadFile(summaryMarkdownPath)
-	require.NoError(t, err)
-	require.Equal(t, 1, strings.Count(string(body), "<table>"))
-	require.Contains(t, string(body), "TestAlpha")
-	require.Contains(t, string(body), "TestBeta")
+	s.NoError(err)
+	s.Equal(1, strings.Count(string(body), "<table>"))
+	s.Contains(string(body), "TestAlpha")
+	s.Contains(string(body), "TestBeta")
 
 	jsonBody, err := os.ReadFile(summaryJSONPath)
-	require.NoError(t, err)
-	require.Contains(t, string(jsonBody), `"name": "TestAlpha"`)
-	require.Contains(t, string(jsonBody), `"name": "TestBeta"`)
+	s.NoError(err)
+	s.Contains(string(jsonBody), `"name": "TestAlpha"`)
+	s.Contains(string(jsonBody), `"name": "TestBeta"`)
 }
 
-func TestRunnerPrintSummarySkipsEmptySummary(t *testing.T) {
-	dir := t.TempDir()
-	report := mustReadReportFixture(t, "testdata/junit-empty.xml")
-	require.NoError(t, junit.Write(filepath.Join(dir, "junit.empty.xml"), &report.Testsuites))
+func (s *runnerSuite) TestRunnerPrintSummarySkipsEmptySummary() {
+	dir := s.T().TempDir()
+	report := mustReadReportFixture(s.T(), "testdata/junit-empty.xml")
+	s.NoError(junit.Write(filepath.Join(dir, "junit.empty.xml"), &report.Testsuites))
 
 	r := newRunner()
 	_, err := r.sanitizeAndParseArgs(summaryCommand, []string{
 		"--junit-glob=" + filepath.Join(dir, "junit.*.xml"),
 		"--summary-output-dir=" + dir,
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
-	require.NoError(t, r.generateSummary())
-	require.NoFileExists(t, filepath.Join(dir, "test-summary.md"))
-	require.NoFileExists(t, filepath.Join(dir, "test-summary.json"))
+	s.NoError(r.generateSummary())
+	s.NoFileExists(filepath.Join(dir, "test-summary.md"))
+	s.NoFileExists(filepath.Join(dir, "test-summary.json"))
 }

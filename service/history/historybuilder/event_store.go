@@ -43,7 +43,9 @@ type EventStore struct {
 	// scheduled to started event ID mapping
 	scheduledIDToStartedID map[int64]int64
 	// request id to event ID mapping
-	requestIDToEventID map[string]int64
+	requestIDToEventID     map[string]int64
+	callbackMirrorEventIDs map[CallbackMirrorEventKey]int64
+	updateCallbackEventIDs map[UpdateCallbackRequestKey]int64
 
 	metricsHandler metrics.Handler
 }
@@ -164,9 +166,28 @@ func (b *EventStore) SizeInBytesOfBufferedEvents() int {
 	return size
 }
 
-func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]int64) {
+// BufferedEventIndex returns the zero-based index of an event added to the current buffer.
+func (b *EventStore) BufferedEventIndex(event *historypb.HistoryEvent) (int32, bool) {
+	for i, bufferedEvent := range slices.Backward(b.memBufferBatch) {
+		if bufferedEvent == event {
+			return int32(len(b.dbBufferBatch) + i), true
+		}
+	}
+	return 0, false
+}
+
+func (b *EventStore) bufferedEventIDs() BufferedEventIDs {
+	return BufferedEventIDs{
+		ScheduledIDToStartedID:   b.scheduledIDToStartedID,
+		LegacyRequestIDToEventID: b.requestIDToEventID,
+		CallbackMirrorEventIDs:   b.callbackMirrorEventIDs,
+		UpdateCallbackEventIDs:   b.updateCallbackEventIDs,
+	}
+}
+
+func (b *EventStore) FlushBufferToCurrentBatch() BufferedEventIDs {
 	if len(b.dbBufferBatch) == 0 && len(b.memBufferBatch) == 0 {
-		return b.scheduledIDToStartedID, b.requestIDToEventID
+		return b.bufferedEventIDs()
 	}
 
 	b.assertMutable()
@@ -178,7 +199,7 @@ func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]in
 		// above will generate 2 then 1
 		b.dbBufferBatch = nil
 		b.memBufferBatch = nil
-		return b.scheduledIDToStartedID, b.requestIDToEventID
+		return b.bufferedEventIDs()
 	}
 
 	b.dbClearBuffer = b.dbClearBuffer || len(b.dbBufferBatch) > 0
@@ -188,21 +209,22 @@ func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]in
 
 	// 0th reorder events in case casandra reorder the buffered events
 	// TODO eventually remove this ordering
-	bufferBatch = b.reorderBuffer(bufferBatch)
+	reorderedBatch := b.reorderBuffer(bufferBatch)
 
 	// 1st assign event ID
-	for _, event := range bufferBatch {
+	for _, event := range reorderedBatch {
 		event.EventId = b.AllocateEventID()
 	}
 
 	// 2nd wire event ID, e.g. activity, child workflow
-	b.wireEventIDs(bufferBatch)
+	b.wireEventIDs(reorderedBatch)
+	b.wireRequestEventIDs(bufferBatch)
 
-	for _, event := range bufferBatch {
+	for _, event := range reorderedBatch {
 		b.appendToLatestBatch(event)
 	}
 
-	return b.scheduledIDToStartedID, b.requestIDToEventID
+	return b.bufferedEventIDs()
 }
 
 func (b *EventStore) FlushAndCreateNewBatch() {
@@ -224,7 +246,7 @@ func (b *EventStore) Finish(
 	}()
 
 	if flushBufferEvent {
-		_, _ = b.FlushBufferToCurrentBatch()
+		b.FlushBufferToCurrentBatch()
 	}
 	b.FlushAndCreateNewBatch()
 
@@ -233,8 +255,7 @@ func (b *EventStore) Finish(
 	dbBufferBatch := b.memBufferBatch
 	memBufferBatch := b.dbBufferBatch
 	memBufferBatch = append(memBufferBatch, dbBufferBatch...)
-	scheduledIDToStartedID := b.scheduledIDToStartedID
-	requestIDToEventID := b.requestIDToEventID
+	bufferedEventIDs := b.bufferedEventIDs()
 
 	b.memEventsBatches = nil
 	b.memBufferBatch = nil
@@ -243,18 +264,20 @@ func (b *EventStore) Finish(
 	b.dbClearBuffer = false
 	b.dbBufferBatch = nil
 	b.scheduledIDToStartedID = nil
+	b.requestIDToEventID = nil
+	b.callbackMirrorEventIDs = nil
+	b.updateCallbackEventIDs = nil
 
 	if err := b.assignTaskIDs(dbEventsBatches); err != nil {
 		return nil, err
 	}
 
 	return &HistoryMutation{
-		DBEventsBatches:        dbEventsBatches,
-		DBClearBuffer:          dbClearBuffer,
-		DBBufferBatch:          dbBufferBatch,
-		MemBufferBatch:         memBufferBatch,
-		ScheduledIDToStartedID: scheduledIDToStartedID,
-		RequestIDToEventID:     requestIDToEventID,
+		DBEventsBatches:  dbEventsBatches,
+		DBClearBuffer:    dbClearBuffer,
+		DBBufferBatch:    dbBufferBatch,
+		MemBufferBatch:   memBufferBatch,
+		BufferedEventIDs: bufferedEventIDs,
 	}, nil
 }
 
@@ -444,24 +467,60 @@ func (b *EventStore) wireEventIDs(
 				attributes.StartedEventId = startedEventID
 			}
 
+		}
+	}
+}
+
+func (b *EventStore) wireRequestEventIDs(bufferEvents []*historypb.HistoryEvent) {
+	for i, event := range bufferEvents {
+		switch event.GetEventType() {
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
 			attributes := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 			if attributes.GetAttachedRequestId() != "" {
-				b.requestIDToEventID[attributes.AttachedRequestId] = event.GetEventId()
+				b.requestIDToEventID[attributes.GetAttachedRequestId()] = event.GetEventId()
 			}
 			// Request IDs of duplicate updates are recorded per update, not on the event.
 			for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
-				if updateOptions.GetAttachedRequestId() != "" {
-					b.requestIDToEventID[updateOptions.AttachedRequestId] = event.GetEventId()
+				if requestID := updateOptions.GetAttachedRequestId(); requestID != "" {
+					b.requestIDToEventID[requestID] = event.GetEventId()
 				}
+				b.recordUpdateAttachmentEventID(event, int32(i), updateOptions.GetUpdateId(), updateOptions.GetAttachedRequestId(), len(updateOptions.GetAttachedCompletionCallbacks()) > 0)
 			}
+
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+			request := event.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest()
+			b.recordUpdateAttachmentEventID(event, int32(i), request.GetMeta().GetUpdateId(), request.GetRequestId(), len(request.GetCompletionCallbacks()) > 0)
 
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
 			attributes := event.GetWorkflowExecutionSignaledEventAttributes()
 			if attributes.GetRequestId() != "" {
-				b.requestIDToEventID[attributes.RequestId] = event.GetEventId()
+				b.requestIDToEventID[attributes.GetRequestId()] = event.GetEventId()
 			}
+		default:
+			// Other buffered events do not carry a request ID that needs repair.
 		}
+	}
+}
+
+func (b *EventStore) recordUpdateAttachmentEventID(event *historypb.HistoryEvent, index int32, updateID, requestID string, hasCallbacks bool) {
+	if requestID == "" || !hasCallbacks {
+		return
+	}
+	if b.callbackMirrorEventIDs == nil {
+		b.callbackMirrorEventIDs = make(map[CallbackMirrorEventKey]int64)
+	}
+	b.callbackMirrorEventIDs[CallbackMirrorEventKey{
+		RequestID:          requestID,
+		EventType:          event.GetEventType(),
+		BufferedEventIndex: index,
+	}] = event.GetEventId()
+	if b.updateCallbackEventIDs == nil {
+		b.updateCallbackEventIDs = make(map[UpdateCallbackRequestKey]int64)
+	}
+	key := UpdateCallbackRequestKey{UpdateID: updateID, RequestID: requestID, EventType: event.GetEventType()}
+	// Keep the first event of this type so repair can match the stored reference.
+	if _, exists := b.updateCallbackEventIDs[key]; !exists {
+		b.updateCallbackEventIDs[key] = event.GetEventId()
 	}
 }
 

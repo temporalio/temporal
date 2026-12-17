@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
@@ -242,6 +243,48 @@ func TestHandlerBatchCanceledLaterCaller(t *testing.T) {
 			Generation:     1,
 			ReserveSuccess: []bool{true},
 		}, res.res)
+	})
+}
+
+func TestHandlerBatchCanceledFirstCaller(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newBatchTestHandler(t, 2)
+		type updateCall struct {
+			err      error
+			deadline time.Time
+		}
+		calls := make(chan updateCall, 1)
+		notFound := serviceerror.NewNotFound("limiter not found")
+		engine := chasm.NewMockEngine(gomock.NewController(t))
+		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+				deadline, _ := ctx.Deadline()
+				calls <- updateCall{err: ctx.Err(), deadline: deadline}
+				return nil, notFound
+			},
+		)
+		engineCtx := chasm.NewEngineContext(t.Context(), engine)
+		req := &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId: "namespace",
+			Key:         "limiter",
+			CommitSlots: []string{"slot"},
+		}
+
+		firstCtx, cancelFirst := context.WithTimeout(engineCtx, time.Minute)
+		defer cancelFirst()
+		first := callBatchAsync(firstCtx, h, req)
+		synctest.Wait() // The first request is waiting in the batch.
+		cancelFirst()
+		require.ErrorIs(t, await.Rcv(t, first).err, context.Canceled)
+		lateDeadline := time.Now().Add(time.Hour)
+		secondCtx, cancelSecond := context.WithDeadline(engineCtx, lateDeadline)
+		defer cancelSecond()
+		second := callBatchAsync(secondCtx, h, req)
+
+		// The batch runs with the latest deadline and is not canceled by the first caller.
+		require.Equal(t, updateCall{deadline: lateDeadline}, await.Rcv(t, calls))
+		require.ErrorIs(t, await.Rcv(t, second).err, notFound)
 	})
 }
 
@@ -634,6 +677,53 @@ func TestUpdateFnPreservesPerRequestResults(t *testing.T) {
 	require.Equal(t, []bool{true, false}, ress[1].ReserveSuccess)
 	require.Equal(t, int64(1), ress[0].Generation)
 	require.Equal(t, int64(1), ress[1].Generation)
+}
+
+func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
+	now := time.Now().UTC()
+	c := newTestComponent(5)
+	ownerA := workflowEventOwner("wf-a", "run-a", 1)
+	ownerB := workflowEventOwner("wf-b", "run-b", 2)
+	ownerC := workflowEventOwner("wf-c", "run-c", 3)
+
+	_, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a", "b"},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA, ownerB},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			// owners list shorter than slots: "d" gets no owner
+			ReserveSlots:      []string{"c", "d"},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"e"},
+		}},
+	}})
+	require.NoError(t, err)
+
+	owners := map[string]*taskqueuespb.SlotOwner{}
+	for _, slot := range c.GetSlots() {
+		owners[slot.GetSlotId()] = slot.GetOwner()
+	}
+	require.Len(t, owners, 5)
+	protorequire.ProtoEqual(t, ownerA, owners["a"])
+	protorequire.ProtoEqual(t, ownerB, owners["b"])
+	protorequire.ProtoEqual(t, ownerC, owners["c"])
+	require.Nil(t, owners["d"])
+	require.Nil(t, owners["e"])
+}
+
+func TestUpdateFnIgnoresEmptyOwnerPadding(t *testing.T) {
+	c := newTestComponent(2)
+	_, err := testUpdateFn(c, newTestMutableContext(time.Now().UTC()), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a"},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{{}},
+		}},
+	}})
+	require.NoError(t, err)
+	require.Nil(t, c.GetSlots()[0].GetOwner())
 }
 
 func TestUpdateFnCancelAndReleaseFreeCapacityBeforeReserve(t *testing.T) {

@@ -3000,6 +3000,16 @@ func TestCreateDelegatedBatchRequest(t *testing.T) {
 			},
 		},
 		{
+			name:      "terminate Nexus operations",
+			batchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
+				op, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation)
+				require.True(t, ok)
+				require.Equal(t, adminRequest.GetIdentity(), op.TerminateNexusOperationsOperation.GetIdentity())
+				require.Equal(t, adminRequest.GetReason(), op.TerminateNexusOperationsOperation.GetReason())
+			},
+		},
+		{
 			name:      "delete workflows",
 			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_WORKFLOW,
 			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
@@ -3013,6 +3023,14 @@ func TestCreateDelegatedBatchRequest(t *testing.T) {
 			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY,
 			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
 				_, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation)
+				require.True(t, ok)
+			},
+		},
+		{
+			name:      "delete Nexus operations",
+			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION,
+			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
+				_, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation)
 				require.True(t, ok)
 			},
 		},
@@ -3072,6 +3090,11 @@ func TestCreateDelegatedBatchRequestConvertsExecutions(t *testing.T) {
 			name:          "activity operation",
 			batchType:     enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
 			executionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		},
+		{
+			name:          "Nexus operation",
+			batchType:     enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			executionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
 		},
 	}
 
@@ -3352,6 +3375,77 @@ func TestStartAdminBatchOperationRejectsInvalidAllNamespacesQuery(t *testing.T) 
 			var invalidArgument *serviceerror.InvalidArgument
 			require.ErrorAs(t, err, &invalidArgument)
 			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func (s *adminHandlerSuite) TestDeleteWorkflowExecutionNamespaceResolution() {
+	for _, tc := range []struct {
+		name            string
+		namespace       string
+		namespaceID     string
+		expectsRegistry bool
+		wantNamespaceID string
+		wantErr         string
+	}{
+		{
+			// The registry is not consulted. It cannot resolve a deleted namespace.
+			name:            "ID only",
+			namespaceID:     s.namespaceID.String(),
+			wantNamespaceID: s.namespaceID.String(),
+		},
+		{
+			name:            "name and matching ID",
+			namespace:       s.namespace.String(),
+			namespaceID:     s.namespaceID.String(),
+			expectsRegistry: true,
+			wantNamespaceID: s.namespaceID.String(),
+		},
+		{
+			name:            "name and mismatched ID",
+			namespace:       s.namespace.String(),
+			namespaceID:     "deadd0d0-c001-face-d00d-111111111111",
+			expectsRegistry: true,
+			wantErr:         "different namespaces",
+		},
+		{
+			name:    "neither name nor ID",
+			wantErr: "Namespace is not set",
+		},
+	} {
+		s.Run(tc.name, func() {
+			if tc.expectsRegistry {
+				s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
+			}
+			if tc.wantNamespaceID != "" {
+				s.mockHistoryClient.EXPECT().ForceDeleteWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(
+						_ context.Context,
+						req *historyservice.ForceDeleteWorkflowExecutionRequest,
+						_ ...grpc.CallOption,
+					) (*historyservice.ForceDeleteWorkflowExecutionResponse, error) {
+						s.Require().Equal(tc.wantNamespaceID, req.GetNamespaceId())
+						return &historyservice.ForceDeleteWorkflowExecutionResponse{
+							Response: &adminservice.DeleteWorkflowExecutionResponse{},
+						}, nil
+					})
+			}
+
+			resp, err := s.handler.DeleteWorkflowExecution(context.Background(), &adminservice.DeleteWorkflowExecutionRequest{
+				Namespace:   tc.namespace,
+				NamespaceId: tc.namespaceID,
+				Execution:   &commonpb.WorkflowExecution{WorkflowId: "wf-id"},
+			})
+
+			if tc.wantErr != "" {
+				var invalidArgument *serviceerror.InvalidArgument
+				s.Require().ErrorAs(err, &invalidArgument)
+				s.Require().ErrorContains(err, tc.wantErr)
+				s.Require().Nil(resp)
+				return
+			}
+			s.Require().NoError(err)
+			protorequire.ProtoEqual(s.T(), &adminservice.DeleteWorkflowExecutionResponse{}, resp)
 		})
 	}
 }

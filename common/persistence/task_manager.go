@@ -267,6 +267,7 @@ func (m *taskManagerImpl) UpdateTaskQueueUserData(ctx context.Context, request *
 			BuildIdsRemoved: update.BuildIdsRemoved,
 			Applied:         update.Applied,
 			Conflicting:     update.Conflicting,
+			ConflictVersion: update.ConflictVersion,
 		}
 	}
 	return m.taskStore.UpdateTaskQueueUserData(ctx, internalRequest)

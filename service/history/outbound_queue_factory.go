@@ -284,7 +284,7 @@ func (f *outboundQueueFactory) CreateQueue(
 		f.Config.TaskDLQEnabled,
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
-		f.Config.TaskDLQErrorPattern,
+		f.DLQErrorRuleMatcher,
 		f.ThrottleState,
 	)
 	return queues.NewImmediateQueue(
@@ -315,6 +315,9 @@ func (f *outboundQueueFactory) CreateQueue(
 			MoveGroupTaskCountBase:              f.Config.QueueMoveGroupTaskCountBase,
 			MoveGroupTaskCountMultiplier:        f.Config.QueueMoveGroupTaskCountMultiplier,
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
+			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
+			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
 			// Outbound predicates never hold namespace IDs, so the table is a no-op here; predicate
 			// grouping applies to them as it does to any other queue.
 			CompactQueueState: f.Config.EnableQueueStateCompaction,

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -45,10 +46,10 @@ func (c *eventCaptureLogger) phases() []string {
 	return out
 }
 
-func recordAttrs(rec log.Record) map[string]log.Value {
-	got := map[string]log.Value{}
-	rec.WalkAttributes(func(kv log.KeyValue) bool {
-		got[kv.Key] = kv.Value
+func recordAttrs(rec log.Record) map[string]attribute.Value {
+	got := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		got[string(kv.Key)] = kv.Value
 		return true
 	})
 	return got

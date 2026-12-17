@@ -12,6 +12,9 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/tqid"
@@ -53,9 +56,12 @@ type ValidatorConfig struct {
 	MaxIDLengthLimit         dynamicconfig.IntPropertyFn // All ID types use the same global setting.
 
 	// Nexus-variant limits.
-	URLMaxLength  dynamicconfig.IntPropertyFnWithNamespaceFilter
-	HeaderMaxSize dynamicconfig.IntPropertyFnWithNamespaceFilter
-	EndpointRules dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
+	URLMaxLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
+	HeaderMaxSize            dynamicconfig.IntPropertyFnWithNamespaceFilter
+	EndpointRules            dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
+	RejectNexusSystemHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	MetricsHandler           metrics.Handler
+	Logger                   log.Logger
 
 	// NexusHandler-variant limits.
 	MaxServiceNameLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -81,6 +87,15 @@ func (vc *ValidatorConfig) Validate() error {
 	assertGetterIsSet("HeaderMaxSize", vc.HeaderMaxSize)
 	if vc.EndpointRules == nil {
 		missingFields = append(missingFields, "EndpointRules")
+	}
+	if vc.RejectNexusSystemHeaders == nil {
+		missingFields = append(missingFields, "RejectNexusSystemHeaders")
+	}
+	if vc.MetricsHandler == nil {
+		missingFields = append(missingFields, "MetricsHandler")
+	}
+	if vc.Logger == nil {
+		missingFields = append(missingFields, "Logger")
 	}
 
 	assertGetterIsSet("MaxServiceNameLength", vc.MaxServiceNameLength)
@@ -215,8 +230,38 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 		)
 	}
 	cb.Header = lowerCaseHeaders
-	if rawURL == chasm.NexusCompletionHandlerURL {
+	internal := rawURL == chasm.NexusCompletionHandlerURL
+	if internal {
 		return v.validateInternalCallback(namespaceName, cb)
+	}
+	var userHeaderKeys []string
+	for key := range lowerCaseHeaders {
+		// nexus-operation-id is used by older workflow operation handlers.
+		if key == strings.ToLower(commonnexus.CallbackTokenHeader) || key == nexus.HeaderOperationToken || key == "nexus-operation-id" {
+			continue
+		}
+		userHeaderKeys = append(userHeaderKeys, key)
+	}
+	if len(userHeaderKeys) > 0 {
+		rejected := rawURL == commonnexus.SystemCallbackURL && v.config.RejectNexusSystemHeaders(namespaceName)
+		callbackURLType := "http"
+		if rawURL == commonnexus.SystemCallbackURL {
+			callbackURLType = "system"
+		}
+		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
+			metrics.StringTag("callback_url_type", callbackURLType),
+			metrics.StringTag("rejected", fmt.Sprint(rejected)),
+		)
+		if rejected {
+			v.config.Logger.Info("Nexus callback with user headers rejected",
+				tag.WorkflowNamespace(namespaceName),
+				tag.NexusStageHandlerInbound,
+				tag.String("callback_url_type", callbackURLType),
+				tag.Int("header_count", len(userHeaderKeys)),
+			)
+			slices.Sort(userHeaderKeys)
+			return serviceerror.NewInvalidArgumentf("nexus callback headers are not allowed: %s", strings.Join(userHeaderKeys, ", "))
+		}
 	}
 	return nil
 }

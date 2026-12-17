@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"testing"
@@ -60,6 +61,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/visibility"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
@@ -344,6 +346,8 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 		),
 		s.mockResource.GetArchivalMetadata(),
 		s.mockResource.GetArchiverProvider(),
+		nil,
+		nil,
 		clock.NewRealTimeSource(),
 		config,
 		nil,
@@ -362,6 +366,7 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 		s.mockResource.GetClusterMetadataManager(),
 		s.mockResource.GetHistoryClient(),
 		s.mockResource.GetMatchingClient(),
+		nil, // Not initializing the worker state machine client here.
 		nil,
 		nil, // Not initializing the scheduler client here.
 		s.mockResource.GetArchiverProvider(),
@@ -430,7 +435,7 @@ func (s *WorkflowHandlerSuite) TestStart_ServingWhenPeerHealthCheckHasNoMembers(
 	await.RequireTrue(s.T(), func() bool {
 		resp, err := wh.healthServer.Check(context.Background(), &healthpb.HealthCheckRequest{Service: WorkflowServiceName})
 		return err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING
-	}, 5*time.Second, 5*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(5*time.Millisecond))
 }
 
 func (s *WorkflowHandlerSuite) TestRespondNexusTaskCompleted_PreservesTaskQueueKindFromToken() {
@@ -3252,7 +3257,122 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_UnpauseActivitiesPreserve
 	}
 }
 
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_NexusOperations() {
+	terminateOp := &workflowservice.StartBatchOperationRequest{
+		Operation: &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{
+			TerminateNexusOperationsOperation: &batchpb.BatchOperationTerminateNexusOperations{Identity: "terminate-identity"},
+		},
+	}
+	cancelOp := &workflowservice.StartBatchOperationRequest{
+		Operation: &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{
+			CancelNexusOperationsOperation: &batchpb.BatchOperationCancelNexusOperations{Identity: "cancel-identity"},
+		},
+	}
+	deleteOp := &workflowservice.StartBatchOperationRequest{
+		Operation: &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{
+			DeleteNexusOperationsOperation: &batchpb.BatchOperationDeleteNexusOperations{},
+		},
+	}
+	testCases := []struct {
+		name              string
+		batchFlagDisabled bool
+		chasmDisabled     bool
+		sanoDisabled      bool
+		operation         *workflowservice.StartBatchOperationRequest // only Operation is set
+		wantRejected      bool
+		wantBatchType     enumspb.BatchOperationType
+		wantIdentity      string
+	}{
+		{name: "batch flag disabled", batchFlagDisabled: true, operation: terminateOp, wantRejected: true},
+		{name: "chasm disabled", chasmDisabled: true, operation: terminateOp, wantRejected: true},
+		{name: "standalone nexus operations disabled", sanoDisabled: true, operation: terminateOp, wantRejected: true},
+		{name: "cancel with batch flag disabled", batchFlagDisabled: true, operation: cancelOp, wantRejected: true},
+		{name: "delete with batch flag disabled", batchFlagDisabled: true, operation: deleteOp, wantRejected: true},
+		{
+			name:          "terminate",
+			operation:     terminateOp,
+			wantBatchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			wantIdentity:  "terminate-identity",
+		},
+		{
+			name:          "cancel",
+			operation:     cancelOp,
+			wantBatchType: enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION,
+			wantIdentity:  "cancel-identity",
+		},
+		{
+			name:          "delete",
+			operation:     deleteOp,
+			wantBatchType: enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION,
+		},
+	}
+
+	for _, tt := range testCases {
+		s.Run(tt.name, func() {
+			config := s.newConfig()
+			config.EnableBatchOperationsForStandaloneNexusOperations = dc.GetBoolPropertyFnFilteredByNamespace(!tt.batchFlagDisabled)
+			config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(!tt.chasmDisabled)
+			config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(!tt.sanoDisabled)
+			wh := s.getWorkflowHandler(config)
+			namespaceID := namespace.ID(uuid.NewString())
+			request := &workflowservice.StartBatchOperationRequest{
+				Namespace: "test-namespace",
+				JobId:     uuid.NewString(),
+				Reason:    "test",
+				TargetExecutions: []*commonpb.Execution{
+					{Type: enumspb.EXECUTION_TYPE_NEXUS_OPERATION, BusinessId: "operation-id", RunId: "run-id"},
+				},
+				Operation: tt.operation.GetOperation(),
+			}
+
+			if tt.wantRejected {
+				_, err := wh.StartBatchOperation(context.Background(), request)
+				var invalidArgumentErr *serviceerror.InvalidArgument
+				s.ErrorAs(err, &invalidArgumentErr)
+				s.ErrorContains(err, "not supported for this namespace")
+				return
+			}
+
+			s.mockNamespaceCache.EXPECT().GetNamespaceID(gomock.Any()).Return(namespaceID, nil).AnyTimes()
+			s.mockVisibilityMgr.EXPECT().CountWorkflowExecutions(gomock.Any(), gomock.Any()).Return(&manager.CountWorkflowExecutionsResponse{Count: 0}, nil)
+			s.mockHistoryClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(
+					_ context.Context,
+					startRequest *historyservice.StartWorkflowExecutionRequest,
+					_ ...grpc.CallOption,
+				) (*historyservice.StartWorkflowExecutionResponse, error) {
+					var input batchspb.BatchOperationInput
+					s.Require().NoError(payloads.Decode(startRequest.StartRequest.Input, &input))
+					s.Equal(tt.wantBatchType, input.BatchType)
+					s.Equal(tt.wantIdentity, startRequest.StartRequest.Identity)
+					return &historyservice.StartWorkflowExecutionResponse{}, nil
+				},
+			)
+
+			_, err := wh.StartBatchOperation(context.Background(), request)
+			s.NoError(err)
+		})
+	}
+}
+
+// The TestStartBatchOperation_WorkflowExecutions_Signal* tests verify the memo of
+// a batch started with an explicit list: it always records the count, and
+// records the list itself only while frontend.omitBatchOperationExecutionsInMemo
+// is off and the whole list fits in the memo size limit.
 func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal() {
+	s.testStartBatchOperationWorkflowExecutionsSignal(false, 2*1024*1024, true)
+}
+
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal_ListTooLargeForMemo() {
+	// Small enough that the list doesn't fit, but the rest of the memo does.
+	s.testStartBatchOperationWorkflowExecutionsSignal(false, 300, false)
+}
+
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal_OmitInMemo() {
+	s.testStartBatchOperationWorkflowExecutionsSignal(true, 2*1024*1024, false)
+}
+
+func (s *WorkflowHandlerSuite) testStartBatchOperationWorkflowExecutionsSignal(omitInMemo bool, memoSizeLimit int, wantListMemo bool) {
 	testNamespace := namespace.Name("test-namespace")
 	namespaceID := namespace.ID(uuid.NewString())
 	executions := []*commonpb.WorkflowExecution{
@@ -3266,6 +3386,8 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal
 	signalName := "signal name"
 	jobId := uuid.NewString()
 	config := s.newConfig()
+	config.OmitBatchOperationExecutionsInMemo = dc.GetBoolPropertyFn(omitInMemo)
+	config.MemoSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(memoSizeLimit)
 	wh := s.getWorkflowHandler(config)
 	signalPayloads := payloads.EncodeString(signalName)
 	request := &workflowservice.StartBatchOperationRequest{
@@ -3304,13 +3426,22 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal
 			s.ProtoEqual(payload.EncodeString(batcher.BatchTypeSignalWorkflows), request.StartRequest.Memo.Fields[batcher.BatchOperationTypeMemo])
 			s.ProtoEqual(payload.EncodeString(reason), request.StartRequest.Memo.Fields[batcher.BatchReasonMemo])
 			// Started via Executions (no VisibilityQuery), so the query memo must be
-			// absent and the executions memo must carry the target executions.
+			// absent. The memo always records the execution count; the list itself
+			// stays in the workflow input, and is copied to the memo only if allowed.
 			s.NotContains(request.StartRequest.Memo.Fields, batcher.BatchOperationVisibilityQueryMemo)
-			var gotExecutions []*commonpb.Execution
-			s.NoError(payload.Decode(request.StartRequest.Memo.Fields[batcher.BatchOperationExecutionsMemo], &gotExecutions))
-			s.Equal([]*commonpb.Execution{
-				{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: executions[0].WorkflowId, RunId: executions[0].RunId},
-			}, gotExecutions)
+			if wantListMemo {
+				var gotExecutions []*commonpb.Execution
+				s.NoError(payload.Decode(request.StartRequest.Memo.Fields[batcher.BatchOperationExecutionsMemo], &gotExecutions))
+				s.Len(gotExecutions, len(executions))
+				s.Equal(executions[0].GetWorkflowId(), gotExecutions[0].GetBusinessId())
+				s.Equal(executions[0].GetRunId(), gotExecutions[0].GetRunId())
+			} else {
+				s.NotContains(request.StartRequest.Memo.Fields, batcher.BatchOperationExecutionsMemo)
+			}
+			s.LessOrEqual(request.StartRequest.Memo.Size(), memoSizeLimit)
+			var gotCount int
+			s.NoError(payload.Decode(request.StartRequest.Memo.Fields[batcher.BatchOperationExecutionCountMemo], &gotCount))
+			s.Equal(len(executions), gotCount)
 			s.ProtoEqual(
 				sadefs.MustEncodeValue(identity, enumspb.INDEXED_VALUE_TYPE_KEYWORD),
 				request.StartRequest.SearchAttributes.IndexedFields[sadefs.BatcherUser],
@@ -3323,6 +3454,60 @@ func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Signal
 
 	_, err = wh.StartBatchOperation(context.Background(), request)
 	s.NoError(err)
+}
+
+// TestStartBatchOperation_ExecutionCountLimit verifies that an explicit execution
+// list longer than frontend.MaxExecutionCountBatchOperationPerNamespace is rejected
+// before any batch workflow is started, counting both Executions and TargetExecutions.
+func (s *WorkflowHandlerSuite) TestStartBatchOperation_ExecutionCountLimit() {
+	const limit = 2
+	config := s.newConfig()
+	config.MaxExecutionCountBatchOperation = dc.GetIntPropertyFnFilteredByNamespace(limit)
+	wh := s.getWorkflowHandler(config)
+
+	terminate := &workflowservice.StartBatchOperationRequest_TerminationOperation{
+		TerminationOperation: &batchpb.BatchOperationTermination{Identity: "identity"},
+	}
+	workflowExecutions := make([]*commonpb.WorkflowExecution, limit+1)
+	targetExecutions := make([]*commonpb.Execution, limit+1)
+	for i := range limit + 1 {
+		workflowExecutions[i] = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()}
+		targetExecutions[i] = &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: uuid.NewString()}
+	}
+
+	testCases := []struct {
+		name    string
+		request *workflowservice.StartBatchOperationRequest
+	}{
+		{
+			name: "Executions",
+			request: &workflowservice.StartBatchOperationRequest{
+				//nolint:staticcheck // SA1019: the deprecated field must count toward the limit too
+				Executions: workflowExecutions,
+			},
+		},
+		{
+			name: "TargetExecutions",
+			request: &workflowservice.StartBatchOperationRequest{
+				TargetExecutions: targetExecutions,
+			},
+		},
+	}
+	for _, tt := range testCases {
+		s.Run(tt.name, func() {
+			tt.request.Namespace = "test-namespace"
+			tt.request.JobId = uuid.NewString()
+			tt.request.Reason = "reason"
+			tt.request.Operation = terminate
+
+			// No CountWorkflowExecutions or StartWorkflowExecution expectations:
+			// the limit must be enforced before either is called.
+			_, err := wh.StartBatchOperation(context.Background(), tt.request)
+			var invalidArgument *serviceerror.InvalidArgument
+			s.ErrorAs(err, &invalidArgument)
+			s.Contains(err.Error(), "use a visibility query")
+		})
+	}
 }
 
 func (s *WorkflowHandlerSuite) TestStartBatchOperation_WorkflowExecutions_Reset() {
@@ -4070,7 +4255,8 @@ func (s *WorkflowHandlerSuite) TestDescribeBatchOperation_QueryAndExecutions() {
 		Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).Return(nil, nil).AnyTimes()
 
-	s.Run("QueryAndExecutionsDecodedFromMemo", func() {
+	// Batch operations started by older frontends carry the full list in the memo.
+	s.Run("QueryAndExecutionsDecodedFromLegacyMemo", func() {
 		executions := []*commonpb.Execution{
 			{Type: enumspb.EXECUTION_TYPE_ACTIVITY, BusinessId: "activity-id", RunId: "run-id"},
 		}
@@ -4116,6 +4302,114 @@ func (s *WorkflowHandlerSuite) TestDescribeBatchOperation_QueryAndExecutions() {
 		s.Equal(enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY, resp.GetOperationType())
 		s.Equal("ActivityType='foo'", resp.GetQuery())
 		s.Equal(executions, resp.GetExecutions())
+	})
+
+	// History returns event 1 in one of three places, depending on
+	// history.sendRawHistoryBetweenInternalServices and frontend.sendRawWorkflowHistory.
+	s.Run("ExecutionsReadFromStartedEventInput", func() {
+		executions := []*commonpb.Execution{
+			{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: "workflow-1", RunId: "run-1"},
+			{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: "workflow-2"},
+		}
+		countPayload, err := payload.Encode(len(executions))
+		s.Require().NoError(err)
+		//nolint:staticcheck // SA1019: batch input uses the rollout-compatible legacy enum
+		inputPayload, err := payloads.Encode(&batchspb.BatchOperationInput{
+			NamespaceId: namespaceID.String(),
+			BatchType:   enumspb.BATCH_OPERATION_TYPE_TERMINATE,
+			Request: &workflowservice.StartBatchOperationRequest{
+				Namespace:        testNamespace.String(),
+				JobId:            jobID,
+				TargetExecutions: executions,
+			},
+		})
+		s.Require().NoError(err)
+		startedEvents := []*historypb.HistoryEvent{{
+			EventId:   1,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+				WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+					Input: inputPayload,
+				},
+			},
+		}}
+		startedBlob, err := serialization.NewSerializer().SerializeEvents(startedEvents)
+		s.Require().NoError(err)
+
+		testCases := []struct {
+			name         string
+			historyReply *historyservice.GetWorkflowExecutionHistoryResponse
+		}{
+			{
+				name: "DecodedEvents",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+						History: &historypb.History{Events: startedEvents},
+					},
+				},
+			},
+			{
+				name: "RawHistoryBetweenInternalServices",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{},
+					History:  &historypb.History{Events: startedEvents},
+				},
+			},
+			{
+				name: "RawWorkflowHistory",
+				historyReply: &historyservice.GetWorkflowExecutionHistoryResponse{
+					Response: &workflowservice.GetWorkflowExecutionHistoryResponse{
+						History:    &historypb.History{},
+						RawHistory: []*commonpb.DataBlob{startedBlob},
+					},
+				},
+			},
+		}
+		for _, tc := range testCases {
+			s.Run(tc.name, func() {
+				runID := uuid.NewString()
+				s.mockHistoryClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&historyservice.DescribeWorkflowExecutionResponse{
+						WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+							Execution: &commonpb.WorkflowExecution{WorkflowId: jobID, RunId: runID},
+							StartTime: now,
+							Status:    enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+							Memo: &commonpb.Memo{
+								Fields: map[string]*commonpb.Payload{
+									batcher.BatchOperationTypeMemo:           payload.EncodeString(batcher.BatchTypeTerminateWorkflows),
+									batcher.BatchOperationExecutionCountMemo: countPayload,
+								},
+							},
+							Type:             batchJobWorkflowType(),
+							SearchAttributes: batchJobSearchAttributes(),
+						},
+						ExecutionConfig: batchJobExecutionConfig(primitives.PerNSWorkerTaskQueue),
+					}, nil,
+				)
+				// The executions come from event 1 of the batch job's own run.
+				s.mockHistoryClient.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(
+						_ context.Context,
+						request *historyservice.GetWorkflowExecutionHistoryRequest,
+						_ ...grpc.CallOption,
+					) (*historyservice.GetWorkflowExecutionHistoryResponse, error) {
+						s.Equal(namespaceID.String(), request.GetNamespaceId())
+						s.Equal(jobID, request.GetRequest().GetExecution().GetWorkflowId())
+						s.Equal(runID, request.GetRequest().GetExecution().GetRunId())
+						s.EqualValues(1, request.GetRequest().GetMaximumPageSize())
+						return tc.historyReply, nil
+					},
+				)
+
+				resp, err := wh.DescribeBatchOperation(context.Background(), &workflowservice.DescribeBatchOperationRequest{
+					Namespace: testNamespace.String(),
+					JobId:     jobID,
+				})
+				s.NoError(err)
+				s.Empty(resp.GetQuery())
+				protorequire.ProtoSliceEqual(s.T(), executions, resp.GetExecutions())
+			})
+		}
 	})
 
 	s.Run("MissingTypeQueryAndExecutionsMemo_DefaultToZeroValues", func() {
@@ -5063,6 +5357,10 @@ func TestBatchOperationTypeMemoRoundTrip(t *testing.T) {
 		{"reset activities", enumspb.BATCH_OPERATION_TYPE_RESET_ACTIVITY, batcher.BatchTypeResetActivities, enumspb.BATCH_OPERATION_TYPE_RESET_ACTIVITY},
 		{"unpause activities", enumspb.BATCH_OPERATION_TYPE_UNPAUSE_ACTIVITY, batcher.BatchTypeUnpauseActivities, enumspb.BATCH_OPERATION_TYPE_UNPAUSE_ACTIVITY},
 		{"update activity options", enumspb.BATCH_OPERATION_TYPE_UPDATE_ACTIVITY_OPTIONS, batcher.BatchTypeUpdateActivitiesOptions, enumspb.BATCH_OPERATION_TYPE_UPDATE_ACTIVITY_OPTIONS},
+		// Nexus operation batch operations round-trip to their own enum values.
+		{"terminate nexus operations", enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION, batcher.BatchTypeTerminateNexusOperations, enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION},
+		{"cancel nexus operations", enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION, batcher.BatchTypeCancelNexusOperations, enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION},
+		{"delete nexus operations", enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION, batcher.BatchTypeDeleteNexusOperations, enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION},
 		// The disambiguated _WORKFLOW enum variants retain the legacy persisted
 		// memo strings during rollout and read back as the non-deprecated type.
 		{"terminate workflows", enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, batcher.BatchTypeTerminateWorkflows, enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW},
@@ -5916,6 +6214,7 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithPartialCancellationFailure(
 func (s *WorkflowHandlerSuite) TestPatchSchedule_TriggerImmediatelyScheduledTime() {
 	config := s.newConfig()
 	config.EnableSchedules = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	config.EnableCHASMSchedulerCreation = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	config.EnableCHASMSchedulerRouting = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	wh := s.getWorkflowHandler(config)
 	ctx := context.Background()
@@ -6185,6 +6484,44 @@ func TestValidateActivityFailureNextRetryDelays(t *testing.T) {
 // newScheduleSpecHandler builds the minimum WorkflowHandler that canonicalizeScheduleSpec
 // needs: a config, a spec builder, and a logger for the non-enforcing path. configure is
 // nil to exercise the shipped dynamic config defaults.
+func TestCanonicalizeScheduleSpec_ExcludeCalendarValidation(t *testing.T) {
+	testCases := []struct {
+		name        string
+		cal         *schedulepb.StructuredCalendarSpec
+		errContains string
+	}{
+		{name: "valid", cal: &schedulepb.StructuredCalendarSpec{
+			Hour:  []*schedulepb.Range{{Start: 9, End: 17}},
+			Year:  []*schedulepb.Range{{Start: 2030, End: 2040, Step: 2}},
+			Month: []*schedulepb.Range{{Start: 1, End: 12}},
+		}},
+		{name: "year boundaries", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: 2100}}}},
+		{name: "year end too large", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: math.MaxInt32}}}, errContains: "Year End"},
+		{name: "year start too small", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: math.MinInt32}}}, errContains: "Year Start"},
+		{name: "year negative step", cal: &schedulepb.StructuredCalendarSpec{Year: []*schedulepb.Range{{Start: 2000, End: 2001, Step: -1}}}, errContains: "Year has invalid Step"},
+		{name: "second negative", cal: &schedulepb.StructuredCalendarSpec{Second: []*schedulepb.Range{{Start: -1}}}, errContains: "Second Start"},
+		{name: "second negative step", cal: &schedulepb.StructuredCalendarSpec{Second: []*schedulepb.Range{{End: 10, Step: -1}}}, errContains: "Second has invalid Step"},
+		{name: "minute huge range", cal: &schedulepb.StructuredCalendarSpec{Minute: []*schedulepb.Range{{End: math.MaxInt32}}}, errContains: "Minute End"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			schedule := &schedulepb.Schedule{Spec: &schedulepb.ScheduleSpec{
+				Interval:                  []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{tc.cal},
+			}}
+			err := newScheduleSpecHandler(nil).canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
+			if tc.errContains == "" {
+				require.NoError(t, err)
+				return
+			}
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, "exclude calendar 0")
+			require.ErrorContains(t, err, tc.errContains)
+		})
+	}
+}
+
 func newScheduleSpecHandler(configure func(*Config)) *WorkflowHandler {
 	config := NewConfig(dc.NewNoopCollection(), numHistoryShards)
 	if configure != nil {
@@ -6306,7 +6643,7 @@ func TestCanonicalizeScheduleSpec_IntervalDurationValidation(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains == "" {
 				require.NoError(t, err)
 				return
@@ -6364,7 +6701,7 @@ func TestCanonicalizeScheduleSpec_DurationValidationKillSwitch(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains != "" {
 				var invalidArgument *serviceerror.InvalidArgument
 				require.ErrorAs(t, err, &invalidArgument)
@@ -6475,7 +6812,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 			assertOK: func(t *testing.T, schedule *schedulepb.Schedule) {
 				require.Equal(t, time.Unix(1, 0).UTC(), schedule.GetSpec().GetStartTime().AsTime())
@@ -6490,7 +6827,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				return &schedulepb.Schedule{State: &schedulepb.ScheduleState{RemainingActions: -1}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 		{
@@ -6504,6 +6841,20 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
 				return wh.validateScheduleOverlapPolicies(schedule, nil, "test-namespace")
+			},
+		},
+		{
+			// Out of range but cheap to compile, so it's safe when the validation is disabled.
+			name:       "exclude calendar",
+			validation: scheduleValidationExcludeCalendar,
+			errString:  "exclude calendar 0",
+			schedule: func() *schedulepb.Schedule {
+				return &schedulepb.Schedule{Spec: &schedulepb.ScheduleSpec{
+					ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{{Year: []*schedulepb.Range{{Start: 1999}}}},
+				}}
+			},
+			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 	}

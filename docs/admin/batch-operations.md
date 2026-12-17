@@ -13,7 +13,7 @@ You can also supply `--job-id`. It must not contain `:`; use `-` or `_` instead.
 
 ## Delegate termination or deletion
 
-Use `delegated-batch start` to terminate or delete matching workflows or activities in one namespace:
+Use `delegated-batch start` to terminate or delete matching workflows, activities, or Nexus operations in one namespace:
 
 ```sh
 tdbg --namespace payments delegated-batch start \
@@ -29,6 +29,8 @@ Supported `--batch-type` values:
 - `delete-workflows`
 - `terminate-activities`
 - `delete-activities`
+- `terminate-nexus-operations`
+- `delete-nexus-operations`
 
 The confirmation shows the operation and current match count. For example:
 

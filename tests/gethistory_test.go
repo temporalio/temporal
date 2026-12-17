@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -142,7 +143,7 @@ func (s *GetHistorySuite) TestGetWorkflowExecutionHistory_All(enableTransitionHi
 	env.Logger.Info("PollAndProcessWorkflowTask", tag.Error(scheduleActivityErr))
 	s.NoError(scheduleActivityErr)
 
-	page := <-historyPageCh
+	page := s.Rcv(historyPageCh)
 	s.NoError(page.err)
 	events, token = page.events, page.token
 	allEvents = append(allEvents, events...)
@@ -306,7 +307,7 @@ func (s *GetHistorySuite) TestGetWorkflowExecutionHistory_Close(enableTransition
 
 		s.Len(events, 1, "expected exactly one close event")
 		s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, events[0].EventType)
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 	env.Logger.Info("Done TestGetWorkflowExecutionHistory_Close")
 }
 
@@ -412,7 +413,7 @@ func (s *RawHistorySuite) TestGetWorkflowExecutionHistory_GetRawHistoryData() {
 	env.Logger.Info("PollAndProcessWorkflowTask", tag.Error(scheduleActivityErr))
 	s.NoError(scheduleActivityErr)
 
-	page := <-rawHistoryPageCh
+	page := s.Rcv(rawHistoryPageCh)
 	s.NoError(page.err)
 	blobs, token = page.blobs, page.token
 	events = deserializeHistoryBlobs(blobs)

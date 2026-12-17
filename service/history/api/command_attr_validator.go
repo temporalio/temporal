@@ -77,6 +77,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	attributes *commandpb.ScheduleActivityTaskCommandAttributes,
 	runTimeout *durationpb.Duration,
 	workflowTaskQueue string,
+	requireSessionOnWorkflowTaskQueue bool,
 ) (enumspb.WorkflowTaskFailedCause, error) {
 	const failedCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
 
@@ -129,10 +130,16 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		return failedCause, err
 	}
 
+	onWorkflowTaskQueue := attributes.GetTaskQueue().GetName() == workflowTaskQueue
 	if attributes.GetSessionOptions().GetWorkflowSession() != nil {
-		if attributes.GetTaskQueue().GetName() != workflowTaskQueue {
+		if !onWorkflowTaskQueue {
 			return failedCause, serviceerror.NewInvalidArgument("Workflow-session activities must use the workflow task queue")
 		}
+	} else if requireSessionOnWorkflowTaskQueue && onWorkflowTaskQueue {
+		// A single-session worker polls only its worker queue, so a regular activity on the workflow's task queue would
+		// run on another worker, or never if every worker on the queue is single-session. A regular activity on another
+		// task queue is not served by that worker and keeps normal routing.
+		return failedCause, serviceerror.NewInvalidArgument("Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement")
 	}
 
 	attributes.ScheduleToCloseTimeout = opts.ScheduleToCloseTimeout

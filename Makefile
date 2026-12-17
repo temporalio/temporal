@@ -118,8 +118,12 @@ ALL_SCRIPTS     := $(shell find . -name "*.sh")
 
 MAIN_BRANCH    := main
 
+TEST_DIRS := $(sort $(dir $(filter %_test.go,$(ALL_SRC))))
+TEST_DIRS := $(filter-out ./common/testx/%,$(TEST_DIRS)) # Testx runs in its own Go module.
+TEST_DIRS := $(filter-out ./tests/mixedbrain/%,$(TEST_DIRS)) # Mixed-brain tests run separately.
+TEST_DIRS := $(foreach dir,$(TEST_DIRS),$(if $(findstring /testdata/,$(dir)),,$(dir))) # Test harnesses load these fixtures.
+
 # If you update these dirs, please also update in CategoryDirs find_altered_tests.go
-TEST_DIRS       			  := $(filter-out ./common/testx/% ./tests/mixedbrain/%,$(sort $(dir $(filter %_test.go,$(ALL_SRC)))))
 FUNCTIONAL_TEST_ROOT          := ./tests
 FUNCTIONAL_TEST_XDC_ROOT      := ./tests/xdc
 FUNCTIONAL_TEST_NDC_ROOT      := ./tests/ndc
@@ -243,6 +247,8 @@ proto-codegen:
 	@go generate -run genroutingkeyextractor ./common/rpc/interceptor/...
 	@printf $(COLOR) "Generate search attributes helpers..."
 	@go generate -run gensearchattributehelpers ./common/searchattribute/...
+	@printf $(COLOR) "Generate admin payload visitor..."
+	@go generate -run genproxy ./proxy/...
 
 update-go-api:
 	@printf $(COLOR) "Update go.temporal.io/api@master..."
@@ -341,7 +347,9 @@ lint-code: $(GOLANGCI_LINT)
 
 $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
-		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
+		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum \
+		common/testx/failpointlint/*.go common/testx/failpointlint/golangci/*.go \
+		common/testx/failpointlint/go.mod common/testx/failpointlint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:

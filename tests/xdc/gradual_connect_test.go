@@ -113,9 +113,9 @@ func (s *gradualConnectTestSuite) TestNewlyConnectedClusterRampsAndRecovers() {
 
 	admittedWorkflowID := "gc-admit-" + uuid.NewString()
 	s.startAndCompleteGradualConnectWorkflow(ctx, active, ns, admittedWorkflowID)
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		return s.gradualConnectWorkflowExists(ctx, standby, ns, admittedWorkflowID)
-	}, replicationWaitTime, replicationCheckInterval, "workflow should replicate after the ramp is cleared")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("workflow should replicate after the ramp is cleared"))
 
 	s.waitForVisibilityCount(ctx, ns, 2)
 	systemClient, err := sdkclient.Dial(sdkclient.Options{
@@ -136,9 +136,9 @@ func (s *gradualConnectTestSuite) TestNewlyConnectedClusterRampsAndRecovers() {
 	})
 	s.Require().NoError(err)
 	s.Require().NoError(forceRun.Get(ctx, nil))
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		return s.gradualConnectWorkflowExists(ctx, standby, ns, shedWorkflowID)
-	}, replicationWaitTime, replicationCheckInterval, "force replication should restore the shed workflow")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("force replication should restore the shed workflow"))
 }
 
 func (s *gradualConnectTestSuite) startAndCompleteGradualConnectWorkflow(
@@ -182,7 +182,7 @@ func (s *gradualConnectTestSuite) startAndCompleteGradualConnectWorkflow(
 	_, err = poller.PollAndProcessWorkflowTask()
 	s.Require().NoError(err)
 
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		response, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: ns,
 			Execution: &commonpb.WorkflowExecution{
@@ -192,7 +192,7 @@ func (s *gradualConnectTestSuite) startAndCompleteGradualConnectWorkflow(
 		})
 		return err == nil &&
 			response.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, 10*time.Second, time.Second, "workflow should complete on the source")
+	}, await.Timeout(10*time.Second), await.PollBackoff(time.Second), await.Messagef("workflow should complete on the source"))
 }
 
 func (s *gradualConnectTestSuite) gradualConnectWorkflowExists(
