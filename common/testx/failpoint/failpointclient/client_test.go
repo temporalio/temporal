@@ -1,0 +1,96 @@
+package failpointclient
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
+	"go.temporal.io/testx/parallelsuite"
+	"google.golang.org/grpc"
+)
+
+type listSuite struct {
+	parallelsuite.Suite[*listSuite]
+}
+
+func TestListSuite(t *testing.T) {
+	parallelsuite.Run(t, &listSuite{})
+}
+
+func (s *listSuite) TestListFollowsNextPageToken() {
+	first := &failpointservicev1.FailpointInfo{Key: "first"}
+	last := &failpointservicev1.FailpointInfo{Key: "last"}
+	rpc := &listRPC{pages: map[string]*failpointservicev1.ListFailpointsResponse{
+		"":          {Failpoints: []*failpointservicev1.FailpointInfo{first}, NextPageToken: "next-page"},
+		"next-page": {Failpoints: []*failpointservicev1.FailpointInfo{last}},
+	}}
+	client := &Client{rpc: rpc}
+	keys, err := client.List(s.Context())
+	s.NoError(err)
+	s.Equal([]*failpointservicev1.FailpointInfo{first, last}, keys)
+}
+
+type listRPC struct {
+	failpointservicev1.FailpointServiceClient
+	pages map[string]*failpointservicev1.ListFailpointsResponse
+}
+
+func (r *listRPC) ListFailpoints(_ context.Context, req *failpointservicev1.ListFailpointsRequest, _ ...grpc.CallOption) (*failpointservicev1.ListFailpointsResponse, error) {
+	return r.pages[req.GetPageToken()], nil
+}
+
+func (s *listSuite) TestRequestIDs() {
+	rpc := &recordRPC{}
+	client := &Client{rpc: rpc}
+	ctx := s.Context()
+
+	s.NoError(client.Block(ctx, "key"))
+	s.NoError(client.Block(ctx, "key"))
+	s.NotEmpty(rpc.ids[0])
+	s.NotEqual(rpc.ids[0], rpc.ids[1], "each call gets a new ID")
+
+	s.NoError(client.Block(ctx, "key", WithRequestID("retry-1")))
+	s.NoError(client.Block(ctx, "key", WithRequestID("retry-1")))
+	s.Equal("retry-1", rpc.ids[2])
+	s.Equal(rpc.ids[2], rpc.ids[3])
+
+	s.NoError(client.Return(ctx, "key", errors.New("x")))
+	s.NoError(client.Panic(ctx, "key", "boom"))
+	s.NoError(client.Pause(ctx, "key", time.Second))
+	s.NoError(client.EnableSwitch(ctx, "key"))
+	for _, id := range rpc.ids[4:] {
+		s.NotEmpty(id)
+	}
+}
+
+type recordRPC struct {
+	failpointservicev1.FailpointServiceClient
+	ids []string
+}
+
+func (r *recordRPC) InjectBlock(_ context.Context, req *failpointservicev1.InjectBlockRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectBlockResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.InjectBlockResponse{}, nil
+}
+
+func (r *recordRPC) InjectReturn(_ context.Context, req *failpointservicev1.InjectReturnRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectReturnResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.InjectReturnResponse{}, nil
+}
+
+func (r *recordRPC) InjectPanic(_ context.Context, req *failpointservicev1.InjectPanicRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectPanicResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.InjectPanicResponse{}, nil
+}
+
+func (r *recordRPC) InjectPause(_ context.Context, req *failpointservicev1.InjectPauseRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectPauseResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.InjectPauseResponse{}, nil
+}
+
+func (r *recordRPC) EnableSwitch(_ context.Context, req *failpointservicev1.EnableSwitchRequest, _ ...grpc.CallOption) (*failpointservicev1.EnableSwitchResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.EnableSwitchResponse{}, nil
+}
