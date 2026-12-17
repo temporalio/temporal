@@ -793,3 +793,27 @@ func (s *SyncReplicationTestSuite) TestFailUseExistingOnUnreplicatedRun() {
 	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, ok.runID)
 	s.True(exists, "CONFIRMED: the passive has the run (pulled by the barrier; stream blocked)")
 }
+
+// A held task survives far more attempts than the task DLQ's unexpected-error budget: the barrier
+// "pending" result is an expected retry (never counted, never DLQ'd). With hold-by-default, a long
+// passive outage must not turn into DLQ'd workflow/activity tasks.
+func (s *SyncReplicationTestSuite) TestHeldTaskNotDLQdPastMaxAttempts() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.HistoryTaskDLQEnabled, true)()
+	defer s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts, 2)()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-held-nodlq-" + uuid.NewString()
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 300)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	x := s.currentRun(ctx, 0, ns.Name, wfID)
+
+	// ~30s of holding = ~5 attempts with the 3s x1.5 backoff: well past the DLQ budget of 2.
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 30*time.Second), "held while the passive is down")
+	up()
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 3*time.Minute)
+	s.Equal(x, task.GetWorkflowExecution().GetRunId(), "dispatched after confirmation, not DLQ'd")
+}

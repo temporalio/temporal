@@ -884,6 +884,30 @@ func (s *executableSuite) TestExecute_DontSendToDLQAfterMaxAttemptsExpectedError
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
+// A task held by a sync replication barrier returns consts.ErrTaskRetry on every attempt while the
+// passive is unreachable. It must stay an EXPECTED retry no matter how many attempts accumulate:
+// never terminal, never DLQ'd (hold-by-default must survive arbitrarily long passive outages).
+func (s *executableSuite) TestExecute_SyncReplicationHeldTaskNeverDLQd() {
+	queueWriter := &queuestest.FakeQueueWriter{}
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+		p.dlqEnabled = func() bool { return true }
+		p.maxUnexpectedErrorAttempts = func() int { return 1 }
+	})
+	const attempts = 100
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionErr: consts.ErrTaskRetry,
+	}).Times(attempts)
+	for range attempts {
+		err := executable.Execute()
+		handled := executable.HandleErr(err)
+		s.ErrorIs(handled, consts.ErrTaskRetry)
+		s.NotErrorIs(handled, queues.ErrTerminalTaskFailure)
+	}
+	s.Empty(queueWriter.EnqueueTaskRequests, "a held task is never sent to the DLQ")
+	s.Equal(attempts+1, executable.Attempt(), "attempts only drive backoff")
+}
+
 func (s *executableSuite) TestExecute_SendToDLQAfterMaxAttemptsThenDisableDropCorruption() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	dlqEnabled := true
