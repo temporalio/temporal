@@ -27,14 +27,17 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -1029,7 +1032,7 @@ func (s *TaskQueueSuite) testTaskDispatchLatencyMetric(scenario func(s *TaskQueu
 		var forwardDelay time.Duration
 		if b.ForceTaskForward {
 			forwardDelay = 100 * time.Millisecond
-			env.InjectHook(testhooks.NewHook(testhooks.MatchingForwardTaskDelay, forwardDelay))
+			env.InjectHook(testonlyfailpoint.NewValueHook(matching.MatchingForwardTaskDelay, forwardDelay, failpointscope.NamespaceID.Matches[namespace.ID]))
 			forwardDelay *= 2 // two forward hops
 		}
 

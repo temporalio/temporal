@@ -45,21 +45,23 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -3529,7 +3531,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupResetReappliesTimeout(chasmEn
 		s.T().Skip("legacy HSM cleanup")
 	}
 	env := s.newTestEnv(false, testcore.WithDynamicConfig(nexusoperations.MaxConcurrentOperations, 1))
-	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testhooks.NewHook(testhooks.NexusRetainTimedOutOperation, true), env.Namespace())
+	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testonlyfailpoint.NewValueHook(nexusoperations.NexusRetainTimedOutOperation, true, failpointscope.NamespaceName.Matches[namespace.Name]), env.Namespace())
 	ctx := s.Context()
 	tq := testcore.RandomizeStr(s.T().Name())
 	endpoint := env.createRandomNexusEndpoint(ctx, s.T()).GetSpec().GetName()
@@ -3636,7 +3638,7 @@ func (s *NexusWorkflowTestSuite) TestResetRemovesRetainedTimedOutOperations(chas
 		s.T().Skip("This test exercises legacy HSM timeout state")
 	}
 	env := s.newTestEnv(false)
-	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testhooks.NewHook(testhooks.NexusRetainTimedOutOperation, true), env.Namespace())
+	restoreTimeoutCleanup := env.GetTestCluster().InjectHook(s.T(), testonlyfailpoint.NewValueHook(nexusoperations.NexusRetainTimedOutOperation, true, failpointscope.NamespaceName.Matches[namespace.Name]), env.Namespace())
 	ctx := s.Context()
 	taskQueue := testcore.RandomizeStr(s.T().Name())
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())

@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -38,7 +37,6 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/addtasks"
@@ -345,7 +343,7 @@ func NewEngineWithShardContext(
 			persistenceRateLimiter,
 			logger,
 			shard.GetEventLogger(),
-			workflowStateReplicatorRegistry(ndc.NewWorkflowStateReplicator, failpointRegistry),
+			failpointRegistry,
 		)
 		historyEngImpl.nDCHSMStateReplicator = ndc.NewHSMStateReplicator(
 			shard,
@@ -397,26 +395,11 @@ func NewEngineWithShardContext(
 		serializer,
 		replicationTaskFetcherFactory,
 		replicationTaskExecutorProvider,
-		taskProcessorManagerRegistry(replication.NewTaskProcessorManager, failpointRegistry),
+		failpointRegistry,
 		dlqWriter,
 	)
 
 	return historyEngImpl
-}
-
-// Remove these adapters when the replication constructors take the registry directly.
-func workflowStateReplicatorRegistry[R testhooks.RegistryInput](
-	_ func(historyi.ShardContext, wcache.Cache, ndc.EventsReapplier, serialization.Serializer, quotas.RequestRateLimiter, log.Logger, otellog.Logger, R) *ndc.WorkflowStateReplicatorImpl,
-	registry *failpoint.Registry,
-) R {
-	return testhooks.RegistryAs[R](registry)
-}
-
-func taskProcessorManagerRegistry[R testhooks.RegistryInput, M replication.TaskProcessor](
-	_ func(*configs.Config, historyi.ShardContext, historyi.Engine, wcache.Cache, deletemanager.DeleteManager, client.Bean, serialization.Serializer, replication.TaskFetcherFactory, replication.TaskExecutorProvider, R, replication.DLQWriter) M,
-	registry *failpoint.Registry,
-) R {
-	return testhooks.RegistryAs[R](registry)
 }
 
 // Start will spin up all the components needed to start serving this shard.

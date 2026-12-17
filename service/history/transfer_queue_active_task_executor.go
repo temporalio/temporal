@@ -40,7 +40,6 @@ import (
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/unbindsession"
@@ -72,7 +71,7 @@ type (
 	}
 )
 
-func newTransferQueueActiveTaskExecutor[R testhooks.RegistryInput](
+func newTransferQueueActiveTaskExecutor(
 	shard historyi.ShardContext,
 	workflowCache wcache.Cache,
 	sdkClientFactory sdk.ClientFactory,
@@ -85,12 +84,8 @@ func newTransferQueueActiveTaskExecutor[R testhooks.RegistryInput](
 	visibilityManager manager.VisibilityManager,
 	chasmEngine chasm.Engine,
 	versionCache worker_versioning.VersionMembershipAndReactivationStatusCache,
-	registryInput R,
+	failpointRegistry *failpoint.Registry,
 ) queues.Executor {
-	var failpointRegistry *failpoint.Registry
-	if testhooks.Enabled {
-		failpointRegistry = testhooks.RegistryOf(registryInput)
-	}
 	return &transferQueueActiveTaskExecutor{
 		transferQueueTaskExecutorBase: newTransferQueueTaskExecutorBase(
 			shard,

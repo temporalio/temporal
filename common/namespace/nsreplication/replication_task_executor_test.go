@@ -30,7 +30,6 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/wideevents"
-	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -71,7 +70,7 @@ func TestOperatorRepairPreservesLocalConfigAndRejectsIdentityCollision(t *testin
 					return nil
 				})
 			}
-			executor := NewTaskExecutor("source", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), (*failpoint.Registry)(nil))
+			executor := NewTaskExecutor("source", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), nil)
 			_, err := executor.(*taskExecutorImpl).handleNamespaceUpdateReplicationTask(t.Context(), &replicationspb.NamespaceTaskAttributes{
 				NamespaceOperation: enumsspb.NAMESPACE_OPERATION_UPDATE, Id: "namespace-id",
 				Info:              &namespacepb.NamespaceInfo{Name: "payments", State: enumspb.NAMESPACE_STATE_REGISTERED},
@@ -124,7 +123,7 @@ func TestOperatorRepairChecksStoredNamespaceAgainstPolicy(t *testing.T) {
 			if !tc.wantRefused {
 				metadata.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Return(nil)
 			}
-			executor := NewTaskExecutor("target", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), (*failpoint.Registry)(nil),
+			executor := NewTaskExecutor("target", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), nil,
 				WithOperatorRepairPolicy(refuseMembership))
 			_, err := executor.(*taskExecutorImpl).handleNamespaceUpdateReplicationTask(t.Context(), &replicationspb.NamespaceTaskAttributes{
 				NamespaceOperation: enumsspb.NAMESPACE_OPERATION_UPDATE, Id: "namespace-id",
@@ -237,7 +236,7 @@ func TestNamespaceReplicationCreatesCompleteSnapshot(t *testing.T) {
 					stored = proto.Clone(request.Namespace).(*persistencespb.NamespaceDetail)
 					return &persistence.CreateNamespaceResponse{ID: "namespace-id"}, nil
 				}).AnyTimes()
-			executor := NewTaskExecutor("standby", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), (*failpoint.Registry)(nil))
+			executor := NewTaskExecutor("standby", metadata, NewNoopDataMerger(), NewDefaultAdmitter(), log.NewNoopLogger(), nil)
 			require.NoError(t, executor.Execute(t.Context(), task))
 			protorequire.ProtoEqual(t, expected, stored)
 
@@ -330,7 +329,7 @@ func (s *namespaceReplicationTaskExecutorSuite) SetupTest() {
 		NewNoopDataMerger(),
 		NewDefaultAdmitter(),
 		logger,
-		(*failpoint.Registry)(nil),
+		nil,
 		WithNamespaceReplicationMetrics(metricsHandler),
 		WithNamespaceReplicationLifecycleEvents(
 			s.eventLogger,
