@@ -5,6 +5,15 @@
 // overhead). Tests create a registry, pass it to the code under test, and configure which failpoints
 // should fire.
 //
+// # Registry selection
+//
+// Pass a registry directly to execute against it. Pass nil to disable failpoints.
+//
+// To select registries per call, attach them to the context with [WithRegistry] and pass [FromCtx]
+// as the registry to [FaultKey.Fail], [FaultKey.Execute], [ValueKey.Execute], or [Switch.Trip].
+// Execution checks configured registries in attachment order and stops at the first injected
+// outcome or an error from an interrupted wait. With no attached registries, execution injects nothing.
+//
 // # Injecting an error
 //
 // Start by declaring a [FaultKey] at package level next to the code that uses it, then check it
@@ -116,7 +125,7 @@
 //	)
 //
 //	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
-//		if s.failpoints != nil && SkipCache.Trip(s.failpoints) {
+//		if s.failpoints != nil && SkipCache.Trip(ctx, s.failpoints) {
 //			return s.loadUncached(ctx, id)
 //		}
 //		// ...

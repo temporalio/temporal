@@ -9,7 +9,7 @@ type Switch struct{}
 
 func NewSwitch(string, string) Switch { return Switch{} }
 
-func (Switch) Trip(*Registry) bool { return false }
+func (Switch) Trip(context.Context, *Registry) bool { return false }
 
 type FaultKey struct{}
 
