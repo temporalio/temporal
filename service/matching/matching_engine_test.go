@@ -74,10 +74,10 @@ import (
 	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -86,6 +86,8 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -417,6 +419,7 @@ func (s *matchingEngineSuite) SetupTest() {
 	s.mockNexusEndpointManager.EXPECT().ListNexusEndpoints(gomock.Any(), gomock.Any()).Return(&persistence.ListNexusEndpointsResponse{}, nil).AnyTimes()
 
 	s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+	s.matchingEngine.failpointRegistry = failpointtest.NewRegistry(s.T())
 	s.matchingEngine.Start()
 }
 
@@ -8914,14 +8917,15 @@ func (s *matchingEngineSuite) TestSingleSessionAssignmentRaceRefused() {
 	pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
 	require.NoError(t, err)
 	require.NoError(t, pm.WaitUntilInitialized(ctx))
-	s.matchingEngine.testHooks = testhooks.NewTestHooks()
-	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+	hook := failpoint.New(MatchingSingleSessionAssignmentError)
+	hook.Return(func(workflowID string) error {
 		if workflowID == tv.WorkflowID() {
 			// The worker acquires the other workflow after A's task found the queue unassigned.
 			return pm.AssignExclusiveWorker(other.WorkflowID())
 		}
 		return nil
-	}, s.ns.ID())
+	})
+	s.matchingEngine.failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(s.ns.ID()))
 
 	_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
 		NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),

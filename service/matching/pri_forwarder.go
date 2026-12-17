@@ -13,22 +13,26 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+var MatchingForwardTaskDelay = testonlyfailpoint.NewValueKey[time.Duration]("matching.forwarder.forward_task_delay", "Delay task forwarding.")
+
 type (
 	// priForwarder is the type that contains state pertaining to
 	// the api call forwarder component
 	priForwarder struct {
-		cfg       *forwarderConfig
-		queue     *PhysicalTaskQueueKey
-		partition *tqid.NormalPartition
-		client    matchingservice.MatchingServiceClient
-		testHooks testhooks.TestHooks
+		cfg               *forwarderConfig
+		queue             *PhysicalTaskQueueKey
+		partition         *tqid.NormalPartition
+		client            matchingservice.MatchingServiceClient
+		failpointRegistry *failpoint.Registry
 	}
 )
 
@@ -45,26 +49,28 @@ func newPriForwarder(
 	cfg *forwarderConfig,
 	queue *PhysicalTaskQueueKey,
 	client matchingservice.MatchingServiceClient,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) (*priForwarder, error) {
 	partition, ok := queue.Partition().(*tqid.NormalPartition)
 	if !ok {
 		return nil, serviceerror.NewInvalidArgument("physical queue of normal partition expected")
 	}
 	return &priForwarder{
-		cfg:       cfg,
-		client:    client,
-		partition: partition,
-		queue:     queue,
-		testHooks: testHooks,
+		cfg:               cfg,
+		client:            client,
+		partition:         partition,
+		queue:             queue,
+		failpointRegistry: failpointRegistry,
 	}, nil
 }
 
 // ForwardTask forwards an activity or workflow task to the parent partition. It returns any
 // flow control limiter hints that the parent sent back, whether or not forwarding succeeded.
 func (f *priForwarder) ForwardTask(ctx context.Context, task *internalTask) ([]*taskqueuespb.LimiterHint, error) {
-	if delay, ok := testhooks.Get(f.testHooks, testhooks.MatchingForwardTaskDelay, namespace.ID(task.event.Data.GetNamespaceId())); ok {
-		time.Sleep(delay)
+	if testonlyfailpoint.Enabled {
+		if delay, ok := MatchingForwardTaskDelay.Execute(ctx, f.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(task.event.Data.GetNamespaceId()))); ok {
+			time.Sleep(delay)
+		}
 	}
 
 	degree := f.cfg.ForwarderMaxChildrenPerNode()
@@ -157,8 +163,10 @@ func (f *priForwarder) ForwardQueryTask(
 	ctx context.Context,
 	task *internalTask,
 ) (*matchingservice.QueryWorkflowResponse, error) {
-	if delay, ok := testhooks.Get(f.testHooks, testhooks.MatchingForwardTaskDelay, namespace.ID(task.query.request.GetNamespaceId())); ok {
-		time.Sleep(delay)
+	if testonlyfailpoint.Enabled {
+		if delay, ok := MatchingForwardTaskDelay.Execute(ctx, f.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(task.query.request.GetNamespaceId()))); ok {
+			time.Sleep(delay)
+		}
 	}
 
 	degree := f.cfg.ForwarderMaxChildrenPerNode()
@@ -184,8 +192,10 @@ func (f *priForwarder) ForwardQueryTask(
 
 // ForwardNexusTask forwards a nexus task to parent task queue partition, if it exists.
 func (f *priForwarder) ForwardNexusTask(ctx context.Context, task *internalTask) (*matchingservice.DispatchNexusTaskResponse, error) {
-	if delay, ok := testhooks.Get(f.testHooks, testhooks.MatchingForwardTaskDelay, namespace.ID(task.nexus.request.GetNamespaceId())); ok {
-		time.Sleep(delay)
+	if testonlyfailpoint.Enabled {
+		if delay, ok := MatchingForwardTaskDelay.Execute(ctx, f.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(task.nexus.request.GetNamespaceId()))); ok {
+			time.Sleep(delay)
+		}
 	}
 
 	degree := f.cfg.ForwarderMaxChildrenPerNode()
