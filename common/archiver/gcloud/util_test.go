@@ -118,6 +118,11 @@ func (s *utilSuite) TestConstructTimeBasedSearchKey() {
 	s.Equal("namespaceID/startTimeout_2019-10-04T", constructTimeBasedSearchKey("namespaceID", indexKeyStartTimeout, t, "Day"))
 }
 
+func (s *utilSuite) TestConstructTimeBasedSearchKeyConvertsOffsetToUTC() {
+	t, _ := time.Parse(time.RFC3339, "2019-10-05T01:00:00+02:00")
+	s.Equal("namespaceID/startTimeout_2019-10-04T23", constructTimeBasedSearchKey("namespaceID", indexKeyStartTimeout, t, "Hour"))
+}
+
 func (s *utilSuite) TestConstructVisibilityFilename() {
 	s.Equal("namespaceID/startTimeout_1970-01-01T00:24:32Z_4346151385925082125_8344541402884576509_131521284625246243.visibility", constructVisibilityFilename("namespaceID", "workflowTypeName", "workflowID", "runID", indexKeyStartTimeout, time.Date(1970, 01, 01, 0, 24, 32, 0, time.UTC)))
 }
