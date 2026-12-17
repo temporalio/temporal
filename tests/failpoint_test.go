@@ -4,14 +4,20 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"google.golang.org/grpc/codes"
 )
 
 type failpointSuite struct {
@@ -22,9 +28,9 @@ func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
 }
 
-// TestChaosRules checks that the rules of testing.failpointRules reach the registry of a running
-// server, at startup and again after a change of the setting.
-func (s *failpointSuite) TestChaosRules() {
+// TestFailpointRulesLoadAndReloadFromDynamicConfig checks that the rules of testing.failpointRules
+// reach the registry of a running server, at startup and again after a change of the setting.
+func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 	// The setting is global, so the test needs a dedicated cluster. Its servers read the rules from
 	// the setting, as a deployment's servers do.
 	env := testcore.NewEnv(s.T(),
@@ -59,16 +65,37 @@ func (s *failpointSuite) TestChaosRules() {
 		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 
-	s.RunSequential("a rule for a key pattern fires only in the test namespace", func(s *failpointSuite) {
+	s.RunSequential("a rule fails a persistence method before it runs", func(s *failpointSuite) {
+		key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{
-				Key:                   "matching.*",
+				Key:                   key.Name(),
 				Scope:                 ruleScope,
 				ActivationProbability: new(1.0),
 				FireProbability:       new(1.0),
+				Errors:                map[string]*float64{"persistence.ResourceExhausted": new(1.0)},
 			}},
 		})
-		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
-		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
+
+		// The server applies the changed setting asynchronously, so wait until the rule fires before
+		// the request depends on it.
+		s.Await(func(s *failpointSuite) {
+			s.ErrorAs(key.FailWith(s.Context(), registry, nil, scope...), new(*serviceerror.ResourceExhausted))
+		}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+
+		req := startWorkflowRequest(env, env.Tv())
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.ErrorContains(err, "injected by a failpoint rule")
+		s.Equal(codes.ResourceExhausted, serviceerror.ToStatus(err).Code())
+
+		namespaceID := env.NamespaceID().String()
+		shardID := common.WorkflowIDToHistoryShard(namespaceID, req.GetWorkflowId(), env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+		_, err = env.GetTestCluster().ExecutionManager().GetCurrentExecution(s.Context(), &persistence.GetCurrentExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: namespaceID,
+			WorkflowID:  req.GetWorkflowId(),
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		})
+		s.ErrorAs(err, new(*serviceerror.NotFound))
 	})
 }

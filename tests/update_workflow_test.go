@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -36,6 +37,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -1543,14 +1545,11 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 
 	// Inject StickyWorkerUnavailable for AddWorkflowTask on the sticky queue.
 	// This causes history to fall back to the normal queue.
-	env.InjectRequestFault(
-		func(req any) error {
-			r, ok := req.(*matchingservice.AddWorkflowTaskRequest)
-			if ok && r.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
-				return serviceerrors.NewStickyWorkerUnavailable()
-			}
-			return nil
-		})
+	env.InjectFailpoint(grpcfaults.UnaryCall.Before(),
+		testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName)).
+		Return(serviceerrors.NewStickyWorkerUnavailable(), failpoint.When(func(req *matchingservice.AddWorkflowTaskRequest) bool {
+			return req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+		}))
 
 	// Send an update. History tries sticky queue first, gets StickyWorkerUnavailable,
 	// and falls back to the normal queue.
