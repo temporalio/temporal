@@ -12,9 +12,9 @@ import (
 type Gate struct {
 	mu      sync.Mutex
 	pending []*gateWaiter
-	// changed is closed and replaced when the held executions change or the gate ends. It wakes WaitHeld.
+	// changed is closed and replaced when the held executions change or the gate ends. It wakes WaitBlocked.
 	changed chan struct{}
-	// held is closed when the gate holds an execution or ends. It is nil until WhenHeld needs it.
+	// held is closed when the gate holds an execution or ends. It is nil until Blocked needs it.
 	held chan struct{}
 	// closed is set when the failpoint is disabled or reconfigured, which releases the executions.
 	closed bool
@@ -35,11 +35,11 @@ type gateResult struct {
 	released bool
 }
 
-// WaitHeld waits until the gate holds an execution. Executions that were already released do not
-// count, so after releasing one, WaitHeld waits for the next. It returns ErrNotBlocking if no execution
+// WaitBlocked waits until the gate holds an execution. Executions that were already released do not
+// count, so after releasing one, WaitBlocked waits for the next. It returns ErrNotBlocked if no execution
 // can arrive any more: the failpoint was disabled or reconfigured, or it fired for the last time and
 // the executions it held are gone. It returns ctx.Err() if ctx ends.
-func (g *Gate) WaitHeld(ctx context.Context) error {
+func (g *Gate) WaitBlocked(ctx context.Context) error {
 	for {
 		g.mu.Lock()
 		switch {
@@ -48,7 +48,7 @@ func (g *Gate) WaitHeld(ctx context.Context) error {
 			return nil
 		case g.endedLocked():
 			g.mu.Unlock()
-			return ErrNotBlocking
+			return ErrNotBlocked
 		}
 		if g.changed == nil {
 			g.changed = make(chan struct{})
@@ -64,10 +64,10 @@ func (g *Gate) WaitHeld(ctx context.Context) error {
 	}
 }
 
-// WhenHeld returns a channel for a select. It is closed once the gate holds an execution or can receive no
-// more: at once if it holds one now or has ended, otherwise when the next execution arrives. Call WhenHeld
-// again to wait for another arrival after releasing, and WaitHeld to tell the two cases apart.
-func (g *Gate) WhenHeld() <-chan struct{} {
+// Blocked returns a channel for a select. It is closed once the gate holds an execution or can receive no
+// more: at once if it holds one now or has ended, otherwise when the next execution arrives. Call Blocked
+// again to wait for another arrival after releasing, and WaitBlocked to tell the two cases apart.
+func (g *Gate) Blocked() <-chan struct{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.liveLocked() > 0 || g.endedLocked() {
@@ -85,9 +85,9 @@ var closedChannel = func() chan struct{} {
 	return c
 }()
 
-// ReleaseOne releases the longest-waiting execution, so that its call of the failpoint returns err, or
+// UnblockOne releases the longest-waiting execution, so that its call of the failpoint returns err, or
 // does nothing if none is held. It does not release the next arrival in advance.
-func (g *Gate) ReleaseOne(err error) {
+func (g *Gate) UnblockOne(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.release(1, err)

@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// ErrNotBlocked indicates that no execution can arrive at a block any more: the failpoint was disabled or
+// reconfigured, or it fired for the last time and the executions it held are gone.
+var ErrNotBlocked = errors.New("failpoint holds no execution")
+
 // Action is what a failpoint does when it executes.
 type Action int32
 
@@ -151,7 +155,3 @@ func (c actionConfig[T]) holdUntilReleased(ctx context.Context) (released bool, 
 	}
 	return false, ctx.Err()
 }
-
-// ErrNotBlocking indicates that no execution can arrive at a block any more: the failpoint was disabled or
-// reconfigured, or it fired for the last time and the executions it held are gone.
-var ErrNotBlocking = errors.New("failpoint holds no execution")

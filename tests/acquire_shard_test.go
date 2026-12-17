@@ -105,7 +105,7 @@ func (s *AcquireShardSuite) TestBlockedUpdateShard_AcquiresAfterRelease() {
 	// s.newEnv(...) appends testcore.WithHistoryShardCount(1) to force history
 	// to have a single shard.
 	logs := s.newEnv(testcore.WithFailpoint(updateShardKey, func(fp *failpoint.Failpoint[error]) {
-		waitUpdateShard = fp.Block().WaitHeld
+		waitUpdateShard = fp.Block().WaitBlocked
 		updateShard = fp
 	}))
 
