@@ -53,6 +53,12 @@ func (c *confirmedCache) add(k string) {
 	}
 }
 
+func (c *confirmedCache) size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.set)
+}
+
 func (c *confirmedCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

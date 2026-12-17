@@ -5,6 +5,9 @@ import (
 	"errors"
 	"testing"
 
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
+
 	enumspb "go.temporal.io/api/enums/v1"
 
 	"github.com/stretchr/testify/require"
@@ -276,4 +279,23 @@ func TestPassiveSourceErrorIsError(t *testing.T) {
 		sourceErr: errors.New("boom")}
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 3), "")))
 	require.Contains(t, w.runs, "x")
+}
+
+// An error injected at betweenPullAndApply is handled exactly like a pull error: a NotFound goes
+// through the G1 path (copy kept), and only the planted deleteOnNotFound switch deletes.
+func TestInjectedNotFoundBetweenPullAndApplyUsesG1Path(t *testing.T) {
+	reg := failpoint.NewRegistry()
+	SetFailpointRegistry("B", reg)
+	t.Cleanup(func() { SetFailpointRegistry("B", nil) })
+	failpointtest.Inject(t, reg, PassiveBetweenPullAndApply).Return(serviceerror.NewNotFound("injected"))
+
+	w := &passiveWorld{activeIn: "A", current: "x",
+		runs:   map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}},
+		source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 3), "")))
+	require.Contains(t, w.runs, "x", "G1: copy kept")
+
+	failpointtest.Inject(t, reg, PlantedDeleteOnNotFound).On()
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 3), "")))
+	require.NotContains(t, w.runs, "x", "planted G1 bug deletes on the injected NotFound too")
 }

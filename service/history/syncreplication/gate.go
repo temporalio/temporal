@@ -2,6 +2,7 @@ package syncreplication
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	failurepb "go.temporal.io/api/failure/v1"
@@ -55,6 +56,7 @@ func Unreleased(
 		}
 		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: vt, purpose: p.Key,
 			origin: p.Barrier.GetOriginCluster(), result: string(reason)})
+		trackHeld(shard, key, p.Key, false)
 	}
 	return out
 }
@@ -92,11 +94,13 @@ func AwaitReleased(
 			metrics.SyncReplicationGateHeld.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("barrier", KeyKind(p.Key)))
 			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
 				origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: result.String()})
+			trackHeld(shard, key, p.Key, true)
 			return consts.ErrTaskRetry
 		}
 		metrics.SyncReplicationGateReleased.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("reason", string(ReleasedConfirmed)))
 		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
 			origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: string(ReleasedConfirmed)})
+		trackHeld(shard, key, p.Key, false)
 	}
 	// activeOnlyConfirm: re-check right before releasing (the OKs may have arrived after a demotion).
 	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
@@ -230,4 +234,27 @@ func GuardConfirmation(status enumsspb.SyncReplicationStatus, err error, active 
 			"this cluster is no longer active for the namespace; retry with the same request id (it resolves on the new active)")
 	}
 	return status, err
+}
+
+// heldConsumers tracks distinct (cluster, run, barrier) consumers currently held, for the
+// sync_replication_held_tasks gauge (bounded; a lost entry only skews the gauge).
+var heldConsumers = struct {
+	sync.Mutex
+	m map[string]struct{}
+}{m: make(map[string]struct{})}
+
+func trackHeld(shard historyi.ShardContext, key definition.WorkflowKey, purpose string, held bool) {
+	k := shard.GetClusterMetadata().GetCurrentClusterName() + "|" + key.NamespaceID + "|" + key.RunID + "|" + purpose
+	heldConsumers.Lock()
+	if held {
+		if len(heldConsumers.m) < 1_000_000 {
+			heldConsumers.m[k] = struct{}{}
+		}
+	} else {
+		delete(heldConsumers.m, k)
+	}
+	n := len(heldConsumers.m)
+	heldConsumers.Unlock()
+	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
+	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
 }

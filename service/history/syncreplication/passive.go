@@ -248,21 +248,12 @@ func (p pullCtx) pull(ctx context.Context, key definition.WorkflowKey) (result e
 		syncReq.VersionHistories = vh
 	}
 	resp, err := p.remote.SyncWorkflowState(ctx, syncReq)
-	if err != nil {
-		if _, ok := errors.AsType[*serviceerror.WorkflowNotReady](err); ok {
-			return enumsspb.ENSURE_REPLICATED_RESULT_NOT_READY, err.Error()
-		}
-		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			if run.exists && planted(p.cluster, PlantedDeleteOnNotFound, key.NamespaceID) && p.deleteRun != nil {
-				_ = p.deleteRun(ctx, key) // PLANTED BUG (G1)
-			}
-			// G1: never delete the local copy.
-			return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, notFoundOnSource
-		}
-		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
+	if err == nil {
+		// An error injected here is handled exactly like a pull error (e.g. notfound drives G1).
+		err = fault(ctx, p.cluster, PassiveBetweenPullAndApply, key.NamespaceID, key)
 	}
-	if err := fault(ctx, p.cluster, PassiveBetweenPullAndApply, key.NamespaceID, key); err != nil {
-		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
+	if err != nil {
+		return p.pullError(ctx, key, run.exists, err)
 	}
 	if err := p.replicate(ctx, p.archetypeID, resp.GetVersionedTransitionArtifact(), p.source); err != nil && !errors.Is(err, consts.ErrDuplicate) {
 		p.logger.Info("sync replication pull apply failed",
@@ -270,4 +261,19 @@ func (p pullCtx) pull(ctx context.Context, key definition.WorkflowKey) (result e
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
 	}
 	return enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED, ""
+}
+
+// pullError classifies a failed pull (or an error injected between pull and apply).
+func (p pullCtx) pullError(ctx context.Context, key definition.WorkflowKey, existsLocally bool, err error) (enumsspb.EnsureReplicatedResult, string) {
+	if _, ok := errors.AsType[*serviceerror.WorkflowNotReady](err); ok {
+		return enumsspb.ENSURE_REPLICATED_RESULT_NOT_READY, err.Error()
+	}
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		if existsLocally && planted(p.cluster, PlantedDeleteOnNotFound, key.NamespaceID) && p.deleteRun != nil {
+			_ = p.deleteRun(ctx, key) // PLANTED BUG (G1)
+		}
+		// G1: never delete the local copy.
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, notFoundOnSource
+	}
+	return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
 }

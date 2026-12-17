@@ -681,6 +681,14 @@ const (
 )
 
 var (
+	SyncReplicationHeldConsumers = NewGaugeDef(
+		"sync_replication_held_tasks",
+		WithDescription("Distinct (run, barrier) consumers currently held by an unconfirmed sync replication barrier on this host."),
+	)
+	SyncReplicationConfirmedCacheSize = NewGaugeDef(
+		"sync_replication_confirmed_cache_size",
+		WithDescription("Entries in the in-memory sync replication confirmation cache on this host."),
+	)
 	SyncReplicationBarrierRequests = NewCounterDef(
 		"sync_replication_barrier_requests",
 		WithDescription("EnsureReplicated barrier requests sent by the active cluster."),
