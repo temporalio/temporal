@@ -82,10 +82,6 @@ type Library struct {
 	cancellationBackoffTaskHandler    *cancellationBackoffTaskHandler
 }
 
-// NewNilLibrary returns a Library with nil handlers, for decoding contexts such as tdbg where
-// no task execution happens.
-func NewNilLibrary() *Library { return &Library{} }
-
 func newLibrary(
 	handler *handler,
 	operationBackoffTaskHandler *operationBackoffTaskHandler,
