@@ -556,6 +556,11 @@ func (r *registry) runPollingLoop(ctx context.Context) error {
 }
 
 func (r *registry) refreshNamespaces(ctx context.Context) (err error) {
+	if fp := failpointRegistry(r.currentClusterName); fp != nil {
+		if err := RefreshPause.Fail(ctx, fp); err != nil {
+			return err
+		}
+	}
 	start := time.Now()
 	defer func() {
 		if err != nil {

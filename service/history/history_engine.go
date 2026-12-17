@@ -508,11 +508,12 @@ func (e *historyEngineImpl) StartWorkflowExecution(
 		return nil, err
 	}
 	starter.SetSyncReplication(plan.Spec)
-	resp, _, err := starter.Invoke(ctx) // workflow locks are released when Invoke returns
+	resp, outcome, err := starter.Invoke(ctx) // workflow locks are released when Invoke returns
 	if err != nil || !plan.Enabled {
 		return resp, err
 	}
-	status, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan, workflowID, resp.GetRunId())
+	status, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan, workflowID, resp.GetRunId(),
+		outcome == startworkflow.StartDeduped)
 	if err != nil {
 		return nil, err
 	}
@@ -1249,20 +1250,21 @@ func (e *historyEngineImpl) SyncWorkflowState(ctx context.Context, request *hist
 
 // EnsureReplicated answers a sync replication barrier request (passive side).
 func (e *historyEngineImpl) EnsureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
-	if testhooks.Enabled {
-		if hook, ok := testhooks.Get(e.testHooks, testhooks.HistorySyncReplicationEnsureInterceptor, namespace.ID(request.GetNamespaceId())); ok {
-			return hook(ctx, request, func(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
-				return e.ensureReplicated(ctx, request)
-			})
-		}
-	}
-	return e.ensureReplicated(ctx, request)
+	return syncreplication.WrapPassiveEnsure(ctx, e.shardContext.GetClusterMetadata().GetCurrentClusterName(), request.GetNamespaceId(), request,
+		func() (*historyservice.EnsureReplicatedResponse, error) { return e.ensureReplicated(ctx, request) })
 }
 
 func (e *historyEngineImpl) ensureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
 	return syncreplication.HandleEnsureReplicated(ctx, request, e.shardContext, e.workflowConsistencyChecker,
 		func(ctx context.Context, archetypeID chasm.ArchetypeID, artifact *replicationspb.VersionedTransitionArtifact, sourceCluster string) error {
 			return e.ReplicateVersionedTransition(ctx, archetypeID, artifact, sourceCluster)
+		},
+		func(ctx context.Context, key definition.WorkflowKey) error {
+			_, err := e.DeleteWorkflowExecution(ctx, &historyservice.DeleteWorkflowExecutionRequest{
+				NamespaceId:       key.NamespaceID,
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: key.WorkflowID, RunId: key.RunID},
+			})
+			return err
 		}, e.logger)
 }
 

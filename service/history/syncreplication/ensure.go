@@ -12,7 +12,6 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"golang.org/x/sync/singleflight"
@@ -94,6 +93,7 @@ type EnsureRequest struct {
 	CurrentRunID   string // requester's current run for the workflow id (G15); may equal Key.RunID
 	CurrentCluster string
 	Timeout        time.Duration
+	Purpose        string // barrier key ("start", "act-dispatch/5", ...), for logs
 }
 
 // ErrNoPassive is returned when the namespace has no other cluster to confirm with.
@@ -128,7 +128,7 @@ func Ensure(
 	if len(passives) == 0 {
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
 	}
-	v, err, _ := flight.Do(k, func() (any, error) {
+	v, err, shared := flight.Do(k, func() (any, error) {
 		start := time.Now()
 		nsTag := metrics.NamespaceTag(req.Namespace.Name().String())
 		result := enumsspb.ENSURE_REPLICATED_RESULT_OK
@@ -145,16 +145,26 @@ func Ensure(
 			metrics.SyncReplicationBarrierResult.With(metricsHandler).Record(1, nsTag, metrics.StringTag("result", r.String()))
 		}
 		metrics.SyncReplicationBarrierLatency.With(metricsHandler).Record(time.Since(start), nsTag)
+		detail := ""
+		if firstErr != nil {
+			detail = firstErr.Error()
+		}
+		logDecision(logger, decision{event: "active.barrier", key: req.Key, vt: req.VT, purpose: req.Purpose,
+			latency: time.Since(start), result: result.String(), detail: detail})
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+			// Crash/deadline window between "passive confirmed" and "active recorded it".
+			if err := fault(ctx, req.CurrentCluster, ActiveAfterOKBeforeCache, req.Key.NamespaceID, req.Key); err != nil {
+				return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err
+			}
 			cache.add(k)
-		} else {
-			logger.Debug("sync replication barrier not confirmed",
-				tag.WorkflowNamespaceID(req.Key.NamespaceID), tag.WorkflowID(req.Key.WorkflowID), tag.WorkflowRunID(req.Key.RunID),
-				tag.NewStringTag("vt", FormatVT(req.VT)), tag.NewStringTag("result", result.String()), tag.Error(firstErr))
 		}
 		return result, firstErr
 	})
 	r, _ := v.(enumsspb.EnsureReplicatedResult)
+	if shared {
+		logDecision(logger, decision{event: "active.barrier", key: req.Key, vt: req.VT, purpose: req.Purpose,
+			result: r.String(), detail: "result shared with concurrent barrier callers (singleflight)"})
+	}
 	if r == enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
 		r = enumsspb.ENSURE_REPLICATED_RESULT_ERROR
 	}

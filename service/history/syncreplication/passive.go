@@ -3,6 +3,8 @@ package syncreplication
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -30,6 +32,9 @@ func executionOf(key definition.WorkflowKey) *commonpb.WorkflowExecution {
 
 // ReplicateFn applies a pulled artifact (historyEngine.ReplicateVersionedTransition).
 type ReplicateFn func(ctx context.Context, archetypeID chasm.ArchetypeID, artifact *replicationspb.VersionedTransitionArtifact, sourceCluster string) error
+
+// DeleteFn deletes a local run. Only the planted bug PlantedDeleteOnNotFound uses it.
+type DeleteFn func(ctx context.Context, key definition.WorkflowKey) error
 
 type localRun struct {
 	exists     bool
@@ -73,8 +78,9 @@ func currentRunID(ctx context.Context, wcc api.WorkflowConsistencyChecker, nsID,
 
 // HandleEnsureReplicated runs on the passive cluster. It answers OK only if the requested
 // transition is present locally on a run that is the current, non-zombie run of its workflow id.
-// When behind it pulls from the requester -- the requested run and the requester's current run
-// (G15) -- and re-checks. Rules:
+// When behind it pulls from the requester -- first ITS OWN current run of the workflow id, then the
+// requested run (G15, TLA "pullPassiveCurFirst": a previous run's completion can never be overtaken
+// by the new run and zombify the previous run here) -- and re-checks. Rules:
 //   - G5: a cluster that is active for the namespace answers from local state only, never pulls.
 //   - G1: a NotFound from the source is an ERROR; the local copy is never deleted.
 //   - G2: a run that is not current (zombie or superseded) is ZOMBIE, never OK.
@@ -84,6 +90,7 @@ func HandleEnsureReplicated(
 	shard historyi.ShardContext,
 	wcc api.WorkflowConsistencyChecker,
 	replicate ReplicateFn,
+	deleteRun DeleteFn,
 	logger log.Logger,
 ) (*historyservice.EnsureReplicatedResponse, error) {
 	nsEntry, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
@@ -105,6 +112,9 @@ func HandleEnsureReplicated(
 		if !run.exists || !HasTransition(run.history, req.GetVersionedTransition()) {
 			return enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED, run, nil // behind
 		}
+		if planted(currentCluster, PlantedSkipZombieCheck, key.NamespaceID) {
+			return enumsspb.ENSURE_REPLICATED_RESULT_OK, run, nil // PLANTED BUG (G2)
+		}
 		if run.zombie {
 			return enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, run, nil
 		}
@@ -117,7 +127,19 @@ func HandleEnsureReplicated(
 		}
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, run, nil
 	}
+	handlerStart := time.Now()
+	var pulled []string
 	respond := func(r enumsspb.EnsureReplicatedResult, run localRun, msg string) *historyservice.EnsureReplicatedResponse {
+		outcome := r.String()
+		if r == enumsspb.ENSURE_REPLICATED_RESULT_OK && len(pulled) == 0 {
+			outcome = "LOCAL_OK"
+		}
+		detail := msg
+		if len(pulled) > 0 {
+			detail = strings.TrimSpace("pulled=" + strings.Join(pulled, ",") + " " + msg)
+		}
+		logDecision(logger, decision{event: "passive.ensure", key: key, vt: req.GetVersionedTransition(),
+			origin: req.GetRequesterCluster(), latency: time.Since(handlerStart), result: outcome, detail: detail})
 		return &historyservice.EnsureReplicatedResponse{Result: r, LocalVersionedTransition: run.vt, Message: msg}
 	}
 
@@ -130,7 +152,8 @@ func HandleEnsureReplicated(
 	}
 
 	// G5: never pull while active here.
-	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: key.WorkflowID}) == currentCluster {
+	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: key.WorkflowID}) == currentCluster &&
+		!planted(currentCluster, PlantedPullWhenActive, key.NamespaceID) {
 		return respond(enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, run, "receiver is active for the namespace"), nil
 	}
 
@@ -141,18 +164,30 @@ func HandleEnsureReplicated(
 	}
 	targetClusterID := int32(shard.GetClusterMetadata().GetAllClusterInfo()[currentCluster].InitialFailoverVersion)
 
-	// G15: sync the requester's current run first (if different), then the requested run.
-	runsToPull := []string{}
-	if cur := req.GetRequesterCurrentRunId(); cur != "" && cur != key.RunID {
-		runsToPull = append(runsToPull, cur)
-	}
-	runsToPull = append(runsToPull, key.RunID)
-	for _, runID := range runsToPull {
-		r, msg := pull(ctx, wcc, remote, replicate, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, runID),
-			archetypeID, source, targetClusterID, logger)
-		if r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED && runID == key.RunID {
-			return respond(r, run, msg), nil
+	pc := pullCtx{wcc: wcc, remote: remote, replicate: replicate, deleteRun: deleteRun, archetypeID: archetypeID,
+		source: source, targetClusterID: targetClusterID, cluster: currentCluster, logger: logger, pulled: &pulled}
+	if planted(currentCluster, PlantedNarrowPull, key.NamespaceID) {
+		// PLANTED BUG (old G15): the requester's current run, then the requested run.
+		if cur := req.GetRequesterCurrentRunId(); cur != "" && cur != key.RunID {
+			_, _ = pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, cur))
 		}
+	} else {
+		// G15 (pullPassiveCurFirst): first bring this cluster's own current run of the workflow id up
+		// to the requester's state, so applying the requested run cannot overtake (and zombify or
+		// terminate) a previous run whose completion is still in flight. A run the requester doesn't
+		// have is skipped; any other failure of this pre-step stops here (never continue silently).
+		passiveCur, err := currentRunID(ctx, wcc, key.NamespaceID, key.WorkflowID)
+		if err != nil {
+			return respond(enumsspb.ENSURE_REPLICATED_RESULT_ERROR, run, err.Error()), nil
+		}
+		if passiveCur != "" && passiveCur != key.RunID {
+			if r, msg := pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, passiveCur)); r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED && !pullSkippable(msg) {
+				return respond(r, run, "pulling this cluster's current run "+passiveCur+": "+msg), nil
+			}
+		}
+	}
+	if r, msg := pc.pull(ctx, key); r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
+		return respond(r, run, msg), nil
 	}
 
 	result, run, err = evaluate()
@@ -165,27 +200,44 @@ func HandleEnsureReplicated(
 	return respond(result, run, ""), nil
 }
 
+type pullCtx struct {
+	wcc             api.WorkflowConsistencyChecker
+	remote          adminservice.AdminServiceClient
+	replicate       ReplicateFn
+	deleteRun       DeleteFn
+	archetypeID     chasm.ArchetypeID
+	source          string
+	targetClusterID int32
+	cluster         string
+	logger          log.Logger
+	pulled          *[]string // runs pulled by this handler, for the decision log
+}
+
+// notFoundOnSource marks a pull whose source does not have the run.
+const notFoundOnSource = "not found on source"
+
+func pullSkippable(msg string) bool { return msg == notFoundOnSource }
+
 // pull fetches one run's state from the source and applies it. It returns UNSPECIFIED on success.
-func pull(
-	ctx context.Context,
-	wcc api.WorkflowConsistencyChecker,
-	remote adminservice.AdminServiceClient,
-	replicate ReplicateFn,
-	key definition.WorkflowKey,
-	archetypeID chasm.ArchetypeID,
-	source string,
-	targetClusterID int32,
-	logger log.Logger,
-) (enumsspb.EnsureReplicatedResult, string) {
-	run, err := readRun(ctx, wcc, key)
+func (p pullCtx) pull(ctx context.Context, key definition.WorkflowKey) (result enumsspb.EnsureReplicatedResult, msg string) {
+	if p.pulled != nil {
+		defer func() {
+			outcome := "applied"
+			if result != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
+				outcome = result.String()
+			}
+			*p.pulled = append(*p.pulled, key.RunID+":"+outcome)
+		}()
+	}
+	run, err := readRun(ctx, p.wcc, key)
 	if err != nil {
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
 	}
 	syncReq := &adminservice.SyncWorkflowStateRequest{
 		NamespaceId:     key.NamespaceID,
 		Execution:       executionOf(key),
-		ArchetypeId:     archetypeID,
-		TargetClusterId: targetClusterID,
+		ArchetypeId:     p.archetypeID,
+		TargetClusterId: p.targetClusterID,
 	}
 	if run.exists {
 		syncReq.VersionedTransition = run.vt
@@ -195,16 +247,25 @@ func pull(
 		}
 		syncReq.VersionHistories = vh
 	}
-	resp, err := remote.SyncWorkflowState(ctx, syncReq)
+	resp, err := p.remote.SyncWorkflowState(ctx, syncReq)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.WorkflowNotReady](err); ok {
 			return enumsspb.ENSURE_REPLICATED_RESULT_NOT_READY, err.Error()
 		}
-		// G1: NotFound (or anything else) is an error; never delete local state here.
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			if run.exists && planted(p.cluster, PlantedDeleteOnNotFound, key.NamespaceID) && p.deleteRun != nil {
+				_ = p.deleteRun(ctx, key) // PLANTED BUG (G1)
+			}
+			// G1: never delete the local copy.
+			return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, notFoundOnSource
+		}
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
 	}
-	if err := replicate(ctx, archetypeID, resp.GetVersionedTransitionArtifact(), source); err != nil && !errors.Is(err, consts.ErrDuplicate) {
-		logger.Info("sync replication pull apply failed",
+	if err := fault(ctx, p.cluster, PassiveBetweenPullAndApply, key.NamespaceID, key); err != nil {
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
+	}
+	if err := p.replicate(ctx, p.archetypeID, resp.GetVersionedTransitionArtifact(), p.source); err != nil && !errors.Is(err, consts.ErrDuplicate) {
+		p.logger.Info("sync replication pull apply failed",
 			tag.WorkflowNamespaceID(key.NamespaceID), tag.WorkflowID(key.WorkflowID), tag.WorkflowRunID(key.RunID), tag.Error(err))
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()
 	}

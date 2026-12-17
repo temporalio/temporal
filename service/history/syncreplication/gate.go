@@ -39,13 +39,19 @@ func Unreleased(
 		return nil // operator kill switch: barriers stop holding
 	}
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
+	if planted(current, PlantedGateAlwaysRelease, key.NamespaceID) {
+		return nil // PLANTED BUG (core hold)
+	}
 	var out []Pending
 	for _, p := range pending {
 		vt := p.Barrier.GetVersionedTransition()
 		reason := LocalRelease(p.Barrier, IsConfirmed(current, key, vt), current, info.GetTransitionHistory(), now)
 		if reason == NotReleased {
 			out = append(out, p)
+			continue
 		}
+		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: vt, purpose: p.Key,
+			origin: p.Barrier.GetOriginCluster(), result: string(reason)})
 	}
 	return out
 }
@@ -68,7 +74,9 @@ func AwaitReleased(
 	nsName := nsEntry.Name().String()
 	handler := shard.GetMetricsHandler()
 	for _, p := range held {
+		start := time.Now()
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
+			Purpose:        p.Key,
 			Namespace:      nsEntry,
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
@@ -79,9 +87,13 @@ func AwaitReleased(
 		})
 		if result != enumsspb.ENSURE_REPLICATED_RESULT_OK {
 			metrics.SyncReplicationGateHeld.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("barrier", KeyKind(p.Key)))
+			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
+				origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: result.String()})
 			return consts.ErrTaskRetry
 		}
 		metrics.SyncReplicationGateReleased.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("reason", string(ReleasedConfirmed)))
+		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
+			origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: string(ReleasedConfirmed)})
 	}
 	return nil
 }
@@ -171,6 +183,9 @@ func FailUnconfirmedActivity(ctx context.Context, shard historyi.ShardContext, w
 			enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, consts.IdentityHistoryService, nil); err != nil {
 			return nil, err
 		}
+		logDecision(shard.GetLogger(), decision{event: "activity.replication_unavailable", key: key,
+			vt: held[0].Barrier.GetVersionedTransition(), purpose: held[0].Key, origin: held[0].Barrier.GetOriginCluster(),
+			result: commonsr.ActivityUnavailableFailureType, detail: "FAIL-mode activity failed past its barrier deadline; never dispatched"})
 		return &api.UpdateWorkflowAction{CreateWorkflowTask: true}, nil
 	}, nil, shard, wcc)
 }

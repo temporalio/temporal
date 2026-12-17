@@ -329,8 +329,9 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, ai.Priority)
 	syncKey := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
 	syncNamespace := mutableState.GetNamespaceEntry()
+	syncPending := syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID)
 	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
-		syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID), t.shardContext.GetTimeSource().Now())
+		syncPending, t.shardContext.GetTimeSource().Now())
 
 	// NOTE: do not access anything related mutable state after this lock release
 	// release the context lock since we no longer need mutable state and
@@ -346,6 +347,11 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 				api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
 		}
 		return err
+	}
+	if len(syncPending) > 0 {
+		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), task.NamespaceID, syncKey); err != nil {
+			return err
+		}
 	}
 
 	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
@@ -404,8 +410,9 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	priority := mutableState.GetExecutionInfo().Priority
 	syncKey := definition.NewWorkflowKey(transferTask.NamespaceID, transferTask.WorkflowID, transferTask.RunID)
 	syncNamespace := mutableState.GetNamespaceEntry()
+	syncPending := syncreplication.WorkflowTaskBarriers(mutableState.GetExecutionInfo())
 	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
-		syncreplication.WorkflowTaskBarriers(mutableState.GetExecutionInfo()), t.shardContext.GetTimeSource().Now())
+		syncPending, t.shardContext.GetTimeSource().Now())
 
 	// NOTE: Do not access mutableState after this lock is released.
 	// It is important to release the workflow lock here, because pushWorkflowTask will call matching,
@@ -415,6 +422,11 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	// Sync replication: hold the workflow task until the passive confirms the transitions it reacts to.
 	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
 		return err
+	}
+	if len(syncPending) > 0 {
+		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), transferTask.NamespaceID, syncKey); err != nil {
+			return err
+		}
 	}
 
 	err = t.pushWorkflowTask(

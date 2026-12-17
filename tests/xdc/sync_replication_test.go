@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"slices"
+
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -17,15 +19,17 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/service/history/syncreplication"
+	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -89,16 +93,22 @@ func (s *SyncReplicationTestSuite) syncStart(ctx context.Context, clusterIdx int
 	return r
 }
 
-// passiveDown makes the passive's EnsureReplicated fail (applyFirst: apply the pull, then report
-// an error — "the passive has it but the reply was lost").
+// passiveDown makes the passive's EnsureReplicated fail (applyFirst: the passive handles the barrier,
+// then the reply is lost). It uses the syncrepl.passive.ensure failpoint wrapper.
 func (s *SyncReplicationTestSuite) passiveDown(passiveIdx int, nsID string, applyFirst bool) func() {
-	return s.clusters[passiveIdx].InjectHook(s.T(), testhooks.NewHook(testhooks.HistorySyncReplicationEnsureInterceptor,
-		func(ctx context.Context, req *historyservice.EnsureReplicatedRequest, next func(context.Context, *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error)) (*historyservice.EnsureReplicatedResponse, error) {
-			if applyFirst {
-				_, _ = next(ctx, req)
-			}
-			return nil, serviceerror.NewUnavailable("test: passive down")
-		}), namespace.ID(nsID))
+	key := syncreplication.PassiveEnsure.Before()
+	if applyFirst {
+		key = syncreplication.PassiveEnsure.After()
+	}
+	fp := injectFP(s, passiveIdx, nsID, key, failpointtest.MayNotFire())
+	fp.Return(serviceerror.NewUnavailable("failpoint: passive down"))
+	return fp.Disable
+}
+
+// injectFP injects a failpoint into one cluster's registry, scoped to a namespace.
+func injectFP[F failpointtest.Injectable](s *SyncReplicationTestSuite, clusterIdx int, nsID string, key failpoint.KeyOf[F], opts ...failpointtest.Option) F {
+	opts = append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(namespace.ID(nsID))))
+	return failpointtest.Inject(s.T(), testcore.FailpointRegistry(s.clusters[clusterIdx]), key, opts...)
 }
 
 func (s *SyncReplicationTestSuite) runOnCluster(ctx context.Context, clusterIdx int, nsID, workflowID, runID string) (exists bool, state enumsspb.WorkflowExecutionState, status enumspb.WorkflowExecutionStatus) {

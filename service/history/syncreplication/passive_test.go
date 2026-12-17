@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	enumspb "go.temporal.io/api/enums/v1"
+
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -35,12 +37,14 @@ type passiveWorld struct {
 	// what the source returns for each run (nil = NotFound)
 	source      map[string]*runState
 	sourceErr   error
+	sourceErrOn map[string]error // per-run source error
 	pulled      []string
 }
 
 type runState struct {
 	history []*persistencespb.VersionedTransition
 	zombie  bool
+	closed  bool
 }
 
 func vt(v, c int64) *persistencespb.VersionedTransition {
@@ -96,6 +100,9 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 			if w.sourceErr != nil {
 				return nil, w.sourceErr
 			}
+			if err := w.sourceErrOn[run]; err != nil {
+				return nil, err
+			}
 			src, ok := w.source[run]
 			if !ok {
 				return nil, serviceerror.NewNotFound("source has no such run")
@@ -105,7 +112,7 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 					SyncWorkflowStateSnapshotAttributes: &replicationspb.SyncWorkflowStateSnapshotAttributes{
 						State: &persistencespb.WorkflowMutableState{
 							ExecutionInfo:  &persistencespb.WorkflowExecutionInfo{TransitionHistory: src.history},
-							ExecutionState: &persistencespb.WorkflowExecutionState{RunId: run},
+							ExecutionState: &persistencespb.WorkflowExecutionState{RunId: run, Status: runStatus(src.closed)},
 						},
 					},
 				},
@@ -119,14 +126,16 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 		st := art.GetSyncWorkflowStateSnapshotAttributes().GetState()
 		run := st.GetExecutionState().GetRunId()
 		h := st.GetExecutionInfo().GetTransitionHistory()
+		closed := st.GetExecutionState().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
 		if existing, ok := w.runs[run]; ok {
 			existing.history = h
+			existing.closed = closed
 			return nil
 		}
-		newRun := &runState{history: h}
+		newRun := &runState{history: h, closed: closed}
 		if w.current != "" {
 			cur := w.runs[w.current]
-			if cur.history[len(cur.history)-1].NamespaceFailoverVersion >= h[len(h)-1].NamespaceFailoverVersion {
+			if !cur.closed && cur.history[len(cur.history)-1].NamespaceFailoverVersion >= h[len(h)-1].NamespaceFailoverVersion {
 				newRun.zombie = true
 				w.runs[run] = newRun
 				return nil
@@ -151,7 +160,9 @@ func ensureReq(run string, target *persistencespb.VersionedTransition, requester
 
 func handle(t *testing.T, w *passiveWorld, req *historyservice.EnsureReplicatedRequest) enumsspb.EnsureReplicatedResult {
 	shard, wcc, rep := w.setup(t)
-	resp, err := HandleEnsureReplicated(context.Background(), req, shard, wcc, rep, log.NewNoopLogger())
+	resp, err := HandleEnsureReplicated(context.Background(), req, shard, wcc, rep,
+		func(_ context.Context, key definition.WorkflowKey) error { delete(w.runs, key.RunID); return nil },
+		log.NewNoopLogger())
 	require.NoError(t, err)
 	return resp.GetResult()
 }
@@ -203,17 +214,56 @@ func TestPassiveNotCurrentIsNeverOK(t *testing.T) {
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, handle(t, w, ensureReq("x", vt(1, 4), "")))
 }
 
-func TestPassiveSyncsRequesterCurrentRunFirstG15(t *testing.T) {
-	// The requester's current run is y (newer); x was requested. B must learn y too, so it never
-	// answers OK for x while y is current on the requester.
-	w := &passiveWorld{activeIn: "A", runs: map[string]*runState{},
+// G15 / TLA "pullPassiveCurFirst": the previous run x completed on the requester, but this passive
+// still has x current and open. Applying y first would zombify x here; the passive must first bring
+// its own current run x up to date (completed), then apply y.
+func TestPassivePullsOwnCurrentRunFirstG15(t *testing.T) {
+	w := &passiveWorld{activeIn: "A", current: "x",
+		runs: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 2)}}},
 		source: map[string]*runState{
-			"y": {history: []*persistencespb.VersionedTransition{vt(1, 1), vt(3, 2)}},
-			"x": {history: []*persistencespb.VersionedTransition{vt(1, 1)}},
+			"x": {history: []*persistencespb.VersionedTransition{vt(1, 4)}, closed: true},
+			"y": {history: []*persistencespb.VersionedTransition{vt(1, 1)}},
 		}}
-	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, handle(t, w, ensureReq("x", vt(1, 1), "y")))
-	require.Equal(t, []string{"y", "x"}, w.pulled, "requester's current run is synced first")
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("y", vt(1, 1), "y")))
+	require.Equal(t, []string{"x", "y"}, w.pulled, "own current run first, then the requested run")
+	require.False(t, w.runs["x"].zombie, "x is never zombified")
+	require.True(t, w.runs["x"].closed, "x's completion is applied before y")
 	require.Equal(t, "y", w.current)
+}
+
+func TestPassivePreStepNotFoundIsSkipped(t *testing.T) {
+	// The passive's current run is not on the requester (e.g. it lost a failover): skip it.
+	w := &passiveWorld{activeIn: "A", current: "z",
+		runs:   map[string]*runState{"z": {history: []*persistencespb.VersionedTransition{vt(1, 1)}, closed: true}},
+		source: map[string]*runState{"y": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("y", vt(1, 1), "")))
+	require.Equal(t, []string{"z", "y"}, w.pulled)
+	require.Contains(t, w.runs, "z", "G1 still holds for the pre-step")
+}
+
+func TestPassivePreStepErrorStops(t *testing.T) {
+	w := &passiveWorld{activeIn: "A", current: "x",
+		runs:        map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 2)}}},
+		source:      map[string]*runState{"y": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}},
+		sourceErrOn: map[string]error{"x": errors.New("transport")}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("y", vt(1, 1), "")))
+	require.Equal(t, []string{"x"}, w.pulled, "a failed pre-step never silently continues to the requested run")
+	require.NotContains(t, w.runs, "y")
+}
+
+func TestPassivePreStepNotReadyStops(t *testing.T) {
+	w := &passiveWorld{activeIn: "A", current: "x",
+		runs:        map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 2)}}},
+		source:      map[string]*runState{"y": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}},
+		sourceErrOn: map[string]error{"x": serviceerror.NewWorkflowNotReady("buffered")}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_READY, handle(t, w, ensureReq("y", vt(1, 1), "")))
+}
+
+func runStatus(closed bool) enumspb.WorkflowExecutionStatus {
+	if closed {
+		return enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}
+	return enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
 }
 
 func TestPassiveNotReadyOnBufferedEvents(t *testing.T) {

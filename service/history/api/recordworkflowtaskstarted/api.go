@@ -54,6 +54,11 @@ func Invoke(
 		if awaitErr := syncreplication.AwaitHeldWorkflowTask(ctx, shardContext, workflowConsistencyChecker, held); awaitErr != nil {
 			return nil, awaitErr
 		}
+		// Check-then-act window: confirmed out of lock, not yet re-checked in the transaction.
+		if fpErr := syncreplication.WFTBetweenPreGateAndRecordFault(ctx, shardContext.GetClusterMetadata().GetCurrentClusterName(),
+			req.GetNamespaceId(), held.Key); fpErr != nil {
+			return nil, fpErr
+		}
 		resp, err = invokeOnce(ctx, req, shardContext, config, eventNotifier, persistenceVisibilityMgr, workflowConsistencyChecker)
 		if _, stillHeld := errors.AsType[*syncreplication.HeldError](err); stillHeld {
 			return nil, syncreplication.ErrWorkflowTaskHeld

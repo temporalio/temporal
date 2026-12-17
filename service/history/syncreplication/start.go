@@ -3,6 +3,7 @@ package syncreplication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"go.temporal.io/api/serviceerror"
@@ -71,15 +72,22 @@ func PlanStart(
 	if err != nil {
 		return StartPlan{}, err
 	}
+	planKey := definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, "")
 	if dedupe {
 		// Let Invoke dedupe; FinishStart re-runs the barrier of the existing run.
+		logDecision(shard.GetLogger(), decision{event: "start.plan", key: planKey, purpose: KeyStart,
+			result: "dedupe_before_degraded", detail: "request id has a run; passive degraded"})
 		plan.Spec = &spec
 		return plan, nil
 	}
 	if spec.OnUnavailable == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
 		metrics.SyncReplicationRejected.With(shard.GetMetricsHandler()).Record(1, metrics.NamespaceTag(nsName))
+		logDecision(shard.GetLogger(), decision{event: "start.outcome", key: planKey, purpose: KeyStart,
+			result: "rejected", detail: "passive degraded; OnUnavailable=FAIL; not committed"})
 		return StartPlan{}, commonsr.NewUnavailableError("passive replica is degraded; the workflow was not started")
 	}
+	logDecision(shard.GetLogger(), decision{event: "start.plan", key: planKey, purpose: KeyStart,
+		result: "async_degraded", detail: "passive degraded; OnUnavailable=ASYNC; committed without a barrier"})
 	plan.AsyncDegraded = true
 	return plan, nil
 }
@@ -113,6 +121,35 @@ func FinishStart(
 	nsEntry *namespace.Namespace,
 	plan StartPlan,
 	workflowID, runID string,
+	deduped bool,
+) (enumsspb.SyncReplicationStatus, error) {
+	started := time.Now()
+	status, err := finishStart(ctx, shard, wcc, nsEntry, plan, workflowID, runID, deduped)
+	if plan.Enabled {
+		result := statusLogValue(status, err)
+		logDecision(shard.GetLogger(), decision{event: "start.outcome",
+			key: definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID), purpose: KeyStart,
+			origin: shard.GetClusterMetadata().GetCurrentClusterName(), latency: time.Since(started), result: result,
+			detail: fmt.Sprintf("dedupe=%t onUnavailable=%s", deduped, plan.Options.OnUnavailableEnum())})
+	}
+	if err == nil && status != enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED {
+		// Window between "barrier resolved" and "caller told".
+		if ferr := fault(ctx, shard.GetClusterMetadata().GetCurrentClusterName(), ActiveBeforeReply, nsEntry.ID().String(),
+			definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID)); ferr != nil {
+			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ferr
+		}
+	}
+	return status, err
+}
+
+func finishStart(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	wcc api.WorkflowConsistencyChecker,
+	nsEntry *namespace.Namespace,
+	plan StartPlan,
+	workflowID, runID string,
+	deduped bool,
 ) (enumsspb.SyncReplicationStatus, error) {
 	nsName := nsEntry.Name().String()
 	handler := shard.GetMetricsHandler()
@@ -133,6 +170,13 @@ func FinishStart(
 	}
 	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, history, shard.GetTimeSource().Now())); done {
 		return status, nil
+	}
+	if deduped && planted(current, PlantedDedupeSkipsBarrier, key.NamespaceID) {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil // PLANTED BUG (G4)
+	}
+	// S1 window: committed on this cluster only, no barrier round trip yet.
+	if err := fault(ctx, current, ActiveAfterCommitBeforeEnsure, key.NamespaceID, key); err != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
 	}
 
 	// ASYNC barriers release at their stored deadline, so wait at most until then. FAIL barriers never
@@ -155,6 +199,7 @@ func FinishStart(
 		// request's own deadline.
 		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
+			Purpose:        KeyStart,
 			Namespace:      nsEntry,
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
@@ -242,6 +287,23 @@ func markAsyncReleased(ctx context.Context, shard historyi.ShardContext, wcc api
 			return &api.UpdateWorkflowAction{Noop: true}, nil
 		}
 		b.AsyncReleased = true
+		logDecision(shard.GetLogger(), decision{event: "async_released.write", key: key, vt: b.GetVersionedTransition(),
+			purpose: barrierKey, origin: b.GetOriginCluster(), result: "async_released"})
 		return &api.UpdateWorkflowAction{}, nil
 	}, nil, shard, wcc)
+}
+
+func statusLogValue(status enumsspb.SyncReplicationStatus, err error) string {
+	switch {
+	case err != nil && commonsr.IsUnconfirmedError(err):
+		return "unconfirmed"
+	case err != nil:
+		return "error"
+	case status == enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED:
+		return "confirmed"
+	case status == enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK:
+		return "async_fallback"
+	default:
+		return status.String()
+	}
 }
