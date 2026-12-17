@@ -12,8 +12,8 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/number"
 	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
-	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
@@ -534,9 +534,10 @@ func TestPickWritePartition_Forced(t *testing.T) {
 			namespaceID := namespace.ID(taskQueue.NamespaceId())
 			registry := failpointtest.NewRegistry(t)
 			lb := &defaultLoadBalancer{failpointRegistry: registry}
-			handle := failpoint.New(MatchingLBForceWritePartition)
-			handle.Return(tc.partitionID)
-			registry.Set(handle, failpointscope.NamespaceID.Matches(namespaceID))
+			legacy := testhooks.NewHook(testhooks.MatchingLBForceWritePartition, tc.partitionID)
+			t.Cleanup(legacy.Apply(registry, namespaceID))
+			handle := registry.Get(MatchingLBForceWritePartition, failpointscope.NamespaceID.Matches(namespaceID))
+			require.NotNil(t, handle)
 
 			partition, estimatedTasksAllPartitions := lb.PickWritePartition(taskQueue, PartitionCounts{Read: 4, Write: 4})
 
