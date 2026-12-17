@@ -1657,7 +1657,7 @@ func TestReportedTimeoutDoesNotConvertToScheduleToClose(t *testing.T) {
 	}
 }
 
-func TestRebaseWorkflowResetReissuesScheduledTasks(t *testing.T) {
+func TestRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 	t.Parallel()
 	resetTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return resetTime }}}
@@ -1674,7 +1674,7 @@ func TestRebaseWorkflowResetReissuesScheduledTasks(t *testing.T) {
 	valid, err := a.IsDispatchTaskValid(ctx, 7)
 	require.NoError(t, err)
 	require.True(t, valid)
-	a.RebaseWorkflowReset(ctx, resetTime)
+	a.RescheduleOnWorkflowReset(ctx, resetTime)
 	valid, err = a.IsDispatchTaskValid(ctx, 7)
 	require.NoError(t, err)
 	require.False(t, valid, "the pre-reset dispatch stamp must be obsolete")

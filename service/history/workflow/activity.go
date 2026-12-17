@@ -1035,7 +1035,7 @@ func (ms *MutableStateImpl) chasmActivityFailureSize() (int, error) {
 	}
 
 	for scheduledEventID := range chasmWorkflow.Activities {
-		if err := chasmWorkflow.ValidateActivityForRecovery(chasmContext, ms.ChasmTree(), scheduledEventID); err != nil {
+		if err := chasmWorkflow.ValidateActivityComponent(chasmContext, ms.ChasmTree(), scheduledEventID); err != nil {
 			return 0, err
 		}
 	}

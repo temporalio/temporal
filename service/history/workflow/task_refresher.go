@@ -397,7 +397,7 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 
 	for _, activityInfo := range pendingActivityInfos {
 		if chasmWorkflow != nil && chasmWorkflow.HasActivity(activityInfo.GetScheduledEventId()) {
-			if err := chasmWorkflow.ValidateActivityForRecovery(chasmContext, mutableState.ChasmTree(), activityInfo.GetScheduledEventId()); err != nil {
+			if err := chasmWorkflow.ValidateActivityComponent(chasmContext, mutableState.ChasmTree(), activityInfo.GetScheduledEventId()); err != nil {
 				return err
 			}
 			continue

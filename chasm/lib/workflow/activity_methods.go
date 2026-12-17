@@ -78,8 +78,8 @@ func (w *Workflow) HasActivity(scheduledEventID int64) bool {
 	return exists
 }
 
-// ValidateActivityForRecovery verifies that an owned activity can be loaded.
-func (w *Workflow) ValidateActivityForRecovery(
+// ValidateActivityComponent verifies that an owned activity can be loaded.
+func (w *Workflow) ValidateActivityComponent(
 	ctx chasm.Context,
 	tree interface {
 		ComponentByPath(chasm.Context, []string) (chasm.Component, error)
@@ -110,7 +110,7 @@ func (w *Workflow) RemoveActivity(scheduledEventID int64) {
 
 // RebaseActivityForWorkflowReset applies reset timing to a reconstructed activity.
 func (w *Workflow) RebaseActivityForWorkflowReset(ctx chasm.MutableContext, scheduledEventID int64, resetTime time.Time) {
-	w.Activities[scheduledEventID].Get(ctx).RebaseWorkflowReset(ctx, resetTime)
+	w.Activities[scheduledEventID].Get(ctx).RescheduleOnWorkflowReset(ctx, resetTime)
 }
 
 func (w *Workflow) PrepareAddActivityTaskRequest(
