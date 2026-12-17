@@ -100,7 +100,13 @@ func buildDSN(
 	if err != nil {
 		return "", err
 	}
-	resolvedAddr := r.Resolve(cfg.ConnectAddr)[0]
+	// See the MySQL session: a custom ServiceResolver may return no addresses,
+	// and indexing [0] panicked instead of returning this error.
+	addrs := r.Resolve(cfg.ConnectAddr)
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("persistence service resolver returned no addresses for %q", cfg.ConnectAddr)
+	}
+	resolvedAddr := addrs[0]
 	// pgx follows libpq and requires spaces to be encoded as %20 in connection URIs.
 	escapedPassword := strings.ReplaceAll(url.QueryEscape(password), "+", "%20")
 	databaseName := strings.ReplaceAll(cfg.DatabaseName, " ", "%20")
