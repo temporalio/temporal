@@ -188,3 +188,26 @@ func (s *remoteSuite) TestRemoteDoesNotReplaceARegistrationOfTheProcess() {
 	s.NoError(client.Return(ctx, remoteFault.Name(), errors.New("second")))
 	s.ErrorContains(remoteFault.Fail(ctx, registry), "second")
 }
+
+func (s *remoteSuite) TestLocalClient() {
+	registry := failpoint.NewRegistry()
+	client, closeLocal, err := failpointservice.NewLocalClient(registry)
+	s.NoError(err)
+	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
+	defer cancel()
+
+	s.NoError(client.Return(ctx, remoteFault.Name(), errors.New("injected locally"), failpointclient.Once()))
+	s.ErrorContains(remoteFault.Fail(ctx, registry), "injected locally")
+	s.NoError(remoteFault.Fail(ctx, registry), "the injection fires once")
+
+	s.NoError(client.Block(ctx, remoteFault.Name()))
+	held := make(chan error, 1)
+	go func() { held <- remoteFault.Fail(ctx, registry) }()
+	s.NoError(client.WaitForBlock(ctx, remoteFault.Name()))
+	s.Empty(held)
+
+	// Closing releases what the client installed.
+	closeLocal()
+	s.NoError(s.Rcv(held))
+	s.NoError(remoteFault.Fail(ctx, registry))
+}
