@@ -859,6 +859,26 @@ func (e *ExecutableTaskImpl) DeleteWorkflow(
 	if err != nil {
 		return err
 	}
+	// Sync replication: never delete a run that carries replication barriers on a "not found on the
+	// source" signal. Such a run may be a CONFIRMED sync start whose copy here is one of its two durable
+	// copies; a transient/misrouted NotFound (shard movement, partition cleanup races) must not destroy it.
+	ms, err := engine.DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{
+		NamespaceId: workflowKey.NamespaceID,
+		Execution:   &commonpb.WorkflowExecution{WorkflowId: workflowKey.WorkflowID, RunId: workflowKey.RunID},
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return nil // nothing to delete
+		}
+		return err
+	}
+	if barriers := ms.GetDatabaseMutableState().GetExecutionInfo().GetReplicationBarriers(); len(barriers) > 0 {
+		e.Logger.Warn("Not deleting a sync-replicated workflow on a source NotFound (it carries replication barriers)",
+			tag.WorkflowNamespaceID(workflowKey.NamespaceID), tag.WorkflowID(workflowKey.WorkflowID), tag.WorkflowRunID(workflowKey.RunID),
+			tag.Counter(len(barriers)))
+		metrics.SyncReplicationProtectedDeleteSkipped.With(e.MetricsHandler).Record(1)
+		return nil
+	}
 	_, err = engine.DeleteWorkflowExecution(ctx, &historyservice.DeleteWorkflowExecutionRequest{
 		NamespaceId: workflowKey.NamespaceID,
 		WorkflowExecution: &commonpb.WorkflowExecution{

@@ -681,6 +681,10 @@ const (
 )
 
 var (
+	SyncReplicationProtectedDeleteSkipped = NewCounterDef(
+		"sync_replication_protected_delete_skipped",
+		WithDescription("Background replication NotFound cleanups skipped because the local run carries sync replication barriers."),
+	)
 	SyncReplicationHeldConsumers = NewGaugeDef(
 		"sync_replication_held_tasks",
 		WithDescription("Distinct (run, barrier) consumers currently held by an unconfirmed sync replication barrier on this host."),
