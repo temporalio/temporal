@@ -668,7 +668,7 @@ func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBefor
 			var h *wfaHandle
 			var firstTask *workflowservice.PollActivityTaskQueueResponse
 			if tc.handoffRetry {
-				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 				firstTask = h.pollForTask(t, activityDriverTimeout)
 				require.NotEmpty(t, firstTask.GetTaskToken())
 			}
@@ -688,7 +688,7 @@ func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBefor
 			require.NoError(t, util.InterruptibleSleep(s.Context(), 2*time.Second))
 
 			if h == nil {
-				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 			}
 			if tc.retry || tc.handoffRetry {
 				task := firstTask

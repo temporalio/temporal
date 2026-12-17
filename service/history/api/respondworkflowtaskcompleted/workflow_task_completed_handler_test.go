@@ -1226,6 +1226,7 @@ func TestScheduleHandoffActivityRequiresStateReplicationForGlobalNamespace(t *te
 			ms.EXPECT().GetNamespaceEntry().Return(tc.namespace).AnyTimes()
 			ms.EXPECT().GetMostRecentWorkerVersionStamp().Return(nil).AnyTimes()
 			ms.EXPECT().GetEffectiveVersioningBehavior().Return(enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED).AnyTimes()
+			ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
 			ms.EXPECT().IsTransitionHistoryEnabled().Return(tc.stateBased).AnyTimes()
 			registry.EXPECT().GetNamespaceByID(tc.namespace.ID()).Return(tc.namespace, nil)
 			if tc.allowed {

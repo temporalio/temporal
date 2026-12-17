@@ -101,7 +101,7 @@ func (s *workflowActivityOperatorSuite) TestMixedOwnerPendingActivityLimit() {
 	t := s.T()
 	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.NumPendingActivitiesLimitError, 2), testcore.WithDisableTestloggerFailure())
 	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
-	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 	client := env.FrontendClient()
 	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
 	schedule := func(id string) error {
