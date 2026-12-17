@@ -83,6 +83,7 @@ func TestRefreshCloseTaskParentVerification(t *testing.T) {
 			ms.executionInfo.CloseTransferTaskId = tc.closeTaskID
 			ms.executionInfo.CloseTime = timestamppb.Now()
 			ms.executionInfo.TaskGenerationShardClockTimestamp = -1
+			// Local namespace history uses version 0.
 			ms.executionInfo.VersionHistories = versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(
 				[]byte("local"), []*historyspb.VersionHistoryItem{{EventId: 5, Version: common.EmptyVersion}},
 			))
@@ -90,6 +91,7 @@ func TestRefreshCloseTaskParentVerification(t *testing.T) {
 			snapshot.ExecutionInfo.CloseTransferTaskId = 999
 			snapshot.ExecutionInfo.VersionHistories.Histories[0].BranchToken = []byte("warm")
 			if tc.differentHistory {
+				// End the snapshot history one event later so the histories differ.
 				snapshot.ExecutionInfo.VersionHistories.Histories[0].Items[0].EventId++
 			}
 			if tc.localRunning {
