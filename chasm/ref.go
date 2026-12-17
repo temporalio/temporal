@@ -162,15 +162,12 @@ func (r *ComponentRef) Serialize(
 // DeserializeComponentRef deserializes a byte slice into a ComponentRef.
 // Provides caller the access to information including ExecutionKey, Archetype, and ShardingKey.
 func DeserializeComponentRef(data []byte) (ComponentRef, error) {
-	if len(data) == 0 {
-		return ComponentRef{}, ErrInvalidComponentRef
-	}
-	var pRef persistencespb.ChasmComponentRef
-	if err := pRef.Unmarshal(data); err != nil {
-		return ComponentRef{}, ErrMalformedComponentRef
+	pRef, err := unmarshalComponentRef(data)
+	if err != nil {
+		return ComponentRef{}, err
 	}
 
-	ref := ProtoRefToComponentRef(&pRef)
+	ref := ProtoRefToComponentRef(pRef)
 	if ref.BusinessID == "" || ref.NamespaceID == "" {
 		return ComponentRef{}, ErrInvalidComponentRef
 	}
@@ -192,4 +189,95 @@ func ProtoRefToComponentRef(pRef *persistencespb.ChasmComponentRef) ComponentRef
 		componentPath:         pRef.ComponentPath,
 		componentInitialVT:    pRef.ComponentInitialVersionedTransition,
 	}
+}
+
+// StripExecutionKey returns a copy of the serialized ComponentRef without the parts of its
+// [ExecutionKey] that are set in key. Fields left empty in key are kept. Each field set in key
+// must equal the ref's, otherwise [ErrInvalidComponentRef] is returned.
+//
+// Use it to store a ref somewhere the stripped parts of the key are known again when the ref is
+// read back, then restore them with [EnrichExecutionKey] and the same key. The restored ref is
+// byte-for-byte identical to the original, so it can rebuild a token that was sent out earlier.
+// For example:
+//   - A component that keeps its own ref (such as the task token sent to a worker) can strip the
+//     whole key with [Context.ExecutionKey], since the component is always loaded with it.
+//   - A component in another execution of the same namespace can strip only the namespace ID.
+//
+// A stripped ref is not a valid ref: [DeserializeComponentRef] rejects it until the key is added
+// back.
+func StripExecutionKey(ref []byte, key ExecutionKey) ([]byte, error) {
+	pRef, err := unmarshalComponentRef(ref)
+	if err != nil {
+		return nil, err
+	}
+
+	changed := false
+	for _, f := range executionKeyFields(pRef, key) {
+		if f.key == "" {
+			continue
+		}
+		if *f.ref != f.key {
+			return nil, ErrInvalidComponentRef
+		}
+		*f.ref = ""
+		changed = true
+	}
+	if !changed {
+		return ref, nil
+	}
+	return pRef.Marshal()
+}
+
+// EnrichExecutionKey adds back the parts of the [ExecutionKey] removed by [StripExecutionKey]: each
+// field set in key fills the ref's field if it is empty. Called with the key that was passed to
+// StripExecutionKey, it returns the original ref byte-for-byte.
+//
+// A field the ref still has must equal key's, if key sets it, otherwise [ErrInvalidComponentRef]
+// is returned. So a ref stored before callers started stripping refs is returned unchanged.
+func EnrichExecutionKey(ref []byte, key ExecutionKey) ([]byte, error) {
+	pRef, err := unmarshalComponentRef(ref)
+	if err != nil {
+		return nil, err
+	}
+
+	changed := false
+	for _, f := range executionKeyFields(pRef, key) {
+		switch {
+		case f.key == "" || *f.ref == f.key:
+		case *f.ref == "":
+			*f.ref = f.key
+			changed = true
+		default:
+			return nil, ErrInvalidComponentRef
+		}
+	}
+	if !changed {
+		return ref, nil
+	}
+	return pRef.Marshal()
+}
+
+type executionKeyField struct {
+	ref *string
+	key string
+}
+
+// executionKeyFields pairs each ExecutionKey field of pRef with the same field of key.
+func executionKeyFields(pRef *persistencespb.ChasmComponentRef, key ExecutionKey) []executionKeyField {
+	return []executionKeyField{
+		{ref: &pRef.NamespaceId, key: key.NamespaceID},
+		{ref: &pRef.BusinessId, key: key.BusinessID},
+		{ref: &pRef.RunId, key: key.RunID},
+	}
+}
+
+func unmarshalComponentRef(data []byte) (*persistencespb.ChasmComponentRef, error) {
+	if len(data) == 0 {
+		return nil, ErrInvalidComponentRef
+	}
+	pRef := &persistencespb.ChasmComponentRef{}
+	if err := pRef.Unmarshal(data); err != nil {
+		return nil, ErrMalformedComponentRef
+	}
+	return pRef, nil
 }

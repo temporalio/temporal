@@ -13,7 +13,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -311,8 +311,9 @@ func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
 	}
 	data := task.event.Data
 	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
-		// The namespace is the limiter's, so don't store it in every slot.
-		stripped, err := concurrency.StripComponentRefNamespace(refBytes)
+		// The namespace is the limiter's, so don't store it in every slot. Restore it with
+		// chasm.EnrichExecutionKey and the limiter's namespace ID.
+		stripped, err := chasm.StripExecutionKey(refBytes, chasm.ExecutionKey{NamespaceID: data.GetNamespaceId()})
 		if err != nil {
 			return nil
 		}

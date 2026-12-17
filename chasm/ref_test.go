@@ -212,3 +212,114 @@ func (s *componentRefSuite) TestForConsistencyLevel() {
 		})
 	}
 }
+
+func (s *componentRefSuite) TestStripAndEnrichExecutionKey() {
+	executionKey := ExecutionKey{
+		NamespaceID: primitives.NewUUID().String(),
+		BusinessID:  primitives.NewUUID().String(),
+		RunID:       primitives.NewUUID().String(),
+	}
+	ref := ComponentRef{
+		ExecutionKey:    executionKey,
+		executionGoType: reflect.TypeFor[*TestComponent](),
+		executionLastUpdateVT: &persistencespb.VersionedTransition{
+			NamespaceFailoverVersion: rand.Int63(),
+			TransitionCount:          rand.Int63(),
+		},
+		componentPath: []string{primitives.NewUUID().String()},
+		componentInitialVT: &persistencespb.VersionedTransition{
+			NamespaceFailoverVersion: rand.Int63(),
+			TransitionCount:          rand.Int63(),
+		},
+	}
+	serializedRef, err := ref.Serialize(s.registry)
+	s.NoError(err)
+
+	testCases := []struct {
+		name string
+		key  ExecutionKey
+		// wantKey is the execution key left in the stripped ref.
+		wantKey ExecutionKey
+	}{
+		{
+			name: "whole key",
+			key:  executionKey,
+		},
+		{
+			name:    "namespace ID only",
+			key:     ExecutionKey{NamespaceID: executionKey.NamespaceID},
+			wantKey: ExecutionKey{BusinessID: executionKey.BusinessID, RunID: executionKey.RunID},
+		},
+		{
+			name:    "empty key",
+			wantKey: executionKey,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			stripped, err := StripExecutionKey(serializedRef, tc.key)
+			s.NoError(err)
+
+			var pStripped persistencespb.ChasmComponentRef
+			s.NoError(pStripped.Unmarshal(stripped))
+			strippedRef := ProtoRefToComponentRef(&pStripped)
+			s.Equal(tc.wantKey, strippedRef.ExecutionKey)
+			s.Equal(ref.componentPath, strippedRef.componentPath)
+			s.ProtoEqual(ref.executionLastUpdateVT, strippedRef.executionLastUpdateVT)
+			s.ProtoEqual(ref.componentInitialVT, strippedRef.componentInitialVT)
+
+			enriched, err := EnrichExecutionKey(stripped, tc.key)
+			s.NoError(err)
+			s.Equal(serializedRef, enriched, "enriched ref must be byte-for-byte identical to the original")
+		})
+	}
+
+	s.Run("stripped ref is not a valid ref", func() {
+		stripped, err := StripExecutionKey(serializedRef, executionKey)
+		s.NoError(err)
+		_, err = DeserializeComponentRef(stripped)
+		s.ErrorIs(err, ErrInvalidComponentRef)
+	})
+
+	s.Run("strip rejects a key that does not match the ref", func() {
+		for _, key := range []ExecutionKey{
+			{NamespaceID: primitives.NewUUID().String()},
+			{RunID: primitives.NewUUID().String()},
+		} {
+			_, err := StripExecutionKey(serializedRef, key)
+			s.ErrorIs(err, ErrInvalidComponentRef)
+		}
+
+		// A field that was already stripped can't be stripped again: enriching would add back a
+		// field the ref didn't have.
+		stripped, err := StripExecutionKey(serializedRef, ExecutionKey{NamespaceID: executionKey.NamespaceID})
+		s.NoError(err)
+		_, err = StripExecutionKey(stripped, executionKey)
+		s.ErrorIs(err, ErrInvalidComponentRef)
+	})
+
+	s.Run("enrich keeps a ref that still has its key", func() {
+		enriched, err := EnrichExecutionKey(serializedRef, executionKey)
+		s.NoError(err)
+		s.Equal(serializedRef, enriched)
+	})
+
+	s.Run("enrich rejects a key that does not match the ref", func() {
+		stripped, err := StripExecutionKey(serializedRef, ExecutionKey{NamespaceID: executionKey.NamespaceID})
+		s.NoError(err)
+		_, err = EnrichExecutionKey(stripped, ExecutionKey{
+			NamespaceID: executionKey.NamespaceID,
+			BusinessID:  primitives.NewUUID().String(),
+		})
+		s.ErrorIs(err, ErrInvalidComponentRef)
+	})
+
+	s.Run("invalid input", func() {
+		for _, fn := range []func([]byte, ExecutionKey) ([]byte, error){StripExecutionKey, EnrichExecutionKey} {
+			_, err := fn(nil, executionKey)
+			s.ErrorIs(err, ErrInvalidComponentRef)
+			_, err = fn([]byte("not a ref"), executionKey)
+			s.ErrorIs(err, ErrMalformedComponentRef)
+		}
+	})
+}

@@ -11,7 +11,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -136,17 +136,21 @@ func TestTaskSlotOwner(t *testing.T) {
 	refBytes, err := ref.Marshal()
 	require.NoError(t, err)
 	task = newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
-		Data: &persistencespb.TaskInfo{ComponentRef: refBytes},
+		Data: &persistencespb.TaskInfo{NamespaceId: "ns", ComponentRef: refBytes},
 	}, nil)
 	owner := task.SlotOwner()
-	restored, err := concurrency.RestoreComponentRefNamespace(owner.GetComponentRef(), "ns")
-	require.NoError(t, err)
-	restoredRef := &persistencespb.ChasmComponentRef{}
-	require.NoError(t, restoredRef.Unmarshal(restored))
-	protorequire.ProtoEqual(t, ref, restoredRef)
 	stripped := &persistencespb.ChasmComponentRef{}
 	require.NoError(t, stripped.Unmarshal(owner.GetComponentRef()))
 	require.Empty(t, stripped.GetNamespaceId())
+	require.Equal(t, "activity-id", stripped.GetBusinessId())
+	require.Equal(t, "activity-run", stripped.GetRunId())
+	restored, err := chasm.EnrichExecutionKey(owner.GetComponentRef(), chasm.ExecutionKey{NamespaceID: "ns"})
+	require.NoError(t, err)
+	require.Equal(t, refBytes, restored)
+
+	// a ref from another namespace gives no owner rather than one that restores to the wrong ref
+	task.event.Data.NamespaceId = "other-ns"
+	require.Nil(t, task.SlotOwner())
 
 	// a malformed ref gives no owner rather than a wrong one
 	task.event.Data.ComponentRef = []byte{0xff}

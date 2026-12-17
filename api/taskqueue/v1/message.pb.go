@@ -1369,9 +1369,8 @@ type SlotOwner_WorkflowEvent struct {
 
 type SlotOwner_ComponentRef struct {
 	// A CHASM component, e.g. a standalone activity: the serialized component ref the task
-	// carries, with the namespace ID stripped by concurrency.StripComponentRefNamespace
-	// (chasm/lib/flowcontrol/concurrency). It's opaque; use
-	// concurrency.RestoreComponentRefNamespace to get a usable ref back.
+	// carries, with the namespace ID stripped by chasm.StripExecutionKey. It's opaque; use
+	// chasm.EnrichExecutionKey with the limiter's namespace ID to get a usable ref back.
 	ComponentRef []byte `protobuf:"bytes,2,opt,name=component_ref,json=componentRef,proto3,oneof"`
 }
 
