@@ -22,6 +22,13 @@
 //
 //	func TestThing(t *testing.T) { parallelsuite.Run(t, &thingSuite{}) }
 //
+// Order (check_suite_order.go): in a file, a suite type comes first, then its
+// Test function, then its methods.
+//
+//	type thingSuite struct{ parallelsuite.Suite[*thingSuite] }
+//	func TestThing(t *testing.T) { parallelsuite.Run(t, &thingSuite{}) }
+//	func (s *thingSuite) TestOne() {}
+//
 // The channel check (check_suite_channels.go) applies in files with a suite test.
 // Use the suite's context-aware channel helpers in functions with a suite receiver
 // or parameter. This includes direct suite callbacks and immediately invoked or

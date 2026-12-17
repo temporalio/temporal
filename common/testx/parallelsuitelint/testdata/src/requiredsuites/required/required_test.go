@@ -13,12 +13,12 @@ func TestOrdinary(t *testing.T) { t.Log("ordinary") } // want "use parallelsuite
 
 type validSuite struct{ ps.Suite[*validSuite] }
 
-func (s *validSuite) TestWorks() { s.Equal(1, 1) }
-
 func TestSuite(t *testing.T)      { ps.Run(t, &validSuite{}) }
 func TestGeneric(t *testing.T)    { ps.Run[*validSuite](t, &validSuite{}) }
 func TestSequential(t *testing.T) { ps.RunLegacySequential(t, &validSuite{}) }
 func TestAdapter(t *testing.T)    { adapter.Run(t, &validSuite{}) }
+
+func (s *validSuite) TestWorks() { s.Equal(1, 1) }
 
 type legacySuite struct{ legacy.Suite } // want "use parallelsuite.Suite instead of testify/suite.Suite"
 
