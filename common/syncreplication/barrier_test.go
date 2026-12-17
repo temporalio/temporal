@@ -124,3 +124,27 @@ func TestKeyKind(t *testing.T) {
 	require.Equal(t, "act-complete", KeyKind(ActCompleteKey(5)))
 	require.Equal(t, "other", KeyKind("x"))
 }
+
+func TestOnChildClosed(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{TransitionHistory: []*persistencespb.VersionedTransition{vt(1, 3)}}, version: 1}
+	OnChildClosed(ms, 7, true, time.Second, now)
+	require.Empty(t, ms.info.GetReplicationBarriers(), "non-replicated child: no-op")
+
+	AddBarrier(ms, ChildDispatchKey(7), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, OriginCluster: "A"}, now)
+	require.Len(t, ChildTaskBarriers(ms.info, 7), 1)
+	require.Empty(t, WorkflowTaskBarriers(ms.info), "a dispatch barrier does not hold the workflow task")
+
+	OnChildClosed(ms, 7, true, time.Second, now)
+	require.Empty(t, ChildTaskBarriers(ms.info, 7))
+	got := WorkflowTaskBarriers(ms.info)
+	require.Len(t, got, 1)
+	require.Equal(t, ChildCompleteKey(7), got[0].Key, "the parent's reaction to the child's result is held")
+	require.Equal(t, "child-complete", KeyKind(got[0].Key))
+
+	AddBarrier(ms, ChildDispatchKey(9), Spec{OriginCluster: "A"}, now)
+	OnChildClosed(ms, 9, false, time.Second, now)
+	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildCompleteKey(9), "child never started: nothing to hold")
+	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildDispatchKey(9))
+}

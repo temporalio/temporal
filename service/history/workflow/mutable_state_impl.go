@@ -7033,6 +7033,8 @@ func (ms *MutableStateImpl) AddStartChildWorkflowExecutionFailedEvent(
 	if err := ms.ApplyStartChildWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	// The child never started: nothing ran, so the reaction is not held.
+	ms.syncReplicationChildClosed(initiatedID, false)
 	return event, nil
 }
 
@@ -7081,6 +7083,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionCompletedEvent(
 	if err := ms.ApplyChildWorkflowExecutionCompletedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7130,6 +7133,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionFailedEvent(
 	if err := ms.ApplyChildWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7178,6 +7182,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionCanceledEvent(
 	if err := ms.ApplyChildWorkflowExecutionCanceledEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7224,6 +7229,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionTerminatedEvent(
 	if err := ms.ApplyChildWorkflowExecutionTerminatedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7272,6 +7278,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionTimedOutEvent(
 	if err := ms.ApplyChildWorkflowExecutionTimedOutEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -10947,5 +10954,12 @@ func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64
 		return
 	}
 	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+}
+
+// syncReplicationChildClosed moves a replicated child's dispatch barrier to a completion barrier
+// (hold=true) or drops it (hold=false). No-op for children without sync replication.
+func (ms *MutableStateImpl) syncReplicationChildClosed(initiatedEventID int64, hold bool) {
+	commonsyncreplication.OnChildClosed(ms, initiatedEventID, hold,
 		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
 }

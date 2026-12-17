@@ -1412,9 +1412,22 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartChildWorkflow(
 
 	enums.SetDefaultWorkflowIdReusePolicy(&attr.WorkflowIdReusePolicy)
 
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, syncErr)
+	}
 	event, _, err := handler.mutableState.AddStartChildWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, attr, targetNamespaceID,
 	)
+	if err == nil && syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// The child start (a sync start of its own, via the header) is held until the passive has the
+		// parent's initiation; the parent's reaction to the child's result is held too.
+		syncreplication.AddBarrier(handler.mutableState, syncreplication.ChildDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(parentNamespace.String())),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
 	if err == nil {
 		// Keep track of all child initiated commands in this workflow task to validate request cancel commands
 		handler.initiatedChildExecutionsInBatch[attr.GetWorkflowId()] = struct{}{}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+
 	"go.temporal.io/server/service/history/syncreplication"
 
 	"github.com/google/uuid"
@@ -942,6 +944,22 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 		return err
 	}
 
+	// Sync replication: the child is not created until the passive has the parent's initiation.
+	// This path holds the parent lock across the child start RPC, so the barrier (whose pull takes
+	// the parent lock on this cluster) runs with the lock released, then the task is re-executed.
+	if childStartedOrClosed := childInfo.StartedEventId != common.EmptyEventID; !childStartedOrClosed {
+		syncKey := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+		syncNamespace := mutableState.GetNamespaceEntry()
+		if syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+			syncreplication.ChildTaskBarriers(mutableState.GetExecutionInfo(), task.InitiatedEventID), t.shardContext.GetTimeSource().Now()); len(syncHeld) > 0 {
+			release(nil)
+			if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+				return err
+			}
+			return t.processStartChildExecution(ctx, task)
+		}
+	}
+
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
 	targetNamespaceEntry, err := t.targetNamespaceEntryHelper(
@@ -1242,6 +1260,11 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 		} else {
 			if common.IsServiceTransientError(err) || common.IsContextDeadlineExceededErr(err) {
 				// for retryable error just return
+				return err
+			}
+			if commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) {
+				// Replicated child start not confirmed yet / passive degraded (FAIL): keep the start
+				// held and retry; the child's request id dedupes and re-runs its barrier.
 				return err
 			}
 			switch err.(type) {

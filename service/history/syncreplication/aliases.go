@@ -30,6 +30,10 @@ const (
 
 var (
 	ActDispatchKey       = commonsr.ActDispatchKey
+	ChildDispatchKey     = commonsr.ChildDispatchKey
+	ChildCompleteKey     = commonsr.ChildCompleteKey
+	ChildTaskBarriers    = commonsr.ChildTaskBarriers
+	OnChildClosed        = commonsr.OnChildClosed
 	ActCompleteKey       = commonsr.ActCompleteKey
 	AddBarrier           = commonsr.AddBarrier
 	OnActivityClosed     = commonsr.OnActivityClosed

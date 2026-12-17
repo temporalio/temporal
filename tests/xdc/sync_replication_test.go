@@ -585,3 +585,53 @@ func (s *SyncReplicationTestSuite) TestHeldTaskRetriesBarrierItself() {
 	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, x)
 	s.True(exists, "dispatched only after the passive has it")
 }
+
+// Phase 2: a replicated child is not created before the passive has the parent's initiation; the
+// child's start is itself a sync start (it exists on the passive once started); and the parent's
+// workflow task that reacts to the child's result is held until the passive has the result.
+func (s *SyncReplicationTestSuite) TestChildStartAndCompletionHeld() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parentTQ, childTQ := s.newTQ(), s.newTQ()
+	parentID, childID := "sync-parent-"+uuid.NewString(), "sync-child-"+uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, parentID, uuid.NewString(), parentTQ, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, 30*time.Second)
+
+	s.blockReplicationForWorkflow(1, parentID)
+	up := s.passiveDown(1, ns.ID, false)
+	cmd := startChildWorkflowCommand(childID, childTQ, 5*time.Minute)
+	cmd.GetStartChildWorkflowExecutionCommandAttributes().Header = syncHeader("fail", 60_000)
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: first, Commands: []*commandpb.Command{cmd}})
+
+	time.Sleep(6 * time.Second) //nolint:forbidigo // observe that nothing happens while held
+	s.Equal("", s.currentRun(ctx, 0, ns.Name, childID), "child must not be created before the parent's initiation is confirmed")
+
+	up()
+	var childRun string
+	await.Require(ctx, s.T(), func(t *await.T) {
+		childRun = s.currentRun(ctx, 0, ns.Name, childID)
+		require.NotEmpty(t, childRun, "child is started once confirmed")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, childID, childRun)
+	s.True(exists, "the child's start is a sync start: it is on the passive")
+
+	childTask := s.pollWFTEventually(ctx, 0, ns.Name, childTQ, time.Minute)
+	parentStarted := s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute) // reacts to ChildWorkflowExecutionStarted
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: parentStarted})
+
+	up = s.passiveDown(1, ns.ID, false)
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: childTask, Commands: []*commandpb.Command{completeWorkflowCommand()}})
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, parentTQ, 8*time.Second), "parent's reaction to the child's result is held")
+	up()
+	reaction := s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, 2*time.Minute)
+	s.Equal(parentID, reaction.GetWorkflowExecution().GetWorkflowId())
+	var sawCompleted bool
+	for _, e := range reaction.GetHistory().GetEvents() {
+		if e.GetEventType() == enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED {
+			sawCompleted = true
+		}
+	}
+	s.True(sawCompleted, "the released task carries the child's result")
+}

@@ -19,9 +19,22 @@ const (
 	// KeyStart holds the first workflow task (and the sync start response) of a run.
 	KeyStart = "start"
 
-	prefixActDispatch = "act-dispatch/"
-	prefixActComplete = "act-complete/"
+	prefixActDispatch   = "act-dispatch/"
+	prefixActComplete   = "act-complete/"
+	prefixChildDispatch = "child-dispatch/"
+	prefixChildComplete = "child-complete/"
 )
+
+// ChildDispatchKey holds the start-child transfer task of a replicated child workflow until the
+// parent's initiation is confirmed (the child is never created for an intent the parent can lose).
+func ChildDispatchKey(initiatedEventID int64) string {
+	return prefixChildDispatch + strconv.FormatInt(initiatedEventID, 10)
+}
+
+// ChildCompleteKey holds the parent workflow task that reacts to a replicated child's result.
+func ChildCompleteKey(initiatedEventID int64) string {
+	return prefixChildComplete + strconv.FormatInt(initiatedEventID, 10)
+}
 
 // ActDispatchKey holds the activity task of a replicated activity.
 func ActDispatchKey(scheduledEventID int64) string {
@@ -92,6 +105,30 @@ func OnActivityClosed(ms MutableState, scheduledEventID int64, timeout time.Dura
 	AddBarrier(ms, ActCompleteKey(scheduledEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
 }
 
+// OnChildClosed moves a replicated child's dispatch barrier to a completion barrier (the parent
+// workflow task reacting to the child's result is held). hold=false just drops it (e.g. the child
+// never started). No-op for children that did not ask for replication.
+func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout time.Duration, now time.Time) {
+	info := ms.GetExecutionInfo()
+	b, ok := info.GetReplicationBarriers()[ChildDispatchKey(initiatedEventID)]
+	if !ok {
+		return
+	}
+	delete(info.ReplicationBarriers, ChildDispatchKey(initiatedEventID))
+	if hold {
+		AddBarrier(ms, ChildCompleteKey(initiatedEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
+	}
+}
+
+// ChildTaskBarriers returns the barrier that holds the start of a child workflow, if any.
+func ChildTaskBarriers(info *persistencespb.WorkflowExecutionInfo, initiatedEventID int64) []Pending {
+	k := ChildDispatchKey(initiatedEventID)
+	if b, ok := info.GetReplicationBarriers()[k]; ok {
+		return []Pending{{Key: k, Barrier: b}}
+	}
+	return nil
+}
+
 // Pending is a barrier together with its key.
 type Pending struct {
 	Key     string
@@ -103,7 +140,7 @@ type Pending struct {
 func WorkflowTaskBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending {
 	var out []Pending
 	for _, k := range slices.Sorted(maps.Keys(info.GetReplicationBarriers())) {
-		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) {
+		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) {
 			out = append(out, Pending{Key: k, Barrier: info.GetReplicationBarriers()[k]})
 		}
 	}
@@ -181,6 +218,10 @@ func KeyKind(k string) string {
 		return "act-dispatch"
 	case len(k) > len(prefixActComplete) && k[:len(prefixActComplete)] == prefixActComplete:
 		return "act-complete"
+	case strings.HasPrefix(k, prefixChildDispatch):
+		return "child-dispatch"
+	case strings.HasPrefix(k, prefixChildComplete):
+		return "child-complete"
 	default:
 		return "other"
 	}
