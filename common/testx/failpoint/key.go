@@ -1,6 +1,9 @@
 package failpoint
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // keyBase is what the keys of every kind have in common. A hook key is undeclared, so its
 // description is empty.
@@ -133,26 +136,14 @@ func (k FaultKey) HasCandidates(registry *Registry) bool {
 // A wait interrupted by ctx returns ctx.Err().
 // A nil Registry has no failpoints or rules.
 func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeValue) error {
-	if registry == nil {
-		return nil
-	}
-	if registry.ctxSource {
-		err, _ := k.executeFromContext(ctx, nil, scope)
-		return err
-	}
-	return k.failWithScope(ctx, registry, nil, scopeWithContext(ctx, scope))
+	err, _ := k.ExecuteWith(ctx, registry, nil, scope...)
+	return err
 }
 
 // FailWith is Fail with an argument for callbacks configured by CallWith.
 func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, scope ...ScopeValue) error {
-	if registry == nil {
-		return nil
-	}
-	if registry.ctxSource {
-		err, _ := k.executeFromContext(ctx, arg, scope)
-		return err
-	}
-	return k.failWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+	err, _ := k.ExecuteWith(ctx, registry, arg, scope...)
+	return err
 }
 
 // Execute is Fail that also reports whether a failpoint or rule injected the outcome of the call: an error,
@@ -162,13 +153,7 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 //
 //nolint:revive // the injected outcome comes first, like the value of ValueKey.Execute
 func (k FaultKey) Execute(ctx context.Context, registry *Registry, scope ...ScopeValue) (err error, injected bool) {
-	if registry == nil {
-		return nil, false
-	}
-	if registry.ctxSource {
-		return k.executeFromContext(ctx, nil, scope)
-	}
-	return k.executeWithScope(ctx, registry, nil, scopeWithContext(ctx, scope))
+	return k.ExecuteWith(ctx, registry, nil, scope...)
 }
 
 // ExecuteWith is Execute with an argument for callbacks configured by CallWith.
@@ -178,15 +163,15 @@ func (k FaultKey) ExecuteWith(ctx context.Context, registry *Registry, arg any, 
 	if registry == nil {
 		return nil, false
 	}
+	scope = scopeWithContext(ctx, scope)
 	if registry.ctxSource {
 		return k.executeFromContext(ctx, arg, scope)
 	}
-	return k.executeWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+	return k.executeWithScope(ctx, registry, arg, scope)
 }
 
 //nolint:revive // see Execute
 func (k FaultKey) executeFromContext(ctx context.Context, arg any, scope Scope) (error, bool) {
-	scope = scopeWithContext(ctx, scope)
 	for _, r := range contextRegistries(ctx) {
 		if !r.Configured() {
 			continue
@@ -231,20 +216,28 @@ func (k FaultKey) executeWithScope(ctx context.Context, registry *Registry, arg 
 }
 
 func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, Action, error) {
+	var zero T
 	var skip []entry
 	for {
-		fp, ok := registry.lookup(key, scope, skip).(*Failpoint[T])
+		reg := registry.lookup(key, scope, skip)
+		if reg == nil {
+			return zero, false, ActionNone, nil
+		}
+		fp, ok := reg.entry.(*Failpoint[T])
 		if !ok {
-			var zero T
 			return zero, false, ActionNone, nil
 		}
 		value, applies, action, err := fp.execute(ctx, &registry.handlers, arg)
 		if applies {
+			// A replacement disables the old failpoint after publishing the new registration.
+			if action == ActionNone && !slices.Contains(registry.snapshot().registrations[key], reg) {
+				continue
+			}
 			return value, true, action, err
 		}
 		// Another execution spent the action after lookup selected it, or a When predicate rejected
 		// this execution: look for a less specific registration.
-		skip = append(skip, fp.asEntry())
+		skip = append(skip, reg.entry)
 	}
 }
 

@@ -163,14 +163,14 @@ func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
 
 // lookup returns the most specific unspent match that is not in skip, breaking ties by registration
 // order, even if it is off.
-func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
+func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registration {
 	regs := r.snapshot().registrations[key]
-	var best entry
+	var best *registration
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
 			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
-			best, bestSpecificity = reg.entry, specificity
+			best, bestSpecificity = reg, specificity
 		}
 	}
 	if best == nil {
@@ -207,7 +207,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	defer r.writeMu.Unlock()
 	next := r.snapshot()
 	regs := next.registrations[key]
-	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
+	i := indexByMatcher(regs, matcher)
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }
@@ -249,20 +249,32 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 	defer r.writeMu.Unlock()
 	next := r.snapshot()
 	regs := next.registrations[key]
-	for i, reg := range regs {
-		if !reg.matcher.Equal(matcher) || (expected != nil && reg != expected) {
-			continue
-		}
-		next.registrations = maps.Clone(next.registrations)
-		if len(regs) == 1 {
-			delete(next.registrations, key)
-		} else {
-			next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
-		}
-		r.publish(next)
-		reg.entry.Disable()
+	var i int
+	if expected == nil {
+		i = indexByMatcher(regs, matcher)
+	} else {
+		i = slices.Index(regs, expected)
+	}
+	if i < 0 {
 		return
 	}
+	next.registrations = maps.Clone(next.registrations)
+	if len(regs) == 1 {
+		delete(next.registrations, key)
+	} else {
+		next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
+	}
+	r.publish(next)
+	regs[i].entry.Disable()
+}
+
+func indexByMatcher(regs []*registration, matcher Matcher) int {
+	for i, reg := range regs {
+		if reg.matcher.Equal(matcher) {
+			return i
+		}
+	}
+	return -1
 }
 
 // SetRules replaces the registry's rules and their seed. The registry consults the rules for a switch

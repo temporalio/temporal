@@ -155,6 +155,30 @@ func (s *registrySuite) TestLookupSpecificity() {
 	}
 }
 
+func (s *registrySuite) TestLookupRetriesAfterReplacement() {
+	registry := failpoint.NewRegistry()
+	checking, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	old := failpoint.New(testFault)
+	old.Return(errBang, failpoint.When(func(string) bool {
+		close(checking)
+		<-resume
+		return true
+	}))
+	registry.Set(old, failpoint.AnyScope)
+
+	ctx := s.Context()
+	result := make(chan error, 1)
+	go func() { result <- testFault.FailWith(ctx, registry, "request") }()
+	s.Rcv(checking)
+	replacement := failpoint.New(testFault)
+	replacement.Return(errBoom)
+	registry.Set(replacement, failpoint.AnyScope)
+	release()
+	s.ErrorIs(s.Rcv(result), errBoom)
+}
+
 func (s *registrySuite) TestConfiguredDuringHandoff() {
 	registry := failpoint.NewRegistry()
 	set := failpoint.RuleSet{Rules: []failpoint.Rule{{
