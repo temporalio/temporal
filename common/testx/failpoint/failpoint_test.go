@@ -138,7 +138,7 @@ func (s *failpointSuite) TestRecurrence() {
 					defer fp.Disable()
 					var waitBlocked func(context.Context) error
 					if action == "block" {
-						waitBlocked = fp.Block(failpoint.Once)
+						waitBlocked = fp.Block(failpoint.Once).WaitHeld
 					} else {
 						fp.Pause(time.Minute, failpoint.Once)
 					}
@@ -408,7 +408,7 @@ func (s *failpointSuite) TestBlock() {
 	s.Run("retired at configuration", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			fp := failpoint.New(testFault)
-			waitBlocked := fp.Block(failpoint.Times(0))
+			waitBlocked := fp.Block(failpoint.Times(0)).WaitHeld
 			ctx, cancel := context.WithTimeout(s.Context(), time.Second)
 			defer cancel()
 			s.ErrorIs(waitBlocked(ctx), failpoint.ErrNotBlocking)
@@ -419,7 +419,7 @@ func (s *failpointSuite) TestBlock() {
 	s.Run("wait before and after arrival", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			waitBlocked := fp.Block()
+			waitBlocked := fp.Block().WaitHeld
 			defer fp.Disable()
 
 			// The wait function waits until an execution arrives.
@@ -449,21 +449,6 @@ func (s *failpointSuite) TestBlock() {
 		})
 	})
 
-	s.Run("arrival wins over release", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
-		ctx, cancel := context.WithCancel(s.Context())
-		cancel()
-		// Make arrival and release observable before the wait selects between them.
-		waitCtx := waitContext{s.Context(), func() {
-			s.ErrorIs(testFault.Fail(ctx, registry), context.Canceled)
-			fp.Disable()
-		}}
-		for range 32 {
-			waitBlocked := fp.Block()
-			s.NoError(waitBlocked(waitCtx))
-		}
-	})
-
 	for _, tc := range []struct {
 		name    string
 		release func(*failpoint.Failpoint[error], context.CancelFunc)
@@ -489,7 +474,7 @@ func (s *failpointSuite) TestBlock() {
 			s.Synctest(func(s *failpointSuite) {
 				// A block that no execution arrives at.
 				fp := failpoint.New(testFault)
-				waitBlocked := fp.Block()
+				waitBlocked := fp.Block().WaitHeld
 				defer fp.Disable()
 
 				// The wait function is called and keeps waiting.
@@ -507,20 +492,10 @@ func (s *failpointSuite) TestBlock() {
 	}
 }
 
-type waitContext struct {
-	context.Context
-	beforeDone func()
-}
-
-func (c waitContext) Done() <-chan struct{} {
-	c.beforeDone()
-	return c.Context.Done()
-}
-
 func (s *failpointSuite) TestBlockContext() {
 	s.Synctest(func(s *failpointSuite) {
 		registry, fp := registryWithFailpoint(testFault)
-		waitBlocked := fp.Block()
+		waitBlocked := fp.Block().WaitHeld
 		defer fp.Disable()
 		ctx, cancel := context.WithCancel(s.Context())
 		defer cancel()
@@ -606,7 +581,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("releases one execution at a time", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate()
+			gate := fp.Block()
 			defer fp.Disable()
 			events := make(chan failpoint.Event, 2)
 			defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events <- event })()
@@ -641,7 +616,7 @@ func (s *failpointSuite) TestGate() {
 			s.Rcv(fp.WhenHeld())
 			fp.ReleaseOne(nil)
 
-			fp.Gate()
+			fp.Block()
 			defer fp.Disable()
 			held := fp.WhenHeld()
 			result := make(chan error, 1)
@@ -661,7 +636,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("drops a canceled execution and disabling releases the rest", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate()
+			gate := fp.Block()
 			defer fp.Disable()
 
 			canceled, cancel := context.WithCancel(s.Context())
@@ -692,7 +667,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("tells in a select when it holds an execution", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate()
+			gate := fp.Block()
 			defer fp.Disable()
 
 			// Nothing is held, so waiting ends with the context.
@@ -739,7 +714,7 @@ func (s *failpointSuite) TestGate() {
 			general.Return(errBang)
 			scoped := failpoint.New(testFault)
 			registry.Set(scoped, tenant.Matches("acme"))
-			gate := scoped.Gate(failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+			gate := scoped.Block(failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
 			defer scoped.Disable()
 
 			s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
@@ -758,7 +733,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("does not show an execution whose context ended before it arrived", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate()
+			gate := fp.Block()
 			defer fp.Disable()
 
 			ended, cancel := context.WithCancel(s.Context())
@@ -781,7 +756,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("keeps no entry of an execution that panics before it is held", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate()
+			gate := fp.Block()
 			defer fp.Disable()
 
 			remove := registry.OnEvent(func(context.Context, failpoint.Event) { panic("handler") })
@@ -803,7 +778,7 @@ func (s *failpointSuite) TestGate() {
 	s.Run("ends once a Once gate released its execution", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Gate(failpoint.Once)
+			gate := fp.Block(failpoint.Once)
 			defer fp.Disable()
 
 			done := make(chan error, 1)
@@ -855,7 +830,7 @@ func (s *failpointSuite) TestRelease() {
 				},
 				{
 					name:      "gate",
-					configure: func(fp *failpoint.Failpoint[error]) { fp.Gate() },
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
 				},
 				{
 					name:      "pause",
@@ -867,7 +842,7 @@ func (s *failpointSuite) TestRelease() {
 				},
 				{
 					name:      "gate once",
-					configure: func(fp *failpoint.Failpoint[error]) { fp.Gate(failpoint.Once) },
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
 				},
 				{
 					name:      "pause once",

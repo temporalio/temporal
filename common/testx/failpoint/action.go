@@ -117,9 +117,7 @@ type actionConfig[T any] struct {
 
 	// released is closed when the block or pause is disabled or replaced, which ends the hold.
 	released chan struct{}
-	// arrived is closed by the first execution that reaches a block. The function that Block returns waits for it.
-	arrived chan struct{}
-	gate    *Gate
+	gate     *Gate
 }
 
 // hold is what an execution does while a block, gate or pause holds it. injected reports that a release of
@@ -154,35 +152,6 @@ func (c actionConfig[T]) holdUntilReleased(ctx context.Context) (released bool, 
 	return false, ctx.Err()
 }
 
-// hasArrived reports whether an execution has reached the block.
-func (c actionConfig[T]) hasArrived() bool {
-	select {
-	case <-c.arrived:
-		return true
-	default:
-		return false
-	}
-}
-
-// ErrNotBlocking indicates that the block was released before an execution arrived,
-// or that the gate was closed before the requested number of arrivals.
-var ErrNotBlocking = errors.New("failpoint is not configured to block")
-
-// waitBlocked returns when an execution has reached the block or ctx ends.
-func (c actionConfig[T]) waitBlocked(ctx context.Context) error {
-	if c.hasArrived() {
-		return nil
-	}
-	select {
-	case <-c.arrived:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.released:
-	}
-	// The block was released. An arrival wins over a release that came at the same time.
-	if c.hasArrived() {
-		return nil
-	}
-	return ErrNotBlocking
-}
+// ErrNotBlocking indicates that no execution can arrive at a block any more: the failpoint was disabled or
+// reconfigured, or it fired for the last time and the executions it held are gone.
+var ErrNotBlocking = errors.New("failpoint holds no execution")

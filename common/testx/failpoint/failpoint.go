@@ -96,7 +96,7 @@ func (f *Failpoint[T]) configure(config actionConfig[T], opts ...Option) {
 	f.revision++
 }
 
-// Disable turns the failpoint off. Executions that it holds with Block, Gate, or Pause are released,
+// Disable turns the failpoint off. Executions that it holds with Block or Pause are released,
 // as by any reconfiguration. It keeps TotalFires and the recorded misses.
 func (f *Failpoint[T]) Disable() {
 	f.configure(actionConfig[T]{})
@@ -133,20 +133,11 @@ func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T, opts ...Op
 	}, opts...)
 }
 
-// Block holds executions until the failpoint is disabled or reconfigured, or their context ends.
-// It returns a function that waits for an execution to reach this block. The function returns nil
-// on arrival, ErrNotBlocking if the block is released first, and ctx.Err() if ctx ends.
-func (f *Failpoint[T]) Block(opts ...Option) (waitBlocked func(context.Context) error) {
-	config := actionConfig[T]{action: ActionBlock, released: make(chan struct{}), arrived: make(chan struct{})}
-	f.configure(config, opts...)
-	return config.waitBlocked
-}
-
-// Gate holds executions so that a test can step them through: it waits until executions are held with
+// Block holds executions so that a test can step them through: it waits until executions are held with
 // [Gate.WaitHeld] or [Gate.WhenHeld], and releases them one at a time or all at once, with an error
 // or none. An execution stays held until it is released, the failpoint is disabled or reconfigured, or its
-// context ends. Block is for a test that releases every execution at once.
-func (f *Failpoint[T]) Gate(opts ...Option) *Gate {
+// context ends.
+func (f *Failpoint[T]) Block(opts ...Option) *Gate {
 	gate := &Gate{}
 	f.configure(actionConfig[T]{action: ActionBlock, gate: gate}, opts...)
 	return gate
@@ -287,8 +278,6 @@ func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool)
 	f.totalFires.Add(1)
 	if config.gate != nil {
 		waiter = config.gate.arrive(ctx)
-	} else if config.action == ActionBlock && !config.hasArrived() {
-		close(config.arrived)
 	}
 	if f.remaining != 1 {
 		config.onLastFire = nil
