@@ -47,6 +47,7 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/failpointevents"
 	"go.temporal.io/server/common/testing/failpointrules"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
@@ -153,6 +154,7 @@ var (
 		serialization.Module,
 		testhooks.Module,
 		FxLogAdapter,
+		failpointevents.Module,
 		// The failpoint rules start before the services.
 		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
@@ -161,13 +163,16 @@ var (
 
 func NewServerFx(topLevelModule fx.Option, opts ...ServerOption) (*ServerFx, error) {
 	var s ServerFx
+	detacher := &failpointevents.Detacher{}
 	s.app = fx.New(
 		topLevelModule,
-		fx.Supply(opts),
+		fx.Supply(opts, detacher),
 		fx.Populate(&s.startupSynchronizationMode),
 		fx.Populate(&s.logger),
 	)
 	if err := s.app.Err(); err != nil {
+		// No stop hook runs for a graph that failed to build.
+		detacher.Detach()
 		return nil, err
 	}
 	return &s, nil
@@ -625,6 +630,7 @@ func ApplyClusterMetadataConfigProvider(
 	customVisibilityStoreFactory visibility.VisibilityStoreFactory,
 	metricsHandler metrics.Handler,
 	serializer serialization.Serializer,
+	failpointRegistry *failpoint.Registry,
 ) (*cluster.Config, config.Persistence, error) {
 	ctx := context.TODO()
 	logger = log.With(logger, tag.ComponentMetadataInitializer)
@@ -639,6 +645,7 @@ func ApplyClusterMetadataConfigProvider(
 		metricsHandler,
 		telemetry.NoopTracerProvider,
 		serializer,
+		failpointRegistry,
 	)
 	factory := persistenceFactoryProvider(persistenceClient.NewFactoryParams{
 		DataStoreFactory:           dataStoreFactory,

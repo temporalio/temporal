@@ -59,6 +59,7 @@ import (
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -820,14 +821,13 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEn
 	}
 	endpointName := env.createRandomExternalNexusServer(ctx, s.T(), h)
 
-	// The first request fails before it reaches the handler. The retry succeeds.
+	// The first request fails before it reaches the handler. The retry succeeds. The failpoint counts
+	// the attempts itself, so a failure that the adapter ignores cannot pass for a retry.
 	var attempts atomic.Int32
-	env.InjectHTTPRequestFault(func(_ context.Context, req *http.Request) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/operation") {
-			return nil
-		}
+	requestFault := env.InjectFailpoint(httpfaults.Call.Before(), testcore.OnEndpoint("POST /service/operation"))
+	requestFault.Call(func(context.Context) error {
 		if attempts.Add(1) == 1 {
-			return &httpfaults.Outcome{Error: errors.New("simulated transport failure")}
+			return errors.New("simulated transport failure")
 		}
 		return nil
 	})
@@ -3452,15 +3452,20 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 			return nil
 		},
 	}
-	env.InjectHTTPResponseFault(func(_ context.Context, req *http.Request, resp *http.Response, callErr error) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/cancel") || resp == nil || callErr != nil {
-			return nil
-		}
-		responseHeld <- resp.StatusCode
-		<-releaseCancel
-		responseReleased <- struct{}{}
-		return &httpfaults.Outcome{Response: resp}
-	})
+	env.InjectFailpoint(httpfaults.Call.After(), testcore.OnEndpoint("POST /service/operation/cancel")).
+		CallWith(func(_ context.Context, result httpfaults.Result) error {
+			responseHeld <- result.Response.StatusCode
+			// Use the test context so the response can stay held past the operation's deadline.
+			select {
+			case <-releaseCancel:
+				responseReleased <- struct{}{}
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}, failpoint.Once, failpoint.When(func(result httpfaults.Result) bool {
+			return result.Response != nil && result.Err == nil
+		}))
 	endpoint := env.createRandomExternalNexusServer(ctx, s.T(), handler)
 	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: tq}, "workflow")
 	s.NoError(err)
