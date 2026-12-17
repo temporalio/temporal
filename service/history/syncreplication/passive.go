@@ -3,6 +3,7 @@ package syncreplication
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -141,6 +142,15 @@ func HandleEnsureReplicated(
 		logDecision(logger, decision{event: "passive.ensure", key: key, vt: req.GetVersionedTransition(),
 			origin: req.GetRequesterCluster(), latency: time.Since(handlerStart), result: outcome, detail: detail})
 		return &historyservice.EnsureReplicatedResponse{Result: r, LocalVersionedTransition: run.vt, Message: msg}
+	}
+
+	// G19 memberOnlyOK: confirm only as a member of the confirming set per THIS cluster's current view,
+	// checked BEFORE the local fast path. A cluster removed from the namespace's replica set (e.g. after
+	// a handover elsewhere) must never confirm on a stale requester's behalf, even if it still has the
+	// transition locally.
+	if !slices.Contains(nsEntry.ClusterNames(key.WorkflowID), currentCluster) {
+		return respond(enumsspb.ENSURE_REPLICATED_RESULT_ERROR, localRun{},
+			"not a member of the namespace's replica set for this workflow"), nil
 	}
 
 	result, run, err := evaluate()

@@ -817,3 +817,33 @@ func (s *SyncReplicationTestSuite) TestHeldTaskNotDLQdPastMaxAttempts() {
 	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 3*time.Minute)
 	s.Equal(x, task.GetWorkflowExecution().GetRunId(), "dispatched after confirmation, not DLQ'd")
 }
+
+// G19 memberOnlyOK: once the passive's own view says it is no longer in the namespace's replica set,
+// it never confirms — even for a transition it still has locally.
+func (s *SyncReplicationTestSuite) TestRemovedMemberNeverConfirms() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	wfID := "sync-member-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), s.newTQ(), "fail", 5000)
+	s.Require().NoError(r.err)
+	ensure := func() enumsspb.EnsureReplicatedResult {
+		resp, err := s.clusters[1].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
+			NamespaceId: ns.ID, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}, ArchetypeId: chasm.WorkflowArchetypeID,
+			VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1},
+			RequesterCluster:    s.clusters[0].ClusterName(),
+		})
+		s.Require().NoError(err)
+		return resp.GetResult()
+	}
+	s.Equal(enumsspb.ENSURE_REPLICATED_RESULT_OK, ensure(), "baseline: a member with the transition confirms")
+
+	s.updateNamespaceClusters(ns.Name, 0, []*testcore.TestCluster{s.clusters[0]})
+	await.Require(ctx, s.T(), func(t *await.T) {
+		resp, err := s.clusters[1].FrontendClient().DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{Namespace: ns.Name})
+		require.NoError(t, err)
+		require.Len(t, resp.GetReplicationConfig().GetClusters(), 1, "B learned it was removed")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	s.waitForNamespaceCacheRefresh()
+	s.NotEqual(enumsspb.ENSURE_REPLICATED_RESULT_OK, ensure(), "G19: a removed member never confirms, despite holding the transition")
+}

@@ -42,6 +42,7 @@ type passiveWorld struct {
 	sourceErr   error
 	sourceErrOn map[string]error // per-run source error
 	pulled      []string
+	clusters    []string // namespace replica set (default A, B)
 }
 
 type runState struct {
@@ -62,7 +63,11 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 	remote := adminservicemock.NewMockAdminServiceClient(ctrl)
 	wcc := api.NewMockWorkflowConsistencyChecker(ctrl)
 
-	rc := &persistencespb.NamespaceReplicationConfig{ActiveClusterName: w.activeIn, Clusters: []string{"A", "B"}}
+	clusters := w.clusters
+	if clusters == nil {
+		clusters = []string{"A", "B"}
+	}
+	rc := &persistencespb.NamespaceReplicationConfig{ActiveClusterName: w.activeIn, Clusters: clusters}
 	ns := namespace.NewGlobalNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns"}, nil, rc, 1)
 	shard.EXPECT().GetNamespaceRegistry().Return(registry).AnyTimes()
 	registry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(ns, nil).AnyTimes()
@@ -298,4 +303,14 @@ func TestInjectedNotFoundBetweenPullAndApplyUsesG1Path(t *testing.T) {
 	failpointtest.Inject(t, reg, PlantedDeleteOnNotFound).On()
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 3), "")))
 	require.NotContains(t, w.runs, "x", "planted G1 bug deletes on the injected NotFound too")
+}
+
+// G19 memberOnlyOK: a cluster that its own view says is not in the replica set never confirms, even
+// when it has the transition locally (checked before the fast path), and never pulls.
+func TestPassiveMemberOnlyOKG19(t *testing.T) {
+	w := &passiveWorld{activeIn: "C", clusters: []string{"A", "C"}, current: "x",
+		runs:   map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}},
+		source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 2), "")))
+	require.Empty(t, w.pulled)
 }
