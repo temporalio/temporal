@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
@@ -35,7 +36,7 @@ func newTestApplier(value any) (*applier, *failpoint.Registry, *dynamicconfig.Me
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, value)
 	}
 	// The applier gets a client that can't notify, so the tests apply changes by hand.
-	return newApplier(failpoint.NewRuleController(registry, failpointscope.RuleDimensions), struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
+	return newApplier(failpointcontrol.NewController(registry, failpointcontrol.WithDimensions(failpointscope.RuleDimensions)), struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
 }
 
 // constrainedClient has only a namespace-constrained value for every setting.

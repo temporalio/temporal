@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	"go.uber.org/fx"
 )
 
@@ -23,7 +24,7 @@ import (
 // cluster metadata check against persistence, runs without them. A failpoint that a caller registers
 // on the registry it supplies is already in place then.
 var Module = fx.Options(
-	fx.Provide(newRuleController, newApplierFromParams),
+	fx.Provide(newController, newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
 		if a != nil {
 			lc.Append(fx.Hook{OnStart: a.start, OnStop: a.stop})
@@ -31,28 +32,31 @@ var Module = fx.Options(
 	}),
 )
 
-// newRuleController returns the controller of the rules of the process's registry, which the dynamic config
-// and the remote control service write.
-func newRuleController(registry *failpoint.Registry) *failpoint.RuleController {
-	return failpoint.NewRuleController(registry, failpointscope.RuleDimensions)
+// newController returns the controller of the process's registry, which the dynamic config writes the rules of and
+// the remote control service serves. It is nil without a registry.
+func newController(registry *failpoint.Registry) *failpointcontrol.Controller {
+	if registry == nil {
+		return nil
+	}
+	return failpointcontrol.NewController(registry, failpointcontrol.WithDimensions(failpointscope.RuleDimensions))
 }
 
 type params struct {
 	fx.In
 	Registry   *failpoint.Registry
-	Controller *failpoint.RuleController
+	Controller *failpointcontrol.Controller
 	Client     dynamicconfig.Client
 	Logger     log.Logger
 }
 
 type applier struct {
-	controller *failpoint.RuleController
+	controller *failpointcontrol.Controller
 	client     dynamicconfig.Client
 	logger     log.Logger
 	watcher    *configWatcher
 }
 
-func newApplier(controller *failpoint.RuleController, client dynamicconfig.Client, logger log.Logger) *applier {
+func newApplier(controller *failpointcontrol.Controller, client dynamicconfig.Client, logger log.Logger) *applier {
 	a := &applier{controller: controller, client: client, logger: logger}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))

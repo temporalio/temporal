@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointclient"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
@@ -118,8 +119,8 @@ func (s *controllerSuite) TestSharedListenersAndShutdown() {
 	var controller *Controller
 	app := fxtest.New(s.T(),
 		fx.Supply(registry),
-		fx.Provide(func(registry *failpoint.Registry) *failpoint.RuleController {
-			return failpoint.NewRuleController(registry, failpointscope.RuleDimensions)
+		fx.Provide(func(registry *failpoint.Registry) *failpointcontrol.Controller {
+			return failpointcontrol.NewController(registry, failpointcontrol.WithDimensions(failpointscope.RuleDimensions))
 		}),
 		fx.Invoke(func(lc fx.Lifecycle) {
 			lc.Append(fx.StopHook(func() error {

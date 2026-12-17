@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	xfailpointservice "go.temporal.io/testx/failpoint/failpointservice"
 	failpointapi "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.uber.org/fx"
@@ -28,7 +29,8 @@ var Module = fx.Invoke(func(p struct {
 }) {
 	controller := p.Controller
 	if controller == nil && p.Registry != nil {
-		controller = newController(p.Registry, nil)
+		controller = newService(failpointcontrol.NewController(p.Registry,
+			failpointcontrol.WithDimensions(failpointscope.RuleDimensions)))
 		p.Lifecycle.Append(fx.StopHook(controller.Close))
 	}
 	if controller != nil {
@@ -42,9 +44,7 @@ var InternodeModule = fx.Options(Module, fx.Decorate(authorizeInternodeControl))
 // ProcessModule provides one controller for the server process and closes it before service drain
 // when installed after the server's lifecycle hook.
 var ProcessModule = fx.Options(
-	fx.Provide(func(registry *failpoint.Registry, rules *failpoint.RuleController) *Controller {
-		return newController(registry, rules)
-	}),
+	fx.Provide(newService),
 	fx.Invoke(func(lc fx.Lifecycle, controller *Controller) {
 		if controller != nil {
 			lc.Append(fx.StopHook(controller.Close))
@@ -55,14 +55,12 @@ var ProcessModule = fx.Options(
 // Controller serves remote failpoint control on the gRPC listeners of the process.
 type Controller = xfailpointservice.Service
 
-// newController returns the service of registry with the scope dimensions of the server. Its rules come from
-// rules, which also takes the rules of the dynamic config, or from the service alone without it.
-func newController(registry *failpoint.Registry, rules *failpoint.RuleController) *Controller {
-	options := []xfailpointservice.Option{xfailpointservice.WithDimensions(failpointscope.RuleDimensions)}
-	if rules != nil {
-		options = append(options, xfailpointservice.WithRules(rules))
+// newService returns the service of controller, or nil without one.
+func newService(controller *failpointcontrol.Controller) *Controller {
+	if controller == nil {
+		return nil
 	}
-	return xfailpointservice.New(registry, options...)
+	return xfailpointservice.NewFromController(controller)
 }
 
 func authorizeInternodeControl(
