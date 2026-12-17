@@ -3174,7 +3174,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPol
 			NamespaceID: wakeup.NamespaceID,
 			BusinessID:  wakeup.WorkflowID,
 			RunID:       wakeup.RunID,
-		}),
+		}, chasm.UnspecifiedArchetypeID),
 		chasmTree.EXPECT().ScheduleMemoryWakeup().DoAndReturn(func() error {
 			close(wakeupHandled)
 			return nil

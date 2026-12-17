@@ -55,15 +55,15 @@ func (mr *MockEngineMockRecorder) DeleteExecution(arg0, arg1, arg2 any) *gomock.
 }
 
 // NotifyExecution mocks base method.
-func (m *MockEngine) NotifyExecution(arg0 ExecutionKey) {
+func (m *MockEngine) NotifyExecution(arg0 ExecutionKey, arg1 ArchetypeID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "NotifyExecution", arg0)
+	m.ctrl.Call(m, "NotifyExecution", arg0, arg1)
 }
 
 // NotifyExecution indicates an expected call of NotifyExecution.
-func (mr *MockEngineMockRecorder) NotifyExecution(arg0 any) *gomock.Call {
+func (mr *MockEngineMockRecorder) NotifyExecution(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyExecution", reflect.TypeOf((*MockEngine)(nil).NotifyExecution), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyExecution", reflect.TypeOf((*MockEngine)(nil).NotifyExecution), arg0, arg1)
 }
 
 // PollComponent mocks base method.

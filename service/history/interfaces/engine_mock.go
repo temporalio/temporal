@@ -416,15 +416,15 @@ func (mr *MockEngineMockRecorder) MergeDLQMessages(ctx, messagesRequest any) *go
 }
 
 // NotifyChasmExecution mocks base method.
-func (m *MockEngine) NotifyChasmExecution(executionKey chasm.ExecutionKey, componentRef []byte) {
+func (m *MockEngine) NotifyChasmExecution(executionKey chasm.ExecutionKey, snapshotArchetypeID chasm.ArchetypeID) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "NotifyChasmExecution", executionKey, componentRef)
+	m.ctrl.Call(m, "NotifyChasmExecution", executionKey, snapshotArchetypeID)
 }
 
 // NotifyChasmExecution indicates an expected call of NotifyChasmExecution.
-func (mr *MockEngineMockRecorder) NotifyChasmExecution(executionKey, componentRef any) *gomock.Call {
+func (mr *MockEngineMockRecorder) NotifyChasmExecution(executionKey, snapshotArchetypeID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyChasmExecution", reflect.TypeOf((*MockEngine)(nil).NotifyChasmExecution), executionKey, componentRef)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyChasmExecution", reflect.TypeOf((*MockEngine)(nil).NotifyChasmExecution), executionKey, snapshotArchetypeID)
 }
 
 // NotifyFastForwardUpdate mocks base method.

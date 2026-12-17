@@ -11,10 +11,16 @@ type subscriptionTracker struct {
 	numSubscribers int
 }
 
+type chasmNotificationKey struct {
+	chasm.ExecutionKey
+	// Creation subscriptions use the archetype instead of a run ID.
+	archetypeID chasm.ArchetypeID
+}
+
 // ChasmNotifier allows subscribers to receive notifications relating to a CHASM execution.
 type ChasmNotifier struct {
 	// TODO(saa-preview): use ShardedConcurrentTxMap
-	executions map[chasm.ExecutionKey]*subscriptionTracker
+	executions map[chasmNotificationKey]*subscriptionTracker
 	// TODO(saa-preview): consider RWMutex
 	lock sync.Mutex
 }
@@ -22,7 +28,7 @@ type ChasmNotifier struct {
 // NewChasmNotifier creates a new instance of ChasmNotifier.
 func NewChasmNotifier() *ChasmNotifier {
 	return &ChasmNotifier{
-		executions: make(map[chasm.ExecutionKey]*subscriptionTracker),
+		executions: make(map[chasmNotificationKey]*subscriptionTracker),
 	}
 }
 
@@ -33,6 +39,10 @@ func NewChasmNotifier() *ChasmNotifier {
 // arrange for the unsubscribe function to be called when they have finished monitoring the channel
 // for notifications. It is safe to call the unsubscribe function multiple times and concurrently.
 func (n *ChasmNotifier) Subscribe(key chasm.ExecutionKey) (<-chan struct{}, func()) {
+	return n.subscribe(chasmNotificationKey{ExecutionKey: key})
+}
+
+func (n *ChasmNotifier) subscribe(key chasmNotificationKey) (<-chan struct{}, func()) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
 	s, ok := n.executions[key]
@@ -53,10 +63,18 @@ func (n *ChasmNotifier) Subscribe(key chasm.ExecutionKey) (<-chan struct{}, func
 	})
 }
 
-// Notify notifies all subscribers subscribed to key by closing the channel.
-func (n *ChasmNotifier) Notify(key chasm.ExecutionKey) {
+// Notify wakes subscribers to this run. A snapshot can also establish the current run.
+func (n *ChasmNotifier) Notify(key chasm.ExecutionKey, snapshotArchetypeID chasm.ArchetypeID) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
+	n.notifyLocked(chasmNotificationKey{ExecutionKey: key})
+	if snapshotArchetypeID != chasm.UnspecifiedArchetypeID {
+		key.RunID = ""
+		n.notifyLocked(chasmNotificationKey{ExecutionKey: key, archetypeID: snapshotArchetypeID})
+	}
+}
+
+func (n *ChasmNotifier) notifyLocked(key chasmNotificationKey) {
 	if s, ok := n.executions[key]; ok {
 		close(s.ch)
 		delete(n.executions, key)

@@ -600,10 +600,10 @@ func NotifyOnExecutionSnapshot(
 	engine.NotifyNewTasks(workflowSnapshot.Tasks)
 	if len(workflowSnapshot.ChasmNodes) > 0 {
 		engine.NotifyChasmExecution(chasm.ExecutionKey{
-			NamespaceID: workflowSnapshot.ExecutionInfo.NamespaceId,
-			BusinessID:  workflowSnapshot.ExecutionInfo.WorkflowId,
-			RunID:       workflowSnapshot.ExecutionState.RunId,
-		}, nil)
+			NamespaceID: workflowSnapshot.ExecutionInfo.GetNamespaceId(),
+			BusinessID:  workflowSnapshot.ExecutionInfo.GetWorkflowId(),
+			RunID:       workflowSnapshot.ExecutionState.GetRunId(),
+		}, archetypeID)
 	}
 	notifyFastForwardUpdate(engine, archetypeID, workflowSnapshot.ExecutionInfo, workflowSnapshot.ExecutionState)
 }
@@ -620,10 +620,10 @@ func NotifyOnExecutionMutation(
 	if len(workflowMutation.UpsertChasmNodes) > 0 ||
 		len(workflowMutation.DeleteChasmNodes) > 0 {
 		engine.NotifyChasmExecution(chasm.ExecutionKey{
-			NamespaceID: workflowMutation.ExecutionInfo.NamespaceId,
-			BusinessID:  workflowMutation.ExecutionInfo.WorkflowId,
-			RunID:       workflowMutation.ExecutionState.RunId,
-		}, nil)
+			NamespaceID: workflowMutation.ExecutionInfo.GetNamespaceId(),
+			BusinessID:  workflowMutation.ExecutionInfo.GetWorkflowId(),
+			RunID:       workflowMutation.ExecutionState.GetRunId(),
+		}, chasm.UnspecifiedArchetypeID)
 	}
 	notifyFastForwardUpdate(engine, archetypeID, workflowMutation.ExecutionInfo, workflowMutation.ExecutionState)
 }
