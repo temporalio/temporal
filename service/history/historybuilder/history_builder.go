@@ -48,6 +48,13 @@ type (
 		// accumulated buffered events, equal to all buffer events from execution table
 		MemBufferBatch   []*historypb.HistoryEvent
 		BufferedEventIDs BufferedEventIDs
+		AttachmentEvents []AttachmentEvent
+	}
+
+	// AttachmentEvent holds the event and callback count for a finalized write.
+	AttachmentEvent struct {
+		Event                   *historypb.HistoryEvent
+		CompletionCallbackCount int
 	}
 
 	// BufferedEventIDs contains mappings used to finalize references to flushed events.
