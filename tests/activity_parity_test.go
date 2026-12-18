@@ -1289,6 +1289,32 @@ func (s *activityParityTestSuite) TestHandoff() {
 			require.NoError(t, a.run.Get(a.testContext(), nil), "the workflow must complete while handoff remains disabled")
 		})
 	}
+	s.Run("MutableStateRepeatedHandoffAfterDisable", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		a := newWFADriver(t, env, activityConfig{}).driveTrace(t, []model.Event{model.Poll})
+		token, err := tasktoken.NewSerializer().Deserialize(a.taskResponse().GetTaskToken())
+		require.NoError(t, err)
+		require.Empty(t, token.GetComponentRef())
+		require.NoError(t, a.rpc(t, model.Handoff))
+		first := a.pendingActivityInfo(t)
+		require.True(t, first.GetHandedOff())
+		require.NotNil(t, first.GetHandoffTime())
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
+		require.NoError(t, a.rpc(t, model.Handoff))
+		after := a.pendingActivityInfo(t)
+		require.True(t, after.GetHandedOff())
+		protorequire.ProtoEqual(t, first.GetHandoffTime(), after.GetHandoffTime())
+		token.Attempt++
+		staleToken, err := tasktoken.NewSerializer().Serialize(token)
+		require.NoError(t, err)
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(a.testContext(), &workflowservice.RespondActivityTaskHandoffRequest{
+			Namespace: env.Namespace().String(), TaskToken: staleToken,
+		})
+		require.ErrorAs(t, err, new(*serviceerror.NotFound))
+		require.NoError(t, a.rpc(t, model.Complete))
+		require.NoError(t, a.run.Get(a.testContext(), nil))
+	})
 	s.Run("ChasmWorkflowActivityWithoutOptionsDisabled", func(s *activityParityTestSuite) {
 		t := s.T()
 		env := newActivityParityEnv(t)

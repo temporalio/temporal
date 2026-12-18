@@ -912,8 +912,12 @@ func (ms *MutableStateImpl) RecordWorkflowActivityHandoff(
 		return nil, false, consts.ErrActivityTaskNotFound
 	}
 
+	// Previously recorded handoffs remain idempotent after admission is disabled.
 	if ai.GetHandedOff() {
 		return nil, false, nil
+	}
+	if !ms.config.WorkflowActivityHandoffEnabled(ms.namespaceEntry.Name().String()) {
+		return nil, false, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
 	}
 
 	err = ms.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
