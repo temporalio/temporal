@@ -652,6 +652,11 @@ type (
 		MaxNodeID int64
 		// passing thru for pagination
 		PageSize int
+		// PageSizeBytes optionally limits the page by the size of the nodes' event data. When set, the
+		// store returns the leading nodes whose data fits within it, at least one node, and never more
+		// than PageSize nodes. NextPageToken then continues right after the last node returned.
+		// Stores should avoid reading the data of nodes they do not return. Ignored for MetadataOnly.
+		PageSizeBytes int
 		// Pagination token
 		NextPageToken []byte
 		// Used in sharded data stores to identify which shard to use

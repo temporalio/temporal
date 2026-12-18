@@ -21,6 +21,14 @@ const (
 		`WHERE shard_id = ? AND tree_id = ? AND branch_id = ? AND node_id >= ? AND ((node_id = ? AND txn_id < ?) OR node_id < ?) ` +
 		`ORDER BY shard_id, tree_id, branch_id DESC, node_id DESC, txn_id DESC LIMIT ? `
 
+	getHistoryNodeSizesQuery = `SELECT node_id, prev_txn_id, txn_id, LENGTH(data) AS data_size FROM history_node ` +
+		`WHERE shard_id = ? AND tree_id = ? AND branch_id = ? AND ((node_id = ? AND txn_id > ?) OR node_id > ?) AND node_id < ? ` +
+		`ORDER BY shard_id, tree_id, branch_id, node_id, txn_id LIMIT ? `
+
+	getHistoryNodeSizesReverseQuery = `SELECT node_id, prev_txn_id, txn_id, LENGTH(data) AS data_size FROM history_node ` +
+		`WHERE shard_id = ? AND tree_id = ? AND branch_id = ? AND node_id >= ? AND ((node_id = ? AND txn_id < ?) OR node_id < ?) ` +
+		`ORDER BY shard_id, tree_id, branch_id DESC, node_id DESC, txn_id DESC LIMIT ? `
+
 	getHistoryNodeMetadataQuery = `SELECT node_id, prev_txn_id, txn_id FROM history_node ` +
 		`WHERE shard_id = ? AND tree_id = ? AND branch_id = ? AND ((node_id = ? AND txn_id > ?) OR node_id > ?) AND node_id < ? ` +
 		`ORDER BY shard_id, tree_id, branch_id, node_id, txn_id LIMIT ? `
@@ -85,6 +93,10 @@ func (mdb *db) RangeSelectFromHistoryNode(
 	var query string
 	if filter.MetadataOnly {
 		query = getHistoryNodeMetadataQuery
+	} else if filter.DataSizeOnly && filter.ReverseOrder {
+		query = getHistoryNodeSizesReverseQuery
+	} else if filter.DataSizeOnly {
+		query = getHistoryNodeSizesQuery
 	} else if filter.ReverseOrder {
 		query = getHistoryNodesReverseQuery
 	} else {
