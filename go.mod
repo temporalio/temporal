@@ -70,7 +70,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.0
 	go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f
 	go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475
-	go.temporal.io/sdk v1.49.0
+	go.temporal.io/sdk v1.51.0
 	go.temporal.io/testx v0.0.0-20261216213007-82f48cad5394
 	go.uber.org/fx v1.24.0
 	go.uber.org/goleak v1.3.0
