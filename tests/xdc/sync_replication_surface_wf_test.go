@@ -13,6 +13,8 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
@@ -83,14 +85,13 @@ func (s *SyncReplicationTestSuite) TestSurfaceWF_LocalActivityMarkerHoldsComplet
 	up := s.passiveDown(1, ns.ID, false)
 	s.respondWFT(ctx, 0, first, replicatedMarker("fail"), plainActivityCommand("after-la", tq))
 	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 8*time.Second), "an activity scheduled with a replicated LA result must not be dispatched before confirmation")
-	s.False(hasEventType(s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}),
-		enumspb.EVENT_TYPE_MARKER_RECORDED), "B does not have the LA result yet")
+	aNext := s.nextEventIDOn(ctx, 0, ns.Name, wfID, runID)
+	s.Less(s.nextEventIDOn(ctx, 1, ns.Name, wfID, runID), aNext, "B does not have the LA result's completion yet")
 
 	up()
 	drainBlocked(blocked)
 	at := s.pollATEventually(ctx, 0, ns.Name, tq, time.Minute)
-	evs := s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID})
-	s.True(hasEventType(evs, enumspb.EVENT_TYPE_MARKER_RECORDED), "B has the marker once the activity is dispatched")
+	s.GreaterOrEqual(s.nextEventIDOn(ctx, 1, ns.Name, wfID, runID), aNext, "B has the LA result's completion once the activity is dispatched")
 
 	up = s.passiveDown(1, ns.ID, false)
 	s.completeActivityTask(ctx, at)
@@ -362,6 +363,17 @@ func (s *SyncReplicationTestSuite) TestSurfaceWF_EveryClosePathHeld() {
 			}
 		})
 	}
+}
+
+// nextEventIDOn reads the run's next event id from one cluster's OWN copy (admin DescribeMutableState, no redirection).
+func (s *SyncReplicationTestSuite) nextEventIDOn(ctx context.Context, clusterIdx int, ns, workflowID, runID string) int64 {
+	resp, err := s.clusters[clusterIdx].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID}, ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	if err != nil {
+		return -1
+	}
+	return resp.GetDatabaseMutableState().GetNextEventId()
 }
 
 func hasEventType(evs []*historypb.HistoryEvent, t enumspb.EventType) bool {
