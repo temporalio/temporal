@@ -32,7 +32,7 @@ var Module = fx.Options(
 )
 
 // newRuleController returns the controller of the process's registry, whose rules the dynamic config
-// and the remote control service write.
+// and the remote control service write. It is nil without a registry.
 func newRuleController(registry *failpoint.Registry) *failpoint.RuleController {
 	if registry == nil {
 		return nil
