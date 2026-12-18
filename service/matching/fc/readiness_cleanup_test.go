@@ -48,13 +48,27 @@ func TestCleanupPassRecordsCacheMetrics(t *testing.T) {
 	require.Empty(t, snap[metrics.FlowControlEvictions.Name()])
 
 	// The first pass dropped the idle limiter, which is counted on the next pass. That pass is
-	// within the idle interval, so it doesn't record gauges again.
+	// within the gauge interval, so it doesn't record gauges again.
 	second := handler.StartCapture()
 	r.cleanupPass(&state)
 	handler.StopCapture(second)
 	snap = second.Snapshot()
 	requireRecorded(t, snap, metrics.FlowControlEvictions.Name(), int64(1))
 	require.Empty(t, snap[metrics.FlowControlLimiters.Name()])
+
+	// Gauges are recorded again once the gauge interval has passed since the first pass.
+	ts.Advance(gaugeInterval - time.Second)
+	third := handler.StartCapture()
+	r.cleanupPass(&state)
+	handler.StopCapture(third)
+	require.Empty(t, third.Snapshot()[metrics.FlowControlLimiters.Name()])
+
+	ts.Advance(time.Second)
+	fourth := handler.StartCapture()
+	r.cleanupPass(&state)
+	handler.StopCapture(fourth)
+	requireRecorded(t, fourth.Snapshot(), metrics.FlowControlLimiters.Name(), float64(1),
+		metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT))
 }
 
 func requireRecorded(t *testing.T, snap metricstest.CaptureSnapshot, name string, want any, tags ...metrics.Tag) {

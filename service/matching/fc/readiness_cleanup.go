@@ -9,6 +9,9 @@ import (
 	"go.temporal.io/server/common/util"
 )
 
+// gaugeInterval is the minimum time between emissions of the cache size gauges
+const gaugeInterval = 30 * time.Second
+
 type cleanupState struct {
 	credits    int
 	nextShard  int
@@ -54,7 +57,6 @@ func (r *Readiness) cleanupPass(state *cleanupState) time.Duration {
 	opts := r.config.cleanup()
 	params := r.gcParameters()
 	now := params.now
-	// Busy passes can run every few milliseconds, so emit gauges at most once per idle interval.
 	emitGauges := !now.Before(state.nextGauges)
 	var stats cleanupStats
 	for i := range r.shards {
@@ -67,7 +69,7 @@ func (r *Readiness) cleanupPass(state *cleanupState) time.Duration {
 		metrics.FlowControlEvictions.With(r.metricsHandler).Record(int64(stats.dropped))
 	}
 	if emitGauges {
-		state.nextGauges = now.Add(opts.IdleInterval)
+		state.nextGauges = now.Add(gaugeInterval)
 		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
 			float64(stats.concurrencyLimiters), metrics.LimiterTypeTag(enumsspb.LIMITER_TYPE_CONCURRENCY))
 		metrics.FlowControlLimiters.With(r.metricsHandler).Record(
