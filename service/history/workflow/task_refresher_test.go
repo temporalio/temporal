@@ -97,62 +97,60 @@ func (s *taskRefresherSuite) SetupTest() {
 	s.taskRefresher.taskGeneratorProvider = newMockTaskGeneratorProvider(s.mockTaskGenerator)
 }
 
-func (s *taskRefresherSuite) TestRefreshActivityTasksPreservesChasmProjection() {
-	ms := historyi.NewMockMutableState(s.controller)
-	chasmInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123, TimerTaskStatus: TimerTaskStatusCreated}
-	legacyInfo := &persistencespb.ActivityInfo{ScheduledEventId: 456, StartedEventId: 457, TimerTaskStatus: TimerTaskStatusCreated}
-	infos := map[int64]*persistencespb.ActivityInfo{123: chasmInfo, 456: legacyInfo}
-	owner := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
-	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}).AnyTimes()
-	ms.EXPECT().GetPendingActivityInfos().Return(infos).AnyTimes()
-	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
-	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
-	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil).AnyTimes()
-
-	tree := historyi.NewMockChasmTree(s.controller)
-	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
-	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(&chasmactivity.Activity{}, nil).AnyTimes()
-	var refreshed []int64
-	ms.EXPECT().UpdateActivityTaskStatusWithTimerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(id int64, _ int32, _ *time.Time) error {
-			refreshed = append(refreshed, id)
-			return nil
-		},
-	).AnyTimes()
-	s.NoError(s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition))
-	s.Equal([]int64{456}, refreshed)
-	s.Equal(int32(TimerTaskStatusCreated), chasmInfo.GetTimerTaskStatus())
-	transition := &persistencespb.VersionedTransition{TransitionCount: 1}
-	chasmInfo.LastUpdateVersionedTransition = transition
-	legacyInfo.LastUpdateVersionedTransition = transition
-	refreshed = nil
-	s.NoError(s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, transition))
-	s.Empty(refreshed)
-	s.Equal(int32(TimerTaskStatusCreated), chasmInfo.GetTimerTaskStatus())
-}
-
 func (s *taskRefresherSuite) TestRefreshActivityTasksPreservesActivityOwners() {
-	ms := historyi.NewMockMutableState(s.controller)
-	chasmInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123}
-	legacyInfo := &persistencespb.ActivityInfo{ScheduledEventId: 456}
-	owner := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
-	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}).AnyTimes()
-	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: chasmInfo, 456: legacyInfo}).AnyTimes()
-	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
-	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
-	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil).AnyTimes()
-
-	tree := historyi.NewMockChasmTree(s.controller)
-	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
-	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(&chasmactivity.Activity{}, nil)
-	ms.EXPECT().UpdateActivityTaskStatusWithTimerHeartbeat(int64(456), gomock.Any(), gomock.Any()).Return(nil)
-	s.mockTaskGenerator.EXPECT().GenerateActivityTasks(int64(456)).Return(nil)
-
-	s.True(owner.HasActivity(123), "the CHASM activity must have a CHASM owner before refresh")
-	s.False(owner.HasActivity(456), "the mutable-state activity must not have a CHASM owner before refresh")
-	s.NoError(s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition))
-	s.True(owner.HasActivity(123), "task refresh must preserve the CHASM activity owner")
-	s.False(owner.HasActivity(456), "task refresh must preserve the mutable-state activity owner")
+	for _, tc := range []struct {
+		name    string
+		partial bool
+		updated bool
+		started bool
+	}{
+		{name: "full/queued"},
+		{name: "full/started", started: true},
+		{name: "partial/updated/queued", partial: true, updated: true},
+		{name: "partial/updated/started", partial: true, updated: true, started: true},
+		{name: "partial/unchanged/queued", partial: true},
+		{name: "partial/unchanged/started", partial: true, started: true},
+	} {
+		s.Run(tc.name, func() {
+			r := require.New(s.T())
+			controller := gomock.NewController(s.T())
+			ms := historyi.NewMockMutableState(controller)
+			generator := NewMockTaskGenerator(controller)
+			chasmInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123, TimerTaskStatus: TimerTaskStatusCreated}
+			legacyInfo := &persistencespb.ActivityInfo{ScheduledEventId: 456, TimerTaskStatus: TimerTaskStatusCreated}
+			if tc.started {
+				legacyInfo.StartedEventId = 457
+			}
+			minimum := EmptyVersionedTransition
+			if tc.partial {
+				minimum = &persistencespb.VersionedTransition{TransitionCount: 2}
+				if tc.updated {
+					legacyInfo.LastUpdateVersionedTransition = minimum
+				}
+			}
+			owner := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
+			ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}).AnyTimes()
+			ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: chasmInfo, 456: legacyInfo}).AnyTimes()
+			ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
+			ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
+			ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil).AnyTimes()
+			tree := historyi.NewMockChasmTree(controller)
+			ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
+			tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(&chasmactivity.Activity{}, nil)
+			if !tc.partial {
+				ms.EXPECT().UpdateActivityTaskStatusWithTimerHeartbeat(int64(456), int32(TimerTaskStatusNone), nil).Return(nil)
+			}
+			if !tc.started && (!tc.partial || tc.updated) {
+				generator.EXPECT().GenerateActivityTasks(int64(456)).Return(nil)
+			}
+			r.True(owner.HasActivity(123))
+			r.False(owner.HasActivity(456))
+			r.NoError(s.taskRefresher.refreshTasksForActivity(context.Background(), ms, generator, minimum))
+			r.True(owner.HasActivity(123))
+			r.False(owner.HasActivity(456))
+			r.Equal(int32(TimerTaskStatusCreated), chasmInfo.GetTimerTaskStatus())
+		})
+	}
 }
 
 func (s *taskRefresherSuite) TestRefreshActivityTasksPropagatesOwnerLookupError() {

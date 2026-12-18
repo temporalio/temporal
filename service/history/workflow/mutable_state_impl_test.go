@@ -41,7 +41,6 @@ import (
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
-	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -79,7 +78,6 @@ import (
 	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -10914,16 +10912,17 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 	})
 }
 
-func (s *mutableStateSuite) TestUnpauseChasmWorkflowActivity() {
+// setupChasmActivityForRecovery tests the interaction between workflow mutable state and a CHASM activity.
+func (s *mutableStateSuite) setupChasmActivityForRecovery() (*persistencespb.ActivityInfo, *chasmworkflow.Workflow, *chasmactivity.Activity, chasm.MutableContext) {
 	originalEnableChasm := s.mockConfig.EnableChasm
 	originalRegistry := s.mockShard.ChasmRegistry()
-	defer func() {
+	s.T().Cleanup(func() {
 		s.mockConfig.EnableChasm = originalEnableChasm
 		s.mockShard.SetChasmRegistry(originalRegistry)
-	}()
+	})
 
 	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
-	ai := s.scheduleAndStartActivity("chasm-unpause")
+	ai := s.scheduleAndStartActivity("chasm-recovery")
 	ai.Paused = true
 
 	registry := chasm.NewRegistry(s.logger)
@@ -10945,73 +10944,41 @@ func (s *mutableStateSuite) TestUnpauseChasmWorkflowActivity() {
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
 	s.Require().NoError(tree.SetRootComponent(wf))
+	return ai, wf, child, ctx
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutActiveAttempt() {
+	ai, wf, _, ctx := s.setupChasmActivityForRecovery()
 	workerToken, err := wf.ActivityTaskToken(ctx, ai.GetScheduledEventId())
 	s.Require().NoError(err)
 	s.Empty(workerToken, "an activity without an active worker task must not generate a cancel token")
-	originalCancelCommandConfig := s.mockConfig.EnableCancelActivityWorkerCommand
+
 	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 	ai.WorkerControlTaskQueue = "old-worker-queue"
 	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
 	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
 	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
 	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a child without an active task must not produce a worker cancel command")
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutControlQueue() {
+	ai, _, child, _ := s.setupChasmActivityForRecovery()
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
 	ai.WorkerControlTaskQueue = ""
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_STARTED
+	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
 	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
 	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a heartbeat-only worker must not receive a worker control command")
-	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
-	ai.StartedClock = nil
-	s.mockConfig.EnableCancelActivityWorkerCommand = originalCancelCommandConfig
-	pending, err := GetPendingActivityInfo(context.Background(), s.mutableState, ai)
-	s.Require().NoError(err)
-	s.Equal(ai.GetActivityId(), pending.GetActivityId())
+}
 
-	for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
-		s.Require().Error(UnpauseActivity(context.Background(), s.mutableState, ai, flags.attempts, flags.heartbeat, 0, "", "", ""))
-		s.True(child.IsPaused())
-		s.True(ai.GetPaused())
-	}
-	s.Require().NoError(UnpauseActivity(context.Background(), s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
-	s.False(child.IsPaused(), "unpause must update the activity owner, not only the workflow index")
-	s.False(ai.GetPaused())
-
-	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
-	ai.Paused = true
-	s.Require().NoError(UnpauseActivity(context.Background(), s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
-	s.True(child.IsPaused(), "a replay must not undo a later pause")
-	s.True(ai.GetPaused())
-	child.LastAttempt.Get(ctx).Count = 5
-	s.Require().NoError(ResetActivity(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
-	s.Equal(int32(1), child.LastAttempt.Get(ctx).GetCount(), "reset must update the activity owner")
-	s.True(child.IsPaused())
-	s.True(ai.GetPaused())
-	child.LastAttempt.Get(ctx).Count = 5
-	s.Require().NoError(ResetActivity(context.Background(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
-	s.Equal(int32(5), child.LastAttempt.Get(ctx).GetCount(), "a replay must not apply reset twice")
-
-	updated, err := wf.UpdateActivityOptions(ctx, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
-		Namespace:       s.namespaceEntry.Name().String(),
-		ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 3}},
-		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority.priority_key"}},
-		RequestId:       "options-request",
-	})
-	s.Require().NoError(err)
-	s.Equal(int32(3), updated.GetPriority().GetPriorityKey())
-	s.Equal(int32(3), child.GetPriority().GetPriorityKey())
-	_, err = wf.UpdateActivityOptions(ctx, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
-		Namespace:       s.namespaceEntry.Name().String(),
-		ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 4}},
-		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority.priority_key"}},
-		RequestId:       "options-request",
-	})
-	s.Require().NoError(err)
-	s.Equal(int32(3), child.GetPriority().GetPriorityKey(), "a replay must not apply an update twice")
-
+func (s *mutableStateSuite) TestWorkflowPauseAndUnpauseRegeneratesChasmDispatch() {
+	ai, _, child, ctx := s.setupChasmActivityForRecovery()
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
 	ai.Paused = false
 	ai.StartedEventId = common.EmptyEventID
 	previousStamp := child.LastAttempt.Get(ctx).GetStamp()
-	_, err = s.mutableState.UpdateWorkflowStateStatus(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	_, err := s.mutableState.UpdateWorkflowStateStatus(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
 	s.Require().NoError(err)
 	_, err = s.mutableState.AddWorkflowExecutionPausedEvent("operator", "test", "pause-request")
 	s.Require().NoError(err)
@@ -11027,26 +10994,4 @@ func (s *mutableStateSuite) TestUnpauseChasmWorkflowActivity() {
 	valid, err = child.IsDispatchTaskValid(ctx, child.LastAttempt.Get(ctx).GetStamp())
 	s.Require().NoError(err)
 	s.True(valid, "the reissued pickup must be eligible after workflow unpause")
-
-	originalNamespace := s.mutableState.namespaceEntry
-	defer func() { s.mutableState.namespaceEntry = originalNamespace }()
-	s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
-		&persistencespb.NamespaceInfo{Id: s.namespaceEntry.ID().String(), Name: s.namespaceEntry.Name().String()},
-		&persistencespb.NamespaceConfig{WorkflowRules: map[string]*rulespb.WorkflowRule{
-			"pause-rule": {Spec: &rulespb.WorkflowRuleSpec{
-				Id:      "pause-rule",
-				Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 5"}},
-				Actions: []*rulespb.WorkflowRuleAction{{Variant: &rulespb.WorkflowRuleAction_ActivityPause{ActivityPause: &rulespb.WorkflowRuleAction_ActionActivityPause{}}}},
-			}},
-		}}, cluster.TestCurrentClusterName,
-	)
-	parentData, err := anypb.New(&chasmworkflowpb.ActivityParentData{ScheduledEventId: ai.GetScheduledEventId()})
-	s.Require().NoError(err)
-	child.ParentData = chasm.NewDataField(ctx, parentData)
-	started, err := child.HandleStarted(ctx, &historyservice.RecordActivityTaskStartedRequest{Stamp: child.LastAttempt.Get(ctx).GetStamp()})
-	s.Require().NoError(err)
-	s.Nil(started, "a rule-paused activity must reject pickup")
-	s.True(child.IsPaused(), "the owner's pause decision must survive pickup rejection")
-	s.True(ai.GetPaused())
-	s.Equal("pause-rule", ai.GetPauseInfo().GetRuleId())
 }

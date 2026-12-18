@@ -624,65 +624,66 @@ func (s *workflowResetterSuite) TestFailWorkflowTask_WorkflowTaskStarted() {
 }
 
 func (s *workflowResetterSuite) TestFailInflightActivity() {
-	now := time.Now().UTC()
-	terminateReason := "some random termination reason"
+	s.Run("MutableStateOwned", func() {
+		now := time.Now().UTC()
+		terminateReason := "some random termination reason"
 
-	mutableState := historyi.NewMockMutableState(s.controller)
+		mutableState := historyi.NewMockMutableState(s.controller)
 
-	activity1 := &persistencespb.ActivityInfo{
-		Version:              12,
-		ScheduledEventId:     123,
-		ScheduledTime:        timestamppb.New(now.Add(-10 * time.Second)),
-		FirstScheduledTime:   timestamppb.New(now.Add(-10 * time.Second)),
-		StartedEventId:       124,
-		LastHeartbeatDetails: payloads.EncodeString("some random activity 1 details"),
-		StartedIdentity:      "some random activity 1 started identity",
-	}
-	activity2 := &persistencespb.ActivityInfo{
-		Version:            12,
-		ScheduledEventId:   456,
-		ScheduledTime:      timestamppb.New(now.Add(-10 * time.Second)),
-		FirstScheduledTime: timestamppb.New(now.Add(-10 * time.Second)),
-		StartedEventId:     common.EmptyEventID,
-	}
-	mutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{
-		activity1.ScheduledEventId: activity1,
-		activity2.ScheduledEventId: activity2,
-	}).AnyTimes()
+		activity1 := &persistencespb.ActivityInfo{
+			Version:              12,
+			ScheduledEventId:     123,
+			ScheduledTime:        timestamppb.New(now.Add(-10 * time.Second)),
+			FirstScheduledTime:   timestamppb.New(now.Add(-10 * time.Second)),
+			StartedEventId:       124,
+			LastHeartbeatDetails: payloads.EncodeString("some random activity 1 details"),
+			StartedIdentity:      "some random activity 1 started identity",
+		}
+		activity2 := &persistencespb.ActivityInfo{
+			Version:            12,
+			ScheduledEventId:   456,
+			ScheduledTime:      timestamppb.New(now.Add(-10 * time.Second)),
+			FirstScheduledTime: timestamppb.New(now.Add(-10 * time.Second)),
+			StartedEventId:     common.EmptyEventID,
+		}
+		mutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{
+			activity1.ScheduledEventId: activity1,
+			activity2.ScheduledEventId: activity2,
+		}).AnyTimes()
 
-	mutableState.EXPECT().AddActivityTaskFailedEvent(
-		activity1.ScheduledEventId,
-		activity1.StartedEventId,
-		failure.NewResetWorkflowFailure(terminateReason, activity1.LastHeartbeatDetails),
-		enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-		activity1.StartedIdentity,
-		activity1.LastWorkerVersionStamp,
-	).Return(&historypb.HistoryEvent{}, nil)
+		mutableState.EXPECT().AddActivityTaskFailedEvent(
+			activity1.ScheduledEventId,
+			activity1.StartedEventId,
+			failure.NewResetWorkflowFailure(terminateReason, activity1.LastHeartbeatDetails),
+			enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
+			activity1.StartedIdentity,
+			activity1.LastWorkerVersionStamp,
+		).Return(&historypb.HistoryEvent{}, nil)
 
-	mutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
-	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity2.GetScheduledEventId()).Return(nil, nil, nil)
-	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity1.GetScheduledEventId()).Return(nil, nil, nil)
+		mutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
+		mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity2.GetScheduledEventId()).Return(nil, nil, nil)
+		mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity1.GetScheduledEventId()).Return(nil, nil, nil)
 
-	err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, terminateReason)
-	s.NoError(err)
-}
+		err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, terminateReason)
+		s.NoError(err)
+	})
+	s.Run("ChasmOwned", func() {
+		now := time.Now().UTC()
+		mutableState := historyi.NewMockMutableState(s.controller)
+		activityInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123, StartedEventId: 124}
+		parent := &chasmworkflow.Workflow{
+			Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}},
+		}
+		mutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: activityInfo})
+		mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), int64(123)).Return(parent, nil, nil)
+		mutableState.EXPECT().AddActivityTaskFailedEvent(
+			int64(123), int64(124), gomock.Any(), enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, "", nil,
+		).Return(&historypb.HistoryEvent{}, nil)
 
-func (s *workflowResetterSuite) TestFailInflightChasmActivityRemovesChild() {
-	now := time.Now().UTC()
-	mutableState := historyi.NewMockMutableState(s.controller)
-	activityInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123, StartedEventId: 124}
-	parent := &chasmworkflow.Workflow{
-		Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}},
-	}
-	mutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: activityInfo})
-	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), int64(123)).Return(parent, nil, nil)
-	mutableState.EXPECT().AddActivityTaskFailedEvent(
-		int64(123), int64(124), gomock.Any(), enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, "", nil,
-	).Return(&historypb.HistoryEvent{}, nil)
-
-	err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, "reset")
-	s.NoError(err)
-	s.False(parent.HasActivity(123))
+		err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, "reset")
+		s.NoError(err)
+		s.False(parent.HasActivity(123))
+	})
 }
 
 func (s *workflowResetterSuite) TestGenerateBranchToken() {
@@ -1388,24 +1389,6 @@ func (s *workflowResetterSuite) TestReapplyEvents_WithNoPendingChildren() {
 	}
 }
 
-func (s *workflowResetterSuite) TestReapplyEventsDoesNotCherryPickActivityHistory() {
-	ms := historyi.NewMockMutableState(s.controller)
-	var events []*historypb.HistoryEvent
-	for _, eventType := range []enumspb.EventType{
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
-		enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
-	} {
-		events = append(events, &historypb.HistoryEvent{EventType: eventType})
-	}
-	applied, err := reapplyEvents(context.Background(), ms, nil, hsm.NewRegistry(), chasmworkflow.NewRegistry(), events, nil, "", true, s.logger)
-	s.NoError(err)
-	s.Empty(applied)
-}
-
 func (s *workflowResetterSuite) TestReapplyEvents() {
 
 	event1 := &historypb.HistoryEvent{
@@ -1531,6 +1514,17 @@ func (s *workflowResetterSuite) TestReapplyEvents() {
 		},
 	}
 	events := []*historypb.HistoryEvent{event1, event2, event3, event4, event5, event6, event7, event8, event9, event10, event11, event12}
+	// Activity history is not reapplied when rebuilding or replicating a workflow.
+	for i, eventType := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+	} {
+		events = append(events, &historypb.HistoryEvent{EventId: int64(113 + i), EventType: eventType})
+	}
 
 	testcases := []struct {
 		name     string
