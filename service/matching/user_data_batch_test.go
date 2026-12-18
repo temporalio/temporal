@@ -574,16 +574,18 @@ func TestUserDataBatchManagers(t *testing.T) {
 	require.Equal(t, []int64{200}, client.replicated)
 	client.mu.Unlock()
 
-	// The first manager updates again from its cached version 1. CAS rejects it.
+	// The superseded write marked the first manager's cache stale. Clear that to model a cache that is stale
+	// without the manager knowing; it updates again from its cached version 1 and CAS rejects it.
+	require.True(t, first.userDataStale)
+	first.userDataStale = false
 	var stale managerResult
 	env.runBatch(func() { stale.Base, stale.Version, stale.Err = update(first, 300, false) })
 	stale.Cache = cached(first)
 	require.Equal(t, managerResult{Base: 1, Version: 0, Err: "InvalidArgument", Cache: udbStored{Version: 1, Marker: 1}}, stale)
 	require.Equal(t, udbStored{Version: 2, Marker: 200}, env.persisted(defaultRootTqID))
 
-	// After a refresh, the first manager has the persisted data and its update succeeds.
-	require.NoError(t, first.refreshUserDataFromDB(ctx))
-	require.Equal(t, udbStored{Version: 2, Marker: 200}, cached(first))
+	// The rejected write marked the cache stale, so the next update reloads the persisted data first and succeeds.
+	require.True(t, first.userDataStale)
 	var refreshed managerResult
 	env.runBatch(func() { refreshed.Base, refreshed.Version, refreshed.Err = update(first, 300, false) })
 	refreshed.Cache = cached(first)
