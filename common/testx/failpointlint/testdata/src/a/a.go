@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 var (
@@ -17,6 +18,15 @@ type server struct{ reg *failpoint.Registry }
 func (s *server) helper() *failpoint.Registry { return s.reg }
 
 func scope() string { return "" }
+
+func callCallback(s *server, key testonlyfailpoint.ValueKey[func()], tenant testonlyfailpoint.Dimension, name string) {
+	testonlyfailpoint.Call(context.Background(), key, s.reg)
+	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(name))
+	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(scope())) // want `argument of Call runs even without the test_dep build tag`
+	if testonlyfailpoint.Enabled {
+		testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(scope()))
+	}
+}
 
 // Accepted forms.
 

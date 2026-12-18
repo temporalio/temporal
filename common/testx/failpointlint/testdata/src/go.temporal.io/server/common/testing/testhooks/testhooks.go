@@ -12,4 +12,4 @@ func Get[T any, S any](*failpoint.Registry, Key[T, S], S) (T, bool) {
 	return zero, false
 }
 
-func Call[S any](*failpoint.Registry, Key[func(), S], S) {}
+func CallLegacy[S any](*failpoint.Registry, Key[func(), S], S) {}

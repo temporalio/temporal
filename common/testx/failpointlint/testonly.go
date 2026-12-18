@@ -18,9 +18,9 @@ var testOnlyPaths = map[string]bool{
 	legacyTestHooksPath:   true,
 }
 
-var legacyTestOnlyFuncs = map[string]bool{"Get": true, "Call": true}
+var legacyTestOnlyFuncs = map[string]bool{"Get": true, "CallLegacy": true}
 
-var testOnlyFuncs = map[string]bool{"Call": true}
+var testOnlyFuncs = map[string]bool{"Call": true, "CallLegacy": true}
 
 var testOnlyMethods = map[string]bool{
 	"Fail": true, "FailWith": true,
