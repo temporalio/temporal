@@ -160,9 +160,7 @@ func (s *ActivityDriverSuite) TestDriverContextReflectsExtension() {
 }
 
 // Model tests supply retry-fit flags directly; this checks how the driver derives them.
-func TestActivityModelHandoffRetryFit(t *testing.T) {
-	t.Parallel()
-
+func (s *ActivityDriverSuite) TestActivityModelHandoffRetryFit() {
 	for _, testCase := range []struct {
 		name                     string
 		handoffPolicy            *commonpb.RetryPolicy
@@ -183,17 +181,15 @@ func TestActivityModelHandoffRetryFit(t *testing.T) {
 			expectedActivityOutlives: true,
 		},
 	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
+		s.Run(testCase.name, func(s *ActivityDriverSuite) {
 			cfg := activityConfig{
 				RetryInterval: time.Millisecond, ScheduleToClose: testCase.scheduleToClose,
 				NextRetryDelay: testCase.nextRetryDelay,
 				HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: testCase.handoffPolicy},
 			}
 			prediction := cfg.modelConfig()
-			require.True(t, prediction.HandoffRetryOutlivesScheduleToClose)
-			require.Equal(t, testCase.expectedActivityOutlives, prediction.RetryOutlivesScheduleToClose)
+			s.True(prediction.HandoffRetryOutlivesScheduleToClose)
+			s.Equal(testCase.expectedActivityOutlives, prediction.RetryOutlivesScheduleToClose)
 		})
 	}
 }

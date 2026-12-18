@@ -138,6 +138,7 @@ func TestHandoffMetrics(t *testing.T) {
 				GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{
 					config: &Config{
 						BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(test.taskQueueBreakdown),
+						EnablePrincipalPropagation:  dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 					},
 				}),

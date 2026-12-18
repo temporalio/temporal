@@ -63,6 +63,7 @@ func testNamespaceEntry() *namespace.Namespace {
 // the activityContext (dynamic config) and the namespace entry.
 func injectActivityContext(t *testing.T, ctx *chasm.MockMutableContext) {
 	config := &Config{
+		EnablePrincipalPropagation:                dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 		MutableStateActivityFailureSizeLimitError: dynamicconfig.GetIntPropertyFnFilteredByNamespace(defaultFailureSizeLimit),
 	}
 	ctx.GoCtx = context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{config: config})

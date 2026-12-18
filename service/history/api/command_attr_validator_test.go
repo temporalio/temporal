@@ -859,7 +859,7 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleRejectsHandoffOp
 		TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"}, StartToCloseTimeout: durationpb.New(time.Minute),
 		HandoffOptions: &activitypb.HandoffOptions{},
 	}
-	cause, err := s.validator.ValidateActivityScheduleAttributes(s.testNamespaceID, attributes, nil, "task-queue")
+	cause, err := s.validator.ValidateActivityScheduleAttributes(s.testNamespaceID, attributes, nil, "task-queue", false)
 	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)
 }

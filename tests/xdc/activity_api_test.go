@@ -441,7 +441,7 @@ func (s *StandaloneActivityStateReplicationSuite) TestHandoffFailover() {
 				protorequire.ProtoEqual(t, before.GetInfo().GetStartToCloseTimeout(), replicated.GetInfo().GetStartToCloseTimeout())
 				protorequire.ProtoEqual(t, before.GetInfo().GetCurrentRetryInterval(), replicated.GetInfo().GetCurrentRetryInterval())
 				protorequire.ProtoEqual(t, before.GetInfo().GetLastAttemptCompleteTime(), replicated.GetInfo().GetLastAttemptCompleteTime())
-			}, 15*time.Second, 100*time.Millisecond)
+			}, await.Timeout(15*time.Second), await.PollFixed(100*time.Millisecond))
 
 			s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
 			client := s.clusters[1].FrontendClient()
@@ -486,7 +486,7 @@ func (s *StandaloneActivityStateReplicationSuite) TestHandoffFailover() {
 					require.EqualValues(t, 1, response.GetInfo().GetHandoffAttempt())
 					require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, response.GetInfo().GetRunState())
 					require.Equal(t, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, response.GetInfo().GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
-				}, 15*time.Second, 100*time.Millisecond)
+				}, await.Timeout(15*time.Second), await.PollFixed(100*time.Millisecond))
 
 				// The edit capped both phase timeouts; restore all three before the next pickup.
 				restored, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
@@ -535,7 +535,7 @@ func (s *StandaloneActivityStateReplicationSuite) TestHandoffFailover() {
 					require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, closed.GetInfo().GetStatus())
 					require.False(t, closed.GetInfo().GetHandedOff())
 					protorequire.ProtoEqual(t, result, closed.GetOutcome().GetResult())
-				}, 15*time.Second, 100*time.Millisecond)
+				}, await.Timeout(15*time.Second), await.PollFixed(100*time.Millisecond))
 			}
 		})
 	}

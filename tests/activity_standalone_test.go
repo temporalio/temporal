@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/callbacks"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
@@ -40,8 +43,10 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
@@ -15746,35 +15751,205 @@ func (env *standaloneActivityEnv) pollWorkerCommand(
 }
 
 func (s *standaloneActivityTestSuite) TestHandoff() {
-	s.Run("CompletionBeforeHandoff", func(s *standaloneActivityTestSuite) {
-		env := s.newTestEnv()
+	s.Run("CompletionOrder", func(s *standaloneActivityTestSuite) {
+		for _, testCase := range []struct {
+			name         string
+			handoffFirst bool
+		}{
+			{name: "HandoffFirst", handoffFirst: true},
+			{name: "CompletionFirst"},
+		} {
+			s.Run(testCase.name, func(s *standaloneActivityTestSuite) {
+				t := s.T()
+				env := s.newTestEnv()
+				ctx := s.Context()
+				activityID := env.Tv().ActivityID()
+				start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+					Namespace:           env.Namespace().String(),
+					ActivityId:          activityID,
+					ActivityType:        env.Tv().ActivityType(),
+					TaskQueue:           env.Tv().TaskQueue(),
+					Identity:            env.Tv().WorkerIdentity(),
+					Input:               defaultInput,
+					StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout),
+					RequestId:           env.Tv().RequestID(),
+					HandoffOptions:      &activitypb.HandoffOptions{},
+				})
+				require.NoError(t, err)
+				task := env.pollActivityTaskAndValidate(ctx, t, activityID, env.Tv().TaskQueue().GetName(), start.GetRunId())
+				token := task.GetTaskToken()
+
+				arrived := make(chan string, 2)
+				handoffGate, completionGate := make(chan struct{}), make(chan struct{})
+				var handoffOnce, completionOnce sync.Once
+				releaseHandoff := func() { handoffOnce.Do(func() { close(handoffGate) }) }
+				releaseCompletion := func() { completionOnce.Do(func() { close(completionGate) }) }
+				t.Cleanup(func() {
+					releaseHandoff()
+					releaseCompletion()
+				})
+
+				waitForRelease := func(ctx context.Context, name string, gate <-chan struct{}) {
+					arrived <- name
+					select {
+					case <-gate:
+					case <-ctx.Done():
+					}
+				}
+
+				env.InjectFailpoint(
+					grpcfaults.UnaryCall.Before(),
+					testcore.OnEndpoint(workflowservice.WorkflowService_RespondActivityTaskHandoff_FullMethodName),
+				).CallWith(func(ctx context.Context, request *workflowservice.RespondActivityTaskHandoffRequest) error {
+					if slices.Equal(request.GetTaskToken(), token) {
+						waitForRelease(ctx, "handoff", handoffGate)
+					}
+					return nil
+				})
+				env.InjectFailpoint(
+					grpcfaults.UnaryCall.Before(),
+					testcore.OnEndpoint(workflowservice.WorkflowService_RespondActivityTaskCompleted_FullMethodName),
+				).CallWith(func(ctx context.Context, request *workflowservice.RespondActivityTaskCompletedRequest) error {
+					if slices.Equal(request.GetTaskToken(), token) {
+						waitForRelease(ctx, "completion", completionGate)
+					}
+					return nil
+				})
+
+				handoffResult, completionResult := make(chan error, 1), make(chan error, 1)
+				go func() {
+					_, err := env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: token,
+					})
+					handoffResult <- err
+				}()
+				go func() {
+					_, err := env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: token,
+						Result:    defaultResult,
+					})
+					completionResult <- err
+				}()
+
+				// Wait until both RPCs reach their failpoints before letting either proceed.
+				seen := map[string]bool{}
+				for len(seen) < 2 {
+					select {
+					case name := <-arrived:
+						seen[name] = true
+					case <-ctx.Done():
+						t.Fatal("both requests did not reach the server")
+					}
+				}
+
+				if testCase.handoffFirst {
+					releaseHandoff()
+					require.NoError(t, s.Rcv(handoffResult))
+					releaseCompletion()
+					require.NoError(t, s.Rcv(completionResult))
+				} else {
+					releaseCompletion()
+					require.NoError(t, s.Rcv(completionResult))
+					releaseHandoff()
+					require.ErrorAs(t, s.Rcv(handoffResult), new(*serviceerror.NotFound))
+				}
+
+				describe, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+					Namespace:  env.Namespace().String(),
+					ActivityId: activityID,
+					RunId:      start.GetRunId(),
+				})
+				require.NoError(t, err)
+				require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, describe.GetInfo().GetStatus())
+				require.False(t, describe.GetInfo().GetHandedOff())
+				if testCase.handoffFirst {
+					require.NotNil(t, describe.GetInfo().GetHandoffTime())
+				} else {
+					require.Nil(t, describe.GetInfo().GetHandoffTime())
+				}
+			})
+		}
+	})
+
+	s.Run("PersistenceFailure", func(s *standaloneActivityTestSuite) {
 		t := s.T()
+		env := s.newTestEnv()
 		ctx := s.Context()
 		activityID := env.Tv().ActivityID()
 		start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
-			Namespace: env.Namespace().String(), ActivityId: activityID, ActivityType: env.Tv().ActivityType(),
-			TaskQueue: env.Tv().TaskQueue(), Identity: env.Tv().WorkerIdentity(), Input: defaultInput,
-			StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout), RequestId: env.Tv().RequestID(),
-			HandoffOptions: &activitypb.HandoffOptions{},
+			Namespace:           env.Namespace().String(),
+			ActivityId:          activityID,
+			ActivityType:        env.Tv().ActivityType(),
+			TaskQueue:           env.Tv().TaskQueue(),
+			Identity:            env.Tv().WorkerIdentity(),
+			Input:               defaultInput,
+			StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout),
+			RequestId:           env.Tv().RequestID(),
+			HandoffOptions:      &activitypb.HandoffOptions{},
 		})
 		require.NoError(t, err)
 		task := env.pollActivityTaskAndValidate(ctx, t, activityID, env.Tv().TaskQueue().GetName(), start.GetRunId())
-		_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Result: defaultResult,
-		})
+
+		readState := &persistence.GetWorkflowExecutionRequest{
+			ShardID:     common.WorkflowIDToHistoryShard(env.NamespaceID().String(), activityID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards),
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  activityID,
+			RunID:       start.GetRunId(),
+			ArchetypeID: activity.ArchetypeID,
+		}
+		before, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, readState)
 		require.NoError(t, err)
-		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
-			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+		capture := env.StartNamespaceMetricCapture()
+		handoff := &workflowservice.RespondActivityTaskHandoffRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: task.GetTaskToken(),
+		}
+
+		var injected atomic.Bool
+		update := faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").Before()
+		env.InjectFailpoint(update).CallWith(func(_ context.Context, request *persistence.InternalUpdateWorkflowExecutionRequest) error {
+			if request != nil && request.UpdateWorkflowMutation.WorkflowID == activityID && injected.CompareAndSwap(false, true) {
+				return serviceerror.NewInvalidArgument("injected handoff persistence failure")
+			}
+			return nil
 		})
-		require.ErrorAs(t, err, new(*serviceerror.NotFound))
+
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, handoff)
+		require.ErrorContains(t, err, "injected handoff persistence failure")
+		require.True(t, injected.Load(), "the targeted persistence fault must fire")
+
+		after, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, readState)
+		require.NoError(t, err)
+		beforeNodes := before.State.ChasmNodes
+		afterNodes := after.State.ChasmNodes
+		require.NotEmpty(t, beforeNodes)
+		require.Len(t, afterNodes, len(beforeNodes))
+		for key, node := range beforeNodes {
+			protorequire.ProtoEqual(t, node, afterNodes[key])
+		}
+		require.Empty(t, capture.Metric(metrics.ActivityHandoff.Name()))
+
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, handoff)
+		require.NoError(t, err)
 		describe, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
-			Namespace: env.Namespace().String(), ActivityId: activityID, RunId: start.GetRunId(),
+			Namespace:  env.Namespace().String(),
+			ActivityId: activityID,
+			RunId:      start.GetRunId(),
 		})
 		require.NoError(t, err)
-		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, describe.GetInfo().GetStatus())
-		require.False(t, describe.GetInfo().GetHandedOff())
-		require.Nil(t, describe.GetInfo().GetHandoffTime())
+		require.True(t, describe.GetInfo().GetHandedOff())
+		require.Len(t, capture.Metric(metrics.ActivityHandoff.Name()), 1)
+
+		_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: task.GetTaskToken(),
+			Result:    defaultResult,
+		})
+		require.NoError(t, err)
 	})
+
 	s.Run("RollbackRejectsHandoffAfterRemovingOptions", func(s *standaloneActivityTestSuite) {
 		env := s.newTestEnv()
 		t := s.T()

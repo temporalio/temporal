@@ -53,8 +53,8 @@ go.opentelemetry.io/otel/sdk/metric v1.47.0 h1:lfISg2j93VT6yqdk9OfUaZmw/GfcZqCCV
 go.opentelemetry.io/otel/sdk/metric v1.47.0/go.mod h1:ypLp+mW1Nt2x+Szt3b5/i1syodyts49lMOwxpDI3VGw=
 go.opentelemetry.io/otel/trace v1.47.0 h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM=
 go.opentelemetry.io/otel/trace v1.47.0/go.mod h1:jNaSLa2PZEYFG6fRjJABAu+bw4FS08uDmPg28lTghu0=
-go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f h1:lWUjoYf9Ugr+sfdnDfTH7Ld0898IjtS07sElcppqHpY=
-go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
+go.temporal.io/api v1.64.7-0.20261218172324-b01f68f71068 h1:eeVLrv6r3gKZcEn1nkqbI2GhF+pwtP+2uAosxm+LfYc=
+go.temporal.io/api v1.64.7-0.20261218172324-b01f68f71068/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
 go.temporal.io/testx v0.0.0-20261212171719-00b669b8c2b0 h1:3O2lgjn3SwJ2lXm2/8MhGWsqaIyqFlxAUxV+KnnYPiw=
 go.temporal.io/testx v0.0.0-20261212171719-00b669b8c2b0/go.mod h1:/eosUJt1CxKU6kZINMLzrvi9orUwcZpAE2hrGIAUknA=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

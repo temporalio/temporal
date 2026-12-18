@@ -870,7 +870,10 @@ func TestSAACompetingDeadlinesWithControlledClock(t *testing.T) {
 			t.Parallel()
 			base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			ts := clock.NewEventTimeSource().Update(base)
-			config := &Config{BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false)}
+			config := &Config{
+				BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false),
+				EnablePrincipalPropagation:  dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			}
 			registry := chasm.NewRegistry(log.NewTestLogger())
 			require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
 			require.NoError(t, registry.Register(callback.NewNilLibrary()))
