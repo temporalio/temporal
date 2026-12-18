@@ -14,15 +14,19 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace/nsregistry"
 	"go.temporal.io/server/common/payloads"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/service/history/syncreplication"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -574,4 +578,79 @@ func slicesContains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// pcChildEnsureDown makes clusterIdx's passive EnsureReplicated fail ONLY for workflow id wfID.
+func (s *SyncReplicationTestSuite) pcChildEnsureDown(clusterIdx int, nsID, wfID string) func() {
+	fp := injectFP(s, clusterIdx, nsID, syncreplication.PassiveEnsure.Before(), failpointtest.MayNotFire())
+	fp.Return(serviceerror.NewUnavailable("failpoint: passive down for "+wfID),
+		failpoint.When(func(r *historyservice.EnsureReplicatedRequest) bool { return r.GetExecution().GetWorkflowId() == wfID }))
+	return fp.Disable
+}
+
+// Live finding (harness pc-partition-force-failover seed 3): the old active A creates child run X
+// (sync start never confirmed); after a failover the new active B creates run Y for the same
+// initiation, also not yet confirmed; X then loses conflict resolution (terminated "due to version
+// conflict") and X's replicated close task runs on B. Before the fix the parent recorded "child X
+// started + terminated" (and failed) while Y was orphaned. Now X is never delivered; the parent binds
+// to Y once Y is confirmed, and Y runs.
+func (s *SyncReplicationTestSuite) TestPC_LosingChildRunNeverDeliveredToParent() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 7*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parentTQ, childTQ := s.newTQ(), s.newTQ()
+	parentID, parentShard := pcIDOnShard(ns.ID, "pc-loser-parent", 0)
+	childID, _ := pcIDOnShard(ns.ID, "pc-loser-child", parentShard)
+	parentRun, first := s.pcStartParent(ctx, ns, parentID, parentTQ)
+
+	// X: created on A, its own sync start never confirmed (B refuses only the child), never streamed to B.
+	xToB := s.blockReplicationForWorkflow(1, childID)
+	bDown := s.pcChildEnsureDown(1, ns.ID, childID)
+	s.pcRespond(ctx, 0, first, pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_TERMINATE, syncHeader("fail", 60_000)))
+	x := s.pcAwaitChild(ctx, 0, ns.Name, childID, time.Minute)
+	s.pcAwaitSynced(ctx, ns.Name, parentID, parentRun) // B has the (confirmed) initiation
+	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, childID, x)
+	s.Require().False(exists, "X never reached B")
+
+	// Failover; A (now passive) refuses to confirm the child, so B's run Y stays unconfirmed and the
+	// parent cannot record it yet.
+	aDown := s.pcChildEnsureDown(0, ns.ID, childID)
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	bDown()
+	y := s.pcAwaitChild(ctx, 1, ns.Name, childID, 2*time.Minute)
+	s.Require().NotEqual(x, y, "B created its own child run for the same initiation")
+	// Y streams to A: X loses conflict resolution there.
+	await.Require(ctx, s.T(), func(t *await.T) {
+		_, _, st := s.runOnCluster(ctx, 0, ns.ID, childID, x)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "X terminated by version conflict on A")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	// X (created + terminated) now reaches B and its close task runs there.
+	drainBlocked(xToB)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		ok, _, st := s.runOnCluster(ctx, 1, ns.ID, childID, x)
+		require.True(t, ok)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st)
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		h := s.pcHistory(ctx, 1, ns.Name, parentID, parentRun)
+		s.Zero(pcCount(h, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED), "the losing run X must never be delivered to the parent")
+		s.Zero(pcCount(h, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED))
+		time.Sleep(time.Second) //nolint:forbidigo // observe the parent while X's close task runs on B
+	}
+
+	// A confirms Y: the parent binds to Y and Y runs.
+	aDown()
+	await.Require(ctx, s.T(), func(t *await.T) {
+		h := s.getWorkflowHistory(ctx, t.AssertionT(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: parentID, RunId: parentRun})
+		var started string
+		for _, e := range h {
+			if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+				started = a.GetWorkflowExecution().GetRunId()
+			}
+		}
+		require.Equal(t, y, started, "the parent is bound to the winning run Y")
+	}, await.Options(await.Timeout(3*time.Minute), await.PollFixed(time.Second)))
+	task := s.pollWFTEventually(ctx, 1, ns.Name, childTQ, 2*time.Minute)
+	s.Equal(y, task.GetWorkflowExecution().GetRunId(), "Y is not orphaned: it gets its first workflow task")
 }
