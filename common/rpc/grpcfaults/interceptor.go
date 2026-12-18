@@ -1,10 +1,6 @@
 package grpcfaults
 
 import (
-	"context"
-	"strings"
-
-	"go.temporal.io/server/common/api"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/testing/failpointscope"
@@ -27,21 +23,12 @@ var (
 
 // UnaryServerInterceptor checks for failpoints before and after the handler.
 // The optional resolver looks up names for requests without a namespace ID.
+// The control service must stay reachable to release holds and clear rules.
 func UnaryServerInterceptor(
 	registry *failpoint.Registry,
 	resolveNamespaceID func(namespace.Name) namespace.ID,
 ) grpc.UnaryServerInterceptor {
-	intercept := failpointgrpc.UnaryServerInterceptor(registry, scopeOf(resolveNamespaceID))
-	if intercept == nil {
-		return nil
-	}
-	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		// The control service must stay reachable to release holds and clear rules.
-		if strings.HasPrefix(info.FullMethod, api.FailpointServicePrefix) {
-			return handler(ctx, request)
-		}
-		return intercept(ctx, request, info, handler)
-	}
+	return failpointgrpc.UnaryServerInterceptor(registry, scopeOf(resolveNamespaceID))
 }
 
 // StreamServerInterceptor checks for failpoints before and after each message that a handler sends or
