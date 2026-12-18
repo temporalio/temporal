@@ -8,13 +8,16 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/visibility/manager"
+	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/service/worker/deletenamespace/deleteexecutions"
 	"go.temporal.io/server/service/worker/deletenamespace/errors"
@@ -416,4 +419,159 @@ func Test_ReclaimResourcesWorkflow_UpdateDeleteDelay(t *testing.T) {
 	require.Equal(t, 0, result.DeleteErrorCount)
 	require.Equal(t, 10, result.DeleteSuccessCount)
 	require.True(t, result.NamespaceDeleted)
+}
+
+func TestReclaimResourcesWorkflowDeleteExecutionsChildRetryLimit(t *testing.T) {
+	t.Parallel()
+
+	testSuite := &testsuite.WorkflowTestSuite{}
+	testSuite.SetLogger(log.NewSdkLogger(log.NewTestLogger()))
+	env := testSuite.NewTestWorkflowEnvironment()
+
+	var la *LocalActivities
+	env.OnActivity(la.GetNamespaceCacheRefreshInterval, mock.Anything).Return(10*time.Second, nil).Once()
+	env.OnActivity(la.CountExecutionsAdvVisibilityActivity, mock.Anything, namespace.ID("namespace-id"), namespace.Name("namespace")).Return(int64(10), nil).Once()
+
+	env.RegisterWorkflow(deleteexecutions.DeleteExecutionsWorkflow)
+	env.OnWorkflow(deleteexecutions.DeleteExecutionsWorkflow, mock.Anything, mock.Anything).
+		Return(deleteexecutions.DeleteExecutionsResult{}, serviceerror.NewUnavailable("visibility unavailable")).
+		Times(3)
+
+	env.ExecuteWorkflow(ReclaimResourcesWorkflow, ReclaimResourcesParams{
+		DeleteExecutionsParams: deleteexecutions.DeleteExecutionsParams{
+			Namespace:   "namespace",
+			NamespaceID: "namespace-id",
+		},
+	})
+
+	require.True(t, env.AssertExpectations(t))
+	require.True(t, env.IsWorkflowCompleted())
+
+	err := env.GetWorkflowError()
+	var wfErr *temporal.WorkflowExecutionError
+	require.ErrorAs(t, err, &wfErr)
+	require.ErrorContains(t, err, "visibility unavailable")
+	require.True(t, retrypolicy.IsRetryableFailure(temporal.GetDefaultFailureConverter().ErrorToFailure(wfErr.Unwrap()), nil))
+}
+
+func TestReclaimResourcesWorkflowVisibilityInvalidArgument(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		setup       func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager)
+		expectedMsg string
+	}{
+		{
+			name: "CountExecutionsAdvVisibilityActivity returns InvalidArgument",
+			setup: func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager) {
+				visibilityManager.EXPECT().CountWorkflowExecutions(gomock.Any(), &manager.CountWorkflowExecutionsRequest{
+					NamespaceID: "namespace-id",
+					Namespace:   "namespace",
+					Query:       sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(nil, serviceerror.NewInvalidArgument("bad count query")).Times(1)
+
+				la := NewLocalActivities(visibilityManager, nil, dynamicconfig.GetDurationPropertyFn(10*time.Second), log.NewTestLogger())
+				env.RegisterActivity(la.CountExecutionsAdvVisibilityActivity)
+				env.OnActivity(la.GetNamespaceCacheRefreshInterval, mock.Anything).Return(10*time.Second, nil).Once()
+			},
+			expectedMsg: "bad count query",
+		},
+		{
+			name: "DeleteExecutionsWorkflow child fails on page 2 with InvalidArgument",
+			setup: func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager) {
+				page2Token := []byte{1, 2, 3}
+				visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID:   "namespace-id",
+					Namespace:     "namespace",
+					PageSize:      2,
+					NextPageToken: nil,
+					Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(&manager.ListWorkflowExecutionsResponse{
+					NextPageToken: page2Token,
+				}, nil).Times(1)
+				visibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID:   "namespace-id",
+					Namespace:     "namespace",
+					PageSize:      2,
+					NextPageToken: page2Token,
+					Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(nil, serviceerror.NewInvalidArgument("bad pagination query")).Times(1)
+
+				var la *LocalActivities
+				env.OnActivity(la.GetNamespaceCacheRefreshInterval, mock.Anything).Return(10*time.Second, nil).Once()
+				env.OnActivity(la.CountExecutionsAdvVisibilityActivity, mock.Anything, namespace.ID("namespace-id"), namespace.Name("namespace")).Return(int64(10), nil).Once()
+
+				deleteLA := deleteexecutions.NewLocalActivities(visibilityManager, metrics.NoopMetricsHandler, log.NewTestLogger())
+				var deleteA *deleteexecutions.Activities
+				env.RegisterWorkflow(deleteexecutions.DeleteExecutionsWorkflow)
+				env.RegisterActivity(deleteLA.GetNextPageTokenActivity)
+				env.OnActivity(deleteA.DeleteExecutionsActivity, mock.Anything, mock.Anything).
+					Return(deleteexecutions.DeleteExecutionsActivityResult{SuccessCount: 2}, nil).
+					Maybe()
+			},
+			expectedMsg: "bad pagination query",
+		},
+		{
+			name: "EnsureNoExecutionsAdvVisibilityActivity returns InvalidArgument",
+			setup: func(env *testsuite.TestWorkflowEnvironment, visibilityManager *manager.MockVisibilityManager) {
+				visibilityManager.EXPECT().CountWorkflowExecutions(gomock.Any(), &manager.CountWorkflowExecutionsRequest{
+					NamespaceID: "namespace-id",
+					Namespace:   "namespace",
+					Query:       sadefs.QueryWithAnyNamespaceDivision(""),
+				}).Return(nil, serviceerror.NewInvalidArgument("bad count query")).Times(1)
+
+				a := NewActivities(visibilityManager, log.NewTestLogger())
+				var la *LocalActivities
+				env.RegisterActivity(a.EnsureNoExecutionsAdvVisibilityActivity)
+				env.OnActivity(la.GetNamespaceCacheRefreshInterval, mock.Anything).Return(10*time.Second, nil).Once()
+				env.OnActivity(la.CountExecutionsAdvVisibilityActivity, mock.Anything, namespace.ID("namespace-id"), namespace.Name("namespace")).Return(int64(10), nil).Once()
+
+				env.RegisterWorkflow(deleteexecutions.DeleteExecutionsWorkflow)
+				env.OnWorkflow(deleteexecutions.DeleteExecutionsWorkflow, mock.Anything, mock.Anything).
+					Return(deleteexecutions.DeleteExecutionsResult{SuccessCount: 10}, nil).
+					Once()
+			},
+			expectedMsg: "bad count query",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			testSuite := &testsuite.WorkflowTestSuite{}
+			testSuite.SetLogger(log.NewSdkLogger(log.NewTestLogger()))
+			env := testSuite.NewTestWorkflowEnvironment()
+
+			ctrl := gomock.NewController(t)
+			visibilityManager := manager.NewMockVisibilityManager(ctrl)
+			tc.setup(env, visibilityManager)
+
+			env.ExecuteWorkflow(ReclaimResourcesWorkflow, ReclaimResourcesParams{
+				DeleteExecutionsParams: deleteexecutions.DeleteExecutionsParams{
+					Namespace:   "namespace",
+					NamespaceID: "namespace-id",
+					Config: deleteexecutions.DeleteExecutionsConfig{
+						PageSize: 2,
+					},
+				},
+			})
+
+			ctrl.Finish()
+			require.True(t, env.AssertExpectations(t))
+			require.True(t, env.IsWorkflowCompleted())
+
+			err := env.GetWorkflowError()
+			var wfErr *temporal.WorkflowExecutionError
+			require.ErrorAs(t, err, &wfErr)
+
+			appErr, ok := wfErr.Unwrap().(*temporal.ApplicationError)
+			require.True(t, ok, "expected unwrapped error to be *temporal.ApplicationError, got %T", wfErr.Unwrap())
+			require.True(t, appErr.NonRetryable())
+			require.Equal(t, errors.InvalidArgumentErrType, appErr.Type())
+			require.ErrorContains(t, appErr, tc.expectedMsg)
+			require.False(t, retrypolicy.IsRetryableFailure(temporal.GetDefaultFailureConverter().ErrorToFailure(wfErr.Unwrap()), nil))
+		})
+	}
 }
