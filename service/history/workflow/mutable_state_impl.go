@@ -239,6 +239,8 @@ type (
 
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
+		// syncReplicationStateUpdated: an in-place sync replication bookkeeping change (barrier markers).
+		syncReplicationStateUpdated bool
 
 		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
 		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
@@ -8136,7 +8138,12 @@ func (ms *MutableStateImpl) isNonChasmStateDirty() bool {
 		ms.workflowTaskUpdated ||
 		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
 		ms.isResetStateUpdated ||
-		ms.timeSkippingInfoUpdated
+		ms.timeSkippingInfoUpdated ||
+		ms.syncReplicationStateUpdated
+}
+
+func (ms *MutableStateImpl) MarkSyncReplicationStateUpdated() {
+	ms.syncReplicationStateUpdated = true
 }
 
 func (ms *MutableStateImpl) IsTransitionHistoryEnabled() bool {
@@ -9273,6 +9280,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.syncReplicationStateUpdated = false
 	ms.verifyCleanTransaction = false
 	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})

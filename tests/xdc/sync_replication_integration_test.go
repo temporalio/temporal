@@ -11,6 +11,7 @@ package xdc
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -166,7 +167,10 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleaseHeldAsAsync() 
 	s.Require().True(commonsr.IsUnconfirmedError(r.err), "passive lost: %v", r.err)
 	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "first WFT held")
 
-	off := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true)
+	restore := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true)
+	var once sync.Once
+	off := func() { once.Do(restore) }
+	s.T().Cleanup(off) // never leak the switch into later tests if this one fails early
 	r = s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 1500)
 	s.Require().NoError(r.err)
 	s.Equal(commonsr.StatusAsyncFallback, r.status, "operator release: the retry reports async_fallback")
@@ -203,6 +207,9 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleaseHeldAsAsync() 
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, ms.GetExecutionState().GetStatus())
 		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(), "marker replicated")
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	msA := s.dbMutableState(ctx, 0, ns.Name, wfID, r.runID)
+	msB := s.dbMutableState(ctx, 1, ns.Name, wfID, r.runID)
+	s.Equal(msA.GetExecutionInfo().GetTransitionHistory(), msB.GetExecutionInfo().GetTransitionHistory(), "B converged on A's transitions")
 }
 
 // UPD-6 (C), default "drop": an update accepted+completed on A whose confirmation never happened (passive
@@ -311,4 +318,49 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleasesCloseOfRunClo
 		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(),
 			"durable marker on the closed run")
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+}
+
+// Updates model (kept behaviours): (1) a demoted ex-active fails a waiting replicated update fast with
+// a retryable error (ReplicationUnconfirmed), never leaving the client hanging until its timeout; (2) the
+// client's retry on the new active with the SAME update id attaches to the reapplied update
+// (registry / UpdateInfos dedupe): exactly one final outcome on the final branch.
+func (s *SyncReplicationTestSuite) TestIntegration_UpdateDemotedFailsFastAndRetryAttaches() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.startIdleWorkflow(ctx, ns, tq, "int-upd-demote-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u1", "fail", 60_000) // long timeout: must not be waited out
+	s.completeUpdateTask(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "u1", "result-A")
+	time.Sleep(2 * time.Second) //nolint:forbidigo // the update is completed on A and its reply is held
+
+	demoted := time.Now()
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	ra := s.awaitUpdate(ch, 30*time.Second)
+	s.True(commonsr.IsUnconfirmedError(ra.err), "demoted ex-active: retryable unconfirmed, got %v", ra.err)
+	s.Less(time.Since(demoted), 30*time.Second, "fails fast on demotion (timeout was 60s)")
+
+	up()
+	drainBlocked(blocked)
+	// Retry on the new active with the same update id (no header: B cannot confirm against the old
+	// active's losing branch; what matters is the id).
+	ch = s.asyncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	s.completeUpdateTask(ctx, 1, task, "u1", "result-B")
+	rb := s.awaitUpdate(ch, time.Minute)
+	s.Require().NoError(rb.err)
+	s.Equal("result-B", rb.outcome)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Len(t, s.dbMutableState(ctx, 1, ns.Name, wfID, runID).GetExecutionInfo().GetVersionHistories().GetHistories(), 2,
+			"A's losing branch (with u1) backfilled on B")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	time.Sleep(5 * time.Second) //nolint:forbidigo // let any (wrong) second application happen
+	_, outcomes := s.updateEvents(ctx, 1, ns.Name, wfID, runID, "u1")
+	s.Equal([]string{"result-B"}, outcomes, "exactly one final outcome for u1 on the final branch")
+	rc := s.syncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	s.Require().NoError(rc.err)
+	s.Equal("result-B", rc.outcome, "a further retry attaches to the same outcome")
 }

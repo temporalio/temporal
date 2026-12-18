@@ -344,6 +344,7 @@ func markAsyncReleased(ctx context.Context, shard historyi.ShardContext, wcc api
 			return &api.UpdateWorkflowAction{Noop: true}, nil
 		}
 		b.AsyncReleased = true
+		ms.MarkSyncReplicationStateUpdated() // new transition: the marker replicates (monotonic across failover)
 		logDecision(shard.GetLogger(), decision{event: "async_released.write", key: key, vt: b.GetVersionedTransition(),
 			purpose: barrierKey, origin: b.GetOriginCluster(), result: "async_released"})
 		return &api.UpdateWorkflowAction{}, nil

@@ -54,6 +54,7 @@ func TestOperatorReleaseHeldAsAsync(t *testing.T) {
 	info := &persistencespb.WorkflowExecutionInfo{ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{KeyClose: b}}
 	ms := historyi.NewMockMutableState(ctrl)
 	ms.EXPECT().GetExecutionInfo().Return(info).AnyTimes()
+	ms.EXPECT().MarkSyncReplicationStateUpdated().Times(1) // the marker write is a real (replicated) transition
 	calls := 0
 	RegisterDurableReleaser(shard, func(_ context.Context, _ definition.WorkflowKey, keys []string) ([]string, error) {
 		calls++
