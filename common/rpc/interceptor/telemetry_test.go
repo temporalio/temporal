@@ -3,8 +3,10 @@ package interceptor
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -19,6 +21,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.uber.org/mock/gomock"
@@ -545,4 +548,17 @@ func TestOperationOverride(t *testing.T) {
 			assert.Equal(t, tt.expectedOperation, operation)
 		})
 	}
+}
+
+func TestRecordLatencyMetrics_CanceledSkipsNoUserLatency(t *testing.T) {
+	ctx, cancel := context.WithCancel(metrics.AddMetricsContext(context.Background()))
+	cancel()
+
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	(&TelemetryInterceptor{}).RecordLatencyMetrics(ctx, time.Now(), handler)
+	handler.StopCapture(capture)
+
+	require.Len(t, capture.SnapshotMetric(metrics.ServiceLatency.Name()), 1)
+	require.Empty(t, capture.SnapshotMetric(metrics.ServiceLatencyNoUserLatency.Name()))
 }
