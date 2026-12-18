@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
+	"go.temporal.io/testx/failpoint"
 )
 
 type (
@@ -67,7 +68,7 @@ type (
 		nonUserContextLockTimeout time.Duration
 		// paginationLimiter limits pagination buffer size across all workflow cache contexts
 		paginationLimiter *limiter.KeyedBytesLimiter
-		testHooks         testhooks.TestHooks
+		failpointRegistry *failpoint.Registry
 	}
 
 	cacheItem struct {
@@ -98,11 +99,24 @@ const (
 	workflowLockTimeoutTailTime = 500 * time.Millisecond
 )
 
-func NewHostLevelCache(
+func NewHostLevelCache[R testhooks.RegistryInput](
 	config *configs.Config,
 	logger log.Logger,
 	handler metrics.Handler,
-	testHooks testhooks.TestHooks,
+	registryInput R,
+) Cache {
+	var failpointRegistry *failpoint.Registry
+	if testhooks.Enabled {
+		failpointRegistry = testhooks.RegistryOf(registryInput)
+	}
+	return newHostLevelCache(config, logger, handler, failpointRegistry)
+}
+
+func newHostLevelCache(
+	config *configs.Config,
+	logger log.Logger,
+	handler metrics.Handler,
+	failpointRegistry *failpoint.Registry,
 ) Cache {
 	maxSize := config.HistoryHostLevelCacheMaxSize()
 	if config.HistoryCacheLimitSizeBased {
@@ -177,7 +191,7 @@ func NewHostLevelCache(
 		Cache:                     c,
 		nonUserContextLockTimeout: config.HistoryCacheNonUserContextLockTimeout(),
 		paginationLimiter:         limiter.NewKeyedBytesLimiter(),
-		testHooks:                 testHooks,
+		failpointRegistry:         failpointRegistry,
 	}
 	return impl
 }
@@ -321,7 +335,7 @@ func (c *cacheImpl) getOrCreateWorkflowExecutionInternal(
 			shardContext.GetThrottledLogger(),
 			shardContext.GetMetricsHandler(),
 			c.paginationLimiter,
-			c.testHooks,
+			c.failpointRegistry,
 		)
 
 		value := newCacheItem(shardContext.GetShardID(), workflowCtx, shardContext.GetFinalizer())

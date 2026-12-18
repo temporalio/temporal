@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/workflowresend"
@@ -24,6 +23,7 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
 
@@ -53,7 +53,7 @@ type (
 		OutboundQueueCBPool             *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		DestinationThrottled            chasmnexus.DestinationThrottledFn `optional:"true"`
 		PersistenceRateLimiter          replication.PersistenceRateLimiter
-		TestHooks                       testhooks.TestHooks
+		FailpointRegistry               *failpoint.Registry
 		ChasmEngine                     chasm.Engine
 		VersionMembershipCache          worker_versioning.VersionMembershipAndReactivationStatusCache
 		WorkerDeploymentClient          workerdeployment.Client
@@ -96,7 +96,7 @@ func (f *historyEngineFactory) CreateEngine(
 		f.ChasmWorkflowRegistry,
 		f.OutboundQueueCBPool,
 		f.PersistenceRateLimiter,
-		f.TestHooks,
+		f.FailpointRegistry,
 		f.ChasmEngine,
 		WithWorkflowResendScheduler(f.WorkflowResendScheduler),
 		WithDestinationThrottled(f.DestinationThrottled),

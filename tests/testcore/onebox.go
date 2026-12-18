@@ -32,11 +32,12 @@ import (
 	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/multierr"
 )
 
@@ -49,7 +50,6 @@ type (
 		serverConfig *config.Config
 
 		dcClient                 *dynamicconfig.MemoryClient
-		testHooks                testhooks.TestHooks
 		failpointRegistry        *failpoint.Registry
 		hostsByProtocolByService map[transferProtocol]map[primitives.ServiceName]static.Hosts
 		baseServerOptions        []temporal.ServerOption
@@ -128,7 +128,6 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		tokenProvider:             params.TokenProvider,
 		captureMetricsHandler:     params.CaptureMetricsHandler,
 		dcClient:                  dynamicconfig.NewMemoryClient(),
-		testHooks:                 testhooks.NewTestHooksOn(registry),
 		failpointRegistry:         registry,
 		hostsByProtocolByService:  params.HostsByProtocolByService,
 		workerConfig:              params.WorkerConfig,
@@ -194,7 +193,7 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		impl.tlsConfigProvider,
 		impl.GetMetricsHandler(),
 		impl.dcClient,
-		impl.testHooks,
+		impl.failpointRegistry,
 		impl.serverConfig.Persistence.NumHistoryShards,
 		impl.metadataMgr,
 		impl.tokenProvider,
@@ -288,16 +287,16 @@ func (c *temporalImpl) Start() error {
 	options = append(options, c.baseServerOptions...)
 
 	// Capture Chasm runtime handles while the server graph is constructed.
-	cleanupHooks := testhooks.Set(
-		c.testHooks,
-		testhooks.HistoryChasmRuntimeProvider,
+	capture := testonlyfailpoint.NewValueHook(
+		history.HistoryChasmRuntimeProvider,
 		func(chasmEngine chasm.Engine, chasmVisibilityManager chasm.VisibilityManager, _ *chasm.Registry) {
 			c.chasmEngine = chasmEngine
 			c.chasmVisibilityMgr = chasmVisibilityManager
 		},
-		testhooks.GlobalScope,
+		testonlyfailpoint.GlobalMatcher,
 	)
-	defer cleanupHooks()
+	removeCapture := capture.Apply(c.failpointRegistry, testonlyfailpoint.GlobalScope)
+	defer removeCapture()
 
 	server, err := temporal.NewServer(options...)
 	if err != nil {
@@ -467,8 +466,8 @@ func (c *temporalImpl) overrideDynamicConfigForTest(t *testing.T, name dynamicco
 	return cleanup
 }
 
-func (c *temporalImpl) injectHook(t *testing.T, hook testhooks.Hook, scope any) func() {
-	cleanup := hook.Apply(c.testHooks, scope)
+func (c *temporalImpl) injectHook(t *testing.T, hook testonlyfailpoint.Hook, scope any) func() {
+	cleanup := hook.Apply(c.failpointRegistry, scope)
 	t.Cleanup(cleanup)
 	return cleanup
 }

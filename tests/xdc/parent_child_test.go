@@ -18,9 +18,11 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/server/service/history"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type childRunAction int
@@ -284,7 +286,7 @@ func closeChildRunsBeforeApplyingParent(actions ...childRunAction) parentChildSc
 			processedCloseTasks := make(chan string, len(actions))
 			cleanup := runtime.suite.clusters[initialStandbyCluster].InjectHook(
 				runtime.suite.T(),
-				testhooks.NewHook(testhooks.HistoryTransferTaskInterceptor, func(task historytasks.Task, execute func()) {
+				testonlyfailpoint.NewValueHook(history.HistoryTransferTaskInterceptor, func(task historytasks.Task, execute func()) {
 					execute()
 					if task.GetWorkflowID() == runtime.childID && task.GetType() == enumsspb.TASK_TYPE_TRANSFER_CLOSE_EXECUTION {
 						select {
@@ -292,7 +294,7 @@ func closeChildRunsBeforeApplyingParent(actions ...childRunAction) parentChildSc
 						default:
 						}
 					}
-				}),
+				}, failpointscope.NamespaceID.Matches[namespace.ID]),
 				namespace.ID(runtime.namespaceID),
 			)
 			defer cleanup()

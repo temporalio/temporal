@@ -36,12 +36,14 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -326,8 +328,8 @@ func (s *DLQSuite) TestCancelRunningMerge() {
 
 	// DeleteDLQTasks is used to block the dlq job workflow until it is cancelled.
 	deleteBlockCh := make(chan any)
-	env.InjectHook(testhooks.NewHook(
-		testhooks.HistoryDLQTaskDeleteInterceptor,
+	env.InjectHook(testonlyfailpoint.NewValueHook(
+		history.HistoryDLQTaskDeleteInterceptor,
 		func(
 			ctx context.Context,
 			request *historyservice.DeleteDLQTasksRequest,
@@ -336,6 +338,7 @@ func (s *DLQSuite) TestCancelRunningMerge() {
 			<-deleteBlockCh
 			return deleteTasks(ctx, request)
 		},
+		testonlyfailpoint.GlobalMatcher,
 	))
 
 	// Execute several doomed workflows.

@@ -7,7 +7,7 @@ import (
 )
 
 var Module = fx.Options(
-	fx.Provide(NewHostLevelCache),
+	fx.Provide(newHostLevelCache),
 	fx.Invoke(func(
 		lc fx.Lifecycle,
 		cache Cache,

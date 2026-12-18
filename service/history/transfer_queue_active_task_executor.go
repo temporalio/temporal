@@ -39,6 +39,7 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
@@ -53,7 +54,11 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/parentclosepolicy"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var HistoryTransferTaskInterceptor = testonlyfailpoint.NewValueKey[func(tasks.Task, func())]("history.transfer.task_interceptor", "Intercept execution of an active transfer task.")
 
 type (
 	transferQueueActiveTaskExecutor struct {
@@ -63,11 +68,11 @@ type (
 		parentClosePolicyClient  parentclosepolicy.Client
 		concurrencyServiceClient fcpb.ConcurrencyServiceClient
 		versionCache             worker_versioning.VersionMembershipAndReactivationStatusCache
-		testHooks                testhooks.TestHooks
+		failpointRegistry        *failpoint.Registry
 	}
 )
 
-func newTransferQueueActiveTaskExecutor(
+func newTransferQueueActiveTaskExecutor[R testhooks.RegistryInput](
 	shard historyi.ShardContext,
 	workflowCache wcache.Cache,
 	sdkClientFactory sdk.ClientFactory,
@@ -80,8 +85,12 @@ func newTransferQueueActiveTaskExecutor(
 	visibilityManager manager.VisibilityManager,
 	chasmEngine chasm.Engine,
 	versionCache worker_versioning.VersionMembershipAndReactivationStatusCache,
-	testHooks testhooks.TestHooks,
+	registryInput R,
 ) queues.Executor {
+	var failpointRegistry *failpoint.Registry
+	if testhooks.Enabled {
+		failpointRegistry = testhooks.RegistryOf(registryInput)
+	}
 	return &transferQueueActiveTaskExecutor{
 		transferQueueTaskExecutorBase: newTransferQueueTaskExecutorBase(
 			shard,
@@ -106,7 +115,7 @@ func newTransferQueueActiveTaskExecutor(
 		),
 		concurrencyServiceClient: concurrencyServiceClient,
 		versionCache:             versionCache,
-		testHooks:                testHooks,
+		failpointRegistry:        failpointRegistry,
 	}
 }
 
@@ -117,12 +126,8 @@ func (t *transferQueueActiveTaskExecutor) Execute(
 	task := executable.GetTask()
 
 	// Tests use this hook to intercept tasks.
-	if testhooks.Enabled {
-		hook, ok := testhooks.Get(
-			t.testHooks,
-			testhooks.HistoryTransferTaskInterceptor,
-			namespace.ID(task.GetNamespaceID()),
-		)
+	if testonlyfailpoint.Enabled && t.failpointRegistry != nil {
+		hook, ok := HistoryTransferTaskInterceptor.Execute(ctx, t.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(task.GetNamespaceID())))
 		if ok {
 			var response queues.ExecuteResponse
 			hook(task, func() {
