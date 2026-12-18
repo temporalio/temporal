@@ -10,6 +10,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -45,11 +46,29 @@ type (
 		// whether to clear buffer events on DB
 		DBClearBuffer bool
 		// accumulated buffered events, equal to all buffer events from execution table
-		MemBufferBatch []*historypb.HistoryEvent
-		// scheduled to started event ID mapping for flushed buffered event
-		ScheduledIDToStartedID map[int64]int64
-		// request id to event ID mapping for flushed buffered event
-		RequestIDToEventID map[string]int64
+		MemBufferBatch   []*historypb.HistoryEvent
+		BufferedEventIDs BufferedEventIDs
+	}
+
+	// BufferedEventIDs contains mappings used to finalize references to flushed events.
+	BufferedEventIDs struct {
+		ScheduledIDToStartedID   map[int64]int64
+		LegacyRequestIDToEventID map[string]int64
+		CallbackMirrorEventIDs   map[CallbackMirrorEventKey]int64
+		UpdateCallbackEventIDs   map[UpdateCallbackRequestKey]int64
+	}
+
+	// CallbackMirrorEventKey identifies the buffered source of a legacy mirror of a CHASM reference.
+	CallbackMirrorEventKey struct {
+		RequestID          string
+		EventType          enumspb.EventType
+		BufferedEventIndex int32
+	}
+
+	UpdateCallbackRequestKey struct {
+		UpdateID  string
+		RequestID string
+		EventType enumspb.EventType
 	}
 
 	TaskIDGenerator func(number int) ([]int64, error)
@@ -208,6 +227,7 @@ func (b *HistoryBuilder) AddWorkflowTaskStartedEvent(
 	buildIdRedirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
 	targetWorkerDeploymentVersionChanged bool,
+	sessionInfo *sessionpb.SessionInfo,
 ) *historypb.HistoryEvent {
 	event := b.CreateWorkflowTaskStartedEvent(
 		scheduledEventID,
@@ -220,6 +240,7 @@ func (b *HistoryBuilder) AddWorkflowTaskStartedEvent(
 		buildIdRedirectCounter,
 		suggestContinueAsNewReasons,
 		targetWorkerDeploymentVersionChanged,
+		sessionInfo,
 	)
 	event, _ = b.add(event)
 	return event
@@ -338,7 +359,6 @@ func (b *HistoryBuilder) AddWorkflowExecutionTimeSkippingTransitionedEvent(
 	event := b.CreateWorkflowExecutionTimeSkippingTransitionedEvent(targetTime, triggeredDisable)
 	event.WorkerMayIgnore = true
 	event, _ = b.add(event)
-	b.metricsHandler.Counter(metrics.ExecutionTimeSkippingTransitionedCounter.Name()).Record(1)
 	return event
 }
 

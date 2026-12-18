@@ -101,6 +101,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 		shard.GetTimeSource(),
 		logger,
 		metricsHandler,
+		f.ThrottleState,
 	)
 
 	executor := newVisibilityQueueTaskExecutor(
@@ -135,7 +136,8 @@ func (f *visibilityQueueFactory) CreateQueue(
 		f.Config.TaskDLQEnabled,
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
-		f.Config.TaskDLQErrorPattern,
+		f.DLQErrorRuleMatcher,
+		f.ThrottleState,
 	)
 	return queues.NewImmediateQueue(
 		shard,
@@ -152,6 +154,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 			MonitorOptions: queues.MonitorOptions{
 				PendingTasksCriticalCount:   f.Config.QueuePendingTaskCriticalCount,
 				ReaderStuckCriticalAttempts: f.Config.QueueReaderStuckCriticalAttempts,
+				ReaderStuckShadowMode:       f.Config.QueueReaderStuckShadowMode,
 				SliceCountCriticalThreshold: f.Config.QueueCriticalSlicesCount,
 			},
 			MaxPollRPS:                          f.Config.VisibilityProcessorMaxPollRPS,
@@ -163,6 +166,10 @@ func (f *visibilityQueueFactory) CreateQueue(
 			MoveGroupTaskCountBase:              f.Config.QueueMoveGroupTaskCountBase,
 			MoveGroupTaskCountMultiplier:        f.Config.QueueMoveGroupTaskCountMultiplier,
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
+			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
+			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
+			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,
 		queues.GrouperNamespaceID{},

@@ -34,6 +34,10 @@ message TaskInfo {
   temporal.api.common.v1.Priority priority = 10;
   // Reference to any chasm component associated with this task
   bytes component_ref = 11;
+  // The session directive the task was added with. A spooled task keeps it so that, when the task is read back, Matching
+  // knows whether it belongs to a workflow bound to a session worker. Unset means no session, or a task spooled by an
+  // older Matching; such a task is treated as an ordinary sticky task.
+  temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 12;
 }
 
 // task_queue column
@@ -76,6 +80,17 @@ message TaskQueueInfo {
 
   // Dynamic partition scaling state (root only):
   PartitionScaleState partition_scale_state = 11;
+
+  ExclusiveWorkerAssignment exclusive_worker_assignment = 12;
+}
+
+// Written to a single-session worker's sticky queue when the worker acquires a workflow, or when a task is added for
+// the workflow History bound to the worker. It is never cleared, even after the workflow closes or the worker is
+// replaced, so the worker never acquires another workflow.
+message ExclusiveWorkerAssignment {
+  // The workflow the single-session worker is assigned to. Written once and never changed: the worker is only handed
+  // workflow tasks of this workflow, and tasks of any other workflow added to its queue are refused.
+  string workflow_id = 1;
 }
 
 message SubqueueInfo {
@@ -124,6 +139,16 @@ message PartitionScaleState {
   //     aip.dev/not-precedent: This is a bit field --)
   repeated uint64 backlog_state = 4;
 
+  // Summary of backlog counts, 8 bits per partition (see common/number/compact8.go).
+  // This is different from backlog_state: a partition will have a 1 bit in backlog_state
+  // unless it is draining and we know for sure that it's fully drained. It may have zero
+  // actual backlog most of that time, so it would have a zero here. Also, we commit changes to
+  // backlog_state to persistence before changing counts, but we don't have to keep
+  // backlog_counts as consistent.
+  bytes backlog_counts = 5;
+  // Backlog load balancing config from scaler, in compact8 format.
+  int32 backlog_cap = 6;
+
   // Arbitrary state kept by the scaler implementation.
   // (-- api-linter: core::0146::any=disabled
   //     aip.dev/not-precedent: This is not public. --)
@@ -133,4 +158,9 @@ message PartitionScaleState {
 message SimplePartitionScalerState {
   // How many partitions to target based on add rate alone.
   int32 add_target = 1;
+  // Partitions to reserve based on backlog count. This is a bitfield where a 1 means "this has
+  // gone above BacklogBase and not gone below BacklogReset".
+  // (-- api-linter: core::0141::forbidden-types=disabled
+  //     aip.dev/not-precedent: This is a bit field --)
+  repeated uint64 backlog_target = 2;
 }

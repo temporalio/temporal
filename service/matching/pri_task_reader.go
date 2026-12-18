@@ -25,18 +25,18 @@ import (
 )
 
 const (
-	// TODO(pri): old matcher cleanup, move to here
-	// taskReaderThrottleRetryDelay = 3 * time.Second
+	taskReaderThrottleRetryDelay = 3 * time.Second
 
 	concurrentAddRetries = 10
 )
 
 type (
 	priTaskReader struct {
-		backlogMgr *priBacklogManagerImpl
-		subqueue   subqueueIndex
-		notifyC    chan struct{} // Used as signal to notify pump of new tasks
-		logger     log.Logger
+		backlogMgr      *priBacklogManagerImpl
+		subqueue        subqueueIndex
+		notifyC         chan struct{} // Used as signal to notify pump of new tasks
+		logger          log.Logger
+		throttledLogger log.ThrottledLogger
 
 		lock sync.Mutex
 
@@ -68,11 +68,13 @@ func newPriTaskReader(
 	subqueue subqueueIndex,
 	initialAckLevel int64,
 ) *priTaskReader {
+	subqueueTag := tag.Int("subqueue-id", int(subqueue))
 	return &priTaskReader{
-		backlogMgr: backlogMgr,
-		subqueue:   subqueue,
-		notifyC:    make(chan struct{}, 1),
-		logger:     backlogMgr.logger,
+		backlogMgr:      backlogMgr,
+		subqueue:        subqueue,
+		notifyC:         make(chan struct{}, 1),
+		logger:          log.With(backlogMgr.logger, subqueueTag),
+		throttledLogger: log.With(backlogMgr.throttledLogger, subqueueTag),
 		retrier: backoff.NewRetrier(
 			common.CreateReadTaskRetryPolicy(),
 			clock.NewRealTimeSource(),
@@ -119,7 +121,8 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 	// get errRemoteSyncMatchFailed, which is a serviceerror.Canceled error.
 	if err != nil && (common.IsServiceClientTransientError(err) ||
 		common.IsContextDeadlineExceededErr(err) ||
-		common.IsContextCanceledErr(err)) {
+		common.IsContextCanceledErr(err) ||
+		isFlowControlBlocked(err)) {
 		// TODO(pri): if this was a start error (not a forwarding error): consider adding a
 		// per-task backoff here, in case the error was workflow busy, we don't want to end up
 		// trying the same task immediately. maybe also: after a few attempts on the same task,
@@ -146,7 +149,6 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 	tr.maybeGCLocked()
 
 	// use == so we just signal once when we cross this threshold
-	// TODO(pri): is this safe? maybe we need to improve this
 	if tr.loadedTasks == tr.backlogMgr.config.GetTasksReloadAt() {
 		tr.SignalTaskLoading()
 	}
@@ -199,12 +201,11 @@ func (tr *priTaskReader) getTasksPump() {
 	}
 }
 
-// TODO(pri): old matcher cleanup: move here
-// type getTasksBatchResponse struct {
-// 	tasks           []*persistencespb.AllocatedTaskInfo
-// 	readLevel       int64
-// 	isReadBatchDone bool
-// }
+type getTasksBatchResponse struct {
+	tasks           []*persistencespb.AllocatedTaskInfo
+	readLevel       int64
+	isReadBatchDone bool
+}
 
 // Returns a batch of tasks from persistence starting form current read level.
 // Also return a number that can be used to update readLevel
@@ -250,7 +251,6 @@ func (tr *priTaskReader) processTaskBatch(tasks []*persistencespb.AllocatedTaskI
 
 		if IsTaskExpired(t) {
 			// task expired when we read it
-			metrics.ExpiredTasksPerTaskQueueCounter.With(tr.backlogMgr.metricsHandler).Record(1, metrics.TaskExpireStageReadTag)
 			recordDroppedTask(tr.backlogMgr.metricsHandler, dropReasonExpiredRead)
 			return true
 		}
@@ -258,6 +258,18 @@ func (tr *priTaskReader) processTaskBatch(tasks []*persistencespb.AllocatedTaskI
 		// We may race to read tasks with signalNewTasks. If it wins, we may end up seeing
 		// tasks twice. In that case, we should just ignore them. If we win (based on
 		// readLevel), signalNewTasks will give up and signal us.
+		//
+		// It's even possible for a task from signalNewTasks to be acked, and the ack level
+		// advanced, before we see it here. This would show up as a task below the ack level.
+		if t.TaskId <= tr.ackLevel {
+			tr.throttledLogger.Info("ignoring already-acked task read from persistence",
+				tag.TaskID(t.TaskId),
+				tag.Any("ack-level", tr.ackLevel))
+			return true
+		}
+
+		// If it was added to outstandingTasks but the ack level has not advaned over it,
+		// it would show up here.
 		_, found := tr.outstandingTasks.Get(t.TaskId)
 		return found
 	})
@@ -300,19 +312,23 @@ func (tr *priTaskReader) addTaskToMatcher(task *internalTask) {
 		return
 	}
 
-	if drop, retry := tr.addErrorBehavior(err); drop {
-		task.finish(taskFinishResult{})
-	} else if retry {
-		// This should only be due to persistence problems. Retry in a new goroutine
-		// to not block other tasks, up to some concurrency limit.
-		if tr.addRetries.Acquire(tr.backlogMgr.tqCtx, 1) != nil {
-			return
-		}
-		go tr.retryAddAfterError(task)
+	if dropReason := tr.addErrorBehavior(task, err); dropReason != dropReasonUnspecified {
+		task.finish(dropReason)
+		return
 	}
+	// This should only be due to persistence problems. Retry in a new goroutine
+	// to not block other tasks, up to some concurrency limit.
+	if tr.addRetries.Acquire(tr.backlogMgr.tqCtx, 1) != nil {
+		return
+	}
+	go tr.retryAddAfterError(task)
 }
 
-func (tr *priTaskReader) addErrorBehavior(err error) (drop, retry bool) {
+// addErrorBehavior takes an error from addSpooledTask and returns either:
+// dropReasonUnspecified to retry the add (in a while), or another dropReason to drop the task.
+// For a task of a workflow bound to a multi-session worker that the sticky queue refuses, it first asks History to
+// unbind the workflow.
+func (tr *priTaskReader) addErrorBehavior(task *internalTask, err error) dropReason {
 	// addSpooledTask can only fail due to:
 	// - the task queue is closed (errTaskQueueClosed or context.Canceled)
 	// - ValidateDeployment failed (InvalidArgument)
@@ -322,21 +338,45 @@ func (tr *priTaskReader) addErrorBehavior(err error) (drop, retry bool) {
 	if errors.Is(err, errTaskQueueClosed) || common.IsContextCanceledErr(err) {
 		// maybe we tried to add a task to a versioned queue as it was unloading, and have to
 		// retry here. if tqCtx is closing, addTaskToMatcher will give up.
-		return false, true
+		return dropReasonUnspecified // retry
 	}
-	var stickyUnavailable *serviceerrors.StickyWorkerUnavailable
-	if errors.As(err, &stickyUnavailable) {
-		return true, false // drop the task
+	if _, ok := errors.AsType[*serviceerrors.StickyWorkerUnavailable](err); ok {
+		sessionDirective := task.event.GetData().GetSessionDirective()
+		if sessionDirective == nil {
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		if sessionDirective.GetIsExclusiveWorkerAssigned() {
+			// A pinned single-session workflow's task is never refused, and auto-upgrade is not supported on single-session
+			// workers. An unversioned single-session workflow's task is refused once its task queue gets a Current version.
+			// TODO (Shivam): such a backlogged task is dropped and the workflow stays bound when its task queue goes from
+			// unversioned to versioned. Handle it with versioning and sessions (MTC-934).
+			tr.throttledLogger.Warn("dropping a spooled task of a workflow bound to a single-session worker that the sticky queue refused")
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		// The workflow's target version changed while this task waited on its previously bound multi-session worker's
+		// queue. Unbind the workflow before dropping the task, so History sends its tasks to the normal queue, where a
+		// worker on the target version binds it. A bound workflow's task has no schedule-to-start timeout, so a task
+		// dropped while the workflow stays bound is never scheduled again. The task is dropped once History has unbound
+		// the workflow, or will not unbind it here (a standby cluster); on any other error it is retried.
+		// TODO (Shivam): This calls History inline and holds up the tasks behind this one; move it off the reader.
+		unbindErr := tr.backlogMgr.unbindSession(task.event.AllocatedTaskInfo)
+		if unbindDropsTask(unbindErr) || unbindStopsDrain(unbindErr) {
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		tr.throttledLogger.Error("retryable error unbinding the workflow of a spooled session task", tag.Error(unbindErr))
+		return dropReasonUnspecified // retry
 	}
-	var invalid *serviceerror.InvalidArgument
-	var internal *serviceerror.Internal
-	if errors.As(err, &invalid) || errors.As(err, &internal) {
-		tr.backlogMgr.throttledLogger.Error("nonretryable error processing spooled task", tag.Error(err))
-		return true, false // drop the task
+	if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
+		tr.throttledLogger.Error("nonretryable error processing spooled task", tag.Error(err))
+		return dropReasonInvalid // drop the task
+	}
+	if _, ok := errors.AsType[*serviceerror.Internal](err); ok {
+		tr.throttledLogger.Error("nonretryable error processing spooled task", tag.Error(err))
+		return dropReasonInternalError // drop the task
 	}
 	// For any other error (this should be very rare), we can retry.
-	tr.backlogMgr.throttledLogger.Error("retryable error processing spooled task", tag.Error(err))
-	return false, true
+	tr.throttledLogger.Error("retryable error processing spooled task", tag.Error(err))
+	return dropReasonUnspecified // retry
 }
 
 func (tr *priTaskReader) retryAddAfterError(task *internalTask) {
@@ -350,17 +390,19 @@ func (tr *priTaskReader) retryAddAfterError(task *internalTask) {
 		tr.backlogMgr.tqCtx,
 		func(context.Context) error {
 			if IsTaskExpired(task.event.AllocatedTaskInfo) {
-				task.finish(taskFinishResult{})
+				task.finish(dropReasonExpiredMemory)
 				return nil
 			}
 			err := tr.backlogMgr.addSpooledTask(task)
-			if drop, retry := tr.addErrorBehavior(err); drop {
-				task.finish(taskFinishResult{})
-			} else if retry {
-				metrics.BufferThrottlePerTaskQueueCounter.With(tr.backlogMgr.metricsHandler).Record(1)
-				return err
+			if err == nil {
+				return nil
 			}
-			return nil
+			if dropReason := tr.addErrorBehavior(task, err); dropReason != dropReasonUnspecified {
+				task.finish(dropReason)
+				return nil
+			}
+			metrics.BufferThrottlePerTaskQueueCounter.With(tr.backlogMgr.metricsHandler).Record(1)
+			return err
 		},
 		addErrorRetryPolicy,
 		nil,
@@ -472,14 +514,28 @@ func (tr *priTaskReader) ackTaskLocked(taskId int64) int64 {
 func (tr *priTaskReader) setReadLevelAfterGap(newReadLevel int64) {
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
-	if tr.ackLevel == tr.readLevel {
-		// This is called after we read a range and find no tasks. The range we read was tr.readLevel to newReadLevel.
-		// (We know this because nothing should change tr.readLevel except the getTasksPump loop itself, after initialization.
-		// And getTasksPump doesn't start until it gets a signal from taskWriter that it's initialized the levels.)
-		// If we've acked all tasks up to tr.readLevel, and there are no tasks between that and newReadLevel, then we've
-		// acked all tasks up to newReadLevel too. This lets us advance the ack level on a task queue with no activity
-		// but where the rangeid has moved higher, to prevent excessive reads on the next load.
+	if newReadLevel < tr.readLevel {
+		// The levels that getTaskBatch based this call on are stale: signalNewTasks advanced
+		// readLevel past the range we scanned while the read was in flight, and may have loaded
+		// tasks in it. Applying the read level (or ack level) update here would move it backwards.
+		//
+		// Technically we don't have to do another read here: if signalNewTasks did advance read
+		// level, it advanced it to the max. But that couples the logic more than desired, so just
+		// defensively signal another read here.
+		tr.SignalTaskLoading()
+		return
+	}
+	if tr.outstandingTasks.Empty() {
+		// The scan found no tasks in (tr.readLevel, newReadLevel]. The stale-read guard above
+		// handles signalNewTasks advancing readLevel during that scan. Tasks through readLevel
+		// are already acked, expired, or in outstandingTasks, so an empty map means everything
+		// through newReadLevel can be acknowledged. This also advances idle queues over gaps
+		// left by range ID changes.
 		tr.ackLevel = newReadLevel
+		// Push the updated ack level to the db. If we didn't do this here, the updated ack level
+		// wouldn't reach the db until another task is written and acked, which could be far in the
+		// future. This also lets the approximate backlog count reset if we've reached max read level.
+		tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, 0, tr.backlogAge.oldestTime())
 	}
 	tr.readLevel = newReadLevel
 }

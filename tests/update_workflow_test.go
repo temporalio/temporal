@@ -18,18 +18,26 @@ import (
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/chasm"
+	chasmcb "go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/rpc/grpcfaults"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -43,29 +51,6 @@ func speculativeWorkflowTaskOutcomes(
 		rollbacks += 1
 	}
 	return
-}
-
-func clearUpdateRegistryAndAbortPendingUpdates(s *testcore.TestEnv, tv *testvars.TestVars) {
-	closeShard(s, tv.WorkflowID())
-}
-
-func loseUpdateRegistryAndAbandonPendingUpdates(s *testcore.TestEnv, tv *testvars.TestVars) {
-	cleanup := s.OverrideDynamicConfig(dynamicconfig.ShardFinalizerTimeout, 0)
-	defer cleanup()
-	closeShard(s, tv.WorkflowID())
-}
-
-func closeShard(s *testcore.TestEnv, wid string) {
-	s.T().Helper()
-
-	resp, err := s.FrontendClient().DescribeNamespace(testcore.NewContext(s.Context()), &workflowservice.DescribeNamespaceRequest{
-		Namespace: s.Namespace().String(),
-	})
-	if err != nil {
-		s.T().Fatalf("Failed to describe namespace: %v", err)
-	}
-
-	s.CloseShard(resp.NamespaceInfo.Id, wid)
 }
 
 type WorkflowUpdateSuite struct {
@@ -169,7 +154,7 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_AcceptComplete() 
 			res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 			s.NoError(err)
 			s.NotNil(res.NewTask)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -190,7 +175,7 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_AcceptComplete() 
 			s.Equal(1, commits)
 			s.Equal(0, rollbacks)
 
-			events := env.GetHistory(env.Namespace().String(), tv.WorkflowExecution())
+			events := env.RequireHistory(s, tv.WorkflowExecution())
 
 			s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -306,14 +291,14 @@ func (s *WorkflowUpdateSuite) TestNotEmptySpeculativeWorkflowTask_AcceptComplete
 			res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 			s.NoError(err)
 			s.NotNil(res)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
 			s.Equal(2, wtHandlerCalls)
 			s.Equal(2, msgHandlerCalls)
 
-			events := env.GetHistory(env.Namespace().String(), tv.WorkflowExecution())
+			events := env.RequireHistory(s, tv.WorkflowExecution())
 
 			s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -410,14 +395,14 @@ func (s *WorkflowUpdateSuite) TestFirstNormalScheduledWorkflowTask_AcceptComplet
 			s.NoError(err)
 			s.NotNil(res)
 
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
 			s.Equal(1, wtHandlerCalls)
 			s.Equal(1, msgHandlerCalls)
 
-			events := env.GetHistory(env.Namespace().String(), tv.WorkflowExecution())
+			events := env.RequireHistory(s, tv.WorkflowExecution())
 
 			s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -517,7 +502,7 @@ func (s *WorkflowUpdateSuite) TestNormalScheduledWorkflowTask_AcceptComplete() {
 			s.NoError(err)
 
 			// Send signal to schedule new WT.
-			err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+			err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 			s.NoError(err)
 
 			updateResultCh := sendUpdateNoError(env, tv)
@@ -527,14 +512,14 @@ func (s *WorkflowUpdateSuite) TestNormalScheduledWorkflowTask_AcceptComplete() {
 			s.NoError(err)
 			s.NotNil(res)
 
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 			s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
 			s.Equal(2, wtHandlerCalls)
 			s.Equal(2, msgHandlerCalls)
 
-			events := env.GetHistory(env.Namespace().String(), tv.WorkflowExecution())
+			events := env.RequireHistory(s, tv.WorkflowExecution())
 
 			s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -548,6 +533,128 @@ func (s *WorkflowUpdateSuite) TestNormalScheduledWorkflowTask_AcceptComplete() {
 	  9 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 6} // WTScheduled event which delivered update to the worker.
 	 10 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 9}
 	`, events)
+		})
+	}
+}
+
+// TestUnprocessedUpdateWithBufferedCallbacks verifies that an Update is rejected when the worker
+// does not process it, even if a second request buffered its callbacks while the Update was admitted.
+func (s *WorkflowUpdateSuite) TestUnprocessedUpdateWithBufferedCallbacks() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMCallbacks, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowUpdateCallbacks, true),
+		testcore.WithDynamicConfig(chasmcb.AllowedAddresses,
+			[]any{map[string]any{"Pattern": "*", "AllowInsecure": true}}),
+	)
+	tv := env.Tv().WithRunID(mustStartWorkflow(env, env.Tv()))
+
+	// The internal API supports waiting for admission, so both requests are applied before polling.
+	for _, callbackURL := range []string{"http://cb1", "http://cb2"} {
+		resp, err := env.GetTestCluster().HistoryClient().UpdateWorkflowExecution(s.Context(),
+			&historyservice.UpdateWorkflowExecutionRequest{
+				NamespaceId: env.NamespaceID().String(),
+				Request: &workflowservice.UpdateWorkflowExecutionRequest{
+					Namespace:         env.Namespace().String(),
+					WorkflowExecution: tv.WorkflowExecution(),
+					WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+					Request: &updatepb.Request{
+						Meta:      &updatepb.Meta{UpdateId: tv.UpdateID()},
+						Input:     &updatepb.Input{Name: tv.HandlerName(), Args: payloads.EncodeString("args")},
+						RequestId: tv.Sub(callbackURL).RequestID(),
+						CompletionCallbacks: []*commonpb.Callback{{
+							Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: callbackURL}},
+						}},
+					},
+				},
+			})
+		s.NoError(err)
+		s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED, resp.GetResponse().GetStage())
+	}
+
+	// The worker completes the workflow task without processing the Update message.
+	_, err := env.TaskPoller().PollAndHandleWorkflowTask(tv,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.Len(task.Messages, 1)
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+		})
+	s.NoError(err)
+
+	_, err = env.FrontendClient().PollWorkflowExecutionUpdate(s.Context(),
+		&workflowservice.PollWorkflowExecutionUpdateRequest{
+			Namespace:  env.Namespace().String(),
+			UpdateRef:  tv.UpdateRef(),
+			WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED},
+		})
+	s.ErrorAs(err, new(*serviceerror.NotFound), "rejected updates must be removed from the registry")
+}
+
+// TestSpeculativeWorkflowTask_RejectedWithBufferedCallbacks verifies that buffering callbacks of a
+// duplicate request does not convert the speculative workflow task to a normal one, so a rejected
+// Update leaves no workflow task events in history.
+func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_RejectedWithBufferedCallbacks() {
+	for _, tc := range []struct {
+		name string
+		// sent sends the duplicate while the worker processes the speculative workflow task.
+		sent bool
+	}{
+		{name: "duplicate while admitted"},
+		{name: "duplicate while sent", sent: true},
+	} {
+		s.Run(tc.name, func(s *WorkflowUpdateSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.EnableCHASMCallbacks, true),
+				testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowUpdateCallbacks, true),
+				testcore.WithDynamicConfig(chasmcb.AllowedAddresses,
+					[]any{map[string]any{"Pattern": "*", "AllowInsecure": true}}),
+			)
+			tv := env.Tv().WithRunID(mustStartWorkflow(env, env.Tv()))
+			_, err := env.TaskPoller().PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+			s.NoError(err)
+
+			// The internal API supports waiting for admission, so each request is applied before it returns.
+			sendUpdate := func(callbackURL string) {
+				_, err := env.GetTestCluster().HistoryClient().UpdateWorkflowExecution(s.Context(),
+					&historyservice.UpdateWorkflowExecutionRequest{
+						NamespaceId: env.NamespaceID().String(),
+						Request: &workflowservice.UpdateWorkflowExecutionRequest{
+							Namespace:         env.Namespace().String(),
+							WorkflowExecution: tv.WorkflowExecution(),
+							WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+							Request: &updatepb.Request{
+								Meta:      &updatepb.Meta{UpdateId: tv.UpdateID()},
+								Input:     &updatepb.Input{Name: tv.HandlerName(), Args: payloads.EncodeString("args")},
+								RequestId: tv.Sub(callbackURL).RequestID(),
+								CompletionCallbacks: []*commonpb.Callback{{
+									Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: callbackURL}},
+								}},
+							},
+						},
+					})
+				s.NoError(err)
+			}
+			sendUpdate("http://cb1")
+			if !tc.sent {
+				sendUpdate("http://cb2")
+			}
+
+			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					if tc.sent {
+						sendUpdate("http://cb2")
+					}
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						Messages: env.UpdateRejectMessages(tv, task.Messages[0]),
+					}, nil
+				})
+			s.NoError(err)
+
+			s.EqualHistoryEvents(`
+	  1 WorkflowExecutionStarted
+	  2 WorkflowTaskScheduled
+	  3 WorkflowTaskStarted
+	  4 WorkflowTaskCompleted`, env.RequireHistory(s, tv.WorkflowExecution()))
 		})
 	}
 }
@@ -635,12 +742,12 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewEmptySpeculativeWorkflo
 	// Reject update in 2nd WT.
 	wt2Resp, err := poller.HandlePartialWorkflowTask(wt1Resp.GetWorkflowTask(), false)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, wt2Resp.ResetHistoryEventId)
 
 	// Send signal to create WT.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Complete workflow.
@@ -655,7 +762,7 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewEmptySpeculativeWorkflo
 	s.Equal(0, commits)
 	s.Equal(1, rollbacks)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -771,7 +878,7 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewNotEmptySpeculativeWork
 	wt2Resp, err := poller.HandlePartialWorkflowTask(wt1Resp.GetWorkflowTask(), false)
 	s.NoError(err)
 	s.NotNil(wt2Resp)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, wt2Resp.ResetHistoryEventId)
 
@@ -788,7 +895,7 @@ func (s *WorkflowUpdateSuite) TestRunningWorkflowTask_NewNotEmptySpeculativeWork
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -862,21 +969,45 @@ func (s *WorkflowUpdateSuite) TestCompletedWorkflow() {
 		_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 		s.NoError(err)
 
-		// Send Update request.
-		updateResultCh := sendUpdateNoError(env, env.Tv())
+		sendUpdateWithRequestID := func(requestID string) <-chan updateResponseErr {
+			resultCh := make(chan updateResponseErr, 1)
+			request := updateWorkflowRequest(env, env.Tv(), nil)
+			request.Request.RequestId = requestID
+			go func() {
+				response, err := env.FrontendClient().UpdateWorkflowExecution(testcore.NewContext(), request)
+				resultCh <- updateResponseErr{response: response, err: err}
+			}()
+			waitUpdateAdmitted(env, env.Tv())
+			return resultCh
+		}
+
+		updateResultCh := sendUpdateWithRequestID(env.Tv().RequestID())
 
 		// Complete Update and Workflow.
 		_, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 		s.NoError(err)
 
 		// Receive Update result.
-		updateResult1 := <-updateResultCh
+		updateResult := s.Rcv(updateResultCh)
+		s.NoError(updateResult.err)
+		updateResult1 := updateResult.response
 		s.NotNil(updateResult1.GetOutcome().GetSuccess())
 
-		// Send same Update request again, receiving the same Update result.
-		updateResultCh = sendUpdateNoError(env, env.Tv())
-		updateResult2 := <-updateResultCh
-		s.Equal(updateResult1, updateResult2)
+		acceptedEvent := s.RequireHistoryEvent(
+			env.RequireHistory(s, env.Tv().WorkflowExecution()),
+			enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+		)
+		// The Update was pending when requested and had no callbacks, so it links directly to the Accepted event.
+		acceptedEventLink := updateResult1.GetLink().GetWorkflowEvent().GetEventRef()
+		s.NotNil(acceptedEventLink)
+		s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, acceptedEventLink.GetEventType())
+		s.Equal(acceptedEvent.GetEventId(), acceptedEventLink.GetEventId())
+
+		// Send the same Update request again (now completed), receiving the same result and link.
+		updateResultCh = sendUpdateWithRequestID(env.Tv().Sub("request-2").RequestID())
+		updateResult = s.Rcv(updateResultCh)
+		s.NoError(updateResult.err)
+		protorequire.ProtoEqual(s.T(), updateResult1, updateResult.response)
 	})
 
 	s.Run("receive update failure from accepted Update", func(s *WorkflowUpdateSuite) {
@@ -934,20 +1065,20 @@ func (s *WorkflowUpdateSuite) TestCompletedWorkflow() {
 		s.NoError(err)
 
 		// Send Update request.
-		updateResultCh := sendUpdate(testcore.NewContext(env.Context()), env, env.Tv())
+		updateResultCh := sendUpdate(s.Context(), env, env.Tv())
 
 		// Accept Update and complete Workflow.
 		_, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 		s.NoError(err)
 
 		// Receive Update result.
-		updateResult1 := <-updateResultCh
+		updateResult1 := s.Rcv(updateResultCh)
 		s.NoError(updateResult1.err)
 		s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult1.response.GetOutcome().GetFailure().GetMessage())
 
 		// Send same Update request again, receiving the same failure.
-		updateResultCh = sendUpdate(testcore.NewContext(env.Context()), env, env.Tv())
-		updateResult2 := <-updateResultCh
+		updateResultCh = sendUpdate(s.Context(), env, env.Tv())
+		updateResult2 := s.Rcv(updateResultCh)
 		s.NoError(updateResult2.err)
 		s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult2.response.GetOutcome().GetFailure().GetMessage())
 	})
@@ -1291,13 +1422,13 @@ func (s *WorkflowUpdateSuite) TestValidateWorkerMessages() {
 				T:                   s.T(),
 			}
 
-			fiveSecondTimeoutCtx, cancel := context.WithTimeout(env.Context(), 5*time.Second)
+			fiveSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
 			defer cancel()
 			updateResultCh := sendUpdate(fiveSecondTimeoutCtx, env, env.Tv())
 
 			// Process update in workflow.
 			_, err := poller.PollAndProcessWorkflowTask()
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			if tc.RespondWorkflowTaskError != "" {
 				s.Error(err, "RespondWorkflowTaskCompleted should return an error contains `%v`", tc.RespondWorkflowTaskError)
 				s.Contains(err.Error(), tc.RespondWorkflowTaskError)
@@ -1380,7 +1511,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 			// This is to make sure that sticky poller above reached server first.
 			// And when update comes, stick poller is already available.
 			time.Sleep(500 * time.Millisecond) //nolint:forbidigo
-			updateResult := <-sendUpdateNoError(env, tv)
+			updateResult := s.Rcv(sendUpdateNoError(env, tv))
 
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
@@ -1394,7 +1525,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 		  7 WorkflowTaskCompleted
 		  8 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
 		  9 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 8}
-		`, env.GetHistory(env.Namespace().String(), tv.WorkflowExecution()))
+		`, env.RequireHistory(s, tv.WorkflowExecution()))
 		})
 	}
 }
@@ -1403,15 +1534,32 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 	env := testcore.NewEnv(s.T())
 	mustStartWorkflow(env, env.Tv())
 
-	wtHandlerCalls := 0
-	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
-		wtHandlerCalls++
-		switch wtHandlerCalls {
-		case 1:
-			// Completes first WT with empty command list.
-			return nil, nil
-		case 2:
-			// Worker gets full history because update was issued after sticky worker is gone.
+	// Drain existing WT from regular task queue, respond with sticky attributes to enable sticky task queue.
+	_, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(),
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				StickyAttributes: env.Tv().StickyExecutionAttributes(10 * time.Second),
+			}, nil
+		})
+	s.NoError(err)
+
+	// Inject StickyWorkerUnavailable for AddWorkflowTask on the sticky queue.
+	// This causes history to fall back to the normal queue.
+	env.InjectFailpoint(grpcfaults.UnaryCall.Before(),
+		testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName)).
+		Return(serviceerrors.NewStickyWorkerUnavailable(), failpoint.When(func(req *matchingservice.AddWorkflowTaskRequest) bool {
+			return req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+		}))
+
+	// Send an update. History tries sticky queue first, gets StickyWorkerUnavailable,
+	// and falls back to the normal queue.
+	updateResultCh := sendUpdateNoError(env, env.Tv())
+
+	// Process update in workflow task from non-sticky task queue.
+	res, err := env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(),
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			// Full history from event 1 confirms the task came from the normal queue
+			// (sticky queue would send partial history starting after the last completed WT).
 			s.EqualHistory(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -1420,20 +1568,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 	  5 WorkflowTaskScheduled // Speculative WT.
 	  6 WorkflowTaskStarted
 	`, task.History)
-			return env.UpdateAcceptCompleteCommands(env.Tv()), nil
-		default:
-			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
-			return nil, nil
-		}
-	}
 
-	msgHandlerCalls := 0
-	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
-		msgHandlerCalls++
-		switch msgHandlerCalls {
-		case 1:
-			return nil, nil
-		case 2:
 			updRequestMsg := task.Messages[0]
 			updRequest := protoutils.UnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
 
@@ -1441,52 +1576,16 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 			s.Equal(env.Tv().HandlerName(), updRequest.GetInput().GetName())
 			s.EqualValues(5, updRequestMsg.GetEventId())
 
-			return env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg), nil
-		default:
-			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
-			return nil, nil
-		}
-	}
-
-	//nolint:staticcheck // SA1019 TaskPoller replacement needed
-	poller := &testcore.TaskPoller{
-		Client:                       env.FrontendClient(),
-		Namespace:                    env.Namespace().String(),
-		TaskQueue:                    env.Tv().TaskQueue(),
-		StickyTaskQueue:              env.Tv().StickyTaskQueue(),
-		StickyScheduleToStartTimeout: 3 * time.Second,
-		Identity:                     env.Tv().WorkerIdentity(),
-		WorkflowTaskHandler:          wtHandler,
-		MessageHandler:               msgHandler,
-		Logger:                       env.Logger,
-		T:                            s.T(),
-	}
-
-	// Drain existing WT from regular task queue, but respond with sticky enabled response to enable stick task queue.
-	_, err := poller.PollAndProcessWorkflowTask(testcore.WithRespondSticky, testcore.WithoutRetries)
-	s.NoError(err)
-
-	env.Logger.Info("Sleep 10+ seconds to make sure stickyPollerUnavailableWindow time has passed.")
-	time.Sleep(10*time.Second + 100*time.Millisecond) //nolint:forbidigo
-	env.Logger.Info("Sleep 10+ seconds is done.")
-
-	// Now send an update. It should try sticky task queue first, but got "StickyWorkerUnavailable" error
-	// and resend it to normal.
-	// This can be observed in wtHandler: if history is partial => sticky task queue is used.
-	updateResultCh := sendUpdateNoError(env, env.Tv())
-
-	// Process update in workflow task from non-sticky task queue.
-	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Commands: env.UpdateAcceptCompleteCommands(env.Tv()),
+				Messages: env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg),
+			}, nil
+		})
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
-	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
-
-	s.Equal(2, wtHandlerCalls)
-	s.Equal(2, msgHandlerCalls)
-
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	s.EqualValues(0, res.ResetHistoryEventId)
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -1498,7 +1597,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 	  7 WorkflowTaskCompleted
 	  8 WorkflowExecutionUpdateAccepted {"AcceptedRequestSequencingEventId": 5} // WTScheduled event which delivered update to the worker.
 	  9 WorkflowExecutionUpdateCompleted {"AcceptedEventId": 8}
-	`, events)
+	`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 func (s *WorkflowUpdateSuite) TestFirstNormalScheduledWorkflowTask_Reject() {
@@ -1558,14 +1657,14 @@ func (s *WorkflowUpdateSuite) TestFirstNormalScheduledWorkflowTask_Reject() {
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
 	s.Equal(1, wtHandlerCalls)
 	s.Equal(1, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -1608,12 +1707,12 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_Reject() {
 			}, nil
 		})
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, res.ResetHistoryEventId)
 
 	// Send signal to create WT.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Process signal and complete workflow.
@@ -1642,7 +1741,7 @@ func (s *WorkflowUpdateSuite) TestEmptySpeculativeWorkflowTask_Reject() {
 	s.NoError(err)
 	s.NotNil(res)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	 1 WorkflowExecutionStarted
 	 2 WorkflowTaskScheduled
@@ -1758,7 +1857,7 @@ func (s *WorkflowUpdateSuite) TestNotEmptySpeculativeWorkflowTask_Reject() {
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with normal workflow task")
 
@@ -1773,7 +1872,7 @@ func (s *WorkflowUpdateSuite) TestNotEmptySpeculativeWorkflowTask_Reject() {
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -1953,7 +2052,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndAccept_2ndComplete_1stComplete() 
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
@@ -1964,7 +2063,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndAccept_2ndComplete_1stComplete() 
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult1 := <-updateResultCh1
+	updateResult1 := s.Rcv(updateResultCh1)
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult1.Stage)
 	s.Equal("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
@@ -1972,7 +2071,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndAccept_2ndComplete_1stComplete() 
 	s.Equal(4, wtHandlerCalls)
 	s.Equal(4, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2120,7 +2219,7 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndReject_1stComplete() {
 	s.NotNil(res)
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with workflow task which had events")
 
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("rejection-of-"+tv2.UpdateID(), updateResult2.GetOutcome().GetFailure().GetMessage())
 
 	err = poller.PollAndProcessActivityTask(false)
@@ -2130,14 +2229,14 @@ func (s *WorkflowUpdateSuite) Test1stAccept_2ndReject_1stComplete() {
 	res, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult1 := <-updateResultCh1
+	updateResult1 := s.Rcv(updateResultCh1)
 	s.Equal("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult1.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2166,7 +2265,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	s.NoError(err)
 
 	// Use test context with shorter timeout for this specific operation
-	timeoutCtx, cancel := context.WithTimeout(env.Context(), 2*time.Second)
+	timeoutCtx, cancel := context.WithTimeout(s.Context(), 2*time.Second)
 	defer cancel()
 	updateResultCh := sendUpdate(timeoutCtx, env, env.Tv())
 
@@ -2205,13 +2304,13 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	s.Contains(err.Error(), "wasn't found")
 
 	// Update is aborted, speculative WFT failure is recorded into the history.
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	var wfNotReady *serviceerror.WorkflowNotReady
 	s.ErrorAs(updateResult.err, &wfNotReady)
 	s.Contains(updateResult.err.Error(), "Unable to perform workflow execution update due to unexpected workflow task failure.")
 
 	// New transient WFT is created and is now included in the history.
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -2249,13 +2348,13 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	s.NoError(err)
 
 	// Update timed out, but stays in the registry and will be delivered again on the new transient WFT.
-	updateResult = <-updateResultCh
+	updateResult = s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), "UpdateWorkflowExecution must timeout after 2 seconds")
 	s.Nil(updateResult.response)
 
 	// This WFT failure wasn't recorded because WFT was transient, but the scheduled event is included.
-	events = env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events = env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -2281,7 +2380,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 	// The error is from RespondWorkflowTaskFailed, which should go w/o error.
 	s.NoError(err)
 
-	events = env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events = env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -2317,7 +2416,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Fail() {
 		})
 	s.NoError(err)
 
-	events = env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events = env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -2355,7 +2454,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_ConvertToNormal
 	  6 WorkflowTaskStarted
 	`, task.History)
 			// Send signal which will be buffered. This will persist MS and speculative WT must be converted to normal.
-			err := env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+			err := env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 			s.NoError(err)
 			return nil, nil
 		case 3:
@@ -2415,7 +2514,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_ConvertToNormal
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
@@ -2429,7 +2528,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_ConvertToNormal
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2514,21 +2613,21 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_ConvertToNorm
 
 	// Send signal which will NOT be buffered because speculative WT is not started yet (only scheduled).
 	// This will persist MS and speculative WT must be converted to normal.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Process update in workflow.
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2555,7 +2654,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_StartToCloseTimeout() 
 		WorkflowTaskTimeout: durationpb.New(1 * time.Second), // Important!
 	}
 
-	_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), request)
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 	s.NoError(err)
 
 	wtHandlerCalls := 0
@@ -2670,7 +2769,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_StartToCloseTimeout() 
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 	s.Nil(updateResp.GetWorkflowTask())
@@ -2678,7 +2777,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_StartToCloseTimeout() 
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2738,7 +2837,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 	s.NoError(err)
 	s.NotNil(res)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	1 WorkflowExecutionStarted
 	2 WorkflowTaskScheduled
@@ -2832,14 +2931,14 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId, "no reset of event ID should happened after update rejection if it was delivered with normal workflow task")
 
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -2855,109 +2954,122 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_ScheduleToStartTimeout
 }
 
 func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_TerminateWorkflow() {
-	env := testcore.NewEnv(s.T())
-	mustStartWorkflow(env, env.Tv())
+	for _, tc := range []struct {
+		name                           string
+		maxEventBatchSizeInBytes       int
+		expectedCompletionEventBatchID int64
+	}{
+		// WorkflowTaskFailed and WorkflowTaskTerminated are written in one batch.
+		{name: "SingleBatch", maxEventBatchSizeInBytes: 0, expectedCompletionEventBatchID: 7},
+		// Every event is written in its own batch.
+		{name: "SplitBatches", maxEventBatchSizeInBytes: 1, expectedCompletionEventBatchID: 8},
+	} {
+		s.Run(tc.name, func(s *WorkflowUpdateSuite) {
+			env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.MaximumEventBatchSizeInBytes, tc.maxEventBatchSizeInBytes))
+			mustStartWorkflow(env, env.Tv())
 
-	wtHandlerCalls := 0
-	wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
-		wtHandlerCalls++
-		switch wtHandlerCalls {
-		case 1:
-			// Completes first WT with empty command list.
-			return nil, nil
-		case 2:
-			// Terminate workflow while speculative WT is running.
-			_, err := env.FrontendClient().TerminateWorkflowExecution(testcore.NewContext(env.Context()), &workflowservice.TerminateWorkflowExecutionRequest{
-				Namespace:         env.Namespace().String(),
-				WorkflowExecution: env.Tv().WorkflowExecution(),
-				Reason:            env.Tv().Any().String(),
-			})
+			wtHandlerCalls := 0
+			wtHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
+				wtHandlerCalls++
+				switch wtHandlerCalls {
+				case 1:
+					// Completes first WT with empty command list.
+					return nil, nil
+				case 2:
+					// Terminate workflow while speculative WT is running.
+					_, err := env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
+						Namespace:         env.Namespace().String(),
+						WorkflowExecution: env.Tv().WorkflowExecution(),
+						Reason:            env.Tv().Any().String(),
+					})
+					s.NoError(err)
+
+					s.EqualHistory(`
+			  1 WorkflowExecutionStarted
+			  2 WorkflowTaskScheduled
+			  3 WorkflowTaskStarted
+			  4 WorkflowTaskCompleted
+			  5 WorkflowTaskScheduled // Speculative WT.
+			  6 WorkflowTaskStarted`, task.History)
+					return env.UpdateAcceptCompleteCommands(env.Tv()), nil
+				default:
+					s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
+					return nil, nil
+				}
+			}
+
+			msgHandlerCalls := 0
+			msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
+				msgHandlerCalls++
+				switch msgHandlerCalls {
+				case 1:
+					return nil, nil
+				case 2:
+					updRequestMsg := task.Messages[0]
+					return env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg), nil
+				default:
+					s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
+					return nil, nil
+				}
+			}
+
+			//nolint:staticcheck // SA1019 TaskPoller replacement needed
+			poller := &testcore.TaskPoller{
+				Client:              env.FrontendClient(),
+				Namespace:           env.Namespace().String(),
+				TaskQueue:           env.Tv().TaskQueue(),
+				Identity:            env.Tv().WorkerIdentity(),
+				WorkflowTaskHandler: wtHandler,
+				MessageHandler:      msgHandler,
+				Logger:              env.Logger,
+				T:                   s.T(),
+			}
+
+			// Drain first WT.
+			_, err := poller.PollAndProcessWorkflowTask()
 			s.NoError(err)
 
-			s.EqualHistory(`
-	  1 WorkflowExecutionStarted
-	  2 WorkflowTaskScheduled
-	  3 WorkflowTaskStarted
-	  4 WorkflowTaskCompleted
-	  5 WorkflowTaskScheduled // Speculative WT.
-	  6 WorkflowTaskStarted`, task.History)
-			return env.UpdateAcceptCompleteCommands(env.Tv()), nil
-		default:
-			s.Failf("wtHandler called too many times", "wtHandler shouldn't be called %d times", wtHandlerCalls)
-			return nil, nil
-		}
+			oneSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 1*time.Second)
+			defer cancel()
+			updateResultCh := sendUpdate(oneSecondTimeoutCtx, env, env.Tv())
+
+			// Process update in workflow.
+			_, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
+			s.Error(err)
+			s.ErrorAs(err, new(*serviceerror.NotFound))
+			s.ErrorContains(err, "Workflow task not found.")
+
+			updateResult := s.Rcv(updateResultCh)
+			s.Error(updateResult.err)
+			var notFound *serviceerror.NotFound
+			s.ErrorAs(updateResult.err, &notFound)
+			s.ErrorContains(updateResult.err, update.AbortedByWorkflowClosingErr.Error())
+			s.Nil(updateResult.response)
+
+			s.Equal(2, wtHandlerCalls)
+			s.Equal(2, msgHandlerCalls)
+
+			events := env.RequireHistory(s, env.Tv().WorkflowExecution())
+
+			s.EqualHistoryEvents(`
+			  1 WorkflowExecutionStarted
+			  2 WorkflowTaskScheduled
+			  3 WorkflowTaskStarted
+			  4 WorkflowTaskCompleted
+			  5 WorkflowTaskScheduled // Speculative WT was converted to normal WT during termination.
+			  6 WorkflowTaskStarted
+			  7 WorkflowTaskFailed
+			  8 WorkflowExecutionTerminated`, events)
+
+			msResp, err := env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+				Namespace: env.Namespace().String(),
+				Execution: env.Tv().WorkflowExecution(),
+				Archetype: chasm.WorkflowArchetype,
+			})
+			s.NoError(err)
+			s.Equal(tc.expectedCompletionEventBatchID, msResp.GetDatabaseMutableState().GetExecutionInfo().GetCompletionEventBatchId(), "completion_event_batch_id should point to the batch holding WFTerminated")
+		})
 	}
-
-	msgHandlerCalls := 0
-	msgHandler := func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*protocolpb.Message, error) {
-		msgHandlerCalls++
-		switch msgHandlerCalls {
-		case 1:
-			return nil, nil
-		case 2:
-			updRequestMsg := task.Messages[0]
-			return env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg), nil
-		default:
-			s.Failf("msgHandler called too many times", "msgHandler shouldn't be called %d times", msgHandlerCalls)
-			return nil, nil
-		}
-	}
-
-	//nolint:staticcheck // SA1019 TaskPoller replacement needed
-	poller := &testcore.TaskPoller{
-		Client:              env.FrontendClient(),
-		Namespace:           env.Namespace().String(),
-		TaskQueue:           env.Tv().TaskQueue(),
-		Identity:            env.Tv().WorkerIdentity(),
-		WorkflowTaskHandler: wtHandler,
-		MessageHandler:      msgHandler,
-		Logger:              env.Logger,
-		T:                   s.T(),
-	}
-
-	// Drain first WT.
-	_, err := poller.PollAndProcessWorkflowTask()
-	s.NoError(err)
-
-	oneSecondTimeoutCtx, cancel := context.WithTimeout(env.Context(), 1*time.Second)
-	defer cancel()
-	updateResultCh := sendUpdate(oneSecondTimeoutCtx, env, env.Tv())
-
-	// Process update in workflow.
-	_, err = poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
-	s.Error(err)
-	s.ErrorAs(err, new(*serviceerror.NotFound))
-	s.ErrorContains(err, "Workflow task not found.")
-
-	updateResult := <-updateResultCh
-	s.Error(updateResult.err)
-	var notFound *serviceerror.NotFound
-	s.ErrorAs(updateResult.err, &notFound)
-	s.ErrorContains(updateResult.err, update.AbortedByWorkflowClosingErr.Error())
-	s.Nil(updateResult.response)
-
-	s.Equal(2, wtHandlerCalls)
-	s.Equal(2, msgHandlerCalls)
-
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
-
-	s.EqualHistoryEvents(`
-	  1 WorkflowExecutionStarted
-	  2 WorkflowTaskScheduled
-	  3 WorkflowTaskStarted
-	  4 WorkflowTaskCompleted
-	  5 WorkflowTaskScheduled // Speculative WT was converted to normal WT during termination.
-	  6 WorkflowTaskStarted
-	  7 WorkflowTaskFailed
-	  8 WorkflowExecutionTerminated`, events)
-
-	msResp, err := env.AdminClient().DescribeMutableState(testcore.NewContext(env.Context()), &adminservice.DescribeMutableStateRequest{
-		Namespace: env.Namespace().String(),
-		Execution: env.Tv().WorkflowExecution(),
-		Archetype: chasm.WorkflowArchetype,
-	})
-	s.NoError(err)
-	s.EqualValues(7, msResp.GetDatabaseMutableState().GetExecutionInfo().GetCompletionEventBatchId(), "completion_event_batch_id should point to WTFailed event")
 }
 
 func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_TerminateWorkflow() {
@@ -3005,19 +3117,19 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_TerminateWork
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
-	oneSecondTimeoutCtx, cancel := context.WithTimeout(env.Context(), 1*time.Second)
+	oneSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 1*time.Second)
 	defer cancel()
 	updateResultCh := sendUpdate(oneSecondTimeoutCtx, env, env.Tv())
 
 	// Terminate workflow after speculative WT is scheduled but not started.
-	_, err = env.FrontendClient().TerminateWorkflowExecution(testcore.NewContext(env.Context()), &workflowservice.TerminateWorkflowExecutionRequest{
+	_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
 		Namespace:         env.Namespace().String(),
 		WorkflowExecution: env.Tv().WorkflowExecution(),
 		Reason:            env.Tv().Any().String(),
 	})
 	s.NoError(err)
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	var notFound *serviceerror.NotFound
 	s.ErrorAs(updateResult.err, &notFound)
@@ -3027,7 +3139,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_TerminateWork
 	s.Equal(1, wtHandlerCalls)
 	s.Equal(1, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3037,7 +3149,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_TerminateWork
 	  5 WorkflowExecutionTerminated // Speculative WTScheduled event is not written to history if WF is terminated.
 	`, events)
 
-	msResp, err := env.AdminClient().DescribeMutableState(testcore.NewContext(env.Context()), &adminservice.DescribeMutableStateRequest{
+	msResp, err := env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
 		Namespace: env.Namespace().String(),
 		Execution: env.Tv().WorkflowExecution(),
 		Archetype: chasm.WorkflowArchetype,
@@ -3224,13 +3336,13 @@ func (s *WorkflowUpdateSuite) TestCompleteWorkflow_AbortUpdates() {
 				_, err := poller.PollAndProcessWorkflowTask()
 				s.NoError(err)
 
-				updateResultCh := sendUpdate(testcore.NewContext(env.Context()), env, tv)
+				updateResultCh := sendUpdate(s.Context(), env, tv)
 
 				// Complete workflow.
 				_, err = poller.PollAndProcessWorkflowTask()
 				s.NoError(err)
 
-				updateResult := <-updateResultCh
+				updateResult := s.Rcv(updateResultCh)
 				expectedUpdateErr := tc.updateErr[wfCC.name]
 				if expectedUpdateErr == "" {
 					expectedUpdateErr = tc.updateErr["*"]
@@ -3254,7 +3366,7 @@ func (s *WorkflowUpdateSuite) TestCompleteWorkflow_AbortUpdates() {
 				}
 
 				// Check that update didn't block workflow completion.
-				descResp, err := env.FrontendClient().DescribeWorkflowExecution(testcore.NewContext(env.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
+				descResp, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(),
 					Execution: tv.WorkflowExecution(),
 				})
@@ -3321,11 +3433,11 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_Heartbeat() {
 	s.NoError(err)
 	s.NotNil(updateResp)
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+env.Tv().UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(0, updateResp.ResetHistoryEventId, "no reset of event ID should happened after update rejection because of heartbeat")
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3402,18 +3514,18 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_LostUpdate() 
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
-	halfSecondTimeoutCtx, cancel := context.WithTimeout(env.Context(), 500*time.Millisecond)
+	halfSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 500*time.Millisecond)
 	defer cancel()
-	updateResult := <-sendUpdate(halfSecondTimeoutCtx, env, env.Tv())
+	updateResult := s.Rcv(sendUpdate(halfSecondTimeoutCtx, env, env.Tv()))
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), updateResult.err.Error())
 	s.Nil(updateResult.response)
 
 	// Lose update registry. Speculative WFT and update registry disappear.
-	loseUpdateRegistryAndAbandonPendingUpdates(env, env.Tv())
+	s.loseUpdateRegistryAndAbandonPendingUpdates(env, env.Tv())
 
 	// Ensure, there is no WFT.
-	pollCtx, cancel := context.WithTimeout(env.Context(), common.MinLongPollTimeout*2)
+	pollCtx, cancel := context.WithTimeout(s.Context(), common.MinLongPollTimeout*2)
 	defer cancel()
 	pollResponse, err := env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(),
@@ -3424,7 +3536,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_LostUpdate() 
 	s.Nil(pollResponse.Messages, "there should not be new WFT with messages")
 
 	// Send signal to schedule new WT.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Complete workflow and check that there is update messages.
@@ -3435,7 +3547,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_LostUpdate() 
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3471,7 +3583,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_LostUpdate() {
 	`, task.History)
 
 			// Lose update registry. Update is lost and NotFound error will be returned to RespondWorkflowTaskCompleted.
-			loseUpdateRegistryAndAbandonPendingUpdates(env, env.Tv())
+			s.loseUpdateRegistryAndAbandonPendingUpdates(env, env.Tv())
 
 			return env.UpdateAcceptCompleteCommands(env.Tv()), nil
 		case 3:
@@ -3530,7 +3642,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_LostUpdate() {
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
-	halfSecondTimeoutCtx, cancel := context.WithTimeout(env.Context(), 500*time.Millisecond)
+	halfSecondTimeoutCtx, cancel := context.WithTimeout(s.Context(), 500*time.Millisecond)
 	defer cancel()
 	updateResultCh := sendUpdate(halfSecondTimeoutCtx, env, env.Tv())
 
@@ -3540,13 +3652,13 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_LostUpdate() {
 	s.ErrorAs(err, new(*serviceerror.NotFound))
 	s.ErrorContains(err, "Workflow task not found")
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Error(updateResult.err)
 	s.True(common.IsContextDeadlineExceededErr(updateResult.err), updateResult.err.Error())
 	s.Nil(updateResult.response)
 
 	// Send signal to schedule new WFT.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Complete workflow.
@@ -3557,7 +3669,7 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_LostUpdate() {
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3586,7 +3698,7 @@ func (s *WorkflowUpdateSuite) TestFirstNormalWorkflowTask_UpdateResurrectedAfter
 	  3 WorkflowTaskStarted
 	`, task.History)
 			// Clear update registry. Update will be resurrected in registry from acceptance message.
-			clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
+			s.clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
 
 			return env.UpdateAcceptCompleteCommands(env.Tv()), nil
 		case 2:
@@ -3649,11 +3761,11 @@ func (s *WorkflowUpdateSuite) TestFirstNormalWorkflowTask_UpdateResurrectedAfter
 	s.NotNil(res)
 
 	// Client receives resurrected Update outcome.
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
 	// Signal to create new WFT which shouldn't get any updates.
-	err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+	err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 	s.NoError(err)
 
 	// Complete workflow.
@@ -3664,7 +3776,7 @@ func (s *WorkflowUpdateSuite) TestFirstNormalWorkflowTask_UpdateResurrectedAfter
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3749,8 +3861,8 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_DeduplicateID
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
-	updateResult2 := <-updateResultCh2
+	updateResult := s.Rcv(updateResultCh)
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
@@ -3758,7 +3870,7 @@ func (s *WorkflowUpdateSuite) TestScheduledSpeculativeWorkflowTask_DeduplicateID
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3842,17 +3954,17 @@ func (s *WorkflowUpdateSuite) TestStartedSpeculativeWorkflowTask_DeduplicateID()
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	s.NotNil(res)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.NewTask.ResetHistoryEventId)
 
-	updateResult2 := <-updateResultCh2
+	updateResult2 := s.Rcv(updateResultCh2)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult2.GetOutcome().GetSuccess()))
 
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -3959,19 +4071,19 @@ func (s *WorkflowUpdateSuite) TestCompletedSpeculativeWorkflowTask_DeduplicateID
 			// Process update in workflow.
 			_, err = poller.PollAndProcessWorkflowTask()
 			s.NoError(err)
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
 			if tc.CloseShard {
 				// Close shard to make sure that for completed updates deduplication works even after shard reload.
-				closeShard(env, env.Tv().WorkflowID())
+				s.closeShard(env, env.Tv().WorkflowID())
 			}
 
 			// Send second update with the same ID. It must return immediately.
-			updateResult2 := <-sendUpdateNoError(env, env.Tv())
+			updateResult2 := s.Rcv(sendUpdateNoError(env, env.Tv()))
 
 			// Ensure, there is no new WT.
-			pollCtx, cancel := context.WithTimeout(env.Context(), common.MinLongPollTimeout*2)
+			pollCtx, cancel := context.WithTimeout(s.Context(), common.MinLongPollTimeout*2)
 			defer cancel()
 			pollResponse, err := env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 				Namespace: env.Namespace().String(),
@@ -3987,7 +4099,7 @@ func (s *WorkflowUpdateSuite) TestCompletedSpeculativeWorkflowTask_DeduplicateID
 				"results of the first update must be available")
 
 			// Send signal to schedule new WT.
-			err = env.SendSignal(env.Namespace().String(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
+			err = env.SendSignal(env.Namespace(), env.Tv().WorkflowExecution(), env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
 			s.NoError(err)
 
 			// Complete workflow.
@@ -3998,7 +4110,7 @@ func (s *WorkflowUpdateSuite) TestCompletedSpeculativeWorkflowTask_DeduplicateID
 			s.Equal(3, wtHandlerCalls)
 			s.Equal(3, msgHandlerCalls)
 
-			events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+			events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 			s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -4079,7 +4191,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	sendUpdateNoError(env, env.Tv())
 
 	// Poll 2nd speculative WT with 1st update.
-	wt2, err := env.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(env.Context()), &workflowservice.PollWorkflowTaskQueueRequest{
+	wt2, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(),
 		TaskQueue: env.Tv().TaskQueue(),
 	})
@@ -4099,7 +4211,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	  7 WorkflowTaskStarted`, wt2.History)
 
 	// Clear update registry. Speculative WFT disappears from server.
-	clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
+	s.clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
 
 	// Wait for update request to be retry by frontend and recreated in registry. This will create a 3rd WFT as speculative.
 	waitUpdateAdmitted(env, env.Tv())
@@ -4109,7 +4221,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	s.NoError(err)
 
 	// Poll the 3rd WFT (not speculative anymore) but must have 2nd update.
-	wt3, err := env.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(env.Context()), &workflowservice.PollWorkflowTaskQueueRequest{
+	wt3, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(),
 		TaskQueue: env.Tv().TaskQueue(),
 	})
@@ -4131,7 +4243,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	  9 WorkflowTaskStarted`, wt3.History)
 
 	// Now try to complete 2nd WT (speculative). It should fail because WorkflowTaskStarted event Id is mismatched.
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(env.Context()), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace().String(),
 		TaskToken: wt2.TaskToken,
 		Commands:  env.UpdateAcceptCompleteCommands(env.Tv()),
@@ -4142,7 +4254,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	s.Contains(err.Error(), "Workflow task not found")
 
 	// Complete 3rd WT. It should succeed.
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(env.Context()), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace().String(),
 		TaskToken: wt3.TaskToken,
 		Commands:  env.UpdateAcceptCompleteCommands(env.Tv()),
@@ -4150,7 +4262,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	})
 	s.NoError(err)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -4210,7 +4322,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	sendUpdateNoError(env, env.Tv())
 
 	// Poll 2nd speculative WT with 1st update.
-	wt2, err := env.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(env.Context()), &workflowservice.PollWorkflowTaskQueueRequest{
+	wt2, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(),
 		TaskQueue: env.Tv().TaskQueue(),
 	})
@@ -4229,13 +4341,13 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	  6 WorkflowTaskStarted`, wt2.History)
 
 	// Clear update registry. Speculative WFT disappears from server.
-	clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
+	s.clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
 
 	// Wait for update request to be retry by frontend and recreated in registry. This will create a 3rd WFT as speculative.
 	waitUpdateAdmitted(env, env.Tv())
 
 	// Poll for the 3rd speculative WT.
-	wt3, err := env.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(env.Context()), &workflowservice.PollWorkflowTaskQueueRequest{
+	wt3, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(),
 		TaskQueue: env.Tv().TaskQueue(),
 	})
@@ -4254,7 +4366,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	  6 WorkflowTaskStarted`, wt3.History)
 
 	// Now try to complete 2nd (speculative) WT, it should fail.
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(env.Context()), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace().String(),
 		TaskToken: wt2.TaskToken,
 		Commands:  env.UpdateAcceptCompleteCommands(env.Tv()),
@@ -4265,7 +4377,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	s.Contains(err.Error(), "Workflow task not found")
 
 	// Try to complete 3rd WT, it should succeed
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(env.Context()), &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: env.Namespace().String(),
 		TaskToken: wt3.TaskToken,
 		Commands:  env.UpdateAcceptCompleteCommands(env.Tv()),
@@ -4273,7 +4385,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_BecauseOfDif
 	})
 	s.NoError(err, "2nd speculative WT should be completed because it has same WT scheduled/started Id and startTime matches the accepted message is valid (same update Id)")
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -4303,7 +4415,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_NewWorkflowT
 	tv1 := env.Tv().WithUpdateIDNumber(1).WithMessageIDNumber(1)
 	tv2 := env.Tv().WithUpdateIDNumber(2).WithMessageIDNumber(2)
 
-	testCtx := testcore.NewContext(env.Context())
+	testCtx := s.Context()
 
 	// Drain first WFT.
 	wt1, err := env.FrontendClient().PollWorkflowTaskQueue(testCtx, &workflowservice.PollWorkflowTaskQueueRequest{
@@ -4341,7 +4453,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_NewWorkflowT
 	  6 WorkflowTaskStarted`, wt2.History)
 
 	// Clear update registry. Speculative WFT disappears from server.
-	clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
+	s.clearUpdateRegistryAndAbortPendingUpdates(env, env.Tv())
 
 	// Make sure UpdateWorkflowExecution call for the update "1" is retried and new (3rd) WFT is created as speculative with updateID=1.
 	waitUpdateAdmitted(env, tv1)
@@ -4397,7 +4509,7 @@ func (s *WorkflowUpdateSuite) TestStaleSpeculativeWorkflowTask_Fail_NewWorkflowT
 	s.NoError(err)
 	s.NotNil(wt4Resp)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -4507,7 +4619,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_WorkerSkippedProcessin
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("Workflow Update is rejected because it wasn't processed by worker. Probably, Workflow Update is not supported by the worker.", updateResult.GetOutcome().GetFailure().GetMessage())
 	s.EqualValues(3, updateResp.ResetHistoryEventId)
 
@@ -4515,13 +4627,13 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_WorkerSkippedProcessin
 	update2Resp, err := poller.HandlePartialWorkflowTask(updateResp.GetWorkflowTask(), false)
 	s.NoError(err)
 	s.NotNil(update2Resp)
-	update2Result := <-update2ResultCh
+	update2Result := s.Rcv(update2ResultCh)
 	s.Equal("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), update2Result.GetOutcome().GetSuccess()))
 
 	s.Equal(3, wtHandlerCalls)
 	s.Equal(3, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
@@ -4566,7 +4678,7 @@ func (s *WorkflowUpdateSuite) TestLastWorkflowTask_HasUpdateMessage() {
 	updateResultCh := sendUpdateNoErrorWaitPolicyAccepted(env, env.Tv())
 	_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult.GetStage())
 	s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", updateResult.GetOutcome().GetFailure().GetMessage())
 
@@ -4577,7 +4689,7 @@ func (s *WorkflowUpdateSuite) TestLastWorkflowTask_HasUpdateMessage() {
 	4 WorkflowTaskCompleted
 	5 WorkflowExecutionUpdateAccepted
 	6 WorkflowExecutionCompleted
-	`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+	`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNotBreakPendingUpdate() {
@@ -4650,7 +4762,7 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 		Err  error
 	}
 
-	queryCtx, cancelQueries := context.WithCancel(env.Context())
+	queryCtx, cancelQueries := context.WithCancel(s.Context())
 	defer cancelQueries()
 
 	queryFn := func(resCh chan<- QueryResult) {
@@ -4679,10 +4791,10 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 	select {
 	case query1Res = <-query1ResultCh:
 		cancelQueries() // Cancel 2nd query to avoid waiting for it after 1st query already failed and cleared WF context.
-		query2Res = <-query2ResultCh
+		query2Res = s.Rcv(query2ResultCh)
 	case query2Res = <-query2ResultCh:
 		cancelQueries() // Cancel 1st query to avoid waiting for it after 2nd query already failed and cleared WF context.
-		query1Res = <-query1ResultCh
+		query1Res = s.Rcv(query1ResultCh)
 	}
 
 	s.Error(query1Res.Err)
@@ -4717,14 +4829,14 @@ func (s *WorkflowUpdateSuite) TestSpeculativeWorkflowTask_QueryBufferFullDoesNot
 	res, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
 	updateResp := res.NewTask
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, updateResp.ResetHistoryEventId)
 
 	s.Equal(2, wtHandlerCalls)
 	s.Equal(2, msgHandlerCalls)
 
-	events := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	events := env.RequireHistory(s, env.Tv().WorkflowExecution())
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
@@ -4804,7 +4916,7 @@ func (s *WorkflowUpdateSuite) TestUpdatesAreSentToWorkerInOrderOfAdmission() {
 			6+2*i, tvi.UpdateID()))
 	}
 
-	history := env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution())
+	history := env.RequireHistory(s, env.Tv().WorkflowExecution())
 	s.EqualHistoryEvents(expectedHistory.String(), history)
 }
 
@@ -4832,7 +4944,7 @@ func (s *WorkflowUpdateSuite) TestWaitAccepted_GotCompleted() {
 	updateResultCh := sendUpdateNoErrorWaitPolicyAccepted(env, env.Tv())
 	_, err := poller.PollAndProcessWorkflowTask(testcore.WithoutRetries)
 	s.NoError(err)
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	// but Update was accepted and completed on the same WFT, and outcome was returned.
 	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, updateResult.GetStage())
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
@@ -4844,7 +4956,7 @@ func (s *WorkflowUpdateSuite) TestWaitAccepted_GotCompleted() {
 	4 WorkflowTaskCompleted
 	5 WorkflowExecutionUpdateAccepted
 	6 WorkflowExecutionUpdateCompleted
-	`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+	`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 func (s *WorkflowUpdateSuite) TestContinueAsNew_UpdateIsNotCarriedOver() {
@@ -4873,7 +4985,7 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_UpdateIsNotCarriedOver() {
 		Identity:  env.Tv().WorkerIdentity(),
 		WorkflowTaskHandler: func(task *workflowservice.PollWorkflowTaskQueueResponse) ([]*commandpb.Command, error) {
 			// Send 2nd Update while WFT is running.
-			update2ResponseCh = sendUpdate(env.Context(), env, tv2)
+			update2ResponseCh = sendUpdate(s.Context(), env, tv2)
 			canCommand := &commandpb.Command{
 				CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
 				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
@@ -4907,18 +5019,18 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_UpdateIsNotCarriedOver() {
 		T:      s.T(),
 	}
 
-	update1ResponseCh := sendUpdate(env.Context(), env, tv1)
+	update1ResponseCh := sendUpdate(s.Context(), env, tv1)
 	_, err := poller1.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
 	_, err = poller2.PollAndProcessWorkflowTask()
 	s.NoError(err)
 
-	update1Response := <-update1ResponseCh
+	update1Response := s.Rcv(update1ResponseCh)
 	s.NoError(update1Response.err)
 	s.Equal("Workflow Update failed because the Workflow completed before the Update completed.", update1Response.response.GetOutcome().GetFailure().GetMessage())
 
-	update2Response := <-update2ResponseCh
+	update2Response := s.Rcv(update2ResponseCh)
 	s.Error(update2Response.err)
 	var resourceExhausted *serviceerror.ResourceExhausted
 	s.ErrorAs(update2Response.err, &resourceExhausted)
@@ -4930,13 +5042,13 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_UpdateIsNotCarriedOver() {
 	  3 WorkflowTaskStarted
 	  4 WorkflowTaskCompleted
 	  5 WorkflowExecutionUpdateAccepted
-	  6 WorkflowExecutionContinuedAsNew`, env.GetHistory(env.Namespace().String(), env.Tv().WithRunID(firstRunID).WorkflowExecution()))
+	  6 WorkflowExecutionContinuedAsNew`, env.RequireHistory(s, env.Tv().WithRunID(firstRunID).WorkflowExecution()))
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted
 	  2 WorkflowTaskScheduled
 	  3 WorkflowTaskStarted
-	  4 WorkflowTaskCompleted`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+	  4 WorkflowTaskCompleted`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 }
 
 func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
@@ -4969,7 +5081,7 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
 			}, nil
 		})
 	s.NoError(err)
-	<-updateResultCh
+	s.Rcv(updateResultCh)
 
 	// send Update #2 - CAN suggested
 	tv2 := env.Tv().WithUpdateIDNumber(2)
@@ -4984,7 +5096,7 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
 			}, nil
 		})
 	s.NoError(err)
-	<-updateResultCh
+	s.Rcv(updateResultCh)
 }
 
 type UpdateWithStartSuite struct {
@@ -5001,7 +5113,7 @@ type multiopsResponseErr struct {
 }
 
 func (s *UpdateWithStartSuite) sendUpdateWithStart(env *testcore.TestEnv, startReq *workflowservice.StartWorkflowExecutionRequest, updateReq *workflowservice.UpdateWorkflowExecutionRequest) chan multiopsResponseErr {
-	ctx := testcore.NewContext(env.Context())
+	ctx := s.Context()
 	capture := env.StartNamespaceMetricCapture()
 
 	retCh := make(chan multiopsResponseErr)
@@ -5074,6 +5186,54 @@ func (s *UpdateWithStartSuite) updateWithStartReq(env testcore.Env, tv *testvars
 	}
 }
 
+func requireWorkflowEventLink(
+	t *testing.T,
+	link *commonpb.Link,
+	namespace string,
+	workflowID string,
+	runID string,
+	eventID int64,
+	eventType enumspb.EventType,
+) {
+	t.Helper()
+	protorequire.ProtoEqual(t, &commonpb.Link{
+		Variant: &commonpb.Link_WorkflowEvent_{
+			WorkflowEvent: &commonpb.Link_WorkflowEvent{
+				Namespace:  namespace,
+				WorkflowId: workflowID,
+				RunId:      runID,
+				Reference: &commonpb.Link_WorkflowEvent_EventRef{
+					EventRef: &commonpb.Link_WorkflowEvent_EventReference{
+						EventId:   eventID,
+						EventType: eventType,
+					},
+				},
+			},
+		},
+	}, link)
+}
+
+func requireWorkflowLink(
+	t *testing.T,
+	link *commonpb.Link,
+	namespace string,
+	workflowID string,
+	runID string,
+	reason string,
+) {
+	t.Helper()
+	protorequire.ProtoEqual(t, &commonpb.Link{
+		Variant: &commonpb.Link_Workflow_{
+			Workflow: &commonpb.Link_Workflow{
+				Namespace:  namespace,
+				WorkflowId: workflowID,
+				RunId:      runID,
+				Reason:     reason,
+			},
+		},
+	}, link)
+}
+
 func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 	for _, p := range []enumspb.WorkflowIdConflictPolicy{
 		enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
@@ -5097,12 +5257,18 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 				updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
 				requireStartedAndRunning(s.T(), startResp)
 				s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateRep.GetOutcome().GetSuccess()))
+				requireWorkflowEventLink(s.T(), startResp.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), common.FirstEventID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
+				acceptedEvent := s.RequireHistoryEvent(
+					env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID(), RunId: startResp.GetRunId()}),
+					enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+				)
+				requireWorkflowEventLink(s.T(), updateRep.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), acceptedEvent.GetEventId(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 
 				// poll update to ensure same outcome is returned
 				pollRes, err := pollUpdate(env, env.Tv(),
@@ -5116,7 +5282,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 				  3 WorkflowTaskStarted
 				  4 WorkflowTaskCompleted
 				  5 WorkflowExecutionUpdateAccepted
-				  6 WorkflowExecutionUpdateCompleted`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+				  6 WorkflowExecutionUpdateCompleted`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 			})
 
 			s.Run("and reject", func(s *UpdateWithStartSuite) {
@@ -5134,12 +5300,14 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 				updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
 				requireStartedAndRunning(s.T(), startResp)
 				s.Equal("rejection-of-"+env.Tv().UpdateID(), updateRep.GetOutcome().GetFailure().GetMessage())
+				requireWorkflowEventLink(s.T(), startResp.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), common.FirstEventID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
+				requireWorkflowLink(s.T(), updateRep.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), "Update rejected")
 
 				// poll update to ensure same outcome is returned
 				_, err = pollUpdate(env, env.Tv(),
@@ -5151,7 +5319,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsNotRunning() {
 				  1 WorkflowExecutionStarted
 				  2 WorkflowTaskScheduled
 				  3 WorkflowTaskStarted
-				  4 WorkflowTaskCompleted`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+				  4 WorkflowTaskCompleted`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 			})
 		})
 	}
@@ -5163,7 +5331,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			env := testcore.NewEnv(s.T())
 
 			// start workflow
-			_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 			s.NoError(err)
 
 			_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
@@ -5184,7 +5352,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5197,6 +5365,11 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			s.Equal(int64(common.FirstEventID), wfEvent.GetEventRef().GetEventId())
 			s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, wfEvent.GetEventRef().GetEventType())
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateRep.GetOutcome().GetSuccess()))
+			acceptedEvent := s.RequireHistoryEvent(
+				env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID(), RunId: startResp.GetRunId()}),
+				enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+			)
+			requireWorkflowEventLink(s.T(), updateRep.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), acceptedEvent.GetEventId(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 
 			// poll update to ensure same outcome is returned
 			pollRes, err := pollUpdate(env, env.Tv(),
@@ -5213,14 +5386,14 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			  6 WorkflowTaskStarted
 			  7 WorkflowTaskCompleted
 			  8 WorkflowExecutionUpdateAccepted
-			  9 WorkflowExecutionUpdateCompleted`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+			  9 WorkflowExecutionUpdateCompleted`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 		})
 
 		s.Run("and reject", func(s *UpdateWithStartSuite) {
 			env := testcore.NewEnv(s.T())
 
 			// start workflow
-			_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 			s.NoError(err)
 
 			_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
@@ -5241,7 +5414,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5254,6 +5427,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			s.Equal(int64(common.FirstEventID), wfEvent.GetEventRef().GetEventId())
 			s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, wfEvent.GetEventRef().GetEventType())
 			s.Equal("rejection-of-"+env.Tv().UpdateID(), updateRep.GetOutcome().GetFailure().GetMessage())
+			requireWorkflowLink(s.T(), updateRep.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), "Update rejected")
 
 			// poll update to ensure same outcome is returned
 			_, err = pollUpdate(env, env.Tv(),
@@ -5266,7 +5440,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			  2 WorkflowTaskScheduled
 			  3 WorkflowTaskStarted
 			  4 WorkflowTaskCompleted
-			`, env.GetHistory(env.Namespace().String(), env.Tv().WorkflowExecution()))
+			`, env.RequireHistory(s, env.Tv().WorkflowExecution()))
 		})
 	})
 
@@ -5275,7 +5449,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			env := testcore.NewEnv(s.T())
 
 			// start workflow
-			firstWF, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+			firstWF, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 			s.NoError(err)
 
 			_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
@@ -5296,7 +5470,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes := <-uwsCh
+			uwsRes := s.Rcv(uwsCh)
 			s.NoError(uwsRes.err)
 			startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 			updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5305,7 +5479,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateRep.GetOutcome().GetSuccess()))
 
 			// ensure workflow was terminated
-			descResp, err := env.FrontendClient().DescribeWorkflowExecution(testcore.NewContext(env.Context()),
+			descResp, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(),
 				&workflowservice.DescribeWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(),
 					Execution: &commonpb.WorkflowExecution{WorkflowId: startReq.WorkflowId, RunId: firstWF.RunId},
@@ -5339,7 +5513,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 				})
 			s.NoError(err)
 
-			uwsRes1 := <-uwsCh1
+			uwsRes1 := s.Rcv(uwsCh1)
 			s.NoError(uwsRes1.err)
 			startResp1 := uwsRes1.response.Responses[0].GetStartWorkflow()
 			updateRep1 := uwsRes1.response.Responses[1].GetUpdateWorkflow()
@@ -5350,7 +5524,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 			// 2nd update-with-start: attaches to update instead of terminating workflow
 			uwsCh2 := s.sendUpdateWithStart(env, startReq, updateReq)
 
-			uwsRes2 := <-uwsCh2
+			uwsRes2 := s.Rcv(uwsCh2)
 			s.NoError(uwsRes2.err)
 			startResp2 := uwsRes2.response.Responses[0].GetStartWorkflow()
 			updateRep2 := uwsRes2.response.Responses[1].GetUpdateWorkflow()
@@ -5362,7 +5536,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 
 	s.Run("workflow id conflict policy fail: abort multi operation", func(s *UpdateWithStartSuite) {
 		env := testcore.NewEnv(s.T())
-		_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 		s.NoError(err)
 
 		// start workflow
@@ -5375,7 +5549,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 		startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
 		updateReq := updateWorkflowRequest(env, env.Tv(), &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
 		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		s.Equal("Update-with-Start could not be executed.", uwsRes.err.Error())
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
@@ -5386,7 +5560,6 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 	})
 
 	s.Run("receive completed update result", func(s *UpdateWithStartSuite) {
-		_ = testcore.NewEnv(s.T()) // unused s
 		for _, p := range []enumspb.WorkflowIdConflictPolicy{
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
@@ -5407,15 +5580,22 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes1 := <-uwsCh1
+				uwsRes1 := s.Rcv(uwsCh1)
 				s.NoError(uwsRes1.err)
 
 				// 2nd update-with-start: using *same* UpdateID - but *different* RequestID
-				uwsRes2 := <-s.sendUpdateWithStart(env, startReq, updReq)
+				uwsRes2 := s.Rcv(s.sendUpdateWithStart(env, startReq, updReq))
 				s.NoError(uwsRes2.err)
 
 				s.Equal(uwsRes1.response.Responses[0].GetStartWorkflow().RunId, uwsRes2.response.Responses[0].GetStartWorkflow().RunId)
 				s.Equal(uwsRes1.response.Responses[1].GetUpdateWorkflow().Outcome.String(), uwsRes2.response.Responses[1].GetUpdateWorkflow().Outcome.String())
+				runID := uwsRes2.response.Responses[0].GetStartWorkflow().GetRunId()
+				acceptedEvent := s.RequireHistoryEvent(
+					env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID(), RunId: runID}),
+					enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+				)
+				s.Nil(uwsRes2.response.Responses[0].GetStartWorkflow().GetLink())
+				requireWorkflowEventLink(s.T(), uwsRes2.response.Responses[1].GetUpdateWorkflow().GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), runID, acceptedEvent.GetEventId(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 
 				// poll update to ensure same outcome is returned
 				pollRes, err := pollUpdate(env, env.Tv(),
@@ -5427,7 +5607,6 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 	})
 
 	s.Run("dedupes start", func(s *UpdateWithStartSuite) {
-		_ = testcore.NewEnv(s.T()) // unused s
 		for _, p := range []enumspb.WorkflowIdConflictPolicy{
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
@@ -5450,7 +5629,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes1 := <-uwsCh1
+				uwsRes1 := s.Rcv(uwsCh1)
 				s.NoError(uwsRes1.err)
 
 				// 2nd update-with-start: using *same* RequestID - but *different* UpdateID
@@ -5464,7 +5643,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsRunning() {
 						}, nil
 					})
 				s.NoError(err)
-				uwsRes2 := <-uwsCh2
+				uwsRes2 := s.Rcv(uwsCh2)
 				s.NoError(uwsRes2.err)
 
 				s.Equal(uwsRes1.response.Responses[0].GetStartWorkflow().RunId, uwsRes2.response.Responses[0].GetStartWorkflow().RunId)
@@ -5478,13 +5657,13 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 		env := testcore.NewEnv(s.T())
 
 		// start and terminate workflow
-		initialWorkflow, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+		initialWorkflow, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 		s.NoError(err)
 
 		_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
 		s.NoError(err)
 
-		_, err = env.FrontendClient().TerminateWorkflowExecution(testcore.NewContext(env.Context()),
+		_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(),
 			&workflowservice.TerminateWorkflowExecutionRequest{
 				Namespace:         env.Namespace().String(),
 				WorkflowExecution: env.Tv().WorkflowExecution(),
@@ -5507,7 +5686,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 		startResp := uwsRes.response.Responses[0].GetStartWorkflow()
 		updateRep := uwsRes.response.Responses[1].GetUpdateWorkflow()
@@ -5515,7 +5694,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 		s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateRep.GetOutcome().GetSuccess()))
 
 		// ensure terminated workflow is not locked by update-with-start
-		err = env.SendSignal(env.Namespace().String(), &commonpb.WorkflowExecution{
+		err = env.SendSignal(env.Namespace(), &commonpb.WorkflowExecution{
 			WorkflowId: env.Tv().WorkflowID(),
 			RunId:      initialWorkflow.RunId,
 		}, env.Tv().Any().String(), env.Tv().Any().Payloads(), env.Tv().Any().String())
@@ -5532,13 +5711,13 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 		env := testcore.NewEnv(s.T())
 
 		// start and terminate workflow
-		_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 		s.NoError(err)
 
 		_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
 		s.NoError(err)
 
-		_, err = env.FrontendClient().TerminateWorkflowExecution(testcore.NewContext(env.Context()),
+		_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(),
 			&workflowservice.TerminateWorkflowExecutionRequest{
 				Namespace:         env.Namespace().String(),
 				WorkflowExecution: env.Tv().WorkflowExecution(),
@@ -5553,7 +5732,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 			&updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
 		uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		s.Equal("Update-with-Start could not be executed.", uwsRes.err.Error())
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
@@ -5565,7 +5744,6 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 	})
 
 	s.Run("receive completed update result", func(s *UpdateWithStartSuite) {
-		_ = testcore.NewEnv(s.T()) // unused s
 		for _, p := range []enumspb.WorkflowIdConflictPolicy{
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
 			enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
@@ -5589,14 +5767,18 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 					})
 				s.NoError(err)
 
-				uwsRes := <-uwsCh
+				uwsRes := s.Rcv(uwsCh)
 				s.NoError(uwsRes.err)
 				startResp1 := uwsRes.response.Responses[0].GetStartWorkflow()
 				_ = uwsRes.response.Responses[1].GetUpdateWorkflow()
 				requireStartedAndRunning(s.T(), startResp1)
+				acceptedEvent := s.RequireHistoryEvent(
+					env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID(), RunId: startResp1.GetRunId()}),
+					enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+				)
 
 				// terminate workflow
-				_, err = env.FrontendClient().TerminateWorkflowExecution(testcore.NewContext(env.Context()),
+				_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(),
 					&workflowservice.TerminateWorkflowExecutionRequest{
 						Namespace:         env.Namespace().String(),
 						WorkflowExecution: env.Tv().WorkflowExecution(),
@@ -5605,7 +5787,7 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 				s.NoError(err)
 
 				// 2nd update-with-start (using the same Update ID but different Request ID)
-				uwsRes = <-s.sendUpdateWithStart(env, startReq, updateReq)
+				uwsRes = s.Rcv(s.sendUpdateWithStart(env, startReq, updateReq))
 
 				s.NoError(uwsRes.err)
 				startResp := uwsRes.response.Responses[0].GetStartWorkflow()
@@ -5614,6 +5796,8 @@ func (s *UpdateWithStartSuite) TestWorkflowIsClosed() {
 				s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, startResp.Status)
 				// TODO: check startResp.Running
 				s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateRep.GetOutcome().GetSuccess()))
+				s.Nil(startResp.GetLink())
+				requireWorkflowEventLink(s.T(), updateRep.GetLink(), env.Namespace().String(), env.Tv().WorkflowID(), startResp.GetRunId(), acceptedEvent.GetEventId(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 			})
 		}
 	})
@@ -5629,7 +5813,7 @@ func (s *UpdateWithStartSuite) TestWorkflowStartConflict() {
 
 		// simulate a race condition
 		env.InjectHook(testhooks.NewHook(testhooks.UpdateWithStartInBetweenLockAndStart, func() {
-			_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), startReq)
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
 			s.NoError(err)
 		}))
 
@@ -5659,7 +5843,7 @@ func (s *UpdateWithStartSuite) TestWorkflowStartConflict() {
 		}
 		s.True(updateHandled, "update not processed in either WFT")
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 	})
 }
@@ -5669,7 +5853,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		env := testcore.NewEnv(s.T())
 
 		// start workflow
-		_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 		s.NoError(err)
 		_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
 		s.NoError(err)
@@ -5708,7 +5892,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.NoError(uwsRes.err)
 	})
 
@@ -5716,7 +5900,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		env := testcore.NewEnv(s.T())
 
 		// start workflow
-		_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 		s.NoError(err)
 		_, err = env.TaskPoller().PollAndHandleWorkflowTask(env.Tv(), taskpoller.DrainWorkflowTask)
 		s.NoError(err)
@@ -5732,7 +5916,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		waitUpdateAdmitted(env, env.Tv())
 
 		env.InjectHook(testhooks.NewHook(testhooks.UpdateWithStartOnClosingWorkflowRetry, func() {
-			_, err := env.FrontendClient().StartWorkflowExecution(testcore.NewContext(env.Context()), s.updateWithStartReq(env, env.Tv()))
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), s.updateWithStartReq(env, env.Tv()))
 			s.NoError(err)
 		}))
 
@@ -5755,7 +5939,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 		}
 
 		// ensure update-with-start returns retryable error
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -5791,7 +5975,7 @@ func (s *UpdateWithStartSuite) TestUpdateIsAbortedByClosingWorkflow() {
 			})
 		s.NoError(err)
 
-		uwsRes := <-uwsCh
+		uwsRes := s.Rcv(uwsCh)
 		s.Error(uwsRes.err)
 		errs := uwsRes.err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -5805,7 +5989,7 @@ func (s *UpdateWithStartSuite) TestReturnUpdateRateLimitError() {
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxTotalUpdates, 1),
 	)
 
-	ctx := testcore.NewContext(env.Context())
+	ctx := s.Context()
 	startReq := s.updateWithStartReq(env, env.Tv())
 	startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
 
@@ -5820,14 +6004,14 @@ func (s *UpdateWithStartSuite) TestReturnUpdateRateLimitError() {
 			}, nil
 		})
 	s.NoError(err)
-	uwsRes := <-uwsCh
+	uwsRes := s.Rcv(uwsCh)
 	s.NoError(uwsRes.err)
 
 	// denies 2nd
 	updateReq = updateWorkflowRequest(env, env.Tv().WithUpdateIDNumber(1), updateReq.WaitPolicy)
 	select {
 	case <-s.sendUpdateWithStart(env, startReq, updateReq):
-		err = (<-s.sendUpdateWithStart(env, startReq, updateReq)).err
+		err = (s.Rcv(s.sendUpdateWithStart(env, startReq, updateReq))).err
 		s.Error(err)
 		errs := err.(*serviceerror.MultiOperationExecution).OperationErrors()
 		s.Len(errs, 2)
@@ -5845,7 +6029,7 @@ func (s *UpdateWithStartSuite) TestReturnUpdateInFlightLimitError() {
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, maxInFlight),
 	)
 
-	ctx := testcore.NewContext(env.Context())
+	ctx := s.Context()
 	startReq := s.updateWithStartReq(env, env.Tv())
 	startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
 
@@ -5862,7 +6046,7 @@ func (s *UpdateWithStartSuite) TestReturnUpdateInFlightLimitError() {
 			}, nil
 		})
 	s.NoError(err)
-	uwsRes := <-uwsCh
+	uwsRes := s.Rcv(uwsCh)
 	s.NoError(uwsRes.err)
 
 	// Try to send 2nd update-with-start while 1st is still in-flight (not completed)
@@ -5890,4 +6074,72 @@ func (s *UpdateWithStartSuite) TestReturnUpdateInFlightLimitError() {
 	case <-ctx.Done():
 		s.Fail("timed out waiting for update")
 	}
+}
+
+// TestRunIDDedup_TerminateExisting asserts Update-with-Start is gated out of run ID derivation
+// (allowDerivedRunID) and does not self-deadlock on terminate-existing.
+func (s *UpdateWithStartSuite) TestRunIDDedup_TerminateExisting() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+	tv := env.Tv()
+
+	firstReq := s.updateWithStartReq(env, tv)
+	firstReq.RequestId = "first-req-" + tv.WorkflowID()
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), firstReq)
+	s.NoError(err)
+	_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+	s.NoError(err)
+
+	startReq := s.updateWithStartReq(env, tv)
+	startReq.RequestId = "uws-req-" + tv.WorkflowID()
+	startReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+	updateReq := updateWorkflowRequest(env, tv,
+		&updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED})
+	uwsCh := s.sendUpdateWithStart(env, startReq, updateReq)
+
+	go func() {
+		_, _ = env.TaskPoller().PollAndHandleWorkflowTask(tv,
+			func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				if len(task.Messages) == 0 {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+				}
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Messages: env.UpdateAcceptCompleteMessages(tv, task.Messages[0]),
+				}, nil
+			})
+	}()
+
+	select {
+	case uwsRes := <-uwsCh:
+		s.NoError(uwsRes.err)
+		startResp := uwsRes.response.Responses[0].GetStartWorkflow()
+		requireStartedAndRunning(s.T(), startResp)
+
+		derived := runIDDedupDerivedRunID(env, tv.WorkflowID(), startReq.RequestId)
+		s.NotEqual(derived, startResp.RunId)
+	case <-time.After(15 * time.Second):
+		s.FailNow("update-with-start did not return within 15s - deadlock on the derived run ID")
+	}
+}
+
+func (s *WorkflowUpdateSuite) clearUpdateRegistryAndAbortPendingUpdates(env *testcore.TestEnv, tv *testvars.TestVars) {
+	s.closeShard(env, tv.WorkflowID())
+}
+
+func (s *WorkflowUpdateSuite) loseUpdateRegistryAndAbandonPendingUpdates(env *testcore.TestEnv, tv *testvars.TestVars) {
+	cleanup := env.OverrideDynamicConfig(dynamicconfig.ShardFinalizerTimeout, 0)
+	defer cleanup()
+	s.closeShard(env, tv.WorkflowID())
+}
+
+func (s *WorkflowUpdateSuite) closeShard(env *testcore.TestEnv, wid string) {
+	s.T().Helper()
+
+	resp, err := env.FrontendClient().DescribeNamespace(s.Context(), &workflowservice.DescribeNamespaceRequest{
+		Namespace: env.Namespace().String(),
+	})
+	s.NoError(err, "Failed to describe namespace")
+
+	env.CloseShard(resp.NamespaceInfo.Id, wid)
 }

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,144 +19,92 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+// The main test owns the process except while its chaos goroutine is running.
 type serverProcess struct {
-	mu      sync.Mutex
+	ctx     context.Context
 	name    string
 	binary  string
-	config  string
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
+	env     []string
 	logFile *os.File
-	logPath string
-	done    chan error
+	cancel  context.CancelFunc
+	exited  <-chan error
 }
 
-func startServerProcess(t *testing.T, name, binary, configDir, logPath string) *serverProcess {
+func startServerProcess(t *testing.T, name, binary, logPath string, env []string) *serverProcess {
 	t.Helper()
-	t.Logf("Starting %s: %s", name, binary)
-	p := &serverProcess{
-		name:    name,
-		binary:  binary,
-		config:  configDir,
-		logPath: logPath,
-	}
-	require.NoError(t, p.start(t.Context(), false))
-	return p
+
+	file, err := os.Create(logPath)
+	require.NoError(t, err)
+	process := &serverProcess{ctx: t.Context(), name: name, binary: binary, env: env, logFile: file}
+	t.Cleanup(func() {
+		if err := process.stop(); err != nil {
+			t.Error(err)
+		}
+		_ = file.Close()
+	})
+	require.NoError(t, process.start(), "start %s server", name)
+	return process
 }
 
-func (p *serverProcess) start(ctx context.Context, appendLog bool) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.cmd != nil {
-		return fmt.Errorf("%s is already running", p.name)
-	}
-
-	flag := os.O_CREATE | os.O_WRONLY
-	if appendLog {
-		flag |= os.O_APPEND
-	} else {
-		flag |= os.O_TRUNC
-	}
-	logFile, err := os.OpenFile(p.logPath, flag, 0644)
-	if err != nil {
-		return err
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(runCtx, p.binary,
-		"--root", "/",
-		"--config", p.config,
-		"--allow-no-auth",
-		"start",
-	)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.Dir = sourceRoot()
+func (p *serverProcess) start() error {
+	ctx, cancel := context.WithCancel(p.ctx)
+	cmd := exec.CommandContext(ctx, p.binary, "--allow-no-auth", "start")
+	cmd.Env = p.env
+	cmd.Stdout = p.logFile
+	cmd.Stderr = p.logFile
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 15 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		cancel()
-		_ = logFile.Close()
 		return err
 	}
-
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	p.cmd = cmd
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
 	p.cancel = cancel
-	p.logFile = logFile
-	p.done = done
+	p.exited = exited
 	return nil
 }
 
-// stop is idempotent: it may be called explicitly and again via t.Cleanup.
-func (p *serverProcess) stop() {
-	_ = p.stopErr()
-}
-
-func (p *serverProcess) stopErr() error {
-	p.mu.Lock()
-	if p.cmd == nil {
-		p.mu.Unlock()
+func (p *serverProcess) stop() error {
+	if p.exited == nil {
 		return nil
 	}
-	cancel := p.cancel
-	done := p.done
-	logFile := p.logFile
-	p.cmd = nil
-	p.cancel = nil
-	p.done = nil
-	p.logFile = nil
-	p.mu.Unlock()
+	defer p.cancel()
+	exited := p.exited
+	p.exited = nil
 
-	cancel()
-	err := <-done
-	_ = logFile.Close()
-	return classifyProcessExit(err)
-}
-
-func (p *serverProcess) restart(ctx context.Context) error {
-	if err := p.stopErr(); err != nil {
-		return err
-	}
-	return p.start(ctx, true)
-}
-
-func (p *serverProcess) requireAlive(t *testing.T) {
-	t.Helper()
-	p.mu.Lock()
-	done := p.done
-	p.mu.Unlock()
-	if done == nil {
-		t.Fatalf("%s is not running (logs: %s)", p.name, p.logPath)
-	}
+	var err error
 	select {
-	case err := <-done:
-		done <- err // put back so stop() doesn't deadlock
-		t.Fatalf("%s exited unexpectedly: %v (logs: %s)", p.name, err, p.logPath)
+	case err = <-exited:
+		if p.ctx.Err() == nil {
+			return fmt.Errorf("%s server exited unexpectedly: %v (logs: %s)", p.name, err, p.logFile.Name())
+		}
 	default:
+		p.cancel()
+		err = <-exited
 	}
+	if err == nil || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() == syscall.SIGTERM {
+			return nil
+		}
+	}
+	return fmt.Errorf("stop %s server: %w (logs: %s)", p.name, err, p.logFile.Name())
 }
 
-func classifyProcessExit(err error) error {
-	if err == nil {
-		return nil
-	}
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
+func (p *serverProcess) restart() error {
+	if err := p.stop(); err != nil {
 		return err
 	}
-	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGTERM {
-		return nil
-	}
-	return err
+	return p.start()
 }
 
 func registerNamespace(t *testing.T, conn *grpc.ClientConn, namespace string) {
@@ -205,70 +152,71 @@ func createNexusEndpoint(t *testing.T, conn *grpc.ClientConn, endpointName, name
 	}, retryTimeout, time.Second, "failed to create nexus endpoint %s", endpointName)
 }
 
-// waitForClusterFormation waits until the server's reachable members include
-// all membership ports from all provided port sets, confirming the servers
-// discovered each other. Reachable members use raw ringpop addresses (membership ports).
-func waitForClusterFormation(t *testing.T, conn *grpc.ClientConn, timeout time.Duration, portSets ...portSet) {
+// waitForClusterFormation waits until the server sees every membership port in the cluster.
+func waitForClusterFormation(t *testing.T, conn *grpc.ClientConn, timeout time.Duration, servers ...portSet) {
 	t.Helper()
-	require.NoError(t, waitForClusterFormationErr(t.Context(), conn, timeout, portSets...))
+	require.NoError(t, waitForClusterFormationErr(t.Context(), conn, timeout, servers...))
 }
 
-func waitForClusterFormationErr(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration, portSets ...portSet) error {
-	client := adminservice.NewAdminServiceClient(conn)
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+func waitForClusterFormationErr(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration, servers ...portSet) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
+	client := adminservice.NewAdminServiceClient(conn)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	for {
-		ok, err := clusterFormed(ctx, client, portSets...)
-		if err != nil {
-			return err
-		}
-		if ok {
+		if clusterFormed(ctx, client, servers) {
 			return nil
 		}
-
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("cluster did not form within %v", timeout)
+			return fmt.Errorf("wait for cluster formation: %w", ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
 
-func clusterFormed(ctx context.Context, client adminservice.AdminServiceClient, portSets ...portSet) (bool, error) {
+func clusterFormed(ctx context.Context, client adminservice.AdminServiceClient, servers []portSet) bool {
 	resp, err := client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
 	if err != nil {
-		return false, nil
+		return false
 	}
-	membership := resp.GetMembershipInfo()
-	if membership == nil {
-		return false, nil
-	}
-
-	seen := map[int]bool{}
-	for _, member := range membership.GetReachableMembers() {
+	seen := make(map[int]bool)
+	for _, member := range resp.GetMembershipInfo().GetReachableMembers() {
 		_, portStr, err := net.SplitHostPort(member)
 		if err != nil {
 			continue
 		}
 		port, err := strconv.Atoi(portStr)
-		if err != nil {
-			continue
+		if err == nil {
+			seen[port] = true
 		}
-		seen[port] = true
 	}
-
-	for _, ps := range portSets {
-		for _, port := range ps.membershipPorts() {
+	for _, server := range servers {
+		for _, port := range []int{
+			server.frontendMembership, server.historyMembership,
+			server.matchingMembership, server.workerMembership,
+		} {
 			if !seen[port] {
-				return false, nil
+				return false
 			}
 		}
 	}
-	return true, nil
+	return true
+}
+
+func requireServerAlive(t *testing.T, name, address string) {
+	t.Helper()
+
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	_, err = adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+	require.NoError(t, err, "%s server is not reachable", name)
 }

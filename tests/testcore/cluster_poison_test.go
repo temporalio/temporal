@@ -2,14 +2,15 @@ package testcore
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testlogger"
+	softasserttestx "go.temporal.io/testx/softassert"
 )
 
 // mockSubtestT stands in for an in-flight subtest passed to RegisterTest.
@@ -54,8 +55,8 @@ func (f *mockSubtestT) finish() {
 	cleanups := f.cleanups
 	f.cleanups = nil
 	f.mu.Unlock()
-	for i := len(cleanups) - 1; i >= 0; i-- {
-		cleanups[i]()
+	for _, cleanup := range slices.Backward(cleanups) {
+		cleanup()
 	}
 }
 
@@ -135,10 +136,10 @@ func TestSharedClusterPoison(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &FunctionalTestBase{}
+			s := &functionalTestBase{}
 			s.t = &sharedClusterT{name: t.Name()}
 			tl := testlogger.NewTestLogger(s.t, testlogger.FailOnExpectedErrorOnly)
-			tl.Expect(testlogger.Error, ".*", tag.FailedAssertion)
+			tl.Expect(testlogger.Error, ".*", softasserttestx.FailedAssertion)
 			s.Logger = tl
 
 			for i, p := range tc.phases {

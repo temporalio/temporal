@@ -9,23 +9,36 @@ import (
 
 	"github.com/dgryski/go-farm"
 	schedulepb "go.temporal.io/api/schedule/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cache"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/util"
+	"google.golang.org/protobuf/proto"
 )
+
+const DefaultWarnIterations = 24 * 60 * 60
 
 type (
 	CompiledSpec struct {
-		spec     *schedulepb.ScheduleSpec
-		tz       *time.Location
-		calendar []*compiledCalendar
-		excludes []*compiledCalendar
+		spec           *schedulepb.ScheduleSpec
+		tz             *time.Location
+		calendar       []*compiledCalendar
+		excludes       []*compiledCalendar
+		warnIterations dynamicconfig.IntPropertyFn
+		maxIterations  dynamicconfig.IntPropertyFn
+		// duplicatesRemoved counts the spec entries canonicalization dropped as duplicates.
+		duplicatesRemoved int
 	}
 
 	GetNextTimeResult struct {
 		Nominal time.Time // scheduled time before adding jitter
 		Next    time.Time // scheduled time after adding jitter
+		// ComputeLimitWarning is set when the search crossed the (non-fatal) warn threshold
+		// before returning. It carries no scheduling meaning; callers surface it as a metric +
+		// log so an over-excluded spec is observable without stopping the schedule.
+		ComputeLimitWarning bool
 	}
 
 	SpecBuilder struct {
@@ -34,7 +47,9 @@ type (
 		// equivalent value for the same location name. This isn't strictly true, for example if
 		// the time zone database is changed while the process is running. To handle that, we
 		// expire entries after a day. Note that we cache negative results also.
-		locationCache cache.Cache
+		locationCache  cache.Cache
+		warnIterations dynamicconfig.IntPropertyFn
+		maxIterations  dynamicconfig.IntPropertyFn
 	}
 
 	locationAndError struct {
@@ -43,8 +58,17 @@ type (
 	}
 )
 
-func NewSpecBuilder() *SpecBuilder {
+// ErrComputeLimitExceeded is returned by GetNextTime when the search for the next matching time
+// hits the hard compute iteration bound before finding a non-excluded time.
+var ErrComputeLimitExceeded = errors.New("schedule spec next-time search exceeded the compute iteration limit")
+var ErrScheduleSpecLimitHit = serviceerror.NewInvalidArgument("the schedule calendar specification has too many exclusions. Please modify the specification.")
+
+// NewSpecBuilder takes the compute-limit getters directly (rather than a *dynamicconfig.Collection)
+// so the dynamic-config plumbing stays in the wiring layer, per the common codebase pattern.
+func NewSpecBuilder(warnIterations, maxIterations dynamicconfig.IntPropertyFn) *SpecBuilder {
 	return &SpecBuilder{
+		warnIterations: warnIterations,
+		maxIterations:  maxIterations,
 		locationCache: cache.New(1000,
 			&cache.Options{
 				TTL: 24 * time.Hour,
@@ -54,7 +78,7 @@ func NewSpecBuilder() *SpecBuilder {
 }
 
 func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledSpec, error) {
-	spec, err := canonicalizeSpec(spec)
+	spec, duplicatesRemoved, err := canonicalizeSpec(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -78,10 +102,13 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 	}
 
 	cspec := &CompiledSpec{
-		spec:     spec,
-		tz:       tz,
-		calendar: ccs,
-		excludes: excludes,
+		spec:              spec,
+		tz:                tz,
+		calendar:          ccs,
+		excludes:          excludes,
+		warnIterations:    b.warnIterations,
+		maxIterations:     b.maxIterations,
+		duplicatesRemoved: duplicatesRemoved,
 	}
 
 	return cspec, nil
@@ -89,6 +116,15 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 
 // CleanSpec sets default values in ranges.
 func CleanSpec(spec *schedulepb.ScheduleSpec) {
+	for _, structured := range spec.GetStructuredCalendar() {
+		cleanCalendar(structured)
+	}
+	for _, structured := range spec.GetExcludeStructuredCalendar() {
+		cleanCalendar(structured)
+	}
+}
+
+func cleanCalendar(structured *schedulepb.StructuredCalendarSpec) {
 	cleanRanges := func(ranges []*schedulepb.Range) {
 		for _, r := range ranges {
 			if r.End < r.Start {
@@ -99,25 +135,17 @@ func CleanSpec(spec *schedulepb.ScheduleSpec) {
 			}
 		}
 	}
-	cleanCal := func(structured *schedulepb.StructuredCalendarSpec) {
-		cleanRanges(structured.Second)
-		cleanRanges(structured.Minute)
-		cleanRanges(structured.Hour)
-		cleanRanges(structured.DayOfMonth)
-		cleanRanges(structured.Month)
-		cleanRanges(structured.Year)
-		cleanRanges(structured.DayOfWeek)
-	}
-	for _, structured := range spec.StructuredCalendar {
-		cleanCal(structured)
-	}
-	for _, structured := range spec.ExcludeStructuredCalendar {
-		cleanCal(structured)
-	}
+	cleanRanges(structured.Second)
+	cleanRanges(structured.Minute)
+	cleanRanges(structured.Hour)
+	cleanRanges(structured.DayOfMonth)
+	cleanRanges(structured.Month)
+	cleanRanges(structured.Year)
+	cleanRanges(structured.DayOfWeek)
 }
 
 //revive:disable-next-line:cognitive-complexity
-func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, error) {
+func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (canonical *schedulepb.ScheduleSpec, duplicatesRemoved int, err error) {
 	// make copy so we can change some fields
 	spec = common.CloneProto(spec)
 
@@ -125,7 +153,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cal := range spec.Calendar {
 		structured, err := parseCalendarToStructured(cal)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		spec.StructuredCalendar = append(spec.StructuredCalendar, structured)
 	}
@@ -135,7 +163,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cal := range spec.ExcludeCalendar {
 		structured, err := parseCalendarToStructured(cal)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		spec.ExcludeStructuredCalendar = append(spec.ExcludeStructuredCalendar, structured)
 	}
@@ -147,11 +175,11 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cs := range spec.CronString {
 		structured, interval, tz, err := parseCronString(cs)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if cronTZ != unset && tz != cronTZ {
 			// all cron strings must agree on timezone (whether present or not)
-			return nil, errConflictingTimezoneNames
+			return nil, 0, errConflictingTimezoneNames
 		}
 		cronTZ = tz
 		if structured != nil {
@@ -167,7 +195,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	// if cron string timezone is empty string, don't copy, let the one in spec be used.
 	if cronTZ != unset && cronTZ != "" {
 		if spec.TimezoneName != "" && spec.TimezoneName != cronTZ || spec.TimezoneData != nil {
-			return nil, errConflictingTimezoneNames
+			return nil, 0, errConflictingTimezoneNames
 		} else if spec.TimezoneName == "" {
 			spec.TimezoneName = cronTZ
 		}
@@ -175,22 +203,70 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 
 	// validate structured calendar
 	for _, structured := range spec.StructuredCalendar {
-		if err := validateStructuredCalendar(structured); err != nil {
-			return nil, err
+		if err := ValidateStructuredCalendar(structured); err != nil {
+			return nil, 0, err
 		}
 	}
 
 	// validate intervals
 	for _, interval := range spec.Interval {
 		if err := validateInterval(interval); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
-	return spec, nil
+	var removedCalendars, removedExcludes, removedIntervals int
+	if spec.StructuredCalendar, removedCalendars, err = dedupeCalendars(spec.GetStructuredCalendar()); err != nil {
+		return nil, 0, err
+	}
+	if spec.ExcludeStructuredCalendar, removedExcludes, err = dedupeCalendars(spec.GetExcludeStructuredCalendar()); err != nil {
+		return nil, 0, err
+	}
+	if spec.Interval, removedIntervals, err = dedupeIntervals(spec.GetInterval()); err != nil {
+		return nil, 0, err
+	}
+
+	return spec, removedCalendars + removedExcludes + removedIntervals, nil
 }
 
-func validateStructuredCalendar(scs *schedulepb.StructuredCalendarSpec) error {
+// dedupeCalendars treats entries as duplicates when they match after range defaults are filled in.
+func dedupeCalendars(cals []*schedulepb.StructuredCalendarSpec) ([]*schedulepb.StructuredCalendarSpec, int, error) {
+	normalize := func(cal *schedulepb.StructuredCalendarSpec) proto.Message {
+		cal = common.CloneProto(cal)
+		cleanCalendar(cal)
+		return cal
+	}
+	return dedupe(cals, normalize)
+}
+
+func dedupeIntervals(intervals []*schedulepb.IntervalSpec) ([]*schedulepb.IntervalSpec, int, error) {
+	identity := func(iv *schedulepb.IntervalSpec) proto.Message { return iv }
+	return dedupe(intervals, identity)
+}
+
+// dedupe keeps the first of the items whose normalized forms are equal, in order.
+func dedupe[T proto.Message](items []T, normalize func(T) proto.Message) ([]T, int, error) {
+	if len(items) < 2 {
+		return items, 0, nil
+	}
+	kept := make([]T, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		key, err := proto.MarshalOptions{Deterministic: true}.Marshal(normalize(item))
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, ok := seen[string(key)]; ok {
+			continue
+		}
+		seen[string(key)] = struct{}{}
+		kept = append(kept, item)
+	}
+	return kept, len(items) - len(kept), nil
+}
+
+// ValidateStructuredCalendar checks that every range is within its field's bounds.
+func ValidateStructuredCalendar(scs *schedulepb.StructuredCalendarSpec) error {
 	var errs []string
 
 	checkRanges := func(ranges []*schedulepb.Range, field string, minVal, maxVal int32) {
@@ -266,10 +342,15 @@ func (cs *CompiledSpec) CanonicalForm() *schedulepb.ScheduleSpec {
 	return cs.spec
 }
 
+// DuplicatesRemoved returns how many duplicate entries canonicalization removed from the spec.
+func (cs *CompiledSpec) DuplicatesRemoved() int {
+	return cs.duplicatesRemoved
+}
+
 // Returns the earliest time that matches the schedule spec that is after the given time.
 // Returns: Nominal is the time that matches, pre-jitter. Next is the nominal time with
 // jitter applied. If there is no matching time, Nominal and Next will be the zero time.
-func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) GetNextTimeResult {
+func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) (GetNextTimeResult, error) {
 	// If we're starting before the schedule's allowed time range, jump up to right before
 	// it (so that we can still return the first second of the range if it happens to match).
 	// note: AsTime returns unix epoch on nil StartTime
@@ -278,13 +359,32 @@ func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) GetNextT
 	pastEndTime := func(t time.Time) bool {
 		return cs.spec.EndTime != nil && t.After(cs.spec.EndTime.AsTime()) || t.Year() > maxCalendarYear
 	}
+	warnIterations := cs.warnIterations()
+	if warnIterations <= 0 {
+		warnIterations = DefaultWarnIterations
+	}
+	maxIterations := cs.maxIterations()
+	if maxIterations <= 0 {
+		maxIterations = math.MaxInt // disabled: effectively unlimited
+	}
+
+	var warned bool
 	var nominal time.Time
-	for nominal.IsZero() || cs.excluded(nominal) {
+	for iterations := 0; nominal.IsZero() || cs.excluded(nominal); iterations++ {
+		// Hard bound: stop an over-excluded / adversarial spec from spinning toward
+		// maxCalendarYear. Disabled by default (maxIterations == math.MaxInt); an operator can
+		// lower it to re-enable enforcement. Well-formed specs resolve in a handful of iterations.
+		if iterations >= maxIterations {
+			return GetNextTimeResult{ComputeLimitWarning: true}, ErrComputeLimitExceeded
+		}
+		if iterations >= warnIterations {
+			warned = true
+		}
 		nominal = cs.rawNextTime(after)
 		after = nominal
 
 		if nominal.IsZero() || pastEndTime(nominal) {
-			return GetNextTimeResult{}
+			return GetNextTimeResult{ComputeLimitWarning: warned}, nil
 		}
 	}
 
@@ -295,7 +395,7 @@ func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) GetNextT
 	}
 	next := cs.addJitter(jitterSeed, nominal, maxJitter)
 
-	return GetNextTimeResult{Nominal: nominal, Next: next}
+	return GetNextTimeResult{Nominal: nominal, Next: next, ComputeLimitWarning: warned}, nil
 }
 
 // Returns the next matching time (without jitter), or the zero value if no time matches.

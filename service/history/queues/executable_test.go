@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -19,6 +20,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -26,6 +28,8 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/queues/queuestest"
@@ -56,7 +60,10 @@ type (
 		priorityAssigner           queues.PriorityAssigner
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRules              []dynamicconfig.TaskDLQErrorRule
+		task                       tasks.Task
+		logger                     log.Logger
+		throttleState              *queues.ThrottleState
 	}
 	option func(*params)
 )
@@ -124,6 +131,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 		expectError                  bool
 		expectedAttemptNoUserLatency time.Duration
 		expectBackoff                bool
+		expectResubmit               bool
 	}{
 		{
 			name:                         "NoError",
@@ -138,6 +146,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 			expectError:                  true,
 			expectedAttemptNoUserLatency: attemptNoUserLatency,
 			expectBackoff:                true,
+			expectResubmit:               true,
 		},
 		{
 			name:                         "NotFoundError",
@@ -159,6 +168,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 			expectError:                  true,
 			expectedAttemptNoUserLatency: 0,
 			expectBackoff:                false,
+			expectResubmit:               true,
 		},
 		{
 			name:                         "APSLimitError",
@@ -166,6 +176,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 			expectError:                  true,
 			expectedAttemptNoUserLatency: 0,
 			expectBackoff:                false,
+			expectResubmit:               true,
 		},
 		{
 			name: "OPSLimitError",
@@ -177,6 +188,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 			expectError:                  true,
 			expectedAttemptNoUserLatency: 0,
 			expectBackoff:                false,
+			expectResubmit:               true,
 		},
 		{
 			name:                         "PersistenceNamespaceLimitExceeded",
@@ -184,6 +196,7 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 			expectError:                  true,
 			expectedAttemptNoUserLatency: 0,
 			expectBackoff:                false,
+			expectResubmit:               true,
 		},
 	}
 
@@ -221,8 +234,10 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 
 			if tc.expectError {
 				s.Error(err)
-				s.mockScheduler.EXPECT().TrySubmit(executable).Return(false)
-				s.mockRescheduler.EXPECT().Add(executable, gomock.Any())
+				if tc.expectResubmit {
+					s.mockScheduler.EXPECT().TrySubmit(executable).Return(false)
+				}
+				s.mockRescheduler.EXPECT().Add(executable, gomock.Any(), gomock.Any())
 				executable.Nack(err)
 				return
 			}
@@ -311,6 +326,63 @@ func (s *executableSuite) TestExecute_InMemoryNoUserLatency_MultipleAttempts() {
 			s.Equal(expectedInMemoryNoUserLatency, actualInMemoryNoUserLatency)
 		}
 	}
+}
+
+func (s *executableSuite) TestExecute_InMemoryNoUserLatency_ResetOnStandbyToActiveFlip() {
+	// A task accrues in-memory latency while executing as standby, then the namespace fails
+	// over and the same task completes as active. The standby-accrued latency must be reset on
+	// the standby->active flip so the TaskLatency recorded at Ack reflects only the active
+	// attempt, not the (large) standby wait carried over from before the failover.
+	const standbyScheduleLatency = 500 * time.Millisecond
+	const standbyAttemptLatency = 4 * time.Second
+	const activeScheduleLatency = 10 * time.Millisecond
+	const activeAttemptLatency = 20 * time.Millisecond
+
+	executable := s.newTestExecutable()
+
+	now := time.Now()
+	s.timeSource.Update(now)
+	executable.SetScheduledTime(now)
+
+	// Standby attempt: not ready (retryable error), accrues ~4.5s.
+	now = now.Add(standbyScheduleLatency)
+	s.timeSource.Update(now)
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Do(func(_ context.Context, _ any) {
+		now = now.Add(standbyAttemptLatency)
+		s.timeSource.Update(now)
+	}).Return(queues.ExecuteResponse{
+		ExecutedAsActive: false,
+		ExecutionErr:     serviceerror.NewUnavailable("standby task not ready"),
+	})
+	err := executable.Execute()
+	s.Error(err)
+	err = executable.HandleErr(err)
+	s.Error(err)
+	s.mockScheduler.EXPECT().TrySubmit(executable).Return(true)
+	executable.Nack(err) // resets scheduledTime to now; inMemoryNoUserLatency now holds the standby wait
+
+	// Failover: the same task now executes as active and succeeds.
+	now = now.Add(activeScheduleLatency)
+	s.timeSource.Update(now)
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Do(func(_ context.Context, _ any) {
+		now = now.Add(activeAttemptLatency)
+		s.timeSource.Update(now)
+	}).Return(queues.ExecuteResponse{
+		ExecutedAsActive: true,
+		ExecutionErr:     nil,
+	})
+	s.NoError(executable.Execute())
+
+	capture := s.metricsHandler.StartCapture()
+	executable.Ack()
+	snapshot := capture.Snapshot()
+
+	recordings := snapshot[metrics.TaskLatency.Name()]
+	s.Len(recordings, 1)
+	got, ok := recordings[0].Value.(time.Duration)
+	s.True(ok)
+	// Only the active attempt should be counted; the ~4.5s standby accrual must have been reset.
+	s.Equal(activeScheduleLatency+activeAttemptLatency, got)
 }
 
 func (s *executableSuite) TestExecute_CapturePanic() {
@@ -484,6 +556,223 @@ func (s *executableSuite) TestExecuteHandleErr_ResetAttempt() {
 			s.metricsHandler.StopCapture(capture)
 		})
 	}
+}
+
+// Expected-retryable errors skip the DLQ threshold entirely, but should still behave like any
+// other attempt otherwise.
+func (s *executableSuite) TestHandleErr_ExpectedRetryableError_AttemptAndMetricsUnaffected() {
+	testCases := []struct {
+		name    string
+		taskErr error
+	}{
+		{
+			name: "SystemScopedResourceExhausted",
+			taskErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED,
+				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+				Message: "test",
+			},
+		},
+		{
+			name:    "BusyWorkflow",
+			taskErr: consts.ErrResourceExhaustedBusyWorkflow,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			// attempt starts at 1, so 30 HandleErr calls land it at exactly 31 - one past
+			// taskCriticalLogMetricAttempts (30).
+			const numAttempts = 30
+			const finalAttempt = numAttempts + 1
+
+			queueWriter := &queuestest.FakeQueueWriter{}
+			executable := s.newTestExecutable(func(p *params) {
+				p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+				p.dlqEnabled = func() bool { return true }
+				p.maxUnexpectedErrorAttempts = func() int { return 1 }
+			})
+			s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+				ExecutionMetricTags: nil,
+				ExecutedAsActive:    true,
+				ExecutionErr:        tc.taskErr,
+			}).Times(numAttempts)
+
+			capture := s.metricsHandler.StartCapture()
+			for range numAttempts {
+				err := executable.Execute()
+				s.Error(err)
+				handledErr := executable.HandleErr(err)
+				s.Error(handledErr)
+				s.NotErrorIs(handledErr, queues.ErrTerminalTaskFailure)
+			}
+
+			// unexpectedErrorAttempts never climbed: no DLQ write despite maxUnexpectedErrorAttempts == 1.
+			s.Empty(queueWriter.EnqueueTaskRequests)
+
+			// attempt still climbs, and TaskAttempt still records once it crosses the floor.
+			inFlight := capture.Snapshot()[metrics.TaskAttempt.Name()]
+			s.Len(inFlight, 1)
+			s.EqualValues(finalAttempt, inFlight[0].Value)
+
+			executable.Ack()
+			snapshot := capture.Snapshot()
+			s.metricsHandler.StopCapture(capture)
+			terminal := snapshot[metrics.TaskAttempt.Name()]
+			s.Len(terminal, 2)
+			s.EqualValues(finalAttempt, terminal[1].Value)
+		})
+	}
+}
+
+func (s *executableSuite) TestHandleErr_IsAlertableError() {
+	testCases := []struct {
+		name                  string
+		taskErr               error
+		expectedAlertable     bool
+		expectedCauseTagValue string
+	}{
+		{
+			name:              "ResourceExhausted_NamespaceScoped_NotBusyWorkflow",
+			taskErr:           consts.ErrResourceExhaustedAPSLimit,
+			expectedAlertable: false,
+		},
+		{
+			name:                  "ResourceExhausted_BusyWorkflow",
+			taskErr:               consts.ErrResourceExhaustedBusyWorkflow,
+			expectedAlertable:     true,
+			expectedCauseTagValue: enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW.String(),
+		},
+		{
+			name: "ResourceExhausted_SystemScoped",
+			taskErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED,
+				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+				Message: "test",
+			},
+			expectedAlertable:     true,
+			expectedCauseTagValue: enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED.String(),
+		},
+		{
+			name: "ResourceExhausted_ScopeUnspecified",
+			taskErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CIRCUIT_BREAKER_OPEN,
+				Message: "test",
+			},
+			expectedAlertable:     true,
+			expectedCauseTagValue: enumspb.RESOURCE_EXHAUSTED_CAUSE_CIRCUIT_BREAKER_OPEN.String(),
+		},
+		{
+			name:                  "UnclassifiedCatchall",
+			taskErr:               errors.New("some random error"),
+			expectedAlertable:     true,
+			expectedCauseTagValue: util.ErrorType(errors.New("some random error")),
+		},
+		{
+			name:              "NamespaceNotActive",
+			taskErr:           serviceerror.NewNamespaceNotActive("", "", ""),
+			expectedAlertable: false,
+		},
+		{
+			name:              "ErrDependencyTaskNotCompleted",
+			taskErr:           consts.ErrDependencyTaskNotCompleted,
+			expectedAlertable: false,
+		},
+		{
+			name:              "ErrTaskRetry",
+			taskErr:           consts.ErrTaskRetry,
+			expectedAlertable: false,
+		},
+		{
+			name:              "ErrNamespaceHandover",
+			taskErr:           consts.ErrNamespaceHandover,
+			expectedAlertable: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			executable := s.newTestExecutable()
+			s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+				ExecutionMetricTags: nil,
+				ExecutedAsActive:    true,
+				ExecutionErr:        tc.taskErr,
+			})
+
+			err := executable.Execute()
+			s.Error(err)
+			s.Error(executable.HandleErr(err))
+
+			capture := s.metricsHandler.StartCapture()
+			executable.Ack()
+			snapshot := capture.Snapshot()
+			s.metricsHandler.StopCapture(capture)
+			recording := snapshot[metrics.TaskAlertableAttempt.Name()][0]
+			isAlertable := recording.Value == int64(1)
+			s.Equal(tc.expectedAlertable, isAlertable, "isAlertableError(%v)", tc.taskErr)
+			if tc.expectedAlertable {
+				s.Equal(tc.expectedCauseTagValue, recording.Tags[metrics.LastAttemptCauseTagName], "cause tag for %v", tc.taskErr)
+			}
+		})
+	}
+}
+
+func (s *executableSuite) TestAck_AlertableAttemptStageTag_Terminal() {
+	executable := s.newTestExecutable()
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionMetricTags: nil,
+		ExecutedAsActive:    true,
+		ExecutionErr:        consts.ErrResourceExhaustedBusyWorkflow,
+	})
+
+	err := executable.Execute()
+	s.Error(err)
+	s.Error(executable.HandleErr(err))
+
+	capture := s.metricsHandler.StartCapture()
+	executable.Ack()
+	snapshot := capture.Snapshot()
+	s.metricsHandler.StopCapture(capture)
+
+	recording := snapshot[metrics.TaskAlertableAttempt.Name()][0]
+	s.Equal(metrics.AttemptStageTerminal, recording.Tags[metrics.AttemptStageTagName])
+}
+
+// Guards against a zero-value (empty) cause tag when no alertable error ever occurred.
+func (s *executableSuite) TestAck_AlertableAttemptCauseTag_NoAlertableError() {
+	executable := s.newTestExecutable()
+
+	capture := s.metricsHandler.StartCapture()
+	executable.Ack()
+	snapshot := capture.Snapshot()
+	s.metricsHandler.StopCapture(capture)
+
+	recording := snapshot[metrics.TaskAlertableAttempt.Name()][0]
+	s.Contains(recording.Tags, metrics.LastAttemptCauseTagName)
+	s.NotEmpty(recording.Tags[metrics.LastAttemptCauseTagName])
+}
+
+func (s *executableSuite) TestHandleErr_AlertableAttemptStageTag_InFlight() {
+	executable := s.newTestExecutable()
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionMetricTags: nil,
+		ExecutedAsActive:    true,
+		ExecutionErr:        consts.ErrResourceExhaustedBusyWorkflow,
+	}).Times(30) // attempt starts at 1; 30 HandleErr calls land it at 31, crossing the floor (30) once.
+
+	capture := s.metricsHandler.StartCapture()
+	for range 30 {
+		err := executable.Execute()
+		s.Error(err)
+		s.Error(executable.HandleErr(err))
+	}
+	snapshot := capture.Snapshot()
+	s.metricsHandler.StopCapture(capture)
+
+	recordings := snapshot[metrics.TaskAlertableAttempt.Name()]
+	s.Len(recordings, 1)
+	s.Equal(metrics.AttemptStageInFlight, recordings[0].Tags[metrics.AttemptStageTagName])
+	s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW.String(), recordings[0].Tags[metrics.LastAttemptCauseTagName])
 }
 
 func (s *executableSuite) TestExecuteHandleErr_Corrupted() {
@@ -860,6 +1149,30 @@ func (s *executableSuite) TestHandleErr_RandomErr() {
 	s.Error(executable.HandleErr(errors.New("random error")))
 }
 
+// The failure log reports the attempt that failed, not the one that will run next.
+func (s *executableSuite) TestHandleErr_UnexpectedError_LogsFailedAttempt() {
+	const numAttempts = 3
+
+	var loggedAttempts []int32
+	logger := log.NewMockLogger(s.controller)
+	logger.EXPECT().Warn("Fail to process task", gomock.Any()).Do(func(_ string, tags ...tag.Tag) {
+		for _, t := range tags {
+			if t.Key() == "attempt" {
+				loggedAttempts = append(loggedAttempts, t.Value().(int32))
+			}
+		}
+	}).Times(numAttempts)
+
+	executable := s.newTestExecutable(func(p *params) {
+		p.logger = logger
+	})
+	for range numAttempts {
+		s.Error(executable.HandleErr(errors.New("random error")))
+	}
+
+	s.Equal([]int32{1, 2, 3}, loggedAttempts)
+}
+
 func (s *executableSuite) TestTaskAck_ValidTask_NoRetry() {
 	executable := s.newTestExecutable()
 
@@ -937,7 +1250,7 @@ func (s *executableSuite) TestTaskNack_Resubmit_Fail() {
 	executable := s.newTestExecutable()
 
 	s.mockScheduler.EXPECT().TrySubmit(executable).Return(false)
-	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now())).Do(func(_ queues.Executable, _ time.Time) {
+	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ queues.ThrottleKey) {
 		s.Equal(ctasks.TaskStatePending, executable.State())
 
 		go func() {
@@ -974,7 +1287,7 @@ func (s *executableSuite) TestTaskNack_Reschedule() {
 		s.Run(tc.name, func() {
 			executable := s.newTestExecutable()
 
-			s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now())).Do(func(_ queues.Executable, _ time.Time) {
+			s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ queues.ThrottleKey) {
 				s.Equal(ctasks.TaskStatePending, executable.State())
 
 				go func() {
@@ -1025,15 +1338,41 @@ func (s *executableSuite) TestTaskCancellation() {
 	s.False(executable.IsRetryableError(errors.New("some random error")))
 }
 
-func (s *executableSuite) TestExecute_SendToDLQErrPatternDoesNotMatch() {
+func (s *executableSuite) TestExecute_DLQRuleDoesNotMatch() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "testpattern"
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "testpattern"}}
+	})
+	executionError := errors.New("some random error")
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionMetricTags: nil,
+		ExecutedAsActive:    false,
+		ExecutionErr:        executionError,
+	}).Times(2)
+
+	// Attempt 1
+	err := executable.Execute()
+	err2 := executable.HandleErr(err)
+	s.Error(err2)
+	s.NotErrorIs(err2, queues.ErrTerminalTaskFailure)
+	s.Contains(err2.Error(), executionError.Error())
+
+	// Attempt 2
+	s.Error(executable.Execute())
+	s.Error(executable.HandleErr(err))
+	s.Empty(queueWriter.EnqueueTaskRequests)
+}
+
+func (s *executableSuite) TestExecute_NoDLQRules() {
+	queueWriter := &queuestest.FakeQueueWriter{}
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+		p.dlqEnabled = func() bool {
+			return true
 		}
 	})
 	executionError := errors.New("some random error")
@@ -1056,47 +1395,14 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternDoesNotMatch() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
-func (s *executableSuite) TestExecute_SendToDLQErrPatternEmptyString() {
-	queueWriter := &queuestest.FakeQueueWriter{}
-	executable := s.newTestExecutable(func(p *params) {
-		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
-		p.dlqEnabled = func() bool {
-			return true
-		}
-		p.dlqErrorPattern = func() string {
-			return ""
-		}
-	})
-	executionError := errors.New("some random error")
-	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
-		ExecutionMetricTags: nil,
-		ExecutedAsActive:    false,
-		ExecutionErr:        executionError,
-	}).Times(2)
-
-	// Attempt 1
-	err := executable.Execute()
-	err2 := executable.HandleErr(err)
-	s.Error(err2)
-	s.NotErrorIs(err2, queues.ErrTerminalTaskFailure)
-	s.Contains(err2.Error(), executionError.Error())
-
-	// Attempt 2
-	s.Error(executable.Execute())
-	s.Error(executable.HandleErr(err))
-	s.Empty(queueWriter.EnqueueTaskRequests)
-}
-
-func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
+func (s *executableSuite) TestExecute_DLQRuleMatchesMultipleTasks() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable1 := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring 1|test substring 2"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring 1|test substring 2"}}
 	})
 	executionError1 := errors.New("some random error with test substring 1")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable1).Return(queues.ExecuteResponse{
@@ -1110,9 +1416,7 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring 1|test substring 2"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring 1|test substring 2"}}
 	})
 	executionError2 := errors.New("some random error with test substring 2")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable2).Return(queues.ExecuteResponse{
@@ -1140,16 +1444,14 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
 	s.Len(queueWriter.EnqueueTaskRequests, 2)
 }
 
-func (s *executableSuite) TestExecute_ErrPatternIfDLQDisabled() {
+func (s *executableSuite) TestExecute_DLQRuleIfDLQDisabled() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return false
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring"}}
 	})
 	executionError := errors.New("some random error with test substring")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
@@ -1171,7 +1473,7 @@ func (s *executableSuite) TestExecute_ErrPatternIfDLQDisabled() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
-func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
+func (s *executableSuite) TestExecute_DLQRuleThenDisableDLQ() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	dlqEnabled := true
 	executable := s.newTestExecutable(func(p *params) {
@@ -1179,9 +1481,7 @@ func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
 		p.dlqEnabled = func() bool {
 			return dlqEnabled
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring"}}
 	})
 	execError := errors.New("some random error with test substring")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
@@ -1208,6 +1508,266 @@ func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
+func (s *executableSuite) TestHandleErr_DLQErrorRules() {
+	const busyErrMsg = "Workflow is busy."
+	s.timeSource.Update(time.Unix(1_800_000_000, 0))
+
+	testCases := []struct {
+		name            string
+		dlqDisabled     bool
+		rules           []dynamicconfig.TaskDLQErrorRule
+		visibilityDelay time.Duration
+		// terminalAttempt is the first attempt whose error becomes ErrTerminalTaskFailure; 0 means none of the 3 attempts.
+		terminalAttempt int
+	}{
+		{
+			name: "nil rules do not match",
+		},
+		{
+			name: "empty rule disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{},
+				{ErrorPattern: "busy"},
+			},
+		},
+		{
+			name: "expiry-only rule disables even an earlier matching rule",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ExpiryTime: s.timeSource.Now().Add(time.Hour)},
+			},
+		},
+		{
+			name:            "rule without ExpiryTime matches on first attempt",
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "^Workflow is busy"}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "rule ending in 72 hours matches immediately",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now().Add(72 * time.Hour),
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "wildcard rule matches when namespace and task type match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "wildcard rule skips tasks with a different namespace",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{"other-ns"},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+		},
+		{
+			name: "wildcard rule skips tasks with a different task type",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK},
+			}},
+		},
+		{
+			name: "filter with no ErrorPattern disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{Namespaces: []string{tests.Namespace.String()}},
+			},
+		},
+		{
+			name: "rule with invalid ErrorPattern disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "busy("},
+			},
+		},
+		{
+			name: "invalid field in one rule disables matching rules before and after it",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "timeout", MinAttempts: -1},
+				{ErrorPattern: ".*"},
+			},
+		},
+		{
+			name: "unknown internal task type disables an earlier matching rule",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "timeout", TaskTypes: []enumsspb.TaskType{999}},
+			},
+		},
+		{
+			name: "expired rule does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now().Add(-time.Second),
+			}},
+		},
+		{
+			name: "rule does not match at ExpiryTime",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now(),
+			}},
+		},
+		{
+			name:  "error message does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "some other error"}},
+		},
+		{
+			name:            "rule still matches when DLQ is disabled",
+			dlqDisabled:     true,
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "busy"}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "namespace matches",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns", tests.Namespace.String()},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "namespace does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns"},
+			}},
+		},
+		{
+			name: "task type matches",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "task type does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_ACTIVITY_TIMEOUT},
+			}},
+		},
+		{
+			name: "MinAttempts reached on third attempt",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinAttempts:  3,
+			}},
+			terminalAttempt: 3,
+		},
+		{
+			name: "MinAttempts not reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinAttempts:  4,
+			}},
+		},
+		{
+			name:            "unset MinDelay matches a task with visibility time in the future",
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "busy"}},
+			visibilityDelay: -time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinDelay reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinDelay not reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 30 * time.Minute,
+		},
+		{
+			name: "all conditions satisfied",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:  2,
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 2,
+		},
+		{
+			name: "all conditions but namespace satisfied",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns"},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:  2,
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+		},
+		{
+			name: "second rule matches when first does not",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy", Namespaces: []string{"other-ns"}},
+				{ErrorPattern: "busy", MinAttempts: 2},
+			},
+			terminalAttempt: 2,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			parentAssertions := s.Assertions
+			s.Assertions = require.New(s.T())
+			defer func() { s.Assertions = parentAssertions }()
+
+			task := &tasks.ActivityTask{
+				WorkflowKey:         definition.NewWorkflowKey(tests.NamespaceID.String(), tests.WorkflowID, tests.RunID),
+				VisibilityTimestamp: s.timeSource.Now().Add(-tc.visibilityDelay),
+			}
+			executable := s.newTestExecutable(func(p *params) {
+				p.task = task
+				p.dlqEnabled = func() bool { return !tc.dlqDisabled }
+				p.dlqErrorRules = tc.rules
+			})
+			capture := s.metricsHandler.StartCapture()
+			defer s.metricsHandler.StopCapture(capture)
+
+			for attempt := 1; attempt <= 3; attempt++ {
+				err := executable.HandleErr(errors.New(busyErrMsg))
+				if attempt == tc.terminalAttempt {
+					s.ErrorIs(err, queues.ErrTerminalTaskFailure, "attempt %d", attempt)
+					break
+				}
+				s.EqualError(err, busyErrMsg, "attempt %d", attempt)
+			}
+
+			recordings := capture.Snapshot()[metrics.TaskDLQErrorRuleMatches.Name()]
+			if tc.terminalAttempt == 0 {
+				s.Empty(recordings)
+				return
+			}
+			s.Len(recordings, 1)
+			s.Equal(tests.Namespace.String(), recordings[0].Tags[metrics.NamespaceTag("").Key])
+			s.Equal(queues.GetTaskTypeTagValue(task, true, s.chasmRegistry), recordings[0].Tags[metrics.TaskTypeTagName])
+		})
+	}
+}
+
 func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 	p := params{
 		dlqWriter: nil,
@@ -1221,16 +1781,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 		maxUnexpectedErrorAttempts: func() int {
 			return math.MaxInt
 		},
-		dlqErrorPattern: func() string {
-			return ""
-		},
-	}
-	for _, opt := range opts {
-		opt(&p)
-	}
-	return queues.NewExecutable(
-		queues.DefaultReaderId,
-		tasks.NewFakeTask(
+		task: tasks.NewFakeTask(
 			definition.NewWorkflowKey(
 				tests.NamespaceID.String(),
 				tests.WorkflowID,
@@ -1239,6 +1790,22 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			tasks.CategoryTransfer,
 			s.timeSource.Now(),
 		),
+		logger: log.NewTestLogger(),
+	}
+	for _, opt := range opts {
+		opt(&p)
+	}
+	var matcher *queues.DLQErrorRuleMatcher
+	if len(p.dlqErrorRules) > 0 {
+		dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+			dynamicconfig.HistoryTaskDLQErrorRules.Key(): p.dlqErrorRules,
+		}, p.logger)
+		matcher = &queues.DLQErrorRuleMatcher{}
+		s.T().Cleanup(matcher.Subscribe(dc, p.logger, testhooks.NewTestHooks()))
+	}
+	return queues.NewExecutable(
+		queues.DefaultReaderId,
+		p.task,
 		s.mockExecutor,
 		s.mockScheduler,
 		s.mockRescheduler,
@@ -1248,7 +1815,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 		s.mockClusterMetadata,
 		s.chasmRegistry,
 		queues.GetTaskTypeTagValue,
-		log.NewTestLogger(),
+		p.logger,
 		s.metricsHandler,
 		telemetry.NoopTracer,
 		func(params *queues.ExecutableParams) {
@@ -1256,7 +1823,8 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			params.DLQWriter = p.dlqWriter
 			params.MaxUnexpectedErrorAttempts = p.maxUnexpectedErrorAttempts
 			params.DLQInternalErrors = p.dlqInternalErrors
-			params.DLQErrorPattern = p.dlqErrorPattern
+			params.DLQErrorRuleMatcher = matcher
+			params.ThrottleState = p.throttleState
 		},
 	)
 }
@@ -1354,7 +1922,7 @@ func (s *executableSuite) TestTaskNack_BusyWorkflow_FallbackToReschedule() {
 	// For busy workflow errors, shouldResubmitOnNack returns true, so TrySubmit is called first.
 	// If TrySubmit fails (returns false), then rescheduler.Add is called.
 	mockScheduler.EXPECT().TrySubmit(executable).Return(false).Times(1)
-	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now())).Times(1)
+	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Times(1)
 
 	executable.Nack(consts.ErrResourceExhaustedBusyWorkflow)
 
@@ -1371,11 +1939,170 @@ func (s *executableSuite) TestTaskNack_BusyWorkflow_NoHandlerFallsBackToReschedu
 	// For busy workflow errors, shouldResubmitOnNack returns true, so TrySubmit is called first.
 	// If TrySubmit fails (returns false), then rescheduler.Add is called.
 	s.mockScheduler.EXPECT().TrySubmit(executable).Return(false).Times(1)
-	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now())).Times(1)
+	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Times(1)
 
 	executable.Nack(consts.ErrResourceExhaustedBusyWorkflow)
 }
 
 func (s *executableSuite) accessInternalState(executable queues.Executable) {
 	_ = fmt.Sprintf("%v", executable)
+}
+
+func (s *executableSuite) newTestThrottleState() *queues.ThrottleState {
+	settings := dynamicconfig.DefaultTaskThrottleControllerSettings
+	settings.Enabled = true
+	return queues.NewThrottleState(
+		func() dynamicconfig.TaskThrottleControllerSettings { return settings },
+		s.timeSource,
+		metrics.NoopMetricsHandler,
+	)
+}
+
+func (s *executableSuite) TestHandleErr_NonThrottleErrorsAreNotControllerInputs() {
+	testCases := []struct {
+		name    string
+		taskErr error
+	}{
+		{name: "StandbyTaskRetry", taskErr: consts.ErrTaskRetry},
+		{name: "DependencyTaskNotCompleted", taskErr: consts.ErrDependencyTaskNotCompleted},
+		{name: "NamespaceHandover", taskErr: consts.ErrNamespaceHandover},
+		{name: "NamespaceNotActive", taskErr: serviceerror.NewNamespaceNotActive("ns", "active", "standby")},
+		{name: "BusyWorkflow", taskErr: consts.ErrResourceExhaustedBusyWorkflow},
+		{
+			name: "CircuitBreakerOpen",
+			taskErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CIRCUIT_BREAKER_OPEN,
+				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+				Message: "circuit breaker open",
+			},
+		},
+		{name: "Unavailable", taskErr: serviceerror.NewUnavailable("unavailable")},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			throttleState := s.newTestThrottleState()
+			executable := s.newTestExecutable(func(p *params) {
+				p.throttleState = throttleState
+			})
+
+			_ = executable.HandleErr(tc.taskErr)
+			s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+		})
+	}
+}
+
+func (s *executableSuite) TestNack_ThrottleScopedKeepsFastPathWhenControllerOff() {
+	settings := dynamicconfig.DefaultTaskThrottleControllerSettings
+	settings.Enabled = false
+	throttleState := queues.NewThrottleState(
+		func() dynamicconfig.TaskThrottleControllerSettings { return settings },
+		s.timeSource,
+		metrics.NoopMetricsHandler,
+	)
+	executable := s.newTestExecutable(func(p *params) {
+		p.throttleState = throttleState
+	})
+	throttleErr := &serviceerror.ResourceExhausted{
+		Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+		Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+	}
+
+	retryErr := executable.HandleErr(throttleErr)
+	s.Require().Error(retryErr)
+	s.Require().Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+
+	s.mockScheduler.EXPECT().TrySubmit(executable).Return(true)
+	s.mockRescheduler.EXPECT().Add(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	executable.Nack(retryErr)
+}
+
+func (s *executableSuite) TestHandleErr_DLQRuleClearsAStaleThrottleKey() {
+	throttleState := s.newTestThrottleState()
+	executable := s.newTestExecutable(func(p *params) {
+		p.throttleState = throttleState
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "does-not-matter"}}
+	})
+
+	throttleErr := &serviceerror.ResourceExhausted{
+		Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+		Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+	}
+	s.Error(executable.HandleErr(throttleErr))
+
+	held := queues.ThrottleKeyOf(executable) != queues.ThrottleKey{}
+	s.True(held, "the throttled attempt should have attached a key")
+
+	s.Error(executable.HandleErr(serviceerror.NewUnavailable("does-not-matter")))
+
+	held = queues.ThrottleKeyOf(executable) != queues.ThrottleKey{}
+	s.False(held, "a task headed for the DLQ must not still be parked on a budget")
+}
+
+func (s *executableSuite) TestHandleErr_ThrottleErrorsDriveController() {
+	throttleState := s.newTestThrottleState()
+	executable := s.newTestExecutable(func(p *params) {
+		p.throttleState = throttleState
+	})
+
+	throttleErr := &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "namespace APS limit reached",
+	}
+
+	s.Error(executable.HandleErr(throttleErr))
+	key := queues.ThrottleKeyOf(executable)
+	s.NotEqual(queues.ThrottleKey{}, key)
+	s.Equal(queues.NewThrottleKey(throttleErr.Cause, tests.Namespace), key)
+
+	s.Error(executable.HandleErr(serviceerror.NewUnavailable("unrelated")))
+	s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+}
+
+func (s *executableSuite) TestHandleErr_BusyWorkflowClearsThrottleClass() {
+	throttleState := s.newTestThrottleState()
+	executable := s.newTestExecutable(func(p *params) {
+		p.throttleState = throttleState
+	})
+
+	s.Error(executable.HandleErr(&serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "namespace APS limit reached",
+	}))
+	s.NotEqual(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+
+	s.Error(executable.HandleErr(consts.ErrResourceExhaustedBusyWorkflow))
+	s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+
+	s.mockScheduler.EXPECT().TrySubmit(executable).Return(true)
+	executable.Nack(consts.ErrResourceExhaustedBusyWorkflow)
+}
+
+func (s *executableSuite) TestNack_ParksInTheClassItFailedUnder() {
+	throttleState := s.newTestThrottleState()
+	executable := s.newTestExecutable(func(p *params) {
+		p.throttleState = throttleState
+	})
+
+	throttleErr := &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "namespace APS limit reached",
+	}
+	s.Error(executable.HandleErr(throttleErr))
+
+	var parked queues.ThrottleKey
+	s.mockRescheduler.EXPECT().Add(executable, gomock.Any(), gomock.Any()).
+		Do(func(_ queues.Executable, _ time.Time, key queues.ThrottleKey) {
+			parked = key
+		}).Times(1)
+	executable.Nack(throttleErr)
+
+	s.Equal(
+		queues.NewThrottleKey(throttleErr.Cause, tests.Namespace),
+		parked,
+		"the task must be parked on the budget that refused it, not ungoverned",
+	)
 }

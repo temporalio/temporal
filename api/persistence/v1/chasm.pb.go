@@ -231,9 +231,21 @@ type ChasmComponentAttributes struct {
 	// request_id.
 	Requests map[string]*ChasmComponentAttributes_RequestMetadata `protobuf:"bytes,5,rep,name=requests,proto3" json:"requests,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Caller-supplied user metadata (summary, details) attached to this component.
-	UserMetadata  *v11.UserMetadata `protobuf:"bytes,6,opt,name=user_metadata,json=userMetadata,proto3" json:"user_metadata,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	UserMetadata *v11.UserMetadata `protobuf:"bytes,6,opt,name=user_metadata,json=userMetadata,proto3" json:"user_metadata,omitempty"`
+	// Principal of the caller whose request created the execution. Only set on
+	// the root component of non-workflow executions. Never overwritten.
+	// (-- api-linter: core::0140::prepositions=disabled
+	//     aip.dev/not-precedent: "by" is needed here. --)
+	StartedByPrincipal *v1.Principal `protobuf:"bytes,7,opt,name=started_by_principal,json=startedByPrincipal,proto3" json:"started_by_principal,omitempty"`
+	// Principal of the caller whose request first moved the execution to a closed
+	// state. Empty when the close was not caused by a caller request (e.g. a
+	// timeout task). Only set on the root component of non-workflow executions.
+	// Never overwritten.
+	// (-- api-linter: core::0140::prepositions=disabled
+	//     aip.dev/not-precedent: "by" is needed here. --)
+	ClosedByPrincipal *v1.Principal `protobuf:"bytes,8,opt,name=closed_by_principal,json=closedByPrincipal,proto3" json:"closed_by_principal,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ChasmComponentAttributes) Reset() {
@@ -308,6 +320,121 @@ func (x *ChasmComponentAttributes) GetUserMetadata() *v11.UserMetadata {
 	return nil
 }
 
+func (x *ChasmComponentAttributes) GetStartedByPrincipal() *v1.Principal {
+	if x != nil {
+		return x.StartedByPrincipal
+	}
+	return nil
+}
+
+func (x *ChasmComponentAttributes) GetClosedByPrincipal() *v1.Principal {
+	if x != nil {
+		return x.ClosedByPrincipal
+	}
+	return nil
+}
+
+// ChasmNodeLocalState holds cluster-local (non-replicated) metadata for a single CHASM node.
+type ChasmNodeLocalState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Physical task statuses, in the same order as ChasmComponentAttributes.side_effect_tasks.
+	SideEffectTaskStatuses []int32 `protobuf:"varint,1,rep,packed,name=side_effect_task_statuses,json=sideEffectTaskStatuses,proto3" json:"side_effect_task_statuses,omitempty"`
+	// Physical task statuses, in the same order as ChasmComponentAttributes.pure_tasks.
+	PureTaskStatuses []int32 `protobuf:"varint,2,rep,packed,name=pure_task_statuses,json=pureTaskStatuses,proto3" json:"pure_task_statuses,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ChasmNodeLocalState) Reset() {
+	*x = ChasmNodeLocalState{}
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChasmNodeLocalState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChasmNodeLocalState) ProtoMessage() {}
+
+func (x *ChasmNodeLocalState) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChasmNodeLocalState.ProtoReflect.Descriptor instead.
+func (*ChasmNodeLocalState) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ChasmNodeLocalState) GetSideEffectTaskStatuses() []int32 {
+	if x != nil {
+		return x.SideEffectTaskStatuses
+	}
+	return nil
+}
+
+func (x *ChasmNodeLocalState) GetPureTaskStatuses() []int32 {
+	if x != nil {
+		return x.PureTaskStatuses
+	}
+	return nil
+}
+
+// ChasmLocalState is a collection of per-node ChasmNodeLocalState.
+type ChasmLocalState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Cluster-local state keyed by encoded node path; only nodes that have it are present.
+	Nodes         map[string]*ChasmNodeLocalState `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChasmLocalState) Reset() {
+	*x = ChasmLocalState{}
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChasmLocalState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChasmLocalState) ProtoMessage() {}
+
+func (x *ChasmLocalState) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChasmLocalState.ProtoReflect.Descriptor instead.
+func (*ChasmLocalState) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ChasmLocalState) GetNodes() map[string]*ChasmNodeLocalState {
+	if x != nil {
+		return x.Nodes
+	}
+	return nil
+}
+
 type ChasmDataAttributes struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -316,7 +443,7 @@ type ChasmDataAttributes struct {
 
 func (x *ChasmDataAttributes) Reset() {
 	*x = ChasmDataAttributes{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[3]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -328,7 +455,7 @@ func (x *ChasmDataAttributes) String() string {
 func (*ChasmDataAttributes) ProtoMessage() {}
 
 func (x *ChasmDataAttributes) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[3]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -341,7 +468,7 @@ func (x *ChasmDataAttributes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmDataAttributes.ProtoReflect.Descriptor instead.
 func (*ChasmDataAttributes) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{5}
 }
 
 type ChasmCollectionAttributes struct {
@@ -352,7 +479,7 @@ type ChasmCollectionAttributes struct {
 
 func (x *ChasmCollectionAttributes) Reset() {
 	*x = ChasmCollectionAttributes{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[4]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -364,7 +491,7 @@ func (x *ChasmCollectionAttributes) String() string {
 func (*ChasmCollectionAttributes) ProtoMessage() {}
 
 func (x *ChasmCollectionAttributes) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[4]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -377,7 +504,7 @@ func (x *ChasmCollectionAttributes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmCollectionAttributes.ProtoReflect.Descriptor instead.
 func (*ChasmCollectionAttributes) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{4}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{6}
 }
 
 type ChasmPointerAttributes struct {
@@ -389,7 +516,7 @@ type ChasmPointerAttributes struct {
 
 func (x *ChasmPointerAttributes) Reset() {
 	*x = ChasmPointerAttributes{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[5]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -401,7 +528,7 @@ func (x *ChasmPointerAttributes) String() string {
 func (*ChasmPointerAttributes) ProtoMessage() {}
 
 func (x *ChasmPointerAttributes) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[5]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -414,7 +541,7 @@ func (x *ChasmPointerAttributes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmPointerAttributes.ProtoReflect.Descriptor instead.
 func (*ChasmPointerAttributes) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{5}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ChasmPointerAttributes) GetNodePath() []string {
@@ -458,7 +585,7 @@ type ChasmTaskInfo struct {
 
 func (x *ChasmTaskInfo) Reset() {
 	*x = ChasmTaskInfo{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[6]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -470,7 +597,7 @@ func (x *ChasmTaskInfo) String() string {
 func (*ChasmTaskInfo) ProtoMessage() {}
 
 func (x *ChasmTaskInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[6]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -483,7 +610,7 @@ func (x *ChasmTaskInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmTaskInfo.ProtoReflect.Descriptor instead.
 func (*ChasmTaskInfo) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{6}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ChasmTaskInfo) GetComponentInitialVersionedTransition() *VersionedTransition {
@@ -560,7 +687,7 @@ type ChasmComponentRef struct {
 
 func (x *ChasmComponentRef) Reset() {
 	*x = ChasmComponentRef{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[7]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -572,7 +699,7 @@ func (x *ChasmComponentRef) String() string {
 func (*ChasmComponentRef) ProtoMessage() {}
 
 func (x *ChasmComponentRef) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[7]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -585,7 +712,7 @@ func (x *ChasmComponentRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmComponentRef.ProtoReflect.Descriptor instead.
 func (*ChasmComponentRef) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{7}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ChasmComponentRef) GetNamespaceId() string {
@@ -662,7 +789,7 @@ type ChasmNexusCompletion struct {
 
 func (x *ChasmNexusCompletion) Reset() {
 	*x = ChasmNexusCompletion{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[8]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -674,7 +801,7 @@ func (x *ChasmNexusCompletion) String() string {
 func (*ChasmNexusCompletion) ProtoMessage() {}
 
 func (x *ChasmNexusCompletion) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[8]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -687,7 +814,7 @@ func (x *ChasmNexusCompletion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChasmNexusCompletion.ProtoReflect.Descriptor instead.
 func (*ChasmNexusCompletion) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{8}
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ChasmNexusCompletion) GetOutcome() isChasmNexusCompletion_Outcome {
@@ -768,6 +895,57 @@ func (*ChasmNexusCompletion_Success) isChasmNexusCompletion_Outcome() {}
 
 func (*ChasmNexusCompletion_Failure) isChasmNexusCompletion_Outcome() {}
 
+// ChasmRequestIDs is the state of the framework-owned data node that records request IDs accepted
+// by UpdateComponent, so that a retried request can be deduplicated. It is stored as a reserved child
+// of the root node (not declared by any component) and is only written when a request ID is added.
+type ChasmRequestIDs struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Accepted request IDs, mapped to the time each was recorded (truncated to whole seconds to keep entries
+	// small). A map so the existence check is a lookup. Entries older than history.requestIDMaxAge are dropped
+	// when an ID is added; once there are more than history.maximumRequestIDsInChasmDataNode, the oldest are
+	// dropped until half that many remain, so the cost of finding the oldest is amortized.
+	RequestIds    map[string]*timestamppb.Timestamp `protobuf:"bytes,1,rep,name=request_ids,json=requestIds,proto3" json:"request_ids,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChasmRequestIDs) Reset() {
+	*x = ChasmRequestIDs{}
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChasmRequestIDs) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChasmRequestIDs) ProtoMessage() {}
+
+func (x *ChasmRequestIDs) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChasmRequestIDs.ProtoReflect.Descriptor instead.
+func (*ChasmRequestIDs) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ChasmRequestIDs) GetRequestIds() map[string]*timestamppb.Timestamp {
+	if x != nil {
+		return x.RequestIds
+	}
+	return nil
+}
+
 type ChasmComponentAttributes_Task struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Registered task's type ID.
@@ -785,6 +963,9 @@ type ChasmComponentAttributes_Task struct {
 	// If a physical task is created for this task in this cluster.
 	// NOTE: this is a cluster-specific field and can not be replicated.
 	// Changes to this field also doesn't require an increase in versioned transition.
+	// It is the only cluster-local field today: ChasmTree.PartitionedSnapshot zeroes it before
+	// upload/replication and MergeClusterLocalState restores it on read; any new cluster-local
+	// field must be handled there too (see TestPartitionedSnapshot_ClusterLocalFieldGuard).
 	PhysicalTaskStatus int32 `protobuf:"varint,7,opt,name=physical_task_status,json=physicalTaskStatus,proto3" json:"physical_task_status,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -792,7 +973,7 @@ type ChasmComponentAttributes_Task struct {
 
 func (x *ChasmComponentAttributes_Task) Reset() {
 	*x = ChasmComponentAttributes_Task{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[9]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -804,7 +985,7 @@ func (x *ChasmComponentAttributes_Task) String() string {
 func (*ChasmComponentAttributes_Task) ProtoMessage() {}
 
 func (x *ChasmComponentAttributes_Task) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[9]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -883,7 +1064,7 @@ type ChasmComponentAttributes_RequestMetadata struct {
 
 func (x *ChasmComponentAttributes_RequestMetadata) Reset() {
 	*x = ChasmComponentAttributes_RequestMetadata{}
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[10]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -895,7 +1076,7 @@ func (x *ChasmComponentAttributes_RequestMetadata) String() string {
 func (*ChasmComponentAttributes_RequestMetadata) ProtoMessage() {}
 
 func (x *ChasmComponentAttributes_RequestMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[10]
+	mi := &file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -934,7 +1115,7 @@ const file_temporal_server_api_persistence_v1_chasm_proto_rawDesc = "" +
 	"\x15collection_attributes\x18\r \x01(\v2=.temporal.server.api.persistence.v1.ChasmCollectionAttributesH\x00R\x14collectionAttributes\x12k\n" +
 	"\x12pointer_attributes\x18\x0e \x01(\v2:.temporal.server.api.persistence.v1.ChasmPointerAttributesH\x00R\x11pointerAttributesB\f\n" +
 	"\n" +
-	"attributes\"\xbe\b\n" +
+	"attributes\"\xe6\t\n" +
 	"\x18ChasmComponentAttributes\x12\x17\n" +
 	"\atype_id\x18\x01 \x01(\rR\x06typeId\x12m\n" +
 	"\x11side_effect_tasks\x18\x02 \x03(\v2A.temporal.server.api.persistence.v1.ChasmComponentAttributes.TaskR\x0fsideEffectTasks\x12`\n" +
@@ -942,7 +1123,9 @@ const file_temporal_server_api_persistence_v1_chasm_proto_rawDesc = "" +
 	"pure_tasks\x18\x03 \x03(\v2A.temporal.server.api.persistence.v1.ChasmComponentAttributes.TaskR\tpureTasks\x12\x1a\n" +
 	"\bdetached\x18\x04 \x01(\bR\bdetached\x12f\n" +
 	"\brequests\x18\x05 \x03(\v2J.temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntryR\brequests\x12F\n" +
-	"\ruser_metadata\x18\x06 \x01(\v2!.temporal.api.sdk.v1.UserMetadataR\fuserMetadata\x1a\x98\x03\n" +
+	"\ruser_metadata\x18\x06 \x01(\v2!.temporal.api.sdk.v1.UserMetadataR\fuserMetadata\x12S\n" +
+	"\x14started_by_principal\x18\a \x01(\v2!.temporal.api.common.v1.PrincipalR\x12startedByPrincipal\x12Q\n" +
+	"\x13closed_by_principal\x18\b \x01(\v2!.temporal.api.common.v1.PrincipalR\x11closedByPrincipal\x1a\x98\x03\n" +
 	"\x04Task\x12\x17\n" +
 	"\atype_id\x18\x01 \x01(\rR\x06typeId\x12 \n" +
 	"\vdestination\x18\x02 \x01(\tR\vdestination\x12A\n" +
@@ -955,7 +1138,16 @@ const file_temporal_server_api_persistence_v1_chasm_proto_rawDesc = "" +
 	"\x05links\x18\x01 \x03(\v2\x1c.temporal.api.common.v1.LinkR\x05links\x1a\x89\x01\n" +
 	"\rRequestsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12b\n" +
-	"\x05value\x18\x02 \x01(\v2L.temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadataR\x05value:\x028\x01\"\x15\n" +
+	"\x05value\x18\x02 \x01(\v2L.temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadataR\x05value:\x028\x01\"~\n" +
+	"\x13ChasmNodeLocalState\x129\n" +
+	"\x19side_effect_task_statuses\x18\x01 \x03(\x05R\x16sideEffectTaskStatuses\x12,\n" +
+	"\x12pure_task_statuses\x18\x02 \x03(\x05R\x10pureTaskStatuses\"\xda\x01\n" +
+	"\x0fChasmLocalState\x12T\n" +
+	"\x05nodes\x18\x01 \x03(\v2>.temporal.server.api.persistence.v1.ChasmLocalState.NodesEntryR\x05nodes\x1aq\n" +
+	"\n" +
+	"NodesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12M\n" +
+	"\x05value\x18\x02 \x01(\v27.temporal.server.api.persistence.v1.ChasmNodeLocalStateR\x05value:\x028\x01\"\x15\n" +
 	"\x13ChasmDataAttributes\"\x1b\n" +
 	"\x19ChasmCollectionAttributes\"5\n" +
 	"\x16ChasmPointerAttributes\x12\x1b\n" +
@@ -989,7 +1181,13 @@ const file_temporal_server_api_persistence_v1_chasm_proto_rawDesc = "" +
 	"\x0foperation_token\x18\x06 \x01(\tR\x0eoperationToken\x129\n" +
 	"\n" +
 	"start_time\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tstartTimeB\t\n" +
-	"\aoutcomeB6Z4go.temporal.io/server/api/persistence/v1;persistenceb\x06proto3"
+	"\aoutcome\"\xd2\x01\n" +
+	"\x0fChasmRequestIDs\x12d\n" +
+	"\vrequest_ids\x18\x01 \x03(\v2C.temporal.server.api.persistence.v1.ChasmRequestIDs.RequestIdsEntryR\n" +
+	"requestIds\x1aY\n" +
+	"\x0fRequestIdsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
+	"\x05value\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x05value:\x028\x01B6Z4go.temporal.io/server/api/persistence/v1;persistenceb\x06proto3"
 
 var (
 	file_temporal_server_api_persistence_v1_chasm_proto_rawDescOnce sync.Once
@@ -1003,62 +1201,74 @@ func file_temporal_server_api_persistence_v1_chasm_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_persistence_v1_chasm_proto_rawDescData
 }
 
-var file_temporal_server_api_persistence_v1_chasm_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_temporal_server_api_persistence_v1_chasm_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_temporal_server_api_persistence_v1_chasm_proto_goTypes = []any{
 	(*ChasmNode)(nil),                                // 0: temporal.server.api.persistence.v1.ChasmNode
 	(*ChasmNodeMetadata)(nil),                        // 1: temporal.server.api.persistence.v1.ChasmNodeMetadata
 	(*ChasmComponentAttributes)(nil),                 // 2: temporal.server.api.persistence.v1.ChasmComponentAttributes
-	(*ChasmDataAttributes)(nil),                      // 3: temporal.server.api.persistence.v1.ChasmDataAttributes
-	(*ChasmCollectionAttributes)(nil),                // 4: temporal.server.api.persistence.v1.ChasmCollectionAttributes
-	(*ChasmPointerAttributes)(nil),                   // 5: temporal.server.api.persistence.v1.ChasmPointerAttributes
-	(*ChasmTaskInfo)(nil),                            // 6: temporal.server.api.persistence.v1.ChasmTaskInfo
-	(*ChasmComponentRef)(nil),                        // 7: temporal.server.api.persistence.v1.ChasmComponentRef
-	(*ChasmNexusCompletion)(nil),                     // 8: temporal.server.api.persistence.v1.ChasmNexusCompletion
-	(*ChasmComponentAttributes_Task)(nil),            // 9: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
-	(*ChasmComponentAttributes_RequestMetadata)(nil), // 10: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata
-	nil,                           // 11: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry
-	(*v1.DataBlob)(nil),           // 12: temporal.api.common.v1.DataBlob
-	(*VersionedTransition)(nil),   // 13: temporal.server.api.persistence.v1.VersionedTransition
-	(*v11.UserMetadata)(nil),      // 14: temporal.api.sdk.v1.UserMetadata
-	(*v1.Payload)(nil),            // 15: temporal.api.common.v1.Payload
-	(*v12.Failure)(nil),           // 16: temporal.api.failure.v1.Failure
-	(*timestamppb.Timestamp)(nil), // 17: google.protobuf.Timestamp
-	(*v1.Link)(nil),               // 18: temporal.api.common.v1.Link
+	(*ChasmNodeLocalState)(nil),                      // 3: temporal.server.api.persistence.v1.ChasmNodeLocalState
+	(*ChasmLocalState)(nil),                          // 4: temporal.server.api.persistence.v1.ChasmLocalState
+	(*ChasmDataAttributes)(nil),                      // 5: temporal.server.api.persistence.v1.ChasmDataAttributes
+	(*ChasmCollectionAttributes)(nil),                // 6: temporal.server.api.persistence.v1.ChasmCollectionAttributes
+	(*ChasmPointerAttributes)(nil),                   // 7: temporal.server.api.persistence.v1.ChasmPointerAttributes
+	(*ChasmTaskInfo)(nil),                            // 8: temporal.server.api.persistence.v1.ChasmTaskInfo
+	(*ChasmComponentRef)(nil),                        // 9: temporal.server.api.persistence.v1.ChasmComponentRef
+	(*ChasmNexusCompletion)(nil),                     // 10: temporal.server.api.persistence.v1.ChasmNexusCompletion
+	(*ChasmRequestIDs)(nil),                          // 11: temporal.server.api.persistence.v1.ChasmRequestIDs
+	(*ChasmComponentAttributes_Task)(nil),            // 12: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
+	(*ChasmComponentAttributes_RequestMetadata)(nil), // 13: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata
+	nil,                           // 14: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry
+	nil,                           // 15: temporal.server.api.persistence.v1.ChasmLocalState.NodesEntry
+	nil,                           // 16: temporal.server.api.persistence.v1.ChasmRequestIDs.RequestIdsEntry
+	(*v1.DataBlob)(nil),           // 17: temporal.api.common.v1.DataBlob
+	(*VersionedTransition)(nil),   // 18: temporal.server.api.persistence.v1.VersionedTransition
+	(*v11.UserMetadata)(nil),      // 19: temporal.api.sdk.v1.UserMetadata
+	(*v1.Principal)(nil),          // 20: temporal.api.common.v1.Principal
+	(*v1.Payload)(nil),            // 21: temporal.api.common.v1.Payload
+	(*v12.Failure)(nil),           // 22: temporal.api.failure.v1.Failure
+	(*timestamppb.Timestamp)(nil), // 23: google.protobuf.Timestamp
+	(*v1.Link)(nil),               // 24: temporal.api.common.v1.Link
 }
 var file_temporal_server_api_persistence_v1_chasm_proto_depIdxs = []int32{
 	1,  // 0: temporal.server.api.persistence.v1.ChasmNode.metadata:type_name -> temporal.server.api.persistence.v1.ChasmNodeMetadata
-	12, // 1: temporal.server.api.persistence.v1.ChasmNode.data:type_name -> temporal.api.common.v1.DataBlob
-	13, // 2: temporal.server.api.persistence.v1.ChasmNodeMetadata.initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	13, // 3: temporal.server.api.persistence.v1.ChasmNodeMetadata.last_update_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	17, // 1: temporal.server.api.persistence.v1.ChasmNode.data:type_name -> temporal.api.common.v1.DataBlob
+	18, // 2: temporal.server.api.persistence.v1.ChasmNodeMetadata.initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	18, // 3: temporal.server.api.persistence.v1.ChasmNodeMetadata.last_update_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
 	2,  // 4: temporal.server.api.persistence.v1.ChasmNodeMetadata.component_attributes:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes
-	3,  // 5: temporal.server.api.persistence.v1.ChasmNodeMetadata.data_attributes:type_name -> temporal.server.api.persistence.v1.ChasmDataAttributes
-	4,  // 6: temporal.server.api.persistence.v1.ChasmNodeMetadata.collection_attributes:type_name -> temporal.server.api.persistence.v1.ChasmCollectionAttributes
-	5,  // 7: temporal.server.api.persistence.v1.ChasmNodeMetadata.pointer_attributes:type_name -> temporal.server.api.persistence.v1.ChasmPointerAttributes
-	9,  // 8: temporal.server.api.persistence.v1.ChasmComponentAttributes.side_effect_tasks:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
-	9,  // 9: temporal.server.api.persistence.v1.ChasmComponentAttributes.pure_tasks:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
-	11, // 10: temporal.server.api.persistence.v1.ChasmComponentAttributes.requests:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry
-	14, // 11: temporal.server.api.persistence.v1.ChasmComponentAttributes.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
-	13, // 12: temporal.server.api.persistence.v1.ChasmTaskInfo.component_initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	13, // 13: temporal.server.api.persistence.v1.ChasmTaskInfo.component_last_update_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	12, // 14: temporal.server.api.persistence.v1.ChasmTaskInfo.data:type_name -> temporal.api.common.v1.DataBlob
-	13, // 15: temporal.server.api.persistence.v1.ChasmTaskInfo.task_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	13, // 16: temporal.server.api.persistence.v1.ChasmComponentRef.execution_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	13, // 17: temporal.server.api.persistence.v1.ChasmComponentRef.component_initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	15, // 18: temporal.server.api.persistence.v1.ChasmNexusCompletion.success:type_name -> temporal.api.common.v1.Payload
-	16, // 19: temporal.server.api.persistence.v1.ChasmNexusCompletion.failure:type_name -> temporal.api.failure.v1.Failure
-	17, // 20: temporal.server.api.persistence.v1.ChasmNexusCompletion.close_time:type_name -> google.protobuf.Timestamp
-	18, // 21: temporal.server.api.persistence.v1.ChasmNexusCompletion.links:type_name -> temporal.api.common.v1.Link
-	17, // 22: temporal.server.api.persistence.v1.ChasmNexusCompletion.start_time:type_name -> google.protobuf.Timestamp
-	17, // 23: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.scheduled_time:type_name -> google.protobuf.Timestamp
-	12, // 24: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.data:type_name -> temporal.api.common.v1.DataBlob
-	13, // 25: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	18, // 26: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata.links:type_name -> temporal.api.common.v1.Link
-	10, // 27: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry.value:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	5,  // 5: temporal.server.api.persistence.v1.ChasmNodeMetadata.data_attributes:type_name -> temporal.server.api.persistence.v1.ChasmDataAttributes
+	6,  // 6: temporal.server.api.persistence.v1.ChasmNodeMetadata.collection_attributes:type_name -> temporal.server.api.persistence.v1.ChasmCollectionAttributes
+	7,  // 7: temporal.server.api.persistence.v1.ChasmNodeMetadata.pointer_attributes:type_name -> temporal.server.api.persistence.v1.ChasmPointerAttributes
+	12, // 8: temporal.server.api.persistence.v1.ChasmComponentAttributes.side_effect_tasks:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
+	12, // 9: temporal.server.api.persistence.v1.ChasmComponentAttributes.pure_tasks:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.Task
+	14, // 10: temporal.server.api.persistence.v1.ChasmComponentAttributes.requests:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry
+	19, // 11: temporal.server.api.persistence.v1.ChasmComponentAttributes.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
+	20, // 12: temporal.server.api.persistence.v1.ChasmComponentAttributes.started_by_principal:type_name -> temporal.api.common.v1.Principal
+	20, // 13: temporal.server.api.persistence.v1.ChasmComponentAttributes.closed_by_principal:type_name -> temporal.api.common.v1.Principal
+	15, // 14: temporal.server.api.persistence.v1.ChasmLocalState.nodes:type_name -> temporal.server.api.persistence.v1.ChasmLocalState.NodesEntry
+	18, // 15: temporal.server.api.persistence.v1.ChasmTaskInfo.component_initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	18, // 16: temporal.server.api.persistence.v1.ChasmTaskInfo.component_last_update_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	17, // 17: temporal.server.api.persistence.v1.ChasmTaskInfo.data:type_name -> temporal.api.common.v1.DataBlob
+	18, // 18: temporal.server.api.persistence.v1.ChasmTaskInfo.task_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	18, // 19: temporal.server.api.persistence.v1.ChasmComponentRef.execution_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	18, // 20: temporal.server.api.persistence.v1.ChasmComponentRef.component_initial_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	21, // 21: temporal.server.api.persistence.v1.ChasmNexusCompletion.success:type_name -> temporal.api.common.v1.Payload
+	22, // 22: temporal.server.api.persistence.v1.ChasmNexusCompletion.failure:type_name -> temporal.api.failure.v1.Failure
+	23, // 23: temporal.server.api.persistence.v1.ChasmNexusCompletion.close_time:type_name -> google.protobuf.Timestamp
+	24, // 24: temporal.server.api.persistence.v1.ChasmNexusCompletion.links:type_name -> temporal.api.common.v1.Link
+	23, // 25: temporal.server.api.persistence.v1.ChasmNexusCompletion.start_time:type_name -> google.protobuf.Timestamp
+	16, // 26: temporal.server.api.persistence.v1.ChasmRequestIDs.request_ids:type_name -> temporal.server.api.persistence.v1.ChasmRequestIDs.RequestIdsEntry
+	23, // 27: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.scheduled_time:type_name -> google.protobuf.Timestamp
+	17, // 28: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.data:type_name -> temporal.api.common.v1.DataBlob
+	18, // 29: temporal.server.api.persistence.v1.ChasmComponentAttributes.Task.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	24, // 30: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata.links:type_name -> temporal.api.common.v1.Link
+	13, // 31: temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestsEntry.value:type_name -> temporal.server.api.persistence.v1.ChasmComponentAttributes.RequestMetadata
+	3,  // 32: temporal.server.api.persistence.v1.ChasmLocalState.NodesEntry.value:type_name -> temporal.server.api.persistence.v1.ChasmNodeLocalState
+	23, // 33: temporal.server.api.persistence.v1.ChasmRequestIDs.RequestIdsEntry.value:type_name -> google.protobuf.Timestamp
+	34, // [34:34] is the sub-list for method output_type
+	34, // [34:34] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_persistence_v1_chasm_proto_init() }
@@ -1073,7 +1283,7 @@ func file_temporal_server_api_persistence_v1_chasm_proto_init() {
 		(*ChasmNodeMetadata_CollectionAttributes)(nil),
 		(*ChasmNodeMetadata_PointerAttributes)(nil),
 	}
-	file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[8].OneofWrappers = []any{
+	file_temporal_server_api_persistence_v1_chasm_proto_msgTypes[10].OneofWrappers = []any{
 		(*ChasmNexusCompletion_Success)(nil),
 		(*ChasmNexusCompletion_Failure)(nil),
 	}
@@ -1083,7 +1293,7 @@ func file_temporal_server_api_persistence_v1_chasm_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_persistence_v1_chasm_proto_rawDesc), len(file_temporal_server_api_persistence_v1_chasm_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

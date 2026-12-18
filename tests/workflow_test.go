@@ -20,6 +20,7 @@ import (
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/failure"
@@ -30,8 +31,11 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/api/startworkflow"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -76,7 +80,7 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution() {
 		)
 
 		// Validate the default value for WorkflowTaskTimeoutSeconds
-		historyEvents := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+		historyEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{
 			WorkflowId: workflowID,
 			RunId:      we.RunId,
 		})
@@ -163,6 +167,343 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution() {
 		s.ErrorAs(err, &alreadyStarted)
 		s.Nil(we2)
 	})
+}
+
+// TestStartWorkflowExecution_RunIDDedup covers EnableCrossRunRequestIDDedup.
+func (s *WorkflowTestSuite) TestStartWorkflowExecution_RunIDDedup() {
+	newStartRequest := func(env *testcore.TestEnv, tv *testvars.TestVars, workflowID, requestID string) *workflowservice.StartWorkflowExecutionRequest {
+		return &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          requestID,
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         workflowID,
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+	}
+
+	s.Run("run ID is derived deterministically from the request ID", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		requestID := uuid.NewString()
+
+		we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), newStartRequest(env, tv, workflowID, requestID))
+		s.NoError(err)
+
+		expected := runIDDedupDerivedRunID(env, workflowID, requestID)
+		s.Equal(expected, we.RunId)
+	})
+
+	s.Run("same request ID dedups across runs (multi-writer gap)", func(s *WorkflowTestSuite) {
+		// run1 (req1) superseded by run2 (req2); a retry of req1 dedups to run1.
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+		req2 := uuid.NewString()
+
+		start := func(requestID string) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1)
+		run2 := start(req2) // supersedes run1 as current
+		s.NotEqual(run1.RunId, run2.RunId)
+
+		req := newStartRequest(env, tv, workflowID, req1)
+		req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+		retry, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+
+		// The terminate rolls back with the rejected create, so run2 is still running.
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, runIDDedupStatus(s, env, workflowID, run2.RunId))
+	})
+
+	s.Run("dedups on the createAsCurrent path (ALLOW_DUPLICATE over a completed current run)", func(s *WorkflowTestSuite) {
+		// Completed current run: conflict surfaces in createAsCurrent instead of the terminate path.
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdReusePolicy = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1)
+		runIDDedupCompleteWorkflow(s, env, tv)
+		run2 := start(uuid.NewString()) // allowed: run1 has completed; run2 becomes current
+		s.NotEqual(run1.RunId, run2.RunId)
+		runIDDedupCompleteWorkflow(s, env, tv)
+
+		retry := start(req1)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+	})
+
+	s.Run("USE_EXISTING retry returns the original run, not the current run", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string, policy enumspb.WorkflowIdConflictPolicy) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = policy
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1, enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING)
+		run2 := start(uuid.NewString(), enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING)
+		s.NotEqual(run1.RunId, run2.RunId)
+
+		retry := start(req1, enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, runIDDedupStatus(s, env, workflowID, run2.RunId))
+	})
+
+	s.Run("FAIL retry returns the original run instead of AlreadyStarted", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string) (*workflowservice.StartWorkflowExecutionResponse, error) {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
+			return env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		}
+
+		run1, err := start(req1)
+		s.NoError(err)
+		runIDDedupCompleteWorkflow(s, env, tv)
+		run2, err := start(uuid.NewString())
+		s.NoError(err)
+		s.NotEqual(run1.RunId, run2.RunId)
+
+		retry, err := start(req1)
+		s.NoError(err)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, runIDDedupStatus(s, env, workflowID, run2.RunId))
+	})
+
+	s.Run("USE_EXISTING retry after the current run closed returns the original run", func(s *WorkflowTestSuite) {
+		// USE_EXISTING with a completed current run goes through the reuse policy and gets dedup.
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+			req.WorkflowIdReusePolicy = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1)
+		runIDDedupCompleteWorkflow(s, env, tv)
+		run2 := start(uuid.NewString())
+		s.NotEqual(run1.RunId, run2.RunId)
+		runIDDedupCompleteWorkflow(s, env, tv)
+
+		retry := start(req1)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+	})
+
+	s.Run("a continued-as-new run dedups to the original run, not the new one", func(s *WorkflowTestSuite) {
+		// The CAN'd run gets a fresh request ID, so a retry dedups to the chain head.
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1)
+		runIDDedupCompleteWorkflowTask(s, env, tv, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+				ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+					WorkflowType: tv.WorkflowType(),
+					TaskQueue:    tv.TaskQueue(),
+				},
+			},
+		})
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, runIDDedupStatus(s, env, workflowID, run1.RunId))
+
+		// The CAN'd run keeps a random run ID.
+		canRunID := runIDDedupCurrentRunID(s, env, workflowID)
+		s.NotEqual(run1.RunId, canRunID)
+		s.NotEqual(runIDDedupDerivedRunID(env, workflowID, req1), canRunID)
+
+		retry := start(req1)
+		runIDDedupAssertResponse(s, env, retry, workflowID, run1.RunId, enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, runIDDedupStatus(s, env, workflowID, canRunID))
+	})
+
+	s.Run("disabled: the multi-writer gap still creates a duplicate", func(s *WorkflowTestSuite) {
+		// Feature off: a retry of req1 after run1 is superseded creates a new run.
+		env := testcore.NewEnv(s.T(),
+			testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		req1 := uuid.NewString()
+
+		start := func(requestID string) *workflowservice.StartWorkflowExecutionResponse {
+			req := newStartRequest(env, tv, workflowID, requestID)
+			req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING
+			we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.NoError(err)
+			return we
+		}
+
+		run1 := start(req1)
+		start(uuid.NewString()) // supersedes run1
+
+		retry := start(req1) // not deduped: a fresh run, different from run1
+		s.NotEqual(run1.RunId, retry.RunId)
+		s.True(retry.Started)
+	})
+
+	s.Run("retry while the original run is still current returns it", func(s *WorkflowTestSuite) {
+		// Current-run request-ID dedup still works.
+		env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableCrossRunRequestIDDedup, true))
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+		requestID := uuid.NewString()
+
+		we1, err := env.FrontendClient().StartWorkflowExecution(s.Context(), newStartRequest(env, tv, workflowID, requestID))
+		s.NoError(err)
+		we2, err := env.FrontendClient().StartWorkflowExecution(s.Context(), newStartRequest(env, tv, workflowID, requestID))
+		s.NoError(err)
+		s.Equal(we1.RunId, we2.RunId)
+	})
+}
+
+// Helpers take the subtest's suite explicitly since subtests run in parallel.
+
+// runIDDedupCompleteWorkflowTask drives the single pending workflow task with the given commands.
+func runIDDedupCompleteWorkflowTask(
+	s *WorkflowTestSuite,
+	env *testcore.TestEnv,
+	tv *testvars.TestVars,
+	commands ...*commandpb.Command,
+) {
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err := poller.PollAndHandleWorkflowTask(tv,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: commands}, nil
+		})
+	s.NoError(err)
+}
+
+func runIDDedupCompleteWorkflow(s *WorkflowTestSuite, env *testcore.TestEnv, tv *testvars.TestVars) {
+	runIDDedupCompleteWorkflowTask(s, env, tv, &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+		Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+		},
+	})
+}
+
+func runIDDedupDescribe(
+	s *WorkflowTestSuite,
+	env *testcore.TestEnv,
+	workflowID, runID string,
+) *workflowpb.WorkflowExecutionInfo {
+	desc, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID},
+	})
+	s.NoError(err)
+	return desc.GetWorkflowExecutionInfo()
+}
+
+func runIDDedupStatus(
+	s *WorkflowTestSuite,
+	env *testcore.TestEnv,
+	workflowID, runID string,
+) enumspb.WorkflowExecutionStatus {
+	return runIDDedupDescribe(s, env, workflowID, runID).GetStatus()
+}
+
+// runIDDedupDerivedRunID returns the run ID the server derives for requestID.
+func runIDDedupDerivedRunID(env *testcore.TestEnv, workflowID, requestID string) string {
+	return startworkflow.DeriveRunID(
+		env.NamespaceID().String(),
+		workflowID,
+		chasm.WorkflowArchetypeID,
+		requestID,
+		env.GetTestCluster().TestBase().ClusterMetadata.GetClusterID(),
+	)
+}
+
+// runIDDedupCurrentRunID returns the workflow ID's current run; an empty run ID resolves to it.
+func runIDDedupCurrentRunID(s *WorkflowTestSuite, env *testcore.TestEnv, workflowID string) string {
+	return runIDDedupDescribe(s, env, workflowID, "").GetExecution().GetRunId()
+}
+
+// runIDDedupAssertResponse asserts the shape of a dedup hit: Started=true, matching current-run dedup,
+// and a WorkflowExecutionStarted link.
+func runIDDedupAssertResponse(
+	s *WorkflowTestSuite,
+	env *testcore.TestEnv,
+	resp *workflowservice.StartWorkflowExecutionResponse,
+	workflowID string,
+	expectedRunID string,
+	expectedStatus enumspb.WorkflowExecutionStatus,
+) {
+	s.Equal(expectedRunID, resp.RunId)
+	s.True(resp.Started)
+	s.Equal(expectedStatus, resp.Status)
+	s.Equal(expectedRunID, resp.FirstExecutionRunId)
+	s.ProtoEqual(
+		&commonpb.Link_WorkflowEvent{
+			Namespace:  env.Namespace().String(),
+			WorkflowId: workflowID,
+			RunId:      expectedRunID,
+			Reference: &commonpb.Link_WorkflowEvent_EventRef{
+				EventRef: &commonpb.Link_WorkflowEvent_EventReference{
+					EventId:   1,
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+				},
+			},
+		},
+		resp.Link.GetWorkflowEvent(),
+	)
 }
 
 func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting() {
@@ -270,7 +611,7 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 				AttachCompletionCallbacks: true,
 				AttachLinks:               true,
 			},
-			ErrMessage:              "cannot attach more than 1 callbacks to a workflow (1 callbacks already attached)",
+			ErrMessage:              "cannot attach more than 1 callbacks to an execution (1 callbacks already attached)",
 			MaxCallbacksPerWorkflow: 1,
 		},
 	}
@@ -281,8 +622,14 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 				testcore.WithDynamicConfig(callback.AllowedAddresses, allowedAddresses),
 			}
 			if tc.MaxCallbacksPerWorkflow > 0 {
+				// Set both the legacy (HSM) and CHASM callback limits so the limit is
+				// enforced regardless of which callback implementation is active.
 				opts = append(opts, testcore.WithDynamicConfig(
 					dynamicconfig.MaxCallbacksPerWorkflow,
+					tc.MaxCallbacksPerWorkflow,
+				))
+				opts = append(opts, testcore.WithDynamicConfig(
+					callback.MaxPerExecution,
 					tc.MaxCallbacksPerWorkflow,
 				))
 			}
@@ -319,8 +666,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 				we0.Link.GetWorkflowEvent(),
 			)
 
-			historyEvents := env.GetHistory(
-				env.Namespace().String(),
+			historyEvents := env.RequireHistory(
+				s,
 				&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 			)
 			s.EqualHistoryEvents(
@@ -361,8 +708,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 			we1, err1 := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 			if tc.ErrMessage != "" {
 				s.ErrorContains(err1, tc.ErrMessage)
-				historyEvents = env.GetHistory(
-					env.Namespace().String(),
+				historyEvents = env.RequireHistory(
+					s,
 					&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 				)
 				s.EqualHistoryEvents(
@@ -393,8 +740,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 				we1.Link.GetWorkflowEvent(),
 			)
 
-			historyEvents = env.GetHistory(
-				env.Namespace().String(),
+			historyEvents = env.RequireHistory(
+				s,
 				&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 			)
 			s.EqualHistoryEvents(
@@ -518,8 +865,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 		we1.Link.GetWorkflowEvent(),
 	)
 
-	historyEvents := env.GetHistory(
-		env.Namespace().String(),
+	historyEvents := env.RequireHistory(
+		s,
 		&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 	)
 	s.EqualHistoryEvents(
@@ -554,8 +901,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 	)
 
 	// History events must be the same as before.
-	historyEvents = env.GetHistory(
-		env.Namespace().String(),
+	historyEvents = env.RequireHistory(
+		s,
 		&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 	)
 	s.EqualHistoryEvents(
@@ -648,8 +995,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 	)
 
 	// Since OnConflictOptions is nil, no history event is added.
-	historyEvents := env.GetHistory(
-		env.Namespace().String(),
+	historyEvents := env.RequireHistory(
+		s,
 		&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 	)
 	s.EqualHistoryEvents(
@@ -684,8 +1031,8 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_UseExisting_OnConflictOpt
 		we2.Link.GetWorkflowEvent(),
 	)
 
-	historyEvents = env.GetHistory(
-		env.Namespace().String(),
+	historyEvents = env.RequireHistory(
+		s,
 		&commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: we0.RunId},
 	)
 	s.EqualHistoryEvents(
@@ -1031,7 +1378,7 @@ func (s *WorkflowTestSuite) TestTerminateWorkflow() {
 	var historyEvents []*historypb.HistoryEvent
 GetHistoryLoop:
 	for range 10 {
-		historyEvents = env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+		historyEvents = env.RequireHistory(s, &commonpb.WorkflowExecution{
 			WorkflowId: tv.WorkflowID(),
 			RunId:      we.RunId,
 		})
@@ -1134,7 +1481,7 @@ func (s *WorkflowTestSuite) TestTerminateWorkflowOnMessageTooLargeFailure() {
 	})
 	s.NoError(err)
 
-	historyEvents := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	historyEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: tv.WorkflowID(),
 		RunId:      we.RunId,
 	})
@@ -1419,7 +1766,7 @@ func (s *WorkflowTestSuite) TestWorkflowTaskAndActivityTaskTimeoutsWorkflow() {
 				tag.Error(err))
 		}
 		if err != nil {
-			s.PrintHistoryEventsCompact(env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+			s.PrintHistoryEventsCompact(env.RequireHistory(s, &commonpb.WorkflowExecution{
 				WorkflowId: tv.WorkflowID(),
 				RunId:      we.RunId,
 			}))
@@ -1525,7 +1872,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetry() {
 	for i := 1; i <= maximumAttempts; i++ {
 		_, err := poller.PollAndProcessWorkflowTask()
 		s.NoError(err)
-		events := env.GetHistory(env.Namespace().String(), executions[i-1])
+		events := env.RequireHistory(s, executions[i-1])
 		if i == maximumAttempts {
 			s.EqualHistoryEvents(fmt.Sprintf(`
   1 WorkflowExecutionStarted {"Attempt":%d}
@@ -1557,7 +1904,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetry() {
 
 	// Check run id links
 	for i := range maximumAttempts {
-		events := env.GetHistory(env.Namespace().String(), executions[i])
+		events := env.RequireHistory(s, executions[i])
 		switch i {
 		case 0:
 			s.EqualHistoryEvents(fmt.Sprintf(`
@@ -1676,7 +2023,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetryFailures() {
 
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events := env.GetHistory(env.Namespace().String(), executions[0])
+	events := env.RequireHistory(s, executions[0])
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted {"Attempt":1}
   2 WorkflowTaskScheduled
@@ -1686,7 +2033,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetryFailures() {
 
 	_, err = poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events = env.GetHistory(env.Namespace().String(), executions[1])
+	events = env.RequireHistory(s, executions[1])
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted {"Attempt":2}
   2 WorkflowTaskScheduled
@@ -1696,7 +2043,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetryFailures() {
 
 	_, err = poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events = env.GetHistory(env.Namespace().String(), executions[2])
+	events = env.RequireHistory(s, executions[2])
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted {"Attempt":3}
   2 WorkflowTaskScheduled
@@ -1743,7 +2090,7 @@ func (s *WorkflowTestSuite) TestWorkflowRetryFailures() {
 
 	_, err = poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events = env.GetHistory(env.Namespace().String(), executions[0])
+	events = env.RequireHistory(s, executions[0])
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted {"Attempt":1}
   2 WorkflowTaskScheduled
@@ -1917,6 +2264,359 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_InternalTaskQueue() {
 		s.Contains(opErrs[0].Error(), errorMessageKeyword)
 	})
 
+}
+
+// TestStartWorkflowExecution_FirstExecutionRunId covers the contract that StartWorkflowExecution
+// (both the response and the WorkflowExecutionAlreadyStarted error) carries first_execution_run_id
+// pointing at the head of the continue-as-new chain. For workflows that have never been continued
+// as new, this should equal the current run id; the chained case is covered in continue_as_new_test.go.
+func (s *WorkflowTestSuite) TestStartWorkflowExecution_FirstExecutionRunId() {
+	s.Run("brand new start", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		req := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         testcore.RandomizeStr(s.T().Name()),
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+		requireStartedAndRunning(s.T(), we)
+		s.Equal(we.RunId, we.FirstExecutionRunId)
+	})
+
+	s.Run("use existing dedup", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		req := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         testcore.RandomizeStr(s.T().Name()),
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+
+		req.RequestId = uuid.NewString()
+		req.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+		we1, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+		requireNotStartedButRunning(s.T(), we1)
+		s.Equal(we0.RunId, we1.RunId)
+		s.Equal(we0.RunId, we1.FirstExecutionRunId)
+	})
+
+	s.Run("fail policy error carries first execution run id", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		req := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         testcore.RandomizeStr(s.T().Name()),
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+
+		req.RequestId = uuid.NewString()
+		// Default conflict policy is FAIL.
+		_, err = env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		var already *serviceerror.WorkflowExecutionAlreadyStarted
+		s.ErrorAs(err, &already)
+		s.Equal(we0.RunId, already.RunId)
+		s.Equal(we0.RunId, already.FirstExecutionRunId)
+	})
+
+	s.Run("retried request dedup", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		req := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         testcore.RandomizeStr(s.T().Name()),
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+
+		// Re-issue with same RequestId: server dedupes against the started request.
+		we1, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+		s.Equal(we0.RunId, we1.RunId)
+		s.Equal(we0.RunId, we1.FirstExecutionRunId)
+	})
+}
+
+// TestStartWorkflowExecution_FirstExecutionRunId_AfterRetry verifies that when a workflow has been
+// retried (creating a new run with the same workflow id), a subsequent StartWorkflowExecution with
+// the FAIL conflict policy fails with WorkflowExecutionAlreadyStarted, and that error reports the
+// original (first attempt) run id in FirstExecutionRunId — not the retry's run id.
+func (s *WorkflowTestSuite) TestStartWorkflowExecution_FirstExecutionRunId_AfterRetry() {
+	env := testcore.NewEnv(s.T())
+	tv := testvars.New(s.T())
+	workflowID := testcore.RandomizeStr(s.T().Name())
+
+	startReq := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          workflowID,
+		WorkflowType:        tv.WorkflowType(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(1 * time.Second),
+		Identity:            tv.WorkerIdentity(),
+		RetryPolicy: &commonpb.RetryPolicy{
+			InitialInterval:    durationpb.New(1 * time.Second),
+			MaximumInterval:    durationpb.New(1 * time.Second),
+			MaximumAttempts:    3,
+			BackoffCoefficient: 1.0,
+		},
+	}
+	we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+	s.NoError(err)
+	originalRunID := we0.RunId
+	s.Equal(originalRunID, we0.FirstExecutionRunId)
+
+	// Fail the first attempt so the server creates a retry run.
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{
+					FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{
+						Failure: failure.NewServerFailure("retryable", false),
+					},
+				},
+			}},
+		}, nil
+	})
+	s.NoError(err)
+
+	// Wait for the retry run to be current and confirm it differs from the original.
+	var retryRunID string
+	s.Await(func(s *WorkflowTestSuite) {
+		desc, derr := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
+		})
+		s.NoError(derr)
+		retryRunID = desc.WorkflowExecutionInfo.Execution.GetRunId()
+		s.NotEqual(originalRunID, retryRunID)
+		s.NotEmpty(retryRunID)
+	})
+
+	// FAIL policy: error must surface the original run id as the first execution run id.
+	failReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	failReq.RequestId = uuid.NewString()
+	failReq.RetryPolicy = nil
+	failReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
+	_, err = env.FrontendClient().StartWorkflowExecution(s.Context(), failReq)
+	var already *serviceerror.WorkflowExecutionAlreadyStarted
+	s.ErrorAs(err, &already)
+	s.Equal(retryRunID, already.RunId)
+	s.Equal(originalRunID, already.FirstExecutionRunId)
+}
+
+// TestStartWorkflowExecution_FirstExecutionRunId_AfterReset verifies that after a workflow is
+// reset, a StartWorkflowExecution against the reset workflow (with FAIL or USE_EXISTING) reports
+// the original run id as FirstExecutionRunId — not the reset's new run id.
+func (s *WorkflowTestSuite) TestStartWorkflowExecution_FirstExecutionRunId_AfterReset() {
+	env := testcore.NewEnv(s.T())
+	tv := testvars.New(s.T())
+	workflowID := testcore.RandomizeStr(s.T().Name())
+
+	startReq := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          workflowID,
+		WorkflowType:        tv.WorkflowType(),
+		TaskQueue:           tv.TaskQueue(),
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(1 * time.Second),
+		Identity:            tv.WorkerIdentity(),
+	}
+	we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+	s.NoError(err)
+	originalRunID := we0.RunId
+
+	// Drive one workflow task so there is a WorkflowTaskCompleted to reset to. Don't complete the
+	// workflow — we need it to be resetable to a non-trivial point.
+	var firstWTCompletedEventID int64
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+				Attributes: &commandpb.Command_StartTimerCommandAttributes{
+					StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+						TimerId:            "t1",
+						StartToFireTimeout: durationpb.New(time.Hour),
+					},
+				},
+			}},
+		}, nil
+	})
+	s.NoError(err)
+
+	events := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: originalRunID})
+	for _, ev := range events {
+		if ev.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			firstWTCompletedEventID = ev.GetEventId()
+		}
+	}
+	s.NotZero(firstWTCompletedEventID)
+
+	resetResp, err := env.FrontendClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: originalRunID},
+		Reason:                    "test reset preserves FirstExecutionRunId",
+		WorkflowTaskFinishEventId: firstWTCompletedEventID,
+		RequestId:                 uuid.NewString(),
+	})
+	s.NoError(err)
+	resetRunID := resetResp.RunId
+	s.NotEqual(originalRunID, resetRunID)
+
+	// FAIL policy: error references the reset (current) run, but first-execution stays at the head.
+	failReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	failReq.RequestId = uuid.NewString()
+	failReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
+	_, err = env.FrontendClient().StartWorkflowExecution(s.Context(), failReq)
+	var already *serviceerror.WorkflowExecutionAlreadyStarted
+	s.ErrorAs(err, &already)
+	s.Equal(resetRunID, already.RunId)
+	s.Equal(originalRunID, already.FirstExecutionRunId)
+
+	// USE_EXISTING: response references the reset run id, FirstExecutionRunId == head.
+	useExisting := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	useExisting.RequestId = uuid.NewString()
+	useExisting.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+	we2, err := env.FrontendClient().StartWorkflowExecution(s.Context(), useExisting)
+	s.NoError(err)
+	s.False(we2.Started)
+	s.Equal(resetRunID, we2.RunId)
+	s.Equal(originalRunID, we2.FirstExecutionRunId)
+}
+
+// TestSignalWithStartWorkflowExecution_FirstExecutionRunId verifies that the
+// SignalWithStartWorkflowExecution response and (under FAIL conflict policy) error both carry
+// FirstExecutionRunId of the head-of-chain run, matching the contract from StartWorkflowExecution.
+func (s *WorkflowTestSuite) TestSignalWithStartWorkflowExecution_FirstExecutionRunId() {
+	s.Run("brand new start via SignalWithStart", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		req := &workflowservice.SignalWithStartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         testcore.RandomizeStr(s.T().Name()),
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			SignalName:         "sig",
+			SignalInput:        payloads.EncodeString("x"),
+			Identity:           tv.WorkerIdentity(),
+		}
+		resp, err := env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), req)
+		s.NoError(err)
+		s.True(resp.Started)
+		s.Equal(resp.RunId, resp.FirstExecutionRunId)
+	})
+
+	s.Run("signal existing workflow returns first execution run id", func(s *WorkflowTestSuite) {
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+
+		startReq := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         workflowID,
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+		s.NoError(err)
+
+		swsReq := &workflowservice.SignalWithStartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         workflowID,
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			SignalName:         "sig",
+			SignalInput:        payloads.EncodeString("x"),
+			Identity:           tv.WorkerIdentity(),
+		}
+		resp, err := env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), swsReq)
+		s.NoError(err)
+		s.False(resp.Started)
+		s.Equal(we0.RunId, resp.RunId)
+		s.Equal(we0.RunId, resp.FirstExecutionRunId)
+	})
+
+	s.Run("reject duplicate on completed workflow carries first execution run id", func(s *WorkflowTestSuite) {
+		// SignalWithStart does not accept WORKFLOW_ID_CONFLICT_POLICY_FAIL, so the AlreadyStarted
+		// error path is reached via WorkflowIdReusePolicy REJECT_DUPLICATE against a completed run.
+		env := testcore.NewEnv(s.T())
+		tv := testvars.New(s.T())
+		workflowID := testcore.RandomizeStr(s.T().Name())
+
+		startReq := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:          uuid.NewString(),
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         workflowID,
+			WorkflowType:       tv.WorkflowType(),
+			TaskQueue:          tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			Identity:           tv.WorkerIdentity(),
+		}
+		we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+		s.NoError(err)
+
+		// Terminate the workflow so it's completed (FAILED/TERMINATED) — this triggers the reuse-policy branch on the next start.
+		_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
+			Reason:            "test",
+			Identity:          tv.WorkerIdentity(),
+		})
+		s.NoError(err)
+
+		swsReq := &workflowservice.SignalWithStartWorkflowExecutionRequest{
+			RequestId:             uuid.NewString(),
+			Namespace:             env.Namespace().String(),
+			WorkflowId:            workflowID,
+			WorkflowType:          tv.WorkflowType(),
+			TaskQueue:             tv.TaskQueue(),
+			WorkflowRunTimeout:    durationpb.New(100 * time.Second),
+			SignalName:            "sig",
+			SignalInput:           payloads.EncodeString("x"),
+			Identity:              tv.WorkerIdentity(),
+			WorkflowIdReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		}
+		_, err = env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), swsReq)
+		var already *serviceerror.WorkflowExecutionAlreadyStarted
+		s.ErrorAs(err, &already)
+		s.Equal(we0.RunId, already.RunId)
+		s.Equal(we0.RunId, already.FirstExecutionRunId)
+	})
 }
 
 func requireNotStartedButRunning(t *testing.T, resp *workflowservice.StartWorkflowExecutionResponse) {

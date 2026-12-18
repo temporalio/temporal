@@ -28,44 +28,91 @@ func newHandler(logger log.Logger, specBuilder *legacyscheduler.SpecBuilder) *ha
 	}
 }
 
+func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (bool, error) {
+	return chasm.ReadComponent(
+		ctx,
+		chasm.NewComponentRef[*Scheduler](
+			chasm.ExecutionKey{
+				NamespaceID: namespaceID,
+				BusinessID:  scheduleID,
+			},
+		),
+		func(s *Scheduler, _ chasm.Context, _ *struct{}) (bool, error) {
+			return s.IsSentinel(), nil
+		},
+		(*struct{})(nil),
+	)
+}
+
+// closeOwnSentinel closes the sentinel at runID so the caller can retry its
+// create. The caller must have verified the sentinel was written by a V1-path
+// attempt of the same CreateSchedule request; that attempt can't finish, since
+// the caller's V2 path already holds or blocks the V1 key.
+func closeOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID string) error {
+	_, _, err := chasm.UpdateComponent(
+		ctx,
+		chasm.NewComponentRef[*Scheduler](chasm.ExecutionKey{
+			NamespaceID: namespaceID,
+			BusinessID:  scheduleID,
+			RunID:       runID,
+		}),
+		func(s *Scheduler, ctx chasm.MutableContext, _ struct{}) (struct{}, error) {
+			if !s.IsSentinel() {
+				return struct{}{}, serviceerror.NewAlreadyExistsf("schedule %q is already registered", scheduleID)
+			}
+			if !s.Closed {
+				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed for retry by the same request")
+				s.Closed = true
+			}
+			return struct{}{}, nil
+		},
+		struct{}{},
+	)
+	return err
+}
+
 func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateScheduleRequest) (resp *schedulerpb.CreateScheduleResponse, err error) {
 	defer log.CapturePanic(h.logger, &err)
 
-	_, err = chasm.StartExecution(
-		ctx,
-		chasm.ExecutionKey{
-			NamespaceID: req.NamespaceId,
-			BusinessID:  req.FrontendRequest.ScheduleId,
-		},
-		CreateScheduler,
-		req,
-		chasm.WithRequestID(req.FrontendRequest.RequestId),
-	)
+	requestID := req.FrontendRequest.RequestId
+	start := func() error {
+		_, err := chasm.StartExecution(
+			ctx,
+			chasm.ExecutionKey{
+				NamespaceID: req.NamespaceId,
+				BusinessID:  req.FrontendRequest.ScheduleId,
+			},
+			CreateScheduler,
+			req,
+			chasm.WithRequestID(requestID),
+		)
+		return err
+	}
 
-	var alreadyStartedErr *chasm.ExecutionAlreadyStartedError
-	if errors.As(err, &alreadyStartedErr) {
+	err = start()
+	// A V1-path attempt of this same request left its sentinel at this key.
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok &&
+		requestID != "" && alreadyStarted.CurrentRequestID == SentinelRequestID(requestID) {
+		h.logger.Info("CreateSchedule: closing CHASM sentinel written by this request",
+			tag.ScheduleID(req.FrontendRequest.ScheduleId),
+			tag.WorkflowNamespaceID(req.NamespaceId),
+			tag.RequestID(requestID))
+		if err = closeOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID); err == nil {
+			err = start()
+		}
+	}
+
+	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// Check if the existing schedule is a sentinel.
 		//
 		// TODO lina@ - this can be removed (as well as all other sentinel business)
 		// after fully migrated to CHASM schedulers.
-		_, readErr := chasm.ReadComponent(
-			ctx,
-			chasm.NewComponentRef[*Scheduler](
-				chasm.ExecutionKey{
-					NamespaceID: req.NamespaceId,
-					BusinessID:  req.FrontendRequest.ScheduleId,
-				},
-			),
-			func(s *Scheduler, ctx chasm.Context, _ *struct{}) (*struct{}, error) {
-				if s.IsSentinel() {
-					return nil, ErrSentinel
-				}
-				return nil, nil
-			},
-			(*struct{})(nil),
-		)
+		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId)
 		if readErr != nil {
-			return nil, readErr // Returns ErrSentinel (404) if sentinel
+			return nil, readErr
+		}
+		if isSentinel {
+			return nil, ErrSentinel
 		}
 		return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.FrontendRequest.ScheduleId)
 	}
@@ -93,36 +140,20 @@ func (h *handler) CreateFromMigrationState(ctx context.Context, req *schedulerpb
 		req,
 	)
 
-	var alreadyStartedErr *chasm.ExecutionAlreadyStartedError
-	if errors.As(err, &alreadyStartedErr) {
+	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// Check if the existing schedule is a sentinel. Sentinels are
 		// auto-deleted SentinelIdleTime after schedule creation; the
 		// V1 schedule will keep retrying migration until it expires.
-		_, readErr := chasm.ReadComponent(
-			ctx,
-			chasm.NewComponentRef[*Scheduler](
-				chasm.ExecutionKey{
-					NamespaceID: req.NamespaceId,
-					BusinessID:  scheduleID,
-				},
-			),
-			func(s *Scheduler, ctx chasm.Context, _ *struct{}) (*struct{}, error) {
-				if s.IsSentinel() {
-					return nil, ErrSentinel
-				}
-				return nil, nil
-			},
-			(*struct{})(nil),
-		)
+		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, scheduleID)
 		if readErr != nil {
-			if errors.Is(readErr, ErrSentinel) {
-				h.logger.Warn(
-					fmt.Sprintf("Migration blocked by sentinel schedule; sentinel will auto-delete %v after schedule creation", SentinelIdleTime),
-					tag.NewStringTag("schedule-id", scheduleID),
-				)
-				return nil, ErrSentinelBlocked
-			}
 			return nil, readErr
+		}
+		if isSentinel {
+			h.logger.Warn(
+				fmt.Sprintf("Migration blocked by sentinel schedule; sentinel will auto-delete %v after schedule creation", SentinelIdleTime),
+				tag.NewStringTag("schedule-id", scheduleID),
+			)
+			return nil, ErrSentinelBlocked
 		}
 		return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", scheduleID)
 	}
@@ -141,10 +172,10 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 		},
 		CreateSentinelFn,
 		req,
+		chasm.WithRequestID(SentinelRequestID(req.RequestId)),
 	)
 
-	var alreadyStartedErr *chasm.ExecutionAlreadyStartedError
-	if errors.As(err, &alreadyStartedErr) {
+	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// If a sentinel already exists, succeed idempotently.
 		// If a real scheduler exists, fail.
 		_, readErr := chasm.ReadComponent(
@@ -185,7 +216,14 @@ func (h *handler) UpdateSchedule(ctx context.Context, req *schedulerpb.UpdateSch
 		),
 		(*Scheduler).Update,
 		req,
+		chasm.WithRequestID(req.FrontendRequest.RequestId),
 	)
+	if errors.Is(err, chasm.ErrRequestIDAlreadyUsed) {
+		// A retry of a request that already succeeded.
+		return &schedulerpb.UpdateScheduleResponse{
+			FrontendResponse: &workflowservice.UpdateScheduleResponse{},
+		}, nil
+	}
 	return resp, err
 }
 
@@ -202,7 +240,14 @@ func (h *handler) PatchSchedule(ctx context.Context, req *schedulerpb.PatchSched
 		),
 		(*Scheduler).Patch,
 		req,
+		chasm.WithRequestID(req.FrontendRequest.RequestId),
 	)
+	if errors.Is(err, chasm.ErrRequestIDAlreadyUsed) {
+		// A retry of a request that already succeeded.
+		return &schedulerpb.PatchScheduleResponse{
+			FrontendResponse: &workflowservice.PatchScheduleResponse{},
+		}, nil
+	}
 	return resp, err
 }
 
@@ -234,12 +279,14 @@ func (h *handler) MigrateToWorkflow(ctx context.Context, req *schedulerpb.Migrat
 				BusinessID:  req.ScheduleId,
 			},
 		),
-		(*Scheduler).MigrateToWorkflow,
+		func(s *Scheduler, ctx chasm.MutableContext, req *schedulerpb.MigrateToWorkflowRequest) (*schedulerpb.MigrateToWorkflowResponse, error) {
+			if s.IsSentinel() {
+				return nil, ErrSentinelBlocked
+			}
+			return s.MigrateToWorkflow(ctx, req)
+		},
 		req,
 	)
-	if errors.Is(err, ErrSentinel) {
-		return nil, ErrSentinelBlocked
-	}
 	return resp, err
 }
 

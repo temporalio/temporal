@@ -2,6 +2,7 @@ package reapplyevents
 
 import (
 	"context"
+	"slices"
 
 	"github.com/google/uuid"
 	historypb "go.temporal.io/api/history/v1"
@@ -81,22 +82,30 @@ func Invoke(
 			}
 
 			if !mutableState.IsWorkflowExecutionRunning() {
+				if !slices.ContainsFunc(toReapplyEvents, func(event *historypb.HistoryEvent) bool {
+					return ndc.CanReapplyOnReset(shardContext.StateMachineRegistry(), event)
+				}) {
+					// For a closed workflow, if none of the events can be reapplied (e.g. no signal, no update, etc.), skip reset.
+					return &api.UpdateWorkflowAction{
+						Noop:               true,
+						CreateWorkflowTask: false,
+					}, nil
+				}
+
 				// need to reset target workflow (which is also the current workflow)
 				// to accept events to be reapplied
 				baseRunID := mutableState.GetExecutionState().GetRunId()
 				resetRunID := uuid.New()
-				baseRebuildLastEventID := mutableState.GetLastCompletedWorkflowTaskStartedEventId()
-
-				// TODO when https://github.com/uber/cadence/issues/2420 is finished, remove this block,
-				//  since cannot reapply event to a finished workflow which had no workflow tasks started
+				baseRebuildLastEventID, err := ndc.GetEventsReapplicationResetEventID(ctx, shardContext, mutableState)
+				if err != nil {
+					return nil, err
+				}
 				if baseRebuildLastEventID == common.EmptyEventID {
-					shardContext.GetLogger().Warn("cannot reapply event to a finished workflow with no workflow task",
-						tag.WorkflowNamespaceID(namespaceID.String()),
+					shardContext.GetLogger().Warn("Cannot reset workflow without a workflow task. Ignoring reapply events.",
 						tag.WorkflowID(workflowID),
+						tag.WorkflowRunID(baseRunID),
 					)
-					metrics.EventReapplySkippedCount.With(shardContext.GetMetricsHandler()).Record(
-						1,
-						metrics.OperationTag(metrics.HistoryReapplyEventsScope))
+					metrics.EventReapplySkippedCount.With(shardContext.GetMetricsHandler()).Record(1, metrics.OperationTag(metrics.HistoryReapplyEventsScope))
 					return &api.UpdateWorkflowAction{
 						Noop:               true,
 						CreateWorkflowTask: false,
@@ -121,6 +130,10 @@ func Invoke(
 					wcache.NoopReleaseFn,
 				)
 
+				var resetRequestID string
+				if shardContext.GetConfig().EnableResetWorkflowRequestIDDeduplication(namespaceEntry.Name().String()) {
+					resetRequestID = uuid.New().String()
+				}
 				err = workflowResetter.ResetWorkflow(
 					ctx,
 					namespaceID,
@@ -131,6 +144,7 @@ func Invoke(
 					baseRebuildLastEventVersion,
 					baseNextEventID,
 					resetRunID.String(),
+					resetRequestID,
 					baseWorkflow,
 					baseWorkflow,
 					ndc.EventsReapplicationResetWorkflowReason,

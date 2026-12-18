@@ -3,12 +3,16 @@ package matching
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -18,11 +22,14 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/number"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/common/worker_versioning"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -41,28 +48,163 @@ type ScaleManagerSuite struct {
 	sm       *scaleManager
 	settings dynamicconfig.PartitionScaleManagerSettings
 
+	// metricsHandler is wired into the manager. It defaults to Noop (gauge
+	// emission is enabled whenever the handler isn't the Noop handler, so gauges
+	// are off by default). A test that asserts on emitted gauges sets
+	// s.metricsHandler = s.capture before startManager.
+	metricsHandler metrics.Handler
+	capture        *metricstest.CaptureHandler
+
 	// newTarget counts "new target" logs, which are also used for test synchronization
 	newTarget *testlogger.Expectation
+
+	userDataValue *persistencespb.VersionedTaskQueueUserData
+	userDataErr   error
 }
 
 func TestScaleManagerSuite(t *testing.T) {
 	suite.Run(t, new(ScaleManagerSuite))
 }
 
+func TestScaleManagerAddedTasksBatchThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		currentWrite    int32
+		callsBeforeWake int
+	}{
+		{name: "current write", currentWrite: 2, callsBeforeWake: 3},
+		{name: "estimate fallback", callsBeforeWake: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := &scaleManager{batchSize: 5, wakeup: make(chan struct{}, 1)}
+			sm.currentWrite.Store(tc.currentWrite)
+			for range tc.callsBeforeWake {
+				sm.AddedTasks(3)
+			}
+			require.Empty(t, sm.wakeup)
+
+			sm.AddedTasks(3)
+			require.Len(t, sm.wakeup, 1)
+		})
+	}
+}
+
+func TestScaleManagerCooldownPreservesSteadyArrivalRate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		maxRate float32
+	}{
+		{name: "short cooldown control", maxRate: 100},
+		{name: "default cooldown", maxRate: 0.33},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testScaleManagerSteadyArrivalRate(t, tc.maxRate)
+		})
+	}
+}
+
+func testScaleManagerSteadyArrivalRate(t *testing.T, maxRate float32) {
+	t.Helper()
+	ts := clock.NewEventTimeSource()
+	logger := log.NewNoopLogger()
+	scaler := newSimplePartitionScaler(
+		dynamicconfig.GetTypedPropertyFn(dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Ups: []dynamicconfig.SimplePartitionScalerThreshold{
+				{TargetRate: 500, Window: 10 * time.Second},
+				{TargetRate: 600, Window: 5 * time.Second},
+				{TargetRate: 800, Window: 2 * time.Second},
+			},
+			Downs: []dynamicconfig.SimplePartitionScalerThreshold{
+				{TargetRate: 100, Window: 4 * time.Minute},
+			},
+			BacklogCap: 2_000_000,
+			Min:        1,
+			Max:        200,
+		}), nil, ts, logger, metrics.NoopMetricsHandler,
+	)
+	settings := dynamicconfig.PartitionScaleManagerSettings{
+		Enabled: true, MaxRate: maxRate, BatchSize: 100,
+		ShrinkRatio: 0.1, ShrinkDelta: 8,
+	}
+	ctrl := gomock.NewController(t)
+	userData := NewMockuserDataManager(ctrl)
+	userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+	db := NewMockscaleDB(ctrl)
+	var persisted *persistencespb.PartitionScaleState
+	db.EXPECT().UpdateScaleState(gomock.Any(), true).DoAndReturn(
+		func(state *persistencespb.PartitionScaleState, _ bool) error {
+			persisted = common.CloneProto(state)
+			return nil
+		},
+	).AnyTimes()
+	sm := newScaleManager(
+		context.Background(),
+		tqid.MustNormalPartitionFromRpcName("tq", "ns-id", enumspb.TASK_QUEUE_TYPE_WORKFLOW),
+		logger, metrics.NoopMetricsHandler, userData, nil, scaler, ts,
+		dynamicconfig.GetTypedPropertyFn(settings), dynamicconfig.GetIntPropertyFn(1),
+		dynamicconfig.GetBoolPropertyFn(false),
+	)
+	// Drive the worker's wakeup branch synchronously so fake-clock advances cannot
+	// race with scaler calls or persistence. No background worker is started.
+	sm.scaleDB = db
+	sm.setState(&persistencespb.PartitionScaleState{Target: 1}, settings)
+	sm.callScaler()
+	addSteadyTasks := func(ticks int) {
+		for range ticks {
+			ts.Advance(100 * time.Millisecond)
+			for range 100 {
+				sm.AddedTasks(1)
+			}
+			select {
+			case <-sm.wakeup:
+				sm.callScaler()
+			default:
+			}
+		}
+	}
+
+	// Warm the Up windows at 1,000 tasks/s. The first persisted decision comes once the longest
+	// (10s) is full; a partial Down window doesn't hold it back.
+	addSteadyTasks(100)
+	require.NotNil(t, persisted)
+	require.Equal(t, int32(2), persisted.Target)
+	require.True(t, ts.Now().Before(sm.nextDecision), "warmup must enter cooldown")
+
+	// Once the pending batch crosses its threshold, each further arrival wakes
+	// the worker. The first 100ms tick after the default ~3.03s cooldown is 3.1s.
+	addSteadyTasks(31)
+	require.LessOrEqual(t, sm.batch.Load(), int64(100), "cooldown backlog must have reached the real scaler")
+	rate, full := scaler.upTrackers[2*time.Second].rateAndFull()
+	require.True(t, full)
+	// One 200ms tracker bucket at this arrival rate permits 100 tasks/s of
+	// boundary error. Cooldown must not turn steady arrivals into a rate spike.
+	require.InDelta(t, 1000, rate, 100, "steady 1,000 tasks/s must retain its arrival timing across cooldown")
+	require.Equal(t, int32(2), persisted.Target)
+}
+
 func (s *ScaleManagerSuite) SetupTest() {
 	s.ProtoAssertions = protorequire.New(s.T())
+	s.userDataValue = nil
+	s.userDataErr = nil
 	s.controller = gomock.NewController(s.T())
 	s.scaler = NewMockPartitionScaler(s.controller)
 	s.scaleDB = NewMockscaleDB(s.controller)
 	s.userData = NewMockuserDataManager(s.controller)
+	s.userData.EXPECT().GetUserData().DoAndReturn(func() (*persistencespb.VersionedTaskQueueUserData, chan struct{}, error) {
+		return s.userDataValue, nil, s.userDataErr
+	}).AnyTimes()
 	s.matching = matchingservicemock.NewMockMatchingServiceClient(s.controller)
 	s.timeSource = clock.NewEventTimeSource()
+	s.capture = metricstest.NewCaptureHandler()
+	s.metricsHandler = metrics.NoopMetricsHandler
 
 	// scaler.Stop is called from sm.Stop in TearDownTest, but only if the test
 	// actually started the manager.
 	s.scaler.EXPECT().Stop().AnyTimes()
 
 	s.settings = dynamicconfig.PartitionScaleManagerSettings{
+		Enabled:            true,
 		MaxRate:            10,  // 100ms cooldown
 		ShrinkRatio:        1.0, // no shrink limit by default
 		ShrinkDelta:        100, // no shrink limit by default
@@ -100,14 +242,14 @@ func (s *ScaleManagerSuite) startManagerWithLogger(
 		context.Background(),
 		tqid.MustNormalPartitionFromRpcName("tq", "ns-id", enumspb.TASK_QUEUE_TYPE_WORKFLOW),
 		logger,
-		metrics.NoopMetricsHandler,
+		s.metricsHandler,
 		s.userData,
 		s.matching,
 		s.scaler,
 		s.timeSource,
 		dynamicconfig.GetTypedPropertyFn(s.settings),
 		dynamicconfig.GetIntPropertyFn(writePartitions),
-		dynamicconfig.GetBoolPropertyFn(false),
+		func() bool { return s.metricsHandler != metrics.NoopMetricsHandler },
 	)
 	s.sm.Start(initial, s.scaleDB)
 }
@@ -115,9 +257,9 @@ func (s *ScaleManagerSuite) startManagerWithLogger(
 // fireBackgroundTimer waits for the worker to register its periodic timer and
 // then advances the fake clock past the timer's deadline.
 func (s *ScaleManagerSuite) fireBackgroundTimer() {
-	await.RequireTruef(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
-		time.Second, time.Millisecond,
-		"worker never registered a periodic timer")
+	await.RequireTrue(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond),
+		await.Messagef("worker never registered a periodic timer"))
 	// BackgroundInterval has up to 5% jitter; advance comfortably past it.
 	s.timeSource.Advance(s.settings.BackgroundInterval*2 + time.Millisecond)
 }
@@ -155,8 +297,8 @@ func assertNoRecv[T any](s *ScaleManagerSuite, ch <-chan T, d time.Duration, msg
 
 func waitLogMatches(s *ScaleManagerSuite, e *testlogger.Expectation, count int64, msg string) {
 	s.T().Helper()
-	await.RequireTruef(s.T(), func() bool { return e.MatchCount() == count },
-		time.Second, time.Millisecond, "%s", msg)
+	await.RequireTrue(s.T(), func() bool { return e.MatchCount() == count },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("%s", msg))
 }
 
 // assertNoNewLogs asserts that no new matching log is emitted during d, i.e. the
@@ -171,8 +313,102 @@ func assertNoNewLogs(s *ScaleManagerSuite, e *testlogger.Expectation, d time.Dur
 
 // --- tests ---
 
+func (s *ScaleManagerSuite) TestVersionsForDescribe() {
+	legacyActive := &deploymentspb.WorkerDeploymentVersion{
+		DeploymentName: "legacy-deployment",
+		BuildId:        "active",
+	}
+	s.userDataValue = &persistencespb.VersionedTaskQueueUserData{
+		Data: &persistencespb.TaskQueueUserData{
+			PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+				int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {
+					DeploymentData: &persistencespb.DeploymentData{
+						Versions: []*deploymentspb.DeploymentVersionData{
+							{Version: legacyActive, Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE},
+							{
+								Version: &deploymentspb.WorkerDeploymentVersion{
+									DeploymentName: "legacy-deployment",
+									BuildId:        "drained",
+								},
+								Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED,
+							},
+						},
+						DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
+							"new-deployment": {
+								Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{
+									"active":  {Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE},
+									"deleted": {Deleted: true},
+									"drained": {Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED},
+								},
+							},
+							"legacy-deployment": {
+								Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{
+									"active": {Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	s.startManager(1, nil)
+
+	versions, err := s.sm.versionsForDescribe()
+
+	s.Require().NoError(err)
+	s.ElementsMatch([]string{
+		worker_versioning.WorkerDeploymentVersionToStringV32(legacyActive),
+		worker_versioning.BuildIDToStringV32("new-deployment", "active"),
+	}, versions)
+}
+
+func (s *ScaleManagerSuite) TestUserDataErrorPreservesBacklogState() {
+	s.userDataErr = errors.New("user data unavailable")
+	initial := &persistencespb.PartitionScaleState{
+		Target:        2,
+		BacklogState:  bitSet(nil).set(0).set(1),
+		BacklogCounts: []byte{number.EncodeCompact8(100), number.EncodeCompact8(200)},
+	}
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+	s.startManager(2, initial)
+
+	s.sm.updateBacklogAndDrainState(context.Background())
+
+	s.Same(initial, s.sm.scaleState)
+}
+
+func (s *ScaleManagerSuite) TestUnavailablePartitionPreservesBacklogAndDrainState() {
+	initial := &persistencespb.PartitionScaleState{
+		Target:        1,
+		BacklogState:  bitSet(nil).set(0).set(1),
+		BacklogCounts: []byte{number.EncodeCompact8(100), number.EncodeCompact8(200)},
+	}
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(
+			_ context.Context,
+			req *matchingservice.DescribeTaskQueuePartitionRequest,
+			_ ...grpc.CallOption,
+		) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
+			s.Require().True(req.GetOnlyIfLoaded())
+			if req.GetTaskQueuePartition().GetNormalPartitionId() == 1 {
+				return nil, serviceerror.NewFailedPrecondition("partition was not loaded")
+			}
+			return backlogDescribeResponse(50, false), nil
+		}).Times(2)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), false).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			s.Equal([]byte{number.EncodeCompact8(50), number.EncodeCompact8(200)}, state.BacklogCounts)
+			s.Equal(int32(2), bitSet(state.BacklogState).len())
+		}).Return(nil)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+	s.startManager(2, initial)
+
+	s.sm.updateBacklogAndDrainState(context.Background())
+}
+
 // TestAddedTasksWakesScalerOnFullBatch verifies that the scaler is only called
-// once cumulative batch reaches numTasks*BatchSize.
+// once cumulative batch reaches BatchSize*numPartitions.
 func (s *ScaleManagerSuite) TestAddedTasksWakesScalerOnFullBatch() {
 	s.settings.BatchSize = 5
 
@@ -184,13 +420,13 @@ func (s *ScaleManagerSuite) TestAddedTasksWakesScalerOnFullBatch() {
 	s.startManager(4, nil)
 
 	for range 4 {
-		s.sm.AddedTasks(1)
+		s.sm.AddedTasks(4)
 	}
 	assertNoRecv(s, inputs, 30*time.Millisecond, "scaler called below threshold")
 
-	s.sm.AddedTasks(1) // cumulative 5 hits threshold
+	s.sm.AddedTasks(4) // cumulative 20 hits threshold
 	in := waitRecv(s, inputs, "scaler never called")
-	s.Equal(5, in.NumTasks, "all 5 tasks should accumulate before firing")
+	s.Equal(20, in.NumTasks, "all 20 tasks should accumulate before firing")
 }
 
 // TestPeriodicTimerCallsScaler verifies that the scaler is called periodically
@@ -236,7 +472,7 @@ func (s *ScaleManagerSuite) TestDecisionPersistsAndUpdatesEphemeralData() {
 
 	s.startManager(4, nil) // 4 write partitions in dynamic config
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	state := waitRecv(s, dbWrites, "no db write")
 	s.Equal(int32(2), state.Target)
 	s.Equal(int32(2), state.MaxTarget)
@@ -249,9 +485,192 @@ func (s *ScaleManagerSuite) TestDecisionPersistsAndUpdatesEphemeralData() {
 	s.Equal(int32(2), info.Write)
 }
 
-// TestNonPositiveShadowLogIntervalDisabled verifies that ShadowModeLogInterval
-// <= 0 uses the normal apply path.
-func (s *ScaleManagerSuite) TestNonPositiveShadowLogIntervalDisabled() {
+func (s *ScaleManagerSuite) TestDisabledScalerClearsManagedScaleState() {
+	s.settings.ShrinkRatio = 0.1
+	s.settings.ShrinkDelta = 8
+	priv := protoutils.MarshalAny(s.T(), wrapperspb.String("managed-state"))
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NewTarget: 0})
+
+	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), true).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			dbWrites <- common.CloneProto(state)
+		}).
+		Return(nil)
+
+	scaleInfos := make(chan *taskqueuespb.PartitionScaleInfo, 2)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { scaleInfos <- info }).Times(2)
+
+	initial := &persistencespb.PartitionScaleState{
+		Target:             0,
+		MaxTarget:          4,
+		BacklogState:       bitSet(nil).set(0).set(1).set(2).set(3),
+		BacklogCounts:      []byte{1, 2, 3, 4},
+		BacklogCap:         5,
+		PrivateScalerState: priv,
+	}
+	s.startManager(4, initial)
+	s.sm.AddedTasks(3)
+
+	state := waitRecv(s, dbWrites, "disabled state was not cleaned up")
+	s.Zero(state.Target)
+	s.Equal(int32(4), state.MaxTarget)
+	s.Empty(state.BacklogState)
+	s.Empty(state.BacklogCounts)
+	s.Zero(state.BacklogCap)
+	s.Nil(state.PrivateScalerState)
+
+	stale := waitRecv(s, scaleInfos, "initial scale info was not pushed")
+	s.Equal(int32(4), stale.Read)
+	s.Equal(int32(3), stale.Write)
+	disabled := waitRecv(s, scaleInfos, "disabled scale info was not pushed")
+	s.Zero(disabled.Read)
+	s.Zero(disabled.Write)
+	s.Empty(disabled.BacklogCounts)
+	s.Zero(disabled.BacklogCap)
+}
+
+// TestEmitsGaugeMetrics verifies that when gauge emission is enabled, a scale
+// decision records the read, write, and target gauges with the expected values.
+func (s *ScaleManagerSuite) TestEmitsGaugeMetrics() {
+	s.metricsHandler = s.capture
+	capture := s.capture.StartCapture()
+	defer s.capture.StopCapture(capture)
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NewTarget: 2})
+
+	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			dbWrites <- common.CloneProto(state)
+		}).
+		Return(nil)
+
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	s.startManager(4, nil) // 4 write partitions in dynamic config
+
+	s.sm.AddedTasks(4)
+	waitRecv(s, dbWrites, "no db write")
+
+	// setState records the gauges after the ephemeral push, so poll the snapshot
+	// until the decision's values land: Read=4 (dynamic config), Write=Target=2.
+	lastValue := func(name string) (float64, bool) {
+		recs := capture.Snapshot()[name]
+		if len(recs) == 0 {
+			return 0, false
+		}
+		v, ok := recs[len(recs)-1].Value.(float64)
+		return v, ok
+	}
+	await.RequireTrue(s.T(), func() bool {
+		v, ok := lastValue(metrics.PartitionScaleTarget.Name())
+		return ok && v == 2
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("target gauge never reached 2"))
+
+	read, _ := lastValue(metrics.PartitionScaleRead.Name())
+	write, _ := lastValue(metrics.PartitionScaleWrite.Name())
+	target, _ := lastValue(metrics.PartitionScaleTarget.Name())
+	s.InDelta(float64(4), read, 0.001, "read gauge")
+	s.InDelta(float64(2), write, 0.001, "write gauge")
+	s.InDelta(float64(2), target, 0.001, "target gauge")
+}
+
+// awaitMetric blocks until at least n recordings of the named metric exist and
+// returns them (a snapshot of the values recorded so far).
+func (s *ScaleManagerSuite) awaitMetric(capt *metricstest.Capture, name string, n int) []*metricstest.CapturedRecording {
+	s.T().Helper()
+	var recs []*metricstest.CapturedRecording
+	await.RequireTrue(s.T(), func() bool {
+		recs = capt.Snapshot()[name]
+		return len(recs) >= n
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("metric %q not recorded %d time(s)", name, n))
+	return recs
+}
+
+// metricValues extracts recorded values as float64. Gauges record float64 and
+// counters record int64, so handle both.
+func metricValues(recs []*metricstest.CapturedRecording) []float64 {
+	out := make([]float64, len(recs))
+	for i, r := range recs {
+		switch v := r.Value.(type) {
+		case float64:
+			out[i] = v
+		case int64:
+			out[i] = float64(v)
+		default:
+			panic(fmt.Sprintf("unexpected metric value type %T", r.Value))
+		}
+	}
+	return out
+}
+
+// TestShadowModeEmitsExpectedGauges verifies that entering shadow
+// mode on top of a leftover managed target keeps the release path gauge-silent:
+// the release-to-baseline still performs its one-time DB write, but setState no
+// longer emits gauges in shadow mode. The read=0/write=0 sentinels therefore come
+// exclusively from the two shadow decisions (one each), not from the release.
+func (s *ScaleManagerSuite) TestShadowModeEmitsExpectedGauges() {
+	s.metricsHandler = s.capture
+	s.settings.Enabled = false
+	s.settings.ShadowModeLogInterval = 10 * time.Millisecond
+
+	inputs := make(chan PartitionScalerInput, 2)
+	gomock.InOrder(
+		s.scaler.EXPECT().OnTasks(gomock.Any()).
+			Do(func(in PartitionScalerInput) { inputs <- in }).
+			Return(PartitionScalerDecision{NewTarget: 2}),
+		s.scaler.EXPECT().OnTasks(gomock.Any()).
+			Do(func(in PartitionScalerInput) { inputs <- in }).
+			Return(PartitionScalerDecision{NewTarget: 3}),
+		s.scaler.EXPECT().OnTasks(gomock.Any()).
+			Do(func(in PartitionScalerInput) { inputs <- in }).
+			Return(PartitionScalerDecision{NewTarget: 3}),
+	)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	// Start with a leftover managed target so entering shadow mode triggers the
+	// one-time release-to-baseline (the only persisted write). The release itself
+	// records no gauges.
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	s.startManager(4, &persistencespb.PartitionScaleState{Target: 5})
+	capt := s.capture.StartCapture()
+	defer s.capture.StopCapture(capt)
+
+	// call AddedTasks 2x (# of tasks added does not impact decision, decision is mocked)
+	for i, tasks := range []int{5, 4} {
+		s.sm.AddedTasks(tasks)
+		waitRecv(s, inputs, "shadow call missing")
+
+		// wait for log indicating nextDecision was set before we advance
+		s.awaitDecisionApplied(int64(i + 1))
+
+		// wait for the 100ms cooldown + 10ms shadow log interval
+		s.timeSource.Advance(110 * time.Millisecond)
+	}
+	// call a third time, but don't expect the decision applied log, because shadow target didn't change
+	s.sm.AddedTasks(4)
+	waitRecv(s, inputs, "third shadow call missing")
+
+	// Wait for three scale events (the first two record gauges, the last does not).
+	events := s.awaitMetric(capt, "partition_scale_events", 3)
+	s.Equal([]float64{1, 1, 1}, metricValues(events), "target gauge per changed decision")
+
+	// Target, read, and write should only have 2 recordings because the third shadow target was "no change".
+	target := s.awaitMetric(capt, "partition_scale_target", 3)
+	s.Equal([]float64{0, 2, 3}, metricValues(target), "target gauge per changed decision")
+	snap := capt.Snapshot()
+	s.Equal([]float64{0, 0, 0}, metricValues(snap["partition_scale_read"]), "read gauge per changed decision")
+	s.Equal([]float64{0, 0, 0}, metricValues(snap["partition_scale_write"]), "read gauge per changed decision")
+}
+
+// TestShadowLogIntervalDoesNotAffectApply verifies that ShadowModeLogInterval no longer
+// affects whether decisions are applied: only Mode decides that, so an enabled manager applies
+// decisions even with a non-positive interval.
+func (s *ScaleManagerSuite) TestShadowLogIntervalDoesNotAffectApply() {
 	s.settings.ShadowModeLogInterval = -time.Second
 
 	s.scaler.EXPECT().OnTasks(gomock.Any()).
@@ -270,7 +689,7 @@ func (s *ScaleManagerSuite) TestNonPositiveShadowLogIntervalDisabled() {
 
 	s.startManager(4, nil)
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	state := waitRecv(s, dbWrites, "no db write")
 	s.Equal(int32(2), state.Target)
 	info := waitRecv(s, scaleInfos, "no ephemeral data update")
@@ -283,6 +702,7 @@ func (s *ScaleManagerSuite) TestNonPositiveShadowLogIntervalDisabled() {
 // managed target to baseline (one write, Target=0), but the scaler's hypothetical
 // decision (2) is never persisted.
 func (s *ScaleManagerSuite) TestShadowDecisionDoesNotPersistOrPush() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 
 	inputs := make(chan PartitionScalerInput, 1)
@@ -323,6 +743,7 @@ func (s *ScaleManagerSuite) TestShadowDecisionDoesNotPersistOrPush() {
 // (Target 0, nil private state) on every call and never feeds hypothetical
 // decisions back into the state.
 func (s *ScaleManagerSuite) TestShadowModeColdStartsScalerFromBaseline() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 	realPriv := protoutils.MarshalAny(s.T(), wrapperspb.String("real-state"))
 	priv1 := protoutils.MarshalAny(s.T(), wrapperspb.String("shadow-decision-1"))
@@ -352,7 +773,7 @@ func (s *ScaleManagerSuite) TestShadowModeColdStartsScalerFromBaseline() {
 
 	s.awaitDecisionApplied(1)                    // barrier: nextDecision set before we advance
 	s.timeSource.Advance(110 * time.Millisecond) // past the 100ms cooldown
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	in2 := waitRecv(s, inputs, "second shadow call missing")
 	s.Equal(0, in2.CurrentTarget)
 	s.Nil(in2.PrivateState)
@@ -363,6 +784,7 @@ func (s *ScaleManagerSuite) TestShadowModeColdStartsScalerFromBaseline() {
 }
 
 func (s *ScaleManagerSuite) TestShadowModeDoesNotLogNoChange() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
@@ -373,7 +795,7 @@ func (s *ScaleManagerSuite) TestShadowModeDoesNotLogNoChange() {
 
 	s.startManagerWithLogger(logger, 4, nil)
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "shadow scaler call missing")
 	assertNoNewLogs(s, s.newTarget, 30*time.Millisecond, "NoChange decision should not log")
 }
@@ -381,6 +803,7 @@ func (s *ScaleManagerSuite) TestShadowModeDoesNotLogNoChange() {
 // TestShadowLoggingCadence verifies that shadow decisions are logged no more
 // frequently than the configured cadence and unchanged decisions are not logged.
 func (s *ScaleManagerSuite) TestShadowLoggingCadence() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
@@ -402,29 +825,30 @@ func (s *ScaleManagerSuite) TestShadowLoggingCadence() {
 
 	s.startManagerWithLogger(logger, 4, nil)
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "first shadow call missing")
 	waitLogMatches(s, s.newTarget, 1, "first shadow log missing")
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	assertNoRecv(s, inputs, 30*time.Millisecond, "shadow scaler called inside cooldown")
 
 	s.timeSource.Advance(110 * time.Millisecond) // past the 100ms cooldown
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "second shadow call missing")
 	assertNoNewLogs(s, s.newTarget, 30*time.Millisecond, "shadow log repeated before cadence")
 
 	s.timeSource.Advance(time.Minute)
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "third shadow call missing")
 	assertNoNewLogs(s, s.newTarget, 30*time.Millisecond, "unchanged shadow decision logged after cadence")
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "fourth shadow call missing")
 	waitLogMatches(s, s.newTarget, 2, "second shadow log missing")
 }
 
 func (s *ScaleManagerSuite) TestShadowModeDoesNotLogDisabledScaler() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
@@ -438,14 +862,17 @@ func (s *ScaleManagerSuite) TestShadowModeDoesNotLogDisabledScaler() {
 	s.userData.EXPECT().SetPartitionScale(gomock.Any()).Times(2)
 
 	s.startManagerWithLogger(logger, 4, &persistencespb.PartitionScaleState{Target: 2})
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(2)
 	waitRecv(s, inputs, "shadow scaler call missing")
 	assertNoNewLogs(s, s.newTarget, 30*time.Millisecond, "disabled scaler should not log")
 }
 
 // TestShadowModeSkipsDrain verifies that shadow mode does not change real read
-// partitions by clearing backlog bits.
+// partitions by clearing backlog bits. The drain path bails before its Describe fan-out,
+// so a shadowing manager makes no outbound calls at all: the responses mocked here would
+// drain every partition if the guard regressed.
 func (s *ScaleManagerSuite) TestShadowModeSkipsDrain() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 	s.settings.BackgroundInterval = 50 * time.Millisecond
 	s.settings.DrainBufferTime = 0
@@ -466,32 +893,11 @@ func (s *ScaleManagerSuite) TestShadowModeSkipsDrain() {
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
 	}
-	drainedResp := &matchingservice.DescribeTaskQueuePartitionResponse{
-		ScaleInfo: &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, Version: 0},
-		VersionsInfoInternal: map[string]*taskqueuespb.TaskQueueVersionInfoInternal{
-			"v1": {
-				PhysicalTaskQueueInfo: &taskqueuespb.PhysicalTaskQueueInfo{
-					InternalTaskQueueStatus: []*taskqueuespb.InternalTaskQueueStatus{
-						{BacklogDrained: true},
-					},
-				},
-			},
-		},
-	}
-	describeCalls := make(chan struct{}, 4)
-	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
-		Do(func(context.Context, *matchingservice.DescribeTaskQueuePartitionRequest, ...grpc.CallOption) {
-			describeCalls <- struct{}{}
-		}).
-		Return(drainedResp, nil).
-		Times(4)
+	// note: no expected DescribeTaskQueuePartition calls
 
 	s.startManager(4, initial)
 	s.fireBackgroundTimer()
 	waitRecv(s, inputs, "timer did not call scaler")
-	for range 4 {
-		waitRecv(s, describeCalls, "shadow drain did not describe read partition")
-	}
 
 	s.Equal(int32(4), bitSet(s.sm.scaleState.BacklogState).len())
 }
@@ -501,6 +907,7 @@ func (s *ScaleManagerSuite) TestShadowModeSkipsDrain() {
 // state (one write), dropping the write side to baseline (Write=0) while
 // preserving read partitions (BacklogState unchanged).
 func (s *ScaleManagerSuite) TestShadowModeReleasesManagedTargetToBaseline() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 	priv := protoutils.MarshalAny(s.T(), wrapperspb.String("managed-state"))
 
@@ -526,7 +933,7 @@ func (s *ScaleManagerSuite) TestShadowModeReleasesManagedTargetToBaseline() {
 	}
 	s.startManager(4, initial)
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(10)
 
 	w := waitRecv(s, dbWrites, "release write missing")
 	s.Equal(int32(0), w.Target)
@@ -545,6 +952,7 @@ func (s *ScaleManagerSuite) TestShadowModeReleasesManagedTargetToBaseline() {
 // are all logged. Releasing removes the stale non-zero baseline that would
 // otherwise short-circuit a decision returning to the prior real target.
 func (s *ScaleManagerSuite) TestShadowModeLogsOscillationFromBaseline() {
+	s.settings.Enabled = false
 	s.settings.ShadowModeLogInterval = time.Minute
 
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
@@ -567,17 +975,17 @@ func (s *ScaleManagerSuite) TestShadowModeLogsOscillationFromBaseline() {
 
 	s.startManagerWithLogger(logger, 4, &persistencespb.PartitionScaleState{Target: 2})
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(2)
 	waitRecv(s, inputs, "first shadow call missing")
 	waitLogMatches(s, s.newTarget, 1, "shadow target 3 not logged")
 
 	s.timeSource.Advance(time.Minute) // past cooldown and cadence
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "second shadow call missing")
 	waitLogMatches(s, s.newTarget, 2, "shadow target 2 not logged")
 
 	s.timeSource.Advance(time.Minute)
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "third shadow call missing")
 	waitLogMatches(s, s.newTarget, 3, "shadow target 3 after oscillation not logged")
 }
@@ -609,12 +1017,12 @@ func (s *ScaleManagerSuite) TestNoChangeDecisionSkipsWrite() {
 
 	// Start pushes ephemeral data once (Read/Write change 0 → 3).
 	await.RequireTrue(s.T(), func() bool { return scalePushes.Load() >= 1 },
-		time.Second, time.Millisecond)
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	baseline := scalePushes.Load()
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(3)
 	waitRecv(s, inputs, "first decision never delivered")
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(3)
 	waitRecv(s, inputs, "second decision never delivered")
 
 	s.Require().Never(func() bool {
@@ -649,9 +1057,9 @@ func (s *ScaleManagerSuite) TestCooldown() {
 	s.startManager(4, nil)
 
 	// First decision lands immediately (lastDecision is zero, no cooldown).
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	in1 := waitRecv(s, inputs, "first decision never delivered")
-	s.Equal(1, in1.NumTasks)
+	s.Equal(4, in1.NumTasks)
 	waitRecv(s, dbWrites, "first db write missing")
 
 	// Within cooldown: another wakeup carrying 7 tasks. Scaler must NOT be
@@ -697,14 +1105,14 @@ func (s *ScaleManagerSuite) TestPrivateStatePropagation() {
 
 	s.startManager(4, nil)
 
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	in1 := waitRecv(s, inputs, "first call missing")
 	s.Nil(in1.PrivateState, "first call should have no private state")
 	waitRecv(s, dbWrites, "first db write missing")
 
 	s.awaitDecisionApplied(1)                    // barrier: nextDecision set before we advance
 	s.timeSource.Advance(110 * time.Millisecond) // past 100ms cooldown
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(2)
 	in2 := waitRecv(s, inputs, "second call missing")
 	s.ProtoEqual(priv1, in2.PrivateState)
 	w2 := waitRecv(s, dbWrites, "second db write missing")
@@ -713,6 +1121,8 @@ func (s *ScaleManagerSuite) TestPrivateStatePropagation() {
 
 // TestDrainClearsBacklogBits verifies that partitions which report as fully
 // drained have their BacklogState bits cleared on the next periodic drain check.
+// It also covers that the drain write is synchronous and that freshly sampled
+// backlog counts ride along on the same write.
 func (s *ScaleManagerSuite) TestDrainClearsBacklogBits() {
 	s.settings.BackgroundInterval = 50 * time.Millisecond
 	s.settings.DrainBufferTime = 0
@@ -723,31 +1133,30 @@ func (s *ScaleManagerSuite) TestDrainClearsBacklogBits() {
 		TargetVersion: 0, // fake clock starts at Unix zero
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
 	}
-	// scaleStateToInfo for the initial state has Read=4, Write=2.
-	drainedResp := &matchingservice.DescribeTaskQueuePartitionResponse{
-		ScaleInfo: &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, Version: 0},
-		VersionsInfoInternal: map[string]*taskqueuespb.TaskQueueVersionInfoInternal{
-			"v1": {
-				PhysicalTaskQueueInfo: &taskqueuespb.PhysicalTaskQueueInfo{
-					InternalTaskQueueStatus: []*taskqueuespb.InternalTaskQueueStatus{
-						{BacklogDrained: true},
-					},
-				},
-			},
-		},
-	}
+	// scaleStateToInfo for the initial state has Read=4, Write=2, which
+	// backlogDescribeResponse echoes so partitionIsFullyDrained's equality check
+	// passes. Partitions 0,1 (id < target) stay occupied; 2,3 report fully drained.
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
-		Return(drainedResp, nil).AnyTimes()
+		DoAndReturn(func(
+			_ context.Context,
+			req *matchingservice.DescribeTaskQueuePartitionRequest,
+			_ ...grpc.CallOption,
+		) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
+			if req.GetTaskQueuePartition().GetNormalPartitionId() >= 2 {
+				return backlogDescribeResponse(0, true), nil
+			}
+			return backlogDescribeResponse(500, false), nil
+		}).AnyTimes()
 
 	// Timer-driven path also calls the scaler (with NumTasks=0). It returns
 	// NoChange so no decision-driven DB write happens — only the drain write.
 	s.scaler.EXPECT().OnTasks(gomock.Any()).
 		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
 
-	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	writes := make(chan dbWrite, 1)
 	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
-		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
-			dbWrites <- common.CloneProto(state)
+		Do(func(state *persistencespb.PartitionScaleState, sync bool) {
+			writes <- dbWrite{common.CloneProto(state), sync}
 		}).
 		Return(nil)
 
@@ -765,14 +1174,18 @@ func (s *ScaleManagerSuite) TestDrainClearsBacklogBits() {
 
 	s.fireBackgroundTimer()
 
-	state := waitRecv(s, dbWrites, "drain never wrote")
-	s.Equal(int32(2), state.Target, "target should not change during drain")
+	w := waitRecv(s, writes, "drain never wrote")
+	s.True(w.sync, "a drain-bit change must force a synchronous DB write")
+	s.Equal(int32(2), w.state.Target, "target should not change during drain")
 	// Drained ids 2 and 3 should be cleared; ids 0 and 1 stay set (id < target).
-	s.Equal(int32(2), bitSet(state.BacklogState).len())
-	s.True(bitSet(state.BacklogState).get(0))
-	s.True(bitSet(state.BacklogState).get(1))
-	s.False(bitSet(state.BacklogState).get(2))
-	s.False(bitSet(state.BacklogState).get(3))
+	s.Equal(int32(2), bitSet(w.state.BacklogState).len())
+	s.True(bitSet(w.state.BacklogState).get(0))
+	s.True(bitSet(w.state.BacklogState).get(1))
+	s.False(bitSet(w.state.BacklogState).get(2))
+	s.False(bitSet(w.state.BacklogState).get(3))
+	// Freshly sampled counts ride along: occupied 0,1 hold 500; drained 2,3 are 0.
+	c500 := number.EncodeCompact8(500)
+	s.Equal([]byte{c500, c500, 0, 0}, w.state.BacklogCounts)
 
 	// Drain dropped Read to 2; Write stays at target 2.
 	i1 := waitRecv(s, scaleInfos, "no drain push")
@@ -892,20 +1305,9 @@ func (s *ScaleManagerSuite) TestNoDrainWithBacklog() {
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
 	}
-	notDrainedResp := &matchingservice.DescribeTaskQueuePartitionResponse{
-		ScaleInfo: &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, Version: 0},
-		VersionsInfoInternal: map[string]*taskqueuespb.TaskQueueVersionInfoInternal{
-			"v1": {
-				PhysicalTaskQueueInfo: &taskqueuespb.PhysicalTaskQueueInfo{
-					InternalTaskQueueStatus: []*taskqueuespb.InternalTaskQueueStatus{
-						{BacklogDrained: false},
-					},
-				},
-			},
-		},
-	}
+	// Partitions report not-drained with no backlog count, so nothing changes.
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
-		Return(notDrainedResp, nil).AnyTimes()
+		Return(backlogDescribeResponse(0, false), nil).AnyTimes()
 
 	s.scaler.EXPECT().OnTasks(gomock.Any()).
 		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
@@ -1120,16 +1522,255 @@ func (s *ScaleManagerSuite) TestDBWriteFailureKeepsState() {
 
 	// First decision: scaler called, DB write fails. lastDecision is not set,
 	// so cooldown is not engaged.
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "first decision missing")
 
 	// No ephemeral push yet; the failed write must not have advanced state.
 	assertNoRecv(s, scaleInfos, 30*time.Millisecond, "ephemeral data pushed after failed write")
 
 	// Recovery: trigger another decision; this one persists.
-	s.sm.AddedTasks(1)
+	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "second decision missing")
 	state := waitRecv(s, dbWrites, "second db write missing")
 	s.Equal(int32(3), state.Target, "second decision's target landed (first was dropped)")
 	waitRecv(s, scaleInfos, "no ephemeral data push after recovery")
+}
+
+// dbWrite bundles the state and sync flag from an UpdateScaleState call so tests
+// can assert on the sync argument (in-memory vs. persisted).
+type dbWrite struct {
+	state *persistencespb.PartitionScaleState
+	sync  bool
+}
+
+// backlogDescribeResponse builds a describe response reporting the given
+// approximate backlog count on a single unversioned physical queue.
+func backlogDescribeResponse(count int64, drained bool) *matchingservice.DescribeTaskQueuePartitionResponse {
+	return &matchingservice.DescribeTaskQueuePartitionResponse{
+		ScaleInfo: &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, Version: 0},
+		VersionsInfoInternal: map[string]*taskqueuespb.TaskQueueVersionInfoInternal{
+			"": {
+				PhysicalTaskQueueInfo: &taskqueuespb.PhysicalTaskQueueInfo{
+					InternalTaskQueueStatus: []*taskqueuespb.InternalTaskQueueStatus{
+						{ApproximateBacklogCount: count, BacklogDrained: drained},
+					},
+				},
+			},
+		},
+	}
+}
+
+// TestBacklogCountUpdateInMemoryOnly verifies that when the periodic check finds
+// only changed backlog counts (no drain), the new counts are recorded with a
+// non-synchronous DB write (persisted lazily), the target is untouched, and read
+// partitions are preserved.
+func (s *ScaleManagerSuite) TestBacklogCountUpdateInMemoryOnly() {
+	s.settings.BackgroundInterval = 50 * time.Millisecond
+	s.settings.DrainBufferTime = time.Hour // disable drain
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		Return(backlogDescribeResponse(500, false), nil).AnyTimes()
+
+	writes := make(chan dbWrite, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, sync bool) {
+			writes <- dbWrite{common.CloneProto(state), sync}
+		}).
+		Return(nil)
+	var latestScaleInfo atomic.Pointer[taskqueuespb.PartitionScaleInfo]
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { latestScaleInfo.Store(common.CloneProto(info)) }).AnyTimes()
+
+	initial := &persistencespb.PartitionScaleState{
+		Target:       2,
+		MaxTarget:    2,
+		BacklogState: bitSet(nil).set(0).set(1),
+	}
+	s.startManager(4, initial)
+	s.fireBackgroundTimer()
+
+	w := waitRecv(s, writes, "backlog update never wrote")
+	s.False(w.sync, "backlog-count-only update must not force a synchronous DB write")
+	s.Equal(int32(2), w.state.Target, "target must not change on a backlog-count update")
+	c500 := number.EncodeCompact8(500)
+	s.Equal([]byte{c500, c500}, w.state.BacklogCounts)
+	s.Equal(int32(2), bitSet(w.state.BacklogState).len(), "read partitions preserved (no drain)")
+
+	// verify pushed to ephemeral data also
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
+		info := latestScaleInfo.Load()
+		require.Equal(t, []byte{c500, c500}, info.BacklogCounts)
+		require.Equal(t, int32(2), info.Write, "target unchanged in pushed info")
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("no ephemeral push carrying the new backlog counts"))
+}
+
+// TestNoWriteWhenBacklogUnchanged verifies that when the sampled backlog counts
+// match what's already stored and nothing drains, no DB write happens at all.
+func (s *ScaleManagerSuite) TestNoWriteWhenBacklogUnchanged() {
+	s.settings.BackgroundInterval = 50 * time.Millisecond
+	s.settings.DrainBufferTime = time.Hour // disable drain
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		Return(backlogDescribeResponse(500, false), nil).AnyTimes()
+
+	var dbWrites atomic.Int32
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(*persistencespb.PartitionScaleState, bool) {
+			dbWrites.Add(1)
+		}).Return(nil).AnyTimes()
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	c500 := number.EncodeCompact8(500)
+	initial := &persistencespb.PartitionScaleState{
+		Target:        2,
+		MaxTarget:     2,
+		BacklogState:  bitSet(nil).set(0).set(1),
+		BacklogCounts: []byte{c500, c500}, // already equal to what describe reports
+	}
+	s.startManager(4, initial)
+	s.fireBackgroundTimer()
+
+	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
+		30*time.Millisecond, time.Millisecond, "no write expected when backlog is unchanged and nothing drains")
+}
+
+// TestBacklogCapChangePersists verifies that a decision that keeps the same
+// target but changes the backlog cap is still applied (not short-circuited as
+// "no change"), and that the cap is stored/pushed as its Compact8 encoding.
+func (s *ScaleManagerSuite) TestBacklogCapChangePersists() {
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NewTarget: 3, BacklogCap: 1000})
+
+	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			dbWrites <- common.CloneProto(state)
+		}).
+		Return(nil)
+
+	var latestScaleInfo atomic.Pointer[taskqueuespb.PartitionScaleInfo]
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { latestScaleInfo.Store(common.CloneProto(info)) }).AnyTimes()
+
+	// Current target is already 3, so only the backlog cap differs from the decision.
+	s.startManager(4, &persistencespb.PartitionScaleState{Target: 3, MaxTarget: 3})
+
+	s.sm.AddedTasks(3)
+	state := waitRecv(s, dbWrites, "cap-only change never persisted")
+	s.Equal(int32(3), state.Target, "target unchanged; the cap change alone must trigger the write")
+	s.Equal(int32(number.EncodeCompact8(1000)), state.BacklogCap)
+
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
+		require.Equal(t, int32(number.EncodeCompact8(1000)), latestScaleInfo.Load().GetBacklogCap())
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("cap must propagate to ephemeral data"))
+}
+
+// TestSameTargetAndCapSkipsWrite verifies that a decision matching both the
+// current target and the current backlog cap is short-circuited (no write), and
+// that the stored backlog counts are fed into the scaler input.
+func (s *ScaleManagerSuite) TestSameTargetAndCapSkipsWrite() {
+	inputs := make(chan PartitionScalerInput, 1)
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Do(func(in PartitionScalerInput) { inputs <- in }).
+		Return(PartitionScalerDecision{NewTarget: 3, BacklogCap: 1000})
+
+	var dbWrites atomic.Int32
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(*persistencespb.PartitionScaleState, bool) {
+			dbWrites.Add(1)
+		}).Return(nil).AnyTimes()
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	c500 := number.EncodeCompact8(500)
+	initial := &persistencespb.PartitionScaleState{
+		Target:        3,
+		MaxTarget:     3,
+		BacklogCap:    int32(number.EncodeCompact8(1000)),
+		BacklogCounts: []byte{c500, c500, c500},
+	}
+	s.startManager(4, initial)
+
+	s.sm.AddedTasks(3)
+	in := waitRecv(s, inputs, "scaler never called")
+	s.Equal([]byte{c500, c500, c500}, in.BacklogCounts, "stored backlog counts must be fed to the scaler")
+
+	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
+		30*time.Millisecond, time.Millisecond, "no write when both target and cap are unchanged")
+}
+
+func TestMergeScaleStates(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+
+	bits := func(ids ...int32) []uint64 {
+		var bs bitSet
+		for _, i := range ids {
+			bs = bs.set(i)
+		}
+		return bs
+	}
+
+	t.Run("other nil", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3)}
+		merged, changed := mergeScaleStates(active, nil, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+
+		merged, changed = mergeScaleStates(nil, nil, now)
+		require.False(t, changed)
+		require.Nil(t, merged)
+	})
+
+	t.Run("active nil", func(t *testing.T) {
+		// switched to a table with no metadata yet: take other's state but bump version
+		other := &persistencespb.PartitionScaleState{
+			Target: 2, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5),
+			BacklogCounts: []byte{1, 2, 3}, BacklogCap: 7,
+		}
+		merged, changed := mergeScaleStates(nil, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(6), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5), merged.BacklogState)
+		require.Equal(t, []byte{1, 2, 3}, merged.BacklogCounts)
+		require.Equal(t, int32(7), merged.BacklogCap)
+		require.Equal(t, int64(10), other.TargetVersion, "must not modify input")
+	})
+
+	t.Run("active newer, other has extra bits", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 2)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 5)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 5), merged.BacklogState)
+		require.Equal(t, bits(0, 1, 2), active.BacklogState, "must not modify input")
+	})
+
+	t.Run("other newer", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2, 3, 4, 5)}
+		other := &persistencespb.PartitionScaleState{Target: 2, MaxTarget: 8, TargetVersion: 20, BacklogState: bits(0, 1, 7), BacklogCap: 3}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.True(t, changed)
+		require.Equal(t, int32(2), merged.Target)
+		require.Equal(t, int32(8), merged.MaxTarget)
+		require.Equal(t, int32(3), merged.BacklogCap)
+		require.Equal(t, now.UnixNano(), merged.TargetVersion)
+		require.Equal(t, bits(0, 1, 2, 3, 4, 5, 7), merged.BacklogState)
+	})
+
+	t.Run("active supersedes other", func(t *testing.T) {
+		active := &persistencespb.PartitionScaleState{Target: 4, MaxTarget: 6, TargetVersion: 20, BacklogState: bits(0, 1, 2, 3, 4)}
+		other := &persistencespb.PartitionScaleState{Target: 6, MaxTarget: 6, TargetVersion: 10, BacklogState: bits(0, 1, 2)}
+		merged, changed := mergeScaleStates(active, other, now)
+		require.False(t, changed)
+		require.Same(t, active, merged)
+	})
 }

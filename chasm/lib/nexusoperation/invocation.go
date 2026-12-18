@@ -38,19 +38,37 @@ type startArgs struct {
 	payload                *commonpb.Payload
 	nexusLinks             []nexus.Link
 	serializedRef          []byte
+	principal              *commonpb.Principal
 }
 
-// invocationTraceContext captures per-call contextual information needed to set up HTTP tracing.
+// invocationTraceContext captures per-call contextual information used for HTTP tracing and failure logging.
 type invocationTraceContext struct {
-	operationTag  string // "StartOperation" or "CancelOperation"
-	namespaceName string
-	requestID     string
-	operation     string
-	endpointName  string
-	workflowID    string
-	runID         string
-	attemptStart  time.Time
-	attempt       int32
+	operationTag      string // "StartOperation" or "CancelOperation"
+	namespaceName     string // source (caller) namespace
+	targetNamespaceID string
+	requestID         string
+	operation         string
+	endpointName      string
+	workflowID        string
+	runID             string
+	attemptStart      time.Time
+	attempt           int32
+}
+
+// tags returns the structured log tags describing the call.
+func (c invocationTraceContext) tags() []tag.Tag {
+	return []tag.Tag{
+		tag.Operation(c.operationTag),
+		tag.WorkflowNamespace(c.namespaceName),
+		tag.NexusEndpointTargetNamespaceID(c.targetNamespaceID),
+		tag.RequestID(c.requestID),
+		tag.NexusOperation(c.operation),
+		tag.Endpoint(c.endpointName),
+		tag.WorkflowID(c.workflowID),
+		tag.WorkflowRunID(c.runID),
+		tag.AttemptStart(c.attemptStart),
+		tag.Attempt(c.attempt),
+	}
 }
 
 type invocation interface {
@@ -86,6 +104,26 @@ func (i *invocationTimeout) Cancel(
 	return &operationTimeoutBelowMinError{timeoutType: i.timeoutType}
 }
 
+// invocationRequestDeadline fails a single attempt with a retryable request timeout, without making a request to an
+// external endpoint, when the task deadline, minus StateAccessBuffer, leaves less than MinOutboundRequestTimeout for it.
+type invocationRequestDeadline struct{}
+
+func (invocationRequestDeadline) Start(
+	_ context.Context,
+	_ startArgs,
+	_ nexus.StartOperationOptions,
+) (*nexusrpc.ClientStartOperationResponse[*commonpb.Payload], error) {
+	return nil, errRequestDeadlineTooShort
+}
+
+func (invocationRequestDeadline) Cancel(
+	_ context.Context,
+	_ cancelArgs,
+	_ nexus.CancelOperationOptions,
+) error {
+	return errRequestDeadlineTooShort
+}
+
 type invocationHTTP struct {
 	client      *nexusrpc.HTTPClient
 	clientTrace *httptrace.ClientTrace
@@ -104,17 +142,7 @@ func (b *nexusTaskHandlerBase) newInvocationHTTP(
 	}
 	var clientTrace *httptrace.ClientTrace
 	if b.httpTraceProvider != nil {
-		traceLogger := log.With(b.logger,
-			tag.Operation(traceCtx.operationTag),
-			tag.WorkflowNamespace(traceCtx.namespaceName),
-			tag.RequestID(traceCtx.requestID),
-			tag.NexusOperation(traceCtx.operation),
-			tag.Endpoint(traceCtx.endpointName),
-			tag.WorkflowID(traceCtx.workflowID),
-			tag.WorkflowRunID(traceCtx.runID),
-			tag.AttemptStart(traceCtx.attemptStart),
-			tag.Attempt(traceCtx.attempt),
-		)
+		traceLogger := log.With(b.logger, traceCtx.tags()...)
 		clientTrace = b.httpTraceProvider.NewTrace(traceCtx.attempt, traceLogger)
 	}
 	return &invocationHTTP{client: client, clientTrace: clientTrace}, nil

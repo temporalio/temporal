@@ -13,6 +13,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -22,10 +23,12 @@ import (
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -262,7 +265,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunTimeout() {
 
 	var historyEvents []*historypb.HistoryEvent
 	for range 20 {
-		historyEvents = env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+		historyEvents = env.RequireHistory(s, &commonpb.WorkflowExecution{
 			WorkflowId: id,
 		})
 		lastEvent := historyEvents[len(historyEvents)-1]
@@ -335,6 +338,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunExecutionTimeout() {
 	}
 
 	testCompleted := make(chan struct{})
+	defer close(testCompleted)
 	go func() {
 		for {
 			select {
@@ -350,26 +354,20 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunExecutionTimeout() {
 		}
 	}()
 
-	s.Eventually(
-		func() bool {
-			descResp, err := env.FrontendClient().DescribeWorkflowExecution(
-				s.Context(),
-				&workflowservice.DescribeWorkflowExecutionRequest{
-					Namespace: env.Namespace().String(),
-					Execution: &commonpb.WorkflowExecution{
-						WorkflowId: id,
-					},
+	s.Await(func(s *ContinueAsNewTestSuite) {
+		descResp, err := env.FrontendClient().DescribeWorkflowExecution(
+			s.Context(),
+			&workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{
+					WorkflowId: id,
 				},
-			)
-			s.NoError(err)
-			return descResp.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT &&
-				descResp.GetWorkflowExecutionInfo().Execution.GetRunId() != we.RunId // validate that workflow did continue as new
-		},
-		time.Second*10,
-		time.Millisecond*50,
-	)
-
-	close(testCompleted)
+			},
+		)
+		s.NoError(err)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, descResp.GetWorkflowExecutionInfo().GetStatus())
+		s.NotEqual(we.GetRunId(), descResp.GetWorkflowExecutionInfo().GetExecution().GetRunId())
+	}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *ContinueAsNewTestSuite) TestWorkflowContinueAsNewTaskID() {
@@ -447,7 +445,7 @@ func (s *ContinueAsNewTestSuite) TestWorkflowContinueAsNewTaskID() {
 	minTaskID := int64(0)
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events := env.GetHistory(env.Namespace().String(), executions[0])
+	events := env.RequireHistory(s, executions[0])
 	s.NotEmpty(events)
 	for _, event := range events {
 		s.Greater(event.GetTaskId(), minTaskID)
@@ -456,7 +454,7 @@ func (s *ContinueAsNewTestSuite) TestWorkflowContinueAsNewTaskID() {
 
 	_, err = poller.PollAndProcessWorkflowTask()
 	s.NoError(err)
-	events = env.GetHistory(env.Namespace().String(), executions[1])
+	events = env.RequireHistory(s, executions[1])
 	s.NotEmpty(events)
 	for _, event := range events {
 		s.Greater(event.GetTaskId(), minTaskID)
@@ -549,7 +547,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWithDelayStart() {
 	s.False(workflowComplete)
 
 	// The original run's history must record the requested backoff on the continue-as-new event.
-	firstRunEvents := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: id, RunId: we.RunId})
+	firstRunEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: id, RunId: we.RunId})
 	continuedAsNewEvent := firstRunEvents[len(firstRunEvents)-1]
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW, continuedAsNewEvent.GetEventType())
 	canAttrs := continuedAsNewEvent.GetWorkflowExecutionContinuedAsNewEventAttributes()
@@ -569,7 +567,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWithDelayStart() {
 	s.True(workflowComplete)
 
 	// The new run started with the requested first-workflow-task backoff and ran to completion.
-	finalEvents := env.GetHistory(env.Namespace().String(), newRunExecution)
+	finalEvents := env.RequireHistory(s, newRunExecution)
 	startedAttrs := finalEvents[0].GetWorkflowExecutionStartedEventAttributes()
 	s.Equal(delayStart, startedAttrs.GetFirstWorkflowTaskBackoff().AsDuration())
 	s.Equal(we.RunId, startedAttrs.GetContinuedExecutionRunId())
@@ -585,6 +583,141 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWithDelayStart() {
 	startedTime := finalEvents[0].GetEventTime().AsTime()
 	scheduledTime := finalEvents[1].GetEventTime().AsTime()
 	s.GreaterOrEqual(scheduledTime.Sub(startedTime), delayStart)
+}
+
+func (s *ContinueAsNewTestSuite) TestContinueAsNewMinBackoffDoesNotAccumulate() {
+	env := testcore.NewEnv(s.T())
+
+	const minimalInterval = 10 * time.Second
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, minimalInterval)
+
+	id := "functional-continue-as-new-min-backoff-does-not-accumulate-test"
+	wt := "functional-continue-as-new-min-backoff-does-not-accumulate-test-type"
+	tl := "functional-continue-as-new-min-backoff-does-not-accumulate-test-taskqueue"
+	identity := "worker1"
+
+	workflowType := &commonpb.WorkflowType{Name: wt}
+	taskQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          id,
+		WorkflowType:        workflowType,
+		TaskQueue:           taskQueue,
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		Identity:            identity,
+	}
+
+	we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+	s.NoError(err)
+
+	const continueAsNewCount = 3
+	updateErrors := make(chan error, continueAsNewCount)
+	var firstWorkflowTaskBackoffs []time.Duration
+	runIDs := []string{we.RunId}
+	for i := range continueAsNewCount + 1 {
+		// Each task is polled after the run has been made executable. For continued runs,
+		// the admitted update below schedules a workflow task before ExecutionTime.
+		task, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: taskQueue,
+			Identity:  identity,
+		})
+		s.NoError(err)
+		s.NotEmpty(task.GetTaskToken())
+
+		startAttrs := task.History.Events[0].GetWorkflowExecutionStartedEventAttributes()
+		firstWorkflowTaskBackoff := startAttrs.GetFirstWorkflowTaskBackoff().AsDuration()
+		firstWorkflowTaskBackoffs = append(firstWorkflowTaskBackoffs, firstWorkflowTaskBackoff)
+
+		var messages []*protocolpb.Message
+		var commands []*commandpb.Command
+		if i > 0 {
+			s.NotEmpty(task.Messages, "expected update message in task")
+			updateTV := env.Tv().
+				WithWorkflowID(id).
+				WithRunID(runIDs[i]).
+				WithUpdateIDNumber(i).
+				WithMessageIDNumber(i)
+			messages = env.UpdateAcceptCompleteMessages(updateTV, task.Messages[0])
+			commands = env.UpdateAcceptCompleteCommands(updateTV)
+		}
+		if i < continueAsNewCount {
+			// Continue as new without an explicit backoff. The server applies the default
+			// WorkflowIdReuseMinimalInterval because the previous run closes quickly.
+			commands = append(commands, &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+					ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						WorkflowType:        workflowType,
+						TaskQueue:           taskQueue,
+						WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+						WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+					},
+				},
+			})
+		} else {
+			commands = append(commands, &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+						Result: payloads.EncodeString("Done"),
+					},
+				},
+			})
+		}
+
+		_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: task.GetTaskToken(),
+			Identity:  identity,
+			Commands:  commands,
+			Messages:  messages,
+		})
+		s.NoError(err)
+
+		events := env.RequireHistory(s, &commonpb.WorkflowExecution{
+			WorkflowId: id,
+			RunId:      runIDs[len(runIDs)-1],
+		})
+		lastEvent := events[len(events)-1]
+		if i < continueAsNewCount {
+			s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW, lastEvent.GetEventType())
+			newRunID := lastEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+			runIDs = append(runIDs, newRunID)
+			// Admit a noop update on the delayed continued run. This schedules the next
+			// workflow task immediately, so the run can close before its ExecutionTime.
+			updateTV := env.Tv().
+				WithWorkflowID(id).
+				WithRunID(newRunID).
+				WithUpdateIDNumber(i + 1).
+				WithMessageIDNumber(i + 1)
+			go func(updateTV *testvars.TestVars) {
+				_, updateErr := env.FrontendClient().UpdateWorkflowExecution(
+					testcore.NewContext(),
+					updateWorkflowRequest(env, updateTV, nil),
+				)
+				updateErrors <- updateErr
+			}(updateTV)
+			waitUpdateAdmitted(env, updateTV)
+		} else {
+			s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, lastEvent.GetEventType())
+		}
+	}
+
+	for range continueAsNewCount {
+		s.NoError(s.Rcv(updateErrors), "update failed")
+	}
+
+	// The first run has no inherited backoff. Every continued run should stay capped at
+	// the default minimal interval instead of accumulating across the tight loop.
+	s.Len(firstWorkflowTaskBackoffs, continueAsNewCount+1)
+	s.Zero(firstWorkflowTaskBackoffs[0])
+	for i, firstWorkflowTaskBackoff := range firstWorkflowTaskBackoffs[1:] {
+		s.LessOrEqual(firstWorkflowTaskBackoff, minimalInterval, "firstWorkflowTaskBackoff accumulated at run %d: %v", i+1, firstWorkflowTaskBackoff)
+	}
 }
 
 type (
@@ -837,7 +970,7 @@ func (s *ContinueAsNewTestSuite) TestChildWorkflowWithContinueAsNew() {
  11 WorkflowTaskScheduled
  12 WorkflowTaskStarted
  13 WorkflowTaskCompleted
- 14 WorkflowExecutionCompleted`, env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+ 14 WorkflowExecutionCompleted`, env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: parentID,
 		RunId:      we.RunId,
 	}))
@@ -972,14 +1105,14 @@ func (s *ContinueAsNewTestSuite) TestChildWorkflowWithContinueAsNewParentTermina
   7 WorkflowTaskScheduled
   8 WorkflowTaskStarted
   9 WorkflowTaskCompleted
- 10 WorkflowExecutionTerminated`, env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+ 10 WorkflowExecutionTerminated`, env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: parentID,
 		RunId:      we.RunId,
 	}))
 
 	s.EqualHistoryEvents(`
   1 WorkflowExecutionStarted
-  2 WorkflowExecutionTerminated`, env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+  2 WorkflowExecutionTerminated`, env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: childID,
 	}))
 }
@@ -1055,7 +1188,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWithInternalTaskQueue_Blocked(
 	time.Sleep(100 * time.Millisecond) //nolint:forbidigo
 
 	// Verify workflow task failed
-	historyEvents := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	historyEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: id,
 		RunId:      we.RunId,
 	})
@@ -1071,4 +1204,293 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWithInternalTaskQueue_Blocked(
 		}
 	}
 	s.True(foundTaskFailed, "WorkflowTaskFailed event should be recorded")
+}
+
+// TestStartAfterContinueAsNew_FirstExecutionRunId verifies that once a workflow has been continued
+// as new, subsequent StartWorkflowExecution calls (both the USE_EXISTING response and the FAIL
+// WorkflowExecutionAlreadyStarted error) report the original (head-of-chain) run id in
+// first_execution_run_id, even though the current run id is the post-CAN run.
+func (s *ContinueAsNewTestSuite) TestStartAfterContinueAsNew_FirstExecutionRunId() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, time.Duration(0))
+
+	id := "functional-start-after-can-first-run-test"
+	wt := "functional-start-after-can-first-run-test-type"
+	tl := "functional-start-after-can-first-run-test-taskqueue"
+	identity := "worker1"
+
+	workflowType := &commonpb.WorkflowType{Name: wt}
+	taskQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	startReq := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          id,
+		WorkflowType:        workflowType,
+		TaskQueue:           taskQueue,
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		Identity:            identity,
+	}
+
+	we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+	s.NoError(err)
+	s.Equal(we0.RunId, we0.FirstExecutionRunId, "brand-new start should set FirstExecutionRunId to RunId")
+
+	// Drive exactly one CAN. After the WT completes, the second run is RUNNING with no further
+	// pollers, so the subsequent StartWorkflowExecution calls below land on a live workflow.
+	tv := testvars.New(s.T()).WithTaskQueue(tl)
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+					ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						WorkflowType:        workflowType,
+						TaskQueue:           taskQueue,
+						WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+						WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+					},
+				},
+			}},
+		}, nil
+	})
+	s.NoError(err)
+
+	// Confirm the post-CAN run is current and distinct from the original.
+	descResp, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: id},
+	})
+	s.NoError(err)
+	currentRunID := descResp.WorkflowExecutionInfo.Execution.GetRunId()
+	s.NotEqual(we0.RunId, currentRunID, "post-CAN run id should differ from original")
+	s.Equal(we0.RunId, descResp.WorkflowExecutionInfo.GetFirstRunId())
+
+	// FAIL conflict policy: error should expose the original run id as the first execution run id.
+	failReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	failReq.RequestId = uuid.NewString()
+	failReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL
+	_, err = env.FrontendClient().StartWorkflowExecution(s.Context(), failReq)
+	var already *serviceerror.WorkflowExecutionAlreadyStarted
+	s.ErrorAs(err, &already)
+	s.Equal(currentRunID, already.RunId, "AlreadyStarted error should reference the current run")
+	s.Equal(we0.RunId, already.FirstExecutionRunId, "AlreadyStarted error should expose head-of-chain run id")
+
+	// USE_EXISTING dedup: response carries the original run id as first_execution_run_id.
+	useExistingReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	useExistingReq.RequestId = uuid.NewString()
+	useExistingReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+	we2, err := env.FrontendClient().StartWorkflowExecution(s.Context(), useExistingReq)
+	s.NoError(err)
+	s.False(we2.Started)
+	s.Equal(currentRunID, we2.RunId)
+	s.Equal(we0.RunId, we2.FirstExecutionRunId)
+}
+
+// TestResetOfNonCurrentRunFromDifferentChain_FirstExecutionRunId covers the interesting case where
+// the workflow has two distinct chains (chain 1: original run A; chain 2: a fresh start B after A
+// terminated), and the caller resets A — a non-current run from a *different* chain than the
+// currently-current B. The reset run D inherits its first_execution_run_id from A's chain (A),
+// not from B. After the reset, dedup responses against the workflow id should report A as the
+// FirstExecutionRunId, even though the workflow's most recent prior chain head was B.
+func (s *ContinueAsNewTestSuite) TestResetOfNonCurrentRunFromDifferentChain_FirstExecutionRunId() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, time.Duration(0))
+
+	id := "functional-reset-non-current-different-chain-test"
+	wt := "functional-reset-non-current-different-chain-test-type"
+	tl := "functional-reset-non-current-different-chain-test-taskqueue"
+	identity := "worker1"
+
+	workflowType := &commonpb.WorkflowType{Name: wt}
+	taskQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	// Chain 1: start run A and complete it.
+	chain1Req := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          id,
+		WorkflowType:        workflowType,
+		TaskQueue:           taskQueue,
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		Identity:            identity,
+	}
+	we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), chain1Req)
+	s.NoError(err)
+	chain1RunID := we0.RunId
+
+	tv := testvars.New(s.T()).WithTaskQueue(tl)
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+						Result: payloads.EncodeString("chain1-done"),
+					},
+				},
+			}},
+		}, nil
+	})
+	s.NoError(err)
+
+	// Chain 2: start run B as a brand-new chain (chain1's run is already completed, so this is a
+	// new chain with B as its head).
+	chain2Req := proto.Clone(chain1Req).(*workflowservice.StartWorkflowExecutionRequest)
+	chain2Req.RequestId = uuid.NewString()
+	we1, err := env.FrontendClient().StartWorkflowExecution(s.Context(), chain2Req)
+	s.NoError(err)
+	chain2RunID := we1.RunId
+	s.NotEqual(chain1RunID, chain2RunID)
+	s.Equal(chain2RunID, we1.FirstExecutionRunId, "chain 2 run B should be its own chain head")
+
+	// Sanity: workflow's current chain head is B.
+	desc, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: id},
+	})
+	s.NoError(err)
+	s.Equal(chain2RunID, desc.WorkflowExecutionInfo.Execution.GetRunId())
+	s.Equal(chain2RunID, desc.WorkflowExecutionInfo.GetFirstRunId())
+
+	// Locate the WorkflowTaskCompleted event in chain1's history to use as reset point.
+	chain1Events := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: id, RunId: chain1RunID})
+	var wtCompletedEventID int64
+	for _, ev := range chain1Events {
+		if ev.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			wtCompletedEventID = ev.GetEventId()
+		}
+	}
+	s.NotZero(wtCompletedEventID)
+
+	// Reset chain1's non-current run A → produces a new run D that inherits A's chain head.
+	resetResp, err := env.FrontendClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         &commonpb.WorkflowExecution{WorkflowId: id, RunId: chain1RunID},
+		Reason:                    "reset non-current run from different chain",
+		WorkflowTaskFinishEventId: wtCompletedEventID,
+		RequestId:                 uuid.NewString(),
+	})
+	s.NoError(err)
+	resetRunID := resetResp.RunId
+	s.NotEqual(chain1RunID, resetRunID)
+	s.NotEqual(chain2RunID, resetRunID)
+
+	// After reset, workflow's chain head switches from chain 2's head (B) back to chain 1's head (A).
+	desc, err = env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: id},
+	})
+	s.NoError(err)
+	s.Equal(resetRunID, desc.WorkflowExecutionInfo.Execution.GetRunId())
+	s.Equal(chain1RunID, desc.WorkflowExecutionInfo.GetFirstRunId(), "reset run should inherit chain1's head, not chain2's")
+
+	// USE_EXISTING dedup against the reset run: FirstExecutionRunId tracks the reset's chain (A),
+	// not the prior chain (B).
+	useExistingReq := proto.Clone(chain1Req).(*workflowservice.StartWorkflowExecutionRequest)
+	useExistingReq.RequestId = uuid.NewString()
+	useExistingReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+	we2, err := env.FrontendClient().StartWorkflowExecution(s.Context(), useExistingReq)
+	s.NoError(err)
+	s.False(we2.Started)
+	s.Equal(resetRunID, we2.RunId)
+	s.Equal(chain1RunID, we2.FirstExecutionRunId)
+	s.NotEqual(chain2RunID, we2.FirstExecutionRunId, "chain switched back to chain1 after reset")
+}
+
+// TestResetOfNonCurrentRunAfterContinueAsNew_FirstExecutionRunId covers the case where the workflow
+// has continued-as-new (so a different run is current) and the caller resets the *original*
+// (non-current) run. The resulting reset run becomes current; its first_execution_run_id should
+// still report the head of the chain (the original run id), and so should subsequent
+// Start/dedup interactions against the resulting workflow.
+func (s *ContinueAsNewTestSuite) TestResetOfNonCurrentRunAfterContinueAsNew_FirstExecutionRunId() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, time.Duration(0))
+
+	id := "functional-reset-non-current-after-can-test"
+	wt := "functional-reset-non-current-after-can-test-type"
+	tl := "functional-reset-non-current-after-can-test-taskqueue"
+	identity := "worker1"
+
+	workflowType := &commonpb.WorkflowType{Name: wt}
+	taskQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	startReq := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          id,
+		WorkflowType:        workflowType,
+		TaskQueue:           taskQueue,
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		Identity:            identity,
+	}
+	we0, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startReq)
+	s.NoError(err)
+	originalRunID := we0.RunId
+
+	// Drive one CAN so the original run becomes non-current.
+	tv := testvars.New(s.T()).WithTaskQueue(tl)
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+					ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						WorkflowType:        workflowType,
+						TaskQueue:           taskQueue,
+						WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+						WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+					},
+				},
+			}},
+		}, nil
+	})
+	s.NoError(err)
+
+	// Locate the WorkflowTaskCompleted event in the original (non-current) run to use as reset point.
+	originalEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: id, RunId: originalRunID})
+	var wtCompletedEventID int64
+	for _, ev := range originalEvents {
+		if ev.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			wtCompletedEventID = ev.GetEventId()
+		}
+	}
+	s.NotZero(wtCompletedEventID)
+
+	// Reset the *non-current* original run.
+	resetResp, err := env.FrontendClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         &commonpb.WorkflowExecution{WorkflowId: id, RunId: originalRunID},
+		Reason:                    "reset non-current run after CAN",
+		WorkflowTaskFinishEventId: wtCompletedEventID,
+		RequestId:                 uuid.NewString(),
+	})
+	s.NoError(err)
+	resetRunID := resetResp.RunId
+	s.NotEqual(originalRunID, resetRunID)
+
+	// The reset run is now current. The chain head must still be the original run id.
+	desc, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: id},
+	})
+	s.NoError(err)
+	s.Equal(resetRunID, desc.WorkflowExecutionInfo.Execution.GetRunId())
+	s.Equal(originalRunID, desc.WorkflowExecutionInfo.GetFirstRunId(), "reset of non-current run should preserve chain head")
+
+	// USE_EXISTING: response references the reset run id, FirstExecutionRunId == original head.
+	useExistingReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)
+	useExistingReq.RequestId = uuid.NewString()
+	useExistingReq.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+	we2, err := env.FrontendClient().StartWorkflowExecution(s.Context(), useExistingReq)
+	s.NoError(err)
+	s.False(we2.Started)
+	s.Equal(resetRunID, we2.RunId)
+	s.Equal(originalRunID, we2.FirstExecutionRunId)
 }

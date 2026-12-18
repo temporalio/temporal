@@ -75,19 +75,33 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) AddTask(ctx, params any) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).AddTask), ctx, params)
 }
 
-// Describe mocks base method.
-func (m *MocktaskQueuePartitionManager) Describe(ctx context.Context, buildIds map[string]bool, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus bool) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
+// AssignExclusiveWorker mocks base method.
+func (m *MocktaskQueuePartitionManager) AssignExclusiveWorker(workflowID string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Describe", ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus)
+	ret := m.ctrl.Call(m, "AssignExclusiveWorker", workflowID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AssignExclusiveWorker indicates an expected call of AssignExclusiveWorker.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) AssignExclusiveWorker(workflowID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AssignExclusiveWorker", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).AssignExclusiveWorker), workflowID)
+}
+
+// Describe mocks base method.
+func (m *MocktaskQueuePartitionManager) Describe(ctx context.Context, buildIds map[string]bool, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive bool) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Describe", ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive)
 	ret0, _ := ret[0].(*matchingservice.DescribeTaskQueuePartitionResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // Describe indicates an expected call of Describe.
-func (mr *MocktaskQueuePartitionManagerMockRecorder) Describe(ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus any) *gomock.Call {
+func (mr *MocktaskQueuePartitionManagerMockRecorder) Describe(ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Describe", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).Describe), ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Describe", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).Describe), ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive)
 }
 
 // DispatchNexusTask mocks base method.
@@ -118,6 +132,20 @@ func (m *MocktaskQueuePartitionManager) DispatchQueryTask(ctx context.Context, t
 func (mr *MocktaskQueuePartitionManagerMockRecorder) DispatchQueryTask(ctx, taskId, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DispatchQueryTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).DispatchQueryTask), ctx, taskId, request)
+}
+
+// ExclusiveWorkerWorkflowID mocks base method.
+func (m *MocktaskQueuePartitionManager) ExclusiveWorkerWorkflowID() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExclusiveWorkerWorkflowID")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// ExclusiveWorkerWorkflowID indicates an expected call of ExclusiveWorkerWorkflowID.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) ExclusiveWorkerWorkflowID() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerWorkflowID", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).ExclusiveWorkerWorkflowID))
 }
 
 // GetAllPollerInfo mocks base method.
@@ -188,6 +216,21 @@ func (m *MocktaskQueuePartitionManager) GetUserDataManager() userDataManager {
 func (mr *MocktaskQueuePartitionManagerMockRecorder) GetUserDataManager() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUserDataManager", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).GetUserDataManager))
+}
+
+// GrantEagerDispatch mocks base method.
+func (m *MocktaskQueuePartitionManager) GrantEagerDispatch(ctx context.Context, items []*matchingservice.GrantEagerDispatchRequest_Item) ([]*matchingservice.GrantEagerDispatchResponse_Item, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GrantEagerDispatch", ctx, items)
+	ret0, _ := ret[0].([]*matchingservice.GrantEagerDispatchResponse_Item)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GrantEagerDispatch indicates an expected call of GrantEagerDispatch.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) GrantEagerDispatch(ctx, items any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GrantEagerDispatch", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).GrantEagerDispatch), ctx, items)
 }
 
 // HasAnyPollerAfter mocks base method.
@@ -317,20 +360,6 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) PollTask(ctx, pollMetadata 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PollTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).PollTask), ctx, pollMetadata)
 }
 
-// ProcessSpooledTask mocks base method.
-func (m *MocktaskQueuePartitionManager) ProcessSpooledTask(ctx context.Context, task *internalTask, backlogQueue *PhysicalTaskQueueKey) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ProcessSpooledTask", ctx, task, backlogQueue)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ProcessSpooledTask indicates an expected call of ProcessSpooledTask.
-func (mr *MocktaskQueuePartitionManagerMockRecorder) ProcessSpooledTask(ctx, task, backlogQueue any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ProcessSpooledTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).ProcessSpooledTask), ctx, task, backlogQueue)
-}
-
 // PutCache mocks base method.
 func (m *MocktaskQueuePartitionManager) PutCache(key, value any) {
 	m.ctrl.T.Helper()
@@ -365,6 +394,18 @@ func (m *MocktaskQueuePartitionManager) Start() {
 func (mr *MocktaskQueuePartitionManagerMockRecorder) Start() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).Start))
+}
+
+// StartSessionWorkerQueueDrain mocks base method.
+func (m *MocktaskQueuePartitionManager) StartSessionWorkerQueueDrain() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "StartSessionWorkerQueueDrain")
+}
+
+// StartSessionWorkerQueueDrain indicates an expected call of StartSessionWorkerQueueDrain.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) StartSessionWorkerQueueDrain() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartSessionWorkerQueueDrain", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).StartSessionWorkerQueueDrain))
 }
 
 // Stop mocks base method.

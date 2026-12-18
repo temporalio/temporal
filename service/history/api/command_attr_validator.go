@@ -77,6 +77,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	attributes *commandpb.ScheduleActivityTaskCommandAttributes,
 	runTimeout *durationpb.Duration,
 	workflowTaskQueue string,
+	requireSessionOnWorkflowTaskQueue bool,
 ) (enumspb.WorkflowTaskFailedCause, error) {
 	const failedCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
 
@@ -100,6 +101,11 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		attributes.RetryPolicy = &commonpb.RetryPolicy{}
 	}
 
+	namespaceEntry, err := v.namespaceRegistry.GetNamespaceByID(namespaceID)
+	if err != nil {
+		return failedCause, err
+	}
+
 	opts := &activitypb.ActivityOptions{
 		TaskQueue:              attributes.TaskQueue,
 		ScheduleToCloseTimeout: attributes.GetScheduleToCloseTimeout(),
@@ -109,12 +115,12 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		RetryPolicy:            attributes.RetryPolicy,
 	}
 
-	err := activity.ValidateAndNormalizeEmbeddedActivity(
+	err = activity.ValidateAndNormalizeEmbeddedActivity(
 		activityID,
 		activityType,
 		v.getDefaultActivityRetrySettings,
 		v.maxIDLengthLimit,
-		namespaceID,
+		namespaceEntry.Name(),
 		opts,
 		attributes.GetPriority(),
 		runTimeout,
@@ -122,6 +128,18 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 
 	if err != nil {
 		return failedCause, err
+	}
+
+	onWorkflowTaskQueue := attributes.GetTaskQueue().GetName() == workflowTaskQueue
+	if attributes.GetSessionOptions().GetWorkflowSession() != nil {
+		if !onWorkflowTaskQueue {
+			return failedCause, serviceerror.NewInvalidArgument("Workflow-session activities must use the workflow task queue")
+		}
+	} else if requireSessionOnWorkflowTaskQueue && onWorkflowTaskQueue {
+		// A single-session worker polls only its worker queue, so a regular activity on the workflow's task queue would
+		// run on another worker, or never if every worker on the queue is single-session. A regular activity on another
+		// task queue is not served by that worker and keeps normal routing.
+		return failedCause, serviceerror.NewInvalidArgument("Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement")
 	}
 
 	attributes.ScheduleToCloseTimeout = opts.ScheduleToCloseTimeout
@@ -551,14 +569,13 @@ func (v *CommandAttrValidator) ValidateStartChildExecutionAttributes(
 }
 
 func (v *CommandAttrValidator) validateActivityRetryPolicy(
-	namespaceID namespace.ID,
+	namespaceName namespace.Name,
 	retryPolicy *commonpb.RetryPolicy,
 ) error {
 	if retryPolicy == nil {
 		return nil
 	}
-	// TODO: this is a namespace setting, not a namespace id setting
-	defaultActivityRetrySettings := v.getDefaultActivityRetrySettings(namespaceID.String())
+	defaultActivityRetrySettings := v.getDefaultActivityRetrySettings(namespaceName.String())
 	retrypolicy.EnsureDefaults(retryPolicy, defaultActivityRetrySettings)
 	return retrypolicy.Validate(retryPolicy)
 }

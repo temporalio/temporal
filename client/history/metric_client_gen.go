@@ -513,6 +513,20 @@ func (c *metricClient) PollMutableState(
 	return c.client.PollMutableState(ctx, request, opts...)
 }
 
+func (c *metricClient) PollWorkflowExecutionTimeSkipping(
+	ctx context.Context,
+	request *historyservice.PollWorkflowExecutionTimeSkippingRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.PollWorkflowExecutionTimeSkippingResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientPollWorkflowExecutionTimeSkipping")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.PollWorkflowExecutionTimeSkipping(ctx, request, opts...)
+}
+
 func (c *metricClient) PollWorkflowExecutionUpdate(
 	ctx context.Context,
 	request *historyservice.PollWorkflowExecutionUpdateRequest,
@@ -945,6 +959,20 @@ func (c *metricClient) TerminateWorkflowExecution(
 	}()
 
 	return c.client.TerminateWorkflowExecution(ctx, request, opts...)
+}
+
+func (c *metricClient) UnbindSession(
+	ctx context.Context,
+	request *historyservice.UnbindSessionRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.UnbindSessionResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientUnbindSession")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.UnbindSession(ctx, request, opts...)
 }
 
 func (c *metricClient) UnpauseActivity(

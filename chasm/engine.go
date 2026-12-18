@@ -81,11 +81,40 @@ const (
 	BusinessIDConflictPolicyUseExisting
 )
 
+// RefConsistencyLevel controls how strictly a [ComponentRef] is validated when it is used to address a
+// component in UpdateComponent. Each level selects which versioned transition the execution staleness check
+// ([Node.IsStale]) keys off — i.e. how fresh the loaded mutable state must be — and, at the weakest level,
+// whether the run ID is honored. It governs only the consistency-token / run resolution of the ref;
+// archetype validation and access-intent (operation-intent) checks always apply.
+//
+// The levels form a ladder from strongest to weakest:
+//
+//   - ExecutionLastUpdate: staleness is checked against the execution's last-update versioned transition —
+//     the loaded state must be at the exact transition the ref was taken at. Strongest; the default.
+//   - ComponentCreation: staleness is checked against the target component's initial (creation) versioned
+//     transition — the loaded state need only be at least as new as when the component was created (so it
+//     is guaranteed to know about the component), tolerating a stale execution transition. The creation
+//     transition is additionally matched in [Node.Component] so the same component instance must still
+//     exist at the path.
+//   - CurrentRun: the ref is resolved by component path on the current run, dropping the run ID and every
+//     versioned transition (no staleness check). Callers relying on this level must re-establish identity
+//     in component logic (e.g. by request ID). Weakest; note this resolves the current run only and does
+//     NOT verify the ref's run and the current run are in the same chain.
+type RefConsistencyLevel int
+
+const (
+	RefConsistencyLevelExecutionLastUpdate RefConsistencyLevel = iota
+	RefConsistencyLevelComponentCreation
+	RefConsistencyLevelCurrentRun
+)
+
 type TransitionOptions struct {
-	ReusePolicy    BusinessIDReusePolicy
-	ConflictPolicy BusinessIDConflictPolicy
-	RequestID      string
-	Speculative    bool
+	ReusePolicy      BusinessIDReusePolicy
+	ConflictPolicy   BusinessIDConflictPolicy
+	ConsistencyLevel RefConsistencyLevel
+	RequestID        string
+	Speculative      bool
+	AssumeNew        bool
 }
 
 type TransitionOption func(*TransitionOptions)
@@ -125,27 +154,46 @@ type StartExecutionResult struct {
 //     the execution already existed (based on the [BusinessIDReusePolicy] and
 //     [BusinessIDConflictPolicy] configured via [WithBusinessIDPolicy]), and the
 //     existing execution was returned instead.
-//   - UpdateOutput: The output value returned by the update function.
+//   - Deduplicated: Indicates the request ID was already applied to the execution, so the update
+//     function was not applied again and UpdateOutput is the zero value.
+//   - UpdateOutput: The output value returned by the update function. It is the zero value when
+//     Deduplicated is true or an error is returned.
 type UpdateWithStartExecutionResult[O any] struct {
 	ExecutionKey ExecutionKey
 	ExecutionRef []byte
 	Created      bool
+	Deduplicated bool
 	UpdateOutput O
 }
 
 // EngineUpdateWithStartExecutionResult is a type alias for the result type returned by the UpdateWithStart Engine implementation.
 type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struct{}]
 
-// (only) this transition will not be persisted
-// The next non-speculative transition will persist this transition as well.
-// Compared to the ExecutionEphemeral() operation on RegistrableComponent,
-// the scope of this operation is limited to a certain transition,
-// while the ExecutionEphemeral() applies to all transitions.
-// TODO: we need to figure out a way to run the tasks
-// generated in a speculative transition
+// WithSpeculative applies the transition to the memory only.
+//
+// A speculative transition is persisted when the next normal transition comes in. The caller must make that
+// a non speculative transition to persist. An archetype registered with [SpeculativeOptions.AutoPersist] also
+// persists it about [AutoPersistOptions.MaxUnpersistedDuration] after the first unpersisted speculative
+// transition, while the execution stays cached.
+//   - The transition is not durable. Cache eviction, a shard move, a host restart, or any error
+//     from a later transition on the execution drops it. Report normal rejections from the update
+//     function as output rather than as an error.
+//   - Reads and PollComponent waiters see the transition while the execution is cached, so a
+//     waiter can see state that is later lost.
+//   - Immediate pure tasks run during the transition. Scheduled pure tasks can run from memory
+//     when the archetype sets [SpeculativeOptions.EnableTasks].
+//   - Ref returns ErrSpeculativeComponentRef for a component the transition created until it is persisted.
+//   - Replication sees the transition once it is persisted.
 func WithSpeculative() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.Speculative = true
+	}
+}
+
+// WithAssumeNew hints to UpdateWithStartExecution() that the execution most likely does not exist yet.
+func WithAssumeNew() TransitionOption {
+	return func(opts *TransitionOptions) {
+		opts.AssumeNew = true
 	}
 }
 
@@ -162,13 +210,26 @@ func WithBusinessIDPolicy(
 	}
 }
 
-// WithRequestID sets the requestID used when creating a new execution.
-// This option only applies to StartExecution() and UpdateWithStartExecution().
+// WithRequestID sets the request ID used to recognize a retry of the request.
+//
+// # On StartExecution() and UpdateWithStartExecution() it is a start request ID
+//
+// On UpdateComponent() it is an update request ID: a retried update is rejected with a
+// FailedPrecondition error ([ErrRequestIDAlreadyUsed])
 func WithRequestID(
 	requestID string,
 ) TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.RequestID = requestID
+	}
+}
+
+// WithRefConsistencyLevel sets the [RefConsistencyLevel] for the transition, controlling how strictly the
+// supplied component ref is validated. Currently only UpdateComponent() honors it; it defaults to
+// [RefConsistencyLevelExecutionLastUpdate].
+func WithRefConsistencyLevel(level RefConsistencyLevel) TransitionOption {
+	return func(opts *TransitionOptions) {
+		opts.ConsistencyLevel = level
 	}
 }
 
@@ -198,7 +259,7 @@ func WithRequestID(
 //   - opts: Optional [TransitionOption] functions to configure creation behavior:
 //   - [WithBusinessIDPolicy]: Controls duplicate handling and conflict resolution
 //   - [WithRequestID]: Sets a request ID for idempotency
-//   - [WithSpeculative]: Defers persistence until the next non-speculative transition
+//   - [WithSpeculative] is not supported and returns [ErrSpeculativeStartExecution]
 //
 // Returns:
 //   - O: The output value produced by startFn
@@ -269,14 +330,19 @@ func UpdateWithStartExecution[C RootComponent, I any, O any](
 		opts...,
 	)
 	if err != nil {
-		return UpdateWithStartExecutionResult[O]{
-			UpdateOutput: output,
-		}, err
+		return UpdateWithStartExecutionResult[O]{}, err
+	}
+	// updateFn may have run on a candidate execution that was discarded, so its output only
+	// belongs to the result when the update was applied.
+	if result.Deduplicated {
+		var zero O
+		output = zero
 	}
 	return UpdateWithStartExecutionResult[O]{
 		ExecutionKey: result.ExecutionKey,
 		ExecutionRef: result.ExecutionRef,
 		Created:      result.Created,
+		Deduplicated: result.Deduplicated,
 		UpdateOutput: output,
 	}, nil
 }
@@ -288,11 +354,15 @@ func UpdateWithStartExecution[C RootComponent, I any, O any](
 //     comment of the NewRef method in MutableContext.
 //
 // UpdateComponent applies updateFn to the component identified by the supplied component reference.
-// opts are currently ignored.
+//
+// Two opts are honored: [WithRefConsistencyLevel] selects the [RefConsistencyLevel] used to resolve
+// and validate the ref (see that type for the ladder of levels); [WithRequestID] enables
+// execution-level idempotency, rejecting a repeated update that carries an already-recorded request
+// ID (see that option). Other options are ignored.
 //
 // It returns the result, along with the new component reference. The returned reference may be
 // nil when updateFn deletes the component in the same transaction and the component is not the
-// root component.
+// root component, or on the [WithRequestID] dedup rejection (along with a FailedPrecondition error).
 func UpdateComponent[C any, R []byte | ComponentRef, I any, O any](
 	ctx context.Context,
 	r R,
@@ -303,6 +373,15 @@ func UpdateComponent[C any, R []byte | ComponentRef, I any, O any](
 	var output O
 
 	ref, err := convertComponentRef(r)
+	if err != nil {
+		return output, nil, err
+	}
+
+	var options TransitionOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	ref, err = ref.forConsistencyLevel(options.ConsistencyLevel)
 	if err != nil {
 		return output, nil, err
 	}
@@ -371,8 +450,12 @@ func ReadComponent[C any, R []byte | ComponentRef, I any, O any](
 // Otherwise it returns (output, ref, err), where output is the output of the predicate function,
 // and ref is a component reference identifying the state at which the predicate was satisfied. The
 // predicate must be monotonic: if it returns true at execution state transition s then it must
-// return true at all transitions t > s. If the predicate is true at the outset then PollComponent
-// returns immediately. opts are currently ignored.
+// return true at all transitions t > s. The predicate may only depend on ephemeral components
+// (see [ComponentFieldEphemeral]) that change in the same transition as a persisted component:
+// changing only ephemeral components doesn't wake waiting pollers. Ephemeral components are also
+// lost when the execution is evicted, so a satisfied predicate must stay satisfied without them,
+// e.g. by falling back to the persisted state that changed with them. If the predicate is true at
+// the outset then PollComponent returns immediately. opts are currently ignored.
 func PollComponent[C any, R []byte | ComponentRef, I any, O any](
 	ctx context.Context,
 	r R,

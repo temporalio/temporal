@@ -23,7 +23,7 @@ type (
 		metricsHandler metrics.Handler
 		logger         log.Logger
 		stats          stats
-		status         int32
+		status         atomic.Int32
 		stopC          chan struct{}
 		stopWG         sync.WaitGroup
 
@@ -32,8 +32,9 @@ type (
 	}
 
 	taskQueueState struct {
-		rangeID     int64
-		lastUpdated time.Time
+		rangeID        int64
+		lastUpdated    time.Time
+		retainMetadata bool
 	}
 
 	stats struct {
@@ -100,7 +101,7 @@ func NewScavenger(db p.TaskManager, metricsHandler metrics.Handler, logger log.L
 
 // Start starts the scavenger
 func (s *Scavenger) Start() {
-	if !atomic.CompareAndSwapInt32(&s.status, common.DaemonStatusInitialized, common.DaemonStatusStarted) {
+	if !s.status.CompareAndSwap(common.DaemonStatusInitialized, common.DaemonStatusStarted) {
 		return
 	}
 	s.logger.Info("Taskqueue scavenger starting")
@@ -113,7 +114,7 @@ func (s *Scavenger) Start() {
 
 // Stop stops the scavenger
 func (s *Scavenger) Stop() {
-	if !atomic.CompareAndSwapInt32(&s.status, common.DaemonStatusStarted, common.DaemonStatusStopped) {
+	if !s.status.CompareAndSwap(common.DaemonStatusStarted, common.DaemonStatusStopped) {
 		return
 	}
 	metrics.StoppedCount.With(s.metricsHandler).Record(1)
@@ -127,7 +128,7 @@ func (s *Scavenger) Stop() {
 
 // Alive returns true if the scavenger is still running
 func (s *Scavenger) Alive() bool {
-	return atomic.LoadInt32(&s.status) == common.DaemonStatusStarted
+	return s.status.Load() == common.DaemonStatusStarted
 }
 
 // run does a single run over all executorTask queues
@@ -198,8 +199,9 @@ func (s *Scavenger) newTask(info *p.PersistedTaskQueueInfo) executor.Task {
 			TaskQueueType: info.Data.TaskType,
 		},
 		taskQueueState: taskQueueState{
-			rangeID:     info.RangeID,
-			lastUpdated: info.Data.LastUpdateTime.AsTime(),
+			rangeID:        info.RangeID,
+			lastUpdated:    info.Data.LastUpdateTime.AsTime(),
+			retainMetadata: info.Data.GetExclusiveWorkerAssignment() != nil,
 		},
 		scvg: s,
 	}

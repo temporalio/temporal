@@ -3,13 +3,14 @@ package mixedbrain
 import (
 	"context"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const (
@@ -18,13 +19,12 @@ const (
 )
 
 type processChaosTarget struct {
-	name string
 	proc *serverProcess
+	addr string
 }
 
 func processChaosInterval(t *testing.T) time.Duration {
 	t.Helper()
-
 	raw := os.Getenv(processChaosIntervalEnv)
 	if raw == "" {
 		return defaultProcessChaosInterval
@@ -37,50 +37,63 @@ func processChaosInterval(t *testing.T) time.Duration {
 
 func startProcessChaos(
 	t *testing.T,
-	conn *grpc.ClientConn,
+	ctx context.Context,
 	interval time.Duration,
-	portSets []portSet,
+	ports []portSet,
 	targets ...processChaosTarget,
 ) {
 	t.Helper()
 	require.NotEmpty(t, targets, "process chaos needs at least one target")
 
-	ctx, cancel := context.WithCancel(t.Context())
+	stop := make(chan struct{})
 	done := make(chan error, 1)
 	t.Cleanup(func() {
-		cancel()
+		// Let a restart already in progress finish its recovery check.
+		close(stop)
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
 	})
 
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
 
 		for {
 			select {
-			case <-ctx.Done():
+			case <-stop:
 				done <- nil
 				return
-			case <-ticker.C:
-				target := targets[rand.Intn(len(targets))]
-				if err := target.proc.restart(ctx); err != nil {
-					done <- ignoreChaosCancel(ctx, fmt.Errorf("restart %s: %w", target.name, err))
-					return
-				}
-				if err := waitForClusterFormationErr(ctx, conn, 90*time.Second, portSets...); err != nil {
-					done <- ignoreChaosCancel(ctx, fmt.Errorf("wait after restarting %s: %w", target.name, err))
-					return
-				}
+			case <-timer.C:
 			}
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			target := targets[rand.IntN(len(targets))]
+			t.Logf("Restarting %s server", target.proc.name)
+			if err := target.restartAndWait(ctx, ports); err != nil {
+				done <- err
+				return
+			}
+			timer.Reset(interval)
 		}
 	}()
 }
 
-func ignoreChaosCancel(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return nil
+func (target processChaosTarget) restartAndWait(ctx context.Context, ports []portSet) error {
+	if err := target.proc.restart(); err != nil {
+		return fmt.Errorf("restart %s server: %w", target.proc.name, err)
 	}
-	return err
+	conn, err := grpc.NewClient(target.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("connect to restarted %s server: %w", target.proc.name, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := waitForClusterFormationErr(ctx, conn, 90*time.Second, ports...); err != nil {
+		return fmt.Errorf("wait after restarting %s server: %w", target.proc.name, err)
+	}
+	return nil
 }

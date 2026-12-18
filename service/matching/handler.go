@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -25,9 +27,11 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/workers"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -53,6 +57,7 @@ type (
 
 		Config                        *Config
 		Logger                        log.Logger
+		EventLogger                   otellog.Logger
 		ThrottledLogger               log.Logger
 		TaskManager                   persistence.TaskManager
 		FairTaskManager               persistence.FairTaskManager
@@ -68,6 +73,7 @@ type (
 		VisibilityManager             manager.VisibilityManager
 		NexusEndpointManager          persistence.NexusEndpointManager
 		TestHooks                     testhooks.TestHooks
+		FailpointRegistry             *failpoint.Registry
 		SearchAttributeProvider       searchattribute.Provider
 		SearchAttributeMapperProvider searchattribute.MapperProvider
 		RateLimiter                   TaskDispatchRateLimiter `optional:"true"`
@@ -75,6 +81,7 @@ type (
 		Serializer                    serialization.Serializer
 		TaskHookFactories             []hooks.TaskHookFactory `group:"TaskHookFactories"`
 		PartitionScalerFactory        PartitionScalerFactory
+		FCReadiness                   *fc.Readiness
 	}
 )
 
@@ -113,12 +120,15 @@ func NewHandler(
 			params.VisibilityManager,
 			params.NexusEndpointManager,
 			params.TestHooks,
+			params.FailpointRegistry,
 			params.SearchAttributeProvider,
 			params.SearchAttributeMapperProvider,
 			params.RateLimiter,
 			params.Serializer,
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
+			params.EventLogger,
+			params.FCReadiness,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
@@ -195,6 +205,14 @@ func (h *Handler) AddActivityTask(
 		metrics.SyncMatchLatencyPerTaskQueue.With(opMetrics).Record(time.Since(startT))
 	}
 	return &matchingservice.AddActivityTaskResponse{AssignedBuildId: assignedBuildId}, err
+}
+
+func (h *Handler) GrantEagerDispatch(
+	ctx context.Context,
+	request *matchingservice.GrantEagerDispatchRequest,
+) (_ *matchingservice.GrantEagerDispatchResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return h.engine.GrantEagerDispatch(ctx, request)
 }
 
 // AddWorkflowTask - adds a workflow task.
@@ -330,6 +348,13 @@ func (h *Handler) CancelOutstandingWorkerPolls(ctx context.Context,
 	return h.engine.CancelOutstandingWorkerPolls(ctx, request)
 }
 
+// CancelOutstandingWorkerPollsPartition cancels outstanding polls for a worker on a specific partition.
+func (h *Handler) CancelOutstandingWorkerPollsPartition(ctx context.Context,
+	request *matchingservice.CancelOutstandingWorkerPollsPartitionRequest) (_ *matchingservice.CancelOutstandingWorkerPollsPartitionResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return h.engine.CancelOutstandingWorkerPollsPartition(ctx, request)
+}
+
 // DescribeTaskQueue returns information about the target task queue, right now this API returns the
 // pollers which polled this task queue in last few minutes. If includeTaskQueueStatus field is true,
 // it will also return status of task queue's ackManager (readLevel, ackLevel, backlogCountHint and taskIDBlock).
@@ -341,6 +366,9 @@ func (h *Handler) DescribeTaskQueue(
 	resp, err := h.engine.DescribeTaskQueue(ctx, request)
 	if err != nil {
 		return nil, err
+	}
+	if request.GetDescRequest().GetReportStats() {
+		resp.DescResponse.LoadedSingleSessionQueues = h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
 	}
 
 	// TODO: remove after 1.24.0-m3
@@ -366,7 +394,15 @@ func (h *Handler) DescribeVersionedTaskQueues(
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (_ *matchingservice.DescribeVersionedTaskQueuesResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
-	return h.engine.DescribeVersionedTaskQueues(ctx, request)
+	resp, err := h.engine.DescribeVersionedTaskQueues(ctx, request)
+	if err != nil || len(request.GetVersionTaskQueues()) == 0 {
+		return resp, err
+	}
+	// The engine may return cached queue stats. Attach the current estimate to a new response.
+	return &matchingservice.DescribeVersionedTaskQueuesResponse{
+		VersionTaskQueues:         resp.GetVersionTaskQueues(),
+		LoadedSingleSessionQueues: h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
+	}, nil
 }
 
 // DescribeTaskQueuePartition returns information about the target task queue partition.
@@ -471,6 +507,14 @@ func (h *Handler) ForceUnloadTaskQueuePartition(
 	return h.engine.ForceUnloadTaskQueuePartition(ctx, request)
 }
 
+func (h *Handler) DrainSessionWorkerQueue(
+	ctx context.Context,
+	request *matchingservice.DrainSessionWorkerQueueRequest,
+) (_ *matchingservice.DrainSessionWorkerQueueResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return h.engine.DrainSessionWorkerQueue(ctx, request)
+}
+
 func (h *Handler) ForceLoadTaskQueuePartition(
 	ctx context.Context,
 	request *matchingservice.ForceLoadTaskQueuePartitionRequest,
@@ -537,7 +581,7 @@ func (h *Handler) PollNexusTaskQueue(ctx context.Context, request *matchingservi
 	if _, err := common.ValidateLongPollContextTimeoutIsSet(
 		ctx,
 		"PollNexusTaskQueue",
-		h.throttledLogger,
+		log.With(h.throttledLogger, tag.NexusStageHandlerTaskDelivery),
 	); err != nil {
 		return nil, err
 	}
@@ -593,7 +637,8 @@ func (h *Handler) ListNexusEndpoints(ctx context.Context, request *matchingservi
 // RecordWorkerHeartbeat receive heartbeat request from the worker.
 func (h *Handler) RecordWorkerHeartbeat(
 	ctx context.Context, request *matchingservice.RecordWorkerHeartbeatRequest,
-) (*matchingservice.RecordWorkerHeartbeatResponse, error) {
+) (_ *matchingservice.RecordWorkerHeartbeatResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
 	nsID := namespace.ID(request.GetNamespaceId())
 	nsName := h.namespaceName(nsID)
 	principal := headers.GetPrincipal(ctx)
@@ -605,7 +650,8 @@ func (h *Handler) RecordWorkerHeartbeat(
 // ListWorkers retrieves a list of workers in the specified namespace that match the provided filters.
 func (h *Handler) ListWorkers(
 	_ context.Context, request *matchingservice.ListWorkersRequest,
-) (*matchingservice.ListWorkersResponse, error) {
+) (_ *matchingservice.ListWorkersResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
 	nsID := namespace.ID(request.GetNamespaceId())
 	listRequest := request.GetListRequest()
 	resp, err := h.workersRegistry.ListWorkers(nsID, workers.ListWorkersParams{
@@ -654,7 +700,8 @@ func workerHeartbeatToListInfo(hb *workerpb.WorkerHeartbeat) *workerpb.WorkerLis
 
 func (h *Handler) CountWorkers(
 	_ context.Context, request *matchingservice.CountWorkersRequest,
-) (*matchingservice.CountWorkersResponse, error) {
+) (_ *matchingservice.CountWorkersResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
 	nsID := namespace.ID(request.GetNamespaceId())
 	countRequest := request.GetCountRequest()
 	count, err := h.workersRegistry.CountWorkers(nsID, countRequest.GetQuery(), countRequest.GetIncludeSystemWorkers())
@@ -666,10 +713,12 @@ func (h *Handler) CountWorkers(
 	}, nil
 }
 
+// UpdateFairnessState is retained as a no-op for compatibility with older servers and clients.
 func (h *Handler) UpdateFairnessState(
-	ctx context.Context, request *matchingservice.UpdateFairnessStateRequest,
-) (*matchingservice.UpdateFairnessStateResponse, error) {
-	return h.engine.UpdateFairnessState(ctx, request)
+	_ context.Context, _ *matchingservice.UpdateFairnessStateRequest,
+) (_ *matchingservice.UpdateFairnessStateResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return &matchingservice.UpdateFairnessStateResponse{}, nil
 }
 
 func (h *Handler) namespaceName(id namespace.ID) namespace.Name {
@@ -692,13 +741,15 @@ func (h *Handler) reportForwardedPerTaskQueueCounter(opMetrics metrics.Handler, 
 
 func (h *Handler) UpdateTaskQueueConfig(
 	ctx context.Context, request *matchingservice.UpdateTaskQueueConfigRequest,
-) (*matchingservice.UpdateTaskQueueConfigResponse, error) {
+) (_ *matchingservice.UpdateTaskQueueConfigResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
 	return h.engine.UpdateTaskQueueConfig(ctx, request)
 }
 
 func (h *Handler) DescribeWorker(
 	_ context.Context, request *matchingservice.DescribeWorkerRequest,
-) (*matchingservice.DescribeWorkerResponse, error) {
+) (_ *matchingservice.DescribeWorkerResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
 	nsID := namespace.ID(request.GetNamespaceId())
 	hb, err := h.workersRegistry.DescribeWorker(
 		nsID, request.Request.GetWorkerInstanceKey())

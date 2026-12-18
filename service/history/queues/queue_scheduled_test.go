@@ -115,6 +115,7 @@ func (s *scheduledQueueSuite) SetupTest() {
 		s.mockShard.GetTimeSource(),
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
+		nil,
 	)
 
 	factory := NewExecutableFactory(nil,
@@ -139,9 +140,8 @@ func (s *scheduledQueueSuite) SetupTest() {
 		func() bool {
 			return false
 		},
-		func() string {
-			return ""
-		},
+		nil,
+		nil,
 	)
 	s.scheduledQueue = NewScheduledQueue(
 		s.mockShard,

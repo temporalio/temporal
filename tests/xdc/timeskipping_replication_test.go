@@ -37,7 +37,7 @@ func TestTimeSkippingReplicationSuite(t *testing.T) {
 
 func (s *timeSkippingReplicationSuite) SetupSuite() {
 	s.dynamicConfigOverrides = map[dynamicconfig.Key]any{
-		dynamicconfig.TimeSkippingEnabled.Key(): true,
+		dynamicconfig.WorkflowTimeSkippingEnabled.Key(): true,
 	}
 	// Drive the state-based replication path so TimeSkippingInfo replicates via the
 	// generic ExecutionInfo merge and PartialRefresh re-stamps timer tasks on the standby.
@@ -102,7 +102,7 @@ func (s *timeSkippingReplicationSuite) waitForTimeSkippingInfoSynced(
 			active.GetAccumulatedSkippedDuration().AsDuration(),
 			standby.GetAccumulatedSkippedDuration().AsDuration(),
 			"accumulated skipped duration must match")
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 // startSkippingWorkflow starts a workflow on the active cluster (cluster[0]) with
@@ -174,12 +174,14 @@ func (s *timeSkippingReplicationSuite) TestBasicSkipReplicates() {
 		require.NotNil(t, info, "active must persist TimeSkippingInfo after start")
 		require.Greater(t, info.GetAccumulatedSkippedDuration().AsDuration(), 30*time.Minute,
 			"active must accumulate ~startDelay of skip on the first close transaction")
-	}, 15*time.Second, 200*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
-	active := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).GetTimeSkippingInfo()
-	standby := s.getExecutionInfoFromCluster(ctx, 1, nsID, wfID, runID).GetTimeSkippingInfo()
+	activeInfo := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID)
+	standbyInfo := s.getExecutionInfoFromCluster(ctx, 1, nsID, wfID, runID)
+	active := activeInfo.GetTimeSkippingInfo()
+	standby := standbyInfo.GetTimeSkippingInfo()
 	s.True(proto.Equal(active.GetConfig(), standby.GetConfig()))
 	s.Equal(
 		active.GetAccumulatedSkippedDuration().AsDuration(),
@@ -187,6 +189,10 @@ func (s *timeSkippingReplicationSuite) TestBasicSkipReplicates() {
 	)
 	s.InDelta(float64(startDelay), float64(standby.GetAccumulatedSkippedDuration().AsDuration()), float64(accumTol),
 		"standby's accumulated skip should match the configured startDelay within tolerance")
+	s.Equal(activeInfo.GetStartTime().AsTime(), standbyInfo.GetStartTime().AsTime(),
+		"replication must preserve the already-virtual start timestamp without applying the offset again")
+	s.Equal(activeInfo.GetExecutionTime().AsTime(), standbyInfo.GetExecutionTime().AsTime())
+	s.Equal(activeInfo.GetWorkflowRunExpirationTime().AsTime(), standbyInfo.GetWorkflowRunExpirationTime().AsTime())
 }
 
 // TestFastForwardDisablePropagates verifies that completing a registered FastForward
@@ -208,8 +214,8 @@ func (s *timeSkippingReplicationSuite) TestFastForwardDisablePropagates() {
 	)
 	runID := s.startSkippingWorkflow(ctx, ns, wfID, tq, 24*time.Hour, 0,
 		&commonpb.TimeSkippingConfig{
-			Enabled:     true,
-			FastForward: durationpb.New(fastForward),
+			Enabled:           true,
+			FastForwardConfig: &commonpb.FastForwardConfig{Duration: durationpb.New(fastForward), Id: "ff-id"},
 		},
 	)
 
@@ -229,7 +235,7 @@ func (s *timeSkippingReplicationSuite) TestFastForwardDisablePropagates() {
 			float64(fastForward), float64(info.GetAccumulatedSkippedDuration().AsDuration()),
 			float64(accumTol),
 			"accumulated must land at ~fastForward after the disable transition")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
@@ -262,7 +268,7 @@ func (s *timeSkippingReplicationSuite) TestFastForwardDisablePropagates() {
 
 // TestStandbyTimeSkippingTimerTaskAcksOnReachedFastForward drives the standby
 // executor's executeTimeSkippingTimerTask end-to-end. A registered FastForward
-// installs a TimeSkippingTimerTask whose visibility is scheduled wall-clock time.
+// installs a TimeSkippingFastForwardTimerTask whose visibility is scheduled wall-clock time.
 // On the standby this task is regenerated during state-based replication via
 // task_refresher.refreshTasksForTimeSkipping.
 //
@@ -271,9 +277,9 @@ func (s *timeSkippingReplicationSuite) TestFastForwardDisablePropagates() {
 //  1. Start a workflow on active with TimeSkippingConfig {Enabled, FastForward}.
 //  2. Drive the initial workflow task so the workflow goes idle; the fast-forward
 //     fires, flipping Enabled=false and setting HasReached=true.
-//  3. State replicates to standby. Standby's own TimeSkippingTimerTask was generated
+//  3. State replicates to standby. Standby's own TimeSkippingFastForwardTimerTask was generated
 //     by the refresh; when it fires, executeTimeSkippingTimerTask runs and observes
-//     SourceEventId-match with HasReached=true → ack branch.
+//     Stamp-match with HasReached=true → ack branch.
 //
 // Convergence on both clusters proves the standby's executor path is wired up,
 // returns no error, and doesn't hang or crash.
@@ -289,15 +295,15 @@ func (s *timeSkippingReplicationSuite) TestStandbyTimeSkippingTimerTaskAcksOnRea
 	const fastForward = 30 * time.Minute
 	runID := s.startSkippingWorkflow(ctx, ns, wfID, tq, 24*time.Hour, 0,
 		&commonpb.TimeSkippingConfig{
-			Enabled:     true,
-			FastForward: durationpb.New(fastForward),
+			Enabled:           true,
+			FastForwardConfig: &commonpb.FastForwardConfig{Duration: durationpb.New(fastForward), Id: "ff-id"},
 		},
 	)
 
 	s.completeFirstWorkflowTask(ns, wfID, tq)
 
 	// Active reaches the fast-forward: Enabled flips to false and HasReached is set.
-	// This is driven by the TimeSkippingTimerTask firing on the active.
+	// This is driven by the TimeSkippingFastForwardTimerTask firing on the active.
 	await.Require(ctx, s.T(), func(t *await.T) {
 		info := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).GetTimeSkippingInfo()
 		require.NotNil(t, info)
@@ -306,12 +312,12 @@ func (s *timeSkippingReplicationSuite) TestStandbyTimeSkippingTimerTaskAcksOnRea
 		ff := info.GetFastForwardInfo()
 		require.NotNil(t, ff)
 		require.True(t, ff.GetHasReached(), "active must set HasReached=true")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
 	// Standby must converge to the same end state. The standby's own
-	// TimeSkippingTimerTask was generated by refreshTasksForTimeSkipping during
+	// TimeSkippingFastForwardTimerTask was generated by refreshTasksForTimeSkipping during
 	// replication; it fires through executeTimeSkippingTimerTask and acks because
 	// HasReached is already true by that time.
 	standby := s.getExecutionInfoFromCluster(ctx, 1, nsID, wfID, runID).GetTimeSkippingInfo()
@@ -321,7 +327,7 @@ func (s *timeSkippingReplicationSuite) TestStandbyTimeSkippingTimerTaskAcksOnRea
 	ff := standby.GetFastForwardInfo()
 	s.NotNil(ff)
 	s.True(ff.GetHasReached(),
-		"standby must observe HasReached=true; absence indicates the standby's TimeSkippingTimerTask didn't replicate the fast-forward transition correctly")
+		"standby must observe HasReached=true; absence indicates the standby's TimeSkippingFastForwardTimerTask didn't replicate the fast-forward transition correctly")
 }
 
 // TestFailoverPreservesAccumulatedSkip verifies that after failover, the new active
@@ -346,7 +352,7 @@ func (s *timeSkippingReplicationSuite) TestFailoverPreservesAccumulatedSkip() {
 		info := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).GetTimeSkippingInfo()
 		require.NotNil(t, info)
 		require.Greater(t, info.GetAccumulatedSkippedDuration().AsDuration(), 30*time.Minute)
-	}, 15*time.Second, 200*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 	accumBefore := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).
 		GetTimeSkippingInfo().GetAccumulatedSkippedDuration().AsDuration()
