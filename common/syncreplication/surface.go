@@ -4,7 +4,6 @@ package syncreplication
 
 import (
 	"strconv"
-	"strings"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -20,10 +19,6 @@ const (
 // MarkerKey holds the workflow task that follows the completion recording a replicated marker.
 func MarkerKey(markerEventID int64) string {
 	return prefixMarker + strconv.FormatInt(markerEventID, 10)
-}
-
-func isSurfaceWorkflowTaskKey(k string) bool {
-	return strings.HasPrefix(k, prefixMarker)
 }
 
 // WithHeaderOptions returns a copy of header carrying opts under HeaderKey, unless the header already

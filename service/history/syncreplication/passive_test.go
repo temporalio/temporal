@@ -43,6 +43,10 @@ type passiveWorld struct {
 	sourceErrOn map[string]error // per-run source error
 	pulled      []string
 	clusters    []string // namespace replica set (default A, B)
+	// syncEntered/syncGate, when set, make the source's SyncWorkflowState signal entry and block until
+	// the gate is closed (to make concurrent barriers join one pull).
+	syncEntered chan struct{}
+	syncGate    chan struct{}
 }
 
 type runState struct {
@@ -107,6 +111,10 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 	remote.EXPECT().SyncWorkflowState(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, req *adminservice.SyncWorkflowStateRequest, _ ...any) (*adminservice.SyncWorkflowStateResponse, error) {
 			run := req.GetExecution().GetRunId()
+			if w.syncEntered != nil {
+				w.syncEntered <- struct{}{}
+				<-w.syncGate
+			}
 			w.pulled = append(w.pulled, run)
 			if w.sourceErr != nil {
 				return nil, w.sourceErr

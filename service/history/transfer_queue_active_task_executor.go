@@ -3,12 +3,9 @@ package history
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"fmt"
 	"sync"
-
-	"google.golang.org/grpc/metadata"
 
 	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 
@@ -689,13 +686,17 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		}
 		return t.processCancelExecution(ctx, task)
 	}
+	// The target's cancel request is replicated too: the options travel in the internal request
+	// (SRV-XPORT; previously gRPC metadata).
+	var syncReplication *historyservice.SyncReplicationOptions
 	if cancelReplicated {
 		// The target's cancel request uses the dispatch barrier's own mode (SURF-W-CANCEL: the run may be
 		// replicated without a start barrier).
 		dispatch := commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)
-		opts := commonsyncreplication.OptionsForMode(dispatch[0].Barrier.GetOnUnavailable())
-		ctx = metadata.AppendToOutgoingContext(ctx, syncreplication.RequestMetadataKey,
-			string(commonsyncreplication.NewHeaderPayload(opts).GetData()))
+		syncReplication = &historyservice.SyncReplicationOptions{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL}
+		if len(dispatch) > 0 && dispatch[0].Barrier.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+			syncReplication.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+		}
 	}
 
 	var targetNamespaceName namespace.Name
@@ -745,6 +746,7 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		targetNamespaceID,
 		requestCancelInfo,
 		attributes,
+		syncReplication,
 	); err != nil {
 		t.logger.Debug("Failed to cancel external workflow execution", tag.Error(err))
 		if isSyncReplicationRetry(err) {
@@ -2027,9 +2029,11 @@ func (t *transferQueueActiveTaskExecutor) requestCancelExternalExecution(
 	targetNamespaceID namespace.ID,
 	requestCancelInfo *persistencespb.RequestCancelInfo,
 	attributes *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes,
+	syncReplication *historyservice.SyncReplicationOptions,
 ) error {
 	request := &historyservice.RequestCancelWorkflowExecutionRequest{
-		NamespaceId: targetNamespaceID.String(),
+		SyncReplication: syncReplication,
+		NamespaceId:     targetNamespaceID.String(),
 		CancelRequest: &workflowservice.RequestCancelWorkflowExecutionRequest{
 			Namespace:         targetNamespace.String(),
 			WorkflowExecution: attributes.GetWorkflowExecution(),
@@ -2516,9 +2520,6 @@ func (t *transferQueueActiveTaskExecutor) syncHeldExternal(
 // isSyncReplicationRetry reports errors of a replicated request that must be retried (never recorded
 // as a failure of the external request): unconfirmed, degraded (FAIL), or busy (in-flight policy reject).
 func isSyncReplicationRetry(err error) bool {
-	if commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) {
-		return true
-	}
-	var re *serviceerror.ResourceExhausted
-	return errors.As(err, &re) && strings.HasPrefix(re.Message, syncreplication.BusyPrefix)
+	return commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) ||
+		commonsyncreplication.IsBusyError(err)
 }

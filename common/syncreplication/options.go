@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/server/common"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 
 	commonpb "go.temporal.io/api/common/v1"
-	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const (
@@ -31,10 +31,10 @@ const (
 
 	// UnavailablePrefix prefixes the FailedPrecondition message of a pre-commit rejection:
 	// the request was not committed (definitely not started by THIS attempt).
-	UnavailablePrefix = "ReplicationUnavailable:"
+	UnavailablePrefix = serviceerrors.SyncReplicationUnavailablePrefix
 	// UnconfirmedPrefix prefixes the Unavailable message of a post-commit unconfirmed result:
 	// the outcome is unknown; retry with the same request id to resolve it.
-	UnconfirmedPrefix = common.SyncReplicationUnconfirmedPrefix
+	UnconfirmedPrefix = serviceerrors.SyncReplicationUnconfirmedPrefix
 
 	// ActivityUnavailableFailureType is the ApplicationFailure type of a replicated activity that was
 	// never dispatched because the passive could not confirm its scheduling (OnUnavailable=FAIL).
@@ -114,24 +114,29 @@ func (o Options) Timeout(def time.Duration) time.Duration {
 
 // NewUnavailableError is the pre-commit rejection (passive degraded, OnUnavailable=FAIL).
 func NewUnavailableError(detail string) error {
-	return serviceerror.NewFailedPrecondition(UnavailablePrefix + " " + detail)
+	return serviceerrors.NewSyncReplicationUnavailable(detail)
 }
 
 // NewUnconfirmedError is the post-commit "outcome unknown" error (OnUnavailable=FAIL).
 func NewUnconfirmedError(detail string) error {
-	return serviceerror.NewUnavailable(UnconfirmedPrefix + " " + detail)
+	return serviceerrors.NewSyncReplicationUnconfirmed(detail)
 }
 
-// IsUnavailableError reports whether err is a pre-commit rejection.
+// IsUnavailableError reports whether err is a pre-commit rejection (typed; SRV-ERR).
 func IsUnavailableError(err error) bool {
-	var fp *serviceerror.FailedPrecondition
-	return errors.As(err, &fp) && strings.HasPrefix(fp.Message, UnavailablePrefix)
+	_, ok := errors.AsType[*serviceerrors.SyncReplicationUnavailable](err)
+	return ok
 }
 
-// IsUnconfirmedError reports whether err is a post-commit unconfirmed result.
+// IsUnconfirmedError reports whether err is a post-commit unconfirmed result (typed; SRV-ERR).
 func IsUnconfirmedError(err error) bool {
-	var u *serviceerror.Unavailable
-	return errors.As(err, &u) && strings.HasPrefix(u.Message, UnconfirmedPrefix)
+	_, ok := errors.AsType[*serviceerrors.SyncReplicationUnconfirmed](err)
+	return ok
+}
+
+// IsBusyError reports whether err is an in-flight "reject" of a replicated signal (typed; SRV-ERR).
+func IsBusyError(err error) bool {
+	return serviceerrors.IsSyncReplicationBusy(err)
 }
 
 // StatusHeaderValue maps a status enum to its response header value ("" when unset).
@@ -149,4 +154,19 @@ func StatusHeaderValue(s enumsspb.SyncReplicationStatus) string {
 // FailDispatchAfter returns the opt-in fail-fast duration for an activity dispatch (zero = hold).
 func (o Options) FailDispatchAfter() time.Duration {
 	return time.Duration(o.FailDispatchAfterMs) * time.Millisecond
+}
+
+// OptionsFromInternal converts the internal (history-to-history) options to Options.
+func OptionsFromInternal(o interface {
+	GetOnUnavailable() enumsspb.SyncReplicationOnUnavailable
+	GetTimeout() *durationpb.Duration
+}) Options {
+	opts := Options{Mode: modeSync, OnUnavailable: "fail"}
+	if o.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+		opts.OnUnavailable = "async"
+	}
+	if d := o.GetTimeout(); d != nil {
+		opts.TimeoutMs = d.AsDuration().Milliseconds()
+	}
+	return opts
 }
