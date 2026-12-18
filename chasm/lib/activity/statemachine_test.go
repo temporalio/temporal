@@ -483,16 +483,25 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 	testCases := []struct {
 		attemptCount   int32
 		expectedReason activitypb.DispatchReason
+		futureRetry    bool
 	}{
 		{attemptCount: 1, expectedReason: activitypb.DISPATCH_REASON_IMMEDIATE},
 		{attemptCount: 3, expectedReason: activitypb.DISPATCH_REASON_RETRY},
+		{attemptCount: 2, expectedReason: activitypb.DISPATCH_REASON_RETRY, futureRetry: true},
 	}
 
 	for _, tc := range testCases {
-		t.Run(fmt.Sprintf("attempt=%d", tc.attemptCount), func(t *testing.T) {
+		t.Run(fmt.Sprintf("attempt=%d/future-retry=%t", tc.attemptCount, tc.futureRetry), func(t *testing.T) {
 			ctx := &chasm.MockMutableContext{}
 			ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime }
 			attemptState := &activitypb.ActivityAttemptState{Count: tc.attemptCount, Stamp: 7}
+			expectedDispatchTime := defaultTime
+			if tc.futureRetry {
+				completionTime := defaultTime.Add(-10 * time.Minute)
+				attemptState.CompleteTime = timestamppb.New(completionTime)
+				attemptState.CurrentRetryInterval = durationpb.New(time.Hour)
+				expectedDispatchTime = completionTime.Add(time.Hour)
+			}
 			activity := &Activity{
 				ActivityState: &activitypb.ActivityState{
 					Status:       activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED,
@@ -517,6 +526,7 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 			require.Equal(t, tc.attemptCount, attemptState.GetCount())
 			require.Len(t, ctx.Tasks, 1)
 			dispatchTask := ctx.Tasks[0].Payload.(*activitypb.ActivityDispatchTask)
+			require.Equal(t, expectedDispatchTime, ctx.Tasks[0].Attributes.ScheduledTime)
 			require.Equal(t, int32(9), dispatchTask.GetStamp())
 			require.Equal(t, tc.expectedReason, dispatchTask.GetDispatchReason())
 			valid, err = handler.Validate(ctx, activity, chasm.TaskInvocation{}, dispatchTask)
@@ -524,30 +534,6 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 			require.True(t, valid)
 		})
 	}
-}
-
-func TestUnpauseDispatchPreservesRetryDeadline(t *testing.T) {
-	t.Parallel()
-	ctx := &chasm.MockMutableContext{}
-	ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime }
-	completionTime := defaultTime.Add(-10 * time.Minute)
-	attempt := &activitypb.ActivityAttemptState{
-		Count: 2, Stamp: 7, CompleteTime: timestamppb.New(completionTime),
-		CurrentRetryInterval: durationpb.New(time.Hour),
-	}
-	a := &Activity{
-		ActivityState: &activitypb.ActivityState{
-			Status: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED, ScheduleTime: timestamppb.New(completionTime),
-		},
-		LastAttempt: chasm.NewDataField(ctx, attempt),
-	}
-	err := TransitionUnpaused.Apply(a, ctx, unpauseEvent{req: &workflowservice.UnpauseActivityExecutionRequest{}})
-	require.NoError(t, err)
-	require.Len(t, ctx.Tasks, 1)
-	dispatch, ok := ctx.Tasks[0].Payload.(*activitypb.ActivityDispatchTask)
-	require.True(t, ok)
-	require.Equal(t, completionTime.Add(time.Hour), ctx.Tasks[0].Attributes.ScheduledTime)
-	require.Equal(t, attempt.GetStamp(), dispatch.GetStamp())
 }
 
 func TestTransitionStarted(t *testing.T) {
