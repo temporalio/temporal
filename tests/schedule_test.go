@@ -6574,6 +6574,206 @@ func (s *ScheduleSuite) TestJitteredWakeupSurvivesCompletion(chasmEnabled bool) 
 	require.NoError(t, env.SdkClient().GetWorkflow(ctx, expectedID, "").Get(ctx, nil))
 }
 
+// TestUpdateDuringJitterDelayPreservesAction runs the same public-API assertions
+// against V1 and CHASM. An Update or Patch landing after an action's nominal time
+// but before its jittered fire must not drop that action.
+func (s *ScheduleSuite) TestUpdateDuringJitterDelayPreservesAction(chasmEnabled bool) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule)
+		runs   int32
+	}{
+		{
+			name: "Update",
+			mutate: func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule) {
+				env.updateSchedule(ctx, t, sid, sched)
+			},
+			runs: 1,
+		},
+		{
+			name: "TriggerImmediately",
+			mutate: func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, _ *schedulepb.Schedule) {
+				env.patchSchedule(ctx, t, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+			},
+			runs: 2,
+		},
+		{
+			// V1 observes the paused range and still fires the pending action.
+			name: "PauseThenUnpause",
+			mutate: func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, _ *schedulepb.Schedule) {
+				env.patchSchedule(ctx, t, sid, &schedulepb.SchedulePatch{Pause: "pause inside jitter delay"})
+				pausedAt := time.Now()
+				await.RequireTrue(t, func() bool { return time.Since(pausedAt) > 3*time.Second },
+					await.Timeout(awaitTimeout), await.Messagef("hold the pause"))
+				env.patchSchedule(ctx, t, sid, &schedulepb.SchedulePatch{Unpause: "unpause inside jitter delay"})
+			},
+			runs: 1,
+		},
+	} {
+		s.Run(tc.name, func(s *ScheduleSuite) {
+			testUpdateDuringJitterDelay(s, chasmEnabled, tc.mutate, tc.runs)
+		})
+	}
+	// The cursor now trails UpdateTime by up to the jitter; it must not re-generate
+	// an action that already fired.
+	s.Run("UpdateAfterJitteredFire", func(s *ScheduleSuite) {
+		testUpdateAfterJitteredFire(s, chasmEnabled)
+	})
+}
+
+type jitterDelayFixture struct {
+	env         *ScheduleTestEnv
+	ctx         context.Context
+	sid         string
+	sched       *schedulepb.Schedule
+	describe    *workflowservice.DescribeScheduleRequest
+	runs        *atomic.Int32
+	nominal     time.Time
+	pendingFire time.Time
+	expectedID  string
+}
+
+// newJitterDelayFixture creates an ALLOW_ALL schedule whose next action has a
+// nominal time ~8s out and a jittered fire at least 15s after that.
+func newJitterDelayFixture(s *ScheduleSuite, chasmEnabled bool) *jitterDelayFixture {
+	t := s.T()
+	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
+	ctx := s.contextFactoryFor(chasmEnabled)(s.Context())
+	tv := testvars.New(t)
+	wid := tv.WorkflowID()
+	wt := tv.WorkflowType().Name
+	runs := &atomic.Int32{}
+	env.registerCountingWorkflow(wt, runs)
+
+	nominal := time.Now().UTC().Truncate(time.Second).Add(8 * time.Second)
+	spec := &schedulepb.ScheduleSpec{
+		Interval: []*schedulepb.IntervalSpec{{
+			Interval: durationpb.New(time.Minute),
+			Phase:    durationpb.New(time.Duration(nominal.Unix()%60) * time.Second),
+		}},
+		Jitter: durationpb.New(20 * time.Second),
+	}
+	builder := scheduler.NewSpecBuilder(func() int { return 0 }, func() int { return 0 })
+	compiled, err := builder.NewCompiledSpec(spec)
+	require.NoError(t, err)
+
+	// Jitter is seeded by namespace ID + schedule ID in both V1 and CHASM, so
+	// choose an ID whose fire lands well after the nominal time.
+	var sid string
+	var next scheduler.GetNextTimeResult
+	for i := range 1000 {
+		sid = fmt.Sprintf("%s-jitter-%d", wid, i)
+		next, err = compiled.GetNextTime(env.NamespaceID().String()+"-"+sid, nominal.Add(-time.Second))
+		require.NoError(t, err)
+		if next.Next.Sub(nominal) >= 15*time.Second {
+			break
+		}
+	}
+	require.Equal(t, nominal, next.Nominal)
+	require.GreaterOrEqual(t, next.Next.Sub(nominal), 15*time.Second)
+
+	f := &jitterDelayFixture{
+		env: env,
+		ctx: ctx,
+		sid: sid,
+		sched: &schedulepb.Schedule{
+			Spec:     spec,
+			Action:   env.startWorkflowAction(wid, wt),
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
+		},
+		describe:    &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace().String(), ScheduleId: sid},
+		runs:        runs,
+		nominal:     nominal,
+		pendingFire: next.Next,
+		expectedID:  wid + "-" + nominal.Format(time.RFC3339),
+	}
+	env.createSchedule(ctx, t, sid, f.sched)
+	await.Require(ctx, t, func(t *await.T) {
+		resp, err := env.FrontendClient().DescribeSchedule(t.Context(), f.describe)
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Info.FutureActionTimes)
+		require.Equal(t, f.pendingFire, resp.Info.FutureActionTimes[0].AsTime())
+	}, await.Timeout(awaitTimeout))
+	if time.Now().After(nominal) {
+		t.Skip("schedule creation overran the nominal time; cannot place the mutation inside the jitter delay")
+	}
+	return f
+}
+
+// waitInsideJitterDelay blocks until the nominal time has passed.
+func (f *jitterDelayFixture) waitInsideJitterDelay(t *testing.T) {
+	await.RequireTrue(t, func() bool { return time.Now().After(f.nominal.Add(time.Second)) },
+		await.Timeout(awaitTimeout), await.Messagef("wait for the nominal time to pass"))
+}
+
+// skipUnlessBeforeFire skips when the mutation overran the jitter delay.
+func (f *jitterDelayFixture) skipUnlessBeforeFire(t *testing.T) {
+	if !time.Now().Before(f.pendingFire.Add(-2 * time.Second)) {
+		t.Skip("mutation overran the jitter delay; cannot place it before the pending fire")
+	}
+}
+
+// requireFired waits for the pending action to be recorded at its jittered time.
+func (f *jitterDelayFixture) requireFired(t *testing.T, wantRuns int32) {
+	await.Require(f.ctx, t, func(t *await.T) {
+		resp, err := f.env.FrontendClient().DescribeSchedule(t.Context(), f.describe)
+		require.NoError(t, err)
+		var fired *schedulepb.ScheduleActionResult
+		for _, a := range resp.Info.RecentActions {
+			if a.StartWorkflowResult.GetWorkflowId() == f.expectedID {
+				fired = a
+			}
+		}
+		require.NotNil(t, fired, "the action pending in the jitter delay must still fire")
+		require.Equal(t, f.pendingFire, fired.ScheduleTime.AsTime())
+		require.EqualValues(t, wantRuns, resp.Info.ActionCount)
+		require.Equal(t, wantRuns, f.runs.Load())
+	}, await.Timeout(time.Until(f.pendingFire)+awaitTimeout))
+}
+
+// requireActionCountStays fails if ActionCount or runs move off want within window.
+func (f *jitterDelayFixture) requireActionCountStays(t *testing.T, want int32, window time.Duration, msg string) {
+	require.Never(t, func() bool {
+		resp, err := f.env.FrontendClient().DescribeSchedule(f.ctx, f.describe)
+		return err == nil && (resp.Info.ActionCount != int64(want) || f.runs.Load() != want)
+	}, window, pollInterval, msg)
+	require.Equal(t, want, f.runs.Load())
+}
+
+func (env *ScheduleTestEnv) updateSchedule(ctx context.Context, t *testing.T, sid string, sched *schedulepb.Schedule) {
+	t.Helper()
+	_, err := env.FrontendClient().UpdateSchedule(ctx, &workflowservice.UpdateScheduleRequest{
+		Namespace:  env.Namespace().String(),
+		ScheduleId: sid,
+		Schedule:   sched,
+		Identity:   "test",
+		RequestId:  uuid.NewString(),
+	})
+	require.NoError(t, err)
+}
+
+func testUpdateDuringJitterDelay(
+	s *ScheduleSuite,
+	chasmEnabled bool,
+	mutate func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule),
+	wantRuns int32,
+) {
+	t := s.T()
+	f := newJitterDelayFixture(s, chasmEnabled)
+	f.waitInsideJitterDelay(t)
+	mutate(f.ctx, t, f.env, f.sid, f.sched)
+	f.skipUnlessBeforeFire(t)
+	f.requireFired(t, wantRuns)
+}
+
+func testUpdateAfterJitteredFire(s *ScheduleSuite, chasmEnabled bool) {
+	t := s.T()
+	f := newJitterDelayFixture(s, chasmEnabled)
+	f.requireFired(t, 1)
+	f.env.updateSchedule(f.ctx, t, f.sid, f.sched)
+	f.requireActionCountStays(t, 1, neverWindow, "an update after the jittered fire must not re-fire the action")
+}
+
 func (s *ScheduleSuite) TestTriggerImmediately(chasmEnabled bool) {
 	newContext := s.contextFactoryFor(chasmEnabled)
 	s.Run("OnActiveSchedule", func(s *ScheduleSuite) {
