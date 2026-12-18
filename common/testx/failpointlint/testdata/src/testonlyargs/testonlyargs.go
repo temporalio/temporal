@@ -39,17 +39,17 @@ func plain(h *hooks.Registry, s scope, i *impl) {
 	legacy.Get(h, key, "literal")
 	legacy.Get(h, key, scope(i.id))
 	legacy.Get(h, key, scope(i.sub.id))
-	legacy.Call(h, fkey, s)
+	legacy.CallLegacy(h, fkey, s)
 }
 
 func work(h *hooks.Registry, i *impl, t task) {
-	legacy.Get(h, key, scope(i.Lookup("a")))          // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(t.NamespaceID()))        // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(fmt.Sprint(1)))          // want `argument of Get runs even without the test_dep build tag`
-	legacy.Call(h, fkey, scope(strings.ToUpper("a"))) // want `argument of Call runs even without the test_dep build tag`
-	hooks.Call(h, facadeKey, scope(i.Lookup("a")))    // want `argument of Call runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(i.sub.Lookup("a")))      // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(i.RefreshID()))          // want `argument of Get runs even without the test_dep build tag`
+	legacy.Get(h, key, scope(i.Lookup("a")))                // want `argument of Get runs even without the test_dep build tag`
+	legacy.Get(h, key, scope(t.NamespaceID()))              // want `argument of Get runs even without the test_dep build tag`
+	legacy.Get(h, key, scope(fmt.Sprint(1)))                // want `argument of Get runs even without the test_dep build tag`
+	legacy.CallLegacy(h, fkey, scope(strings.ToUpper("a"))) // want `argument of CallLegacy runs even without the test_dep build tag`
+	hooks.CallLegacy(h, facadeKey, scope(i.Lookup("a")))    // want `argument of CallLegacy runs even without the test_dep build tag`
+	legacy.Get(h, key, scope(i.sub.Lookup("a")))            // want `argument of Get runs even without the test_dep build tag`
+	legacy.Get(h, key, scope(i.RefreshID()))                // want `argument of Get runs even without the test_dep build tag`
 }
 
 func guarded(h *hooks.Registry, i *impl, t task) {
@@ -57,7 +57,7 @@ func guarded(h *hooks.Registry, i *impl, t task) {
 		legacy.Get(h, key, scope(t.NamespaceID()))
 	}
 	if i != nil && legacy.Enabled {
-		legacy.Call(h, fkey, scope(i.Lookup("a")))
+		legacy.CallLegacy(h, fkey, scope(i.Lookup("a")))
 	}
 }
 
