@@ -342,6 +342,22 @@ type HistoryReplicationRateLimiterSettings struct {
 	Scope   string
 }
 
+func convertServerVersionCheckSchedule(v any) ([]time.Duration, error) {
+	schedule, err := ConvertStructure([]time.Duration(nil))(v)
+	if err != nil {
+		return nil, err
+	}
+	if len(schedule) == 0 {
+		return nil, errors.New("server version check schedule must not be empty")
+	}
+	for i, after := range schedule {
+		if after <= 0 || (i > 0 && after <= schedule[i-1]) {
+			return nil, fmt.Errorf("server version check schedule must be positive and strictly increasing: %v", schedule)
+		}
+	}
+	return schedule, nil
+}
+
 func convertHistoryReplicationRateLimiterSettings(v any) (HistoryReplicationRateLimiterSettings, error) {
 	if enabled, err := convertBool(v); err == nil {
 		return HistoryReplicationRateLimiterSettings{Enabled: enabled, Scope: HistoryReplicationRateLimiterScopeAll}, nil
