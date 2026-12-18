@@ -49,14 +49,14 @@ import (
 	"go.temporal.io/server/common/persistence"
 	persistenceclient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/persistence/serialization"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/primitives"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
-	"go.temporal.io/server/service/history/tasks"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	servertemporal "go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
@@ -192,7 +192,7 @@ func (s *ActivityTestSuite) TestHandoffActivityRejectsTimeSkipping() {
 		env := newActivityParityEnv(t)
 		env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 		cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
-		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		_, err := env.FrontendClient().UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
@@ -455,7 +455,7 @@ func (s *ActivityTestSuite) TestResetWithBufferedActivityCompletion() {
 			defer cancel()
 			client := env.FrontendClient()
 			cfg := activityConfig{MaxAttempts: 2, HandoffOptions: tc.options}
-			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
 			history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 				Namespace: env.Namespace().String(), Execution: execution,
@@ -613,7 +613,7 @@ func (s *ActivityTestSuite) TestResetReconstructsEmbeddedActivityWithFeatureDisa
 	ctx := s.Context()
 	client := env.FrontendClient()
 	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
-	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
 
 	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
@@ -730,7 +730,7 @@ func (s *ActivityTestSuite) TestResetEmbeddedActivityTimeoutWithFeatureDisabled(
 	ctx := s.Context()
 	client := env.FrontendClient()
 	cfg := activityConfig{MaxAttempts: 1, StartToClose: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}}
-	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
 	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "reset-point",
@@ -806,7 +806,7 @@ func (s *ActivityTestSuite) TestResetWithDeferredActivityStart() {
 			defer cancel()
 			client := env.FrontendClient()
 			cfg := activityConfig{MaxAttempts: 2, HandoffOptions: tc.options}
-			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 			oldTask := a.pollForTask(t, 10*time.Second)
 			oldToken, err := tasktoken.NewSerializer().Deserialize(oldTask.GetTaskToken())
 			require.NoError(t, err)
@@ -897,7 +897,7 @@ func (s *ActivityTestSuite) TestResetEmbeddedActivityRejectsOldRunToken() {
 	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{
 		InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3,
 	}}}
-	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 	oldTask := a.pollForTask(t, 10*time.Second)
 	_, err := client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
 		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
@@ -1005,7 +1005,7 @@ func (s *ActivityTestSuite) TestResetAfterEmbeddedActivityTerminalRemovesChild()
 					if terminal == enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT {
 						cfg.StartToClose = activityShortTimeout
 					}
-					a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+					a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 					task := a.pollForTask(t, 10*time.Second)
 					originalToken, tokenErr := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
 					require.NoError(t, tokenErr)
@@ -1156,7 +1156,7 @@ func (s *ActivityTestSuite) TestResetPreservesPendingActivityCancellation() {
 			defer cancel()
 			client := env.FrontendClient()
 			cfg := activityConfig{MaxAttempts: 2, HandoffOptions: tc.options}
-			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
 			task := a.pollForTask(t, 10*time.Second)
 			token, err := tasktoken.NewSerializer().Deserialize(task.GetTaskToken())
 			require.NoError(t, err)
@@ -3257,16 +3257,16 @@ func (s *ActivityTestSuite) TestEmbeddedActivityCancellationWithoutActiveTask() 
 			}
 			if testCase.cancelInScheduleBatch {
 				activityDispatches := env.GetTestCluster().GetHistoryTaskRecorder().MatchTasksForWorkflow(
-					tasks.CategoryTransfer,
+					historytasks.CategoryTransfer,
 					env.NamespaceID().String(),
 					a.workflowID,
 					a.runID,
 					func(recorded testcore.RecordedTask) bool {
 						switch transfer := recorded.Task.(type) {
-						case *tasks.ChasmTask:
+						case *historytasks.ChasmTask:
 							path := transfer.Info.GetPath()
 							return len(path) > 1 && path[0] == "Activities"
-						case *tasks.ActivityTask:
+						case *historytasks.ActivityTask:
 							return transfer.ScheduledEventID == a.scheduledEventID
 						default:
 							return false
@@ -3418,6 +3418,26 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		require.Equal(t, "done", output)
 	}
 
+	s.Run("ForceCompleteByIDBeforePickup", func(s *ActivityTestSuite) {
+		t := s.T()
+		env := testcore.NewEnv(t)
+		env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
+		env.OverrideDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true)
+		env.OverrideDynamicConfig(chasmactivity.Enabled, false)
+		ctx, client, tv := s.Context(), env.FrontendClient(), env.Tv()
+		wf := startWorkflow(s, env)
+		task := wf.pollWorkflow()
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(), Commands: []*commandpb.Command{wf.scheduleActivity}})
+		require.NoError(t, err)
+		result := payloads.EncodeString("done")
+		_, err = client.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(), Result: result, Identity: tv.ClientIdentity()})
+		require.NoError(t, err)
+		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}})
+		require.NoError(t, err)
+		require.Empty(t, description.GetPendingActivities())
+		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
+	})
+
 	for _, testCase := range []struct {
 		name               string
 		completeByID       bool
@@ -3560,9 +3580,9 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 
 			if originalActivityTask != nil {
 				if testCase.bulkOperators {
-					execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()}
+					execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}
 					_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: originalActivityTask.GetActivityId(),
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: originalActivityTask.GetActivityId(),
 						ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
 						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}}, RequestId: "reject-legacy-opt-in",
 					})
@@ -3674,7 +3694,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 						Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
 					}})
 					priorityUpdate, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tv.ActivityID(),
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(),
 						ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 2}},
 						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority"}}, RequestId: "update-priority",
 					})
@@ -3689,15 +3709,15 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 						if info.GetActivityId() == tv.ActivityID() {
 							require.EqualValues(t, 2, info.GetActivityOptions().GetPriority().GetPriorityKey())
 						} else {
-							require.Equal(t, activityPriority.GetPriorityKey(), info.GetActivityOptions().GetPriority().GetPriorityKey(), "ID selection must not update the other owner")
+							require.Equal(t, activityAttributes.GetPriority().GetPriorityKey(), info.GetActivityOptions().GetPriority().GetPriorityKey(), "ID selection must not update the other owner")
 						}
 					}
 					priorityRestore, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: started.GetRunId(), ActivityId: tv.ActivityID(),
+						Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(),
 						RestoreOriginal: true, RequestId: "restore-priority",
 					})
 					require.NoError(t, err)
-					require.Equal(t, activityPriority.GetPriorityKey(), priorityRestore.GetActivityOptions().GetPriority().GetPriorityKey())
+					require.Equal(t, activityAttributes.GetPriority().GetPriorityKey(), priorityRestore.GetActivityOptions().GetPriority().GetPriorityKey())
 					env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
 						Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true,
 					}})
@@ -3806,6 +3826,46 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 				protorequire.ProtoEqual(t, restored.GetActivityOptions().GetHandoffOptions(), options.GetHandoffOptions())
 			}
 
+			if testCase.deprecatedIDOperators {
+				execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}
+				_, err = client.PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+					Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.PauseActivityRequest_Id{Id: tv.ActivityID()},
+				})
+				require.NoError(t, err)
+				description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: execution})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 1)
+				require.True(t, description.GetPendingActivities()[0].GetPaused())
+				for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
+					_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+						Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UnpauseActivityRequest_Id{Id: tv.ActivityID()}, ResetAttempts: flags.attempts, ResetHeartbeat: flags.heartbeat,
+					})
+					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+					description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: execution})
+					require.NoError(t, err)
+					require.Len(t, description.GetPendingActivities(), 1)
+					require.True(t, description.GetPendingActivities()[0].GetPaused())
+				}
+				_, err = client.UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UnpauseActivityRequest_Id{Id: tv.ActivityID()}})
+				require.NoError(t, err)
+				resetMetrics := env.StartNamespaceMetricCapture()
+				_, err = client.ResetActivity(ctx, &workflowservice.ResetActivityRequest{Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.ResetActivityRequest_Id{Id: tv.ActivityID()}})
+				require.NoError(t, err)
+				require.Len(t, resetMetrics.Metric(metrics.ActivityReset.Name()), 1)
+				_, err = client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{Namespace: env.Namespace().String(), Execution: execution, Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: tv.ActivityID()}, ActivityOptions: &activitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(30 * time.Second)}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}})
+				require.NoError(t, err)
+				description, err = client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: execution})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 1)
+				require.False(t, description.GetPendingActivities()[0].GetPaused())
+				require.Equal(t, 30*time.Second, description.GetPendingActivities()[0].GetActivityOptions().GetHeartbeatTimeout().AsDuration())
+			}
+			if testCase.updatePriority {
+				_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(), ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 2}}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"priority"}}, RequestId: "priority-before-pickup"})
+				require.NoError(t, err)
+				activityAttributes.Priority.PriorityKey = 2
+			}
+
 			// Legacy and CHASM-backed activities must preserve the same task fields, including on retries.
 			assertActivityTask := func(task *workflowservice.PollActivityTaskQueueResponse) {
 				t.Helper()
@@ -3885,11 +3945,21 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 				retryTask(false)
 			}
 
+			var beforeHandoff *workflowservice.GetWorkflowExecutionHistoryResponse
+			if testCase.name == "CompleteWithTaskToken" {
+				beforeHandoff, err = client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: env.Namespace().String(), Execution: activityTask.GetWorkflowExecution()})
+				require.NoError(t, err)
+			}
 			_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
 				Namespace: env.Namespace().String(),
 				TaskToken: activityTask.GetTaskToken(),
 			})
 			require.NoError(t, err)
+			if beforeHandoff != nil {
+				afterHandoff, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: env.Namespace().String(), Execution: activityTask.GetWorkflowExecution()})
+				require.NoError(t, err)
+				protorequire.ProtoEqual(t, beforeHandoff.GetHistory(), afterHandoff.GetHistory())
+			}
 
 			if testCase.enableAfterWorkflowStart {
 				// Restore the new activity from persistence after it has accepted handoff.
@@ -3964,7 +4034,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			}
 			description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: env.Namespace().String(),
-				Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+				Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID},
 			})
 			require.NoError(t, err)
 			require.Empty(t, description.GetPendingActivities(), "completed activity must not remain in the workflow's pending activities")
@@ -4214,16 +4284,16 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		require.Equal(t, workflowTaskCompleted.GetEventId(), completed.GetWorkflowTaskCompletedEventId())
 
 		dispatches := env.GetTestCluster().GetHistoryTaskRecorder().MatchTasksForWorkflow(
-			tasks.CategoryTransfer,
+			historytasks.CategoryTransfer,
 			env.NamespaceID().String(),
 			execution.GetWorkflowId(),
 			execution.GetRunId(),
 			func(recorded testcore.RecordedTask) bool {
 				switch transfer := recorded.Task.(type) {
-				case *tasks.ChasmTask:
+				case *historytasks.ChasmTask:
 					path := transfer.Info.GetPath()
 					return len(path) > 1 && path[0] == "Activities"
-				case *tasks.ActivityTask:
+				case *historytasks.ActivityTask:
 					return true
 				default:
 					return false
@@ -4477,17 +4547,17 @@ func (m *corruptRefreshManager) GetWorkflowExecution(ctx context.Context, reques
 	return response, nil
 }
 
-func (m *corruptRefreshManager) recordLegacyTasks(workflowID string, batch map[tasks.Category][]tasks.Task) {
+func (m *corruptRefreshManager) recordLegacyTasks(workflowID string, batch map[historytasks.Category][]historytasks.Task) {
 	if !m.capture.armed.Load() || workflowID != m.capture.workflowID {
 		return
 	}
-	for _, task := range batch[tasks.CategoryTransfer] {
-		if activityTask, ok := task.(*tasks.ActivityTask); ok && activityTask.ScheduledEventID == m.capture.scheduledID {
+	for _, task := range batch[historytasks.CategoryTransfer] {
+		if activityTask, ok := task.(*historytasks.ActivityTask); ok && activityTask.ScheduledEventID == m.capture.scheduledID {
 			m.capture.legacyWrites.Add(1)
 		}
 	}
-	for _, task := range batch[tasks.CategoryTimer] {
-		if retry, ok := task.(*tasks.ActivityRetryTimerTask); ok && retry.EventID == m.capture.scheduledID {
+	for _, task := range batch[historytasks.CategoryTimer] {
+		if retry, ok := task.(*historytasks.ActivityRetryTimerTask); ok && retry.EventID == m.capture.scheduledID {
 			m.capture.legacyWrites.Add(1)
 		}
 	}

@@ -1461,8 +1461,6 @@ func (s *activityParityTestSuite) TestHandoff() {
 				t := s.T()
 				env, a, options, update := setup(t)
 				disable(t, env)
-				require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented), "a disabled WFA handoff flag must reject new handoff reports")
-				require.False(t, a.handoffInfo(t).handedOff)
 				_, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "edit-disabled")
 				require.NoError(t, err)
 				_, err = update(nil, true, "restore-existing-disabled")
@@ -1498,6 +1496,8 @@ func (s *activityParityTestSuite) TestHandoff() {
 				_, err := update(&activitypb.ActivityOptions{}, false, "remove")
 				require.NoError(t, err)
 				require.Nil(t, a.handoffInfo(t).options)
+				require.ErrorAs(t, a.rpc(t, model.Handoff), new(*serviceerror.Unimplemented), "a disabled WFA handoff flag must reject a first handoff without options")
+				require.False(t, a.handoffInfo(t).handedOff)
 				heartbeat := func() *workflowservice.RecordActivityTaskHeartbeatResponse {
 					t.Helper()
 					response, err := env.FrontendClient().RecordActivityTaskHeartbeat(a.testContext(), &workflowservice.RecordActivityTaskHeartbeatRequest{Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken()})
