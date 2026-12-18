@@ -422,16 +422,16 @@ func TestRowWriterClosedSchedule(t *testing.T) {
 	require.Equal(t, true, closedRow["armed_late"])
 	require.Equal(t, "2026-11-07T02:27:58Z", closedRow["idle_close_time"])
 	require.Equal(t, "2026-11-07T03:28:01Z", closedRow["window"].(map[string]any)["end"])
-	require.Equal(t, float64(1), closedRow["counts"].(map[string]any)["idle_dropped"])
+	require.InDelta(t, float64(1), closedRow["counts"].(map[string]any)["idle_dropped"], 0)
 	require.Equal(t, []any{map[string]any{"nominal": "2026-11-07T03:27:58Z", "category": "idle_dropped"}}, closedRow["misses"])
 
 	// Open rows carry the same columns, zero-valued, so schema inference from open rows alone still sees them.
 	require.Equal(t, false, openRow["closed"])
-	require.Equal(t, "", openRow["run_id"])
+	require.Empty(t, openRow["run_id"])
 	require.Nil(t, openRow["close_time"])
-	require.Equal(t, "", openRow["closed_by"])
+	require.Empty(t, openRow["closed_by"])
 	require.Equal(t, false, openRow["armed_late"])
-	require.Equal(t, float64(0), openRow["counts"].(map[string]any)["idle_dropped"])
+	require.InDelta(t, float64(0), openRow["counts"].(map[string]any)["idle_dropped"], 0)
 	require.Equal(t, sortedKeys(closedRow), sortedKeys(openRow))
 	require.Equal(t, sortedKeys(closedRow["counts"].(map[string]any)), sortedKeys(openRow["counts"].(map[string]any)))
 }
