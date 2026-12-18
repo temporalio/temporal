@@ -1366,7 +1366,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 	syncCAN := syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry())
 	if syncCAN {
 		handler.mutableState.GetExecutionInfo().SyncReplicated = true
-	} else if handler.syncReplicatedTask != nil {
+	} else if _, explicit := attr.GetHeader().GetFields()[commonsyncreplication.HeaderKey]; !explicit && handler.syncReplicatedTask != nil {
 		syncCAN, syncOpts = true, *handler.syncReplicatedTask
 	}
 
