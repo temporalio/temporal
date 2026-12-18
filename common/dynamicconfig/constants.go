@@ -3668,6 +3668,14 @@ never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets t
 		2*time.Second,
 		`SyncReplicationEnsureRPCTimeout bounds one EnsureReplicated call from a task executor gate.`,
 	)
+	SyncReplicationServerCompletesBarrier = NewNamespaceBoolSetting(
+		"history.syncReplicationServerCompletesBarrier",
+		true,
+		`SyncReplicationServerCompletesBarrier (SDK-5): the server completes the AwaitReplicated barrier activity
+("__temporal_replication_barrier") itself once its scheduling is confirmed, instead of dispatching a no-op to a
+worker. No activity poller is needed and no worker round trip is paid; the reacting workflow task is not held a
+second time (everything before the barrier is already confirmed).`,
+	)
 	SyncReplicationChildInheritsParent = NewNamespaceBoolSetting(
 		"history.syncReplicationChildInheritsParent",
 		true,

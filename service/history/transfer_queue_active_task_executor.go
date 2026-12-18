@@ -346,6 +346,8 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	syncPending := syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID)
 	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
 		syncPending, t.shardContext.GetTimeSource().Now())
+	serverBarrier := syncreplication.ServerCompletesBarrier(t.shardContext, syncNamespace.Name().String(),
+		ai.GetActivityType().GetName(), len(syncPending) > 0)
 
 	// NOTE: do not access anything related mutable state after this lock release
 	// release the context lock since we no longer need mutable state and
@@ -367,6 +369,12 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), task.NamespaceID, syncKey); err != nil {
 			return err
 		}
+	}
+	if serverBarrier {
+		// SDK-5: the AwaitReplicated barrier is completed by the server once confirmed (no worker round trip,
+		// no activity poller needed).
+		return syncreplication.CompleteBarrierActivity(ctx, t.shardContext,
+			api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
 	}
 
 	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
@@ -682,11 +690,10 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		return t.processCancelExecution(ctx, task)
 	}
 	if cancelReplicated {
-		start := mutableState.GetExecutionInfo().GetReplicationBarriers()[commonsyncreplication.KeyStart]
-		opts := commonsyncreplication.Options{OnUnavailable: "fail"}
-		if start.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-			opts.OnUnavailable = "async"
-		}
+		// The target's cancel request uses the dispatch barrier's own mode (SURF-W-CANCEL: the run may be
+		// replicated without a start barrier).
+		dispatch := commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)
+		opts := commonsyncreplication.OptionsForMode(dispatch[0].Barrier.GetOnUnavailable())
 		ctx = metadata.AppendToOutgoingContext(ctx, syncreplication.RequestMetadataKey,
 			string(commonsyncreplication.NewHeaderPayload(opts).GetData()))
 	}
