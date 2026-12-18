@@ -192,6 +192,7 @@ func newTaskQueuePartitionManager(
 				e.timeSource,
 				tqConfig.PartitionScaleManagerSettings,
 				tqConfig.NumWritePartitions,
+				tqConfig.NumReadPartitions,
 				tqConfig.BreakdownMetricsByTaskQueue,
 			)
 		}
