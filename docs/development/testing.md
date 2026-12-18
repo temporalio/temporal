@@ -342,10 +342,6 @@ hook := testonlyfailpoint.NewValueHook(key, value, failpointscope.NamespaceName.
 cluster.InjectHook(t, hook, name)
 ```
 
-During the migration, existing legacy keys, `testhooks.NewHook`, and native value hooks can
-all be used with the test harness. The compatibility bindings for legacy keys use native
-value keys with matching names under the `testhooks.` prefix.
-
 **Example:**
 
 The UpdateWithStart API has a race window between releasing a lock and starting a workflow where

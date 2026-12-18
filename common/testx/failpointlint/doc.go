@@ -47,9 +47,8 @@
 //
 // # Guarded testonlyfailpoint calls
 //
-// The analyzer checks the arguments of testonlyfailpoint.Call and testonlyfailpoint.CallLegacy
-// and the legacy Get and CallLegacy functions in the server's testhooks package. It also checks
-// the receivers and arguments of the facade's guarded execution methods.
+// The analyzer checks the arguments of testonlyfailpoint.Call and the receivers and arguments
+// of the facade's guarded execution methods.
 // FaultKey has Fail, FailWith, Execute, and ExecuteWith. ValueKey has Execute. Switch has Trip.
 // The check skips _test.go files.
 //
@@ -61,7 +60,7 @@
 // as an argument. Pointer dereferences, indexing, slicing, and slice-to-array conversions that check
 // the length require a guard, as do other calls.
 // Use `if testonlyfailpoint.Enabled { ... }` or `testonlyfailpoint.Enabled && ...` to guard work
-// needed by the call. The server's testhooks.Enabled also counts as a guard.
+// needed by the call.
 //
 // # Declarations
 //
