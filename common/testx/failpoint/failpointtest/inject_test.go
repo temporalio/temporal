@@ -64,7 +64,7 @@ func TestInjectSuite(t *testing.T) {
 func (s *injectSuite) TestInjectContext() {
 	rec := &recordingTB{TB: s.T()}
 	parent := failpoint.WithScope(s.Context(), tenant.Is("acme"))
-	ctx, fp := failpointtest.InjectContext(rec, parent, injectKey, failpointtest.Scoped(tenant.Matches("acme")))
+	ctx, fp := failpointtest.InjectContext(parent, rec, injectKey, failpointtest.Scoped(tenant.Matches("acme")))
 	fp.On()
 	s.False(injectKey.Trip(parent, failpoint.FromCtx))
 	s.True(injectKey.Trip(ctx, failpoint.FromCtx))
