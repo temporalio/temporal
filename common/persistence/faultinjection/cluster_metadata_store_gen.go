@@ -16,18 +16,18 @@ type (
 	// faultInjectionClusterMetadataStore implements ClusterMetadataStore interface with fault injection.
 	faultInjectionClusterMetadataStore struct {
 		_sourcePersistence.ClusterMetadataStore
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionClusterMetadataStore returns faultInjectionClusterMetadataStore.
 func newFaultInjectionClusterMetadataStore(
 	baseStore _sourcePersistence.ClusterMetadataStore,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionClusterMetadataStore {
 	return &faultInjectionClusterMetadataStore{
 		ClusterMetadataStore: baseStore,
-		generator:            generator,
+		failpoints:           failpoints,
 	}
 }
 
@@ -44,7 +44,7 @@ var clusterMetadataStoreMethods = []string{
 
 // DeleteClusterMetadata wraps ClusterMetadataStore.DeleteClusterMetadata.
 func (d faultInjectionClusterMetadataStore) DeleteClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalDeleteClusterMetadataRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteClusterMetadata", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteClusterMetadata", scoped(request), func() error {
 		err = d.ClusterMetadataStore.DeleteClusterMetadata(ctx, request)
 		return err
 	}, func() any {
@@ -56,7 +56,7 @@ func (d faultInjectionClusterMetadataStore) DeleteClusterMetadata(ctx context.Co
 // GetClusterMembers wraps ClusterMetadataStore.GetClusterMembers.
 func (d faultInjectionClusterMetadataStore) GetClusterMembers(ctx context.Context, request *_sourcePersistence.GetClusterMembersRequest) (gp1 *_sourcePersistence.GetClusterMembersResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetClusterMembers", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetClusterMembers", scoped(request), func() error {
 		gp1, err = d.ClusterMetadataStore.GetClusterMembers(ctx, request)
 		return err
 	}, func() any {
@@ -72,7 +72,7 @@ func (d faultInjectionClusterMetadataStore) GetClusterMembers(ctx context.Contex
 // GetClusterMetadata wraps ClusterMetadataStore.GetClusterMetadata.
 func (d faultInjectionClusterMetadataStore) GetClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalGetClusterMetadataRequest) (ip1 *_sourcePersistence.InternalGetClusterMetadataResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetClusterMetadata", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetClusterMetadata", scoped(request), func() error {
 		ip1, err = d.ClusterMetadataStore.GetClusterMetadata(ctx, request)
 		return err
 	}, func() any {
@@ -88,7 +88,7 @@ func (d faultInjectionClusterMetadataStore) GetClusterMetadata(ctx context.Conte
 // ListClusterMetadata wraps ClusterMetadataStore.ListClusterMetadata.
 func (d faultInjectionClusterMetadataStore) ListClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalListClusterMetadataRequest) (ip1 *_sourcePersistence.InternalListClusterMetadataResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ListClusterMetadata", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ListClusterMetadata", scoped(request), func() error {
 		ip1, err = d.ClusterMetadataStore.ListClusterMetadata(ctx, request)
 		return err
 	}, func() any {
@@ -103,7 +103,7 @@ func (d faultInjectionClusterMetadataStore) ListClusterMetadata(ctx context.Cont
 
 // PruneClusterMembership wraps ClusterMetadataStore.PruneClusterMembership.
 func (d faultInjectionClusterMetadataStore) PruneClusterMembership(ctx context.Context, request *_sourcePersistence.PruneClusterMembershipRequest) (err error) {
-	_, err = d.generator.generate(ctx, "PruneClusterMembership", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "PruneClusterMembership", scoped(request), func() error {
 		err = d.ClusterMetadataStore.PruneClusterMembership(ctx, request)
 		return err
 	}, func() any {
@@ -115,7 +115,7 @@ func (d faultInjectionClusterMetadataStore) PruneClusterMembership(ctx context.C
 // SaveClusterMetadata wraps ClusterMetadataStore.SaveClusterMetadata.
 func (d faultInjectionClusterMetadataStore) SaveClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalSaveClusterMetadataRequest) (b1 bool, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "SaveClusterMetadata", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "SaveClusterMetadata", scoped(request), func() error {
 		b1, err = d.ClusterMetadataStore.SaveClusterMetadata(ctx, request)
 		return err
 	}, func() any {
@@ -130,7 +130,7 @@ func (d faultInjectionClusterMetadataStore) SaveClusterMetadata(ctx context.Cont
 
 // UpsertClusterMembership wraps ClusterMetadataStore.UpsertClusterMembership.
 func (d faultInjectionClusterMetadataStore) UpsertClusterMembership(ctx context.Context, request *_sourcePersistence.UpsertClusterMembershipRequest) (err error) {
-	_, err = d.generator.generate(ctx, "UpsertClusterMembership", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpsertClusterMembership", scoped(request), func() error {
 		err = d.ClusterMetadataStore.UpsertClusterMembership(ctx, request)
 		return err
 	}, func() any {

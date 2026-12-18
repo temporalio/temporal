@@ -22,11 +22,10 @@ import (
 
 // TestCluster allows executing cassandra operations in testing.
 type TestCluster struct {
-	dbName         string
-	schemaDir      string
-	cfg            config.SQL
-	faultInjection *config.FaultInjection
-	logger         log.Logger
+	dbName    string
+	schemaDir string
+	cfg       config.SQL
+	logger    log.Logger
 }
 
 type forceDatabaseDropper interface {
@@ -43,7 +42,6 @@ func NewTestCluster(
 	port int,
 	connectAttributes map[string]string,
 	schemaDir string,
-	faultInjection *config.FaultInjection,
 	logger log.Logger,
 ) *TestCluster {
 	var result TestCluster
@@ -62,7 +60,6 @@ func NewTestCluster(
 		ConnectAttributes:  connectAttributes,
 	}
 
-	result.faultInjection = faultInjection
 	return &result
 }
 
@@ -97,7 +94,7 @@ func (s *TestCluster) Config() config.Persistence {
 		DefaultStore:    "test",
 		VisibilityStore: "test",
 		DataStores: map[string]config.DataStore{
-			"test": {SQL: &cfg, FaultInjection: s.faultInjection},
+			"test": {SQL: &cfg},
 		},
 		TransactionSizeLimit: dynamicconfig.GetIntPropertyFn(primitives.DefaultTransactionSizeLimit),
 	}

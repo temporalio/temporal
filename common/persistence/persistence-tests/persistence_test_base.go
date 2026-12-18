@@ -57,9 +57,8 @@ type (
 		DBHost            string
 		DBPort            int `yaml:"-"`
 		ConnectAttributes map[string]string
-		StoreType         string `yaml:"-"`
-		SchemaDir         string `yaml:"-"`
-		FaultInjection    *config.FaultInjection
+		StoreType         string     `yaml:"-"`
+		SchemaDir         string     `yaml:"-"`
 		Logger            log.Logger `yaml:"-"`
 	}
 )
@@ -138,7 +137,6 @@ func NewTestClusterForCassandra(options *TestBaseOptions, logger log.Logger) *ca
 		options.DBHost,
 		options.DBPort,
 		options.SchemaDir,
-		options.FaultInjection,
 		logger,
 	)
 	return testCluster
@@ -184,7 +182,6 @@ func NewTestBaseWithSQL(options *TestBaseOptions) *TestBase {
 		options.DBPort,
 		options.ConnectAttributes,
 		options.SchemaDir,
-		options.FaultInjection,
 		logger,
 	)
 	return NewTestBaseForCluster(testCluster, logger)

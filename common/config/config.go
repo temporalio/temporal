@@ -282,8 +282,6 @@ type (
 
 	// DataStore is the configuration for a single datastore
 	DataStore struct {
-		// FaultInjection contains the config for fault injector wrapper.
-		FaultInjection *FaultInjection `yaml:"faultInjection"`
 		// Cassandra contains the config for a cassandra datastore
 		Cassandra *Cassandra `yaml:"cassandra"`
 		// SQL contains the config for a SQL based datastore
@@ -294,79 +292,8 @@ type (
 		Elasticsearch *esconfig.Config `yaml:"elasticsearch"`
 	}
 
-	FaultInjection struct {
-		// Targets is a mapping of data store name to a targeted fault injection config for that data store.
-		// Here is an example config for targeted fault injection. This config will inject errors into the
-		// UpdateShard method of the ShardStore at a rate of 100%. No other methods will be affected.
-		/*
-			targets:
-			  dataStores:
-				ShardStore:
-				  methods:
-					UpdateShard:
-					  seed: 42
-					  errors:
-						ShardOwnershipLostError: 1.0 # all UpdateShard calls will fail with ShardOwnershipLostError
-		*/
-		// This will cause the UpdateShard method of the ShardStore to always return ShardOwnershipLostError.
-		// See config/development-cass-es-fi.yaml for a more detailed example.
-		Targets FaultInjectionTargets `yaml:"targets"`
-
-		// Injector optionally injects faults using runtime code instead of static YAML config.
-		//
-		// Deprecated: Use a failpoint, see faultinjection.FailpointWrapper in common/persistence/faultinjection.
-		Injector FaultInjector `yaml:"-" json:"-"`
-	}
-
-	FaultInjector func(FaultInjectionTarget) error
-
-	FaultInjectionTarget struct {
-		Store  DataStoreName
-		Method string
-		// Request is optionally populated by fault injection wrappers for request-aware faults.
-		Request any
-	}
-
-	// FaultInjectionTargets is the set of targets for fault injection. A target is a method of a data store.
-	FaultInjectionTargets struct {
-		// DataStores is a map of datastore name to fault injection config.
-		// Use this to configure fault injection for specific datastores. The key is the name of the datastore,
-		// e.g. "ShardStore". See DataStoreName for the list of valid datastore names.
-		DataStores map[DataStoreName]FaultInjectionDataStoreConfig `yaml:"dataStores"`
-	}
-
 	// DataStoreName is the name of a datastore, e.g. "ShardStore". The full list is defined later in this file.
 	DataStoreName string
-
-	// FaultInjectionDataStoreConfig is the fault injection config for a single datastore, e.g., the ShardStore.
-	FaultInjectionDataStoreConfig struct {
-		// Methods is a map of data store method name to a fault injection config for that method.
-		// We create an error generator that infers the method name from the call stack using reflection.
-		// For example, if a test with targeted fault injection enabled calls ShardStore.UpdateShard, then
-		// we fetch the error generator from this map using the key "UpdateShard".
-		// The key is the name of the method to inject faults for.
-		// The value is the config for that method.
-		Methods map[string]FaultInjectionMethodConfig `yaml:"methods"`
-	}
-
-	// FaultInjectionMethodConfig is the fault injection config for a single method of a data store.
-	FaultInjectionMethodConfig struct {
-		// Errors is a map of error type to probability of returning that error.
-		// For example: `ShardOwnershipLostError: 0.1` will cause the method to return a ShardOwnershipLostError 10% of
-		// the time.
-		// The other 90% of the time, the method will call the underlying datastore.
-		// If there are multiple errors for a method, the probability of each error is independent of the others.
-		// For example, if there are two errors with probabilities 0.1 and 0.2, then the first error will be returned
-		// 10% of the time, the second error will be returned 20% of the time,
-		// and the underlying method will be called 70% of the time.
-		Errors map[string]float64 `yaml:"errors"`
-
-		// Seed is the seed for the random number generator used to sample faults from the Errors map. You can use this
-		// to make the fault injection deterministic.
-		// If the test config does not set this to a non-zero number, the fault injector will set it to the current time
-		// in nanoseconds.
-		Seed int64 `yaml:"seed"`
-	}
 
 	// Cassandra contains configuration to connect to Cassandra cluster
 	Cassandra struct {
@@ -833,61 +760,4 @@ func (k *KeepAliveServerConfig) GetKeepAliveEnforcementPolicy() keepalive.Enforc
 	}
 
 	return defaultConfig
-}
-
-func (fi *FaultInjection) WithError(storeName DataStoreName, methodName, errorName string, probability float64) *FaultInjection {
-	if fi == nil {
-		return nil
-	}
-	m := fi.method(storeName, methodName)
-	m.Errors[errorName] = probability
-	fi.Targets.DataStores[storeName].Methods[methodName] = m
-	return fi
-}
-
-func (fi *FaultInjection) WithMethodSeed(storeName DataStoreName, methodName string, seed int64) *FaultInjection {
-	if fi == nil {
-		return nil
-	}
-	m := fi.method(storeName, methodName)
-	m.Seed = seed
-	fi.Targets.DataStores[storeName].Methods[methodName] = m
-	return fi
-}
-
-func (fi *FaultInjection) method(storeName DataStoreName, methodName string) FaultInjectionMethodConfig {
-	if fi.Targets.DataStores == nil {
-		fi.Targets.DataStores = map[DataStoreName]FaultInjectionDataStoreConfig{}
-	}
-	store, ok := fi.Targets.DataStores[storeName]
-	if !ok {
-		store = FaultInjectionDataStoreConfig{Methods: map[string]FaultInjectionMethodConfig{}}
-	}
-	method, ok := store.Methods[methodName]
-	if !ok {
-		method = FaultInjectionMethodConfig{Errors: map[string]float64{}}
-	}
-	store.Methods[methodName] = method
-	fi.Targets.DataStores[storeName] = store
-	return method
-}
-
-func DefaultFaultInjection() *FaultInjection {
-	fiCfg := &FaultInjection{}
-	return fiCfg.
-		WithError(ExecutionStoreName, "CreateWorkflowExecution", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "CreateWorkflowExecution", "Timeout", 0.01).
-		WithError(ExecutionStoreName, "CreateWorkflowExecution", "ExecuteAndTimeout", 0.01).
-		WithError(ExecutionStoreName, "UpdateWorkflowExecution", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "UpdateWorkflowExecution", "Timeout", 0.01).
-		WithError(ExecutionStoreName, "UpdateWorkflowExecution", "ExecuteAndTimeout", 0.01).
-		WithError(ExecutionStoreName, "GetWorkflowExecution", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "GetWorkflowExecution", "Timeout", 0.01).
-		WithError(ExecutionStoreName, "GetCurrentExecution", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "GetCurrentExecution", "Timeout", 0.01).
-		WithError(ExecutionStoreName, "AppendHistoryNodes", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "AppendHistoryNodes", "Timeout", 0.01).
-		WithError(ExecutionStoreName, "AppendHistoryNodes", "ExecuteAndTimeout", 0.01).
-		WithError(ExecutionStoreName, "ReadHistoryBranch", "ResourceExhausted", 0.01).
-		WithError(ExecutionStoreName, "ReadHistoryBranch", "Timeout", 0.01)
 }
