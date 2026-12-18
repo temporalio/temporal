@@ -821,7 +821,16 @@ func (a *activities) setCallerInfoForServerAPI(
 
 type seedReplicationQueueWithUserDataEntriesHeartbeatDetails struct {
 	NextPageToken []byte
-	IndexInPage   int
+	// ResumeIndex and ResumeTaskQueue name the next entry to publish in the page at NextPageToken.
+	// A retry resumes there only if the page still has that task queue at that index, and
+	// otherwise restarts the page. Republishing user data is safe.
+	//
+	// This replaces IndexInPage, which was trusted without a check and skips entries when the row
+	// order changes between attempts, e.g. across the version that sorted the SQL list query. An
+	// old heartbeat has no ResumeTaskQueue, so it restarts the page here, and an old worker reads
+	// IndexInPage as 0 from a new heartbeat, so it restarts the page too.
+	ResumeIndex     int
+	ResumeTaskQueue string
 }
 
 func (a *activities) SeedReplicationQueueWithUserDataEntries(ctx context.Context, params TaskQueueUserDataReplicationParamsWithNamespace) error {
@@ -866,11 +875,15 @@ func (a *activities) SeedReplicationQueueWithUserDataEntries(ctx context.Context
 			a.Logger.Error("List task queue user data failed", tag.WorkflowNamespaceID(request.NamespaceID), tag.Error(err))
 			return err
 		}
-		for idx, entry := range response.Entries {
-			if heartbeatDetails.IndexInPage > idx {
-				continue
-			}
-			heartbeatDetails.IndexInPage = idx
+		start := 0
+		if i := heartbeatDetails.ResumeIndex; i > 0 && i < len(response.Entries) &&
+			response.Entries[i].TaskQueue == heartbeatDetails.ResumeTaskQueue {
+			start = i
+		}
+		for idx := start; idx < len(response.Entries); idx++ {
+			entry := response.Entries[idx]
+			heartbeatDetails.ResumeIndex = idx
+			heartbeatDetails.ResumeTaskQueue = entry.TaskQueue
 			activity.RecordHeartbeat(ctx, heartbeatDetails)
 			err = a.namespaceReplicationQueue.Publish(ctx, &replicationspb.ReplicationTask{
 				TaskType: enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA,
@@ -890,8 +903,7 @@ func (a *activities) SeedReplicationQueueWithUserDataEntries(ctx context.Context
 		if len(response.NextPageToken) == 0 {
 			return nil
 		}
-		heartbeatDetails.NextPageToken = response.NextPageToken
-		heartbeatDetails.IndexInPage = 0
+		heartbeatDetails = seedReplicationQueueWithUserDataEntriesHeartbeatDetails{NextPageToken: response.NextPageToken}
 		activity.RecordHeartbeat(ctx, heartbeatDetails)
 	}
 }

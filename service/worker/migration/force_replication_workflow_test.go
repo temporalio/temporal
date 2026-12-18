@@ -14,9 +14,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
@@ -713,13 +715,14 @@ func TestSeedReplicationQueueWithUserDataEntries_Heartbeats(t *testing.T) {
 		Namespace:                          "foo",
 	}
 	_, err := env.ExecuteActivity(a.SeedReplicationQueueWithUserDataEntries, params)
-	assert.Error(t, err)
-	assert.Equal(t, len(iceptor.seedRecordedHeartbeats), 2)
-	assert.Equal(t, []byte(nil), iceptor.seedRecordedHeartbeats[1].NextPageToken)
-	assert.Equal(t, 1, iceptor.seedRecordedHeartbeats[1].IndexInPage)
+	require.Error(t, err)
+	require.Len(t, iceptor.seedRecordedHeartbeats, 2)
+	require.Nil(t, iceptor.seedRecordedHeartbeats[1].NextPageToken)
+	require.Equal(t, 1, iceptor.seedRecordedHeartbeats[1].ResumeIndex)
+	require.Equal(t, "b", iceptor.seedRecordedHeartbeats[1].ResumeTaskQueue)
 	env.SetHeartbeatDetails(iceptor.seedRecordedHeartbeats[1])
 	_, err = env.ExecuteActivity(a.SeedReplicationQueueWithUserDataEntries, params)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 }
 
 // The SDK's test environment throttles emitted heartbeat forcing us to use an interceptor to record the heartbeat details
@@ -755,4 +758,153 @@ func (i *heartbeatRecordingInterceptor) RecordHeartbeat(ctx context.Context, det
 	}
 
 	i.ActivityOutboundInterceptorBase.Next.RecordHeartbeat(ctx, details...)
+}
+
+// seedUserDataTestActivities returns activities whose task manager lists one page per call, taken
+// from pages in order, and whose replication queue records each published task queue. Publishing
+// failQueue fails the first time.
+func seedUserDataTestActivities(t *testing.T, pages [][]string, failQueue string) (*activities, *[]string) {
+	ctrl := gomock.NewController(t)
+	mockFrontendClient := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	mockTaskManager := persistence.NewMockTaskManager(ctrl)
+	mockNamespaceReplicationQueue := persistence.NewMockNamespaceReplicationQueue(ctrl)
+	mockFrontendClient.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any()).Times(len(pages)).
+		Return(&workflowservice.DescribeNamespaceResponse{NamespaceInfo: &namespacepb.NamespaceInfo{Id: uuid.NewString()}}, nil)
+	listCalls := 0
+	mockTaskManager.EXPECT().ListTaskQueueUserDataEntries(gomock.Any(), gomock.Any()).Times(len(pages)).
+		DoAndReturn(func(context.Context, *persistence.ListTaskQueueUserDataEntriesRequest) (*persistence.ListTaskQueueUserDataEntriesResponse, error) {
+			entries := make([]*persistence.TaskQueueUserDataEntry, 0, len(pages[listCalls]))
+			for _, name := range pages[listCalls] {
+				entries = append(entries, &persistence.TaskQueueUserDataEntry{TaskQueue: name})
+			}
+			listCalls++
+			return &persistence.ListTaskQueueUserDataEntriesResponse{Entries: entries}, nil
+		})
+	var published []string
+	failed := false
+	mockNamespaceReplicationQueue.EXPECT().Publish(gomock.Any(), gomock.Any()).AnyTimes().
+		DoAndReturn(func(_ context.Context, task *replicationspb.ReplicationTask) error {
+			name := task.GetTaskQueueUserDataAttributes().TaskQueueName
+			if name == failQueue && !failed {
+				failed = true
+				return errors.New("injected publish failure")
+			}
+			published = append(published, name)
+			return nil
+		})
+	return &activities{
+		namespaceReplicationQueue: mockNamespaceReplicationQueue,
+		taskManager:               mockTaskManager,
+		frontendClient:            mockFrontendClient,
+		Logger:                    log.NewNoopLogger(),
+	}, &published
+}
+
+var seedUserDataTestParams = TaskQueueUserDataReplicationParamsWithNamespace{
+	TaskQueueUserDataReplicationParams: TaskQueueUserDataReplicationParams{PageSize: 10, RPS: 1000},
+	Namespace:                          "foo",
+}
+
+// The page comes back in a different order on the retry, as it can during an upgrade to the
+// version that sorted the SQL list query. The heartbeat's index then points at a different task
+// queue, so the retry has to restart the page instead of skipping one it never published.
+// Reported by shihchengwei-lab on #13420.
+func TestSeedReplicationQueueWithUserDataEntries_UpgradeReordersHeartbeatPage(t *testing.T) {
+	firstOrder := []string{"b", "c", "d", "e", "f", "a"}
+	for _, tc := range []struct {
+		name       string
+		retryOrder []string
+		published  []string
+	}{
+		// Same order: the retry resumes at c.
+		{name: "old_order_control", retryOrder: firstOrder, published: []string{"b", "c", "d", "e", "f", "a"}},
+		// c moved, so the retry restarts the page and publishes b again.
+		{name: "new_sorted_order", retryOrder: []string{"a", "b", "c", "d", "e", "f"}, published: []string{"b", "a", "b", "c", "d", "e", "f"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
+			a, published := seedUserDataTestActivities(t, [][]string{firstOrder, tc.retryOrder}, "c")
+			iceptor := heartbeatRecordingInterceptor{T: t}
+			env.SetWorkerOptions(worker.Options{Interceptors: []interceptor.WorkerInterceptor{&iceptor}})
+			env.RegisterActivity(a)
+
+			_, err := env.ExecuteActivity(a.SeedReplicationQueueWithUserDataEntries, seedUserDataTestParams)
+			require.Error(t, err)
+			require.Len(t, iceptor.seedRecordedHeartbeats, 2)
+			heartbeat := iceptor.seedRecordedHeartbeats[1]
+			require.Empty(t, heartbeat.NextPageToken)
+			require.Equal(t, 1, heartbeat.ResumeIndex)
+			require.Equal(t, "c", heartbeat.ResumeTaskQueue)
+
+			env.SetHeartbeatDetails(heartbeat)
+			_, err = env.ExecuteActivity(a.SeedReplicationQueueWithUserDataEntries, seedUserDataTestParams)
+			require.NoError(t, err)
+			require.Equal(t, tc.published, *published)
+		})
+	}
+}
+
+// legacySeedHeartbeatDetails is the heartbeat written by versions before ResumeIndex and
+// ResumeTaskQueue existed.
+type legacySeedHeartbeatDetails struct {
+	NextPageToken []byte
+	IndexInPage   int
+}
+
+func TestSeedReplicationQueueWithUserDataEntries_ResumeFromHeartbeat(t *testing.T) {
+	page := []string{"a", "b", "c", "d", "e", "f"}
+	for _, tc := range []struct {
+		name      string
+		heartbeat any
+		published []string
+	}{
+		{
+			// Written by an old worker against its own row order, so the index can't be trusted.
+			name:      "old_format_restarts_page",
+			heartbeat: legacySeedHeartbeatDetails{IndexInPage: 1},
+			published: page,
+		},
+		{
+			name:      "same_page_resumes_at_index",
+			heartbeat: seedReplicationQueueWithUserDataEntriesHeartbeatDetails{ResumeIndex: 2, ResumeTaskQueue: "c"},
+			published: []string{"c", "d", "e", "f"},
+		},
+		{
+			name:      "different_task_queue_at_index_restarts_page",
+			heartbeat: seedReplicationQueueWithUserDataEntriesHeartbeatDetails{ResumeIndex: 2, ResumeTaskQueue: "d"},
+			published: page,
+		},
+		{
+			name:      "index_past_end_of_page_restarts_page",
+			heartbeat: seedReplicationQueueWithUserDataEntriesHeartbeatDetails{ResumeIndex: 6, ResumeTaskQueue: "g"},
+			published: page,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := (&testsuite.WorkflowTestSuite{}).NewTestActivityEnvironment()
+			a, published := seedUserDataTestActivities(t, [][]string{page}, "")
+			env.RegisterActivity(a)
+			env.SetHeartbeatDetails(tc.heartbeat)
+
+			_, err := env.ExecuteActivity(a.SeedReplicationQueueWithUserDataEntries, seedUserDataTestParams)
+			require.NoError(t, err)
+			require.Equal(t, tc.published, *published)
+		})
+	}
+}
+
+// An old worker can pick up a heartbeat written by a new one during a rolling upgrade. It must not
+// find an index there, so that it restarts the page in its own row order.
+func TestSeedReplicationQueueWithUserDataEntries_OldWorkerIgnoresNewHeartbeat(t *testing.T) {
+	dc := converter.GetDefaultDataConverter()
+	payloads, err := dc.ToPayloads(seedReplicationQueueWithUserDataEntriesHeartbeatDetails{
+		NextPageToken:   []byte{0x1},
+		ResumeIndex:     3,
+		ResumeTaskQueue: "d",
+	})
+	require.NoError(t, err)
+	var legacy legacySeedHeartbeatDetails
+	require.NoError(t, dc.FromPayloads(payloads, &legacy))
+	require.Equal(t, []byte{0x1}, legacy.NextPageToken)
+	require.Equal(t, 0, legacy.IndexInPage)
 }
