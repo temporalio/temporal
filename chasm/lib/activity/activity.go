@@ -53,12 +53,21 @@ var _ callback.Host = (*Activity)(nil)
 // Standalone activities implement it themselves; workflow activities use their parent.
 type ActivityStore interface {
 	CanDispatch(chasm.Context) bool
-	HandoffEnabled(chasm.Context) bool
-	TaskMetadata(chasm.Context, *Activity) map[string]string
+
+	// PrepareAddActivityTaskRequest adds owner-specific fields to the Matching request in place.
+	PrepareAddActivityTaskRequest(chasm.Context, *Activity, *matchingservice.AddActivityTaskRequest) error
 
 	// PrepareStart runs before worker pickup and may apply an owner-driven pause.
 	// Returning false, nil skips pickup while allowing those changes to commit.
 	PrepareStart(chasm.MutableContext, *Activity) (bool, error)
+
+	// OnActivityStarted records pickup in the owner after the activity's start transition,
+	// in the same transaction.
+	OnActivityStarted(chasm.MutableContext, *Activity, *historyservice.RecordActivityTaskStartedRequest) error
+
+	// PopulateStartedResponse adds owner-specific fields to the worker pickup response in place.
+	// It also runs when reconstructing the response for a duplicate start request.
+	PopulateStartedResponse(chasm.Context, *Activity, *historyservice.RecordActivityTaskStartedResponse) error
 
 	// PrepareRetry applies owner retry rules before retry limits and backoff are checked.
 	// It may request a pause, which the retry transition must honor.
@@ -67,10 +76,6 @@ type ActivityStore interface {
 	// TruncateRetryFailure applies the owner's size limit to a failure retained for retry.
 	TruncateRetryFailure(chasm.MutableContext, *Activity, *failurepb.Failure) (*failurepb.Failure, error)
 
-	// OnActivityStarted records pickup in the owner after the activity's start transition,
-	// in the same transaction.
-	OnActivityStarted(chasm.MutableContext, *Activity, *historyservice.RecordActivityTaskStartedRequest) error
-
 	// OnActivityCancelRequested lets the owner notify an active worker task of cancellation.
 	OnActivityCancelRequested(chasm.MutableContext, *Activity)
 
@@ -78,13 +83,8 @@ type ActivityStore interface {
 	// It runs before the transition assigns the terminal status.
 	OnActivityClosed(chasm.MutableContext, *Activity, CloseEvent, func(chasm.MutableContext) error) error
 
-	// PrepareAddActivityTaskRequest adds owner-specific fields to the Matching request in place.
-	PrepareAddActivityTaskRequest(chasm.Context, *Activity, *matchingservice.AddActivityTaskRequest) error
-
-	// PopulateStartedResponse adds owner-specific fields to the worker pickup response in place.
-	// It also runs when reconstructing the response for a duplicate start request.
-	PopulateStartedResponse(chasm.Context, *Activity, *historyservice.RecordActivityTaskStartedResponse) error
-
+	HandoffEnabled(chasm.Context) bool
+	TaskMetadata(chasm.Context, *Activity) map[string]string
 	WorkflowTypeName() string
 }
 
