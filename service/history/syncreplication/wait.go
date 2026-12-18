@@ -173,6 +173,9 @@ func waitConfirmedShed(ctx context.Context, shard historyi.ShardContext, handler
 		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
 		// request's own deadline.
 		r := req
+		// Re-read the replica set on every attempt (handover-live M3): a member removed (or added) while
+		// this request waits is taken into account at once, instead of waiting out the timeout.
+		r.Namespace = CurrentView(shard, req.Namespace)
 		r.Timeout = min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ = Ensure(wctx, shard, handler, shard.GetLogger(), r)
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK || result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE ||
