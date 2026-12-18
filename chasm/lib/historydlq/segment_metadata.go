@@ -1,6 +1,9 @@
 package historydlq
 
 import (
+	"maps"
+	"slices"
+
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/log/tag"
@@ -11,6 +14,22 @@ import (
 type SegmentRef struct {
 	Queue             QueueKey
 	BusinessID, RunID string
+}
+
+type ListEntriesRequest struct {
+	Segment               SegmentRef
+	AfterMessageID        int64
+	InclusiveMaxMessageID int64
+	PageSize              int
+}
+
+type EntryPage struct {
+	MessageIDs []int64
+	HasMore    bool
+}
+
+type SegmentStats struct {
+	PendingCount, LastMessageID int64
 }
 
 var corruptEntryErr = serviceerror.NewDataLoss("history DLQ segment entry is missing")
@@ -35,6 +54,16 @@ func validateSegmentRef(ref SegmentRef) error {
 	return validateQueue(ref.Queue)
 }
 
+func validateListEntriesRequest(req ListEntriesRequest) error {
+	if err := validateSegmentRef(req.Segment); err != nil {
+		return err
+	}
+	if req.PageSize <= 0 || req.AfterMessageID < 0 || req.InclusiveMaxMessageID < 0 {
+		return serviceerror.NewInvalidArgument("history DLQ requires a positive page size and nonnegative message bounds")
+	}
+	return nil
+}
+
 func (s *Segment) validateSegment(ctx chasm.Context, ref SegmentRef) error {
 	if err := validateSegmentRef(ref); err != nil {
 		return err
@@ -47,4 +76,36 @@ func (s *Segment) validateSegment(ctx chasm.Context, ref SegmentRef) error {
 		return serviceerror.NewFailedPrecondition("history DLQ reference does not match the segment queue")
 	}
 	return nil
+}
+
+// ListEntries returns pending message IDs in order without reading the entries.
+func (s *Segment) ListEntries(ctx chasm.Context, req ListEntriesRequest) (EntryPage, error) {
+	if err := validateListEntriesRequest(req); err != nil {
+		return EntryPage{}, err
+	}
+	if err := s.validateSegment(ctx, req.Segment); err != nil {
+		return EntryPage{}, err
+	}
+	var messageIDs []int64
+	for messageID := range s.Entries {
+		if messageID > req.AfterMessageID && messageID <= req.InclusiveMaxMessageID {
+			messageIDs = append(messageIDs, messageID)
+		}
+	}
+	slices.Sort(messageIDs)
+	if len(messageIDs) > req.PageSize {
+		return EntryPage{MessageIDs: messageIDs[:req.PageSize], HasMore: true}, nil
+	}
+	return EntryPage{MessageIDs: messageIDs}, nil
+}
+
+func (s *Segment) DescribeSegment(ctx chasm.Context, ref SegmentRef) (SegmentStats, error) {
+	if err := s.validateSegment(ctx, ref); err != nil {
+		return SegmentStats{}, err
+	}
+	stats := SegmentStats{PendingCount: int64(len(s.Entries))}
+	if len(s.Entries) > 0 {
+		stats.LastMessageID = slices.Max(slices.Collect(maps.Keys(s.Entries)))
+	}
+	return stats, nil
 }
