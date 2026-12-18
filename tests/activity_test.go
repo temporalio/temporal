@@ -4478,9 +4478,9 @@ func (s *ActivityTestSuite) TestWorkflowUnpausePreservesActivityResetJitter() {
 				}
 			}
 			s.Greater(time.Until(dispatchTime), time.Minute, "Activity reset must select a future dispatch time")
-			description, err := env.SdkClient().DescribeWorkflowExecution(a.testContext(), a.workflowID, a.runID)
+			description, err := env.SdkClient().DescribeWorkflow(a.testContext(), a.workflowID, a.runID)
 			s.NoError(err)
-			s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, description.GetWorkflowExecutionInfo().GetStatus())
+			s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, description.Status)
 			s.Equal(enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, a.pendingActivityInfo(t).GetState())
 
 			_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
