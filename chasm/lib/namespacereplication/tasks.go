@@ -26,11 +26,17 @@ import (
 	nsreplicationcommon "go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/softassert"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/proto"
 )
+
+// NamespaceReplicationBeforeLocalCommit injects a test failure after the
+// metadata write succeeds but before the CHASM component commit begins.
+var NamespaceReplicationBeforeLocalCommit = testonlyfailpoint.NewValueKey[func(context.Context) error]("namespace.replication.before_local_commit", "Inject a test failure before committing CHASM namespace state.")
 
 // -----------------------------------------------------------------------------
 // ApplyLocalTask — strict CAS write to the host cell's metadata store.
@@ -39,20 +45,20 @@ import (
 type applyLocalTaskHandlerOptions struct {
 	fx.In
 
-	MetadataManager persistence.MetadataManager
-	ClusterMetadata cluster.Metadata
-	Config          *config
-	Logger          log.Logger
-	TestHooks       testhooks.TestHooks
-	MetricsHandler  metrics.Handler
-	EventLogger     otellog.Logger
-	DynamicConfig   *dynamicconfig.Collection
+	MetadataManager   persistence.MetadataManager
+	ClusterMetadata   cluster.Metadata
+	Config            *config
+	Logger            log.Logger
+	FailpointRegistry *failpoint.Registry
+	MetricsHandler    metrics.Handler
+	EventLogger       otellog.Logger
+	DynamicConfig     *dynamicconfig.Collection
 }
 
 type applyLocalTaskHandler struct {
 	chasm.SideEffectTaskHandlerBase[*namespacereplicationpb.ApplyLocalTask]
 
-	testHooks                    testhooks.TestHooks
+	failpointRegistry            *failpoint.Registry
 	metadataManager              persistence.MetadataManager
 	currentCluster               string
 	config                       *config
@@ -81,7 +87,7 @@ const (
 
 func newApplyLocalTaskHandler(opts applyLocalTaskHandlerOptions) *applyLocalTaskHandler {
 	return &applyLocalTaskHandler{
-		testHooks:                    opts.TestHooks,
+		failpointRegistry:            opts.FailpointRegistry,
 		metadataManager:              opts.MetadataManager,
 		currentCluster:               opts.ClusterMetadata.GetCurrentClusterName(),
 		config:                       opts.Config,
@@ -320,10 +326,12 @@ func (h *applyLocalTaskHandler) applyLocal(
 	// needs its own transition.
 	// Tests inject a failure after the metadata write succeeds but before the CHASM
 	// commit, verifying that retries reconcile the write and schedule peer delivery.
-	namespaceName := namespace.Name(loaded.Detail.GetInfo().GetName())
-	if fault, ok := testhooks.Get(h.testHooks, testhooks.NamespaceReplicationBeforeLocalCommit, namespaceName); ok {
-		if err := fault(ctx); err != nil {
-			return &localApplyResult{outcome: nsreplicationcommon.CHASMApplyOutcomeApplied, saveErr: err}, nil
+	if testonlyfailpoint.Enabled {
+		namespaceName := namespace.Name(loaded.Detail.GetInfo().GetName())
+		if fault, ok := NamespaceReplicationBeforeLocalCommit.Execute(ctx, h.failpointRegistry, failpointscope.NamespaceName.Is(namespaceName)); ok {
+			if err := fault(ctx); err != nil {
+				return &localApplyResult{outcome: nsreplicationcommon.CHASMApplyOutcomeApplied, saveErr: err}, nil
+			}
 		}
 	}
 	recorded, err := h.resolveLocal(ctx, ref, task, false)

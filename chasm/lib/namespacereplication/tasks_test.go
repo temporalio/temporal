@@ -31,11 +31,13 @@ import (
 	"go.temporal.io/server/common/namespace"
 	nsreplicationcommon "go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/wideevents"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	historytasks "go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint/failpointtest"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -523,16 +525,15 @@ func TestApplyLocalTask_Execute_MetadataWriteCommitFailureObserved(t *testing.T)
 	env := newNsreplTestEnv(t)
 	metricsCapture, eventLogger := env.enableObservability()
 	ref := env.start(env.mutationUpdate("cellB"), nil)
-	hooks := testhooks.NewTestHooks()
-	env.localHandler.testHooks = hooks
+	failpointRegistry := failpointtest.NewRegistry(t)
+	env.localHandler.failpointRegistry = failpointRegistry
 	commitErr := errors.New("chasm commit unavailable")
-	cleanup := testhooks.Set(
-		hooks,
-		testhooks.NamespaceReplicationBeforeLocalCommit,
+	hook := testonlyfailpoint.NewValueHook(
+		NamespaceReplicationBeforeLocalCommit,
 		func(context.Context) error { return commitErr },
-		namespace.Name("ns"),
+		failpointscope.NamespaceName.Matches[namespace.Name],
 	)
-	t.Cleanup(cleanup)
+	hook.Apply(failpointRegistry, namespace.Name("ns"))
 
 	env.metadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Return(nil)
 	err := env.localHandler.Execute(env.engineCtx, ref, chasm.TaskAttributes{}, &namespacereplicationpb.ApplyLocalTask{})
