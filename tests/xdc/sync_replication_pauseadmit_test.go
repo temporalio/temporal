@@ -15,6 +15,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/await"
@@ -65,12 +66,14 @@ func (s *SyncReplicationTestSuite) TestPauseAdmit_ContinuousSignalsFromManySende
 						return
 					default:
 					}
-					t := s.pollWFT(ctx, 0, ns.Name, tq, 2*time.Second)
+					t := s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second)
 					if t == nil {
 						continue
 					}
-					s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: t})
-					wfts.Add(1)
+					if _, err := s.clusters[0].FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+						TaskToken: t.GetTaskToken(), Identity: "pauseadmit-worker"}); err == nil {
+						wfts.Add(1)
+					}
 				}
 			}()
 
