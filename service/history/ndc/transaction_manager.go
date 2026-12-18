@@ -311,6 +311,11 @@ func (r *transactionMgrImpl) backfillWorkflowEventsReapply(
 		totalEvents = DropUpdateEventsAlreadyPresent(targetWorkflow.GetMutableState(), totalEvents)
 		// Sync replication, decision UPD-6 (C): never reset a closed winner to run an unconfirmed
 		// replicated update (or any update on a closed replicated run).
+		if nsName := targetWorkflow.GetMutableState().GetNamespaceEntry().Name().String(); r.shardContext.GetConfig().EnableSyncReplication(nsName) &&
+			r.shardContext.GetConfig().EnableSyncReplicationSignals(nsName) {
+			// SIG-4 on the closed-winner (reset) path: never reapply a signal whose request id the winner recorded.
+			totalEvents = DropSignalsWithRecordedRequestID(targetWorkflow.GetMutableState(), totalEvents)
+		}
 		if nsName := targetWorkflow.GetMutableState().GetNamespaceEntry().Name().String(); r.shardContext.GetConfig().EnableSyncReplication(nsName) {
 			totalEvents = DropUpdatesOntoClosedWinner(targetWorkflow.GetMutableState(), totalEvents,
 				r.shardContext.GetConfig().SyncReplicationUpdateReapplyOntoClosed(nsName), r.shardContext.GetMetricsHandler(), r.logger)

@@ -30,7 +30,7 @@ func TestDropSignalsWithRecordedRequestID(t *testing.T) {
 	ms.EXPECT().IsSignalRequested("new").Return(false).AnyTimes()
 	cancel := &historypb.HistoryEvent{EventId: 4, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED}
 	in := []*historypb.HistoryEvent{signalEvent(1, "dup"), signalEvent(2, "new"), signalEvent(3, ""), cancel}
-	out := dropSignalsWithRecordedRequestID(ms, in)
+	out := DropSignalsWithRecordedRequestID(ms, in)
 	var ids []int64
 	for _, e := range out {
 		ids = append(ids, e.GetEventId())

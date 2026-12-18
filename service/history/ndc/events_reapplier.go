@@ -73,7 +73,7 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 	}
 	dedupeByRequestID := r.SignalRequestIDDedupe != nil && r.SignalRequestIDDedupe(ms.GetNamespaceEntry().Name().String())
 	if dedupeByRequestID {
-		historyEvents = dropSignalsWithRecordedRequestID(ms, historyEvents)
+		historyEvents = DropSignalsWithRecordedRequestID(ms, historyEvents)
 	}
 	reappliedEvents, err := reapplyEvents(ctx, ms, updateRegistry, r.stateMachineRegistry, r.chasmWorkflowRegistry, historyEvents, nil, runID, false, r.logger)
 	if err != nil {
@@ -115,9 +115,9 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 	return reappliedEvents, nil
 }
 
-// dropSignalsWithRecordedRequestID removes signal events whose (non-empty) request id is already
+// DropSignalsWithRecordedRequestID removes signal events whose (non-empty) request id is already
 // recorded on ms (SIG-4); other events are kept in order.
-func dropSignalsWithRecordedRequestID(ms historyi.MutableState, events []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+func DropSignalsWithRecordedRequestID(ms historyi.MutableState, events []*historypb.HistoryEvent) []*historypb.HistoryEvent {
 	out := make([]*historypb.HistoryEvent, 0, len(events))
 	for _, e := range events {
 		if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {

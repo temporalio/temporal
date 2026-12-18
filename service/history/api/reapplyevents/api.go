@@ -88,6 +88,12 @@ func Invoke(
 			if !mutableState.IsWorkflowExecutionRunning() {
 				// Sync replication, decision UPD-6 (C): never reset a closed winner to run an unconfirmed
 				// replicated update (or any update on a closed replicated run).
+				if cfg := shardContext.GetConfig(); cfg.EnableSyncReplication(namespaceEntry.Name().String()) &&
+					cfg.EnableSyncReplicationSignals(namespaceEntry.Name().String()) {
+					// SIG-4 on the closed-winner (reset) path too: a signal whose request id the winner already
+					// recorded (the client's retry there) is never reapplied, so the reset run cannot get it twice.
+					toReapplyEvents = ndc.DropSignalsWithRecordedRequestID(mutableState, toReapplyEvents)
+				}
 				if shardContext.GetConfig().EnableSyncReplication(namespaceEntry.Name().String()) {
 					toReapplyEvents = ndc.DropUpdatesOntoClosedWinner(mutableState, toReapplyEvents,
 						shardContext.GetConfig().SyncReplicationUpdateReapplyOntoClosed(namespaceEntry.Name().String()),
