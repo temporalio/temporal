@@ -27,6 +27,7 @@ const (
 	DCRedirectionContextHeaderName    = "xdc-redirection"
 	DCRedirectionAPIHeaderName        = "xdc-redirection-api"
 	DCRedirectionSourceCellHeaderName = "xdc-redirection-source-cell"
+	LocalVisibilityHeaderName         = "temporal-local-visibility"
 	dcRedirectionMetricsPrefix        = "DCRedirection"
 )
 
@@ -411,6 +412,17 @@ func (i *Redirection) AfterCall(
 				metrics.ServiceErrorTypeTag(retError))
 		}
 	}
+}
+
+// WithLocalVisibility restricts a visibility request to the connected cluster.
+func WithLocalVisibility(ctx context.Context) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		md = metadata.MD{}
+	}
+	md.Set(DCRedirectionContextHeaderName, "false")
+	md.Set(LocalVisibilityHeaderName, "true")
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 func (i *Redirection) RedirectionAllowed(

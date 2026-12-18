@@ -42,11 +42,15 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/mockapi/workflowservicemock/v1"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type activitiesSuite struct {
@@ -686,6 +690,56 @@ func (s *activitiesSuite) TestProcessAdminTask_RefreshWorkflowTasks() {
 
 	err := a.processAdminTask(ctx, batchOperation, testTask, limiter)
 	s.NoError(err)
+}
+
+func (s *activitiesSuite) TestSingleNamespaceRefreshBatchQueriesLocalVisibility() {
+	const query = "WorkflowType='MyWorkflow'"
+	localVisibility := mock.MatchedBy(func(ctx context.Context) bool {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		return slices.Equal(md.Get(interceptor.DCRedirectionContextHeaderName), []string{"false"}) &&
+			slices.Equal(md.Get(interceptor.LocalVisibilityHeaderName), []string{"true"})
+	})
+	sdkClient := &mocks.Client{}
+	sdkClient.Test(s.T())
+	sdkClient.On("CountWorkflow", localVisibility, &workflowservice.CountWorkflowExecutionsRequest{Query: query}).
+		Return(&workflowservice.CountWorkflowExecutionsResponse{Count: 1}, nil).Once()
+	sdkClient.On("ListWorkflow", localVisibility, &workflowservice.ListWorkflowExecutionsRequest{PageSize: pageSize, Query: query}).
+		Return(&workflowservice.ListWorkflowExecutionsResponse{
+			Executions: []*workflowpb.WorkflowExecutionInfo{{Execution: &commonpb.WorkflowExecution{WorkflowId: "workflow-id"}}},
+		}, nil).Once()
+	sdkClient.On("Close").Once()
+
+	clientFactory := sdk.NewMockClientFactory(s.controller)
+	clientFactory.EXPECT().NewClient(gomock.Any()).Return(sdkClient)
+	historyClient := historyservicemock.NewMockHistoryServiceClient(s.controller)
+	historyClient.EXPECT().RefreshWorkflowTasks(gomock.Any(), gomock.Any()).Return(&historyservice.RefreshWorkflowTasksResponse{}, nil)
+	a := &activities{
+		namespace:   namespace.Name(primitives.SystemLocalNamespace),
+		namespaceID: namespace.ID(primitives.SystemNamespaceID),
+		activityDeps: activityDeps{
+			ClientFactory:           clientFactory,
+			HistoryClient:           historyClient,
+			Logger:                  log.NewNoopLogger(),
+			MetricsHandler:          metrics.NoopMetricsHandler,
+			AdminBatcherRateLimiter: quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 100 })),
+		},
+	}
+	env := s.NewTestActivityEnvironment()
+	env.RegisterActivity(a.BatchActivityWithProtobuf)
+	_, err := env.ExecuteActivity(a.BatchActivityWithProtobuf, &batchspb.BatchOperationInput{
+		NamespaceId:              "target-namespace-id",
+		Concurrency:              1,
+		ActivityHeartbeatTimeout: durationpb.New(time.Second),
+		AdminRequest: &adminservice.StartAdminBatchOperationRequest{
+			Namespace:       "target-namespace",
+			VisibilityQuery: query,
+			Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+				RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+			},
+		},
+	})
+	s.Require().NoError(err)
+	sdkClient.AssertExpectations(s.T())
 }
 
 func (s *activitiesSuite) TestProcessAdminTask_RefreshWorkflowTasks_Error() {
