@@ -124,6 +124,57 @@ func (s *registrySuite) TestSetGetDelete() {
 	})
 }
 
+func (s *registrySuite) TestSetIf() {
+	matcher := tenant.Matches("acme")
+	s.Run("replaces an accepted registration", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		original := failpoint.New(testSwitch).On()
+		_, ok := registry.SetIf(original, matcher, nil)
+		s.True(ok)
+
+		replacement := failpoint.New(testSwitch).On()
+		remove, ok := registry.SetIf(replacement, matcher, func(existing failpoint.Handle) bool {
+			return existing == original
+		})
+		s.True(ok)
+		s.Same(replacement, registry.Get(testSwitch, matcher))
+		s.False(original.IsOn())
+
+		remove()
+		s.Nil(registry.Get(testSwitch, matcher))
+		s.False(replacement.IsOn())
+	})
+
+	for _, tc := range []struct {
+		name       string
+		canReplace func(failpoint.Handle) bool
+	}{
+		{name: "rejects a refused replacement", canReplace: func(failpoint.Handle) bool { return false }},
+		{name: "rejects replacement with a nil predicate"},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			original := failpoint.New(testSwitch).On()
+			removeOriginal := registry.Set(original, matcher)
+
+			remove, ok := registry.SetIf(failpoint.New(testSwitch).On(), matcher, tc.canReplace)
+			s.False(ok)
+			s.Nil(remove)
+			s.Same(original, registry.Get(testSwitch, matcher))
+			s.True(original.IsOn())
+			removeOriginal()
+			s.Nil(registry.Get(testSwitch, matcher))
+		})
+	}
+
+	s.Run("panics on FromCtx", func(s *registrySuite) {
+		fp := failpoint.New(testSwitch)
+		s.PanicsWithValue("failpoint: cannot register a failpoint on FromCtx", func() {
+			failpoint.FromCtx.SetIf(fp, matcher, nil)
+		})
+	})
+}
+
 func (s *registrySuite) TestLookupSpecificity() {
 	for _, tc := range []struct {
 		name      string
