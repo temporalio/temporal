@@ -493,6 +493,7 @@ func ensureCall(ctx context.Context, clients RemoteAdminClients, passive string,
 	if currentRunID == req.Key.RunID {
 		currentRunID = ""
 	}
+	sent := time.Now()
 	resp, err := client.EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
 		NamespaceId:           req.Key.NamespaceID,
 		Execution:             executionOf(req.Key),
@@ -503,6 +504,9 @@ func ensureCall(ctx context.Context, clients RemoteAdminClients, passive string,
 	})
 	if err != nil {
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err
+	}
+	if resp.GetResult() == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		roundTrips.observe(passive, time.Since(sent)) // RT-1: adaptive per-attempt floor
 	}
 	return resp.GetResult(), nil
 }

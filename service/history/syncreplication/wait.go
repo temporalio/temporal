@@ -173,7 +173,8 @@ func waitConfirmedShed(ctx context.Context, shard historyi.ShardContext, handler
 		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
 		// request's own deadline.
 		r := req
-		r.Timeout = min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
+		// RT-1: adaptive per-attempt cap max(cfg, 3*EWMA RTT + 250ms), bounded by the caller's budget.
+		r.Timeout = AttemptTimeout(remaining, shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName), req.Namespace, req.Key.WorkflowID, req.CurrentCluster)
 		result, _ = Ensure(wctx, shard, handler, shard.GetLogger(), r)
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK || result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE ||
 			!ActiveHere(shard, req.Key.NamespaceID, req.Key.WorkflowID) {

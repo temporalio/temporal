@@ -3,7 +3,10 @@ package syncreplication
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
@@ -74,6 +77,7 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 	rc := &persistencespb.NamespaceReplicationConfig{ActiveClusterName: w.activeIn, Clusters: clusters}
 	ns := namespace.NewGlobalNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns"}, nil, rc, 1)
 	shard.EXPECT().GetNamespaceRegistry().Return(registry).AnyTimes()
+	shard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 	registry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(ns, nil).AnyTimes()
 	shard.EXPECT().GetClusterMetadata().Return(meta).AnyTimes()
 	meta.EXPECT().GetCurrentClusterName().Return("B").AnyTimes()
@@ -352,4 +356,101 @@ func TestPassiveRequesterActiveCheck(t *testing.T) {
 
 	w.activeIn = "A" // B's view: A is the active owner -> served
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("x", vt(1, 2), "")))
+}
+
+// RT-1: an artifact that was pulled is applied even if the requester's deadline has already expired, so
+// the work carries over to the requester's next attempt (which then takes the fast path) instead of being
+// thrown away on every attempt when 2 x RTT + apply exceeds the per-attempt RPC timeout.
+func TestPassiveAppliesPulledArtifactPastRequesterDeadline(t *testing.T) {
+	w := &passiveWorld{activeIn: "A", runs: map[string]*runState{},
+		source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}}}
+	shard, wcc, rep := w.setup(t)
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	wrapped := func(actx context.Context, a chasm.ArchetypeID, art *replicationspb.VersionedTransitionArtifact, src string) error {
+		cancel() // the requester gives up while the apply is running
+		time.Sleep(20 * time.Millisecond)
+		err := actx.Err()
+		if err == nil {
+			err = rep(actx, a, art, src)
+		}
+		done <- err
+		return err
+	}
+	_, err := HandleEnsureReplicated(ctx, ensureReq("x", vt(1, 1), ""), shard, wcc, wrapped,
+		func(context.Context, definition.WorkflowKey) error { return nil }, log.NewNoopLogger())
+	require.NoError(t, err)
+	select {
+	case err := <-done:
+		require.NoError(t, err, "apply must not inherit the requester's cancellation")
+	case <-time.After(5 * time.Second):
+		t.Fatal("detached apply never finished")
+	}
+	require.Contains(t, w.runs, "x", "pulled state applied: the next attempt answers from the fast path")
+	require.Eventually(t, func() bool { return detachedAppliesInFlight(1) == 0 }, time.Second, 5*time.Millisecond)
+}
+
+// RT-1 bound: concurrent handlers for the same run share ONE detached apply (retries during a long
+// partition or slow apply never pile up goroutines/applies per run).
+func TestPassiveDetachedApplySingleflightPerRun(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		// one world per requester (no shared test state); the apply flight key is per (cluster, run)
+		w := &passiveWorld{activeIn: "A", runs: map[string]*runState{},
+			source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 1)}}}}
+		shard, wcc, _ := w.setup(t)
+		slow := func(context.Context, chasm.ArchetypeID, *replicationspb.VersionedTransitionArtifact, string) error {
+			calls.Add(1)
+			<-release
+			return nil
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, _ = HandleEnsureReplicated(ctx, ensureReq("x", vt(1, 1), ""), shard, wcc, slow,
+				func(context.Context, definition.WorkflowKey) error { return nil }, log.NewNoopLogger())
+		}()
+	}
+	wg.Wait() // every requester gave up (50ms) while the single apply is still blocked
+	require.Equal(t, int32(1), calls.Load(), "one detached apply per run")
+	require.Equal(t, 1, detachedAppliesInFlight(1))
+	close(release)
+	require.Eventually(t, func() bool { return detachedAppliesInFlight(1) == 0 }, 2*time.Second, 5*time.Millisecond)
+}
+
+// RT-1 bound: at most maxDetachedAppliesPerShard detached applies per shard; beyond the cap the apply
+// stays bound to the requester's context (pre-RT-1 behaviour).
+func TestPassiveDetachedApplyPerShardCap(t *testing.T) {
+	for i := 0; i < maxDetachedAppliesPerShard; i++ {
+		require.True(t, acquireDetached(7))
+	}
+	require.False(t, acquireDetached(7), "cap reached")
+	require.True(t, acquireDetached(8), "per shard")
+	releaseDetached(8)
+	for i := 0; i < maxDetachedAppliesPerShard; i++ {
+		releaseDetached(7)
+	}
+	require.Equal(t, 0, detachedAppliesInFlight(7))
+}
+
+// RT-1 adaptive attempt cap: never below the configured value, raised to 3 x EWMA(RTT) + 250ms.
+func TestAttemptTimeoutAdaptsToObservedRoundTrip(t *testing.T) {
+	roundTrips.reset()
+	defer roundTrips.reset()
+	rc := &persistencespb.NamespaceReplicationConfig{ActiveClusterName: "A", Clusters: []string{"A", "B"}}
+	ns := namespace.NewGlobalNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns"}, nil, rc, 1)
+	require.Equal(t, 2*time.Second, AttemptCap(2*time.Second, ns, "wf", "A"), "no sample: configured")
+	roundTrips.observe("B", 50*time.Millisecond)
+	require.Equal(t, 2*time.Second, AttemptCap(2*time.Second, ns, "wf", "A"), "fast link: configured")
+	roundTrips.reset()
+	roundTrips.observe("B", time.Second)
+	require.Equal(t, 3250*time.Millisecond, AttemptCap(2*time.Second, ns, "wf", "A"), "1s RTT: room for a pull")
+	require.Equal(t, 1500*time.Millisecond, AttemptTimeout(1500*time.Millisecond, 2*time.Second, ns, "wf", "A"), "never past the caller's budget")
+	require.Equal(t, 100*time.Millisecond, AttemptTimeout(0, 2*time.Second, ns, "wf", "A"))
+	roundTrips.observe("B", time.Hour)
+	require.Equal(t, maxAttemptFloor, AttemptCap(2*time.Second, ns, "wf", "A"), "bounded")
 }

@@ -267,7 +267,7 @@ func AwaitReleased(
 			VT:             p.Barrier.GetVersionedTransition(),
 			CurrentRunID:   currentRunID,
 			CurrentCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
-			Timeout:        shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName),
+			Timeout:        AttemptCap(shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName), nsEntry, key.WorkflowID, shard.GetClusterMetadata().GetCurrentClusterName()),
 		})
 		if result != enumsspb.ENSURE_REPLICATED_RESULT_OK {
 			metrics.SyncReplicationGateHeld.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("barrier", KeyKind(p.Key)))
