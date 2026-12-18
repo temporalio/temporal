@@ -233,3 +233,40 @@ func pauseCondition(
 	held := Unreleased(shard, ms.GetNamespaceEntry(), key, info, []Pending{{Key: commonsr.KeySignal, Barrier: b}}, shard.GetTimeSource().Now())
 	return len(held) > 0, false, nil
 }
+
+// SURF-W-PAUSE-PERF: when a barrier of a workflow that has replicated signals waiting in its pauseAdmit FIFO is
+// confirmed, re-drive the namespace's held tasks at once instead of waiting for the 1s-debounced namespace
+// rescheduler. The held workflow task is then dispatched within milliseconds of confirmation, which is what admits
+// the queue. Bounded: only workflows with waiters trigger it, and at most once per admitRescheduleMinGap per
+// namespace. Uses the shared rescheduler's registered functions (reschedule.go is not modified).
+const admitRescheduleMinGap = 25 * time.Millisecond
+
+var admitReschedule = struct {
+	sync.Mutex
+	last map[string]time.Time
+}{last: map[string]time.Time{}}
+
+func rescheduleForAdmitWaiters(cluster, namespaceID, workflowID string) {
+	if AdmitQueueLen(cluster, namespaceID, workflowID) == 0 {
+		return
+	}
+	now := time.Now()
+	admitReschedule.Lock()
+	if last, ok := admitReschedule.last[namespaceID]; ok && now.Sub(last) < admitRescheduleMinGap {
+		admitReschedule.Unlock()
+		return
+	}
+	admitReschedule.last[namespaceID] = now
+	admitReschedule.Unlock()
+	rescheduler.mu.Lock()
+	fns := make([]func(string), 0, len(rescheduler.fns))
+	for _, fn := range rescheduler.fns {
+		fns = append(fns, fn)
+	}
+	rescheduler.mu.Unlock()
+	go func() {
+		for _, fn := range fns {
+			fn(namespaceID)
+		}
+	}()
+}

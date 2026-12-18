@@ -273,6 +273,11 @@ func finishSignal(
 			"the signal was committed on the active cluster but the request ended before the passive confirmed it; retry with the same request id")
 	}
 	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		if shard.GetConfig().SyncReplicationSignalPauseFastReschedule(nsName) {
+			// SURF-W-PAUSE-PERF: the run's held WFT can now be dispatched; re-drive it at once when replicated
+			// signals are queued behind it (pauseAdmit), instead of waiting for the debounced rescheduler.
+			rescheduleForAdmitWaiters(current, key.NamespaceID, key.WorkflowID)
+		}
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 	if async && shed {
