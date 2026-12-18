@@ -83,6 +83,7 @@ jobs:
         name:
           - cass_es
           - cass_es8
+          - cass_es9
           - cass_os2
           - cass_os3
           - sqlite
@@ -99,6 +100,11 @@ jobs:
             persistence_type: nosql
             persistence_driver: cassandra
             containers: [cassandra, elasticsearch8]
+            runs_on_override: ubuntu-latest-8-cores
+          - name: cass_es9
+            persistence_type: nosql
+            persistence_driver: cassandra
+            containers: [cassandra, elasticsearch9]
             runs_on_override: ubuntu-latest-8-cores
           - name: cass_os2
             persistence_type: nosql
