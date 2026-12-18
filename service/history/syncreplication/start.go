@@ -35,6 +35,8 @@ type StartPlan struct {
 	AsyncDegraded bool
 	Options       commonsr.Options
 	Timeout       time.Duration
+	// RequestID of the start request (selfCheck: a deduped start must still find it recorded).
+	RequestID string
 }
 
 // Enabled reports whether sync replication applies to the namespace at all.
@@ -60,9 +62,10 @@ func PlanStart(
 	}
 	nsName := nsEntry.Name().String()
 	plan := StartPlan{
-		Enabled: true,
-		Options: opts,
-		Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)),
+		RequestID: requestID,
+		Enabled:   true,
+		Options:   opts,
+		Timeout:   opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)),
 	}
 	spec := Spec{
 		OnUnavailable: opts.OnUnavailableEnum(),
@@ -129,9 +132,24 @@ func FinishStart(
 	deduped bool,
 ) (enumsspb.SyncReplicationStatus, error) {
 	started := time.Now()
-	status, err := finishStart(ctx, shard, wcc, nsEntry, plan, workflowID, runID, deduped)
+	var confirmedVT *persistencespb.VersionedTransition
+	status, err := finishStart(ctx, shard, wcc, nsEntry, plan, workflowID, runID, deduped, &confirmedVT)
 	// activeOnlyConfirm: re-check right before replying.
 	status, err = GuardConfirmation(status, err, ActiveHere(shard, nsEntry.ID().String(), workflowID))
+	// selfCheck: the responder's OK alone is not enough; this cluster's OWN state must still hold it.
+	if err == nil && status == enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED && confirmedVT != nil {
+		key := definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID)
+		requestID := ""
+		if deduped {
+			requestID = plan.RequestID
+		}
+		if reason := SelfCheck(ctx, wcc, key, confirmedVT, true, requestID); reason != "" {
+			logDecision(shard.GetLogger(), decision{event: "start.selfcheck", key: key, vt: confirmedVT, purpose: KeyStart,
+				result: "unconfirmed", detail: reason})
+			status, err = enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+				"sync replication: confirmed by the passive, but this cluster's own state no longer holds it: "+reason)
+		}
+	}
 	if plan.Enabled {
 		result := statusLogValue(status, err)
 		logDecision(shard.GetLogger(), decision{event: "start.outcome",
@@ -157,6 +175,7 @@ func finishStart(
 	plan StartPlan,
 	workflowID, runID string,
 	deduped bool,
+	confirmedVT **persistencespb.VersionedTransition,
 ) (enumsspb.SyncReplicationStatus, error) {
 	nsName := nsEntry.Name().String()
 	handler := shard.GetMetricsHandler()
@@ -185,6 +204,7 @@ func finishStart(
 			OriginCluster:       current,
 		}
 	}
+	*confirmedVT = b.GetVersionedTransition()
 	if status, done := statusOf(LocalReleaseByAuthor(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, BarrierAuthor(shard, key, KeyStart, b), history, shard.GetTimeSource().Now())); done {
 		return status, nil
 	}
@@ -354,6 +374,7 @@ func MaskUnconfirmedClose(
 	key := definition.NewWorkflowKey(namespaceID, resp.GetExecution().GetWorkflowId(), resp.GetExecution().GetRunId())
 	backoff := 50 * time.Millisecond
 	respVT := transitionhistory.LastVersionedTransition(resp.GetTransitionHistory())
+	rechecked := false
 	for {
 		held, nsEntry, curVT, err := closeHeld(ctx, shard, wcc, key)
 		if err != nil {
@@ -374,7 +395,12 @@ func MaskUnconfirmedClose(
 			return maskedClose(resp)
 		}
 		if AwaitReleased(ctx, shard, nsEntry, key, "", held) == nil {
-			return resp
+			if rechecked {
+				// Confirmed by the passive, yet this cluster's own state still does not hold it (selfCheck).
+				return maskedClose(resp)
+			}
+			rechecked = true
+			continue // selfCheck: re-check this cluster's own state (closeHeld) before surfacing the close
 		}
 		deadline, ok := ctx.Deadline()
 		if !wait || !ok || time.Until(deadline) < backoff+100*time.Millisecond {
@@ -415,4 +441,52 @@ func maskedClose(resp *historyservice.GetMutableStateResponse) *historyservice.G
 		masked.NextEventId = first // hide the closing batch
 	}
 	return masked
+}
+
+// SelfCheck (TLA selfCheck) re-checks, on THIS (requester) cluster, that its own state still satisfies a
+// barrier target before replying CONFIRMED / releasing on an OK: the run exists and is not a zombie,
+// (requireCurrent) it is the current run of its workflow id, its lineage still contains vt, and (when
+// requestID is set) the request id is still recorded. The responder's OK alone can be satisfied by an
+// independent copy, e.g. after this cluster adopted a newer branch / run and lost its own.
+// Returns "" when satisfied, else the reason.
+func SelfCheck(ctx context.Context, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey,
+	vt *persistencespb.VersionedTransition, requireCurrent bool, requestID string) string {
+	run, err := readRun(ctx, wcc, key)
+	switch {
+	case err != nil:
+		return "reading the run: " + err.Error()
+	case !run.exists:
+		return "the run no longer exists here"
+	case run.zombie:
+		return "the run is a zombie here"
+	case !HasTransition(run.history, vt):
+		return "this cluster's lineage of the run no longer contains " + FormatVT(vt)
+	}
+	if requireCurrent {
+		cur, err := currentRunID(ctx, wcc, key.NamespaceID, key.WorkflowID)
+		if err != nil {
+			return "reading the current run: " + err.Error()
+		}
+		if cur != key.RunID {
+			return "the run is no longer current here (current " + cur + ")"
+		}
+	}
+	if requestID != "" {
+		if ok, err := requestIDRecorded(ctx, wcc, key, requestID); err != nil || !ok {
+			return "the request id is no longer recorded on the run"
+		}
+	}
+	return ""
+}
+
+func requestIDRecorded(ctx context.Context, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey, requestID string) (bool, error) {
+	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityHigh)
+	if err != nil {
+		return false, err
+	}
+	releaseFn := lease.GetReleaseFn()
+	defer releaseFn(nil)
+	st := lease.GetMutableState().GetExecutionState()
+	_, ok := st.GetRequestIds()[requestID]
+	return ok || st.GetCreateRequestId() == requestID, nil
 }

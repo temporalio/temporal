@@ -5,6 +5,7 @@ import (
 
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/syncreplication"
 	"go.temporal.io/server/service/history/tasks"
@@ -47,5 +48,31 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	if len(held) == 0 {
 		return nil
 	}
-	return syncreplication.AwaitReleased(ctx, shard, nsEntry, key, "", held)
+	if err := syncreplication.AwaitReleased(ctx, shard, nsEntry, key, "", held); err != nil {
+		return err
+	}
+	// selfCheck: the passive's OK is not enough; re-check this cluster's own state once (the gate's
+	// Unreleased only counts a confirmation whose transition is still on this cluster's lineage).
+	return syncReplicationCloseGateRecheck(ctx, shard, cache, task)
+}
+
+func syncReplicationCloseGateRecheck(ctx context.Context, shard historyi.ShardContext, cache wcache.Cache, task tasks.Task) error {
+	weContext, release, err := getWorkflowExecutionContextForTask(ctx, shard, cache, task)
+	if err != nil {
+		return nil
+	}
+	ms, err := weContext.LoadMutableState(ctx, shard)
+	if err != nil || ms == nil {
+		release(nil)
+		return nil
+	}
+	info := ms.GetExecutionInfo()
+	key := definition.NewWorkflowKey(task.GetNamespaceID(), task.GetWorkflowID(), task.GetRunID())
+	held := syncreplication.Unreleased(shard, ms.GetNamespaceEntry(), key, info, syncreplication.CloseBarriers(info), shard.GetTimeSource().Now())
+	release(nil)
+	if len(held) != 0 {
+		return consts.ErrTaskRetry
+	}
+	return nil
+
 }

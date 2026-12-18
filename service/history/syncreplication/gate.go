@@ -65,6 +65,14 @@ func Unreleased(
 		// activeOnlyConfirm: a cluster that is not active never releases on its own confirmations; it may
 		// still release on the receiving side (the transition was written elsewhere and is present here,
 		// e.g. the passive's own close-visibility task of a run closed on the active).
+		// selfCheck: a confirmation (in memory or durable) counts only while THIS cluster's own lineage
+		// of the run still contains the barrier's transition (it may have adopted another branch).
+		if reason == ReleasedConfirmed && !HasTransition(info.GetTransitionHistory(), vt) {
+			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: vt, purpose: p.Key,
+				origin: p.Barrier.GetOriginCluster(), result: "selfcheck",
+				detail: "confirmed by the passive, but this cluster's lineage no longer contains the transition"})
+			reason = NotReleased
+		}
 		if reason == NotReleased || (!active && reason != ReleasedReceiverSide) {
 			out = append(out, p)
 			continue
