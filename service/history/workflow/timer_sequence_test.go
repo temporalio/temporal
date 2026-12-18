@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	chasmactivity "go.temporal.io/server/chasm/lib/activity"
@@ -673,7 +674,8 @@ func (s *timerSequenceSuite) TestCreateNextActivityTimerPropagatesOwnershipError
 	lookupErr := errors.New("ownership unavailable")
 	s.ownerErr = lookupErr
 	_, err := s.timerSequence.CreateNextActivityTimer()
-	s.ErrorIs(err, lookupErr)
+	s.ErrorAs(err, new(*serviceerror.Internal))
+	s.ErrorContains(err, lookupErr.Error())
 	s.Equal(1, s.ownerLookups)
 }
 

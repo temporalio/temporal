@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
@@ -826,15 +827,22 @@ func TestIsChasmOwnedActivity(t *testing.T) {
 	t.Parallel()
 	lookupErr := errors.New("CHASM lookup failed")
 	for _, tc := range []struct {
-		name    string
-		enabled bool
-		present bool
-		err     error
+		name     string
+		enabled  bool
+		present  bool
+		err      error
+		preserve bool
+		dataLoss bool
 	}{
 		{name: "CHASM disabled"},
 		{name: "mutable state activity", enabled: true},
 		{name: "CHASM activity", enabled: true, present: true},
 		{name: "lookup error", enabled: true, err: lookupErr},
+		{name: "typed error", enabled: true, err: serviceerror.NewUnavailable("unavailable"), preserve: true},
+		{name: "canceled", enabled: true, err: context.Canceled, preserve: true},
+		{name: "deadline", enabled: true, err: context.DeadlineExceeded, preserve: true},
+		{name: "deserialization", enabled: true, err: serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, lookupErr), dataLoss: true},
+		{name: "serialization", enabled: true, err: serialization.NewSerializationError(enumspb.ENCODING_TYPE_PROTO3, lookupErr), dataLoss: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -848,7 +856,17 @@ func TestIsChasmOwnedActivity(t *testing.T) {
 				ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, nil, tc.err)
 			}
 			owned, err := IsChasmOwnedActivity(t.Context(), ms, 123)
-			require.ErrorIs(t, err, tc.err)
+			if tc.preserve {
+				require.ErrorIs(t, err, tc.err)
+			} else if tc.dataLoss {
+				require.ErrorAs(t, err, new(*serviceerror.DataLoss))
+				require.ErrorContains(t, err, tc.err.Error())
+			} else if tc.err != nil {
+				require.ErrorAs(t, err, new(*serviceerror.Internal))
+				require.ErrorContains(t, err, tc.err.Error())
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, tc.present, owned)
 		})
 	}

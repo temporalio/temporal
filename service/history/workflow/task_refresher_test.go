@@ -161,7 +161,8 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksPropagatesOwnerLookupError(
 	ms.EXPECT().ChasmEnabled().Return(true)
 	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(nil, nil, lookupErr)
 	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
-	s.ErrorIs(err, lookupErr)
+	s.ErrorAs(err, new(*serviceerror.Internal))
+	s.ErrorContains(err, lookupErr.Error())
 }
 
 func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsMissingChasmChild() {
@@ -176,6 +177,21 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsMissingChasmChild() 
 	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(nil, serviceerror.NewNotFound("component not found"))
 	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
 	s.ErrorAs(err, new(*serviceerror.Internal))
+}
+
+func (s *taskRefresherSuite) TestRefreshActivityTasksReturnsInternalForChildLoadError() {
+	ms := historyi.NewMockMutableState(s.controller)
+	owner := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
+	tree := historyi.NewMockChasmTree(s.controller)
+	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING})
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: {ScheduledEventId: 123}})
+	ms.EXPECT().ChasmEnabled().Return(true)
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(owner, nil, nil)
+	ms.EXPECT().ChasmTree().Return(tree)
+	tree.EXPECT().ComponentByPath(gomock.Any(), []string{"Activities", "123"}).Return(nil, errors.New("child load failed"))
+	err := s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
+	s.ErrorAs(err, new(*serviceerror.Internal))
+	s.ErrorContains(err, "child load failed")
 }
 
 func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsCorruptChasmChild() {
@@ -212,6 +228,7 @@ func (s *taskRefresherSuite) TestRefreshActivityTasksRejectsCorruptChasmChild() 
 	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(loadedOwner, readCtx, nil).AnyTimes()
 	ms.EXPECT().ChasmTree().Return(loaded).AnyTimes()
 	err = s.taskRefresher.refreshTasksForActivity(context.Background(), ms, s.mockTaskGenerator, EmptyVersionedTransition)
+	s.ErrorAs(err, new(*serviceerror.Internal))
 	s.ErrorContains(err, "load workflow activity for recovery")
 }
 

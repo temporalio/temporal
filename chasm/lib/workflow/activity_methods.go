@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"time"
 
@@ -91,7 +90,7 @@ func (w *Workflow) ValidateActivityComponent(
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return serviceerror.NewInternalf("workflow activity component missing during recovery: %d", scheduledEventID)
 		}
-		return fmt.Errorf("load workflow activity for recovery: %w", err)
+		return serviceerror.NewInternalf("load workflow activity for recovery: %v", err)
 	}
 	if _, ok := component.(*activity.Activity); !ok {
 		return serviceerror.NewInternalf("expected workflow activity component, got %T", component)

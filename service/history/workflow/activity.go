@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -706,7 +707,23 @@ func chasmWorkflowForActivityOwnership(ctx context.Context, mutableState history
 	if !mutableState.ChasmEnabled() {
 		return nil, nil, nil
 	}
-	return mutableState.ChasmWorkflowComponentReadOnly(ctx)
+	wf, chasmCtx, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+	if err == nil {
+		return wf, chasmCtx, nil
+	}
+	if _, ok := errors.AsType[serviceerror.ServiceError](err); ok {
+		return nil, nil, err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, nil, err
+	}
+	if _, ok := errors.AsType[*serialization.DeserializationError](err); ok {
+		return nil, nil, serviceerror.NewDataLoss(err.Error())
+	}
+	if _, ok := errors.AsType[*serialization.SerializationError](err); ok {
+		return nil, nil, serviceerror.NewDataLoss(err.Error())
+	}
+	return nil, nil, serviceerror.NewInternalf("load workflow component for activity ownership: %v", err)
 }
 
 // ChasmWorkflowForActivity returns the parent workflow component if CHASM manages the activity.
