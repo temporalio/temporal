@@ -1247,6 +1247,10 @@ func linkVariant(link *commonpb.Link) string {
 	}
 }
 
+func (ms *MutableStateImpl) WithoutHistoryAttachmentEventTracking(f func() error) error {
+	return ms.hBuilder.WithoutAttachmentEventTracking(f)
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,

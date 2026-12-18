@@ -61,7 +61,12 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 	if !ms.IsWorkflowExecutionRunning() {
 		return nil, serviceerror.NewInternal("unable to reapply events to closed workflow.")
 	}
-	reappliedEvents, err := reapplyEvents(ctx, ms, updateRegistry, r.stateMachineRegistry, r.chasmWorkflowRegistry, historyEvents, nil, runID, false, r.logger)
+	var reappliedEvents []*historypb.HistoryEvent
+	err := ms.WithoutHistoryAttachmentEventTracking(func() error {
+		var err error
+		reappliedEvents, err = reapplyEvents(ctx, ms, updateRegistry, r.stateMachineRegistry, r.chasmWorkflowRegistry, historyEvents, nil, runID, false, r.logger)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
