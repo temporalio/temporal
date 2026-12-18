@@ -2,6 +2,7 @@
 package failpointtest
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -77,6 +78,15 @@ func Inject[F Injectable](
 		}
 	})
 	return fp
+}
+
+// InjectContext injects a failpoint into a new registry and returns a context derived from ctx with that registry attached.
+// It uses Inject for cleanup and for checking that the failpoint fired.
+func InjectContext[F Injectable](ctx context.Context, t testing.TB, key failpoint.KeyOf[F], opts ...Option) (context.Context, F) {
+	t.Helper()
+	registry := failpoint.NewRegistry()
+	fp := Inject(t, registry, key, opts...)
+	return failpoint.WithRegistry(ctx, registry), fp
 }
 
 // describeMissed shows the scope that the failpoint was injected for next to the scopes that the key

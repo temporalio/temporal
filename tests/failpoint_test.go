@@ -47,10 +47,10 @@ func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 	registry := testcore.FailpointRegistry(env.GetTestCluster())
 	scope := failpointscope.NamespaceScope(env.NamespaceID())
 	ruleScope := map[string]string{failpointscope.NamespaceIDName: env.NamespaceID().String()}
-	tripped := func() bool { return matching.SkipSyncMatch.Trip(registry, scope...) }
+	tripped := func(s *failpointSuite) bool { return matching.SkipSyncMatch.Trip(s.Context(), registry, scope...) }
 
 	s.RunSequential("the rule that the server started with fires", func(s *failpointSuite) {
-		s.True(tripped())
+		s.True(tripped(s))
 	})
 
 	s.RunSequential("a rule that never fires replaces it", func(s *failpointSuite) {
@@ -62,7 +62,7 @@ func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 				FireProbability:       new(0.0),
 			}},
 		})
-		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+		s.AwaitTrue(func() bool { return !tripped(s) }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 
 	s.RunSequential("a rule fails a persistence method before it runs", func(s *failpointSuite) {

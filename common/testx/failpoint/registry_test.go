@@ -58,7 +58,7 @@ func (s *registrySuite) TestSetGetDelete() {
 		registry.Set(fp.On(), matcher)
 		remove()
 		s.Same(fp, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("keeps a replacement registered and enabled", func(s *registrySuite) {
@@ -69,7 +69,7 @@ func (s *registrySuite) TestSetGetDelete() {
 
 		remove()
 		s.Same(replacement, registry.Get(testSwitch, matcher))
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 	})
 
 	s.Run("registering the same failpoint twice keeps the first cleanup valid", func(s *registrySuite) {
@@ -77,7 +77,7 @@ func (s *registrySuite) TestSetGetDelete() {
 		fp := failpoint.New(testSwitch).On()
 		remove := registry.Set(fp, matcher)
 		registry.Set(fp, matcher)
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 
 		remove()
 		s.Nil(registry.Get(testSwitch, matcher))
@@ -150,11 +150,35 @@ func (s *registrySuite) TestLookupSpecificity() {
 			registry.Set(first, tc.matchers[0])
 			registry.Set(second, tc.matchers[1])
 
-			s.True(testSwitch.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+			s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
 			fires := [2]int64{first.TotalFires(), second.TotalFires()}
 			s.Equal(tc.wantFires, fires)
 		})
 	}
+}
+
+func (s *registrySuite) TestLookupRetriesAfterReplacement() {
+	registry := failpoint.NewRegistry()
+	checking, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	old := failpoint.New(testFault)
+	old.Return(errBang, failpoint.When(func(string) bool {
+		close(checking)
+		<-resume
+		return true
+	}))
+	registry.Set(old, failpoint.AnyScope)
+
+	ctx := s.Context()
+	result := make(chan error, 1)
+	go func() { result <- testFault.FailWith(ctx, registry, "request") }()
+	s.Rcv(checking)
+	replacement := failpoint.New(testFault)
+	replacement.Return(errBoom)
+	registry.Set(replacement, failpoint.AnyScope)
+	release()
+	s.ErrorIs(s.Rcv(result), errBoom)
 }
 
 func (s *registrySuite) TestConfiguredDuringHandoff() {
@@ -299,7 +323,7 @@ func (s *registrySuite) TestSwitchAndFaultWithSameName() {
 	s.Same(switchFP, registry.Get(switchKey, failpoint.AnyScope))
 	s.Same(faultFP, registry.Get(testFault, failpoint.AnyScope))
 	// Trip uses the switch. Fail uses the fault key.
-	s.True(switchKey.Trip(registry))
+	s.True(switchKey.Trip(s.Context(), registry))
 	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
 }
 
@@ -345,7 +369,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		})
 		wg.Go(func() {
 			for range iterations {
-				_ = testSwitch.Trip(registry, tenant.Is("acme"))
+				_ = testSwitch.Trip(s.Context(), registry, tenant.Is("acme"))
 			}
 		})
 	}
