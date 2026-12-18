@@ -539,6 +539,13 @@ func (e *historyEngineImpl) StartWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	if !plan.Enabled && startRequest.GetParentExecutionInfo() == nil {
+		// Fail closed (SURF-C-SDK1). A child start (history-originated) is exempt: its parent's command
+		// was already checked against the parent's namespace.
+		if err := syncreplication.RejectNotEnabled(e.shardContext, nsEntry, opts, "start"); err != nil {
+			return nil, err
+		}
+	}
 	starter.SetSyncReplication(plan.Spec)
 	resp, outcome, err := starter.Invoke(ctx) // workflow locks are released when Invoke returns
 	if err != nil || !plan.Enabled {
@@ -980,6 +987,13 @@ func (e *historyEngineImpl) SignalWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	if call == nil && req.GetExternalWorkflowExecution() == nil {
+		// Fail closed (SURF-C-SDK1) for a client signal. A SignalExternal (history-originated) is exempt:
+		// its sender's command was checked against the sender's namespace.
+		if err := syncreplication.RejectNotEnabled(e.shardContext, nsEntry, opts, "signal"); err != nil {
+			return nil, err
+		}
+	}
 	resp, err = signalworkflow.Invoke(syncreplication.WithSignalCall(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
 	if err != nil || call == nil {
 		return resp, err
@@ -1023,6 +1037,15 @@ func (e *historyEngineImpl) SignalWithStartWorkflowExecution(
 		workflowID, req.GetSignalWithStartRequest().GetRequestId())
 	if err != nil {
 		return nil, err
+	}
+	if !plan.Enabled || (!syncreplication.SignalsEnabled(e.shardContext, nsEntry) &&
+		syncreplication.RunningRunExists(ctx, e.workflowConsistencyChecker, nsEntry.ID().String(), workflowID)) {
+		// Fail closed (SURF-C-SDK1): the start is not replicable, or the request would only signal a running
+		// run and replicated signals are off. (A run that appears/closes between this check and the commit
+		// is decided by the commit: the window is the same as any SignalWithStart race.)
+		if err := syncreplication.RejectNotEnabled(e.shardContext, nsEntry, opts, "signal-with-start"); err != nil {
+			return nil, err
+		}
 	}
 	// The signal part, when it lands on an existing run, is a replicated signal (the start plan already
 	// applied the degraded check: FAIL rejects before commit, ASYNC proceeds untagged).
@@ -1827,7 +1850,8 @@ func (e *historyEngineImpl) planUpdateWithStart(
 		return syncreplication.StartPlan{}, false, err
 	}
 	if !syncreplication.UpdatesEnabled(e.shardContext, nsEntry) {
-		return syncreplication.StartPlan{}, false, nil
+		// Fail closed (SURF-C-SDK1).
+		return syncreplication.StartPlan{}, false, syncreplication.RejectNotEnabled(e.shardContext, nsEntry, opts, "update-with-start")
 	}
 	plan, err := syncreplication.PlanStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
 		startReq.GetWorkflowId(), startReq.GetRequestId())

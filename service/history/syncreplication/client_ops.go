@@ -94,8 +94,11 @@ func PlanClientWrite(
 	alreadyApplied func(historyi.MutableState) bool,
 ) (*SignalCall, error) {
 	opts, isSync, err := OptionsFromIncoming(ctx)
-	if err != nil || !isSync || !ClientOpsEnabled(shard, nsEntry) {
+	if err != nil || !isSync {
 		return nil, err
+	}
+	if !ClientOpsEnabled(shard, nsEntry) {
+		return nil, RejectNotEnabled(shard, nsEntry, opts, purpose)
 	}
 	nsName := nsEntry.Name().String()
 	call := &SignalCall{
@@ -306,5 +309,25 @@ func TerminatedRun(ctx context.Context, wcc api.WorkflowConsistencyChecker, nsID
 	ok, err := runMatches(ctx, wcc, nsID, workflowID, runID, func(ms historyi.MutableState) bool {
 		return ms.GetExecutionState().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED
 	})
+	return err == nil && ok
+}
+
+// RejectNotEnabled implements fail-closed (SURF-C-SDK1): a FAIL-mode request on a namespace where
+// sync replication does not apply is rejected before commit with a definitive NOT_ENABLED
+// ReplicationUnavailable. ASYNC mode returns nil (the request proceeds as today, status none).
+func RejectNotEnabled(shard historyi.ShardContext, nsEntry *namespace.Namespace, opts commonsr.Options, what string) error {
+	if opts.OnUnavailableEnum() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		return nil
+	}
+	metrics.SyncReplicationRejected.With(shard.GetMetricsHandler()).Record(1, metrics.NamespaceTag(nsEntry.Name().String()))
+	logDecision(shard.GetLogger(), decision{event: what + ".outcome",
+		key: definition.NewWorkflowKey(nsEntry.ID().String(), "", ""), purpose: what,
+		result: "rejected", detail: "NOT_ENABLED: sync replication does not apply to the namespace; OnUnavailable=FAIL; fail closed"})
+	return commonsr.NewNotEnabledError(what)
+}
+
+// RunningRunExists reports whether the workflow id has a running current run.
+func RunningRunExists(ctx context.Context, wcc api.WorkflowConsistencyChecker, nsID, workflowID string) bool {
+	ok, err := runMatches(ctx, wcc, nsID, workflowID, "", func(ms historyi.MutableState) bool { return ms.IsWorkflowExecutionRunning() })
 	return err == nil && ok
 }

@@ -3651,6 +3651,10 @@ func (wh *WorkflowHandler) GetSystemInfo(ctx context.Context, request *workflows
 	if request == nil {
 		return nil, errRequestNotSet
 	}
+	// Sync replication capability (SURF-C-SDK1, prototype transport for the proposed
+	// GetSystemInfoResponse.Capabilities.sync_replication): this server understands replication options
+	// and fails CLOSED on a FAIL-mode request it cannot honor. An SDK refuses FAIL mode without it.
+	_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.CapabilityHeader, "true"))
 
 	return &workflowservice.GetSystemInfoResponse{
 		ServerVersion: headers.ServerVersion,
