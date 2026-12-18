@@ -77,7 +77,10 @@ func (c *suiteScopeChecker) root(expr ast.Expr) types.Object {
 	if !ok {
 		return nil
 	}
-	obj := c.pass.TypesInfo.ObjectOf(id)
+	return c.rootObject(c.pass.TypesInfo.ObjectOf(id))
+}
+
+func (c *suiteScopeChecker) rootObject(obj types.Object) types.Object {
 	seen := make(map[types.Object]bool)
 	for c.writes[obj] == 1 && c.aliases[obj] != nil && !seen[obj] {
 		seen[obj] = true

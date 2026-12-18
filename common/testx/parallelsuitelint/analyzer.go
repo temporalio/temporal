@@ -3,7 +3,7 @@ package parallelsuitelint
 import "golang.org/x/tools/go/analysis"
 
 // Analyzer reports assertions that use a sealed parallelsuite receiver.
-// It also checks suite naming, direct assertions, blocking channel operations and suite-based test entrypoints.
+// It also checks suite naming, direct assertions, channel operations, selects and suite-based test entrypoints.
 var Analyzer = New()
 
 // New returns an analyzer with independent flag settings.
@@ -11,7 +11,7 @@ func New() *analysis.Analyzer {
 	var allowedPackages string
 	analyzer := &analysis.Analyzer{
 		Name:      "parallelsuitelint",
-		Doc:       "check parallelsuite ownership, naming, assertions, blocking channel operations and test entrypoints",
+		Doc:       "check parallelsuite ownership, naming, assertions, channel operations, selects and test entrypoints",
 		FactTypes: []analysis.Fact{new(suiteRunnerFact)},
 		Run: func(pass *analysis.Pass) (any, error) {
 			checkSuiteScope(pass)

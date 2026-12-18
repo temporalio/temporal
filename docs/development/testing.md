@@ -78,7 +78,8 @@ headers := await.Rcv(t, requestHeaders)
 await.Snd(t, responses, response)
 ```
 
-Keep an explicit `select` when testing non-blocking behavior or waiting on multiple channels.
+In a parallelsuite, include a `case <-s.Done():` when a `select` waits on
+channels so it can exit when the suite's context ends.
 
 ### Parallelization
 

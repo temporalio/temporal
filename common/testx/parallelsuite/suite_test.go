@@ -192,6 +192,43 @@ func (s *contextSuite) TestContextHasDeadline() {
 	s.Positive(time.Until(deadline))
 }
 
+func (s *contextSuite) TestDone() {
+	var done <-chan struct{}
+	s.T().Cleanup(func() {
+		select {
+		case <-done:
+		default:
+			s.FailNow("Done should close when the test context ends")
+		}
+	})
+	done = s.Done()
+	select {
+	case <-done:
+		s.FailNow("Done should stay open while the test context is active")
+	default:
+	}
+}
+
+func (s *contextSuite) TestDoneInAwait() {
+	testDone := s.Done()
+	var done <-chan struct{}
+	s.Await(func(s *contextSuite) {
+		done = s.Done()
+		s.Equal(s.Context().Done(), done)
+		s.NotEqual(testDone, done)
+		select {
+		case <-done:
+			s.FailNow("Done should stay open during the await attempt")
+		default:
+		}
+	})
+	select {
+	case <-done:
+	default:
+		s.FailNow("Done should close when the await attempt ends")
+	}
+}
+
 func (s *contextSuite) TestAwaitUsesSuiteContext() {
 	type key struct{}
 
