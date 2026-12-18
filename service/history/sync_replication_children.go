@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"sync"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -11,11 +12,76 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/namespace"
 	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/service/history/consts"
+	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/syncreplication"
+	"go.temporal.io/server/service/history/tasks"
 )
 
-// Ported from michaely/syncrepl-children (688431176a, 716cd1d6ba); live harness findings.
+// syncReplicationChildVersionCheck applies dispatchVersionCheck to the start-child transfer task of a
+// replicated child (one carrying a child-dispatch barrier). Non-replicated children are unaffected.
+func (t *transferQueueActiveTaskExecutor) syncReplicationChildVersionCheck(
+	mutableState historyi.MutableState,
+	task *tasks.StartChildExecutionTask,
+) error {
+	if len(syncreplication.ChildTaskBarriers(mutableState.GetExecutionInfo(), task.InitiatedEventID)) == 0 {
+		return nil
+	}
+	lastWriteVersion, err := mutableState.GetLastWriteVersion()
+	if err != nil {
+		return err
+	}
+	key := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+	return syncreplication.CheckDispatchVersion(t.shardContext, key, lastWriteVersion,
+		syncreplication.ChildDispatchKey(task.InitiatedEventID))
+}
+
+// earlyParentClosePolicyDone remembers runs whose parent close policy was applied early (PC-2 =
+// act immediately), so a close task that stays held does not re-send the actions on every retry.
+// Losing it (restart) only re-sends idempotent actions (terminate of a closed child is NotFound;
+// a second cancel request is a no-op).
+var earlyParentClosePolicyDone sync.Map // definition.WorkflowKey -> struct{}
+
+// syncReplicationEarlyParentClosePolicy implements decision PC-2 = "act immediately"
+// (history.syncReplicationParentClosePolicyWaitsForClose=false): while a replicated run's close is
+// held by the G20 close gate, its parent close policy (terminate / request-cancel children) is
+// applied anyway; the parent notification and every other close consumer stay held. With the default
+// (true) it does nothing. The dispatchVersionCheck rule applies: a stale view never acts.
+func (t *transferQueueActiveTaskExecutor) syncReplicationEarlyParentClosePolicy(ctx context.Context, task *tasks.CloseExecutionTask) {
+	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
+	if err != nil || t.config.SyncReplicationPCPWaitsForClose(nsEntry.Name().String()) || task.DeleteAfterClose {
+		return
+	}
+	key := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+	if _, done := earlyParentClosePolicyDone.Load(key); done {
+		return
+	}
+	weContext, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
+	if err != nil {
+		return
+	}
+	ms, err := loadMutableStateForTransferTask(ctx, t.shardContext, weContext, task, t.metricHandler, t.logger)
+	if err != nil || ms == nil || ms.IsWorkflowExecutionRunning() || ms.GetExecutionInfo().GetResetRunId() != "" {
+		release(nil) // a reset keeps its children (see processCloseExecution); leave it to the normal path
+		return
+	}
+	lastWriteVersion, err := ms.GetLastWriteVersion()
+	children := copyChildWorkflowInfos(ms.GetPendingChildExecutionInfos())
+	release(nil)
+	if err != nil || len(children) == 0 {
+		return
+	}
+	if syncreplication.CheckDispatchVersion(t.shardContext, key, lastWriteVersion, "close/parent-close-policy") != nil {
+		return
+	}
+	if err := t.processParentClosePolicy(ctx, nsEntry.Name().String(),
+		&commonpb.WorkflowExecution{WorkflowId: task.WorkflowID, RunId: task.RunID}, children); err == nil {
+		earlyParentClosePolicyDone.Store(key, struct{}{})
+	}
+}
 
 // syncReplicationUnconfirmedLoser reports whether a closed run is a sync-replicated run that LOST
 // conflict resolution (terminated "due to version conflict" by the NDC path) before its sync start

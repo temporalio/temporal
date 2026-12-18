@@ -173,6 +173,11 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	case *tasks.CloseExecutionTask, *tasks.DeleteExecutionTask:
 		// Sync replication (G20): the close of a replicated run is not acted on before it is confirmed.
 		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
+			// Decision PC-2: with history.syncReplicationParentClosePolicyWaitsForClose=false the parent
+			// close policy is applied while the rest of the close stays held (default: it waits too).
+			if closeTask, ok := task.(*tasks.CloseExecutionTask); ok {
+				t.syncReplicationEarlyParentClosePolicy(ctx, closeTask)
+			}
 			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
 		}
 	default:
@@ -980,6 +985,12 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 			}
 			return t.processStartChildExecution(ctx, task)
 		}
+	}
+	// dispatchVersionCheck (TLA): a released replicated child start (or its first-WFT scheduling /
+	// completion recovery below) fires only where this cluster is active at the parent's last write
+	// version; a stale ex-active never acts on the new active's transitions.
+	if err := t.syncReplicationChildVersionCheck(mutableState, task); err != nil {
+		return err
 	}
 
 	var targetNamespaceName namespace.Name

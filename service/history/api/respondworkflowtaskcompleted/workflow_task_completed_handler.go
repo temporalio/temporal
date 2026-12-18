@@ -1413,6 +1413,16 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartChildWorkflow(
 
 	enums.SetDefaultWorkflowIdReusePolicy(&attr.WorkflowIdReusePolicy)
 
+	// Decision PC-1: a child of a replicated parent is replicated by default (unless its header opts out).
+	// The inherited header is written into the initiated event, so it replicates and is deterministic.
+	if syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		handler.config.SyncReplicationChildInheritsParent(parentNamespace.String()) {
+		if inherited, ok := commonsyncreplication.InheritChildHeader(handler.mutableState.GetExecutionInfo(), attr.GetHeader()); ok {
+			newAttr := common.CloneProto(attr)
+			newAttr.Header = inherited
+			attr = newAttr
+		}
+	}
 	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
 	if syncErr != nil {
 		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, syncErr)

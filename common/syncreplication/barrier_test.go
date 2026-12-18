@@ -16,7 +16,7 @@ type fakeMS struct {
 }
 
 func (f *fakeMS) GetExecutionInfo() *persistencespb.WorkflowExecutionInfo { return f.info }
-func (f *fakeMS) GetCurrentVersion() int64                                 { return f.version }
+func (f *fakeMS) GetCurrentVersion() int64                                { return f.version }
 func (f *fakeMS) NextTransitionCount() int64 {
 	h := f.info.GetTransitionHistory()
 	if len(h) == 0 {
@@ -93,7 +93,9 @@ func TestLocalReleaseRules(t *testing.T) {
 	// FAIL never releases by time.
 	require.Equal(t, NotReleased, LocalRelease(base(nil), false, "A", history, now.Add(time.Hour)))
 	// ASYNC releases at its deadline (monotonic: time only moves forward).
-	async := base(func(b *persistencespb.ReplicationBarrier) { b.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC })
+	async := base(func(b *persistencespb.ReplicationBarrier) {
+		b.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+	})
 	require.Equal(t, NotReleased, LocalRelease(async, false, "A", history, now))
 	require.Equal(t, ReleasedDeadline, LocalRelease(async, false, "A", history, now.Add(time.Second)))
 
