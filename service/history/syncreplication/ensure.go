@@ -193,6 +193,16 @@ type breakerState struct {
 	openUntil time.Time
 	probing   bool
 	prober    bool // a background prober runs for this member (PERF-4 requirement 1)
+	// probe is the reachability call the prober sends, refreshed by EVERY caller that sees the member
+	// unreachable (INV-BREAKER). The state is process-global and outlives the caller whose clients
+	// opened it (in-process service restart, shard close): a prober pinned to its first caller's clients
+	// keeps failing through a closed RPC factory while the member is reachable, and since FAIL starts
+	// are rejected before commit and held tasks skip Ensure while the member is unreachable, nothing else
+	// would ever close the breaker.
+	probe func(context.Context) error
+	// demand is when a caller last needed this member's verdict; a prober without demand for
+	// breakerProberIdle stops (bounded leak) and the next caller starts a fresh one.
+	demand time.Time
 }
 
 const (
@@ -231,31 +241,51 @@ func (b *memberBreaker) recordWithProbe(k string, transportErr bool, now time.Ti
 	if !transportErr || probe == nil {
 		return
 	}
+	b.ensureProber(k, probe, now)
+}
+
+// ensureProber registers probe as the CURRENT reachability call for an unreachable member (latest
+// caller wins: its clients are live) and starts a prober if none runs. No-op for a reachable member.
+func (b *memberBreaker) ensureProber(k string, probe func(context.Context) error, now time.Time) {
 	b.mu.Lock()
 	st := b.state[k]
-	start := st != nil && st.failures >= unreachableAfter && !st.prober
+	if st == nil || st.failures < unreachableAfter {
+		b.mu.Unlock()
+		return
+	}
+	st.probe = probe
+	st.demand = now
+	start := !st.prober
 	if start {
 		st.prober = true
 	}
 	b.mu.Unlock()
 	if start {
-		go b.probeLoop(k, probe)
+		go b.probeLoop(k, st)
 	}
 }
 
-func (b *memberBreaker) probeLoop(k string, probe func(context.Context) error) {
+func (b *memberBreaker) probeLoop(k string, mine *breakerState) {
 	for {
 		b.mu.Lock()
 		st := b.state[k]
-		if st == nil || st.failures == 0 {
+		if st != mine || st.failures == 0 {
 			b.mu.Unlock()
-			return // closed by any answer meanwhile
+			return // closed (or state reset) meanwhile: a new state gets its own prober
+		}
+		if time.Since(st.demand) > time.Duration(breakerProberIdle.Load()) {
+			st.prober = false // nobody needs this member's verdict: stop; the next caller restarts one
+			b.mu.Unlock()
+			return
 		}
 		wait := time.Until(st.openUntil)
 		b.mu.Unlock()
 		if wait > 0 {
 			time.Sleep(wait)
 		}
+		b.mu.Lock()
+		probe := st.probe // re-read: a later caller may have registered live clients
+		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), breakerProbeTimeout)
 		err := probe(ctx)
 		cancel()
@@ -265,6 +295,25 @@ func (b *memberBreaker) probeLoop(k string, probe func(context.Context) error) {
 		}
 	}
 }
+
+// probeVia is the reachability call to member through clients (any answer closes the breaker).
+func probeVia(clients RemoteAdminClients, member string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		client, err := clients.GetRemoteAdminClient(member)
+		if err != nil {
+			return err
+		}
+		_, err = client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+		return err
+	}
+}
+
+// breakerProberIdle bounds a prober's life without demand (no caller saw the member unreachable).
+var breakerProberIdle atomic.Int64 // time.Duration; default defaultBreakerProberIdle
+
+const defaultBreakerProberIdle = 30 * time.Second
+
+func init() { breakerProberIdle.Store(int64(defaultBreakerProberIdle)) }
 
 const breakerProbeTimeout = 2 * time.Second
 
@@ -471,14 +520,7 @@ func ensureOne(ctx context.Context, clients RemoteAdminClients, passive string, 
 	r, err := ensureCall(ctx, clients, passive, req)
 	// Only transport-level failures (no answer) open the breaker; any answer, even NOT_READY or ERROR
 	// for this run, proves the member is reachable.
-	breaker.recordWithProbe(bk, err != nil, time.Now(), func(ctx context.Context) error {
-		client, err := clients.GetRemoteAdminClient(passive)
-		if err != nil {
-			return err
-		}
-		_, err = client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
-		return err
-	})
+	breaker.recordWithProbe(bk, err != nil, time.Now(), probeVia(clients, passive))
 	return r, err
 }
 

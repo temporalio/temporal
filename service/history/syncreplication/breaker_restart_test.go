@@ -68,3 +68,23 @@ func TestBreakerClosesAfterRestartWithHeldTasksOnly(t *testing.T) {
 	require.False(t, MembersUnreachable(newShard, newShard.reg.ns, "wf"))
 	require.Positive(t, live.calls.Load()+live.probes.Load())
 }
+
+// The stale prober does not outlive its usefulness: with no demand it stops (bounded goroutine/RPC leak,
+// e.g. a member removed from the replica set), and the next caller that sees the member unreachable
+// starts a fresh one with its own clients.
+func TestBreakerProberStopsWithoutDemandAndRestartsOnDemand(t *testing.T) {
+	newShard, live := partitionThenRestart(t)
+	breakerProberIdle.Store(int64(500 * time.Millisecond))
+	defer breakerProberIdle.Store(int64(defaultBreakerProberIdle))
+	time.Sleep(500*time.Millisecond + 2*breakerMaxCooldown + breakerProbeTimeout)
+	breaker.mu.Lock()
+	st := breaker.state[breakerKey("A", newShard.reg.ns.ID().String(), "B")]
+	require.NotNil(t, st)
+	require.False(t, st.prober, "no demand: the prober stopped")
+	breaker.mu.Unlock()
+	require.Eventually(t, func() bool {
+		d, _ := PassiveDegraded(newShard, newShard.reg.ns, "wf")
+		return !d
+	}, 4*breakerMaxCooldown+breakerProbeTimeout, 20*time.Millisecond, "demand restarts a prober on live clients")
+	require.Positive(t, live.probes.Load())
+}

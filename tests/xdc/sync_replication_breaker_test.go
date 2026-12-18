@@ -118,10 +118,15 @@ func (s *syncReplBreakerSuite) TestBreakerClosesAfterPartitionRestartFailoverFai
 	s.waitActive(ns, a, 0, 1)
 
 	// B is reachable from A's live instance: the breaker must close and FAIL starts confirm again.
-	var lastErr error
-	s.Eventually(func() bool {
-		st, err := s.failStart(ctx, 0, ns)
-		lastErr = err
-		return err == nil && st == commonsr.StatusConfirmed
-	}, 45*time.Second, 500*time.Millisecond, "A must confirm FAIL starts again after heal + restart + failback (last error: %v)", lastErr)
+	var (
+		st2     string
+		lastErr error
+	)
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		if st2, lastErr = s.failStart(ctx, 0, ns); lastErr == nil && st2 == commonsr.StatusConfirmed {
+			break
+		}
+	}
+	s.Require().NoError(lastErr, "A must confirm FAIL starts again after heal + restart + failback")
+	s.Equal(commonsr.StatusConfirmed, st2)
 }
