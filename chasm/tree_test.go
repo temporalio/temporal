@@ -5455,7 +5455,7 @@ func (s *nodeSuite) TestExecutePureTask() {
 	recordings := notInvalidatedRecordings()
 	s.Len(recordings, 1)
 	s.Equal(int64(1), recordings[0].Value)
-	s.Equal(testComponentName, recordings[0].Tags[metrics.ArchetypeTagName])
+	s.Equal(testComponentFQN, recordings[0].Tags[metrics.ArchetypeTagName])
 	s.Equal(testPureTaskFQN, recordings[0].Tags[metrics.ChasmTaskTypeTagName])
 
 	// Succeed execution, but post-execution validation errors.
@@ -5501,7 +5501,7 @@ func (s *nodeSuite) TestExecutePureTask() {
 	s.True(executed)
 	recordings = notInvalidatedRecordings()
 	s.Len(recordings, 2)
-	s.Equal(testComponentName, recordings[1].Tags[metrics.ArchetypeTagName])
+	s.Equal(testComponentFQN, recordings[1].Tags[metrics.ArchetypeTagName])
 	s.Equal(testPureTaskFQN, recordings[1].Tags[metrics.ChasmTaskTypeTagName])
 
 	// When disabled, post-execution validation that invalidates the task emits no metric.
