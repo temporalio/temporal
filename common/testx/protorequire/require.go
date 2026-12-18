@@ -67,7 +67,7 @@ func NotProtoEqual(t require.TestingT, a proto.Message, b proto.Message) {
 
 // ProtoSliceEqual compares elements in a slice of proto.Message.
 // This is not a method on the suite type because methods cannot have
-// generic parameters and slice casting (say from []historyEvent) to
+// generic parameters and slice casting (say from []event) to
 // []proto.Message is impossible
 func ProtoSliceEqual[T proto.Message](t require.TestingT, a []T, b []T) {
 	if th, ok := t.(helper); ok {
