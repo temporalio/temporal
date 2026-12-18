@@ -249,6 +249,10 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) persistBypassCurrent(
 	targetWorkflowPolicy historyi.TransactionPolicy,
 ) error {
 
+	if targetWorkflowPolicy == historyi.TransactionPolicyActive {
+		ctx = workflow.WithAttachmentMetrics(ctx)
+	}
+
 	ms := targetWorkflow.GetMutableState()
 
 	// Skip reapplication when the run was sent by the workflow's active cluster: that cluster

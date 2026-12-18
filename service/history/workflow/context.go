@@ -679,6 +679,8 @@ func (c *ContextImpl) ConflictResolveWorkflowExecution(
 	currentTransactionPolicy *historyi.TransactionPolicy,
 ) (retError error) {
 
+	ctx = WithAttachmentMetrics(ctx)
+
 	defer func() {
 		if retError != nil {
 			c.Clear()
@@ -908,6 +910,8 @@ func (c *ContextImpl) UpdateWorkflowExecutionWithNew(
 	updateWorkflowTransactionPolicy historyi.TransactionPolicy,
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 ) error {
+	ctx = WithAttachmentMetrics(ctx)
+
 	if hook, ok := testhooks.Get(
 		c.testHooks,
 		testhooks.HistoryPassiveReplicationTest,
