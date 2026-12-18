@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	ctasks "go.temporal.io/server/common/tasks"
@@ -184,6 +185,67 @@ func (s *rescheudulerSuite) TestReschedule_TaskChanFull() {
 	s.timeSource.Update(now.Add(rescheduleInterval))
 	s.rescheduler.reschedule()
 	s.Equal(numExecutable-numSubmitted, s.rescheduler.Len())
+}
+
+func (s *rescheudulerSuite) TestReschedule_TaskChanFull_GroupKeyFn() {
+	for _, tc := range []struct {
+		name            string
+		opts            []ReschedulerOption
+		expectSubmitted []string
+		expectRemaining int
+	}{
+		{
+			// Without a group key, both tasks share one line, and the refused task stops it.
+			name:            "WithoutGroupKey",
+			expectSubmitted: []string{"full-group"},
+			expectRemaining: 2,
+		},
+		{
+			// With a group key, the refused task only stops its own group's line.
+			name: "WithGroupKey",
+			opts: []ReschedulerOption{WithReschedulerGroupKeyFn(func(e Executable) any {
+				return e.GetTask().GetWorkflowID()
+			})},
+			expectSubmitted: []string{"full-group", "open-group"},
+			expectRemaining: 1,
+		},
+	} {
+		s.Run(tc.name, func() {
+			rescheduler := NewRescheduler(
+				s.mockScheduler,
+				s.timeSource,
+				log.NewTestLogger(),
+				metrics.NoopMetricsHandler,
+				nil,
+				tc.opts...,
+			)
+			now := time.Now()
+			s.timeSource.Update(now)
+
+			// Both tasks have the same TaskChannelKey. The one in the full group is due first.
+			for i, group := range []string{"full-group", "open-group"} {
+				mockTask := NewMockExecutable(s.controller)
+				mockTask.EXPECT().GetTask().Return(&tasks.ChasmTask{
+					WorkflowKey: definition.NewWorkflowKey("namespace-id", group, "run-id"),
+				}).AnyTimes()
+				mockTask.EXPECT().SetScheduledTime(gomock.Any()).AnyTimes()
+				mockTask.EXPECT().State().Return(ctasks.TaskStatePending).AnyTimes()
+				rescheduler.Add(mockTask, now.Add(time.Duration(i)*time.Second), ThrottleKey{})
+			}
+
+			var submitted []string
+			s.mockScheduler.EXPECT().TrySubmit(gomock.Any()).DoAndReturn(func(e Executable) bool {
+				group := e.GetTask().GetWorkflowID()
+				submitted = append(submitted, group)
+				return group != "full-group"
+			}).Times(len(tc.expectSubmitted))
+
+			s.timeSource.Update(now.Add(time.Minute))
+			rescheduler.reschedule()
+			s.ElementsMatch(tc.expectSubmitted, submitted)
+			s.Equal(tc.expectRemaining, rescheduler.Len())
+		})
+	}
 }
 
 func (s *rescheudulerSuite) TestReschedule_DropCancelled() {
