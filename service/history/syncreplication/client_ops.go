@@ -7,6 +7,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -330,4 +331,54 @@ func RejectNotEnabled(shard historyi.ShardContext, nsEntry *namespace.Namespace,
 func RunningRunExists(ctx context.Context, wcc api.WorkflowConsistencyChecker, nsID, workflowID string) bool {
 	ok, err := runMatches(ctx, wcc, nsID, workflowID, "", func(ms historyi.MutableState) bool { return ms.IsWorkflowExecutionRunning() })
 	return err == nil && ok
+}
+
+// TagReappliedClientWrites implements TLA rule tagReapplyTerm (IC-G1, SURF-C-ICG1): a user
+// TERMINATED / CancelRequested / OptionsUpdated event reapplied from a losing branch onto the active
+// is tagged in the reapply transaction: a terminate as the run's close barrier (so G20 holds every
+// consumer of the close until the passive confirms it), a cancel request / options change as the
+// merged signal barrier (the consuming workflow task is held). Without it (ClientOps.tla counter-
+// example): an unconfirmed replicated terminate lost by a forced failover is reapplied UNTAGGED on the
+// winner, its close is observed (parent, waiters), and a second failover reopens the run
+// (ObservedCloseIsFinal).
+//
+// The events carry no replication marker (the APIs have no header), so every such reapplied event is
+// tagged while client ops are enabled for the namespace: conservative (an asynchronously sent
+// terminate that is reapplied after a forced failover is also held until confirmed; latency only,
+// on a rare path). Must run inside the active transaction that reapplies the events.
+func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+	nsEntry := ms.GetNamespaceEntry()
+	if !ClientOpsEnabled(shard, nsEntry) {
+		return
+	}
+	nsName := nsEntry.Name().String()
+	spec := Spec{
+		OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+		Timeout:       shard.GetConfig().SyncReplicationDefaultTimeout(nsName),
+		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
+	}
+	now := shard.GetTimeSource().Now()
+	key := definition.NewWorkflowKey(nsEntry.ID().String(), ms.GetExecutionInfo().GetWorkflowId(), ms.GetExecutionState().GetRunId())
+	input := false
+	for _, e := range reapplied {
+		switch e.GetEventType() {
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
+			if ms.IsWorkflowExecutionRunning() {
+				continue // not applied (reapply skips it); nothing closed
+			}
+			if _, ok := ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose]; ok {
+				continue
+			}
+			vt := commonsr.TagCloseBarrier(ms, spec, now)
+			logDecision(shard.GetLogger(), decision{event: "terminate.reapply_tagged", key: key, vt: vt, purpose: commonsr.KeyClose,
+				origin: spec.OriginCluster, result: "tagged", detail: "user terminate reapplied from a losing branch; close consumers held until confirmed"})
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
+			input = true
+		}
+	}
+	if input && ms.IsWorkflowExecutionRunning() {
+		vt := commonsr.MergeSignalBarrier(ms, spec, now)
+		logDecision(shard.GetLogger(), decision{event: "client.reapply_tagged", key: key, vt: vt, purpose: commonsr.KeySignal,
+			origin: spec.OriginCluster, result: "tagged", detail: "cancel request / options change reapplied from a losing branch; consuming workflow task held"})
+	}
 }

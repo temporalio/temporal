@@ -347,7 +347,11 @@ const RequestMetadataKey = "temporal-internal-replication"
 // transaction that reapplies the events.
 func TagReappliedSignals(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
 	nsEntry := ms.GetNamespaceEntry()
-	if len(reapplied) == 0 || !SignalsEnabled(shard, nsEntry) {
+	if len(reapplied) == 0 {
+		return
+	}
+	TagReappliedClientWrites(shard, ms, reapplied)
+	if !SignalsEnabled(shard, nsEntry) {
 		return
 	}
 	nsName := nsEntry.Name().String()
