@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.temporal.io/server/common/log/tag"
 	"go.uber.org/zap"
@@ -45,6 +46,39 @@ var DefaultZapEncoderConfig = zapcore.EncoderConfig{
 	EncodeDuration:      zapcore.SecondsDurationEncoder,
 	EncodeCaller:        zapcore.ShortCallerEncoder,
 	NewReflectedEncoder: newSafeReflectedEncoder,
+}
+
+// ecsVersion is the Elastic Common Schema version the "ecs" log format conforms
+// to. ECS requires every record to carry it, and consumers key their field
+// mappings off it, so it is emitted on every line rather than inferred.
+const ecsVersion = "8.11.0"
+
+// ECSZapEncoderConfig renames DefaultZapEncoderConfig's keys to their Elastic
+// Common Schema equivalents. Only the names and the timestamp layout change:
+// the reflected-field encoder is kept so a panic while serializing one field
+// still degrades to a placeholder instead of taking the process down, and the
+// caller keys stay omitted because Temporal logs its own caller tag.
+var ECSZapEncoderConfig = zapcore.EncoderConfig{
+	TimeKey:             "@timestamp",
+	LevelKey:            "log.level",
+	NameKey:             "log.logger",
+	CallerKey:           zapcore.OmitKey, // we use our own caller
+	FunctionKey:         zapcore.OmitKey,
+	MessageKey:          "message",
+	StacktraceKey:       "error.stack_trace",
+	LineEnding:          zapcore.DefaultLineEnding,
+	EncodeLevel:         zapcore.LowercaseLevelEncoder,
+	EncodeTime:          ecsTimeEncoder,
+	EncodeDuration:      zapcore.SecondsDurationEncoder,
+	EncodeCaller:        zapcore.ShortCallerEncoder,
+	NewReflectedEncoder: newSafeReflectedEncoder,
+}
+
+// ecsTimeEncoder writes @timestamp as UTC with millisecond precision. ECS asks
+// for a UTC RFC 3339 timestamp; zapcore.ISO8601TimeEncoder renders the local
+// offset instead, which is valid RFC 3339 but not what ECS consumers expect.
+func ecsTimeEncoder(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
+	enc.AppendString(t.UTC().Format("2006-01-02T15:04:05.000Z"))
 }
 
 // newSafeReflectedEncoder wraps the JSON encoder that zap uses to serialize reflected fields
@@ -282,8 +316,14 @@ func buildZapLogger(cfg Config, disableCaller bool) *zap.Logger {
 		outputPath = "stdout"
 	}
 	encoding := "json"
-	if cfg.Format == "console" {
+	switch cfg.Format {
+	case "console":
 		encoding = "console"
+	case "ecs":
+		// Still JSON on the wire; only the field names differ.
+		encodeConfig = ecsEncoderConfig(disableCaller)
+	default:
+		// "json" or unset: keep the default JSON encoder config.
 	}
 	config := zap.Config{
 		Level:            zap.NewAtomicLevelAt(ParseZapLevel(cfg.Level)),
@@ -295,8 +335,23 @@ func buildZapLogger(cfg Config, disableCaller bool) *zap.Logger {
 		ErrorOutputPaths: []string{outputPath},
 		DisableCaller:    disableCaller,
 	}
-	logger, _ := config.Build()
+	var opts []zap.Option
+	if cfg.Format == "ecs" {
+		opts = append(opts, zap.Fields(zap.String("ecs.version", ecsVersion)))
+	}
+	logger, _ := config.Build(opts...)
 	return logger
+}
+
+// ecsEncoderConfig returns the ECS encoder config, honouring disableCaller the
+// same way buildZapLogger does for the default config.
+func ecsEncoderConfig(disableCaller bool) zapcore.EncoderConfig {
+	cfg := ECSZapEncoderConfig
+	if disableCaller {
+		cfg.CallerKey = zapcore.OmitKey
+		cfg.EncodeCaller = nil
+	}
+	return cfg
 }
 
 func buildCLIZapLogger() *zap.Logger {
