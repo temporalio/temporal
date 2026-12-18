@@ -296,24 +296,25 @@ By default, the test fails if an injected failpoint never fires.
 ### Persistence order enforcement
 
 Use `Block()` to hold matching calls at the selected before or after key. It returns a
-`waitBlocked` function that takes a context and reports when a call reaches the block. Use
-`Disable()` to release the blocked calls and turn off the failpoint. A blocked call can also end
+`*failpoint.Gate`. Call `gate.WaitBlocked(ctx)` to wait until the gate holds a call.
+`gate.UnblockOne(err)` releases one held execution and returns `err` from its failpoint call.
+`Disable()` releases all holds and turns off the failpoint. A blocked call can also end
 when its own context is canceled.
 
 ```go
 key := faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before()
 var updateShard *failpoint.Failpoint[error]
-var waitBlocked func(context.Context) error
+var gate *failpoint.Gate
 testcore.NewEnv(t,
 	testcore.WithHistoryShardCount(1),
 	testcore.WithFailpoint(key, func(fp *failpoint.Failpoint[error]) {
 		updateShard = fp
-		waitBlocked = fp.Block()
+		gate = fp.Block()
 	}),
 )
 defer updateShard.Disable()
 
-require.NoError(t, waitBlocked(testcontext.For(t)))
+require.NoError(t, gate.WaitBlocked(testcontext.For(t)))
 
 // Check state while UpdateShard is blocked.
 updateShard.Disable()
