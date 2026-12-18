@@ -492,7 +492,10 @@ func (s *SyncReplicationTestSuite) TestSurfaceWF_ContinueAsNewForcedFailoverSucc
 		evs := s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID})
 		require.True(t, hasEventType(evs, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED))
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(2*time.Second)))
-	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: successor}) {
-		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, e.GetEventType(), "the successor A created never ran")
+	// The successor may be gone (conflict resolution) or kept as a zombie; either way it never ran.
+	if resp, err := s.clusters[0].FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: ns.Name, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: successor},
+	}); err == nil {
+		s.False(hasEventType(resp.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED), "the successor A created never ran")
 	}
 }
