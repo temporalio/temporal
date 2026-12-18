@@ -259,6 +259,12 @@ func AwaitReleased(
 		rescheduler.noteHeld(key.NamespaceID)
 		return consts.ErrTaskRetry
 	}
+	// Every required member is unreachable (breaker): nothing can confirm now; skip the per-attempt work.
+	if MembersUnreachable(shard, nsEntry, key.WorkflowID) {
+		metrics.SyncReplicationOverload.With(handler).Record(1, metrics.StringTag("reason", "member-unreachable"))
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
 	// dispatchVersionCheck: never confirm-and-release a transition written at a failover version newer
 	// than this cluster's namespace view (stale view after a forced failover).
 	if v := nsEntry.FailoverVersion(key.WorkflowID); nsEntry.IsGlobalNamespace() && v < maxBarrierVersion(held) {

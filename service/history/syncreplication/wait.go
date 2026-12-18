@@ -207,3 +207,26 @@ func replyDeadline(arrival time.Time, timeout time.Duration) time.Time {
 	}
 	return arrival.Add(timeout)
 }
+
+// MembersUnreachable reports whether EVERY member that would have to confirm (current view, minus
+// self) is currently unreachable from this host (breaker, >= unreachableAfter transport failures). Held
+// consumers then skip all per-attempt work (current-run lookup, Ensure) and retry with backoff: a held
+// task retry against a dead passive costs a map lookup, not a persistence read (isoctl-v1 C3 waves).
+func MembersUnreachable(shard historyi.ShardContext, nsEntry *namespace.Namespace, workflowID string) bool {
+	current := shard.GetClusterMetadata().GetCurrentClusterName()
+	view := CurrentView(shard, nsEntry)
+	if view == nil {
+		return false
+	}
+	required := 0
+	for _, m := range view.ClusterNames(workflowID) {
+		if m == current {
+			continue
+		}
+		required++
+		if !memberUnreachable(current, view.ID().String(), m) {
+			return false
+		}
+	}
+	return required > 0
+}

@@ -2479,6 +2479,10 @@ func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
 	if len(held) == 0 {
 		return nil
 	}
+	if syncreplication.MembersUnreachable(t.shardContext, nsEntry, key.WorkflowID) {
+		// Nothing can confirm now: no current-run lookup (a persistence read) per held-task retry.
+		return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, "", held)
+	}
 	currentRunID, err := api.NewWorkflowConsistencyChecker(t.shardContext, t.cache).GetCurrentWorkflowRunID(
 		ctx, key.NamespaceID, key.WorkflowID, locks.PriorityLow)
 	if err != nil {
