@@ -5668,6 +5668,7 @@ func (ms *MutableStateImpl) AddExternalWorkflowExecutionCancelRequested(
 	if err := ms.ApplyExternalWorkflowExecutionCancelRequested(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(false, initiatedID, true)
 	return event, nil
 }
 
@@ -5713,6 +5714,7 @@ func (ms *MutableStateImpl) AddRequestCancelExternalWorkflowExecutionFailedEvent
 	if err := ms.ApplyRequestCancelExternalWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(false, initiatedID, false)
 	return event, nil
 }
 
@@ -5863,6 +5865,7 @@ func (ms *MutableStateImpl) AddExternalWorkflowExecutionSignaled(
 	if err := ms.ApplyExternalWorkflowExecutionSignaled(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(true, initiatedID, true)
 	return event, nil
 }
 
@@ -5910,6 +5913,7 @@ func (ms *MutableStateImpl) AddSignalExternalWorkflowExecutionFailedEvent(
 	if err := ms.ApplySignalExternalWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(true, initiatedID, false)
 	return event, nil
 }
 
@@ -10965,6 +10969,14 @@ func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64
 	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
 		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
 		ms.clusterMetadata.GetCurrentClusterName())
+}
+
+// syncReplicationExternalClosed moves a replicated external signal / cancel request's dispatch
+// barrier to a completion barrier (hold=true) or drops it (hold=false: the request failed, nothing
+// reached the target). No-op for requests without sync replication.
+func (ms *MutableStateImpl) syncReplicationExternalClosed(signal bool, initiatedEventID int64, hold bool) {
+	commonsyncreplication.OnExternalRequestClosed(ms, signal, initiatedEventID, hold,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
 }
 
 // syncReplicationChildClosed moves a replicated child's dispatch barrier to a completion barrier

@@ -5,6 +5,7 @@ package ndc
 import (
 	"context"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -32,6 +33,15 @@ type (
 		chasmWorkflowRegistry *chasmworkflow.Registry
 		metricsHandler        metrics.Handler
 		logger                log.Logger
+		// SignalRequestIDDedupe (sync replication, SIG-4): when it returns true for the namespace,
+		// losing-branch signals whose request id the target already recorded are not reapplied, and
+		// reapplied signals record their request id (a client retry on the new active plus the
+		// reapply must not deliver the same signal twice).
+		SignalRequestIDDedupe func(namespaceName string) bool
+		// TagReappliedSignals (sync replication, TLA rule tagReapply): called with the events reapplied
+		// onto the active in this transaction; replicated signals among them are tagged so the workflow
+		// task that consumes them is held until the passive confirms them.
+		TagReappliedSignals func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent)
 	}
 )
 
@@ -61,9 +71,23 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 	if !ms.IsWorkflowExecutionRunning() {
 		return nil, serviceerror.NewInternal("unable to reapply events to closed workflow.")
 	}
+	dedupeByRequestID := r.SignalRequestIDDedupe != nil && r.SignalRequestIDDedupe(ms.GetNamespaceEntry().Name().String())
+	if dedupeByRequestID {
+		historyEvents = dropSignalsWithRecordedRequestID(ms, historyEvents)
+	}
 	reappliedEvents, err := reapplyEvents(ctx, ms, updateRegistry, r.stateMachineRegistry, r.chasmWorkflowRegistry, historyEvents, nil, runID, false, r.logger)
 	if err != nil {
 		return nil, err
+	}
+	if r.TagReappliedSignals != nil {
+		r.TagReappliedSignals(ms, reappliedEvents)
+	}
+	if dedupeByRequestID {
+		for _, e := range reappliedEvents {
+			if id := e.GetWorkflowExecutionSignaledEventAttributes().GetRequestId(); id != "" {
+				ms.AddSignalRequested(id)
+			}
+		}
 	}
 	if len(reappliedEvents) == 0 {
 		return nil, nil
@@ -89,4 +113,19 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 		}
 	}
 	return reappliedEvents, nil
+}
+
+// dropSignalsWithRecordedRequestID removes signal events whose (non-empty) request id is already
+// recorded on ms (SIG-4); other events are kept in order.
+func dropSignalsWithRecordedRequestID(ms historyi.MutableState, events []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+	out := make([]*historypb.HistoryEvent, 0, len(events))
+	for _, e := range events {
+		if e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			if id := e.GetWorkflowExecutionSignaledEventAttributes().GetRequestId(); id != "" && ms.IsSignalRequested(id) {
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	return out
 }

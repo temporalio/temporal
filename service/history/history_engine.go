@@ -107,6 +107,7 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/grpc/metadata"
 )
 
 type (
@@ -301,7 +302,14 @@ func NewEngineWithShardContext(
 		historyEngImpl.queueProcessors[processor.Category()] = processor
 	}
 
-	historyEngImpl.eventsReapplier = ndc.NewEventsReapplier(shard.StateMachineRegistry(), shard.ChasmWorkflowRegistry(), shard.GetMetricsHandler(), logger)
+	eventsReapplier := ndc.NewEventsReapplier(shard.StateMachineRegistry(), shard.ChasmWorkflowRegistry(), shard.GetMetricsHandler(), logger)
+	eventsReapplier.SignalRequestIDDedupe = func(ns string) bool {
+		return config.EnableSyncReplication(ns) && config.EnableSyncReplicationSignals(ns)
+	}
+	eventsReapplier.TagReappliedSignals = func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+		syncreplication.TagReappliedSignals(shard, ms, reapplied)
+	}
+	historyEngImpl.eventsReapplier = eventsReapplier
 
 	if shard.GetClusterMetadata().IsGlobalNamespaceEnabled() {
 		readBufferSerializer := serializer
@@ -760,14 +768,82 @@ func (e *historyEngineImpl) RequestCancelWorkflowExecution(
 	ctx context.Context,
 	req *historyservice.RequestCancelWorkflowExecutionRequest,
 ) (resp *historyservice.RequestCancelWorkflowExecutionResponse, retError error) {
-	return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	// Replicated cancel request (SIG-3): only a history-to-history request from a replicated
+	// RequestCancelExternal carries the option, in internal gRPC metadata (the API has no header).
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get(syncreplication.RequestMetadataKey)
+	if len(vals) == 0 {
+		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	opts, isSync, err := commonsyncreplication.FromHeader(&commonpb.Header{Fields: map[string]*commonpb.Payload{
+		commonsyncreplication.HeaderKey: {Data: []byte(vals[0])}}})
+	if err != nil || !isSync {
+		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	execution := req.GetCancelRequest().GetWorkflowExecution()
+	// No signal request id to dedupe against before the degraded check: a degraded FAIL rejection is
+	// retried by the requester's transfer task.
+	call, err := syncreplication.PlanSignal(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
+		execution.GetWorkflowId(), execution.GetRunId(), "")
+	if err != nil {
+		return nil, err
+	}
+	resp, err = requestcancelworkflow.Invoke(syncreplication.WithSignalCall(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil || call == nil || call.RunID == "" {
+		return resp, err
+	}
+	if _, err := syncreplication.FinishSignal(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId(), call.RunID); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (e *historyEngineImpl) SignalWorkflowExecution(
 	ctx context.Context,
 	req *historyservice.SignalWorkflowExecutionRequest,
 ) (resp *historyservice.SignalWorkflowExecutionResponse, retError error) {
-	return signalworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	opts, isSync, err := commonsyncreplication.FromHeader(req.GetSignalRequest().GetHeader())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if !isSync {
+		return signalworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	// Replicated signal (phase 2): plan before commit, tag inside the transaction, wait for the
+	// passive's confirmation after the workflow lock is released.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	execution := req.GetSignalRequest().GetWorkflowExecution()
+	call, err := syncreplication.PlanSignal(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
+		execution.GetWorkflowId(), execution.GetRunId(), req.GetSignalRequest().GetRequestId())
+	if err != nil {
+		return nil, err
+	}
+	resp, err = signalworkflow.Invoke(syncreplication.WithSignalCall(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil || call == nil {
+		return resp, err
+	}
+	runID := call.RunID
+	if runID == "" {
+		runID = runIDFromSignalLink(resp)
+	}
+	status, err := syncreplication.FinishSignal(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId(), runID)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
+}
+
+// runIDFromSignalLink extracts the signaled run id from the response link (Invoke resolves it).
+func runIDFromSignalLink(resp *historyservice.SignalWorkflowExecutionResponse) string {
+	return resp.GetLink().GetWorkflowEvent().GetRunId()
 }
 
 // SignalWithStartWorkflowExecution signals current workflow (if running) or creates & signals a new workflow
@@ -793,14 +869,30 @@ func (e *historyEngineImpl) SignalWithStartWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
-	resp, err := signalwithstartworkflow.Invoke(commonsyncreplication.WithStartSpec(ctx, plan.Spec), req, e.shardContext,
+	// The signal part, when it lands on an existing run, is a replicated signal (the start plan already
+	// applied the degraded check: FAIL rejects before commit, ASYNC proceeds untagged).
+	var sigCall *syncreplication.SignalCall
+	if plan.Enabled && syncreplication.SignalsEnabled(e.shardContext, nsEntry) {
+		sigCall = &syncreplication.SignalCall{Options: opts, Timeout: plan.Timeout, Spec: plan.Spec, AsyncDegraded: plan.AsyncDegraded,
+			Policy: e.shardContext.GetConfig().SyncReplicationSignalInFlightPolicy(nsEntry.Name().String())}
+	}
+	resp, err := signalwithstartworkflow.Invoke(syncreplication.WithSignalCall(commonsyncreplication.WithStartSpec(ctx, plan.Spec), sigCall), req, e.shardContext,
 		e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
 	if err != nil || !plan.Enabled {
 		return resp, err
 	}
 	if !resp.GetStarted() {
-		// Only signaled an existing run: the signal is replicated asynchronously.
-		resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+		// Only signaled an existing run.
+		if sigCall == nil {
+			// Replicated signals disabled: the signal is replicated asynchronously.
+			resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+			return resp, nil
+		}
+		status, err := syncreplication.FinishSignal(ctx, e.shardContext, nsEntry, sigCall, workflowID, resp.GetRunId())
+		if err != nil {
+			return nil, err
+		}
+		resp.ReplicationStatus = status
 		return resp, nil
 	}
 	status, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan, workflowID, resp.GetRunId(), false)

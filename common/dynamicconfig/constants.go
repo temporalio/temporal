@@ -3652,6 +3652,22 @@ parent-close-policy actions (terminate / request-cancel children) are held until
 the parent's close (G20). When false they are applied as soon as the parent closes, even if the close is
 not yet confirmed; the parent notification and the other close consumers stay held.`,
 	)
+	EnableSyncReplicationSignals = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationSignals",
+		false,
+		`EnableSyncReplicationSignals makes signals that carry the __temporal_replication header replicated (phase 2,
+also requires history.enableSyncReplication): SignalWorkflowExecution, the signal of a SignalWithStart that signals an
+existing run, SignalExternalWorkflowExecution commands with the header, and RequestCancelExternal issued by a sync-started
+run. The response (and the workflow task that delivers the signal) is held until the passive confirms the signal.
+It also makes losing-branch signal reapply dedupe by signal request id.`,
+	)
+	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
+		"history.syncReplicationSignalInFlightPolicy",
+		"wait",
+		`SyncReplicationSignalInFlightPolicy selects what a replicated signal does when a workflow task is in flight (the
+signal is buffered and the workflow cannot replicate until that task finishes): "wait" (default) commits it and waits for
+the flush, then confirms; "reject" rejects it before commit with a retryable ResourceExhausted (ReplicationBusy:).`,
+	)
 	EnableCrossRunRequestIDDedup = NewNamespaceBoolSetting(
 		"history.enableCrossRunRequestIDDedup",
 		false,

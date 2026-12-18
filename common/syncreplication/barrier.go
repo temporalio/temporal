@@ -154,7 +154,8 @@ type Pending struct {
 func WorkflowTaskBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending {
 	var out []Pending
 	for _, k := range slices.Sorted(maps.Keys(info.GetReplicationBarriers())) {
-		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) {
+		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) ||
+			isSignalWorkflowTaskKey(k) {
 			out = append(out, Pending{Key: k, Barrier: info.GetReplicationBarriers()[k]})
 		}
 	}
@@ -254,6 +255,16 @@ func KeyKind(k string) string {
 		return "child-dispatch"
 	case strings.HasPrefix(k, prefixChildComplete):
 		return "child-complete"
+	case k == KeySignal:
+		return "signal"
+	case strings.HasPrefix(k, prefixSignalDispatch):
+		return "signal-dispatch"
+	case strings.HasPrefix(k, prefixSignalComplete):
+		return "signal-complete"
+	case strings.HasPrefix(k, prefixCancelDispatch):
+		return "cancel-dispatch"
+	case strings.HasPrefix(k, prefixCancelComplete):
+		return "cancel-complete"
 	default:
 		return "other"
 	}

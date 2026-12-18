@@ -2402,6 +2402,9 @@ func (wh *WorkflowHandler) SignalWorkflowExecution(ctx context.Context, request 
 	if err != nil {
 		return nil, err
 	}
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 
 	return &workflowservice.SignalWorkflowExecutionResponse{
 		Link: resp.GetLink(),

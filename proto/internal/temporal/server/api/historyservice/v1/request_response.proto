@@ -540,6 +540,9 @@ message SignalWorkflowExecutionRequest {
 
 message SignalWorkflowExecutionResponse {
   temporal.api.common.v1.Link link = 1;
+  // Set for a sync-replication (replicated) signal: CONFIRMED once the passive has the signal,
+  // ASYNC_FALLBACK when OnUnavailable=ASYNC and it could not confirm.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message SignalWithStartWorkflowExecutionRequest {
@@ -560,7 +563,8 @@ message SignalWithStartWorkflowExecutionResponse {
   // empty when the server could not determine it.
   string first_execution_run_id = 4;
   // Set for sync-replication SignalWithStart: CONFIRMED / ASYNC_FALLBACK for a run it started;
-  // ASYNC_FALLBACK when it only signaled an existing run (signals are not synchronously replicated).
+  // when it only signaled an existing run: the replicated-signal status (history.enableSyncReplicationSignals),
+  // else ASYNC_FALLBACK.
   temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 5;
 }
 
