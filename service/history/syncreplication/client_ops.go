@@ -348,7 +348,8 @@ func RunningRunExists(ctx context.Context, wcc api.WorkflowConsistencyChecker, n
 // on a rare path). Must run inside the active transaction that reapplies the events.
 func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
 	nsEntry := ms.GetNamespaceEntry()
-	if !ClientOpsEnabled(shard, nsEntry) {
+	if !ClientOpsEnabled(shard, nsEntry) ||
+		planted(shard.GetClusterMetadata().GetCurrentClusterName(), PlantedSkipTagReapplyTerm, nsEntry.ID().String()) {
 		return
 	}
 	nsName := nsEntry.Name().String()

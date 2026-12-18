@@ -59,6 +59,8 @@ var (
 		"PLANTED BUG (core hold): barriers never hold their consumers.", failpoint.ExactOnly)
 	PlantedNarrowPull = failpoint.NewSwitch("syncrepl.planted.narrowPull",
 		"PLANTED BUG (G15): the passive pulls only the requested run, not its own current run first.", failpoint.ExactOnly)
+	PlantedSkipTagReapplyTerm = failpoint.NewSwitch("syncrepl.planted.skipTagReapplyTerm",
+		"PLANTED BUG (tagReapplyTerm, IC-G1): a reapplied user terminate/cancel/options change is not tagged.", failpoint.ExactOnly)
 )
 
 // registries holds one failpoint registry per cluster name: in-process multi-cluster tests run

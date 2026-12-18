@@ -9,6 +9,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/service/history/syncreplication"
 )
 
 // IC-G1 / SURF-C-ICG1 (ClientOps.tla counterexample, rule tagReapplyTerm). An asynchronously started run;
@@ -18,9 +19,21 @@ import (
 // "terminated" before, or a second failover back to A could reopen an observed-closed run
 // (ObservedCloseIsFinal).
 func (s *SyncReplicationTestSuite) TestClientOps_ReappliedTerminateCloseHeld() {
+	s.reappliedTerminate(false)
+}
+
+// Negative control: with tagReapplyTerm planted off, the reapplied (unconfirmed) close IS observed.
+func (s *SyncReplicationTestSuite) TestClientOps_ReappliedTerminateCloseHeld_NegativeControl() {
+	s.reappliedTerminate(true)
+}
+
+func (s *SyncReplicationTestSuite) reappliedTerminate(plantBug bool) {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
 	defer cancel()
 	ns := s.createBufferedEventsNamespace(ctx)
+	if plantBug {
+		injectFP(s, 1, ns.ID, syncreplication.PlantedSkipTagReapplyTerm).On()
+	}
 	tq := s.newTQ()
 	wfID, runID := s.plainIdleWorkflow(ctx, ns.Name, tq, "surfc-icg1-")
 	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}
@@ -46,6 +59,18 @@ func (s *SyncReplicationTestSuite) TestClientOps_ReappliedTerminateCloseHeld() {
 	await.Require(ctx, s.T(), func(t *await.T) {
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, s.statusOn(ctx, 1, ns.Name, wfID, runID))
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(500*time.Millisecond)))
+	if plantBug {
+		select {
+		case res := <-waiter:
+			s.Require().NoError(res.err)
+			s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, res.event.GetEventType(),
+				"negative control: the untagged reapplied close is observed while A cannot confirm it")
+		case <-time.After(time.Minute):
+			s.FailNow("negative control did not fire: the untagged close was not observed")
+		}
+		downA()
+		return
+	}
 	ms := s.dbMutableState(ctx, 1, ns.Name, wfID, runID)
 	s.True(ms.GetExecutionInfo().GetSyncReplicated(), "tagReapplyTerm: the winner run is marked replicated")
 	s.Contains(ms.GetExecutionInfo().GetReplicationBarriers(), commonsr.KeyClose, "the reapplied close is a held close (G20)")
