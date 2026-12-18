@@ -38,7 +38,7 @@ require (
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/lib/pq v1.12.3
 	github.com/mitchellh/mapstructure v1.5.0
-	github.com/nexus-rpc/sdk-go v0.7.0
+	github.com/nexus-rpc/sdk-go v0.8.0
 	github.com/olekukonko/tablewriter v0.0.5
 	github.com/olivere/elastic/v7 v7.0.32
 	github.com/prometheus/client_golang v1.21.0
@@ -70,7 +70,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.11.0
 	go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f
 	go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475
-	go.temporal.io/sdk v1.51.0
+	go.temporal.io/sdk v1.53.0
 	go.temporal.io/testx v0.0.0-20261216213007-82f48cad5394
 	go.uber.org/fx v1.24.0
 	go.uber.org/goleak v1.3.0
