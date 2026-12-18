@@ -1,6 +1,7 @@
 package retrypolicy
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -91,12 +92,29 @@ func EnsureDefaults(originalPolicy *commonpb.RetryPolicy, defaultSettings Defaul
 	}
 
 	if timestamp.DurationValue(originalPolicy.GetMaximumInterval()) == 0 {
-		originalPolicy.MaximumInterval = durationpb.New(time.Duration(defaultSettings.MaximumIntervalCoefficient) * timestamp.DurationValue(originalPolicy.GetInitialInterval()))
+		originalPolicy.MaximumInterval = durationpb.New(defaultMaximumInterval(defaultSettings.MaximumIntervalCoefficient, timestamp.DurationValue(originalPolicy.GetInitialInterval())))
 	}
 
 	if originalPolicy.GetBackoffCoefficient() == 0 {
 		originalPolicy.BackoffCoefficient = defaultSettings.BackoffCoefficient
 	}
+}
+
+// defaultMaximumInterval returns coefficient x initialInterval. The coefficient is a float, so
+// it multiplies in float64 rather than converting the coefficient to a Duration first, which
+// truncated a coefficient of 1.5 to 1. A result too large for a Duration is capped instead of
+// wrapping negative.
+func defaultMaximumInterval(coefficient float64, initialInterval time.Duration) time.Duration {
+	if coefficient < 1 {
+		// The exact result would be below initialInterval, which Validate rejects. Keep the
+		// result such a coefficient has always had: 0 (no maximum) for one in [0, 1).
+		return time.Duration(coefficient) * initialInterval
+	}
+	interval := coefficient * float64(initialInterval)
+	if interval >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(interval)
 }
 
 // Validate validates a retry policy
