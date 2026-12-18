@@ -724,6 +724,8 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityStartDelay)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityOperatorCommands)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityHandoff)
+	s.False(resp.NamespaceInfo.Capabilities.WorkflowActivityHandoff)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
@@ -2898,6 +2900,28 @@ func (s *namespaceHandlerCommonSuite) TestSoftDeleteNamespace_Rejected() {
 			s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).Times(0)
 
 			tc.check(s.handler.SoftDeleteNamespace(s.T().Context(), "ns", ""))
+		})
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) TestHandoffCapabilities() {
+	for _, test := range []struct {
+		name                          string
+		standalone, handoff, workflow bool
+	}{
+		{name: "disabled"},
+		{name: "standalone enabled", standalone: true, handoff: true},
+		{name: "standalone unavailable", handoff: true},
+		{name: "workflow separate", standalone: true, workflow: true},
+	} {
+		s.Run(test.name, func() {
+			s.config.Activity.Enabled = dc.GetBoolPropertyFnFilteredByNamespace(test.standalone)
+			s.config.Activity.StandaloneHandoffEnabled = dc.GetBoolPropertyFnFilteredByNamespace(test.handoff)
+			s.config.Activity.WorkflowHandoffEnabled = dc.GetBoolPropertyFnFilteredByNamespace(test.workflow)
+			info, _, _, _ := s.handler.createResponse(&persistencespb.NamespaceInfo{Name: "namespace"}, &persistencespb.NamespaceConfig{}, &persistencespb.NamespaceReplicationConfig{})
+			s.Equal(test.standalone && test.handoff, info.GetCapabilities().GetStandaloneActivityHandoff())
+			// The workflow switch is reserved until its handoff handler is implemented.
+			s.False(info.GetCapabilities().GetWorkflowActivityHandoff())
 		})
 	}
 }
