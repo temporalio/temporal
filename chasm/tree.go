@@ -3278,7 +3278,6 @@ func (n *Node) applyUpdates(
 			node.serializedNode.Metadata.LastUpdateVersionedTransition,
 			updatedNode.Metadata.LastUpdateVersionedTransition,
 		) != 0 {
-			wasPlaceholder := node.serializedNode == nil
 			localComponentAttr := node.serializedNode.GetMetadata().GetComponentAttributes()
 			updatedComponentAttr := updatedNode.GetMetadata().GetComponentAttributes()
 			if localComponentAttr != nil && updatedComponentAttr != nil {
@@ -3304,11 +3303,6 @@ func (n *Node) applyUpdates(
 			node.setValue(nil)
 			node.setValueState(valueStateNeedDeserialize)
 			node.serializedNode = updatedNode
-			if wasPlaceholder {
-				// Child updates can create an empty parent before its own update arrives.
-				// Reset source-cluster task statuses so this cluster generates its own tasks.
-				node.resetTaskStatus()
-			}
 			n.clearAncestorNodeValues(node.parent)
 		}
 	}
@@ -4363,9 +4357,6 @@ func (n *Node) ComponentByPath(
 		return nil, err
 	}
 
-	if node.value == nil {
-		return nil, errComponentNotFound
-	}
 	componentValue, ok := node.value.(Component)
 	if !ok {
 		return nil, softassert.UnexpectedInternalErr(
