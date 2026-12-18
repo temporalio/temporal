@@ -15,7 +15,7 @@ import (
 	namespacepb "go.temporal.io/api/namespace/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/tools/tdbg/scheduleaudit"
+	"go.temporal.io/server/service/worker/scheduler/scheduleaudit"
 	"google.golang.org/grpc"
 )
 

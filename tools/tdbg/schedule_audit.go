@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/urfave/cli/v2"
-	"go.temporal.io/server/tools/tdbg/scheduleaudit"
+	"go.temporal.io/server/service/worker/scheduler/scheduleaudit"
 	"golang.org/x/sync/errgroup"
 )
 
