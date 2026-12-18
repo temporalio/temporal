@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.temporal.io/api/serviceerror"
@@ -53,7 +54,7 @@ func (m *SqlStore) Close() {
 func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sqlplugin.Tx) error) error {
 	tx, err := m.DB.BeginTx(ctx)
 	if err != nil {
-		return convertSQLError(operation, "failed to start transaction", err)
+		return convertSQLErrorWithContext(ctx, operation, "failed to start transaction", err)
 	}
 	err = f(tx)
 	if err != nil {
@@ -68,17 +69,33 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
 			*persistence.WorkflowConditionFailedError,
 			*serviceerror.NamespaceAlreadyExists,
 			*persistence.ShardOwnershipLostError,
-			*serviceerror.Unavailable,
 			*serviceerror.NotFound:
 			return err
+		case *serviceerror.Unavailable:
+			if ctx.Err() == nil {
+				return err
+			}
+			return convertSQLErrorWithContext(ctx, operation, "", err)
 		default:
-			return convertSQLError(operation, "", err)
+			return convertSQLErrorWithContext(ctx, operation, "", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return convertSQLError(operation, "failed to commit transaction", err)
+		return convertSQLErrorWithContext(ctx, operation, "failed to commit transaction", err)
 	}
 	return nil
+}
+
+// convertSQLErrorWithContext is convertSQLError for a failed transaction. If
+// the caller's context has ended, the failure is put down to that, because
+// drivers don't always say so: lib/pq returns "canceling statement due to user
+// request", and Commit returns sql.ErrTxDone once database/sql has rolled the
+// tx back.
+func convertSQLErrorWithContext(ctx context.Context, operation string, message string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = fmt.Errorf("%w: %v", ctxErr, err)
+	}
+	return convertSQLError(operation, message, err)
 }
 
 // convertSQLError maps driver errors to persistence errors. Context cancel and
