@@ -113,6 +113,17 @@ func memberUnreachable(requester, namespaceID, member string) bool {
 	return st != nil && st.failures >= unreachableAfter
 }
 
+// memberUnreachableVia is memberUnreachable for a caller holding LIVE clients: when the member counts
+// as unreachable it (re)arms the breaker's prober with these clients (INV-BREAKER), so the gate that
+// rejects on "unreachable" is always backed by a probe that can see the member come back.
+func memberUnreachableVia(clients RemoteAdminClients, requester, namespaceID, member string) bool {
+	if !memberUnreachable(requester, namespaceID, member) {
+		return false
+	}
+	breaker.ensureProber(breakerKey(requester, namespaceID, member), probeVia(clients, member), time.Now())
+	return true
+}
+
 // PassiveDegraded is the pre-commit "is the passive degraded?" view (advisory, §5.1): the control
 // plane's signal, OR a required member this host currently sees as unreachable, OR this host's waiter
 // budget exhausted. Request-id dedupe still runs before it (G14).
@@ -127,7 +138,7 @@ func PassiveDegraded(shard historyi.ShardContext, nsEntry *namespace.Namespace, 
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
 	view := CurrentView(shard, nsEntry)
 	for _, m := range view.ClusterNames(workflowID) {
-		if m != current && memberUnreachable(current, nsEntry.ID().String(), m) {
+		if m != current && memberUnreachableVia(shard, current, nsEntry.ID().String(), m) {
 			metrics.SyncReplicationOverload.With(shard.GetMetricsHandler()).Record(1, metrics.StringTag("reason", "member-unreachable"))
 			return true, "member " + m + " is unreachable from this host"
 		}
@@ -225,7 +236,7 @@ func MembersUnreachable(shard historyi.ShardContext, nsEntry *namespace.Namespac
 			continue
 		}
 		required++
-		if !memberUnreachable(current, view.ID().String(), m) {
+		if !memberUnreachableVia(shard, current, view.ID().String(), m) {
 			return false
 		}
 	}
