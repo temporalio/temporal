@@ -104,24 +104,27 @@ func HandleRemark(
 	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
 		return &historyservice.EnsureReplicatedResponse{Result: enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, Message: "remark: not active here"}, nil
 	}
+	nsEntry, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(key.NamespaceID))
+	if err != nil {
+		return reply("namespace: " + err.Error()), nil
+	}
 	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityLow)
 	if err != nil {
 		return reply("loading the run: " + err.Error()), nil
 	}
-	ms := lease.GetMutableState()
-	info := ms.GetExecutionInfo()
-	nsEntry := ms.GetNamespaceEntry()
+	info := lease.GetMutableState().GetExecutionInfo()
 	var pending []Pending
 	for k, b := range info.GetReplicationBarriers() {
 		if transitionhistory.Compare(b.GetVersionedTransition(), req.GetVersionedTransition()) == 0 {
 			pending = append(pending, Pending{Key: k, Barrier: b})
 		}
 	}
-	held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now())
-	lease.GetReleaseFn()(nil)
 	if len(pending) == 0 {
+		lease.GetReleaseFn()(nil)
 		return reply("no barrier at that transition"), nil
 	}
+	held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now())
+	lease.GetReleaseFn()(nil)
 	if len(held) > 0 {
 		// Asks only the members missing from THIS cluster's view; never pulls (that is the receiver's job).
 		if err := AwaitReleased(ctx, shard, nsEntry, key, "", held); err != nil {
