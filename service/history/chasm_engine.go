@@ -108,6 +108,13 @@ func (e *ChasmEngine) NotifyExecution(key chasm.ExecutionKey) {
 	e.notifier.Notify(key)
 }
 
+func (e *ChasmEngine) NotifyExecutionCreated(
+	key chasm.ExecutionKey,
+	archetypeID chasm.ArchetypeID,
+) {
+	e.notifier.NotifyCreated(key, archetypeID)
+}
+
 func (e *ChasmEngine) setContextMetadata(
 	ctx context.Context,
 	chasmTree *chasm.Node,
@@ -904,7 +911,8 @@ func (e *ChasmEngine) readComponent(
 // state transition s it must return true at all transitions t > s. It is an error if execution
 // transition history is (after reloading from persistence) behind the requested ref, or if the ref
 // is inconsistent with execution transition history. Thus when the predicate function is evaluated,
-// it is guaranteed that the execution VT >= requestRef VT. opts are currently ignored.
+// it is guaranteed that the execution VT >= requestRef VT. WithWaitForExecution also waits for
+// the first current run if the caller did not specify a run ID.
 // PollComponent subscribes to execution-level notifications. Suppose that an execution consists of
 // one component A, and A has subcomponent B. Subscribers interested only in component B may be
 // woken up unnecessarily (and thus evaluate the predicate unnecessarily) due to changes in parts of
@@ -916,7 +924,7 @@ func (e *ChasmEngine) PollComponent(
 	opts ...chasm.TransitionOption,
 ) ([]byte, error) {
 	options := e.constructTransitionOptions(opts...)
-	result, err := e.pollComponent(ctx, requestRef, monotonicPredicate)
+	result, err := e.pollComponent(ctx, requestRef, monotonicPredicate, options)
 	return result, e.convertError(err, requestRef, options.RequestID)
 }
 
@@ -924,6 +932,7 @@ func (e *ChasmEngine) pollComponent(
 	ctx context.Context,
 	requestRef chasm.ComponentRef,
 	monotonicPredicate func(chasm.Context, chasm.Component) (bool, error),
+	options chasm.TransitionOptions,
 ) (retRef []byte, retError error) {
 
 	shardContext, err := e.getShardContext(ctx, requestRef)
@@ -939,8 +948,23 @@ func (e *ChasmEngine) pollComponent(
 		}
 	}()
 
+	waitForExecution := options.WaitForExecution && requestRef.RunID == ""
 	checkPredicateOrSubscribe := func() ([]byte, error) {
+		if waitForExecution {
+			// There is no run to lock yet. Subscribe before the lookup so a concurrent creation cannot be missed.
+			archetypeID, err := requestRef.ArchetypeID(e.registry)
+			if err != nil {
+				return nil, err
+			}
+			ch, unsubscribe = e.notifier.subscribe(chasmNotificationKey{
+				ExecutionKey: requestRef.ExecutionKey,
+				archetypeID:  archetypeID,
+			})
+		}
 		_, executionLease, err := e.getExecutionLease(ctx, requestRef)
+		if waitForExecution && common.IsNotFoundError(err) {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -952,6 +976,10 @@ func (e *ChasmEngine) pollComponent(
 		}
 		if ref != nil {
 			return ref, nil
+		}
+		if waitForExecution {
+			unsubscribe()
+			waitForExecution = false
 		}
 		// Predicate not satisfied; subscribe before releasing the lock.
 		workflowKey := executionLease.GetContext().GetWorkflowKey()

@@ -987,6 +987,15 @@ func (e *historyEngineImpl) NotifyChasmExecution(executionKey chasm.ExecutionKey
 	}
 }
 
+func (e *historyEngineImpl) NotifyChasmExecutionCreated(
+	executionKey chasm.ExecutionKey,
+	archetypeID chasm.ArchetypeID,
+) {
+	if e.chasmEngine != nil {
+		e.chasmEngine.NotifyExecutionCreated(executionKey, archetypeID)
+	}
+}
+
 func (e *historyEngineImpl) NotifyNewTasks(
 	newTasks map[tasks.Category][]tasks.Task,
 ) {

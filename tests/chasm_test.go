@@ -24,11 +24,13 @@ import (
 	"go.temporal.io/server/chasm/lib/tests"
 	testspb "go.temporal.io/server/chasm/lib/tests/gen/testspb/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
@@ -99,6 +101,63 @@ func (s *ChasmSuite) TestNewPayloadStore() {
 		},
 	)
 	s.NoError(err)
+}
+
+func (s *ChasmSuite) TestPollComponentWaitForExecution() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
+	defer cancel()
+	key := chasm.ExecutionKey{NamespaceID: cenv.NamespaceID().String(), BusinessID: testvars.New(s.T()).WorkflowID()}
+	ref := chasm.NewComponentRef[*tests.PayloadStore](key)
+
+	// Ensure the poll has looked up the missing execution before creating it.
+	lookup := cenv.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetCurrentExecution").After())
+	waitBlocked := lookup.Block()
+	emptyStore := make(chan struct{}, 1)
+	type result struct {
+		runID string
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		runID, _, err := chasm.PollComponent(ctx, ref,
+			func(store *tests.PayloadStore, ctx chasm.Context, _ chasm.NoValue) (string, bool, error) {
+				if store.State.GetTotalCount() == 0 {
+					select {
+					case emptyStore <- struct{}{}:
+					default:
+					}
+					return "", false, nil
+				}
+				return ctx.ExecutionKey().RunID, true, nil
+			}, nil, chasm.WithWaitForExecution())
+		done <- result{runID, err}
+	}()
+	s.NoError(waitBlocked(ctx))
+	lookup.Disable()
+	started, err := tests.NewPayloadStoreHandler(ctx, tests.NewPayloadStoreRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     key.BusinessID,
+	})
+	s.NoError(err)
+	select {
+	case <-emptyStore:
+	case got := <-done:
+		s.FailNow("poll returned before the first payload", "result: %+v", got)
+	case <-ctx.Done():
+		s.FailNow("poll did not observe execution creation", "error: %v", ctx.Err())
+	}
+
+	_, err = tests.AddPayloadHandler(ctx, tests.AddPayloadRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     key.BusinessID,
+		PayloadKey:  "first",
+		Payload:     payload.EncodeString("value"),
+	})
+	s.NoError(err)
+	got := s.Rcv(done)
+	s.NoError(got.err)
+	s.Equal(started.RunID, got.runID)
 }
 
 func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
