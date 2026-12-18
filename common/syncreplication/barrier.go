@@ -156,7 +156,7 @@ func WorkflowTaskBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending 
 	var out []Pending
 	for _, k := range slices.Sorted(maps.Keys(info.GetReplicationBarriers())) {
 		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) ||
-			isSignalWorkflowTaskKey(k) || strings.HasPrefix(k, prefixUpdateHold) {
+			isSignalWorkflowTaskKey(k) || strings.HasPrefix(k, prefixUpdateHold) || isSurfaceWorkflowTaskKey(k) {
 			out = append(out, Pending{Key: k, Barrier: info.GetReplicationBarriers()[k]})
 		}
 	}
@@ -268,6 +268,8 @@ func KeyKind(k string) string {
 		return "cancel-complete"
 	case IsUpdateKey(k):
 		return "update"
+	case strings.HasPrefix(k, prefixMarker):
+		return "marker"
 	default:
 		return "other"
 	}
