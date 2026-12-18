@@ -135,6 +135,10 @@ func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryW
 	return chasm.MemoryWakeupResult{}, nil
 }
 
+func (*noopChasmTree) IsSpeculativeTaskCurrent(*tasks.ChasmTask) bool {
+	return false
+}
+
 func (*noopChasmTree) ValidateSideEffectTask(
 	ctx context.Context,
 	task *tasks.ChasmTask,

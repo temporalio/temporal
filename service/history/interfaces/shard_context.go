@@ -96,7 +96,11 @@ type (
 
 		AddTasks(ctx context.Context, request *persistence.AddHistoryTasksRequest) error
 		AddSpeculativeWorkflowTaskTimeoutTask(task *tasks.WorkflowTaskTimeoutTask) error
-		AddChasmMemoryTimer(task *tasks.ChasmMemoryTimerTask) error
+		// AddChasmMemoryTask adds a CHASM memory timer to the shard's in-memory queue.
+		AddChasmMemoryTask(task tasks.Task) error
+		// AddChasmSpeculativeTask adds the side-effect task of a speculative CHASM transition to the shard's in-memory
+		// queue. It reports false when the queue refuses the task because it is full or stopped.
+		AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error)
 		GetHistoryTasks(ctx context.Context, request *persistence.GetHistoryTasksRequest) (*persistence.GetHistoryTasksResponse, error)
 		CreateWorkflowExecution(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error)
 		UpdateWorkflowExecution(ctx context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error)

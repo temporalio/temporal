@@ -527,8 +527,8 @@ func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
 	return nil
 }
 
-func (s *ContextImpl) AddChasmMemoryTimer(
-	task *tasks.ChasmMemoryTimerTask,
+func (s *ContextImpl) AddChasmMemoryTask(
+	task tasks.Task,
 ) error {
 	// Use a cancelled context to avoid blocking if engineFuture is not ready.
 	cancelledCtx, cancel := context.WithCancel(context.Background())
@@ -543,6 +543,23 @@ func (s *ContextImpl) AddChasmMemoryTimer(
 	engine.NotifyNewTasks(map[tasks.Category][]tasks.Task{task.GetCategory(): {task}})
 
 	return nil
+}
+
+// AddChasmSpeculativeTask implements historyi.ShardContext.
+func (s *ContextImpl) AddChasmSpeculativeTask(
+	task *tasks.ChasmTask,
+) (bool, error) {
+	// Use a cancelled context to avoid blocking if engineFuture is not ready.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// err should never be returned here. engineFuture must always be ready.
+	engine, err := s.engineFuture.Get(cancelledCtx)
+	if err != nil {
+		return false, err
+	}
+
+	return engine.AddChasmSpeculativeTask(task), nil
 }
 
 func (s *ContextImpl) GetHistoryTasks(

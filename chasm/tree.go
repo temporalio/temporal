@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strconv"
@@ -79,6 +80,18 @@ const (
 const (
 	physicalTaskStatusNone int32 = iota
 	physicalTaskStatusCreated
+	// physicalTaskStatusSpeculative marks a logical task added by a pending speculative transition whose
+	// physical task is in the shard's in-memory queue: a side-effect task's own task, or the memory
+	// wake-up for a pure task. It is never persisted: CloseTransaction creates the durable physical task.
+	physicalTaskStatusSpeculative
+)
+
+const (
+	// physicalTasksPersisted adds physical tasks to the mutable state, which persists them with the transaction.
+	physicalTasksPersisted physicalTaskTarget = iota
+	// physicalTasksInMemory adds physical tasks to the shard's in-memory queue, for a pending speculative
+	// transition.
+	physicalTasksInMemory
 )
 
 // autoPersistWakeupBuffer delays the auto persist wake-up past the deadline, so a busy execution's
@@ -156,6 +169,11 @@ type (
 		// persisted value. CloseTransaction then doesn't write the node, just as skipping the transaction wouldn't. It is
 		// reset whenever the value state changes, and after each transaction.
 		verifiedUnchanged bool
+
+		// speculativeCreationSeq identifies a component created by a pending speculative transition. Its
+		// InitialVersionedTransition can't: every speculative transition before the next save stamps the same
+		// one. Zero for a persisted component. Reset after each transaction, when the component is persisted.
+		speculativeCreationSeq int64
 	}
 
 	// nodeBase is a set of dependencies and states shared by all nodes in a CHASM tree.
@@ -177,6 +195,9 @@ type (
 		currentSA   map[string]VisibilityValue
 		currentMemo proto.Message
 
+		// lastSpeculativeCreationSeq numbers the components created by speculative transitions.
+		lastSpeculativeCreationSeq int64
+
 		transactionState
 	}
 
@@ -191,8 +212,21 @@ type (
 
 		newTasks           map[any][]taskWithAttributes // component value -> task & attributes
 		immediatePureTasks map[any][]taskWithAttributes // similar to newTasks, but will be executed at the end of the transaction
-		// Nodes whose logical task removals must be persisted at close.
-		speculativeTaskRemovals map[*Node]bool
+		// rootLifecycleChanged and rootClosed report the root's lifecycle changes since the last save. A speculative
+		// transition that closes the execution sets them, and the CloseTransaction that persists it reads them: by
+		// then, the execution state is already closed.
+		rootLifecycleChanged bool
+		rootClosed           bool
+		// speculativeEpoch identifies the pending speculative transitions to their in-memory tasks and refs. It is
+		// assigned on first use and reset by the save, and a reloaded tree starts without one, so tasks and refs
+		// from before a save or a reload no longer resolve: the persisted tasks run instead.
+		speculativeEpoch uint64
+		// lastTaskOffset is the last VersionedTransitionOffset given to a logical task. Speculative transitions and
+		// the CloseTransaction that persists them share one versioned transition, so offsets continue from here.
+		lastTaskOffset int64
+		// speculativeTaskRefused reports that the shard's in-memory queue refused a side-effect task of a pending
+		// speculative transition. The transition is persisted right away, and the task runs from its durable task.
+		speculativeTaskRefused bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
 		// each component's ChasmComponentAttributes during CloseTransaction so
@@ -230,7 +264,8 @@ type (
 	preparedCloseTransaction struct {
 		immutableContext Context
 		rootCreated      bool
-		rootClosed       bool
+		// taskListsChanged reports whether a logical task was added or removed.
+		taskListsChanged bool
 	}
 
 	taskWithAttributes struct {
@@ -238,10 +273,8 @@ type (
 		attributes TaskAttributes
 	}
 
-	speculativePureTask struct {
-		node *Node
-		taskWithAttributes
-	}
+	// physicalTaskTarget is where closeTransactionGeneratePhysicalTasks puts physical tasks.
+	physicalTaskTarget int
 
 	// NodesMutation is a set of mutations for all nodes rooted at a given node n,
 	// including the node n itself.
@@ -283,6 +316,10 @@ type (
 		ScheduleChasmMemoryTimer(fireTime time.Time) error
 		// CancelChasmMemoryTimers cancels every scheduled in-memory timer of the execution.
 		CancelChasmMemoryTimers()
+		// AddChasmSpeculativeTask adds the physical task of a side-effect task added by a speculative
+		// transition to the shard's in-memory queue. The task is never persisted. It reports false when the queue
+		// refuses the task because it is full or stopped.
+		AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error)
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
 		LoadHistoryEvent(ctx context.Context, token []byte) (*historypb.HistoryEvent, error)
@@ -533,6 +570,14 @@ func (n *Node) Component(
 		ref.componentInitialVT,
 		node.serializedNode.Metadata.InitialVersionedTransition,
 	) != 0 {
+		return nil, errComponentNotFound
+	}
+
+	// A ref given to a speculative task's handler resolves only until the transitions that added the task are
+	// persisted, and only to the component that they targeted. This is where speculative tasks are validated, as
+	// persisted tasks are on the active cluster.
+	if spec := ref.speculative; spec != nil &&
+		(spec.Epoch != n.speculativeEpoch || spec.ComponentCreationSeq != node.speculativeCreationSeq) {
 		return nil, errComponentNotFound
 	}
 
@@ -1961,34 +2006,49 @@ func (n *Node) PrepareCloseTransaction(ctx context.Context, isActive bool) (retE
 	if n.preparedCloseTransaction != nil {
 		return softassert.UnexpectedInternalErr(n.logger, "CHASM close transaction is already prepared", nil)
 	}
-	if err := n.executeImmediatePureTasks(); err != nil {
+	prepared, err := n.prepareTransition(false)
+	if err != nil {
 		return err
+	}
+	n.preparedCloseTransaction = prepared
+	return nil
+}
+
+// prepareTransition is the part of closing a transaction that PrepareCloseTransaction and speculative transitions
+// share. It runs immediate pure tasks, syncs the tree, applies the root's lifecycle, serializes the changed nodes and
+// updates the logical task lists, into the transaction's mutation. Physical tasks are generated afterward.
+func (n *Node) prepareTransition(speculative bool) (*preparedCloseTransaction, error) {
+	if err := n.executeImmediatePureTasks(); err != nil {
+		return nil, err
 	}
 
 	if err := n.syncSubComponents(); err != nil {
-		return err
+		return nil, err
 	}
 
+	// Resolved pointers become regular pointers, so resolving again at CloseTransaction is a no-op.
 	if n.needsPointerResolution {
 		if err := n.resolveDeferredPointers(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	nextVersionedTransition := &persistencespb.VersionedTransition{
-		NamespaceFailoverVersion: n.backend.GetCurrentVersion(),
-		TransitionCount:          n.backend.NextTransitionCount(),
-	}
+	nextVersionedTransition := n.nextVersionedTransition()
 
 	immutableContext := NewContext(context.TODO(), n)
 	rootLifecycleChanged, rootClosed, err := n.closeTransactionHandleRootLifecycleChange(immutableContext)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	// Only closing the execution changes its lifecycle, and that persists a speculative transition at once.
+	n.rootLifecycleChanged = n.rootLifecycleChanged || rootLifecycleChanged
+	n.rootClosed = n.rootClosed || rootClosed
 
-	if n.subtreeIsDirty {
-		if err := n.closeTransactionForceUpdateVisibility(immutableContext, rootLifecycleChanged); err != nil {
-			return err
+	// A speculative transition leaves the visibility update to the CloseTransaction that persists it: the visibility
+	// task can't run from memory, and must not publish state that isn't persisted. subtreeIsDirty stays set until then.
+	if n.subtreeIsDirty && !speculative {
+		if err := n.closeTransactionForceUpdateVisibility(immutableContext, n.rootLifecycleChanged); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1996,20 +2056,25 @@ func (n *Node) PrepareCloseTransaction(ctx context.Context, isActive bool) (retE
 	// must be read before serialization.
 	rootCreated := n.root().serializedNode.GetMetadata().GetLastUpdateVersionedTransition() == nil
 
+	if speculative {
+		// Number the new components before serialization gives them a LastUpdateVersionedTransition.
+		n.stampSpeculativeCreations()
+	}
+
 	if err := n.closeTransactionSerializeNodes(); err != nil {
-		return err
+		return nil, err
 	}
 
-	if err := n.closeTransactionUpdateComponentTasks(nextVersionedTransition); err != nil {
-		return err
+	taskListsChanged, err := n.closeTransactionUpdateComponentTasks(nextVersionedTransition)
+	if err != nil {
+		return nil, err
 	}
 
-	n.preparedCloseTransaction = &preparedCloseTransaction{
+	return &preparedCloseTransaction{
 		immutableContext: immutableContext,
 		rootCreated:      rootCreated,
-		rootClosed:       rootClosed,
-	}
-	return nil
+		taskListsChanged: taskListsChanged,
+	}, nil
 }
 
 // FinishCloseTransaction serializes event-ID bookkeeping, applies pending metadata, and
@@ -2037,11 +2102,11 @@ func (n *Node) FinishCloseTransaction(ctx context.Context, isActive bool) (Nodes
 		return NodesMutation{}, err
 	}
 
-	if err := n.closeTransactionRecordPrincipals(ctx, isActive, prepared.rootCreated, prepared.rootClosed); err != nil {
+	if err := n.closeTransactionRecordPrincipals(ctx, isActive, prepared.rootCreated, n.rootClosed); err != nil {
 		return NodesMutation{}, err
 	}
 
-	if err := n.closeTransactionGeneratePhysicalTasks(); err != nil {
+	if err := n.closeTransactionGeneratePhysicalTasks(physicalTasksPersisted); err != nil {
 		return NodesMutation{}, err
 	}
 	// Physical task generation scans backward and stops at the first created task, assuming all earlier tasks are created.
@@ -2068,31 +2133,24 @@ func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
 	return n.ScheduleMemoryWakeup()
 }
 
+// applySpeculativeTransition does what PrepareCloseTransaction does for a transition, and leaves the changes in the
+// transaction's mutation. When the archetype enables speculative tasks, their physical tasks go to the shard's
+// in-memory queue. The next active CloseTransaction persists all of it under one versioned transition.
 func (n *Node) applySpeculativeTransition() error {
-	if err := n.executeImmediatePureTasks(); err != nil {
+	prepared, err := n.prepareTransition(true)
+	if err != nil {
 		return err
 	}
 
-	if err := n.syncSubComponents(); err != nil {
-		return err
-	}
-
-	// Resolved pointers become regular pointers, so resolving again at CloseTransaction is a no-op.
-	if n.needsPointerResolution {
-		if err := n.resolveDeferredPointers(); err != nil {
-			return err
-		}
-	}
-
-	if len(n.newTasks) != 0 && n.speculativePureTasksEnabled() {
-		if err := n.pruneSpeculativePureTasks(); err != nil {
-			return err
-		}
-	}
-
+	// The deadline is set before the in-memory tasks, which skip side-effect tasks scheduled after it.
 	if !n.speculativeTransitionPending {
 		if autoPersist, ok := n.autoPersistOptions(); ok {
 			n.autoPersistDeadline = n.backend.Now().Add(autoPersist.MaxUnpersistedDuration)
+		}
+	}
+	if prepared.taskListsChanged && n.speculativeTasksEnabled() {
+		if err := n.closeTransactionGeneratePhysicalTasks(physicalTasksInMemory); err != nil {
+			return err
 		}
 	}
 	n.speculativeTransitionPending = true
@@ -2100,117 +2158,34 @@ func (n *Node) applySpeculativeTransition() error {
 	return nil
 }
 
-// pruneSpeculativePureTasks drops invalid or superseded scheduled pure tasks.
-func (n *Node) pruneSpeculativePureTasks() error {
-	validateContext := NewContext(NewContextWithOperationIntent(context.Background(), OperationIntentProgress), n)
-	for component, componentTasks := range n.newTasks {
-		node, ok := n.findAttachedNode(component)
-		if !ok {
-			delete(n.newTasks, component)
+// stampSpeculativeCreations numbers the components created since the last save, so that in-memory tasks and refs
+// can tell them apart from components created earlier or later at the same path.
+func (n *Node) stampSpeculativeCreations() {
+	for _, node := range n.andAllChildren() {
+		if node.parent == nil || !node.isComponent() || node.speculativeCreationSeq != 0 ||
+			node.serializedNode.GetMetadata().GetLastUpdateVersionedTransition() != nil {
 			continue
 		}
-
-		validTasks, err := node.validateSpeculativePureTasks(validateContext, componentTasks)
-		if err != nil {
-			return err
-		}
-		kept, err := node.filterSpeculativePureTasks(validateContext, validTasks)
-		if err != nil {
-			return err
-		}
-		if len(kept) == 0 {
-			delete(n.newTasks, component)
-		} else {
-			n.newTasks[component] = kept
-		}
+		n.lastSpeculativeCreationSeq++
+		node.speculativeCreationSeq = n.lastSpeculativeCreationSeq
 	}
-	return nil
 }
 
-func (n *Node) validateSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
-	validTasks := componentTasks[:0]
-	for _, task := range componentTasks {
-		registeredTask, ok := n.registry.taskFor(task.task)
-		if ok && !registeredTask.isPureTask {
-			validTasks = append(validTasks, task)
-			continue
-		}
-		valid, err := n.validateNewTask(ctx, task)
-		if err != nil {
-			return nil, err
-		}
-		if valid {
-			validTasks = append(validTasks, task)
-		}
+// speculativeTaskEpoch returns the epoch of the pending speculative transitions, assigning one on first use.
+func (n *Node) speculativeTaskEpoch() uint64 {
+	for n.speculativeEpoch == 0 {
+		n.speculativeEpoch = rand.Uint64()
 	}
-	clear(componentTasks[len(validTasks):])
-	return validTasks, nil
+	return n.speculativeEpoch
 }
 
-func (n *Node) filterSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
-	kept := componentTasks[:0]
-	singletons := make(map[uint32]int)
-	for _, task := range componentTasks {
-		rt, ok := n.registry.taskFor(task.task)
-		if !ok || !rt.isPureTask || rt.singletonMode == 0 {
-			kept = append(kept, task)
-			continue
-		}
-		index, exists := singletons[rt.taskTypeID]
-		if !exists {
-			skip, err := n.resolveSpeculativePureSingleton(ctx, rt)
-			if err != nil {
-				return nil, err
-			}
-			if skip {
-				continue
-			}
-			singletons[rt.taskTypeID] = len(kept)
-			kept = append(kept, task)
-		} else if rt.singletonMode == SingletonTaskModeReplace {
-			kept[index] = task
-		}
+// nextVersionedTransition returns the versioned transition that the next CloseTransaction persists the tree with.
+// Pending speculative transitions use it too.
+func (n *Node) nextVersionedTransition() *persistencespb.VersionedTransition {
+	return &persistencespb.VersionedTransition{
+		NamespaceFailoverVersion: n.backend.GetCurrentVersion(),
+		TransitionCount:          n.backend.NextTransitionCount(),
 	}
-	clear(componentTasks[len(kept):])
-	return kept, nil
-}
-
-// resolveSpeculativePureSingleton applies a valid scheduled singleton to the cached pure task list.
-func (n *Node) resolveSpeculativePureSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
-	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
-	taskList := &componentAttr.PureTasks
-	index := singletonTaskIndex(*taskList, rt)
-	if index < 0 {
-		return false, nil
-	}
-
-	existingTask := (*taskList)[index]
-	if rt.singletonMode == SingletonTaskModeIgnore {
-		valid, err := n.validatePersistedTask(ctx, existingTask)
-		if err != nil || valid {
-			return valid, err
-		}
-	}
-
-	n.removeLogicalTask(taskList, index)
-	if n.speculativeTaskRemovals == nil {
-		n.speculativeTaskRemovals = make(map[*Node]bool)
-	}
-	n.speculativeTaskRemovals[n] = true
-	n.markSubtreeDirty()
-	return false, nil
-}
-
-// findAttachedNode returns the component's indexed node if it still occupies its tree path.
-func (n *Node) findAttachedNode(component any) (*Node, bool) {
-	node, ok := n.valueToNode[component]
-	if !ok {
-		return nil, false
-	}
-	if found, ok := n.findNode(node.path()); !ok || found != node {
-		return nil, false
-	}
-	return node, true
 }
 
 // autoPersistOptions returns the [SpeculativeOptions.AutoPersist] of the execution's archetype for its
@@ -2241,59 +2216,28 @@ func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
 }
 
-// takeDueSpeculativePureTasks removes scheduled pure tasks that are ready to run.
-func (n *Node) takeDueSpeculativePureTasks(now time.Time) ([]speculativePureTask, error) {
-	if len(n.newTasks) == 0 || !n.speculativePureTasksEnabled() {
-		return nil, nil
-	}
-	if err := n.syncSubComponents(); err != nil {
-		return nil, err
-	}
-	var due []speculativePureTask
-	for component, componentTasks := range n.newTasks {
-		node, ok := n.findAttachedNode(component)
-		if !ok {
-			delete(n.newTasks, component)
-			continue
-		}
-		remaining := slices.DeleteFunc(componentTasks, func(task taskWithAttributes) bool {
-			if task.attributes.ScheduledTime.After(now) || !n.isPureTask(task) {
-				return false
-			}
-			due = append(due, speculativePureTask{node: node, taskWithAttributes: task})
-			return true
-		})
-		if len(remaining) == 0 {
-			delete(n.newTasks, component)
-		} else {
-			n.newTasks[component] = remaining
-		}
-	}
-	slices.SortStableFunc(due, func(a, b speculativePureTask) int {
-		return a.attributes.ScheduledTime.Compare(b.attributes.ScheduledTime)
-	})
-	return due, nil
-}
-
-// nextSpeculativePureTaskTime returns the earliest time a scheduled pure task is due.
+// nextSpeculativePureTaskTime returns the earliest scheduled time of a pure task that only the memory wake-up
+// covers.
 func (n *Node) nextSpeculativePureTaskTime() (time.Time, bool) {
 	var next time.Time
-	if len(n.newTasks) == 0 || !n.speculativePureTasksEnabled() {
-		return next, false
+	found := false
+	if !n.speculativeTransitionPending {
+		return next, found
 	}
-	for _, componentTasks := range n.newTasks {
-		for _, task := range componentTasks {
-			if n.isPureTask(task) && (next.IsZero() || task.attributes.ScheduledTime.Before(next)) {
-				next = task.attributes.ScheduledTime
+	for _, node := range n.andAllChildren() {
+		for _, pureTask := range node.serializedNode.Metadata.GetComponentAttributes().GetPureTasks() {
+			if pureTask.PhysicalTaskStatus != physicalTaskStatusSpeculative {
+				continue
 			}
+			if scheduledTime := pureTask.ScheduledTime.AsTime(); !found || scheduledTime.Before(next) {
+				next = scheduledTime
+				found = true
+			}
+			// Pure tasks are sorted by scheduled time.
+			break
 		}
 	}
-	return next, !next.IsZero()
-}
-
-func (n *Node) isPureTask(task taskWithAttributes) bool {
-	registeredTask, ok := n.registry.taskFor(task.task)
-	return ok && registeredTask.isPureTask
+	return next, found
 }
 
 // ScheduleMemoryWakeup asks the backend for an in-memory timer at the execution's next in-memory work.
@@ -2305,52 +2249,43 @@ func (n *Node) ScheduleMemoryWakeup() error {
 	return n.backend.ScheduleChasmMemoryTimer(fireTime)
 }
 
-// RunMemoryWakeup runs due scheduled pure tasks and returns the persistence decision.
+// RunMemoryWakeup runs the due pure tasks of a pending speculative transition and returns the persistence decision.
+// It runs them as the durable pure task timer does, from the components' logical task lists.
 func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time) (MemoryWakeupResult, error) {
 	if n.autoPersistDue(now) {
 		return MemoryWakeupResult{PersistNow: true}, nil
 	}
+	if !n.speculativeTransitionPending {
+		return MemoryWakeupResult{}, nil
+	}
 
-	due, err := n.takeDueSpeculativePureTasks(now)
+	pureTasksFound := false
+	pureTasksRan := false
+	runPureTask := func(executor NodePureTask, taskAttributes TaskAttributes, taskInstance any) (bool, error) {
+		pureTasksFound = true
+		executed, err := executor.ExecutePureTask(ctx, taskAttributes, taskInstance)
+		pureTasksRan = pureTasksRan || executed
+		return executed, err
+	}
+	if err := n.EachPureTask(now, runPureTask); err != nil {
+		return MemoryWakeupResult{}, err
+	}
+	if !pureTasksFound {
+		return MemoryWakeupResult{}, nil
+	}
+
+	// Apply even when no task ran, so the invalid ones leave the task lists and don't wake the execution again.
+	if err := n.applySpeculativeTransition(); err != nil {
+		return MemoryWakeupResult{}, err
+	}
+	if !pureTasksRan {
+		return MemoryWakeupResult{}, nil
+	}
+	decision, err := n.SpeculativeTransitionDecision(ctx)
 	if err != nil {
 		return MemoryWakeupResult{}, err
 	}
-
-	var result MemoryWakeupResult
-	pureTasksRan := false
-	// Sync the tree again after a task changes it.
-	needsSync := false
-	for _, task := range due {
-		// An earlier pure task may have removed this task's component.
-		if needsSync {
-			if err := n.syncSubComponents(); err != nil {
-				return MemoryWakeupResult{}, err
-			}
-		}
-		// Skip tasks whose component was removed or replaced.
-		if node, ok := n.findAttachedNode(task.node.value); !ok || node != task.node {
-			continue
-		}
-		executed, err := task.node.ExecutePureTask(ctx, task.attributes, task.task)
-		if err != nil {
-			return MemoryWakeupResult{}, err
-		}
-		needsSync = executed
-		pureTasksRan = pureTasksRan || executed
-	}
-
-	if pureTasksRan {
-		if err := n.applySpeculativeTransition(); err != nil {
-			return MemoryWakeupResult{}, err
-		}
-		decision, err := n.SpeculativeTransitionDecision(ctx)
-		if err != nil {
-			return MemoryWakeupResult{}, err
-		}
-		result.PersistNow = decision.PersistNow
-		result.NotifyPollers = decision.NotifyPollers
-	}
-	return result, nil
+	return MemoryWakeupResult(decision), nil
 }
 
 // nextMemoryWakeupTime returns the earliest time of pending in-memory work.
@@ -2365,7 +2300,7 @@ func (n *Node) nextMemoryWakeupTime() (time.Time, bool) {
 	return next, hasTask
 }
 
-func (n *Node) speculativePureTasksEnabled() bool {
+func (n *Node) speculativeTasksEnabled() bool {
 	rc, ok := n.registry.ComponentByID(n.ArchetypeID())
 	return ok && rc.speculativeOptions != nil && rc.SpeculativeOptions(n.backend.GetNamespaceEntry()).EnableTasks
 }
@@ -2380,33 +2315,13 @@ type TransitionDecision struct {
 
 // SpeculativeTransitionDecision returns how the engine handles the current speculative transition.
 // Call it after ApplySpeculativeTransition.
-func (n *Node) SpeculativeTransitionDecision(ctx context.Context) (TransitionDecision, error) {
-	closes, err := n.speculativeTransitionClosesExecution(ctx)
-	if err != nil {
-		return TransitionDecision{}, err
-	}
+func (n *Node) SpeculativeTransitionDecision(_ context.Context) (TransitionDecision, error) {
 	return TransitionDecision{
-		PersistNow:    closes || n.autoPersistDue(n.backend.Now()),
+		// The execution's state is closed in memory now, which only a persisted transition may do.
+		// A side-effect task that the in-memory queue refused runs once its durable task exists.
+		PersistNow:    n.rootClosed || n.speculativeTaskRefused || n.autoPersistDue(n.backend.Now()),
 		NotifyPollers: true,
 	}, nil
-}
-
-// speculativeTransitionClosesExecution reports whether the root is closed in memory while the
-// persisted execution is still open.
-func (n *Node) speculativeTransitionClosesExecution(ctx context.Context) (bool, error) {
-	if n.backend.IsWorkflow() ||
-		n.backend.GetExecutionState().State == enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
-		return false, nil
-	}
-	if n.terminated {
-		return true, nil
-	}
-	immutableContext := NewContext(ctx, n)
-	rootComponent, err := n.Component(immutableContext, ComponentRef{})
-	if err != nil {
-		return false, err
-	}
-	return rootComponent.LifecycleState(immutableContext).IsClosed(), nil
 }
 
 // CloseTransactionIfClean closes the transaction without a mutation if it has nothing to persist, e.g. because it only
@@ -2802,12 +2717,16 @@ func (n *Node) closeTransactionSerializeNodes() error {
 	return nil
 }
 
-// closeTransactionUpdateComponentTasks removes invalid logical tasks and adds pending logical tasks.
-// It does not generate physical tasks; FinishCloseTransaction calls closeTransactionGeneratePhysicalTasks.
+// closeTransactionUpdateComponentTasks removes invalid logical tasks and adds pending logical tasks, for
+// CloseTransaction and for speculative transitions. It reports whether any task list changed. It does not generate
+// physical tasks; see closeTransactionGeneratePhysicalTasks. The nodes must be serialized first.
 func (n *Node) closeTransactionUpdateComponentTasks(
 	nextVersionedTransition *persistencespb.VersionedTransition,
-) error {
-	taskOffset := int64(1)
+) (bool, error) {
+	// Speculative transitions gave their tasks the same versioned transition, so offsets continue after theirs.
+	taskOffset := n.lastTaskOffset + 1
+	defer func() { n.lastTaskOffset = taskOffset - 1 }()
+	anyTaskListChanged := false
 	taskValidationContext := NewContext(NewContextWithOperationIntent(context.Background(), OperationIntentProgress), n)
 
 	for _, node := range n.andAllChildren() {
@@ -2819,7 +2738,7 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 
 		if node.ephemeral {
 			if len(n.newTasks[node.value]) > 0 {
-				return softassert.UnexpectedInternalErr(
+				return false, softassert.UnexpectedInternalErr(
 					n.logger,
 					"tasks can't be added to ephemeral components",
 					fmt.Errorf("node %s", node.nodeName))
@@ -2827,31 +2746,11 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 			continue
 		}
 
-		// First update component logical tasks.
-
-		// Even if a node is not touched in this transaction, its task can still become invalid due to, e.g.
-		// - child component state update
-		// - parent component closing (access rule)
-		// - a pointer field pointing to an updated component (pointers are ancestors-only)
-		// markSubtreeDirty propagates to both ancestors and descendants at mutation time,
-		// so we skip validation only for nodes with no dirty node anywhere in their lineage.
-		if node.subtreeIsDirty {
-			// Ensure this node's component value is hydrated before cleaning up tasks.
-			if err := node.prepareComponentValue(taskValidationContext); err != nil {
-				return err
-			}
-
-			cleanedUp, err := node.closeTransactionCleanupInvalidTasks(taskValidationContext)
-			if err != nil {
-				return err
-			}
-
-			if cleanedUp || n.speculativeTaskRemovals[node] {
-				if err := n.markMetadataUpdated(node); err != nil {
-					return err
-				}
-			}
+		cleanedUp, err := n.cleanupDirtyNodeTasks(node, taskValidationContext)
+		if err != nil {
+			return false, err
 		}
+		anyTaskListChanged = anyTaskListChanged || cleanedUp
 
 		// The conditions excludes replication logic (applyMutation/Snapshot) which sets
 		// valueState to valueStateNeedDeserialize.
@@ -2862,23 +2761,51 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 		if transitionhistory.Compare(
 			node.serializedNode.GetMetadata().LastUpdateVersionedTransition,
 			nextVersionedTransition,
-		) == 0 && node.valueState != valueStateNeedDeserialize {
+		) == 0 && node.valueState != valueStateNeedDeserialize && len(n.newTasks[node.value]) > 0 {
+			anyTaskListChanged = true
 			if err := node.closeTransactionHandleNewTasks(
 				nextVersionedTransition,
 				taskValidationContext,
 				&taskOffset,
 			); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return nil
+	// The new tasks are in the logical task lists now. Tasks of components that aren't in the tree any more are
+	// dropped, and a later transition in the same transaction must not add any of them again.
+	n.newTasks = make(map[any][]taskWithAttributes)
+	return anyTaskListChanged, nil
 }
 
-// closeTransactionGeneratePhysicalTasks generates physical tasks for pending logical tasks.
-// The reverse scan of side-effect tasks assumes that all tasks preceding the first created task
-// are also created.
-func (n *Node) closeTransactionGeneratePhysicalTasks() error {
+// cleanupDirtyNodeTasks removes the node's invalid logical tasks, and records the change in the mutation. It reports
+// whether a task was removed.
+func (n *Node) cleanupDirtyNodeTasks(node *Node, taskValidationContext Context) (bool, error) {
+	// Even if a node is not touched in this transaction, its task can still become invalid due to, e.g.
+	// - child component state update
+	// - parent component closing (access rule)
+	// - a pointer field pointing to an updated component (pointers are ancestors-only)
+	// markSubtreeDirty propagates to both ancestors and descendants at mutation time,
+	// so we skip validation only for nodes with no dirty node anywhere in their lineage.
+	if !node.subtreeIsDirty {
+		return false, nil
+	}
+	// Ensure this node's component value is hydrated before cleaning up tasks.
+	if err := node.prepareComponentValue(taskValidationContext); err != nil {
+		return false, err
+	}
+	cleanedUp, err := node.closeTransactionCleanupInvalidTasks(taskValidationContext)
+	if err != nil || !cleanedUp {
+		return false, err
+	}
+	return true, n.markMetadataUpdated(node)
+}
+
+// closeTransactionGeneratePhysicalTasks generates physical tasks for pending logical tasks: persisted ones for
+// CloseTransaction, in-memory ones for a pending speculative transition.
+// The reverse scan of side-effect tasks assumes that all tasks preceding the first task with a physical task
+// also have one.
+func (n *Node) closeTransactionGeneratePhysicalTasks(target physicalTaskTarget) error {
 	archetypeID := n.ArchetypeID()
 
 	var firstPureTask *persistencespb.ChasmComponentAttributes_Task
@@ -2895,20 +2822,13 @@ func (n *Node) closeTransactionGeneratePhysicalTasks() error {
 			continue
 		}
 
-		// Invalid tasks are removed and new tasks added by this point, so counts are final.
-		taskCounts = n.countLogicalTasks(componentAttr, taskCounts)
+		if target == physicalTasksPersisted {
+			// Invalid tasks are removed and new tasks added by this point, so counts are final.
+			taskCounts = n.countLogicalTasks(componentAttr, taskCounts)
+		}
 
-		sideEffectTasks := componentAttr.GetSideEffectTasks()
-		for _, sideEffectTask := range slices.Backward(sideEffectTasks) {
-			if sideEffectTask.PhysicalTaskStatus == physicalTaskStatusCreated {
-				break
-			}
-
-			node.closeTransactionGeneratePhysicalSideEffectTask(
-				sideEffectTask,
-				nodePath,
-				archetypeID,
-			)
+		if err := node.generatePhysicalSideEffectTasks(componentAttr, nodePath, archetypeID, target); err != nil {
+			return err
 		}
 
 		// Find the first pure task in the entire tree,
@@ -2917,12 +2837,24 @@ func (n *Node) closeTransactionGeneratePhysicalTasks() error {
 		if len(pureTasks) == 0 {
 			continue
 		}
+		if target == physicalTasksPersisted {
+			// The persisted pure task timer covers pure tasks added by speculative transitions from now on.
+			resetSpeculativePureTasks(pureTasks)
+		}
 
 		if firstPureTask == nil ||
 			comparePureTasks(pureTasks[0], firstPureTask) < 0 {
 			firstPureTask = pureTasks[0]
 			firstPureTaskNode = node
 		}
+	}
+
+	if target == physicalTasksInMemory {
+		// The memory wake-up covers the first pure task, unless the persisted pure task timer already does.
+		if firstPureTask != nil && firstPureTask.PhysicalTaskStatus == physicalTaskStatusNone {
+			firstPureTask.PhysicalTaskStatus = physicalTaskStatusSpeculative
+		}
+		return nil
 	}
 
 	n.emitLogicalTaskCountMetrics(taskCounts, archetypeID)
@@ -3219,12 +3151,97 @@ func (n *Node) closeTransactionHandleNewTasks(
 	return nil
 }
 
+// generatePhysicalSideEffectTasks generates the physical tasks of this node's logical side-effect tasks that don't
+// have one for the target yet.
+func (n *Node) generatePhysicalSideEffectTasks(
+	componentAttr *persistencespb.ChasmComponentAttributes,
+	nodePath []string,
+	archetypeID ArchetypeID,
+	target physicalTaskTarget,
+) error {
+	for _, sideEffectTask := range slices.Backward(componentAttr.GetSideEffectTasks()) {
+		if hasPhysicalTask(sideEffectTask, target) {
+			break
+		}
+		err := n.closeTransactionGeneratePhysicalSideEffectTask(sideEffectTask, nodePath, archetypeID, target)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resetSpeculativePureTasks marks pure tasks covered by the memory wake-up as having no physical task.
+func resetSpeculativePureTasks(pureTasks []*persistencespb.ChasmComponentAttributes_Task) {
+	for _, pureTask := range pureTasks {
+		if pureTask.PhysicalTaskStatus == physicalTaskStatusSpeculative {
+			pureTask.PhysicalTaskStatus = physicalTaskStatusNone
+		}
+	}
+}
+
+// hasPhysicalTask reports whether the logical task already has a physical task for the target. A task with an
+// in-memory physical task still needs a persisted one.
+func hasPhysicalTask(task *persistencespb.ChasmComponentAttributes_Task, target physicalTaskTarget) bool {
+	switch task.PhysicalTaskStatus {
+	case physicalTaskStatusCreated:
+		return true
+	case physicalTaskStatusSpeculative:
+		return target == physicalTasksInMemory
+	default:
+		return false
+	}
+}
+
+// closeTransactionGeneratePhysicalSideEffectTask generates the physical task of a logical side-effect task of this
+// node.
 func (n *Node) closeTransactionGeneratePhysicalSideEffectTask(
 	sideEffectTask *persistencespb.ChasmComponentAttributes_Task,
 	nodePath []string,
 	archetypeID ArchetypeID,
-) {
-	n.backend.AddTasks(&tasks.ChasmTask{
+	target physicalTaskTarget,
+) error {
+	task := n.newPhysicalSideEffectTask(sideEffectTask, nodePath, archetypeID)
+	if target == physicalTasksPersisted {
+		n.backend.AddTasks(task)
+		sideEffectTask.PhysicalTaskStatus = physicalTaskStatusCreated
+		return nil
+	}
+	// The transition is persisted by the deadline, so an in-memory task scheduled after it could only run stale.
+	// The task keeps no physical task, and the save creates its durable one.
+	if !n.autoPersistDeadline.IsZero() && sideEffectTask.ScheduledTime.AsTime().After(n.autoPersistDeadline) {
+		return nil
+	}
+
+	// The component's LastUpdateVersionedTransition isn't persisted yet, so the task's handler checks staleness
+	// against the execution's saved transition instead. The epoch and creation sequence identify the transitions and
+	// the component.
+	task.Info.ComponentLastUpdateVersionedTransition = transitionhistory.CopyVersionedTransition(
+		n.backend.CurrentVersionedTransition(),
+	)
+	task.Speculative = &tasks.SpeculativeChasmTask{
+		Epoch:                n.speculativeTaskEpoch(),
+		ComponentCreationSeq: n.speculativeCreationSeq,
+	}
+	added, err := n.backend.AddChasmSpeculativeTask(task)
+	if err != nil {
+		return err
+	}
+	if !added {
+		n.speculativeTaskRefused = true
+		return nil
+	}
+	sideEffectTask.PhysicalTaskStatus = physicalTaskStatusSpeculative
+	return nil
+}
+
+// newPhysicalSideEffectTask returns the physical task of a logical side-effect task of this node.
+func (n *Node) newPhysicalSideEffectTask(
+	sideEffectTask *persistencespb.ChasmComponentAttributes_Task,
+	nodePath []string,
+	archetypeID ArchetypeID,
+) *tasks.ChasmTask {
+	return &tasks.ChasmTask{
 		WorkflowKey:         n.backend.GetWorkflowKey(),
 		VisibilityTimestamp: sideEffectTask.ScheduledTime.AsTime(),
 		Destination:         sideEffectTask.Destination,
@@ -3239,8 +3256,7 @@ func (n *Node) closeTransactionGeneratePhysicalSideEffectTask(
 			TaskVersionedTransition:                sideEffectTask.VersionedTransition,
 			TaskVersionedTransitionOffset:          sideEffectTask.VersionedTransitionOffset,
 		},
-	})
-	sideEffectTask.PhysicalTaskStatus = physicalTaskStatusCreated
+	}
 }
 
 func (n *Node) closeTransactionGeneratePhysicalPureTask(
@@ -3389,6 +3405,8 @@ func (n *Node) cleanupTransaction() {
 		node.subtreeIsDirty = false
 		node.encodedNodeValue = nil
 		node.verifiedUnchanged = false
+		// The component is persisted now, or the tree is discarded.
+		node.speculativeCreationSeq = 0
 	}
 }
 
@@ -3423,7 +3441,11 @@ func (s *transactionState) clearTransactionState() {
 	}
 
 	s.newTasks = make(map[any][]taskWithAttributes)
-	s.speculativeTaskRemovals = nil
+	s.lastTaskOffset = 0
+	s.speculativeEpoch = 0
+	s.rootLifecycleChanged = false
+	s.rootClosed = false
+	s.speculativeTaskRefused = false
 	if len(s.immediatePureTasks) != 0 {
 		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
 		s.immediatePureTasks = make(map[any][]taskWithAttributes)
@@ -3451,7 +3473,6 @@ func (s *transactionState) hasPendingWrites() bool {
 		len(s.systemMutation.UpdatedNodes) != 0 ||
 		len(s.systemMutation.DeletedNodes) != 0 ||
 		len(s.newTasks) != 0 ||
-		len(s.speculativeTaskRemovals) != 0 ||
 		len(s.immediatePureTasks) != 0 ||
 		len(s.pendingRequestLinks) != 0 ||
 		len(s.pendingUserMetadata) != 0 ||
@@ -4003,18 +4024,14 @@ func (n *Node) delete(isSystemDelete bool) error {
 		return err
 	}
 
-	// Only record the deletion if the node was previously persisted.
-	//
-	// TODO: consider remove entries from UpdatedNodes map as well
-	// if the same node is updated and then deleted in the same transaction.
-	//
-	// That's not a problem today though and DeletedNodes entries are always added
-	// before UpdatedNodes entires.
-	// - For active logic, DeletedNodes are added upon syncSubComponents(),
-	//   and UpdatedNodes are added when closing transaction and serializing nodes.
-	// - For standby replication logic, mutable state calls ApplyMutation() twice,
-	//   first with a deletion only mutation for tombstone nodes, and then an
-	//   update only mutation.
+	// A pending speculative transition may have serialized the node into UpdatedNodes. Writing it would recreate the
+	// node.
+	delete(n.mutation.UpdatedNodes, encodedPath)
+	delete(n.systemMutation.UpdatedNodes, encodedPath)
+
+	// Only record the deletion if the node was persisted, or serialized by a pending speculative transition. That
+	// serialization may have replaced a persisted node at the same path, and removed its deletion. Deleting a path that
+	// was never persisted only adds a tombstone, which standby clusters skip.
 	if n.serializedNode.GetMetadata().GetLastUpdateVersionedTransition() != nil {
 		if isSystemDelete {
 			n.systemMutation.DeletedNodes[encodedPath] = struct{}{}
@@ -4644,6 +4661,27 @@ func (n *Node) ExecutePureTask(
 	return true, nil
 }
 
+// IsSpeculativeTaskCurrent reports whether the speculative transitions that added an in-memory side-effect task are
+// still pending, and the task's component is still the one they targeted. The executor checks it under the execution
+// lock before the handler runs, since a handler that doesn't access its component never resolves its ref. A task
+// that isn't current runs from its durable task once the transitions are persisted, or not at all if they are lost.
+func (n *Node) IsSpeculativeTaskCurrent(task *tasks.ChasmTask) bool {
+	spec := task.Speculative
+	if spec == nil || spec.Epoch != n.speculativeEpoch {
+		return false
+	}
+	path := task.Info.GetPath()
+	node, ok := n.findNode(path)
+	if !ok || node.speculativeCreationSeq != spec.ComponentCreationSeq {
+		return false
+	}
+	// The root is identified by the execution key and archetype alone; see refComponentInitialVT.
+	return isRootPath(path) || transitionhistory.Compare(
+		task.Info.GetComponentInitialVersionedTransition(),
+		node.serializedNode.Metadata.InitialVersionedTransition,
+	) == 0
+}
+
 // ValidateSideEffectTask checks whether a side effect task should still be
 // executed. Intended for use by standby handlers.
 //
@@ -4872,6 +4910,8 @@ func (n *Node) invokeSideEffectTaskFn(
 		componentPath:         taskInfo.Path,
 		componentInitialVT:    refComponentInitialVT(taskInfo.Path, taskInfo.ComponentInitialVersionedTransition),
 
+		speculative: chasmTask.Speculative,
+
 		// Validate the Ref only once it is accessed by the task's handler.
 		validationFn: makeValidationFn(registrableTask, validate, chasmTask.Attempt, taskAttributes, taskValue),
 	}
@@ -5065,7 +5105,15 @@ func (n *Node) regenerateTimerTasksForTimeSkipping() error {
 				continue
 			}
 			sideEffectTask.PhysicalTaskStatus = physicalTaskStatusNone
-			node.closeTransactionGeneratePhysicalSideEffectTask(sideEffectTask, nodePath, archetypeID)
+			err := node.closeTransactionGeneratePhysicalSideEffectTask(
+				sideEffectTask,
+				nodePath,
+				archetypeID,
+				physicalTasksPersisted,
+			)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Find the earliest pure task in the entire tree. Pure tasks are sorted

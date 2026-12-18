@@ -5,6 +5,7 @@ import (
 
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/service/history/tasks"
 )
 
 // ErrMalformedComponentRef is returned when component ref bytes cannot be deserialized.
@@ -53,6 +54,9 @@ type ComponentRef struct {
 	// componentPath and componentInitialVT are used to identify a component.
 	componentPath      []string
 	componentInitialVT *persistencespb.VersionedTransition
+	// speculative is set on the ref given to the handler of a speculative side-effect task. The ref then resolves
+	// only in the cached tree that ran the transition, and only to the component the task was added for.
+	speculative *tasks.SpeculativeChasmTask
 
 	validationFn func(NodeBackend, Context, Component, *Registry) error
 }
@@ -140,6 +144,12 @@ func (r *ComponentRef) Serialize(
 ) ([]byte, error) {
 	if r == nil {
 		return nil, nil
+	}
+
+	// A persisted component's ref can drop the speculative identity and resolve as any other ref. A component
+	// created by a speculative transition has no identity that survives a reload until it is persisted.
+	if r.speculative != nil && r.speculative.ComponentCreationSeq != 0 {
+		return nil, ErrSpeculativeComponentRef
 	}
 
 	archetypeID, err := r.ArchetypeID(registry)

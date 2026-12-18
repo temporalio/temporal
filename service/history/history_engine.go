@@ -1015,6 +1015,14 @@ func (e *historyEngineImpl) NotifyNewTasks(
 	}
 }
 
+// AddChasmSpeculativeTask implements historyi.Engine.
+func (e *historyEngineImpl) AddChasmSpeculativeTask(task *tasks.ChasmTask) bool {
+	queue, ok := e.queueProcessors[tasks.CategoryMemoryTimer].(interface {
+		TryAddChasmSpeculativeTask(*tasks.ChasmTask) bool
+	})
+	return ok && queue.TryAddChasmSpeculativeTask(task)
+}
+
 func (e *historyEngineImpl) GetReplicationMessages(
 	ctx context.Context,
 	pollingCluster string,
