@@ -1226,6 +1226,7 @@ func TestScheduleActivityHandoffReplicationRequirements(t *testing.T) {
 			ms.EXPECT().GetExecutionInfo().Return(info).AnyTimes()
 			ms.EXPECT().GetExecutionState().Return(state).AnyTimes()
 			ms.EXPECT().GetAssignedBuildId().Return("").AnyTimes()
+			ms.EXPECT().HasExclusiveBinding().Return(false)
 			ms.EXPECT().GetPendingActivityInfos().Return(nil).AnyTimes()
 			ms.EXPECT().GetWorkflowKey().Return(tests.WorkflowKey).AnyTimes()
 			ms.EXPECT().GetNamespaceEntry().Return(tc.namespace).AnyTimes()
