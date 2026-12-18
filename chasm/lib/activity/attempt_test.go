@@ -12,10 +12,12 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -824,6 +826,219 @@ func TestCalculateHandoffDeadlines(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, testCase.expected, actual)
+		})
+	}
+}
+
+func TestWorkflowActivityDispatch(t *testing.T) {
+	t.Run("RescheduleOnWorkflowReset", testRescheduleOnWorkflowResetReissuesScheduledTasks)
+	t.Run("ParentPause", testParentPauseDispatchPreservesRetryAndActiveAttempts)
+	t.Run("ResumePreservesResetDispatchTime", testWorkflowResumePreservesActivityResetDispatchTime)
+	t.Run("ResumeScheduleToStartTimer", testWorkflowResumeDoesNotDuplicateScheduleToStartTimer)
+}
+
+func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
+	t.Parallel()
+	resetTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return resetTime }}}
+	attempt := &activitypb.ActivityAttemptState{Count: 1, Stamp: 7, DispatchTime: timestamppb.New(resetTime.Add(-time.Hour))}
+	a := &Activity{
+		ActivityState: &activitypb.ActivityState{
+			Status: activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, ScheduleTime: timestamppb.New(resetTime.Add(-time.Hour)),
+			ScheduleToStartTimeout: durationpb.New(time.Minute), ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
+			ScheduleToCloseStamp: 4,
+		},
+		LastAttempt: chasm.NewDataField(ctx, attempt),
+	}
+
+	valid, err := a.IsDispatchTaskValid(ctx, 7)
+	require.NoError(t, err)
+	require.True(t, valid)
+	a.RescheduleOnWorkflowReset(ctx, resetTime)
+	valid, err = a.IsDispatchTaskValid(ctx, 7)
+	require.NoError(t, err)
+	require.False(t, valid, "the pre-reset dispatch stamp must be obsolete")
+	valid, err = a.IsDispatchTaskValid(ctx, 8)
+	require.NoError(t, err)
+	require.True(t, valid, "the reissued dispatch stamp must remain valid")
+	require.Equal(t, resetTime, a.GetScheduleTime().AsTime())
+	require.Equal(t, int32(8), attempt.GetStamp())
+	require.Equal(t, int32(5), a.GetScheduleToCloseStamp())
+	var dispatches, startTimeouts, closeTimeouts int
+	for _, task := range ctx.Tasks {
+		switch payload := task.Payload.(type) {
+		case *activitypb.ActivityDispatchTask:
+			dispatches++
+			require.Equal(t, int32(8), payload.GetStamp())
+			require.Equal(t, resetTime, task.Attributes.ScheduledTime)
+		case *activitypb.ScheduleToStartTimeoutTask:
+			startTimeouts++
+			require.Equal(t, int32(8), payload.GetStamp())
+			require.Equal(t, resetTime.Add(time.Minute), task.Attributes.ScheduledTime)
+		case *activitypb.ScheduleToCloseTimeoutTask:
+			closeTimeouts++
+			require.Equal(t, int32(5), payload.GetStamp())
+			require.Equal(t, resetTime.Add(10*time.Minute), task.Attributes.ScheduledTime)
+		default:
+			t.Fatalf("unexpected task %T", task.Payload)
+		}
+	}
+	require.Equal(t, 1, dispatches)
+	require.Equal(t, 1, startTimeouts)
+	require.Equal(t, 1, closeTimeouts)
+}
+
+func testParentPauseDispatchPreservesRetryAndActiveAttempts(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		status activitypb.ActivityExecutionStatus
+	}{
+		{"scheduled", activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+		{"paused", activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED},
+		{"started", activitypb.ACTIVITY_EXECUTION_STATUS_STARTED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return now }}}
+			dispatchAt := now.Add(10 * time.Minute)
+			attempt := &activitypb.ActivityAttemptState{Count: 2, Stamp: 7, DispatchTime: timestamppb.New(dispatchAt)}
+			a := &Activity{
+				ActivityState: &activitypb.ActivityState{
+					Status: tc.status, ScheduleTime: timestamppb.New(now),
+					ScheduleToStartTimeout: durationpb.New(time.Minute),
+				},
+				LastAttempt: chasm.NewDataField(ctx, attempt),
+			}
+			require.NoError(t, a.OnWorkflowPaused(ctx))
+			a.OnWorkflowUnpaused(ctx)
+			if tc.status != activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED {
+				require.Equal(t, int32(7), attempt.GetStamp())
+				require.Empty(t, ctx.Tasks)
+				return
+			}
+			require.Equal(t, int32(8), attempt.GetStamp())
+			var dispatches, timeouts int
+			for _, task := range ctx.Tasks {
+				switch v := task.Payload.(type) {
+				case *activitypb.ActivityDispatchTask:
+					dispatches++
+					require.Equal(t, dispatchAt, task.Attributes.ScheduledTime)
+					require.Equal(t, int32(8), v.GetStamp())
+				case *activitypb.ScheduleToStartTimeoutTask:
+					timeouts++
+					require.Equal(t, dispatchAt.Add(time.Minute), task.Attributes.ScheduledTime)
+					require.Equal(t, int32(8), v.GetStamp())
+				default:
+					t.Fatalf("unexpected task %T", task.Payload)
+				}
+			}
+			require.Equal(t, 1, dispatches)
+			require.GreaterOrEqual(t, timeouts, 1)
+		})
+	}
+}
+
+func testWorkflowResumePreservesActivityResetDispatchTime(t *testing.T) {
+	t.Parallel()
+	a, ctx := newHandoffRetryTestActivity(t)
+	now := defaultTime.Add(time.Second)
+	ctx.HandleNow = func(chasm.Component) time.Time { return now }
+	a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+	a.ScheduleTime = timestamppb.New(defaultTime)
+	// Workflow pause invalidates the queued Activity dispatch.
+	require.NoError(t, a.OnWorkflowPaused(ctx))
+	// Model an Activity reset whose jitter selected a dispatch 30 seconds from now.
+	resetDispatch := now.Add(30 * time.Second)
+	require.NoError(t, TransitionReset.Apply(a, ctx, resetEvent{req: &workflowservice.ResetActivityExecutionRequest{}, resetTime: resetDispatch, metricsHandler: metrics.NoopMetricsHandler}))
+	require.Equal(t, resetDispatch, a.LastAttempt.Get(ctx).GetDispatchTime().AsTime())
+	now = now.Add(5 * time.Second)
+	ctx.Tasks = nil
+	// Workflow unpause must reissue the Activity dispatch at the reset's saved time.
+	a.OnWorkflowUnpaused(ctx)
+	var dispatches []chasm.MockTask
+	for _, task := range ctx.Tasks {
+		if _, ok := task.Payload.(*activitypb.ActivityDispatchTask); ok {
+			dispatches = append(dispatches, task)
+		}
+	}
+	require.Len(t, dispatches, 1)
+	require.Equal(t, resetDispatch, dispatches[0].Attributes.ScheduledTime, "Workflow unpause must preserve the Activity reset's jittered dispatch time")
+}
+
+func testWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		count          int32
+		dispatchOffset time.Duration
+		resumeOffset   time.Duration
+		startDelay     time.Duration
+	}{
+		{name: "first attempt", count: 1, resumeOffset: 3 * time.Second},
+		{name: "retry", count: 2, dispatchOffset: 20 * time.Second, resumeOffset: 3 * time.Second},
+		{name: "future start delay", count: 1, dispatchOffset: 20 * time.Second, resumeOffset: 3 * time.Second, startDelay: 20 * time.Second},
+		{name: "deadline passed while paused", count: 1, resumeOffset: 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, ctx := newHandoffRetryTestActivity(t)
+			now := defaultTime.Add(time.Second)
+			ctx.HandleNow = func(chasm.Component) time.Time { return now }
+			a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+			a.ScheduleTime = timestamppb.New(defaultTime)
+			a.FirstAttemptStartedTime = nil
+			a.ScheduleToStartTimeout = durationpb.New(10 * time.Second)
+			a.StartDelay = durationpb.New(tc.startDelay)
+			attempt := a.LastAttempt.Get(ctx)
+			*attempt = activitypb.ActivityAttemptState{Count: tc.count, Stamp: 7, DispatchTime: timestamppb.New(defaultTime.Add(tc.dispatchOffset)), HandoffState: &activitypb.ActivityAttemptState_HandoffState{Count: 1}}
+			ctx.Tasks = nil
+			require.NoError(t, a.OnWorkflowPaused(ctx))
+			var timer *activitypb.ScheduleToStartTimeoutTask
+			for _, task := range ctx.Tasks {
+				if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {
+					require.Nil(t, timer)
+					timer = timeout
+					require.Equal(t, defaultTime.Add(tc.dispatchOffset+10*time.Second), task.Attributes.ScheduledTime)
+				}
+			}
+			require.NotNil(t, timer)
+			now = defaultTime.Add(tc.resumeOffset)
+			ctx.Tasks = nil
+			a.OnWorkflowUnpaused(ctx)
+			var dispatch *activitypb.ActivityDispatchTask
+			for _, task := range ctx.Tasks {
+				_, isTimer := task.Payload.(*activitypb.ScheduleToStartTimeoutTask)
+				require.False(t, isTimer, "resume must not create another Schedule-to-Start timer")
+				if dispatchTask, ok := task.Payload.(*activitypb.ActivityDispatchTask); ok {
+					require.Nil(t, dispatch)
+					dispatch = dispatchTask
+					wantDispatchTime := now
+					if tc.count > 1 || tc.startDelay > tc.resumeOffset {
+						wantDispatchTime = defaultTime.Add(tc.dispatchOffset)
+					}
+					require.Equal(t, wantDispatchTime, task.Attributes.ScheduledTime)
+				}
+			}
+			require.NotNil(t, dispatch)
+			require.Equal(t, timer.GetStamp(), dispatch.GetStamp())
+			valid, err := newScheduleToStartTimeoutTaskHandler().Validate(ctx, a, chasm.TaskInvocation{}, timer)
+			require.NoError(t, err)
+			require.True(t, valid, "the timer created during pause must remain valid")
+			if tc.resumeOffset < 10*time.Second {
+				now = now.Add(time.Second)
+				ctx.Tasks = nil
+				require.NoError(t, a.OnWorkflowPaused(ctx))
+				var secondTimer *activitypb.ScheduleToStartTimeoutTask
+				for _, task := range ctx.Tasks {
+					if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {
+						require.Nil(t, secondTimer)
+						secondTimer = timeout
+						require.Equal(t, defaultTime.Add(tc.dispatchOffset+10*time.Second), task.Attributes.ScheduledTime, "another pause must not extend the original deadline")
+					}
+				}
+				require.NotNil(t, secondTimer)
+				require.Greater(t, secondTimer.GetStamp(), timer.GetStamp())
+			}
 		})
 	}
 }

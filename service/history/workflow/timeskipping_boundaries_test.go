@@ -26,14 +26,14 @@ func TestActivityReschedulingUsesVirtualTime(t *testing.T) {
 	}{
 		{
 			name: "Unpause",
-			run: func(_ context.Context, ms historyi.MutableState, ai *persistencespb.ActivityInfo) error {
-				return UnpauseActivity(ms, ai, false, false, 0)
+			run: func(ctx context.Context, ms historyi.MutableState, ai *persistencespb.ActivityInfo) error {
+				return UnpauseActivity(ctx, ms, ai, false, false, 0, "", "", "")
 			},
 		},
 		{
 			name: "Reset",
 			run: func(ctx context.Context, ms historyi.MutableState, ai *persistencespb.ActivityInfo) error {
-				return ResetActivity(ctx, ms, ai.ActivityId, false, false, false, 0)
+				return ResetActivity(ctx, ms, ai.ActivityId, false, false, false, 0, "", "")
 			},
 		},
 		{
@@ -56,6 +56,7 @@ func TestActivityReschedulingUsesVirtualTime(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			virtualNow := time.Date(2026, 11, 5, 13, 0, 0, 0, time.UTC)
 			ms := historyi.NewMockMutableState(ctrl)
+			ms.EXPECT().ChasmWorkflowForActivity(gomock.Any(), gomock.Any()).Return(nil, nil, nil).AnyTimes()
 			ms.EXPECT().Now().Return(virtualNow)
 			ai := &persistencespb.ActivityInfo{
 				ActivityId: "activity", ScheduledEventId: 1, StartedEventId: common.EmptyEventID, Paused: true,

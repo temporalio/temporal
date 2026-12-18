@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -107,20 +108,21 @@ func GetPendingActivityInfo(
 	mutableState historyi.MutableState,
 	ai *persistencespb.ActivityInfo,
 ) (*workflowpb.PendingActivityInfo, error) {
-	if mutableState.ChasmEnabled() {
-		wf, workflowContext, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
-		if err != nil {
-			return nil, err
+	chasmWorkflow, chasmContext, err := chasmWorkflowForActivityOwnership(ctx, mutableState)
+	if err != nil {
+		return nil, err
+	}
+	if chasmWorkflow != nil && chasmWorkflow.HasActivity(ai.ScheduledEventId) {
+		info := chasmWorkflow.PendingActivityInfo(chasmContext, ai.ScheduledEventId, ai.ActivityId)
+		// A cancellation in ActivityInfo takes precedence over the CHASM activity state.
+		if ai.GetCancelRequested() {
+			info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+		}
+		if info.GetPaused() && ai.GetPauseInfo() != nil {
+			info.PauseInfo = activityPauseInfo(mutableState, ai)
 		}
 
-		if wf.HasActivity(ai.ScheduledEventId) {
-			info := wf.PendingActivityInfo(workflowContext, ai.ScheduledEventId, ai.ActivityId)
-			if info.GetPaused() && ai.GetPauseInfo() != nil {
-				info.PauseInfo = activityPauseInfo(mutableState, ai)
-			}
-
-			return info, nil
-		}
+		return info, nil
 	}
 
 	now := mutableState.Now().UTC()
@@ -174,7 +176,6 @@ func GetPendingActivityInfo(
 		p.HeartbeatDetails = ai.LastHeartbeatDetails
 	}
 
-	var err error
 	p.ActivityType, err = mutableState.GetActivityType(ctx, ai)
 	if err != nil {
 		return nil, err
@@ -254,6 +255,7 @@ func GetNextScheduledTime(ai *persistencespb.ActivityInfo) time.Time {
 }
 
 func PauseActivity(
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	activityId string,
 	pauseInfo *persistencespb.ActivityInfo_PauseInfo,
@@ -268,7 +270,7 @@ func PauseActivity(
 		return consts.ErrActivityNotFound
 	}
 
-	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.ScheduledEventId)
+	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.ScheduledEventId)
 	if err != nil {
 		return err
 	}
@@ -319,19 +321,47 @@ func PauseActivity(
 func ResetActivity(
 	ctx context.Context,
 	mutableState historyi.MutableState,
-	activityId string,
+	activityID string,
 	resetHeartbeats bool,
 	keepPaused bool,
 	resetOptions bool,
 	jitter time.Duration,
+	identity, requestID string,
 ) error {
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return consts.ErrWorkflowCompleted
 	}
-	ai, activityFound := mutableState.GetActivityByActivityID(activityId)
+	ai, activityFound := mutableState.GetActivityByActivityID(activityID)
 
 	if !activityFound {
 		return consts.ErrActivityNotFound
+	}
+
+	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+	if err != nil {
+		return err
+	}
+	if chasmWorkflow != nil {
+		err := chasmWorkflow.ResetActivity(chasmContext, ai.GetScheduledEventId(), &workflowservice.ResetActivityExecutionRequest{
+			Namespace:              mutableState.GetNamespaceEntry().Name().String(),
+			ActivityId:             activityID,
+			Identity:               identity,
+			RequestId:              requestID,
+			KeepPaused:             keepPaused,
+			ResetHeartbeat:         resetHeartbeats,
+			RestoreOriginalOptions: resetOptions,
+			Jitter:                 durationpb.New(jitter),
+		})
+		if err != nil {
+			return err
+		}
+		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+			info.Paused = chasmWorkflow.IsActivityPaused(chasmContext, ai.GetScheduledEventId())
+			if !info.GetPaused() {
+				info.PauseInfo = nil
+			}
+			return nil
+		})
 	}
 
 	var originalOptions *historypb.ActivityTaskScheduledEventAttributes
@@ -352,6 +382,9 @@ func ResetActivity(
 		}
 
 		originalOptions = attrs.ActivityTaskScheduledEventAttributes
+		if originalOptions.GetHandoffOptions() != nil {
+			return serviceerror.NewInvalidArgument("cannot restore handoff options for a legacy activity")
+		}
 	}
 
 	return mutableState.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, ms historyi.MutableState) error {
@@ -436,12 +469,41 @@ func unpauseActivityInfo(ai *persistencespb.ActivityInfo) {
 }
 
 func UnpauseActivity(
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	ai *persistencespb.ActivityInfo,
 	resetAttempts bool,
 	resetHeartbeat bool,
 	jitter time.Duration,
+	identity, reason, requestID string,
 ) error {
+	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+	if err != nil {
+		return err
+	}
+	if chasmWorkflow != nil {
+		if resetAttempts || resetHeartbeat {
+			return serviceerror.NewInvalidArgument("reset attempts and reset heartbeat are not supported when unpausing a CHASM activity")
+		}
+		err := chasmWorkflow.UnpauseActivity(chasmContext, ai.GetScheduledEventId(), &workflowservice.UnpauseActivityExecutionRequest{
+			Namespace:  mutableState.GetNamespaceEntry().Name().String(),
+			ActivityId: ai.GetActivityId(),
+			Identity:   identity,
+			Reason:     reason,
+			RequestId:  requestID,
+			Jitter:     durationpb.New(jitter),
+		})
+		if err != nil {
+			return err
+		}
+		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+			info.Paused = chasmWorkflow.IsActivityPaused(chasmContext, ai.GetScheduledEventId())
+			if !info.GetPaused() {
+				info.PauseInfo = nil
+			}
+			return nil
+		})
+	}
 	if err := mutableState.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, ms historyi.MutableState) error {
 		unpauseActivityInfo(activityInfo)
 
@@ -631,30 +693,58 @@ func activityPauseInfo(
 	return info
 }
 
+// IsChasmOwnedActivity reports whether the workflow's CHASM component contains the activity.
+func IsChasmOwnedActivity(ctx context.Context, mutableState historyi.MutableState, scheduledEventID int64) (bool, error) {
+	chasmWorkflow, _, err := chasmWorkflowForActivityOwnership(ctx, mutableState)
+	if err != nil || chasmWorkflow == nil {
+		return false, err
+	}
+
+	return chasmWorkflow.HasActivity(scheduledEventID), nil
+}
+
+func chasmWorkflowForActivityOwnership(ctx context.Context, mutableState historyi.MutableState) (*chasmworkflow.Workflow, chasm.Context, error) {
+	if !mutableState.ChasmEnabled() {
+		return nil, nil, nil
+	}
+	wf, chasmCtx, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+	if err == nil {
+		return wf, chasmCtx, nil
+	}
+	if _, ok := errors.AsType[serviceerror.ServiceError](err); ok {
+		return nil, nil, err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, nil, err
+	}
+	if _, ok := errors.AsType[*serialization.DeserializationError](err); ok {
+		return nil, nil, serviceerror.NewDataLoss(err.Error())
+	}
+	if _, ok := errors.AsType[*serialization.SerializationError](err); ok {
+		return nil, nil, serviceerror.NewDataLoss(err.Error())
+	}
+	return nil, nil, serviceerror.NewInternalf("load workflow component for activity ownership: %v", err)
+}
+
 // ChasmWorkflowForActivity returns the parent workflow component if CHASM manages the activity.
 func (ms *MutableStateImpl) ChasmWorkflowForActivity(
 	ctx context.Context,
 	scheduledEventID int64,
 ) (*chasmworkflow.Workflow, chasm.MutableContext, error) {
-	if !ms.ChasmEnabled() {
+	owned, err := IsChasmOwnedActivity(ctx, ms, scheduledEventID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !owned {
 		return nil, nil, nil
 	}
 
-	wf, _, err := ms.ChasmWorkflowComponentReadOnly(ctx)
+	chasmWorkflow, chasmContext, err := ms.ChasmWorkflowComponent(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if !wf.HasActivity(scheduledEventID) {
-		return nil, nil, nil
-	}
-
-	wf, mutableContext, err := ms.ChasmWorkflowComponent(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return wf, mutableContext, nil
+	return chasmWorkflow, chasmContext, nil
 }
 
 // RecordWorkflowActivityEvent records workflow history in the same transaction as CHASM activity state changes.
@@ -839,8 +929,12 @@ func (ms *MutableStateImpl) RecordWorkflowActivityHandoff(
 		return nil, false, consts.ErrActivityTaskNotFound
 	}
 
+	// Previously recorded handoffs remain idempotent after admission is disabled.
 	if ai.GetHandedOff() {
 		return nil, false, nil
+	}
+	if !ms.config.WorkflowActivityHandoffEnabled(ms.namespaceEntry.Name().String()) {
+		return nil, false, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
 	}
 
 	err = ms.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
@@ -860,7 +954,7 @@ func (ms *MutableStateImpl) RecordWorkflowActivityHandoff(
 
 // PrepareWorkflowActivity applies existing automatic pause rules inside the child transaction.
 func (ms *MutableStateImpl) PrepareWorkflowActivity(
-	_ context.Context,
+	ctx context.Context,
 	scheduledEventID int64,
 	attempt chasm.WorkflowActivityAttempt,
 ) (bool, error) {
@@ -878,7 +972,7 @@ func (ms *MutableStateImpl) PrepareWorkflowActivity(
 		pauseCheckInfo.ScheduledTime = attempt.ScheduledTime
 		pauseCheckInfo.LastAttemptCompleteTime = attempt.CompleteTime
 		pauseCheckInfo.RetryLastFailure = attempt.LastFailure
-		ActivityMatchWorkflowRules(ms, ms.timeSource, ms.logger, pauseCheckInfo)
+		ActivityMatchWorkflowRules(ctx, ms, ms.timeSource, ms.logger, pauseCheckInfo)
 	}
 
 	return !ai.Paused, nil
@@ -956,10 +1050,15 @@ func (ms *MutableStateImpl) chasmActivityFailureSize() (int, error) {
 		return 0, nil
 	}
 
-	wf, ctx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+	chasmWorkflow, chasmContext, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
 	if err != nil {
 		return 0, err
 	}
 
-	return wf.RetainedActivityFailureSize(ctx), nil
+	for scheduledEventID := range chasmWorkflow.Activities {
+		if err := chasmWorkflow.ValidateActivityComponent(chasmContext, ms.ChasmTree(), scheduledEventID); err != nil {
+			return 0, err
+		}
+	}
+	return chasmWorkflow.RetainedActivityFailureSize(chasmContext), nil
 }

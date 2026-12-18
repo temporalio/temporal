@@ -38,6 +38,24 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestWorkflowActivityAttemptUsesLatestFailure(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	a := NewEmbeddedActivity(ctx, &commonpb.ActivityType{Name: "activity"}, timestamppb.New(time.Unix(100, 0)), &apiactivitypb.ActivityOptions{})
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Count = 2
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "first failure"},
+	}
+	require.Equal(t, "first failure", a.WorkflowActivityAttempt(ctx).LastFailure.GetMessage())
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "latest failure"},
+	}
+	projected := a.WorkflowActivityAttempt(ctx)
+	require.Equal(t, int32(2), projected.Attempt)
+	require.Equal(t, "latest failure", projected.LastFailure.GetMessage())
+}
+
 func TestSearchAttributesIncludesExecutionTime(t *testing.T) {
 	testTime := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	testCases := []struct {
@@ -1436,10 +1454,12 @@ func TestHandleHandoff(t *testing.T) {
 	t.Parallel()
 
 	for _, testCase := range []struct {
-		name   string
-		status activitypb.ActivityExecutionStatus
+		name     string
+		status   activitypb.ActivityExecutionStatus
+		disabled bool
 	}{
 		{name: "without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED},
+		{name: "disabled without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, disabled: true},
 		{name: "pending pause", status: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED},
 		{name: "pending cancellation", status: activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED},
 		{name: "pending reset", status: activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED},
@@ -1454,6 +1474,7 @@ func TestHandleHandoff(t *testing.T) {
 				GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{
 					config: &Config{
 						BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false),
+						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!testCase.disabled),
 					},
 				}),
 			}}
@@ -1478,6 +1499,12 @@ func TestHandleHandoff(t *testing.T) {
 			// A valid task token records handoff without changing the status or activity attempt.
 			input.Request.NamespaceId = "namespace-id"
 			result, err := act.HandleHandoff(ctx, input)
+			if testCase.disabled {
+				require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
+				require.Nil(t, result)
+				require.False(t, act.GetHandedOff())
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, result.NewlyRecorded)
 			require.True(t, act.GetHandedOff())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,21 +14,32 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/chasm/lib/activity/model"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/rpc/grpcfaults"
+	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -708,6 +720,348 @@ func (s *PauseWorkflowExecutionSuite) TestListWorkflowExecutionsPausedHasNoClose
 		s.Nil(execution.GetCloseTime())
 		s.Nil(execution.GetExecutionDuration())
 	}, 10*time.Second, 200*time.Millisecond)
+}
+
+func (s *workflowActivityOperatorSuite) TestWorkflowPause() {
+	s.Run("BlocksActivityDispatch", (*workflowActivityOperatorSuite).runWorkflowPauseBlocksActivityDispatch)
+	s.Run("ResumesScheduledDispatch", (*workflowActivityOperatorSuite).runChasmWorkflowPauseResumesDispatch)
+	s.Run("RejectsPrePausePickup", (*workflowActivityOperatorSuite).runWorkflowUnpauseRejectsPrePausePickup)
+	s.Run("PreservesRetryDeadline", (*workflowActivityOperatorSuite).runWorkflowUnpausePreservesChasmRetryDeadline)
+	s.Run("AllowsActivityCompletion", (*workflowActivityOperatorSuite).runChasmActivityCompletionWhileWorkflowPaused)
+	s.Run("AllowsActivityTimeouts", (*workflowActivityOperatorSuite).runChasmActivityTimeoutWhileWorkflowPaused)
+	s.Run("PreservesStartedTask", (*workflowActivityOperatorSuite).runWorkflowUnpauseDoesNotRedispatchStartedChasmActivity)
+	s.Run("PreservesIndividuallyPausedActivity", (*workflowActivityOperatorSuite).runWorkflowUnpauseKeepsIndividuallyPausedChasmActivity)
+}
+
+// TestWorkflowPauseBlocksActivityDispatch checks dispatch to Matching itself, not only pickup.
+func (s *workflowActivityOperatorSuite) runWorkflowPauseBlocksActivityDispatch() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{
+		InitialInterval: durationpb.New(5 * time.Second), MaximumInterval: durationpb.New(5 * time.Second),
+		BackoffCoefficient: 1, MaximumAttempts: 3,
+	}}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+
+	dispatches := make(chan struct{}, 10)
+	unregister := env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+		grpcfaults.Scope{NamespaceID: env.NamespaceID()},
+		func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
+			if add, ok := req.(*matchingservice.AddActivityTaskRequest); ok && add.GetExecution().GetWorkflowId() == a.workflowID {
+				select {
+				case dispatches <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		})
+	defer unregister()
+
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-before-dispatch",
+	})
+	require.NoError(t, err)
+	a.driveEvent(t, model.FailRetryably)
+	deadline := a.pendingActivityInfo(t).GetNextAttemptScheduleTime().AsTime()
+	// Keep the workflow paused beyond the retry deadline so the old dispatch task can be processed.
+	select {
+	case <-dispatches:
+		t.Fatal("activity dispatched to Matching while workflow was paused")
+	case <-time.After(time.Until(deadline) + 2*time.Second):
+	}
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "resume-after-dispatch-deadline",
+	})
+	require.NoError(t, err)
+	select {
+	case <-dispatches:
+	case <-time.After(20 * time.Second):
+		t.Fatal("activity was not dispatched to Matching after workflow unpause")
+	}
+	a.driveEvent(t, model.BackoffElapses)
+	a.driveEvent(t, model.Poll)
+	a.driveEvent(t, model.Complete)
+}
+
+func (s *workflowActivityOperatorSuite) runChasmWorkflowPauseResumesDispatch() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		RequestId: "pause-workflow", Identity: "test",
+	})
+	require.NoError(t, err)
+	pollCtx, cancel := context.WithTimeout(a.testContext(), 3*time.Second)
+	defer cancel()
+	pausedTask, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue}, Identity: "test",
+	})
+	if err != nil {
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	}
+	require.Empty(t, pausedTask.GetTaskToken(), "workflow pause must block new activity pickup")
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		RequestId: "unpause-workflow", Identity: "test",
+	})
+	require.NoError(t, err)
+	a.driveEvent(t, model.Poll)
+	a.driveEvent(t, model.Complete)
+}
+
+func (s *workflowActivityOperatorSuite) runWorkflowUnpauseRejectsPrePausePickup() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+	captured := make(chan *historyservice.RecordActivityTaskStartedRequest, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var intercepted atomic.Bool
+	remove := env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+		grpcfaults.Scope{NamespaceID: env.NamespaceID()},
+		func(ctx context.Context, _ string, req any) *grpcfaults.Outcome {
+			start, ok := req.(*historyservice.RecordActivityTaskStartedRequest)
+			if !ok || start.GetWorkflowExecution().GetWorkflowId() != a.workflowID || !intercepted.CompareAndSwap(false, true) {
+				return nil
+			}
+			captured <- common.CloneProto(start)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+	defer remove()
+	type pollResult struct {
+		task *workflowservice.PollActivityTaskQueueResponse
+		err  error
+	}
+	result := make(chan pollResult, 1)
+	pollCtx, cancel := context.WithTimeout(a.testContext(), 30*time.Second)
+	defer cancel()
+	go func() {
+		task, err := env.FrontendClient().PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue}, Identity: "test",
+		})
+		result <- pollResult{task: task, err: err}
+	}()
+	var stale *historyservice.RecordActivityTaskStartedRequest
+	select {
+	case stale = <-captured:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the original pickup did not reach History")
+	}
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-before-stale-pickup",
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "unpause-before-stale-pickup",
+	})
+	require.NoError(t, err)
+	_, err = env.GetTestCluster().HistoryClient().RecordActivityTaskStarted(a.testContext(), stale)
+	require.ErrorContains(t, err, "activity attempt stamp mismatch")
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case outcome := <-result:
+		require.NoError(t, outcome.err)
+		require.NotEmpty(t, outcome.task.GetTaskToken(), "the reissued task must be accepted")
+		_, err = client.RespondActivityTaskCompleted(a.testContext(), &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: outcome.task.GetTaskToken(),
+		})
+		require.NoError(t, err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("the reissued pickup did not reach the worker")
+	}
+}
+
+func (s *workflowActivityOperatorSuite) runWorkflowUnpausePreservesChasmRetryDeadline() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{
+		InitialInterval: durationpb.New(time.Hour), MaximumInterval: durationpb.New(time.Hour),
+		BackoffCoefficient: 1, MaximumAttempts: 3,
+	}}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.FailRetryably})
+	before := a.pendingActivityInfo(t)
+	require.NotNil(t, before.GetNextAttemptScheduleTime())
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-retry-parent",
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "unpause-retry-parent",
+	})
+	require.NoError(t, err)
+	after := a.pendingActivityInfo(t)
+	protorequire.ProtoEqual(t, before.GetNextAttemptScheduleTime(), after.GetNextAttemptScheduleTime())
+	protorequire.ProtoEqual(t, before.GetCurrentRetryInterval(), after.GetCurrentRetryInterval())
+}
+
+func (s *workflowActivityOperatorSuite) runChasmActivityCompletionWhileWorkflowPaused() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		RequestId: "pause-workflow", Identity: "test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, a.rpc(t, model.Complete), "the active worker token must survive workflow pause")
+	description, err := client.DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+	})
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, description.GetWorkflowExecutionInfo().GetStatus(), "activity completion must not unpause the workflow")
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
+		RequestId: "unpause-workflow", Identity: "test",
+	})
+	require.NoError(t, err)
+	task, err := client.PollWorkflowTaskQueue(a.testContext(), &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue}, Identity: "test",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, task.GetTaskToken(), "workflow must wake after completion while paused")
+}
+
+func (s *workflowActivityOperatorSuite) runChasmActivityTimeoutWhileWorkflowPaused() {
+	for _, tc := range []struct {
+		name        string
+		cfg         activityConfig
+		trace       []model.Event
+		elapsed     model.Event
+		timeoutType enumspb.TimeoutType
+	}{
+		{name: "ScheduleToStart", cfg: activityConfig{MaxAttempts: 1, ScheduleToStart: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}},
+			elapsed: model.ScheduleToStartElapses, timeoutType: enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START},
+		{name: "StartToClose", cfg: activityConfig{MaxAttempts: 1, StartToClose: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}},
+			trace: []model.Event{model.Poll, model.Handoff}, elapsed: model.StartToCloseElapses, timeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE},
+		{name: "StartToHandoff", cfg: activityConfig{MaxAttempts: 1, DisableStartToClose: true, HandoffOptions: &activitypb.HandoffOptions{
+			StartToHandoffTimeout: durationpb.New(5 * activityShortTimeout), HandoffToCloseTimeout: durationpb.New(time.Hour), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1}}},
+			trace: []model.Event{model.Poll}, elapsed: model.StartToHandoffElapses, timeoutType: enumspb.TIMEOUT_TYPE_START_TO_HANDOFF},
+		{name: "HandoffToClose", cfg: activityConfig{MaxAttempts: 1, DisableStartToClose: true, HandoffOptions: &activitypb.HandoffOptions{
+			StartToHandoffTimeout: durationpb.New(time.Hour), HandoffToCloseTimeout: durationpb.New(5 * activityShortTimeout)}},
+			trace: []model.Event{model.Poll, model.Handoff}, elapsed: model.HandoffToCloseElapses, timeoutType: enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE},
+		{name: "ScheduleToClose", cfg: activityConfig{MaxAttempts: 1, StartToClose: time.Hour, ScheduleToClose: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}},
+			trace: []model.Event{model.Poll, model.Handoff}, elapsed: model.ScheduleToCloseElapses, timeoutType: enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE},
+		{name: "SubmissionHeartbeat", cfg: activityConfig{MaxAttempts: 1, StartToClose: time.Hour, HandoffOptions: &activitypb.HandoffOptions{
+			HeartbeatTimeout: durationpb.New(5 * activityShortTimeout), RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1}}},
+			trace: []model.Event{model.Poll}, elapsed: model.HeartbeatElapses, timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT},
+		{name: "CompletionHeartbeat", cfg: activityConfig{MaxAttempts: 1, StartToClose: time.Hour, HeartbeatTimeout: 5 * activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}},
+			trace: []model.Event{model.Poll, model.Handoff}, elapsed: model.HeartbeatElapses, timeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT},
+	} {
+		s.Run(tc.name, func(s *workflowActivityOperatorSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+			a := newWFADriver(t, env, tc.cfg).driveTrace(t, tc.trace)
+			_, err := env.FrontendClient().PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-before-activity-timeout",
+			})
+			require.NoError(t, err)
+			a.driveEvent(t, tc.elapsed)
+			timeout := a.timeoutInfo(t)
+			require.True(t, timeout.terminal)
+			require.Equal(t, tc.timeoutType, timeout.timeout)
+			require.Nil(t, a.pendingActivityInfo(t), "a timed-out activity must not remain pending")
+			attrs := a.terminalEvent().GetActivityTaskTimedOutEventAttributes()
+			require.NotNil(t, attrs)
+			fields := attrs.ProtoReflect().Descriptor().Fields()
+			for i := 0; i < fields.Len(); i++ {
+				require.NotContains(t, string(fields.Get(i).Name()), "handoff")
+			}
+		})
+	}
+}
+
+func (s *workflowActivityOperatorSuite) runWorkflowUnpauseDoesNotRedispatchStartedChasmActivity() {
+	for _, tc := range []struct {
+		name            string
+		cancelRequested bool
+	}{{name: "Started"}, {name: "CancelRequested", cancelRequested: true}} {
+		s.Run(tc.name, func(s *workflowActivityOperatorSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+			cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+			a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+			if tc.cancelRequested {
+				a.driveEvent(t, model.RequestCancel)
+			}
+			client := env.FrontendClient()
+			_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-started-parent",
+			})
+			require.NoError(t, err)
+			_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "unpause-started-parent",
+			})
+			require.NoError(t, err)
+			pollCtx, cancel := context.WithTimeout(a.testContext(), 3*time.Second)
+			defer cancel()
+			task, err := client.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+				Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.taskQueue}, Identity: "test",
+			})
+			if err != nil {
+				require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+			}
+			require.Empty(t, task.GetTaskToken(), "workflow unpause must not redispatch a running attempt")
+			if tc.cancelRequested {
+				require.NoError(t, a.rpc(t, model.RespondCanceled), "the original worker token must remain usable")
+			} else {
+				require.NoError(t, a.rpc(t, model.Complete), "the original worker token must remain usable")
+			}
+		})
+	}
+}
+
+func (s *workflowActivityOperatorSuite) runWorkflowUnpauseKeepsIndividuallyPausedChasmActivity() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+	activityPauseListed := func() bool {
+		t.Helper()
+		description, err := env.FrontendClient().DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+		})
+		require.NoError(t, err)
+		entry := description.GetWorkflowExecutionInfo().GetSearchAttributes().GetIndexedFields()[sadefs.TemporalPauseInfo]
+		if entry == nil {
+			return false
+		}
+		var entries []string
+		require.NoError(t, payload.Decode(entry, &entries))
+		return slices.Contains(entries, "property:activityType="+env.Tv().ActivityType().GetName())
+	}
+	require.NoError(t, a.rpc(t, model.Pause))
+	require.True(t, a.pendingActivityInfo(t).GetPaused())
+	require.True(t, activityPauseListed(), "the paused CHASM activity must appear in the search attribute")
+	client := env.FrontendClient()
+	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-parent",
+	})
+	require.NoError(t, err)
+	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "unpause-parent",
+	})
+	require.NoError(t, err)
+	require.True(t, a.pendingActivityInfo(t).GetPaused(), "unpausing the workflow must not unpause the activity")
+	require.True(t, activityPauseListed(), "workflow unpause must preserve the activity pause entry")
+	require.NoError(t, a.rpc(t, model.Unpause))
+	require.False(t, a.pendingActivityInfo(t).GetPaused())
+	require.False(t, activityPauseListed(), "activity unpause must remove the activity pause entry")
+	a.driveEvent(t, model.Poll)
+	a.driveEvent(t, model.Complete)
 }
 
 // TestPauseWorkflowAndActivity tests the coexistence of workflow and activity pause entries in TemporalPauseInfo.

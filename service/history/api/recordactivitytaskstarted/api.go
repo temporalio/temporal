@@ -174,7 +174,7 @@ func recordActivityTaskStarted(
 		return nil, rejectCodeUndefined, serviceerrors.NewTaskAlreadyStarted("Activity")
 	}
 
-	code, err := processActivityWorkflowRules(shardContext, request, mutableState, ai)
+	code, err := processActivityWorkflowRules(ctx, shardContext, request, mutableState, ai)
 	if err != nil || code == rejectCodePaused {
 		return nil, code, err
 	}
@@ -367,6 +367,7 @@ func getDeploymentVersionAndRevisionNumberForWorkflowID(
 }
 
 func processActivityWorkflowRules(
+	ctx context.Context,
 	shardContext historyi.ShardContext,
 	request *historyservice.RecordActivityTaskStartedRequest,
 	ms historyi.MutableState,
@@ -394,7 +395,7 @@ func processActivityWorkflowRules(
 		return rejectCodeUndefined, nil
 	}
 
-	ruleMatched := workflow.ActivityMatchWorkflowRules(ms, shardContext.GetTimeSource(), shardContext.GetLogger(), ai)
+	ruleMatched := workflow.ActivityMatchWorkflowRules(ctx, ms, shardContext.GetTimeSource(), shardContext.GetLogger(), ai)
 	if !ruleMatched || !ai.Paused {
 		return rejectCodeUndefined, nil
 	}

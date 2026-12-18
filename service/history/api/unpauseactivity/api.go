@@ -3,10 +3,8 @@ package unpauseactivity
 import (
 	"context"
 
-	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -111,57 +109,24 @@ func processUnpauseActivityRequest(
 			return nil, nil, consts.ErrActivityNotFound
 		}
 
-		wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.ScheduledEventId)
+		if !ai.GetPaused() {
+			continue
+		}
+		chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}
-
-		if wf != nil {
-			if !wf.IsActivityPaused(workflowContext, ai.ScheduledEventId) {
-				continue
-			}
-			if frontendRequest.GetResetAttempts() || frontendRequest.GetResetHeartbeat() {
-				return nil, nil, serviceerror.NewInvalidArgument("reset flags on deprecated UnpauseActivity requests are not supported for workflow activities with handoff options")
-			}
-
-			executionRequest := &workflowservice.UnpauseActivityExecutionRequest{
-				Namespace:  frontendRequest.GetNamespace(),
-				ActivityId: activityId,
-				Identity:   frontendRequest.GetIdentity(),
-				Jitter:     frontendRequest.GetJitter(),
-			}
-			if err := wf.UnpauseActivity(workflowContext, ai.ScheduledEventId, executionRequest); err != nil {
-				return nil, nil, err
-			}
-
-			err = mutableState.UpdateActivity(
-				ai.ScheduledEventId,
-				func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-					info.Paused = false
-					info.PauseInfo = nil
-					return nil
-				},
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			continue
-		}
-
-		if !ai.Paused {
-			// do nothing
-			continue
-		}
-
-		if err := workflow.UnpauseActivity(
-			mutableState, ai,
+		err = workflow.UnpauseActivity(
+			ctx, mutableState, ai,
 			frontendRequest.GetResetAttempts(),
 			frontendRequest.GetResetHeartbeat(),
-			frontendRequest.GetJitter().AsDuration()); err != nil {
+			frontendRequest.GetJitter().AsDuration(), frontendRequest.GetIdentity(), request.GetReason(), request.GetRequestId())
+		if err != nil {
 			return nil, nil, err
 		}
-		activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		if !chasmOwned {
+			activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		}
 	}
 
 	return &historyservice.UnpauseActivityResponse{}, activityMetrics, nil

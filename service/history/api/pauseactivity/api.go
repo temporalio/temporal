@@ -73,7 +73,7 @@ func Invoke(
 				}
 
 				wasPaused := activityInfo.GetPaused()
-				err := workflow.PauseActivity(mutableState, activityId, pauseInfo)
+				err := workflow.PauseActivity(ctx, mutableState, activityId, pauseInfo)
 				if err != nil {
 					return nil, err
 				}

@@ -361,6 +361,55 @@ func (a *Activity) newActivityDispatchTask(ctx chasm.Context) *activitypb.Activi
 	}
 }
 
+// OnWorkflowPaused rejects queued pickups while the parent workflow is paused.
+// Active worker attempts retain their token and timers.
+func (a *Activity) OnWorkflowPaused(ctx chasm.MutableContext) error {
+	if !TransitionStarted.Possible(a) {
+		return nil
+	}
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Stamp++
+	// A scheduled handoff retry may still have an active Start-to-Close deadline.
+	// Keep that timer active when invalidating the dispatch.
+	if err := a.reissueRunningAttemptTimers(ctx, attempt); err != nil {
+		return err
+	}
+	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
+		dispatchTime := a.firstDispatchTime()
+		if attempt.GetDispatchTime() != nil {
+			dispatchTime = attempt.GetDispatchTime().AsTime()
+		} else if retryTime := dispatchTimeForRetry(attempt); retryTime != nil {
+			dispatchTime = retryTime.AsTime()
+		}
+		ctx.AddTask(a, chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)}, &activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()})
+	}
+	return nil
+}
+
+// OnWorkflowUnpaused recreates a dispatch that may have been discarded during parent pause.
+func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
+	if TransitionStarted.Possible(a) {
+		attempt := a.LastAttempt.Get(ctx)
+		if dispatchTime := attempt.GetDispatchTime(); dispatchTime != nil && dispatchTime.AsTime().After(ctx.Now(a)) {
+			ctx.AddTask(a, chasm.TaskAttributes{ScheduledTime: dispatchTime.AsTime()}, a.newActivityDispatchTask(ctx))
+			return
+		}
+		a.reissueDispatch(ctx, attempt)
+	}
+}
+
+// RescheduleOnWorkflowReset applies workflow reset time to a reconstructed scheduled activity.
+func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
+	a.ScheduleTime = timestamppb.New(resetTime)
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Stamp++
+	attempt.DispatchTime = timestamppb.New(resetTime)
+	a.reissueScheduleToClose(ctx)
+	if a.StoreOrSelf(ctx).CanDispatch(ctx) {
+		a.reissueDispatchAndScheduleToStart(ctx, attempt)
+	}
+}
+
 func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 	switch {
 	case delay <= 0:
@@ -388,6 +437,18 @@ func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 // a SCHEDULED activity. Retries retain their selected dispatch time, including after unpause.
 // First attempts dispatch now, lifted to honor any pending start_delay.
 func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) {
+	dispatchTime := a.reissueDispatch(ctx, attempt)
+	attempt.DispatchTime = timestamppb.New(dispatchTime)
+	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
+		ctx.AddTask(
+			a,
+			chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)},
+			&activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()},
+		)
+	}
+}
+
+func (a *Activity) reissueDispatch(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) time.Time {
 	isRetry := attempt.GetCount() > 1 || a.pendingRetryType(attempt) != activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED
 
 	var dispatchTime time.Time
@@ -398,19 +459,12 @@ func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, a
 	} else {
 		dispatchTime = a.dispatchTimeRespectingStartDelay(ctx.Now(a))
 	}
-	attempt.DispatchTime = timestamppb.New(dispatchTime)
 	ctx.AddTask(
 		a,
 		chasm.TaskAttributes{ScheduledTime: dispatchTime},
 		a.newActivityDispatchTask(ctx),
 	)
-	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
-		ctx.AddTask(
-			a,
-			chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)},
-			&activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()},
-		)
-	}
+	return dispatchTime
 }
 
 // reissueRunningAttemptTimers also reissues a carried start-to-close window during handoff backoff.

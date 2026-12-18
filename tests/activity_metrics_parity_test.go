@@ -54,7 +54,7 @@ func (s *activityParityTestSuite) TestScheduleToStartMetric() {
 			expectedStarts: 2,
 		},
 	}
-	capture := func(t *testing.T, standalone, breakdownByTaskQueue bool, trace []model.Event) captureResult {
+	capture := func(t *testing.T, standalone, breakdownByTaskQueue bool, sc scenario, cfg activityConfig) captureResult {
 		env := newActivityParityEnv(t)
 		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.MetricsBreakdownByTaskQueue,
 			[]dynamicconfig.ConstrainedValue{{
@@ -65,9 +65,9 @@ func (s *activityParityTestSuite) TestScheduleToStartMetric() {
 
 		var taskQueue string
 		if standalone {
-			taskQueue = newSAADriver(t, env, activityConfig{}).driveTrace(t, trace).taskQueue
+			taskQueue = newSAADriver(t, env, cfg).driveTrace(t, sc.trace).taskQueue
 		} else {
-			taskQueue = newWFADriver(t, env, activityConfig{}).driveTrace(t, trace).taskQueue
+			taskQueue = newWFADriver(t, env, cfg).driveTrace(t, sc.trace).taskQueue
 		}
 		recordings := metricCapture.CollectMetric(metrics.TaskScheduleToStartLatency.Name(), func(rec *metricstest.CapturedRecording) bool {
 			return rec.Tags["operation"] == metrics.HistoryRecordActivityTaskStartedScope &&
@@ -105,11 +105,21 @@ func (s *activityParityTestSuite) TestScheduleToStartMetric() {
 		s.Run(breakdownName, func(s *activityParityTestSuite) {
 			for _, sc := range scenarios {
 				s.Run(sc.name, func(s *activityParityTestSuite) {
-					t := s.T()
-					wfa := capture(t, false, breakdownByTaskQueue, sc.trace)
-					saa := capture(t, true, breakdownByTaskQueue, sc.trace)
-					check(t, "WFA", wfa, breakdownByTaskQueue, sc.expectedStarts)
-					check(t, "SAA", saa, breakdownByTaskQueue, sc.expectedStarts)
+					for _, variant := range []struct {
+						name string
+						cfg  activityConfig
+					}{
+						{name: "MutableStateWFA"},
+						{name: "ChasmWFA", cfg: activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}},
+					} {
+						s.Run(variant.name, func(s *activityParityTestSuite) {
+							t := s.T()
+							wfa := capture(t, false, breakdownByTaskQueue, sc, variant.cfg)
+							saa := capture(t, true, breakdownByTaskQueue, sc, variant.cfg)
+							check(t, variant.name, wfa, breakdownByTaskQueue, sc.expectedStarts)
+							check(t, "SAA", saa, breakdownByTaskQueue, sc.expectedStarts)
+						})
+					}
 				})
 			}
 		})
@@ -132,6 +142,7 @@ func (s *activityParityTestSuite) TestMetrics() {
 		saaOnly                        bool
 		anchor                         string
 		requiredMetric                 string
+		requiredCount                  int
 		taskTimeouts, terminalTimeouts int
 	}
 	type recordings map[string][]*metricstest.CapturedRecording
@@ -231,9 +242,17 @@ func (s *activityParityTestSuite) TestMetrics() {
 		{name: "RetryableTaskFailureWithHeartbeatDetails", trace: []model.Event{model.Poll, {Type: model.RespondFailedType, Failure: &model.Failure{}, HasHeartbeatDetails: true}}, cfg: activityConfig{MaxAttempts: 2}},
 		{name: "Heartbeat", trace: []model.Event{model.Poll, model.Heartbeat}, cfg: activityConfig{MaxAttempts: 1}},
 		{name: "Pause", trace: []model.Event{model.Poll, model.Pause}, cfg: activityConfig{MaxAttempts: 1}, requiredMetric: metrics.ActivityPause.Name()},
+		{name: "HandoffPause", trace: []model.Event{model.Poll, model.Pause}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityPause.Name(), requiredCount: 1},
 		{name: "Unpause", trace: []model.Event{model.Poll, model.Pause, model.Unpause}, cfg: activityConfig{MaxAttempts: 1}, requiredMetric: metrics.ActivityUnpause.Name()},
+		{name: "HandoffUnpause", trace: []model.Event{model.Poll, model.Pause, model.Unpause}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityUnpause.Name(), requiredCount: 1},
 		{name: "Reset", trace: []model.Event{model.Poll, model.Reset}, cfg: activityConfig{MaxAttempts: 1}, requiredMetric: metrics.ActivityReset.Name()},
+		{name: "HandoffReset", trace: []model.Event{model.Poll, model.Reset}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityReset.Name(), requiredCount: 1},
 		{name: "UpdateOptions", trace: []model.Event{model.Poll, model.UpdateOptions}, cfg: activityConfig{MaxAttempts: 1}, requiredMetric: metrics.ActivityUpdateOptions.Name()},
+		{name: "HandoffUpdateOptions", trace: []model.Event{model.Poll, model.UpdateOptions}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityUpdateOptions.Name(), requiredCount: 1},
+		{name: "HandoffTerminalFailure", trace: []model.Event{model.Poll, model.Handoff, model.FailNonRetryably}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityFail.Name(), requiredCount: 1},
+		{name: "HandoffTerminalFailureByID", trace: []model.Event{model.Poll, model.Handoff, {Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: model.ServerFailureType}}}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityFail.Name(), requiredCount: 1},
+		{name: "HandoffRetryableTaskFailure", trace: []model.Event{model.Poll, model.Handoff, model.FailRetryably}, cfg: activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityTaskFail.Name(), requiredCount: 1},
+		{name: "HandoffCancel", trace: []model.Event{model.Poll, model.Handoff, model.RequestCancel, model.RespondCanceled}, cfg: activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}}, requiredMetric: metrics.ActivityCancel.Name(), requiredCount: 1},
 		{name: "Terminate", trace: []model.Event{model.Poll, model.Terminate}, cfg: activityConfig{MaxAttempts: 1}, saaOnly: true, requiredMetric: metrics.ActivityTerminate.Name()},
 	}
 	expectedTimeoutType := func(trace []model.Event) string {
@@ -371,6 +390,24 @@ func (s *activityParityTestSuite) TestMetrics() {
 			wfa, wfaNS := captureMetrics(t, sc, false)
 			if sc.requiredMetric != "" {
 				require.NotEmpty(t, wfa[sc.requiredMetric], "WFA must emit %s", sc.requiredMetric)
+			}
+			if sc.requiredCount > 0 {
+				require.Len(t, wfa[sc.requiredMetric], sc.requiredCount, "WFA operator metric must be emitted exactly once")
+				require.EqualValues(t, 1, wfa[sc.requiredMetric][0].Value)
+			}
+			if sc.name == "TerminalFailure" || strings.HasPrefix(sc.name, "HandoffTerminalFailure") {
+				for implementation, emitted := range map[string]recordings{"SAA": saa, "WFA": wfa} {
+					var failures []*metricstest.CapturedRecording
+					for _, recording := range emitted[metrics.ActivityPayloadSize.Name()] {
+						if recording.Tags["operation"] == metrics.HistoryRespondActivityTaskFailedScope {
+							failures = append(failures, recording)
+						}
+					}
+					require.Len(t, failures, 1, "%s must record the terminal failure payload exactly once", implementation)
+					value, ok := failures[0].Value.(int64)
+					require.True(t, ok)
+					require.Positive(t, value)
+				}
 			}
 			checkTags("WFA", wfa, wfaNS)
 			for _, metric := range catalog {

@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/chasm/lib/activity"
 	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/authorization"
@@ -2192,6 +2193,18 @@ func (s *standaloneActivityTestSuite) TestComplete() {
 func (s *standaloneActivityTestSuite) TestFail() {
 	env := s.newTestEnv()
 	t := s.T()
+
+	// A nil worker failure must still produce a consumable terminal failure after retries are exhausted.
+	t.Run("NilFailureWithRetriesExhausted", func(t *testing.T) {
+		env := newActivityParityEnv(t)
+		cfg := activityConfig{MaxAttempts: 1}
+		trace := []model.Event{model.Poll, {Type: model.RespondFailedType}}
+
+		h := newSAADriver(t, env, cfg).driveTrace(t, trace)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, h.terminalOutcome(t).status)
+		require.NotNil(t, h.describe(t).GetOutcome().GetFailure(),
+			"a standalone activity that failed without worker-supplied details must still expose a terminal failure")
+	})
 
 	t.Run("ByToken", func(t *testing.T) {
 		activityID := testcore.RandomizeStr(t.Name())

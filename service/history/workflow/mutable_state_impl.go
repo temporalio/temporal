@@ -3432,6 +3432,16 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionPausedEvent(event *historypb.H
 
 	// Invalidate all the pending activities. Do not mark individual activities as paused.
 	for _, ai := range ms.GetPendingActivityInfos() {
+		wf, wfCtx, err := ms.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return err
+		}
+		if wf != nil {
+			if err := wf.InvalidateActivityDispatch(wfCtx, ai.GetScheduledEventId()); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			activityInfo.Stamp = activityInfo.Stamp + 1
 			return nil
@@ -3505,6 +3515,14 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUnpausedEvent(event *historypb
 	// Reschedule any pending activities
 	// Note: workflow task is scheduled in the unpause API. So no need to schedule it here.
 	for _, ai := range ms.GetPendingActivityInfos() {
+		wf, wfCtx, err := ms.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return err
+		}
+		if wf != nil {
+			wf.ResumeActivityDispatch(wfCtx, ai.GetScheduledEventId())
+			continue
+		}
 		// Bump activity stamp to force replication so that the passive cluster can recreate the activity task.
 		if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			activityInfo.Stamp = activityInfo.Stamp + 1
@@ -7035,6 +7053,7 @@ func (ms *MutableStateImpl) ApplyChildWorkflowExecutionTimedOutEvent(
 }
 
 func (ms *MutableStateImpl) RetryActivity(
+	ctx context.Context,
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
 ) (enumspb.RetryState, error) {
@@ -7073,7 +7092,7 @@ func (ms *MutableStateImpl) RetryActivity(
 
 	// check workflow rules
 	if !ai.Paused {
-		ActivityMatchWorkflowRules(ms, ms.shard.GetTimeSource(), ms.logger, ai)
+		ActivityMatchWorkflowRules(ctx, ms, ms.shard.GetTimeSource(), ms.logger, ai)
 	}
 
 	// if activity is paused
@@ -10392,6 +10411,7 @@ func (ms *MutableStateImpl) SetSuccessorRunID(runID string) {
 // In this case this function return true.
 // If activity was not changed it will return false.
 func ActivityMatchWorkflowRules(
+	ctx context.Context,
 	ms historyi.MutableState,
 	timeSource clock.TimeSource,
 	logger log.Logger,
@@ -10429,7 +10449,7 @@ func ActivityMatchWorkflowRules(
 							RuleId: rule.GetSpec().GetId(),
 						},
 					}
-					if err = PauseActivity(ms, ai.ActivityId, pauseInfo); err != nil {
+					if err = PauseActivity(ctx, ms, ai.ActivityId, pauseInfo); err != nil {
 						logError(logger, "error pausing activity", ms.GetExecutionInfo(), ms.GetExecutionState(), tag.Error(err))
 					}
 					activityChanged = true
