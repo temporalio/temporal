@@ -1074,6 +1074,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingSignalExternalBlocksSkip
 func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingNexusOperationBlocksSkip() {
 	env := newNexusTestEnv(s.T(), true,
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(chasmnexus.EnableChasmWorkflowOperations, false),
 	)
 	tv := testvars.New(s.T())
 	ctx := s.Context()
@@ -1175,6 +1176,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HSMNexusRetryUsesWorkflowTime()
 	env := newNexusTestEnv(s.T(), true,
 		testcore.WithHistoryTaskRecorder(),
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(chasmnexus.EnableChasmWorkflowOperations, false),
 		testcore.WithDynamicConfig(nexusoperations.RetryPolicyInitialInterval, retryInterval),
 	)
 	tv := testvars.New(s.T())
