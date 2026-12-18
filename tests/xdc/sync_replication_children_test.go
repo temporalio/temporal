@@ -405,35 +405,6 @@ func (s *SyncReplicationTestSuite) TestPC_ParentClosePolicyHeldAcrossFailover() 
 	}, await.Options(await.Timeout(3*time.Minute), await.PollFixed(2*time.Second)))
 }
 
-// PC-2 = false: the policy is applied as soon as the parent closes, even unconfirmed (the parent
-// notification and the other close consumers stay held).
-func (s *SyncReplicationTestSuite) TestPC_ParentClosePolicyImmediateWhenFlagOff() {
-	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
-	defer cancel()
-	for _, c := range s.clusters {
-		s.T().Cleanup(c.OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationParentClosePolicyWaitsForClose, false))
-	}
-	ns := s.createBufferedEventsNamespace(ctx)
-	parentTQ, childTQ := s.newTQ(), s.newTQ()
-	parentID, childID := "pc-pcp-off-parent-"+uuid.NewString(), "pc-pcp-off-child-"+uuid.NewString()
-	parentRun, first := s.pcStartParent(ctx, ns, parentID, parentTQ)
-	s.pcRespond(ctx, 0, first, pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_TERMINATE, syncHeader("fail", 60_000)))
-	childRun := s.pcAwaitChild(ctx, 0, ns.Name, childID, time.Minute)
-	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, childTQ, time.Minute))
-	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute))
-	s.pcAwaitSynced(ctx, ns.Name, parentID, parentRun)
-
-	s.blockReplicationForWorkflow(1, parentID)
-	up := s.passiveDown(1, ns.ID, false)
-	defer up()
-	s.signalWorkflow(ctx, workflowSignal{Namespace: ns.Name, Execution: &commonpb.WorkflowExecution{WorkflowId: parentID}, SignalName: "close"})
-	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute), pcComplete("parent"))
-	await.Require(ctx, s.T(), func(t *await.T) {
-		_, _, st := s.runOnCluster(ctx, 0, ns.ID, childID, childRun)
-		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "flag off: TERMINATE applied before confirmation")
-	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
-}
-
 // Child continue-as-new: a replicated child's CAN close is held and its next run inherits replication;
 // the parent is notified once, by the last run, with that run's result.
 func (s *SyncReplicationTestSuite) TestPC_ChildContinueAsNew() {

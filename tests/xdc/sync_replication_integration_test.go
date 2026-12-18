@@ -280,3 +280,35 @@ func (s *SyncReplicationTestSuite) upd6(policy string) {
 	rb := s.syncUpdate(ctx, 1, ns.Name, wfID, "u-lost", "fail", 2000)
 	s.True(errors.As(rb.err, &nf), "retry on the closed winner: final answer, got %v", rb.err)
 }
+
+// TLA L_passiveloss_fail_opRel: the passive is permanently lost; a replicated CHILD completes while its
+// close is held (parent not notified, child still RUNNING in visibility). Only then does the operator
+// flip history.syncReplicationReleaseHeldAsAsync: the held close of the ALREADY CLOSED run is released
+// (durable async_released written on the closed run's mutable state, no new event), the parent records
+// the child's completion and visibility shows it closed.
+func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleasesCloseOfRunClosedWhileHeld() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parent, child, childTQ := s.parentWithReplicatedChild(ctx, ns, "int-oprel")
+
+	s.blockReplicationForWorkflow(1, child.GetWorkflowId()) // never drained: B is lost for this child
+	up := s.passiveDown(1, ns.ID, false)
+	defer up()
+	s.respondWFT(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, childTQ, time.Minute), completeWithResult("child-done"))
+	_, _, st := s.runOnCluster(ctx, 0, ns.ID, child.GetWorkflowId(), child.GetRunId())
+	s.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, st, "child closed on A")
+	time.Sleep(10 * time.Second) //nolint:forbidigo // held while the passive is lost
+	s.Empty(childCompletions(s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, parent)), "parent not notified while held")
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, s.visStatus(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId()))
+
+	s.T().Cleanup(s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, []string{"child-done"}, childCompletions(s.getWorkflowHistory(ctx, t.AssertionT(), 0, ns.Name, parent)),
+			"parent notified after the operator release")
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.visStatus(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId()))
+		ms := s.dbMutableState(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId())
+		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(),
+			"durable marker on the closed run")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+}

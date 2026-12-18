@@ -177,11 +177,8 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	case *tasks.CloseExecutionTask, *tasks.DeleteExecutionTask:
 		// Sync replication (G20): the close of a replicated run is not acted on before it is confirmed.
 		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
-			// Decision PC-2: with history.syncReplicationParentClosePolicyWaitsForClose=false the parent
-			// close policy is applied while the rest of the close stays held (default: it waits too).
-			if closeTask, ok := task.(*tasks.CloseExecutionTask); ok {
-				t.syncReplicationEarlyParentClosePolicy(ctx, closeTask)
-			}
+			// Decision PC-2 (settled by TLA-PC2-1): the parent close policy is part of the held close task;
+			// it is applied only after the parent's close is confirmed (no "immediate" mode).
 			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
 		}
 	default:

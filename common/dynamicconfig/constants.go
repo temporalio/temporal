@@ -3675,14 +3675,6 @@ never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets t
 parent that does not mention replication in its header is replicated with the parent's mode (the child's
 start is a sync start, its close is held, the parent's reaction is held). A header with mode "async" opts out.`,
 	)
-	SyncReplicationParentClosePolicyWaitsForClose = NewNamespaceBoolSetting(
-		"history.syncReplicationParentClosePolicyWaitsForClose",
-		true,
-		`SyncReplicationParentClosePolicyWaitsForClose (decision PC-2): when true, a replicated parent's
-parent-close-policy actions (terminate / request-cancel children) are held until the passive confirms
-the parent's close (G20). When false they are applied as soon as the parent closes, even if the close is
-not yet confirmed; the parent notification and the other close consumers stay held.`,
-	)
 	EnableSyncReplicationSignals = NewNamespaceBoolSetting(
 		"history.enableSyncReplicationSignals",
 		false,

@@ -487,7 +487,6 @@ type Config struct {
 	SyncReplicationReleaseHeldAsAsync        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationUpdateReapplyOntoClosed   dynamicconfig.StringPropertyFnWithNamespaceFilter
 	SyncReplicationChildInheritsParent       dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	SyncReplicationPCPWaitsForClose          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
 	EnableSyncReplicationUpdates             dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -956,7 +955,6 @@ func NewConfig(
 		SyncReplicationReleaseHeldAsAsync:        dynamicconfig.SyncReplicationReleaseHeldAsAsync.Get(dc),
 		SyncReplicationUpdateReapplyOntoClosed:   dynamicconfig.SyncReplicationUpdateReapplyOntoClosed.Get(dc),
 		SyncReplicationChildInheritsParent:       dynamicconfig.SyncReplicationChildInheritsParent.Get(dc),
-		SyncReplicationPCPWaitsForClose:          dynamicconfig.SyncReplicationParentClosePolicyWaitsForClose.Get(dc),
 		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
 		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),
 		EnableSyncReplicationUpdates:             dynamicconfig.EnableSyncReplicationUpdates.Get(dc),
