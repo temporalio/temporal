@@ -20,8 +20,10 @@ import (
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
+	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testutils"
@@ -373,6 +375,66 @@ func TestUpdateIndexSearchAttributes(t *testing.T) {
 			},
 			out: true,
 		},
+		{
+			name:       "initial is empty",
+			initialISA: nil,
+			cmISA: map[string]*persistencespb.IndexSearchAttributes{
+				"my-index-1": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Keyword01": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					},
+				},
+			},
+			expectedISA: map[string]*persistencespb.IndexSearchAttributes{
+				"my-index-1": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Keyword01": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					},
+				},
+			},
+			out: false,
+		},
+		{
+			name: "index absent from initial is left untouched",
+			initialISA: map[string]*persistencespb.IndexSearchAttributes{
+				"my-index-1": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Keyword01": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Keyword02": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Int01":     enumspb.INDEXED_VALUE_TYPE_INT,
+					},
+				},
+			},
+			cmISA: map[string]*persistencespb.IndexSearchAttributes{
+				"my-index-1": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Keyword01": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Keyword02": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Int01":     enumspb.INDEXED_VALUE_TYPE_INT,
+					},
+				},
+				"my-es-index": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Model": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					},
+				},
+			},
+			expectedISA: map[string]*persistencespb.IndexSearchAttributes{
+				"my-index-1": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Keyword01": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Keyword02": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"Int01":     enumspb.INDEXED_VALUE_TYPE_INT,
+					},
+				},
+				"my-es-index": &persistencespb.IndexSearchAttributes{
+					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
+						"Model": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					},
+				},
+			},
+			out: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -385,6 +447,59 @@ func TestUpdateIndexSearchAttributes(t *testing.T) {
 			out := updateIndexSearchAttributes(tc.initialISA, cm)
 			require.Equal(t, tc.out, out)
 			require.Equal(t, tc.expectedISA, cm.IndexSearchAttributes)
+		})
+	}
+}
+
+func TestBuildInitialIndexSearchAttributes(t *testing.T) {
+	sqlStore := config.DataStore{SQL: &config.SQL{DatabaseName: "temporal_visibility"}}
+	esStore := config.DataStore{
+		Elasticsearch: &esconfig.Config{Indices: map[string]string{esconfig.VisibilityAppName: "my-es-index"}},
+	}
+	expectedPool := sadefs.GetDBIndexSearchAttributes(nil).CustomSearchAttributes
+
+	testCases := []struct {
+		name         string
+		dataStores   []config.DataStore
+		esAliasMode  bool
+		expectedKeys []string
+	}{
+		{
+			name:         "SQL store is seeded",
+			dataStores:   []config.DataStore{sqlStore},
+			expectedKeys: []string{"temporal_visibility"},
+		},
+		{
+			name:        "Elasticsearch store is not seeded with aliasing disabled",
+			dataStores:  []config.DataStore{esStore},
+			esAliasMode: false,
+		},
+		{
+			name:         "Elasticsearch store is seeded with aliasing enabled",
+			dataStores:   []config.DataStore{esStore},
+			esAliasMode:  true,
+			expectedKeys: []string{"my-es-index"},
+		},
+		{
+			name:         "mixed stores with aliasing disabled",
+			dataStores:   []config.DataStore{sqlStore, esStore},
+			expectedKeys: []string{"temporal_visibility"},
+		},
+		{
+			name:         "mixed stores with aliasing enabled",
+			dataStores:   []config.DataStore{sqlStore, esStore},
+			esAliasMode:  true,
+			expectedKeys: []string{"temporal_visibility", "my-es-index"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := buildInitialIndexSearchAttributes(tc.dataStores, tc.esAliasMode, nil)
+			require.Len(t, result, len(tc.expectedKeys))
+			for _, key := range tc.expectedKeys {
+				require.Equal(t, expectedPool, result[key].CustomSearchAttributes)
+			}
 		})
 	}
 }
