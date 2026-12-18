@@ -100,21 +100,24 @@ func SpecOf(b *persistencespb.ReplicationBarrier, timeout time.Duration, origin 
 // OnActivityClosed moves a replicated activity's dispatch barrier to a completion barrier: the
 // workflow task that reacts to the result is held until the passive has the result.
 // Must be called inside the active transaction that closes the activity. No-op for activities
-// that did not ask for replication.
-func OnActivityClosed(ms MutableState, scheduledEventID int64, timeout time.Duration, now time.Time) {
+// that did not ask for replication. origin is the cluster running that transaction (NOT the
+// dispatch barrier's origin: after a failover the close is written by the new active, and a
+// completion barrier claiming the old origin would be released there receiver-side, unconfirmed).
+func OnActivityClosed(ms MutableState, scheduledEventID int64, timeout time.Duration, now time.Time, origin string) {
 	info := ms.GetExecutionInfo()
 	b, ok := info.GetReplicationBarriers()[ActDispatchKey(scheduledEventID)]
 	if !ok {
 		return
 	}
 	delete(info.ReplicationBarriers, ActDispatchKey(scheduledEventID))
-	AddBarrier(ms, ActCompleteKey(scheduledEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
+	AddBarrier(ms, ActCompleteKey(scheduledEventID), SpecOf(b, timeout, origin), now)
 }
 
 // OnChildClosed moves a replicated child's dispatch barrier to a completion barrier (the parent
 // workflow task reacting to the child's result is held). hold=false just drops it (e.g. the child
-// never started). No-op for children that did not ask for replication.
-func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout time.Duration, now time.Time) {
+// never started). No-op for children that did not ask for replication. origin: the cluster running
+// the closing transaction (see OnActivityClosed).
+func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout time.Duration, now time.Time, origin string) {
 	info := ms.GetExecutionInfo()
 	b, ok := info.GetReplicationBarriers()[ChildDispatchKey(initiatedEventID)]
 	if !ok {
@@ -122,7 +125,7 @@ func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout t
 	}
 	delete(info.ReplicationBarriers, ChildDispatchKey(initiatedEventID))
 	if hold {
-		AddBarrier(ms, ChildCompleteKey(initiatedEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
+		AddBarrier(ms, ChildCompleteKey(initiatedEventID), SpecOf(b, timeout, origin), now)
 	}
 }
 

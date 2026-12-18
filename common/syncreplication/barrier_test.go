@@ -16,7 +16,7 @@ type fakeMS struct {
 }
 
 func (f *fakeMS) GetExecutionInfo() *persistencespb.WorkflowExecutionInfo { return f.info }
-func (f *fakeMS) GetCurrentVersion() int64                                 { return f.version }
+func (f *fakeMS) GetCurrentVersion() int64                                { return f.version }
 func (f *fakeMS) NextTransitionCount() int64 {
 	h := f.info.GetTransitionHistory()
 	if len(h) == 0 {
@@ -49,12 +49,12 @@ func TestOnActivityClosed(t *testing.T) {
 	now := time.Unix(1000, 0)
 	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{TransitionHistory: []*persistencespb.VersionedTransition{vt(1, 3)}}, version: 1}
 
-	OnActivityClosed(ms, 9, time.Second, now)
+	OnActivityClosed(ms, 9, time.Second, now, "A")
 	require.Empty(t, ms.info.GetReplicationBarriers(), "non-replicated activity: no-op")
 
 	AddBarrier(ms, ActDispatchKey(9), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC, OriginCluster: "A"}, now)
 	ms.info.TransitionHistory = []*persistencespb.VersionedTransition{vt(1, 4)}
-	OnActivityClosed(ms, 9, time.Second, now)
+	OnActivityClosed(ms, 9, time.Second, now, "A")
 	require.NotContains(t, ms.info.GetReplicationBarriers(), ActDispatchKey(9))
 	c := ms.info.GetReplicationBarriers()[ActCompleteKey(9)]
 	require.NotNil(t, c, "completion barrier holds the reacting workflow task")
@@ -93,7 +93,9 @@ func TestLocalReleaseRules(t *testing.T) {
 	// FAIL never releases by time.
 	require.Equal(t, NotReleased, LocalRelease(base(nil), false, "A", history, now.Add(time.Hour)))
 	// ASYNC releases at its deadline (monotonic: time only moves forward).
-	async := base(func(b *persistencespb.ReplicationBarrier) { b.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC })
+	async := base(func(b *persistencespb.ReplicationBarrier) {
+		b.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+	})
 	require.Equal(t, NotReleased, LocalRelease(async, false, "A", history, now))
 	require.Equal(t, ReleasedDeadline, LocalRelease(async, false, "A", history, now.Add(time.Second)))
 
@@ -129,14 +131,14 @@ func TestOnChildClosed(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1000, 0)
 	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{TransitionHistory: []*persistencespb.VersionedTransition{vt(1, 3)}}, version: 1}
-	OnChildClosed(ms, 7, true, time.Second, now)
+	OnChildClosed(ms, 7, true, time.Second, now, "A")
 	require.Empty(t, ms.info.GetReplicationBarriers(), "non-replicated child: no-op")
 
 	AddBarrier(ms, ChildDispatchKey(7), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, OriginCluster: "A"}, now)
 	require.Len(t, ChildTaskBarriers(ms.info, 7), 1)
 	require.Empty(t, WorkflowTaskBarriers(ms.info), "a dispatch barrier does not hold the workflow task")
 
-	OnChildClosed(ms, 7, true, time.Second, now)
+	OnChildClosed(ms, 7, true, time.Second, now, "A")
 	require.Empty(t, ChildTaskBarriers(ms.info, 7))
 	got := WorkflowTaskBarriers(ms.info)
 	require.Len(t, got, 1)
@@ -144,7 +146,7 @@ func TestOnChildClosed(t *testing.T) {
 	require.Equal(t, "child-complete", KeyKind(got[0].Key))
 
 	AddBarrier(ms, ChildDispatchKey(9), Spec{OriginCluster: "A"}, now)
-	OnChildClosed(ms, 9, false, time.Second, now)
+	OnChildClosed(ms, 9, false, time.Second, now, "A")
 	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildCompleteKey(9), "child never started: nothing to hold")
 	require.NotContains(t, ms.info.GetReplicationBarriers(), ChildDispatchKey(9))
 }
@@ -157,4 +159,24 @@ func TestFailDispatchAt(t *testing.T) {
 	require.Nil(t, b.GetFailDispatchAt(), "default: hold, no fail-dispatch time")
 	b = AddBarrier(ms, ActDispatchKey(2), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, FailDispatchAfter: 3 * time.Second}, now)
 	require.True(t, now.Add(3*time.Second).Equal(b.GetFailDispatchAt().AsTime()))
+}
+
+// A completion barrier is written by the cluster that closes the activity / child. After a failover
+// that is the new active: it must carry ITS origin, or it would be released there by the
+// receiving-side rule without any confirmation (found by the harness, pc-partition-force-failover).
+func TestCompletionBarrierOriginIsTheClosingCluster(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000, 0)
+	ms := &fakeMS{info: &persistencespb.WorkflowExecutionInfo{TransitionHistory: []*persistencespb.VersionedTransition{vt(1, 3)}}, version: 2}
+	AddBarrier(ms, ChildDispatchKey(5), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, OriginCluster: "A"}, now)
+	AddBarrier(ms, ActDispatchKey(6), Spec{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL, OriginCluster: "A"}, now)
+	OnChildClosed(ms, 5, true, time.Second, now, "B")
+	OnActivityClosed(ms, 6, time.Second, now, "B")
+	for _, k := range []string{ChildCompleteKey(5), ActCompleteKey(6)} {
+		b := ms.info.GetReplicationBarriers()[k]
+		require.Equal(t, "B", b.GetOriginCluster(), k)
+		// B wrote the transition and has it locally: it must NOT be released receiver-side on B.
+		hist := append(ms.info.GetTransitionHistory(), b.GetVersionedTransition())
+		require.Equal(t, NotReleased, LocalRelease(b, false, "B", hist, now), k)
+	}
 }

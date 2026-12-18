@@ -10954,12 +10954,14 @@ func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64
 		return
 	}
 	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
-		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
 }
 
 // syncReplicationChildClosed moves a replicated child's dispatch barrier to a completion barrier
 // (hold=true) or drops it (hold=false). No-op for children without sync replication.
 func (ms *MutableStateImpl) syncReplicationChildClosed(initiatedEventID int64, hold bool) {
 	commonsyncreplication.OnChildClosed(ms, initiatedEventID, hold,
-		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
 }

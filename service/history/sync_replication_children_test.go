@@ -2,17 +2,23 @@ package history
 
 import (
 	"context"
+	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/persistence"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/syncreplication"
 	"go.temporal.io/server/service/history/tasks"
@@ -64,4 +70,21 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessStartChildExecution_Sy
 
 	resp := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
 	s.ErrorIs(resp.ExecutionErr, consts.ErrTaskRetry, "stale view: the child is not started here")
+}
+
+func TestSyncReplicationUnconfirmedLoser(t *testing.T) {
+	t.Parallel()
+	conflict := &historypb.HistoryEvent{Attributes: &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{
+		WorkflowExecutionTerminatedEventAttributes: &historypb.WorkflowExecutionTerminatedEventAttributes{
+			Reason: common.FailureReasonWorkflowTerminationDueToVersionConflict, Identity: consts.IdentityHistoryService}}}
+	userTerminate := &historypb.HistoryEvent{Attributes: &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{
+		WorkflowExecutionTerminatedEventAttributes: &historypb.WorkflowExecutionTerminatedEventAttributes{Reason: "by user", Identity: "me"}}}
+	withStart := func(b *persistencespb.ReplicationBarrier) *persistencespb.WorkflowExecutionInfo {
+		return &persistencespb.WorkflowExecutionInfo{ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{commonsyncreplication.KeyStart: b}}
+	}
+	require.True(t, syncReplicationUnconfirmedLoser(withStart(&persistencespb.ReplicationBarrier{}), conflict), "unconfirmed sync child that lost: suppressed")
+	require.False(t, syncReplicationUnconfirmedLoser(withStart(&persistencespb.ReplicationBarrier{Confirmed: true}), conflict), "confirmed run: delivered")
+	require.False(t, syncReplicationUnconfirmedLoser(withStart(&persistencespb.ReplicationBarrier{AsyncReleased: true}), conflict), "async-released: delivered")
+	require.False(t, syncReplicationUnconfirmedLoser(&persistencespb.WorkflowExecutionInfo{}, conflict), "not replicated: OSS behaviour")
+	require.False(t, syncReplicationUnconfirmedLoser(withStart(&persistencespb.ReplicationBarrier{}), userTerminate), "a real termination is delivered")
 }
