@@ -175,13 +175,14 @@ func (s *ExecutionMutableStateSuite) TestCreate_BrandNew_CurrentConflict() {
 		err.Msg = ""
 	}
 	s.DeepEqual(&p.CurrentWorkflowConditionFailedError{
-		Msg:              "",
-		RequestIDs:       newSnapshot.ExecutionState.RequestIds,
-		RunID:            newSnapshot.ExecutionState.RunId,
-		State:            newSnapshot.ExecutionState.State,
-		Status:           newSnapshot.ExecutionState.Status,
-		LastWriteVersion: lastWriteVersion,
-		StartTime:        timestamp.TimeValuePtr(newSnapshot.ExecutionState.StartTime),
+		Msg:                 "",
+		RequestIDs:          newSnapshot.ExecutionState.RequestIds,
+		RunID:               newSnapshot.ExecutionState.RunId,
+		FirstExecutionRunID: newSnapshot.ExecutionState.FirstExecutionRunId,
+		State:               newSnapshot.ExecutionState.State,
+		Status:              newSnapshot.ExecutionState.Status,
+		LastWriteVersion:    lastWriteVersion,
+		StartTime:           timestamp.TimeValuePtr(newSnapshot.ExecutionState.StartTime),
 	}, err)
 
 	// A failed CreateWorkflowExecution must not mutate the caller's snapshot. It previously leaked
@@ -305,13 +306,14 @@ func (s *ExecutionMutableStateSuite) TestCreate_Reuse_CurrentConflict() {
 		err.Msg = ""
 	}
 	s.DeepEqual(&p.CurrentWorkflowConditionFailedError{
-		Msg:              "",
-		RequestIDs:       prevSnapshot.ExecutionState.RequestIds,
-		RunID:            prevSnapshot.ExecutionState.RunId,
-		State:            prevSnapshot.ExecutionState.State,
-		Status:           prevSnapshot.ExecutionState.Status,
-		LastWriteVersion: prevLastWriteVersion,
-		StartTime:        timestamp.TimeValuePtr(prevSnapshot.ExecutionState.StartTime),
+		Msg:                 "",
+		RequestIDs:          prevSnapshot.ExecutionState.RequestIds,
+		RunID:               prevSnapshot.ExecutionState.RunId,
+		FirstExecutionRunID: prevSnapshot.ExecutionState.FirstExecutionRunId,
+		State:               prevSnapshot.ExecutionState.State,
+		Status:              prevSnapshot.ExecutionState.Status,
+		LastWriteVersion:    prevLastWriteVersion,
+		StartTime:           timestamp.TimeValuePtr(prevSnapshot.ExecutionState.StartTime),
 	}, err)
 
 	// A failed CreateWorkflowExecution must not mutate the caller's snapshot. It previously leaked
