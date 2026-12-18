@@ -752,6 +752,115 @@ func (*AwaitBlockResponse) Descriptor() ([]byte, []int) {
 	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{8}
 }
 
+type UnblockFailpointRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The key and scope of the registration.
+	Target *Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// A name from the declared error catalog. Set at most one of error_name and error_message.
+	ErrorName *wrapperspb.StringValue `protobuf:"bytes,2,opt,name=error_name,json=errorName,proto3" json:"error_name,omitempty"`
+	// A free-form error message. If both error fields are unset, the execution proceeds without an error.
+	ErrorMessage *wrapperspb.StringValue `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	// Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+	// retry after a lost response does not release another execution. Empty turns this off.
+	RequestId     string `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnblockFailpointRequest) Reset() {
+	*x = UnblockFailpointRequest{}
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnblockFailpointRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnblockFailpointRequest) ProtoMessage() {}
+
+func (x *UnblockFailpointRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnblockFailpointRequest.ProtoReflect.Descriptor instead.
+func (*UnblockFailpointRequest) Descriptor() ([]byte, []int) {
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *UnblockFailpointRequest) GetTarget() *Target {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *UnblockFailpointRequest) GetErrorName() *wrapperspb.StringValue {
+	if x != nil {
+		return x.ErrorName
+	}
+	return nil
+}
+
+func (x *UnblockFailpointRequest) GetErrorMessage() *wrapperspb.StringValue {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return nil
+}
+
+func (x *UnblockFailpointRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+type UnblockFailpointResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnblockFailpointResponse) Reset() {
+	*x = UnblockFailpointResponse{}
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnblockFailpointResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnblockFailpointResponse) ProtoMessage() {}
+
+func (x *UnblockFailpointResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnblockFailpointResponse.ProtoReflect.Descriptor instead.
+func (*UnblockFailpointResponse) Descriptor() ([]byte, []int) {
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{10}
+}
+
 type InjectPanicRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The key and scope of the registration.
@@ -768,7 +877,7 @@ type InjectPanicRequest struct {
 
 func (x *InjectPanicRequest) Reset() {
 	*x = InjectPanicRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[9]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -780,7 +889,7 @@ func (x *InjectPanicRequest) String() string {
 func (*InjectPanicRequest) ProtoMessage() {}
 
 func (x *InjectPanicRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[9]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -793,7 +902,7 @@ func (x *InjectPanicRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InjectPanicRequest.ProtoReflect.Descriptor instead.
 func (*InjectPanicRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{9}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *InjectPanicRequest) GetTarget() *Target {
@@ -832,7 +941,7 @@ type InjectPanicResponse struct {
 
 func (x *InjectPanicResponse) Reset() {
 	*x = InjectPanicResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[10]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -844,7 +953,7 @@ func (x *InjectPanicResponse) String() string {
 func (*InjectPanicResponse) ProtoMessage() {}
 
 func (x *InjectPanicResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[10]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -857,7 +966,7 @@ func (x *InjectPanicResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InjectPanicResponse.ProtoReflect.Descriptor instead.
 func (*InjectPanicResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{10}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{12}
 }
 
 type InjectPauseRequest struct {
@@ -876,7 +985,7 @@ type InjectPauseRequest struct {
 
 func (x *InjectPauseRequest) Reset() {
 	*x = InjectPauseRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[11]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -888,7 +997,7 @@ func (x *InjectPauseRequest) String() string {
 func (*InjectPauseRequest) ProtoMessage() {}
 
 func (x *InjectPauseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[11]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -901,7 +1010,7 @@ func (x *InjectPauseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InjectPauseRequest.ProtoReflect.Descriptor instead.
 func (*InjectPauseRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{11}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *InjectPauseRequest) GetTarget() *Target {
@@ -940,7 +1049,7 @@ type InjectPauseResponse struct {
 
 func (x *InjectPauseResponse) Reset() {
 	*x = InjectPauseResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[12]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -952,7 +1061,7 @@ func (x *InjectPauseResponse) String() string {
 func (*InjectPauseResponse) ProtoMessage() {}
 
 func (x *InjectPauseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[12]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -965,7 +1074,7 @@ func (x *InjectPauseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InjectPauseResponse.ProtoReflect.Descriptor instead.
 func (*InjectPauseResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{12}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{14}
 }
 
 type EnableSwitchRequest struct {
@@ -982,7 +1091,7 @@ type EnableSwitchRequest struct {
 
 func (x *EnableSwitchRequest) Reset() {
 	*x = EnableSwitchRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[13]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -994,7 +1103,7 @@ func (x *EnableSwitchRequest) String() string {
 func (*EnableSwitchRequest) ProtoMessage() {}
 
 func (x *EnableSwitchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[13]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1007,7 +1116,7 @@ func (x *EnableSwitchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableSwitchRequest.ProtoReflect.Descriptor instead.
 func (*EnableSwitchRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{13}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *EnableSwitchRequest) GetTarget() *Target {
@@ -1039,7 +1148,7 @@ type EnableSwitchResponse struct {
 
 func (x *EnableSwitchResponse) Reset() {
 	*x = EnableSwitchResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[14]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1051,7 +1160,7 @@ func (x *EnableSwitchResponse) String() string {
 func (*EnableSwitchResponse) ProtoMessage() {}
 
 func (x *EnableSwitchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[14]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1064,7 +1173,7 @@ func (x *EnableSwitchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableSwitchResponse.ProtoReflect.Descriptor instead.
 func (*EnableSwitchResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{14}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{16}
 }
 
 type DisableFailpointRequest struct {
@@ -1077,7 +1186,7 @@ type DisableFailpointRequest struct {
 
 func (x *DisableFailpointRequest) Reset() {
 	*x = DisableFailpointRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[15]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1089,7 +1198,7 @@ func (x *DisableFailpointRequest) String() string {
 func (*DisableFailpointRequest) ProtoMessage() {}
 
 func (x *DisableFailpointRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[15]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1102,7 +1211,7 @@ func (x *DisableFailpointRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableFailpointRequest.ProtoReflect.Descriptor instead.
 func (*DisableFailpointRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{15}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *DisableFailpointRequest) GetTarget() *Target {
@@ -1120,7 +1229,7 @@ type DisableFailpointResponse struct {
 
 func (x *DisableFailpointResponse) Reset() {
 	*x = DisableFailpointResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[16]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1132,7 +1241,7 @@ func (x *DisableFailpointResponse) String() string {
 func (*DisableFailpointResponse) ProtoMessage() {}
 
 func (x *DisableFailpointResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[16]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1145,7 +1254,7 @@ func (x *DisableFailpointResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableFailpointResponse.ProtoReflect.Descriptor instead.
 func (*DisableFailpointResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{16}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{18}
 }
 
 type DisableAllFailpointsRequest struct {
@@ -1156,7 +1265,7 @@ type DisableAllFailpointsRequest struct {
 
 func (x *DisableAllFailpointsRequest) Reset() {
 	*x = DisableAllFailpointsRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[17]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1168,7 +1277,7 @@ func (x *DisableAllFailpointsRequest) String() string {
 func (*DisableAllFailpointsRequest) ProtoMessage() {}
 
 func (x *DisableAllFailpointsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[17]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1181,7 +1290,7 @@ func (x *DisableAllFailpointsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableAllFailpointsRequest.ProtoReflect.Descriptor instead.
 func (*DisableAllFailpointsRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{17}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{19}
 }
 
 type DisableAllFailpointsResponse struct {
@@ -1192,7 +1301,7 @@ type DisableAllFailpointsResponse struct {
 
 func (x *DisableAllFailpointsResponse) Reset() {
 	*x = DisableAllFailpointsResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[18]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1204,7 +1313,7 @@ func (x *DisableAllFailpointsResponse) String() string {
 func (*DisableAllFailpointsResponse) ProtoMessage() {}
 
 func (x *DisableAllFailpointsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[18]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1217,7 +1326,7 @@ func (x *DisableAllFailpointsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableAllFailpointsResponse.ProtoReflect.Descriptor instead.
 func (*DisableAllFailpointsResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{18}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{20}
 }
 
 type ListFailpointsRequest struct {
@@ -1232,7 +1341,7 @@ type ListFailpointsRequest struct {
 
 func (x *ListFailpointsRequest) Reset() {
 	*x = ListFailpointsRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[19]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1244,7 +1353,7 @@ func (x *ListFailpointsRequest) String() string {
 func (*ListFailpointsRequest) ProtoMessage() {}
 
 func (x *ListFailpointsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[19]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1257,7 +1366,7 @@ func (x *ListFailpointsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFailpointsRequest.ProtoReflect.Descriptor instead.
 func (*ListFailpointsRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{19}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListFailpointsRequest) GetPageSize() int32 {
@@ -1286,7 +1395,7 @@ type ListFailpointsResponse struct {
 
 func (x *ListFailpointsResponse) Reset() {
 	*x = ListFailpointsResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[20]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1298,7 +1407,7 @@ func (x *ListFailpointsResponse) String() string {
 func (*ListFailpointsResponse) ProtoMessage() {}
 
 func (x *ListFailpointsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[20]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1311,7 +1420,7 @@ func (x *ListFailpointsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFailpointsResponse.ProtoReflect.Descriptor instead.
 func (*ListFailpointsResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{20}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ListFailpointsResponse) GetFailpoints() []*FailpointInfo {
@@ -1338,7 +1447,7 @@ type ApplyRulesRequest struct {
 
 func (x *ApplyRulesRequest) Reset() {
 	*x = ApplyRulesRequest{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[21]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1350,7 +1459,7 @@ func (x *ApplyRulesRequest) String() string {
 func (*ApplyRulesRequest) ProtoMessage() {}
 
 func (x *ApplyRulesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[21]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1363,7 +1472,7 @@ func (x *ApplyRulesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRulesRequest.ProtoReflect.Descriptor instead.
 func (*ApplyRulesRequest) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{21}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ApplyRulesRequest) GetRulesJson() string {
@@ -1381,7 +1490,7 @@ type ApplyRulesResponse struct {
 
 func (x *ApplyRulesResponse) Reset() {
 	*x = ApplyRulesResponse{}
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[22]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1393,7 +1502,7 @@ func (x *ApplyRulesResponse) String() string {
 func (*ApplyRulesResponse) ProtoMessage() {}
 
 func (x *ApplyRulesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[22]
+	mi := &file_testx_failpointservice_v1_failpointservice_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1406,7 +1515,7 @@ func (x *ApplyRulesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyRulesResponse.ProtoReflect.Descriptor instead.
 func (*ApplyRulesResponse) Descriptor() ([]byte, []int) {
-	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{22}
+	return file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP(), []int{24}
 }
 
 var File_testx_failpointservice_v1_failpointservice_proto protoreflect.FileDescriptor
@@ -1460,7 +1569,15 @@ const file_testx_failpointservice_v1_failpointservice_proto_rawDesc = "" +
 	"\x13InjectBlockResponse\"N\n" +
 	"\x11AwaitBlockRequest\x129\n" +
 	"\x06target\x18\x01 \x01(\v2!.testx.failpointservice.v1.TargetR\x06target\"\x14\n" +
-	"\x12AwaitBlockResponse\"\xd8\x01\n" +
+	"\x12AwaitBlockResponse\"\xf3\x01\n" +
+	"\x17UnblockFailpointRequest\x129\n" +
+	"\x06target\x18\x01 \x01(\v2!.testx.failpointservice.v1.TargetR\x06target\x12;\n" +
+	"\n" +
+	"error_name\x18\x02 \x01(\v2\x1c.google.protobuf.StringValueR\terrorName\x12A\n" +
+	"\rerror_message\x18\x03 \x01(\v2\x1c.google.protobuf.StringValueR\ferrorMessage\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x04 \x01(\tR\trequestId\"\x1a\n" +
+	"\x18UnblockFailpointResponse\"\xd8\x01\n" +
 	"\x12InjectPanicRequest\x129\n" +
 	"\x06target\x18\x01 \x01(\v2!.testx.failpointservice.v1.TargetR\x06target\x12N\n" +
 	"\n" +
@@ -1525,12 +1642,14 @@ const file_testx_failpointservice_v1_failpointservice_proto_rawDesc = "" +
 	"\x16FAILPOINT_ACTION_BLOCK\x10\x03\x12\x1a\n" +
 	"\x16FAILPOINT_ACTION_PANIC\x10\x04\x12\x1a\n" +
 	"\x16FAILPOINT_ACTION_PAUSE\x10\x05\x12\x19\n" +
-	"\x15FAILPOINT_ACTION_CALL\x10\x062\x92\t\n" +
+	"\x15FAILPOINT_ACTION_CALL\x10\x062\x8f\n" +
+	"\n" +
 	"\x10FailpointService\x12o\n" +
 	"\fInjectReturn\x12..testx.failpointservice.v1.InjectReturnRequest\x1a/.testx.failpointservice.v1.InjectReturnResponse\x12l\n" +
 	"\vInjectBlock\x12-.testx.failpointservice.v1.InjectBlockRequest\x1a..testx.failpointservice.v1.InjectBlockResponse\x12i\n" +
 	"\n" +
-	"AwaitBlock\x12,.testx.failpointservice.v1.AwaitBlockRequest\x1a-.testx.failpointservice.v1.AwaitBlockResponse\x12l\n" +
+	"AwaitBlock\x12,.testx.failpointservice.v1.AwaitBlockRequest\x1a-.testx.failpointservice.v1.AwaitBlockResponse\x12{\n" +
+	"\x10UnblockFailpoint\x122.testx.failpointservice.v1.UnblockFailpointRequest\x1a3.testx.failpointservice.v1.UnblockFailpointResponse\x12l\n" +
 	"\vInjectPanic\x12-.testx.failpointservice.v1.InjectPanicRequest\x1a..testx.failpointservice.v1.InjectPanicResponse\x12l\n" +
 	"\vInjectPause\x12-.testx.failpointservice.v1.InjectPauseRequest\x1a..testx.failpointservice.v1.InjectPauseResponse\x12o\n" +
 	"\fEnableSwitch\x12..testx.failpointservice.v1.EnableSwitchRequest\x1a/.testx.failpointservice.v1.EnableSwitchResponse\x12{\n" +
@@ -1553,7 +1672,7 @@ func file_testx_failpointservice_v1_failpointservice_proto_rawDescGZIP() []byte 
 }
 
 var file_testx_failpointservice_v1_failpointservice_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_testx_failpointservice_v1_failpointservice_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_testx_failpointservice_v1_failpointservice_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_testx_failpointservice_v1_failpointservice_proto_goTypes = []any{
 	(FailpointRecurrence)(0),             // 0: testx.failpointservice.v1.FailpointRecurrence
 	(FailpointKeyKind)(0),                // 1: testx.failpointservice.v1.FailpointKeyKind
@@ -1568,28 +1687,30 @@ var file_testx_failpointservice_v1_failpointservice_proto_goTypes = []any{
 	(*InjectBlockResponse)(nil),          // 10: testx.failpointservice.v1.InjectBlockResponse
 	(*AwaitBlockRequest)(nil),            // 11: testx.failpointservice.v1.AwaitBlockRequest
 	(*AwaitBlockResponse)(nil),           // 12: testx.failpointservice.v1.AwaitBlockResponse
-	(*InjectPanicRequest)(nil),           // 13: testx.failpointservice.v1.InjectPanicRequest
-	(*InjectPanicResponse)(nil),          // 14: testx.failpointservice.v1.InjectPanicResponse
-	(*InjectPauseRequest)(nil),           // 15: testx.failpointservice.v1.InjectPauseRequest
-	(*InjectPauseResponse)(nil),          // 16: testx.failpointservice.v1.InjectPauseResponse
-	(*EnableSwitchRequest)(nil),          // 17: testx.failpointservice.v1.EnableSwitchRequest
-	(*EnableSwitchResponse)(nil),         // 18: testx.failpointservice.v1.EnableSwitchResponse
-	(*DisableFailpointRequest)(nil),      // 19: testx.failpointservice.v1.DisableFailpointRequest
-	(*DisableFailpointResponse)(nil),     // 20: testx.failpointservice.v1.DisableFailpointResponse
-	(*DisableAllFailpointsRequest)(nil),  // 21: testx.failpointservice.v1.DisableAllFailpointsRequest
-	(*DisableAllFailpointsResponse)(nil), // 22: testx.failpointservice.v1.DisableAllFailpointsResponse
-	(*ListFailpointsRequest)(nil),        // 23: testx.failpointservice.v1.ListFailpointsRequest
-	(*ListFailpointsResponse)(nil),       // 24: testx.failpointservice.v1.ListFailpointsResponse
-	(*ApplyRulesRequest)(nil),            // 25: testx.failpointservice.v1.ApplyRulesRequest
-	(*ApplyRulesResponse)(nil),           // 26: testx.failpointservice.v1.ApplyRulesResponse
-	nil,                                  // 27: testx.failpointservice.v1.Target.ScopeEntry
-	nil,                                  // 28: testx.failpointservice.v1.Registration.ScopeEntry
-	(*wrapperspb.StringValue)(nil),       // 29: google.protobuf.StringValue
-	(*durationpb.Duration)(nil),          // 30: google.protobuf.Duration
+	(*UnblockFailpointRequest)(nil),      // 13: testx.failpointservice.v1.UnblockFailpointRequest
+	(*UnblockFailpointResponse)(nil),     // 14: testx.failpointservice.v1.UnblockFailpointResponse
+	(*InjectPanicRequest)(nil),           // 15: testx.failpointservice.v1.InjectPanicRequest
+	(*InjectPanicResponse)(nil),          // 16: testx.failpointservice.v1.InjectPanicResponse
+	(*InjectPauseRequest)(nil),           // 17: testx.failpointservice.v1.InjectPauseRequest
+	(*InjectPauseResponse)(nil),          // 18: testx.failpointservice.v1.InjectPauseResponse
+	(*EnableSwitchRequest)(nil),          // 19: testx.failpointservice.v1.EnableSwitchRequest
+	(*EnableSwitchResponse)(nil),         // 20: testx.failpointservice.v1.EnableSwitchResponse
+	(*DisableFailpointRequest)(nil),      // 21: testx.failpointservice.v1.DisableFailpointRequest
+	(*DisableFailpointResponse)(nil),     // 22: testx.failpointservice.v1.DisableFailpointResponse
+	(*DisableAllFailpointsRequest)(nil),  // 23: testx.failpointservice.v1.DisableAllFailpointsRequest
+	(*DisableAllFailpointsResponse)(nil), // 24: testx.failpointservice.v1.DisableAllFailpointsResponse
+	(*ListFailpointsRequest)(nil),        // 25: testx.failpointservice.v1.ListFailpointsRequest
+	(*ListFailpointsResponse)(nil),       // 26: testx.failpointservice.v1.ListFailpointsResponse
+	(*ApplyRulesRequest)(nil),            // 27: testx.failpointservice.v1.ApplyRulesRequest
+	(*ApplyRulesResponse)(nil),           // 28: testx.failpointservice.v1.ApplyRulesResponse
+	nil,                                  // 29: testx.failpointservice.v1.Target.ScopeEntry
+	nil,                                  // 30: testx.failpointservice.v1.Registration.ScopeEntry
+	(*wrapperspb.StringValue)(nil),       // 31: google.protobuf.StringValue
+	(*durationpb.Duration)(nil),          // 32: google.protobuf.Duration
 }
 var file_testx_failpointservice_v1_failpointservice_proto_depIdxs = []int32{
-	27, // 0: testx.failpointservice.v1.Target.scope:type_name -> testx.failpointservice.v1.Target.ScopeEntry
-	28, // 1: testx.failpointservice.v1.Registration.scope:type_name -> testx.failpointservice.v1.Registration.ScopeEntry
+	29, // 0: testx.failpointservice.v1.Target.scope:type_name -> testx.failpointservice.v1.Target.ScopeEntry
+	30, // 1: testx.failpointservice.v1.Registration.scope:type_name -> testx.failpointservice.v1.Registration.ScopeEntry
 	3,  // 2: testx.failpointservice.v1.Registration.action:type_name -> testx.failpointservice.v1.FailpointAction
 	0,  // 3: testx.failpointservice.v1.Registration.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
 	1,  // 4: testx.failpointservice.v1.FailpointInfo.kind:type_name -> testx.failpointservice.v1.FailpointKeyKind
@@ -1597,45 +1718,50 @@ var file_testx_failpointservice_v1_failpointservice_proto_depIdxs = []int32{
 	5,  // 6: testx.failpointservice.v1.FailpointInfo.registrations:type_name -> testx.failpointservice.v1.Registration
 	4,  // 7: testx.failpointservice.v1.InjectReturnRequest.target:type_name -> testx.failpointservice.v1.Target
 	0,  // 8: testx.failpointservice.v1.InjectReturnRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	29, // 9: testx.failpointservice.v1.InjectReturnRequest.error_name:type_name -> google.protobuf.StringValue
-	29, // 10: testx.failpointservice.v1.InjectReturnRequest.error_message:type_name -> google.protobuf.StringValue
+	31, // 9: testx.failpointservice.v1.InjectReturnRequest.error_name:type_name -> google.protobuf.StringValue
+	31, // 10: testx.failpointservice.v1.InjectReturnRequest.error_message:type_name -> google.protobuf.StringValue
 	4,  // 11: testx.failpointservice.v1.InjectBlockRequest.target:type_name -> testx.failpointservice.v1.Target
 	0,  // 12: testx.failpointservice.v1.InjectBlockRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
 	4,  // 13: testx.failpointservice.v1.AwaitBlockRequest.target:type_name -> testx.failpointservice.v1.Target
-	4,  // 14: testx.failpointservice.v1.InjectPanicRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 15: testx.failpointservice.v1.InjectPanicRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	4,  // 16: testx.failpointservice.v1.InjectPauseRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 17: testx.failpointservice.v1.InjectPauseRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	30, // 18: testx.failpointservice.v1.InjectPauseRequest.duration:type_name -> google.protobuf.Duration
-	4,  // 19: testx.failpointservice.v1.EnableSwitchRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 20: testx.failpointservice.v1.EnableSwitchRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	4,  // 21: testx.failpointservice.v1.DisableFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
-	6,  // 22: testx.failpointservice.v1.ListFailpointsResponse.failpoints:type_name -> testx.failpointservice.v1.FailpointInfo
-	7,  // 23: testx.failpointservice.v1.FailpointService.InjectReturn:input_type -> testx.failpointservice.v1.InjectReturnRequest
-	9,  // 24: testx.failpointservice.v1.FailpointService.InjectBlock:input_type -> testx.failpointservice.v1.InjectBlockRequest
-	11, // 25: testx.failpointservice.v1.FailpointService.AwaitBlock:input_type -> testx.failpointservice.v1.AwaitBlockRequest
-	13, // 26: testx.failpointservice.v1.FailpointService.InjectPanic:input_type -> testx.failpointservice.v1.InjectPanicRequest
-	15, // 27: testx.failpointservice.v1.FailpointService.InjectPause:input_type -> testx.failpointservice.v1.InjectPauseRequest
-	17, // 28: testx.failpointservice.v1.FailpointService.EnableSwitch:input_type -> testx.failpointservice.v1.EnableSwitchRequest
-	19, // 29: testx.failpointservice.v1.FailpointService.DisableFailpoint:input_type -> testx.failpointservice.v1.DisableFailpointRequest
-	21, // 30: testx.failpointservice.v1.FailpointService.DisableAllFailpoints:input_type -> testx.failpointservice.v1.DisableAllFailpointsRequest
-	23, // 31: testx.failpointservice.v1.FailpointService.ListFailpoints:input_type -> testx.failpointservice.v1.ListFailpointsRequest
-	25, // 32: testx.failpointservice.v1.FailpointService.ApplyRules:input_type -> testx.failpointservice.v1.ApplyRulesRequest
-	8,  // 33: testx.failpointservice.v1.FailpointService.InjectReturn:output_type -> testx.failpointservice.v1.InjectReturnResponse
-	10, // 34: testx.failpointservice.v1.FailpointService.InjectBlock:output_type -> testx.failpointservice.v1.InjectBlockResponse
-	12, // 35: testx.failpointservice.v1.FailpointService.AwaitBlock:output_type -> testx.failpointservice.v1.AwaitBlockResponse
-	14, // 36: testx.failpointservice.v1.FailpointService.InjectPanic:output_type -> testx.failpointservice.v1.InjectPanicResponse
-	16, // 37: testx.failpointservice.v1.FailpointService.InjectPause:output_type -> testx.failpointservice.v1.InjectPauseResponse
-	18, // 38: testx.failpointservice.v1.FailpointService.EnableSwitch:output_type -> testx.failpointservice.v1.EnableSwitchResponse
-	20, // 39: testx.failpointservice.v1.FailpointService.DisableFailpoint:output_type -> testx.failpointservice.v1.DisableFailpointResponse
-	22, // 40: testx.failpointservice.v1.FailpointService.DisableAllFailpoints:output_type -> testx.failpointservice.v1.DisableAllFailpointsResponse
-	24, // 41: testx.failpointservice.v1.FailpointService.ListFailpoints:output_type -> testx.failpointservice.v1.ListFailpointsResponse
-	26, // 42: testx.failpointservice.v1.FailpointService.ApplyRules:output_type -> testx.failpointservice.v1.ApplyRulesResponse
-	33, // [33:43] is the sub-list for method output_type
-	23, // [23:33] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	4,  // 14: testx.failpointservice.v1.UnblockFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
+	31, // 15: testx.failpointservice.v1.UnblockFailpointRequest.error_name:type_name -> google.protobuf.StringValue
+	31, // 16: testx.failpointservice.v1.UnblockFailpointRequest.error_message:type_name -> google.protobuf.StringValue
+	4,  // 17: testx.failpointservice.v1.InjectPanicRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 18: testx.failpointservice.v1.InjectPanicRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	4,  // 19: testx.failpointservice.v1.InjectPauseRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 20: testx.failpointservice.v1.InjectPauseRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	32, // 21: testx.failpointservice.v1.InjectPauseRequest.duration:type_name -> google.protobuf.Duration
+	4,  // 22: testx.failpointservice.v1.EnableSwitchRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 23: testx.failpointservice.v1.EnableSwitchRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	4,  // 24: testx.failpointservice.v1.DisableFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
+	6,  // 25: testx.failpointservice.v1.ListFailpointsResponse.failpoints:type_name -> testx.failpointservice.v1.FailpointInfo
+	7,  // 26: testx.failpointservice.v1.FailpointService.InjectReturn:input_type -> testx.failpointservice.v1.InjectReturnRequest
+	9,  // 27: testx.failpointservice.v1.FailpointService.InjectBlock:input_type -> testx.failpointservice.v1.InjectBlockRequest
+	11, // 28: testx.failpointservice.v1.FailpointService.AwaitBlock:input_type -> testx.failpointservice.v1.AwaitBlockRequest
+	13, // 29: testx.failpointservice.v1.FailpointService.UnblockFailpoint:input_type -> testx.failpointservice.v1.UnblockFailpointRequest
+	15, // 30: testx.failpointservice.v1.FailpointService.InjectPanic:input_type -> testx.failpointservice.v1.InjectPanicRequest
+	17, // 31: testx.failpointservice.v1.FailpointService.InjectPause:input_type -> testx.failpointservice.v1.InjectPauseRequest
+	19, // 32: testx.failpointservice.v1.FailpointService.EnableSwitch:input_type -> testx.failpointservice.v1.EnableSwitchRequest
+	21, // 33: testx.failpointservice.v1.FailpointService.DisableFailpoint:input_type -> testx.failpointservice.v1.DisableFailpointRequest
+	23, // 34: testx.failpointservice.v1.FailpointService.DisableAllFailpoints:input_type -> testx.failpointservice.v1.DisableAllFailpointsRequest
+	25, // 35: testx.failpointservice.v1.FailpointService.ListFailpoints:input_type -> testx.failpointservice.v1.ListFailpointsRequest
+	27, // 36: testx.failpointservice.v1.FailpointService.ApplyRules:input_type -> testx.failpointservice.v1.ApplyRulesRequest
+	8,  // 37: testx.failpointservice.v1.FailpointService.InjectReturn:output_type -> testx.failpointservice.v1.InjectReturnResponse
+	10, // 38: testx.failpointservice.v1.FailpointService.InjectBlock:output_type -> testx.failpointservice.v1.InjectBlockResponse
+	12, // 39: testx.failpointservice.v1.FailpointService.AwaitBlock:output_type -> testx.failpointservice.v1.AwaitBlockResponse
+	14, // 40: testx.failpointservice.v1.FailpointService.UnblockFailpoint:output_type -> testx.failpointservice.v1.UnblockFailpointResponse
+	16, // 41: testx.failpointservice.v1.FailpointService.InjectPanic:output_type -> testx.failpointservice.v1.InjectPanicResponse
+	18, // 42: testx.failpointservice.v1.FailpointService.InjectPause:output_type -> testx.failpointservice.v1.InjectPauseResponse
+	20, // 43: testx.failpointservice.v1.FailpointService.EnableSwitch:output_type -> testx.failpointservice.v1.EnableSwitchResponse
+	22, // 44: testx.failpointservice.v1.FailpointService.DisableFailpoint:output_type -> testx.failpointservice.v1.DisableFailpointResponse
+	24, // 45: testx.failpointservice.v1.FailpointService.DisableAllFailpoints:output_type -> testx.failpointservice.v1.DisableAllFailpointsResponse
+	26, // 46: testx.failpointservice.v1.FailpointService.ListFailpoints:output_type -> testx.failpointservice.v1.ListFailpointsResponse
+	28, // 47: testx.failpointservice.v1.FailpointService.ApplyRules:output_type -> testx.failpointservice.v1.ApplyRulesResponse
+	37, // [37:48] is the sub-list for method output_type
+	26, // [26:37] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_testx_failpointservice_v1_failpointservice_proto_init() }
@@ -1649,7 +1775,7 @@ func file_testx_failpointservice_v1_failpointservice_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_testx_failpointservice_v1_failpointservice_proto_rawDesc), len(file_testx_failpointservice_v1_failpointservice_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   25,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

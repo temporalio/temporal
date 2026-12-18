@@ -22,6 +22,7 @@ const (
 	FailpointService_InjectReturn_FullMethodName         = "/testx.failpointservice.v1.FailpointService/InjectReturn"
 	FailpointService_InjectBlock_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectBlock"
 	FailpointService_AwaitBlock_FullMethodName           = "/testx.failpointservice.v1.FailpointService/AwaitBlock"
+	FailpointService_UnblockFailpoint_FullMethodName     = "/testx.failpointservice.v1.FailpointService/UnblockFailpoint"
 	FailpointService_InjectPanic_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectPanic"
 	FailpointService_InjectPause_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectPause"
 	FailpointService_EnableSwitch_FullMethodName         = "/testx.failpointservice.v1.FailpointService/EnableSwitch"
@@ -41,6 +42,9 @@ type FailpointServiceClient interface {
 	InjectBlock(ctx context.Context, in *InjectBlockRequest, opts ...grpc.CallOption) (*InjectBlockResponse, error)
 	// Waits for the specified block to be reached.
 	AwaitBlock(ctx context.Context, in *AwaitBlockRequest, opts ...grpc.CallOption) (*AwaitBlockResponse, error)
+	// Releases the longest-waiting execution held by the block registration at the exact target scope.
+	// The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+	UnblockFailpoint(ctx context.Context, in *UnblockFailpointRequest, opts ...grpc.CallOption) (*UnblockFailpointResponse, error)
 	// Configures a fault key to panic with the given message.
 	InjectPanic(ctx context.Context, in *InjectPanicRequest, opts ...grpc.CallOption) (*InjectPanicResponse, error)
 	// Delays executions at a fault key for a bounded duration.
@@ -86,6 +90,15 @@ func (c *failpointServiceClient) InjectBlock(ctx context.Context, in *InjectBloc
 func (c *failpointServiceClient) AwaitBlock(ctx context.Context, in *AwaitBlockRequest, opts ...grpc.CallOption) (*AwaitBlockResponse, error) {
 	out := new(AwaitBlockResponse)
 	err := c.cc.Invoke(ctx, FailpointService_AwaitBlock_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *failpointServiceClient) UnblockFailpoint(ctx context.Context, in *UnblockFailpointRequest, opts ...grpc.CallOption) (*UnblockFailpointResponse, error) {
+	out := new(UnblockFailpointResponse)
+	err := c.cc.Invoke(ctx, FailpointService_UnblockFailpoint_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +178,9 @@ type FailpointServiceServer interface {
 	InjectBlock(context.Context, *InjectBlockRequest) (*InjectBlockResponse, error)
 	// Waits for the specified block to be reached.
 	AwaitBlock(context.Context, *AwaitBlockRequest) (*AwaitBlockResponse, error)
+	// Releases the longest-waiting execution held by the block registration at the exact target scope.
+	// The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+	UnblockFailpoint(context.Context, *UnblockFailpointRequest) (*UnblockFailpointResponse, error)
 	// Configures a fault key to panic with the given message.
 	InjectPanic(context.Context, *InjectPanicRequest) (*InjectPanicResponse, error)
 	// Delays executions at a fault key for a bounded duration.
@@ -194,6 +210,9 @@ func (UnimplementedFailpointServiceServer) InjectBlock(context.Context, *InjectB
 }
 func (UnimplementedFailpointServiceServer) AwaitBlock(context.Context, *AwaitBlockRequest) (*AwaitBlockResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AwaitBlock not implemented")
+}
+func (UnimplementedFailpointServiceServer) UnblockFailpoint(context.Context, *UnblockFailpointRequest) (*UnblockFailpointResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UnblockFailpoint not implemented")
 }
 func (UnimplementedFailpointServiceServer) InjectPanic(context.Context, *InjectPanicRequest) (*InjectPanicResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method InjectPanic not implemented")
@@ -279,6 +298,24 @@ func _FailpointService_AwaitBlock_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(FailpointServiceServer).AwaitBlock(ctx, req.(*AwaitBlockRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _FailpointService_UnblockFailpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnblockFailpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FailpointServiceServer).UnblockFailpoint(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FailpointService_UnblockFailpoint_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FailpointServiceServer).UnblockFailpoint(ctx, req.(*UnblockFailpointRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -427,6 +464,10 @@ var FailpointService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AwaitBlock",
 			Handler:    _FailpointService_AwaitBlock_Handler,
+		},
+		{
+			MethodName: "UnblockFailpoint",
+			Handler:    _FailpointService_UnblockFailpoint_Handler,
 		},
 		{
 			MethodName: "InjectPanic",

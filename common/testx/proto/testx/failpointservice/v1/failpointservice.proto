@@ -107,6 +107,21 @@ message AwaitBlockRequest {
 
 message AwaitBlockResponse {}
 
+message UnblockFailpointRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // A name from the declared error catalog. Set at most one of error_name and error_message.
+  google.protobuf.StringValue error_name = 2;
+  // A free-form error message. If both error fields are unset, the execution proceeds without an error.
+  google.protobuf.StringValue error_message = 3;
+
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not release another execution. Empty turns this off.
+  string request_id = 4;
+}
+
+message UnblockFailpointResponse {}
+
 message InjectPanicRequest {
   // The key and scope of the registration.
   Target target = 1;
@@ -177,7 +192,8 @@ message ApplyRulesRequest {
 message ApplyRulesResponse {}
 
 // FailpointService controls the failpoint registry of the process that receives the request.
-// It is for test environments only: whoever can reach it can change, hold, or panic the process.
+// It is for test environments only: whoever can reach it can change failpoints, hold or release
+// executions, or panic the process.
 service FailpointService {
   // Configures a fault key to return an error.
   rpc InjectReturn(InjectReturnRequest) returns (InjectReturnResponse);
@@ -187,6 +203,10 @@ service FailpointService {
 
   // Waits for the specified block to be reached.
   rpc AwaitBlock(AwaitBlockRequest) returns (AwaitBlockResponse);
+
+  // Releases the longest-waiting execution held by the block registration at the exact target scope.
+  // The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+  rpc UnblockFailpoint(UnblockFailpointRequest) returns (UnblockFailpointResponse);
 
   // Configures a fault key to panic with the given message.
   rpc InjectPanic(InjectPanicRequest) returns (InjectPanicResponse);
