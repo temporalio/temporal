@@ -97,8 +97,8 @@ func plainGoroutine(s *channelSuite, ch chan int) {
 		<-ch
 		ch <- 1
 	})(s)
-	go func(int) {}(s.Rcv(ch)) // want "use s.Rcv.*instead of a bare channel receive$"
-	go s.AwaitTrue(func() bool {
+	go func(int) {}(s.Rcv(ch))   // want "use s.Rcv.*instead of a bare channel receive$"
+	go s.AwaitTrue(func() bool { // want "use s.Go instead of a plain goroutine"
 		return <-ch == 1
 	})
 }
