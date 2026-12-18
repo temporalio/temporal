@@ -691,7 +691,8 @@ func (s *SyncReplicationTestSuite) syncSignalWithStart(ctx context.Context, clus
 }
 
 // SignalWithStart that creates a run is a sync start; one that signals an existing run reports
-// async_fallback (signals are not synchronously replicated); degraded + FAIL is rejected.
+// async_fallback in ASYNC mode and is rejected NOT_ENABLED in FAIL mode when replicated signals are off
+// (fail closed); degraded + FAIL is rejected.
 func (s *SyncReplicationTestSuite) TestSignalWithStartSync() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 2*time.Minute)
 	defer cancel()
@@ -706,7 +707,11 @@ func (s *SyncReplicationTestSuite) TestSignalWithStartSync() {
 	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, created.runID)
 	s.True(exists, "only the barrier pull can have delivered it (stream blocked)")
 
-	signaled := s.syncSignalWithStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	// Replicated signals are off in this suite: a FAIL-mode SignalWithStart that would only signal the
+	// existing run fails CLOSED (SURF-C-SDK1, NOT_ENABLED, nothing applied); ASYNC falls back.
+	failClosed := s.syncSignalWithStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.True(commonsr.IsNotEnabledError(failClosed.err), "%v", failClosed.err)
+	signaled := s.syncSignalWithStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "async", 5000)
 	s.Require().NoError(signaled.err)
 	s.Equal(created.runID, signaled.runID)
 	s.Equal(commonsr.StatusAsyncFallback, signaled.status, "signal to an existing run is not synchronously replicated")

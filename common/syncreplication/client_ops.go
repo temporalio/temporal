@@ -57,7 +57,12 @@ func ReapplyProvenanceFrom(ctx context.Context) enumsspb.SyncReplicationStatus {
 // ProvenanceOf is the provenance of a losing run: CONFIRMED if it is sync-replicated (flag or any
 // barrier), else ASYNC_FALLBACK.
 func ProvenanceOf(ms MutableState) enumsspb.SyncReplicationStatus {
-	info := ms.GetExecutionInfo()
+	return ProvenanceOfInfo(ms.GetExecutionInfo())
+}
+
+// ProvenanceOfInfo is ProvenanceOf for a (replicated) execution info, e.g. the source cluster's state in
+// a versioned transition artifact whose events are backfilled and reapplied here.
+func ProvenanceOfInfo(info *persistencespb.WorkflowExecutionInfo) enumsspb.SyncReplicationStatus {
 	if info.GetSyncReplicated() || len(info.GetReplicationBarriers()) > 0 {
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED
 	}
