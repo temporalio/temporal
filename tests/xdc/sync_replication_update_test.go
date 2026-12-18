@@ -2,6 +2,7 @@ package xdc
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -499,4 +500,54 @@ func (s *SyncReplicationTestSuite) TestUpdate_ReapplyOnLosingBranchDedupes() {
 	s.Equal(runID, s.currentRun(ctx, 1, ns.Name, wfID), "the closed winner is not reset to re-run u1")
 	_, outcomes := s.updateEvents(ctx, 1, ns.Name, wfID, runID, "u1")
 	s.Equal([]string{"result-B"}, outcomes, "u1 applied once on the final branch")
+}
+
+// INV-UPD-1 (e2e TestUpdate_LostAckRetryDedupes / TestUpdate_UnconfirmedOntoClosedWinnerDropped): while the passive
+// stays unreachable -- the PERF-4 member breaker opens, PassiveDegraded turns true, retries take the
+// "dedupe_before_degraded" path or are suppressed by the breaker cooldown -- EVERY attempt of a FAIL update (the first
+// and each retry with the same update id, as the SDK's gRPC retry sends them) gets a definitive
+// ReplicationUnconfirmed reply within its barrier timeout plus slack. None is left without a reply, none is answered
+// ReplicationUnavailable (that would claim "not admitted" for an update that ran).
+func (s *SyncReplicationTestSuite) TestUpdate_UnconfirmedRetriesAnsweredWhileBreakerOpen() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.startIdleWorkflow(ctx, ns, tq, "sync-upd-breaker-")
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	const barrierMs = 800
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u1", "fail", barrierMs)
+	s.completeUpdateTask(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "u1", "result-A")
+	r := s.awaitUpdate(ch, time.Minute)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "first attempt: want ReplicationUnconfirmed, got %v", r.err)
+
+	// Open the PERF-4 member breaker the way the e2e partition did: more failed barriers to the member (sync starts
+	// in the same namespace) until a FAIL start is rejected "passive replica is degraded" (member unreachable).
+	s.Eventually(func() bool {
+		r := s.syncStart(ctx, 0, ns.Name, "sync-upd-breaker-trip-"+uuid.NewString(), uuid.NewString(), tq, "fail", 300)
+		return r.err != nil && strings.Contains(r.err.Error(), "degraded")
+	}, time.Minute, 50*time.Millisecond, "the member breaker opens while the passive is down")
+
+	// The SDK retries Unavailable("ReplicationUnconfirmed") with a growing backoff: 8 retries span the breaker's
+	// open/cooldown window and its probes.
+	for i := 0; i < 8; i++ {
+		start := time.Now()
+		ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u1", "fail", barrierMs)
+		r := s.awaitUpdate(ch, barrierMs*time.Millisecond+5*time.Second)
+		s.Require().Error(r.err, "retry %d", i)
+		s.Require().True(commonsr.IsUnconfirmedError(r.err), "retry %d: want ReplicationUnconfirmed, got %v", i, r.err)
+		s.Less(time.Since(start), barrierMs*time.Millisecond+5*time.Second, "retry %d answered within its timeout", i)
+		time.Sleep(time.Duration(200*(i+1)) * time.Millisecond)
+	}
+
+	up()
+	s.Eventually(func() bool {
+		retry := s.syncUpdate(ctx, 0, ns.Name, wfID, "u1", "fail", 5000)
+		return retry.err == nil && retry.status == commonsr.StatusConfirmed && retry.outcome == "result-A"
+	}, time.Minute, time.Second, "after the passive is back the same update id confirms the recorded outcome")
+	accepted, outcomes := s.updateEvents(ctx, 0, ns.Name, wfID, runID, "u1")
+	s.Equal(1, accepted)
+	s.Equal([]string{"result-A"}, outcomes, "applied exactly once")
 }
