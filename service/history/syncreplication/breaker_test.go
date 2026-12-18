@@ -108,3 +108,26 @@ func TestHeldTaskFailFastIsExpectedRetry(t *testing.T) {
 	require.ErrorIs(t, err, consts.ErrTaskRetry, "budget full: expected (non-counting) retry, not released")
 	require.NoError(t, <-done)
 }
+
+// isoctl-v1 C3: once every required member is unreachable, a held-task retry does no per-attempt work
+// (no Ensure, no lookups) and stays the non-counting expected retry.
+func TestHeldTaskRetryAgainstUnreachableMemberDoesNoWork(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	down := &fakeAdmin{result: func(*adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error) {
+		return 0, errors.New("unreachable")
+	}}
+	down.probeDown.Store(true)
+	shard := newBenchShard(true, down)
+	_, pending := benchInfo(1)
+	for i := range unreachableAfter {
+		time.Sleep(breakerMaxCooldown / 10)
+		_ = AwaitReleased(context.Background(), shard, shard.reg.ns, definition.NewWorkflowKey("ns-id", "wf-u"+string(rune('a'+i)), "run"), "run", pending)
+	}
+	require.True(t, MembersUnreachable(shard, shard.reg.ns, "wf"))
+	calls := down.calls.Load()
+	for i := range 100 {
+		err := AwaitReleased(context.Background(), shard, shard.reg.ns, definition.NewWorkflowKey("ns-id", "wf-x"+string(rune('a'+i%26)), "run"), "run", pending)
+		require.ErrorIs(t, err, consts.ErrTaskRetry)
+	}
+	require.Equal(t, calls, down.calls.Load(), "no EnsureReplicated while the member is unreachable")
+}

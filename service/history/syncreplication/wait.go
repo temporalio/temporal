@@ -173,8 +173,11 @@ func waitConfirmedShed(ctx context.Context, shard historyi.ShardContext, handler
 		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
 		// request's own deadline.
 		r := req
+		// Re-read the replica set on every attempt (handover-live M3): a member removed (or added) while
+		// this request waits is taken into account at once, instead of waiting out the timeout.
+		r.Namespace = CurrentView(shard, req.Namespace)
 		// RT-1: adaptive per-attempt cap max(cfg, 3*EWMA RTT + 250ms), bounded by the caller's budget.
-		r.Timeout = AttemptTimeout(remaining, shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName), req.Namespace, req.Key.WorkflowID, req.CurrentCluster)
+		r.Timeout = AttemptTimeout(remaining, shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName), r.Namespace, req.Key.WorkflowID, req.CurrentCluster)
 		result, _ = Ensure(wctx, shard, handler, shard.GetLogger(), r)
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK || result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE ||
 			!ActiveHere(shard, req.Key.NamespaceID, req.Key.WorkflowID) {
@@ -204,4 +207,27 @@ func replyDeadline(arrival time.Time, timeout time.Duration) time.Time {
 		arrival = time.Now()
 	}
 	return arrival.Add(timeout)
+}
+
+// MembersUnreachable reports whether EVERY member that would have to confirm (current view, minus
+// self) is currently unreachable from this host (breaker, >= unreachableAfter transport failures). Held
+// consumers then skip all per-attempt work (current-run lookup, Ensure) and retry with backoff: a held
+// task retry against a dead passive costs a map lookup, not a persistence read (isoctl-v1 C3 waves).
+func MembersUnreachable(shard historyi.ShardContext, nsEntry *namespace.Namespace, workflowID string) bool {
+	current := shard.GetClusterMetadata().GetCurrentClusterName()
+	view := CurrentView(shard, nsEntry)
+	if view == nil {
+		return false
+	}
+	required := 0
+	for _, m := range view.ClusterNames(workflowID) {
+		if m == current {
+			continue
+		}
+		required++
+		if !memberUnreachable(current, view.ID().String(), m) {
+			return false
+		}
+	}
+	return required > 0
 }

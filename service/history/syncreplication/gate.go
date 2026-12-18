@@ -144,6 +144,13 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 		confirmed = len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, "")) > 0 &&
 			DurablyConfirmed(in.View, in.Key.WorkflowID, current, "", durable)
 	}
+	if !confirmed && in.View != nil && soleMember(in.View, in.Key.WorkflowID, current) {
+		// F-HO-6: this cluster is the ONLY member of its current view (single-member namespace, or the
+		// passive was removed). "Every current member has it" holds trivially: release. Every reader
+		// (gates, read masking, visibility close, waiters, update outcomes) goes through this verdict, so
+		// none stays masked after the member list shrinks.
+		confirmed = true
+	}
 	v := Verdict{Reason: LocalReleaseByAuthor(in.Barrier, confirmed, current, author, in.History, in.Now), Author: author}
 	if v.Reason == ReleasedReceiverSide && len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, author)) > 0 {
 		if in.Active {
@@ -163,6 +170,12 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 	}
 	v.PassiveLocal = !in.Active && (v.Reason == ReleasedConfirmed || v.Reason == ReleasedReceiverSide)
 	return v
+}
+
+// soleMember reports whether self is the only member of the view's replica set for the workflow.
+func soleMember(view *namespace.Namespace, workflowID, self string) bool {
+	names := view.ClusterNames(workflowID)
+	return len(names) == 1 && names[0] == self
 }
 
 // passiveReleaseFromMark: history.syncReplicationPassiveReleaseFromMark (default on). Precondition SRV-7:
@@ -243,6 +256,12 @@ func AwaitReleased(
 		if view := CurrentView(shard, nsEntry); passiveReleaseFromMark(shard, view) {
 			sendRemarkHints(ctx, shard, view, key, held)
 		}
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
+	// Every required member is unreachable (breaker): nothing can confirm now; skip the per-attempt work.
+	if MembersUnreachable(shard, nsEntry, key.WorkflowID) {
+		metrics.SyncReplicationOverload.With(handler).Record(1, metrics.StringTag("reason", "member-unreachable"))
 		rescheduler.noteHeld(key.NamespaceID)
 		return consts.ErrTaskRetry
 	}

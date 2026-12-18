@@ -12,6 +12,8 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	commonsr "go.temporal.io/server/common/syncreplication"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -166,4 +168,37 @@ func TestPassiveReleaseFromMarkFlagOff(t *testing.T) {
 	require.Len(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()), 1)
 	shard.reg.ns = twoClusterNamespace("A", "C")
 	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()), "two members: receiving side")
+}
+
+// F-HO-6: when this cluster is the only member of its current view, every barrier releases at once
+// (start, close, update): no masked reader or held consumer is left behind after the member list shrinks.
+func TestSoleMemberReleasesImmediately(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	shard := newBenchShard(true, okAdmin())
+	shard.meta.current = "B"
+	key := definition.NewWorkflowKey("ns-id", "wf-sole", "run")
+	mk := func(v int64) *persistencespb.ReplicationBarrier {
+		return &persistencespb.ReplicationBarrier{
+			VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: v, TransitionCount: 4},
+			OnUnavailable:       enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+		}
+	}
+	info := &persistencespb.WorkflowExecutionInfo{
+		TransitionHistory: []*persistencespb.VersionedTransition{{NamespaceFailoverVersion: 2, TransitionCount: 4}},
+		ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{
+			KeyClose: mk(2), KeyStart: mk(2), commonsr.UpdateKey("u1", true): mk(2), commonsr.UpdateKey("u2", true): mk(2),
+		},
+	}
+	nsV2 := func(clusters ...string) *namespace.Namespace {
+		rc := &persistencespb.NamespaceReplicationConfig{ActiveClusterName: clusters[0], Clusters: clusters}
+		return namespace.NewGlobalNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns"}, nil, rc, 2)
+	}
+	// {A,B}, B active at version 2: held (A has not confirmed).
+	shard.reg.ns = nsV2("B", "A")
+	require.Len(t, Unreleased(shard, shard.reg.ns, key, info, CloseBarriers(info), time.Now()), 1)
+	require.Len(t, Unreleased(shard, shard.reg.ns, key, info, WorkflowTaskBarriers(info), time.Now()), 3)
+	// A removed: {B}. Everything releases, without any round trip.
+	shard.reg.ns = nsV2("B")
+	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, CloseBarriers(info), time.Now()))
+	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, WorkflowTaskBarriers(info), time.Now()))
 }
