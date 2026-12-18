@@ -46,69 +46,52 @@ func ThrottleRetry(operation Operation, policy RetryPolicy, isRetryable IsRetrya
 // ThrottleRetryContext is a context and resource aware version of Retry.
 // Context timeout/cancellation errors are never retried, regardless of IsRetryable.
 // Resource exhausted error will be retried using a different throttle retry policy, instead of the specified one.
-// TODO: allow customizing throttle retry policy and what kind of error are categorized as throttle error.
 func ThrottleRetryContext(
 	ctx context.Context,
 	operation OperationCtx,
 	policy RetryPolicy,
 	isRetryable IsRetryable,
 ) error {
-	var err error
-	var next time.Duration
+	return ThrottleRetryContextWithPolicy(ctx, operation, policy, nil, isRetryable)
+}
 
-	if isRetryable == nil {
-		isRetryable = func(error) bool { return true }
-	}
-
-	deadline, hasDeadline := ctx.Deadline()
-
-	timeSrc := clock.NewRealTimeSource()
-	r := NewRetrier(policy, timeSrc)
-	t := NewRetrier(throttleRetryPolicy, timeSrc)
-	for ctx.Err() == nil {
-		if err = operation(ctx); err == nil {
-			return nil
-		}
-
-		if next = r.NextBackOff(err); next == done {
-			return err
-		}
-
-		if err == ctx.Err() || !isRetryable(err) {
-			return err
-		}
-
-		if _, ok := err.(*serviceerror.ResourceExhausted); ok {
-			next = max(next, t.NextBackOff(err))
-		}
-
-		if hasDeadline && timeSrc.Now().Add(next).After(deadline) {
-			break
-		}
-
-		timer := time.NewTimer(next)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-		}
-	}
-	// always return the last error we got from operation, even if it is not useful
-	// this retry utility does not have enough information to do any filtering/mapping
-	if err != nil {
-		return err
-	}
-	return ctx.Err()
+// ThrottleRetryContextWithPolicy is like ThrottleRetryContext with a
+// per-operation throttle policy. Nil uses the default throttle policy. A
+// throttle policy returning done stops retries on resource exhaustion.
+func ThrottleRetryContextWithPolicy(
+	ctx context.Context,
+	operation OperationCtx,
+	policy RetryPolicy,
+	throttlePolicy RetryPolicy,
+	isRetryable IsRetryable,
+) error {
+	_, err := ThrottleRetryContextWithReturnAndPolicy(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, operation(ctx)
+	}, policy, throttlePolicy, isRetryable)
+	return err
 }
 
 // ThrottleRetryContextWithReturn is a context and resource aware version of Retry.
 // Context timeout/cancellation errors are never retried, regardless of IsRetryable.
 // Resource exhausted error will be retried using a different throttle retry policy, instead of the specified one.
-// TODO: allow customizing throttle retry policy and what kind of error are categorized as throttle error.
 func ThrottleRetryContextWithReturn[T any](
 	ctx context.Context,
 	fn func(context.Context) (T, error),
 	policy RetryPolicy,
+	isRetryable IsRetryable,
+) (T, error) {
+	return ThrottleRetryContextWithReturnAndPolicy(ctx, fn, policy, nil, isRetryable)
+}
+
+// ThrottleRetryContextWithReturnAndPolicy is the generic version of
+// ThrottleRetryContextWithPolicy. The throttle policy is applied only to
+// resource exhaustion, with a separate attempt counter. Policies must not
+// be mutated concurrently by callers.
+func ThrottleRetryContextWithReturnAndPolicy[T any](
+	ctx context.Context,
+	fn func(context.Context) (T, error),
+	policy RetryPolicy,
+	throttlePolicy RetryPolicy,
 	isRetryable IsRetryable,
 ) (T, error) {
 	var zero T
@@ -124,7 +107,10 @@ func ThrottleRetryContextWithReturn[T any](
 
 	timeSrc := clock.NewRealTimeSource()
 	r := NewRetrier(policy, timeSrc)
-	t := NewRetrier(throttleRetryPolicy, timeSrc)
+	if throttlePolicy == nil {
+		throttlePolicy = throttleRetryPolicy
+	}
+	t := NewRetrier(throttlePolicy, timeSrc)
 	for ctx.Err() == nil {
 		result, err = fn(ctx)
 		if err == nil {
@@ -140,7 +126,11 @@ func ThrottleRetryContextWithReturn[T any](
 		}
 
 		if _, ok := err.(*serviceerror.ResourceExhausted); ok {
-			next = max(next, t.NextBackOff(err))
+			throttleDelay := t.NextBackOff(err)
+			if throttleDelay == done {
+				return zero, err
+			}
+			next = max(next, throttleDelay)
 		}
 
 		if hasDeadline && timeSrc.Now().Add(next).After(deadline) {
