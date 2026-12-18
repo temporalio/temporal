@@ -306,6 +306,9 @@ func NewEngineWithShardContext(
 	eventsReapplier.SignalRequestIDDedupe = func(ns string) bool {
 		return config.EnableSyncReplication(ns) && config.EnableSyncReplicationSignals(ns)
 	}
+	eventsReapplier.TagReappliedSignals = func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+		syncreplication.TagReappliedSignals(shard, ms, reapplied)
+	}
 	historyEngImpl.eventsReapplier = eventsReapplier
 
 	if shard.GetClusterMetadata().IsGlobalNamespaceEnabled() {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -300,3 +301,42 @@ func finishSignal(
 // replicated when its public request has no header to carry the option (RequestCancelExternal,
 // SIG-3). Value: the same JSON as the __temporal_replication header payload.
 const RequestMetadataKey = "temporal-internal-replication"
+
+// TagReappliedSignals implements TLA rule tagReapply: a replicated signal (its event header carries
+// the replication option) reapplied from a losing branch onto the active is a replicated signal here
+// too. The run's signal barrier is moved to this transaction's transition, so the workflow task that
+// consumes the reapplied signal is held until the passive confirms it. Must run inside the active
+// transaction that reapplies the events.
+func TagReappliedSignals(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+	nsEntry := ms.GetNamespaceEntry()
+	if len(reapplied) == 0 || !SignalsEnabled(shard, nsEntry) {
+		return
+	}
+	nsName := nsEntry.Name().String()
+	var spec *Spec
+	for _, e := range reapplied {
+		if e.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			continue
+		}
+		opts, isSync, err := commonsr.FromHeader(e.GetWorkflowExecutionSignaledEventAttributes().GetHeader())
+		if err != nil || !isSync {
+			continue
+		}
+		s := Spec{
+			OnUnavailable: opts.OnUnavailableEnum(),
+			Timeout:       opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)),
+			OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
+		}
+		if spec == nil || s.OnUnavailable == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+			spec = &s
+		}
+	}
+	if spec == nil {
+		return
+	}
+	vt := commonsr.MergeSignalBarrier(ms, *spec, shard.GetTimeSource().Now())
+	logDecision(shard.GetLogger(), decision{event: "signal.reapply_tagged",
+		key: definition.NewWorkflowKey(nsEntry.ID().String(), ms.GetExecutionInfo().GetWorkflowId(), ms.GetExecutionState().GetRunId()),
+		vt: vt, purpose: commonsr.KeySignal, origin: spec.OriginCluster, result: "tagged",
+		detail: "replicated signal reapplied from a losing branch; consuming workflow task held until confirmed"})
+}

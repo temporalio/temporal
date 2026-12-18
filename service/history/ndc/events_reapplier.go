@@ -38,6 +38,10 @@ type (
 		// reapplied signals record their request id (a client retry on the new active plus the
 		// reapply must not deliver the same signal twice).
 		SignalRequestIDDedupe func(namespaceName string) bool
+		// TagReappliedSignals (sync replication, TLA rule tagReapply): called with the events reapplied
+		// onto the active in this transaction; replicated signals among them are tagged so the workflow
+		// task that consumes them is held until the passive confirms them.
+		TagReappliedSignals func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent)
 	}
 )
 
@@ -74,6 +78,9 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 	reappliedEvents, err := reapplyEvents(ctx, ms, updateRegistry, r.stateMachineRegistry, r.chasmWorkflowRegistry, historyEvents, nil, runID, false, r.logger)
 	if err != nil {
 		return nil, err
+	}
+	if r.TagReappliedSignals != nil {
+		r.TagReappliedSignals(ms, reappliedEvents)
 	}
 	if dedupeByRequestID {
 		for _, e := range reappliedEvents {

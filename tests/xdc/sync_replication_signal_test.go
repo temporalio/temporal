@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/service/history/syncreplication"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // Replicated signals (phase 2, decisions SIG-1..SIG-5). Each test enables
@@ -484,4 +485,124 @@ func (s *SyncReplicationTestSuite) TestSignal_CancelExternalReplicated() {
 		}
 	}
 	s.True(saw, "the requester's released task carries the result")
+}
+
+// ---- TLA rule tagFlush: a buffered replicated signal keeps its barrier through every flush path, so
+// the workflow task that consumes the flushed signal is held until the signal is confirmed.
+
+// bufferSignalBehindInFlightWFT starts a sync workflow (WFT timeout wftTimeout), starts its first
+// workflow task and, with the passive down, sends a replicated signal that is buffered behind it.
+// It returns the in-flight task, the run, and a func restoring the passive.
+func (s *SyncReplicationTestSuite) bufferSignalBehindInFlightWFT(ctx context.Context, ns bufferedEventsNamespace, tq *taskqueuepb.TaskQueue, wfID string, wftTimeout time.Duration) (*workflowservice.PollWorkflowTaskQueueResponse, string, string, func()) {
+	resp, err := s.clusters[0].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowId: wfID, WorkflowType: &commonpb.WorkflowType{Name: "sync-replication-xdc"},
+		TaskQueue: tq, RequestId: uuid.NewString(), WorkflowRunTimeout: durationpb.New(5 * time.Minute),
+		WorkflowTaskTimeout: durationpb.New(wftTimeout), Identity: "sync-replication-test", Header: syncHeader("fail", 5000),
+	})
+	s.Require().NoError(err)
+	inFlight := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+	s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	reqID := uuid.NewString()
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "flushed", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "want ReplicationUnconfirmed, got %v", r.err)
+	s.Require().True(s.hasBufferedEventType(ctx, 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: resp.GetRunId()},
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED), "signal is buffered behind the in-flight task")
+	return inFlight, resp.GetRunId(), reqID, up
+}
+
+// After the flush, the consuming WFT must stay held while the passive is down, then be released
+// with the signal once the passive is back, and the signal must then be confirmed (retry dedupes).
+func (s *SyncReplicationTestSuite) requireFlushedSignalHeld(ctx context.Context, ns bufferedEventsNamespace, tq *taskqueuepb.TaskQueue, wfID, runID, reqID string, up func()) {
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "tagFlush: the WFT consuming the flushed, unconfirmed signal must be held")
+	s.EqualValues(0, s.signalCountOn(ctx, 1, ns.Name, wfID, runID), "the passive does not have it yet")
+	up()
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 2*time.Minute)
+	s.True(taskHasSignal(task, "flushed"), "released task carries the signal")
+	s.EqualValues(1, s.signalCountOn(ctx, 1, ns.Name, wfID, runID), "released only once the passive has it")
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "flushed", "fail", 5000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	s.Equal(1, countSignalsWithRequestID(task.GetHistory().GetEvents(), reqID), "exactly once")
+}
+
+func (s *SyncReplicationTestSuite) TestSignal_TagFlushOnWFTFailure() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-sig-flush-fail-" + uuid.NewString()
+	inFlight, runID, reqID, up := s.bufferSignalBehindInFlightWFT(ctx, ns, tq, wfID, time.Minute)
+	_, err := s.clusters[0].FrontendClient().RespondWorkflowTaskFailed(ctx, &workflowservice.RespondWorkflowTaskFailedRequest{
+		TaskToken: inFlight.TaskToken, Cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNHANDLED_COMMAND, Identity: "sync-replication-test",
+	})
+	s.Require().NoError(err)
+	s.requireFlushedSignalHeld(ctx, ns, tq, wfID, runID, reqID, up)
+}
+
+func (s *SyncReplicationTestSuite) TestSignal_TagFlushOnWFTTimeout() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-sig-flush-timeout-" + uuid.NewString()
+	_, runID, reqID, up := s.bufferSignalBehindInFlightWFT(ctx, ns, tq, wfID, 2*time.Second)
+	// Never respond: the in-flight task times out (start-to-close 2s) and the buffer is flushed.
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.False(t, s.hasBufferedEventType(ctx, 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID},
+			enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED), "flushed by the timeout")
+	}, await.Options(await.Timeout(30*time.Second), await.PollFixed(250*time.Millisecond)))
+	s.requireFlushedSignalHeld(ctx, ns, tq, wfID, runID, reqID, up)
+}
+
+// Completion with ReturnNewWorkflowTask (every SDK sets it): the server must not hand the worker the
+// next task inline (that would bypass the gate) while the flushed signal is unconfirmed.
+func (s *SyncReplicationTestSuite) TestSignal_TagFlushOnCompletionNoInlineBypass() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "sync-sig-flush-complete-" + uuid.NewString()
+	inFlight, runID, reqID, up := s.bufferSignalBehindInFlightWFT(ctx, ns, tq, wfID, time.Minute)
+	resp, err := s.clusters[0].FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		TaskToken: inFlight.TaskToken, Identity: "sync-replication-test", ReturnNewWorkflowTask: true,
+	})
+	s.Require().NoError(err)
+	s.Nil(resp.GetWorkflowTask(), "tagFlush: no inline next task while the flushed signal is unconfirmed")
+	s.requireFlushedSignalHeld(ctx, ns, tq, wfID, runID, reqID, up)
+}
+
+// ---- TLA rule tagReapply: a signal reapplied from a losing branch onto the active is a replicated
+// signal: its consuming workflow task is held until the (new) passive confirms it.
+func (s *SyncReplicationTestSuite) TestSignal_TagReapply() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.idleSyncWorkflow(ctx, ns.Name, tq, "sync-sig-tagreapply-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+
+	upB := s.passiveDown(1, ns.ID, false)
+	reqID := uuid.NewString()
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "reapplied", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	upB()
+
+	// The new passive (A) cannot confirm; the losing branch is then reapplied onto B.
+	upA := s.passiveDown(0, ns.ID, false)
+	drainBlocked(blocked)
+	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, 1, countSignalsWithRequestID(s.getWorkflowHistory(ctx, t.AssertionT(), 1, ns.Name, exec), reqID),
+			"the losing branch's signal is reapplied onto the new active")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+	s.Nil(s.pollWFT(ctx, 1, ns.Name, tq, 8*time.Second), "tagReapply: the WFT consuming the reapplied, unconfirmed signal must be held")
+	upA()
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	s.True(taskHasSignal(task, "reapplied"))
 }

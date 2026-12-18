@@ -44,6 +44,7 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"go.temporal.io/server/service/history/syncreplication"
 )
 
 type (
@@ -665,6 +666,15 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Let the task go through matching and get dispatched to the right worker
 		if ms.GetDeploymentTransition() != nil || sessionActivitiesWaitForBinding {
 			bypassTaskGeneration = false
+		}
+		// Sync replication (TLA tagFlush): the inline next task bypasses Matching and therefore the
+		// RecordWorkflowTaskStarted gate. If it would consume an unconfirmed replicated input (e.g. a
+		// buffered replicated signal this completion just flushed), let it go through the transfer queue,
+		// which holds it until confirmed. When released, this also drops the consumed barriers.
+		if bypassTaskGeneration {
+			if err := syncreplication.OnWorkflowTaskStarted(handler.shardContext, ms, weContext.GetWorkflowKey()); err != nil {
+				bypassTaskGeneration = false
+			}
 		}
 
 		var newWTErr error
