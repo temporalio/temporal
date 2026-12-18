@@ -2,6 +2,7 @@ package syncreplication
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -217,12 +218,12 @@ func BenchmarkEnsureThreeMembersSlow(b *testing.B) {
 	}
 }
 
-// BenchmarkAwaitReleasedSlowPassive: held consumers retrying against a passive that answers ERROR
-// after 20ms: queue-worker time and RPCs per held-task attempt.
+// BenchmarkAwaitReleasedSlowPassive: held consumers retrying against an unreachable passive (each RPC
+// fails after 20ms): queue-worker time and RPCs per held-task attempt.
 func BenchmarkAwaitReleasedSlowPassive(b *testing.B) {
 	ResetConfirmedCacheForTest()
 	slow := &fakeAdmin{delay: 20 * time.Millisecond, result: func(*adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error) {
-		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, nil
+		return 0, errors.New("passive unreachable")
 	}}
 	shard := newBenchShard(true, slow)
 	_, pending := benchInfo(1)

@@ -118,7 +118,7 @@ var (
 )
 
 // ResetConfirmedCacheForTest drops every in-memory confirmation (simulates a restart).
-func ResetConfirmedCacheForTest() { cache.reset() }
+func ResetConfirmedCacheForTest() { cache.reset(); ResetBreakerForTest() }
 
 func confirmKeyOf(requester string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition, member string) confirmKey {
 	return confirmKey{requester: requester, namespaceID: key.NamespaceID, workflowID: key.WorkflowID, runID: key.RunID,
@@ -175,6 +175,83 @@ func ConfirmedMembers(requester string, key definition.WorkflowKey, vt *persiste
 	}
 	return out
 }
+
+// memberBreaker suppresses EnsureReplicated RPCs to a member whose last calls failed at the transport
+// level (unreachable, timed out) for a short, growing cooldown (PERF-BREAKER). It never releases
+// anything: a suppressed call is an ERROR answer, so the consumer stays held exactly as if the RPC had
+// failed. It bounds the load a slow or dead passive receives from thousands of held consumers (each
+// held queue task would otherwise spend a worker for up to the RPC timeout per retry) at the cost of
+// at most one cooldown (<= breakerMaxCooldown) of extra release latency after the member recovers.
+type memberBreaker struct {
+	mu    sync.Mutex
+	state map[string]*breakerState
+}
+
+type breakerState struct {
+	failures  int
+	openUntil time.Time
+	probing   bool
+}
+
+const (
+	breakerBaseCooldown = 100 * time.Millisecond
+	breakerMaxCooldown  = 2 * time.Second
+)
+
+var breaker = &memberBreaker{state: make(map[string]*breakerState)}
+
+func breakerKey(requester, namespaceID, member string) string {
+	return requester + "|" + namespaceID + "|" + member
+}
+
+// allow reports whether a call to the member may be sent now. While open, it lets exactly one probe
+// through once the cooldown has passed.
+func (b *memberBreaker) allow(k string, now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.state[k]
+	if st == nil || st.failures == 0 {
+		return true
+	}
+	if now.Before(st.openUntil) || st.probing {
+		return false
+	}
+	st.probing = true
+	return true
+}
+
+func (b *memberBreaker) record(k string, transportErr bool, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.state[k]
+	if !transportErr {
+		if st != nil {
+			delete(b.state, k)
+		}
+		return
+	}
+	if st == nil {
+		if len(b.state) > 10_000 {
+			b.state = make(map[string]*breakerState) // bounded; losing state only costs extra RPCs
+		}
+		st = &breakerState{}
+		b.state[k] = st
+	}
+	st.failures++
+	st.probing = false
+	cooldown := min(breakerBaseCooldown<<min(st.failures-1, 5), breakerMaxCooldown)
+	st.openUntil = now.Add(cooldown)
+}
+
+// ResetBreakerForTest forgets every member's failures.
+func ResetBreakerForTest() {
+	breaker.mu.Lock()
+	breaker.state = make(map[string]*breakerState)
+	breaker.mu.Unlock()
+}
+
+// errMemberCoolingDown is the ERROR of a call suppressed by the breaker.
+var errMemberCoolingDown = errors.New("sync replication: member recently unreachable; EnsureReplicated suppressed for a short cooldown")
 
 // RemoteAdminClients resolves admin clients of remote clusters.
 type RemoteAdminClients interface {
@@ -323,6 +400,18 @@ func Ensure(
 }
 
 func ensureOne(ctx context.Context, clients RemoteAdminClients, passive string, req EnsureRequest) (enumsspb.EnsureReplicatedResult, error) {
+	bk := breakerKey(req.CurrentCluster, req.Key.NamespaceID, passive)
+	if !breaker.allow(bk, time.Now()) {
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, errMemberCoolingDown
+	}
+	r, err := ensureCall(ctx, clients, passive, req)
+	// Only transport-level failures (no answer) open the breaker; any answer, even NOT_READY or ERROR
+	// for this run, proves the member is reachable.
+	breaker.record(bk, err != nil, time.Now())
+	return r, err
+}
+
+func ensureCall(ctx context.Context, clients RemoteAdminClients, passive string, req EnsureRequest) (enumsspb.EnsureReplicatedResult, error) {
 	client, err := clients.GetRemoteAdminClient(passive)
 	if err != nil {
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err
