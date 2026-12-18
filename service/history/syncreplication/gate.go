@@ -3,6 +3,7 @@ package syncreplication
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,7 +48,10 @@ func Unreleased(
 	// whose namespace view is stale still believes it is active; a transition authored by the new
 	// active streams in and would otherwise be released here (receiver-side) and its effect fired,
 	// although the new active never released it. Hold until the view catches up.
-	stale, nsVersion, runVersion := StaleView(nsEntry, key.WorkflowID, info)
+	// Membership, active cluster and failover version come from the registry's CURRENT view, not the
+	// entry cached on the mutable state (SRV-MEMBER).
+	view := CurrentView(shard, nsEntry)
+	stale, nsVersion, runVersion := StaleView(view, key.WorkflowID, info)
 	if stale {
 		for _, p := range pending {
 			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
@@ -61,19 +65,18 @@ func Unreleased(
 	var out []Pending
 	for _, p := range pending {
 		vt := p.Barrier.GetVersionedTransition()
-		reason := LocalReleaseByAuthor(p.Barrier, IsConfirmed(current, key, vt), current, BarrierAuthor(shard, key, p.Key, p.Barrier), info.GetTransitionHistory(), now)
+		v := ReleaseVerdict(ReleaseInput{Shard: shard, View: view, Key: key, Purpose: p.Key, Barrier: p.Barrier,
+			History: info.GetTransitionHistory(), Active: active, Now: now})
+		reason := v.Reason
+		if v.Why != "" {
+			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: vt, purpose: p.Key,
+				origin: v.Author, result: v.Why})
+		}
+		p.Author = v.NeedsMembersExcept
 		// activeOnlyConfirm: a cluster that is not active never releases on its own confirmations; it may
 		// still release on the receiving side (the transition was written elsewhere and is present here,
 		// e.g. the passive's own close-visibility task of a run closed on the active).
-		// selfCheck: a confirmation (in memory or durable) counts only while THIS cluster's own lineage
-		// of the run still contains the barrier's transition (it may have adopted another branch).
-		if reason == ReleasedConfirmed && !HasTransition(info.GetTransitionHistory(), vt) {
-			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: vt, purpose: p.Key,
-				origin: p.Barrier.GetOriginCluster(), result: "selfcheck",
-				detail: "confirmed by the passive, but this cluster's lineage no longer contains the transition"})
-			reason = NotReleased
-		}
-		if reason == NotReleased || (!active && reason != ReleasedReceiverSide) {
+		if reason == NotReleased || (!active && !v.PassiveLocal) {
 			out = append(out, p)
 			continue
 		}
@@ -83,6 +86,141 @@ func Unreleased(
 		trackHeld(shard, key, p.Key, false)
 	}
 	return out
+}
+
+// ReleaseInput is everything the release/confirm predicate looks at, read once by the caller.
+type ReleaseInput struct {
+	Shard   historyi.ShardContext
+	View    *namespace.Namespace // CURRENT namespace view (CurrentView), never the mutable state's cached entry
+	Key     definition.WorkflowKey
+	Purpose string
+	Barrier *persistencespb.ReplicationBarrier
+	History []*persistencespb.VersionedTransition // this cluster's own transition history of the run
+	Active  bool                                  // this cluster is active for the workflow in View
+	Now     time.Time
+}
+
+// Verdict is the predicate's answer.
+type Verdict struct {
+	Reason ReleaseReason
+	Author string // derived author of the barrier's transition
+	// NeedsMembersExcept is set (to the author) when a receiving-side release still needs the members
+	// other than the author and this cluster: the barrier round trip asks only them.
+	NeedsMembersExcept string
+	Why                string // non-empty when a rule turned a release into a hold (for the decision log)
+	// PassiveLocal: released on a NON-active cluster from the active's durable record (or receiving
+	// side), for this cluster's local readers only.
+	PassiveLocal bool
+}
+
+// ReleaseVerdict is THE release/confirm predicate (SRV-PRED). Every path that releases a held consumer
+// or reports CONFIRMED calls it: the task gates (Unreleased), the close gate, result long-polls
+// (MaskUnconfirmedClose via Unreleased), the sync start / update replies. Rules, in order (TLA names):
+//
+//  1. async_released (durable, monotonic) or an ASYNC deadline passed -> released (no confirmation).
+//  2. confirmed: EVERY member of the CURRENT replica set except this cluster confirmed the VT, per
+//     member, from memory or the barrier's durable per-member record (SRV-MEMBER / F-HO-2). A
+//     confirmation collected under an older, smaller set never covers a member that joined since.
+//  3. receiving side (G13/G17): the author is the owner of the VT's own failover version (derived,
+//     never the stored origin); if author != me and I have the VT, the author counts as ONE member;
+//     when this cluster is active, every OTHER member (minus me and the author) must still confirm
+//     (F-HO-1). With two members that set is empty.
+//  4. selfCheck: a confirmation counts only while this cluster's own lineage still contains the VT.
+//
+// activeOnlyConfirm (G16) and dispatchVersionCheck are applied by the gate around it (they are
+// per-run, not per-barrier); requesterActiveCheck / memberOnlyOK are the passive's side (passive.go).
+func ReleaseVerdict(in ReleaseInput) Verdict {
+	current := in.Shard.GetClusterMetadata().GetCurrentClusterName()
+	vt := in.Barrier.GetVersionedTransition()
+	author := BarrierAuthor(in.Shard, in.Key, in.Purpose, in.Barrier)
+	durable := in.Barrier.GetConfirmedClusters()
+	var confirmed bool
+	if in.Active {
+		confirmed = IsConfirmed(current, in.View, in.Key, vt, durable, "")
+	} else if passiveReleaseFromMark(in.Shard, in.View) {
+		// activeOnlyConfirm (G16): a non-active cluster never counts its own (in-memory) confirmations,
+		// e.g. those it collected before it was demoted. Only the active's durable record counts, and
+		// only for its local readers (the gate never dispatches effects on a non-active cluster).
+		confirmed = len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, "")) > 0 &&
+			DurablyConfirmed(in.View, in.Key.WorkflowID, current, "", durable)
+	}
+	if !confirmed && in.View != nil && soleMember(in.View, in.Key.WorkflowID, current) {
+		// F-HO-6: this cluster is the ONLY member of its current view (single-member namespace, or the
+		// passive was removed). "Every current member has it" holds trivially: release. Every reader
+		// (gates, read masking, visibility close, waiters, update outcomes) goes through this verdict, so
+		// none stays masked after the member list shrinks.
+		confirmed = true
+	}
+	v := Verdict{Reason: LocalReleaseByAuthor(in.Barrier, confirmed, current, author, in.History, in.Now), Author: author}
+	if v.Reason == ReleasedReceiverSide && len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, author)) > 0 {
+		if in.Active {
+			if !IsConfirmed(current, in.View, in.Key, vt, durable, author) {
+				v.Reason, v.NeedsMembersExcept = NotReleased, author
+				v.Why = "receiver-needs-members"
+			}
+		} else if !passiveReleaseFromMark(in.Shard, in.View) || !DurablyConfirmed(in.View, in.Key.WorkflowID, current, author, durable) {
+			// A non-active cluster never asks anyone: its local readers (e.g. close visibility) release
+			// only once the ACTIVE's full verdict was recorded durably (confirmed_clusters) and covers
+			// every current member (SRV-5-R (d), PassiveVisibleCloseIsFinal).
+			v.Reason, v.Why = NotReleased, "receiver-awaits-durable-confirmation"
+		}
+	}
+	if v.Reason == ReleasedConfirmed && !HasTransition(in.History, vt) {
+		v.Reason, v.Why = NotReleased, "selfcheck"
+	}
+	v.PassiveLocal = !in.Active && (v.Reason == ReleasedConfirmed || v.Reason == ReleasedReceiverSide)
+	return v
+}
+
+// soleMember reports whether self is the only member of the view's replica set for the workflow.
+func soleMember(view *namespace.Namespace, workflowID, self string) bool {
+	names := view.ClusterNames(workflowID)
+	return len(names) == 1 && names[0] == self
+}
+
+// passiveReleaseFromMark: history.syncReplicationPassiveReleaseFromMark (default on). Precondition SRV-7:
+// every history host of EVERY member cluster (passives included) applies a membership change before the
+// control plane catches a new member up, makes it failover-eligible, or tears an old member down. A host
+// whose view is stale can release against the old set (e.g. the receiving side on {A,B}); that is safe
+// only because no newly added member can become active before every host has refreshed.
+func passiveReleaseFromMark(shard historyi.ShardContext, view *namespace.Namespace) bool {
+	f := shard.GetConfig().SyncReplicationPassiveReleaseFromMark
+	return f != nil && view != nil && f(view.Name().String())
+}
+
+// DurablyConfirmed reports whether the durable per-member record covers every current member other than
+// self and the author.
+func DurablyConfirmed(view *namespace.Namespace, workflowID, self, author string, durable []string) bool {
+	for _, m := range RequiredConfirmers(view, workflowID, self, author) {
+		if !slices.Contains(durable, m) {
+			return false
+		}
+	}
+	return true
+}
+
+// RecordDurableConfirmation writes the barrier's durable confirmation (SRV-5-R mark) inside an ACTIVE
+// transaction, only when the full ReleaseVerdict says CONFIRMED: confirmed_clusters is REPLACED (never
+// unioned) with the current replica set (every member, self included, has the transition). Returns
+// whether it wrote. It never gates or tags anything itself.
+func RecordDurableConfirmation(shard historyi.ShardContext, view *namespace.Namespace, key definition.WorkflowKey, purpose string,
+	b *persistencespb.ReplicationBarrier, history []*persistencespb.VersionedTransition) bool {
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		return false
+	}
+	v := ReleaseVerdict(ReleaseInput{Shard: shard, View: view, Key: key, Purpose: purpose, Barrier: b, History: history,
+		Active: true, Now: shard.GetTimeSource().Now()})
+	if v.Reason != ReleasedConfirmed && v.Reason != ReleasedReceiverSide {
+		return false
+	}
+	members := slices.Clone(view.ClusterNames(key.WorkflowID))
+	slices.Sort(members)
+	if slices.Equal(members, b.GetConfirmedClusters()) {
+		return false
+	}
+	b.ConfirmedClusters = members
+	b.Confirmed = true // historical marker only (never releases on its own)
+	return true
 }
 
 // AwaitReleased runs the barrier for every still-held barrier. It must be called WITHOUT the
@@ -107,6 +245,26 @@ func AwaitReleased(
 	if OperatorReleaseEnabled(shard, nsName) {
 		return OperatorRelease(ctx, shard, nsEntry, key, pendingKeys(held))
 	}
+	// A non-active cluster never issues barriers (activeOnlyEnsure). Its held consumers are local
+	// readers waiting for the active's durable mark: hint the active (rate-limited, answer ignored) and
+	// keep holding; the queue task retries (non-counting) for as long as it is blocked.
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		metrics.SyncReplicationBarrierSkippedNotActive.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		logDecision(shard.GetLogger(), decision{event: "active.barrier", key: key, purpose: held[0].Key,
+			result: enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE.String(),
+			detail: "this cluster is not active in its own namespace view: no EnsureReplicated issued"})
+		if view := CurrentView(shard, nsEntry); passiveReleaseFromMark(shard, view) {
+			sendRemarkHints(ctx, shard, view, key, held)
+		}
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
+	// Every required member is unreachable (breaker): nothing can confirm now; skip the per-attempt work.
+	if MembersUnreachable(shard, nsEntry, key.WorkflowID) {
+		metrics.SyncReplicationOverload.With(handler).Record(1, metrics.StringTag("reason", "member-unreachable"))
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
 	// dispatchVersionCheck: never confirm-and-release a transition written at a failover version newer
 	// than this cluster's namespace view (stale view after a forced failover).
 	if v := nsEntry.FailoverVersion(key.WorkflowID); nsEntry.IsGlobalNamespace() && v < maxBarrierVersion(held) {
@@ -115,17 +273,20 @@ func AwaitReleased(
 		rescheduler.noteHeld(key.NamespaceID)
 		return consts.ErrTaskRetry
 	}
+	view := CurrentView(shard, nsEntry)
 	for _, p := range held {
 		start := time.Now()
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Purpose:        p.Key,
-			Namespace:      nsEntry,
+			Author:         p.Author,
+			NoWait:         true, // queue task: never queue for a slot (PERF-4 re-drive limit)
+			Namespace:      view,
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
 			VT:             p.Barrier.GetVersionedTransition(),
 			CurrentRunID:   currentRunID,
 			CurrentCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
-			Timeout:        shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName),
+			Timeout:        AttemptCap(shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName), nsEntry, key.WorkflowID, shard.GetClusterMetadata().GetCurrentClusterName()),
 		})
 		if result != enumsspb.ENSURE_REPLICATED_RESULT_OK {
 			metrics.SyncReplicationGateHeld.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("barrier", KeyKind(p.Key)))
@@ -194,18 +355,20 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 	if held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now()); len(held) != 0 {
 		return &HeldError{Namespace: nsEntry, Key: key, Pending: held}
 	}
-	current := shard.GetClusterMetadata().GetCurrentClusterName()
+	view := CurrentView(shard, nsEntry)
 	if _, ok := info.GetReplicationBarriers()[commonsr.KeySignal]; ok {
 		// pauseAdmit: the held workflow task is being dispatched; wake the queued replicated signals (they re-check
 		// under the lock, so a wake-up for a transaction that does not commit is harmless).
-		defer NotifyAdmit(current, key.NamespaceID, key.WorkflowID)
+		defer NotifyAdmit(shard.GetClusterMetadata().GetCurrentClusterName(), key.NamespaceID, key.WorkflowID)
 	}
 	for _, p := range pending {
 		if p.Key == KeyStart || commonsr.IsUpdateKey(p.Key) {
-			// Kept (marked confirmed): the start barrier marks a sync-started run; an update barrier
-			// tells later Poll/dedupe calls that the update was replicated (UPD-2).
-			if !p.Barrier.GetConfirmed() && !p.Barrier.GetAsyncReleased() && IsConfirmed(current, key, p.Barrier.GetVersionedTransition()) {
-				p.Barrier.Confirmed = true
+			// Kept (with its durable per-member confirmations): the start barrier marks a sync-started
+			// run; an update barrier tells later Poll/dedupe calls that the update was replicated (UPD-2).
+			if !p.Barrier.GetAsyncReleased() {
+				if RecordDurableConfirmation(shard, view, key, p.Key, p.Barrier, info.GetTransitionHistory()) {
+					ms.MarkSyncReplicationStateUpdated() // in-place barrier change: a real, replicated transition
+				}
 			}
 			continue
 		}
@@ -264,6 +427,21 @@ func FailDispatchDue(held []Pending, now time.Time) bool {
 	return false
 }
 
+// CurrentView returns this host's CURRENT namespace view from the registry (falling back to fallback):
+// the replica set, active cluster and failover version used for a release decision. The registry
+// lags the control plane by at most its refresh interval (system.namespaceCacheRefreshInterval,
+// default 2s) plus propagation; see docs/review-oss.md SRV-MEMBER for why that lag is bounded and safe.
+func CurrentView(shard historyi.ShardContext, fallback *namespace.Namespace) *namespace.Namespace {
+	id := namespace.ID("")
+	if fallback != nil {
+		id = fallback.ID()
+	}
+	if ns, err := shard.GetNamespaceRegistry().GetNamespaceByID(id); err == nil && ns != nil {
+		return ns
+	}
+	return fallback
+}
+
 // ActiveHere reports whether this cluster's CURRENT namespace view says it is the active cluster for
 // the workflow (activeOnlyConfirm: only the active may reply CONFIRMED or release a gate).
 func ActiveHere(shard historyi.ShardContext, namespaceID, workflowID string) bool {
@@ -287,26 +465,136 @@ func GuardConfirmation(status enumsspb.SyncReplicationStatus, err error, active 
 
 // heldConsumers tracks distinct (cluster, run, barrier) consumers currently held, for the
 // sync_replication_held_tasks gauge (bounded; a lost entry only skews the gauge).
+//
+// RT-2: an entry is added when the gate holds a consumer and removed when the gate releases it. A held
+// task can also leave the queue WITHOUT passing the gate again: its run closed (timeout, terminate,
+// cancel) and the executor drops it before the gate runs, a stale reference, a failover (the task is
+// processed by the standby executor), a deleted run. Those exits untrack explicitly (UntrackHeld, called
+// from the executors' common exit). As a safety net, an entry not refreshed for heldEntryTTL is swept
+// (a held consumer re-enters the gate at least every taskRescheduleMaxInterval = 3m) and counted in
+// sync_replication_held_swept, which should stay 0.
+const (
+	heldEntryTTL      = 10 * time.Minute
+	heldSweepInterval = 30 * time.Second
+	maxHeldEntries    = 1_000_000
+)
+
 var heldConsumers = struct {
 	sync.Mutex
-	m map[string]struct{}
-}{m: make(map[string]struct{})}
+	runs      map[string]map[string]time.Time // cluster|ns|run -> barrier key -> last seen held
+	n         int
+	lastSweep time.Time
+	now       func() time.Time
+}{runs: make(map[string]map[string]time.Time), now: time.Now}
+
+func heldRunKey(cluster string, key definition.WorkflowKey) string {
+	return cluster + "|" + key.NamespaceID + "|" + key.RunID
+}
 
 func trackHeld(shard historyi.ShardContext, key definition.WorkflowKey, purpose string, held bool) {
-	k := shard.GetClusterMetadata().GetCurrentClusterName() + "|" + key.NamespaceID + "|" + key.RunID + "|" + purpose
-	heldConsumers.Lock()
-	if held {
-		if len(heldConsumers.m) < 1_000_000 {
-			heldConsumers.m[k] = struct{}{}
-		}
-	} else {
-		delete(heldConsumers.m, k)
+	n, swept := trackHeldKey(heldRunKey(shard.GetClusterMetadata().GetCurrentClusterName(), key), purpose, held)
+	recordHeld(shard, n, swept)
+}
+
+func recordHeld(shard historyi.ShardContext, n, swept int) {
+	if swept > 0 {
+		metrics.SyncReplicationHeldSwept.With(shard.GetMetricsHandler()).Record(int64(swept))
 	}
-	n := len(heldConsumers.m)
-	heldConsumers.Unlock()
 	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
 	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
 }
+
+// sweepLocked removes entries not refreshed for heldEntryTTL; it returns how many it removed.
+func sweepLocked(now time.Time) int {
+	if now.Sub(heldConsumers.lastSweep) < heldSweepInterval {
+		return 0
+	}
+	heldConsumers.lastSweep = now
+	swept := 0
+	for rk, purposes := range heldConsumers.runs {
+		for p, seen := range purposes {
+			if now.Sub(seen) > heldEntryTTL {
+				delete(purposes, p)
+				swept++
+			}
+		}
+		if len(purposes) == 0 {
+			delete(heldConsumers.runs, rk)
+		}
+	}
+	heldConsumers.n -= swept
+	return swept
+}
+
+func trackHeldKey(runKey, purpose string, held bool) (n int, swept int) {
+	heldConsumers.Lock()
+	defer heldConsumers.Unlock()
+	now := heldConsumers.now()
+	swept = sweepLocked(now)
+	purposes := heldConsumers.runs[runKey]
+	if held {
+		if _, ok := purposes[purpose]; ok {
+			purposes[purpose] = now
+		} else if heldConsumers.n < maxHeldEntries {
+			if purposes == nil {
+				purposes = make(map[string]time.Time)
+				heldConsumers.runs[runKey] = purposes
+			}
+			purposes[purpose] = now
+			heldConsumers.n++
+		}
+	} else if _, ok := purposes[purpose]; ok {
+		delete(purposes, purpose)
+		heldConsumers.n--
+		if len(purposes) == 0 {
+			delete(heldConsumers.runs, runKey)
+		}
+	}
+	return heldConsumers.n, swept
+}
+
+func untrackHeldKeys(runKey string, match func(purpose string) bool) (n int, removed int) {
+	heldConsumers.Lock()
+	defer heldConsumers.Unlock()
+	purposes := heldConsumers.runs[runKey]
+	for p := range purposes {
+		if match(p) {
+			delete(purposes, p)
+			removed++
+		}
+	}
+	if purposes != nil && len(purposes) == 0 {
+		delete(heldConsumers.runs, runKey)
+	}
+	heldConsumers.n -= removed
+	return heldConsumers.n, removed
+}
+
+// UntrackHeld removes the held entries of a run whose barrier key matches: called when a task that
+// consumes those barriers leaves the queue on any path other than "still held" (RT-2).
+func UntrackHeld(shard historyi.ShardContext, key definition.WorkflowKey, match func(purpose string) bool) {
+	n, removed := untrackHeldKeys(heldRunKey(shard.GetClusterMetadata().GetCurrentClusterName(), key), match)
+	if removed > 0 {
+		recordHeld(shard, n, 0)
+	}
+}
+
+// Consumers of barrier keys, by task kind (for UntrackHeld).
+
+// IsWorkflowTaskConsumerKey: barriers whose held consumer is the run's next workflow task.
+func IsWorkflowTaskConsumerKey(k string) bool {
+	switch commonsr.KeyKind(k) {
+	case "start", "act-complete", "child-complete", "signal", "signal-complete", "cancel-complete", "update":
+		return true
+	}
+	return false
+}
+
+// IsKey matches exactly one barrier key.
+func IsKey(want string) func(string) bool { return func(k string) bool { return k == want } }
+
+// AnyKey matches every barrier key of the run.
+func AnyKey(string) bool { return true }
 
 // StaleView reports whether this cluster's namespace view is older than the run's last write: the
 // namespace failover version is below the failover version of the run's last versioned transition.

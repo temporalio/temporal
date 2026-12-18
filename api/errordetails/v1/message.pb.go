@@ -584,6 +584,122 @@ func (*FlowControlBlockedFailure) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_errordetails_v1_message_proto_rawDescGZIP(), []int{10}
 }
 
+// SyncReplicationUnavailableFailure: a sync replication request was rejected BEFORE commit because
+// the passive replica is known to be degraded and the request asked for OnUnavailable=FAIL. Nothing
+// was committed by this attempt. It is a "FailedPrecondition" error.
+type SyncReplicationUnavailableFailure struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncReplicationUnavailableFailure) Reset() {
+	*x = SyncReplicationUnavailableFailure{}
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncReplicationUnavailableFailure) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncReplicationUnavailableFailure) ProtoMessage() {}
+
+func (x *SyncReplicationUnavailableFailure) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncReplicationUnavailableFailure.ProtoReflect.Descriptor instead.
+func (*SyncReplicationUnavailableFailure) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_errordetails_v1_message_proto_rawDescGZIP(), []int{11}
+}
+
+// SyncReplicationUnconfirmedFailure: a sync replication request was committed on the active cluster
+// but the passive did not confirm it before the deadline; the outcome is unknown (retry with the same
+// request id). It is an "Unavailable" error and must not be retried inside the server.
+type SyncReplicationUnconfirmedFailure struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncReplicationUnconfirmedFailure) Reset() {
+	*x = SyncReplicationUnconfirmedFailure{}
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncReplicationUnconfirmedFailure) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncReplicationUnconfirmedFailure) ProtoMessage() {}
+
+func (x *SyncReplicationUnconfirmedFailure) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncReplicationUnconfirmedFailure.ProtoReflect.Descriptor instead.
+func (*SyncReplicationUnconfirmedFailure) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_errordetails_v1_message_proto_rawDescGZIP(), []int{12}
+}
+
+// SyncReplicationBusyFailure: a replicated signal was rejected before commit because a workflow task
+// is in flight (in-flight policy "reject"); the caller retries. It is a "ResourceExhausted" error.
+type SyncReplicationBusyFailure struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SyncReplicationBusyFailure) Reset() {
+	*x = SyncReplicationBusyFailure{}
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncReplicationBusyFailure) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncReplicationBusyFailure) ProtoMessage() {}
+
+func (x *SyncReplicationBusyFailure) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_errordetails_v1_message_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncReplicationBusyFailure.ProtoReflect.Descriptor instead.
+func (*SyncReplicationBusyFailure) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_errordetails_v1_message_proto_rawDescGZIP(), []int{13}
+}
+
 var File_temporal_server_api_errordetails_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_api_errordetails_v1_message_proto_rawDesc = "" +
@@ -622,7 +738,10 @@ const file_temporal_server_api_errordetails_v1_message_proto_rawDesc = "" +
 	"\x1bObsoleteMatchingTaskFailure\"&\n" +
 	"$ActivityStartDuringTransitionFailure\"\x1d\n" +
 	"\x1bStalePartitionCountsFailure\"\x1b\n" +
-	"\x19FlowControlBlockedFailureB8Z6go.temporal.io/server/api/errordetails/v1;errordetailsb\x06proto3"
+	"\x19FlowControlBlockedFailure\"#\n" +
+	"!SyncReplicationUnavailableFailure\"#\n" +
+	"!SyncReplicationUnconfirmedFailure\"\x1c\n" +
+	"\x1aSyncReplicationBusyFailureB8Z6go.temporal.io/server/api/errordetails/v1;errordetailsb\x06proto3"
 
 var (
 	file_temporal_server_api_errordetails_v1_message_proto_rawDescOnce sync.Once
@@ -636,7 +755,7 @@ func file_temporal_server_api_errordetails_v1_message_proto_rawDescGZIP() []byte
 	return file_temporal_server_api_errordetails_v1_message_proto_rawDescData
 }
 
-var file_temporal_server_api_errordetails_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_temporal_server_api_errordetails_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_temporal_server_api_errordetails_v1_message_proto_goTypes = []any{
 	(*TaskAlreadyStartedFailure)(nil),            // 0: temporal.server.api.errordetails.v1.TaskAlreadyStartedFailure
 	(*CurrentBranchChangedFailure)(nil),          // 1: temporal.server.api.errordetails.v1.CurrentBranchChangedFailure
@@ -649,14 +768,17 @@ var file_temporal_server_api_errordetails_v1_message_proto_goTypes = []any{
 	(*ActivityStartDuringTransitionFailure)(nil), // 8: temporal.server.api.errordetails.v1.ActivityStartDuringTransitionFailure
 	(*StalePartitionCountsFailure)(nil),          // 9: temporal.server.api.errordetails.v1.StalePartitionCountsFailure
 	(*FlowControlBlockedFailure)(nil),            // 10: temporal.server.api.errordetails.v1.FlowControlBlockedFailure
-	(*v1.VersionedTransition)(nil),               // 11: temporal.server.api.persistence.v1.VersionedTransition
-	(*v11.VersionHistories)(nil),                 // 12: temporal.server.api.history.v1.VersionHistories
+	(*SyncReplicationUnavailableFailure)(nil),    // 11: temporal.server.api.errordetails.v1.SyncReplicationUnavailableFailure
+	(*SyncReplicationUnconfirmedFailure)(nil),    // 12: temporal.server.api.errordetails.v1.SyncReplicationUnconfirmedFailure
+	(*SyncReplicationBusyFailure)(nil),           // 13: temporal.server.api.errordetails.v1.SyncReplicationBusyFailure
+	(*v1.VersionedTransition)(nil),               // 14: temporal.server.api.persistence.v1.VersionedTransition
+	(*v11.VersionHistories)(nil),                 // 15: temporal.server.api.history.v1.VersionHistories
 }
 var file_temporal_server_api_errordetails_v1_message_proto_depIdxs = []int32{
-	11, // 0: temporal.server.api.errordetails.v1.CurrentBranchChangedFailure.current_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	11, // 1: temporal.server.api.errordetails.v1.CurrentBranchChangedFailure.request_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	11, // 2: temporal.server.api.errordetails.v1.SyncStateFailure.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	12, // 3: temporal.server.api.errordetails.v1.SyncStateFailure.version_histories:type_name -> temporal.server.api.history.v1.VersionHistories
+	14, // 0: temporal.server.api.errordetails.v1.CurrentBranchChangedFailure.current_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	14, // 1: temporal.server.api.errordetails.v1.CurrentBranchChangedFailure.request_versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	14, // 2: temporal.server.api.errordetails.v1.SyncStateFailure.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	15, // 3: temporal.server.api.errordetails.v1.SyncStateFailure.version_histories:type_name -> temporal.server.api.history.v1.VersionHistories
 	4,  // [4:4] is the sub-list for method output_type
 	4,  // [4:4] is the sub-list for method input_type
 	4,  // [4:4] is the sub-list for extension type_name
@@ -675,7 +797,7 @@ func file_temporal_server_api_errordetails_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_errordetails_v1_message_proto_rawDesc), len(file_temporal_server_api_errordetails_v1_message_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

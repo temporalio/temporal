@@ -123,6 +123,7 @@ func (t *transferQueueStandbyTaskExecutor) Execute(
 		err = errUnknownTransferTask
 	}
 	emitStandbyTaskError(t.shardContext, executable, taskType, eventDetails, err)
+	syncReplicationUntrackOnExit(t.shardContext, task, err, true) // RT-2: nothing is held on standby
 
 	return queues.ExecuteResponse{
 		ExecutionMetricTags: metricsTags,

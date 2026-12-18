@@ -3,7 +3,6 @@ package syncreplication
 
 import (
 	"strconv"
-	"strings"
 	"time"
 
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -42,10 +41,6 @@ func CancelDispatchKey(initiatedEventID int64) string {
 // CancelCompleteKey holds the requester's workflow task that reacts to a replicated cancel request's result.
 func CancelCompleteKey(initiatedEventID int64) string {
 	return prefixCancelComplete + strconv.FormatInt(initiatedEventID, 10)
-}
-
-func isSignalWorkflowTaskKey(k string) bool {
-	return k == KeySignal || strings.HasPrefix(k, prefixSignalComplete) || strings.HasPrefix(k, prefixCancelComplete)
 }
 
 // MergeSignalBarrier records (or merges into) the run's signal barrier for the transition the open

@@ -37,6 +37,8 @@ type StartPlan struct {
 	Timeout       time.Duration
 	// RequestID of the start request (selfCheck: a deduped start must still find it recorded).
 	RequestID string
+	// Arrival is when the request was planned: the client's timeout is measured from here (PERF-4).
+	Arrival time.Time
 }
 
 // Enabled reports whether sync replication applies to the namespace at all.
@@ -62,6 +64,7 @@ func PlanStart(
 	}
 	nsName := nsEntry.Name().String()
 	plan := StartPlan{
+		Arrival:   time.Now(),
 		RequestID: requestID,
 		Enabled:   true,
 		Options:   opts,
@@ -72,7 +75,7 @@ func PlanStart(
 		Timeout:       plan.Timeout,
 		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
 	}
-	if shard.GetConfig().SyncReplicationPassiveHealthy(nsName) {
+	if degraded, _ := PassiveDegraded(shard, nsEntry, workflowID); !degraded {
 		plan.Spec = &spec
 		return plan, nil
 	}
@@ -206,7 +209,9 @@ func finishStart(
 		}
 	}
 	*confirmedVT = b.GetVersionedTransition()
-	if status, done := statusOf(LocalReleaseByAuthor(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, BarrierAuthor(shard, key, KeyStart, b), history, shard.GetTimeSource().Now())); done {
+	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: KeyStart, Barrier: b,
+		History: history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
+	if status, done := statusOf(verdict.Reason); done {
 		return status, nil
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
@@ -233,49 +238,26 @@ func finishStart(
 	// full barrier of its own timeout.
 	deadline := b.GetDeadline().AsTime()
 	if b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-		deadline = shard.GetTimeSource().Now().Add(plan.Timeout)
+		deadline = replyDeadline(plan.Arrival, plan.Timeout)
 	}
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
 	}
-	backoff := 25 * time.Millisecond
-	for attempt := 0; ; attempt++ {
-		remaining := time.Until(deadline)
-		if remaining <= 0 && attempt > 0 {
-			break
-		}
-		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
-		// request's own deadline.
-		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
-		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
-			Purpose:        KeyStart,
-			Namespace:      nsEntry,
-			Key:            key,
-			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
-			VT:             b.GetVersionedTransition(),
-			CurrentRunID:   runID,
-			CurrentCluster: current,
-			Timeout:        rpcTimeout,
-		})
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
-			return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
-		}
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE {
-			break // another run is current on the passive: this run can never be confirmed (G2)
-		}
-		if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-			break // demoted while waiting: fail fast (activeOnlyConfirm)
-		}
-		sleep := min(backoff, time.Until(deadline))
-		if sleep <= 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctx.Err()
-		case <-time.After(sleep):
-		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+	result, ctxErr := waitConfirmed(ctx, shard, handler, EnsureRequest{
+		Purpose:        KeyStart,
+		Author:         verdict.NeedsMembersExcept,
+		Namespace:      CurrentView(shard, nsEntry),
+		Key:            key,
+		ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
+		VT:             b.GetVersionedTransition(),
+		CurrentRunID:   runID,
+		CurrentCluster: current,
+	}, deadline)
+	if ctxErr != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctxErr
+	}
+	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 
 	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
@@ -333,6 +315,7 @@ func clone(b *persistencespb.ReplicationBarrier) *persistencespb.ReplicationBarr
 		AsyncReleased:       b.GetAsyncReleased(),
 		OriginCluster:       b.GetOriginCluster(),
 		Confirmed:           b.GetConfirmed(),
+		ConfirmedClusters:   b.GetConfirmedClusters(),
 	}
 }
 
@@ -382,6 +365,16 @@ func MaskUnconfirmedClose(
 ) *historyservice.GetMutableStateResponse {
 	if resp == nil || resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING ||
 		resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+		return resp
+	}
+	// Feature off for the namespace (or a namespace that does not exist here): nothing can be held, and
+	// the read path must not pay for an extra workflow lock (PERF-OFF). The gate's own kill switch
+	// releases every barrier in that case, so this is exactly equivalent.
+	if shard == nil || shard.GetConfig().EnableSyncReplication == nil {
+		return resp
+	}
+	if ns, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(namespaceID)); err != nil ||
+		!shard.GetConfig().EnableSyncReplication(ns.Name().String()) {
 		return resp
 	}
 	key := definition.NewWorkflowKey(namespaceID, resp.GetExecution().GetWorkflowId(), resp.GetExecution().GetRunId())
