@@ -35,10 +35,8 @@ import (
 	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
-	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
@@ -47,7 +45,6 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
-	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -1254,9 +1251,10 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 	env := s.setupEnv(
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
+		testcore.WithDynamicConfig(dynamicconfig.MetricsBreakdownByPartition, true),
 	)
-	env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceWritePartition, 1, failpointscope.NamespaceID.Matches[namespace.ID]))
-	env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceReadPartition, 1, failpointscope.NamespaceID.Matches[namespace.ID]))
+	env.InjectFailpoint(matchingclient.MatchingLBForceWritePartition).Return(1)
+	env.InjectFailpoint(matchingclient.MatchingLBForceReadPartition).Return(1)
 
 	tv := env.Tv()
 	env.updateTaskQueueDeploymentDataWithRoutingConfig(s, tv, &deploymentpb.RoutingConfig{
@@ -1267,6 +1265,7 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 		Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 	}}, []string{}, tqTypeWf, tqTypeAct)
 	env.startWorkflow(s, tv, nil)
+	capture := env.StartNamespaceMetricCapture()
 
 	poller, response := env.pollWftAndHandle(s, tv, false, nil,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -1277,6 +1276,7 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 		})
 
 	s.Len(response.GetActivityTasks(), 1)
+	requireEagerDispatchGrantPartition(s.T(), capture, "1")
 	eagerActivity := response.GetActivityTasks()[0]
 	s.Equal("eager", eagerActivity.GetActivityId())
 

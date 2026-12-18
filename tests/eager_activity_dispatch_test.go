@@ -12,14 +12,12 @@ import (
 	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
-	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
-	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -35,14 +33,16 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityWithMatchingGrant_Unversio
 	env := testcore.NewEnv(s.T(),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
+		testcore.WithDynamicConfig(dynamicconfig.MetricsBreakdownByPartition, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 4),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 4),
 	)
-	env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceWritePartition, 1, failpointscope.NamespaceID.Matches[namespace.ID]))
-	env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceReadPartition, 1, failpointscope.NamespaceID.Matches[namespace.ID]))
+	env.InjectFailpoint(matchingclient.MatchingLBForceWritePartition).Return(1)
+	env.InjectFailpoint(matchingclient.MatchingLBForceReadPartition).Return(1)
 
 	tv := env.Tv()
 	startEagerActivityTestWorkflow(s.T(), env, tv)
+	capture := env.StartNamespaceMetricCapture()
 
 	poller := env.TaskPoller()
 	response, err := poller.PollAndHandleWorkflowTask(
@@ -51,6 +51,7 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityWithMatchingGrant_Unversio
 	)
 	s.NoError(err)
 	s.Len(response.GetActivityTasks(), 1)
+	requireEagerDispatchGrantPartition(s.T(), capture, "1")
 
 	eagerActivity := response.GetActivityTasks()[0]
 	s.Equal(tv.ActivityID(), eagerActivity.GetActivityId())
@@ -63,6 +64,16 @@ func (s *EagerActivityDispatchSuite) TestEagerActivityWithMatchingGrant_Unversio
 		taskpoller.WithTimeout(20*time.Second),
 	)
 	s.NoError(err)
+}
+
+func requireEagerDispatchGrantPartition(t *testing.T, capture *testcore.NamespaceMetricCapture, partition string) {
+	t.Helper()
+
+	grants := capture.CollectMetric(metrics.EagerDispatchResults.Name(), func(recording *metricstest.CapturedRecording) bool {
+		return recording.Tags["outcome"] == "granted"
+	})
+	require.Len(t, grants, 1)
+	require.Equal(t, partition, grants[0].Tags[metrics.PartitionTagName])
 }
 
 func (s *EagerActivityDispatchSuite) TestEagerActivityBatchWithRateLimit() {
