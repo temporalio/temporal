@@ -1545,6 +1545,12 @@ message EnsureReplicatedRequest {
   // The passive syncs it too, so it never answers OK while a run it doesn't know about is
   // current on the requester (G15).
   string requester_current_run_id = 6;
+  // Liveness re-mark (TLA L_cmark_reconfig_3c): sent by a NON-active member whose local readers are
+  // blocked because the transition's durable confirmed_clusters no longer covers the current replica
+  // set (a member was added). The receiver, only if it is the active, runs its own full release verdict
+  // for the transition against the members still missing and rewrites confirmed_clusters. It never
+  // pulls and never changes anything else (G5 is unaffected).
+  bool remark = 7;
 }
 
 message EnsureReplicatedResponse {

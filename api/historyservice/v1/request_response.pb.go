@@ -10783,8 +10783,14 @@ type EnsureReplicatedRequest struct {
 	// The passive syncs it too, so it never answers OK while a run it doesn't know about is
 	// current on the requester (G15).
 	RequesterCurrentRunId string `protobuf:"bytes,6,opt,name=requester_current_run_id,json=requesterCurrentRunId,proto3" json:"requester_current_run_id,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Liveness re-mark (TLA L_cmark_reconfig_3c): sent by a NON-active member whose local readers are
+	// blocked because the transition's durable confirmed_clusters no longer covers the current replica
+	// set (a member was added). The receiver, only if it is the active, runs its own full release verdict
+	// for the transition against the members still missing and rewrites confirmed_clusters. It never
+	// pulls and never changes anything else (G5 is unaffected).
+	Remark        bool `protobuf:"varint,7,opt,name=remark,proto3" json:"remark,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnsureReplicatedRequest) Reset() {
@@ -10857,6 +10863,13 @@ func (x *EnsureReplicatedRequest) GetRequesterCurrentRunId() string {
 		return x.RequesterCurrentRunId
 	}
 	return ""
+}
+
+func (x *EnsureReplicatedRequest) GetRemark() bool {
+	if x != nil {
+		return x.Remark
+	}
+	return false
 }
 
 type EnsureReplicatedResponse struct {
@@ -12028,14 +12041,15 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	")PollWorkflowExecutionTimeSkippingResponse\x12f\n" +
 	"\bresponse\x18\x01 \x01(\v2J.temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponseR\bresponse\"\xa3\x01\n" +
 	"\x1cOrphanedChildReplacementInfo\x12\x82\x01\n" +
-	"$parent_current_version_history_items\x18\x01 \x03(\v22.temporal.server.api.history.v1.VersionHistoryItemR parentCurrentVersionHistoryItems\"\x97\x03\n" +
+	"$parent_current_version_history_items\x18\x01 \x03(\v22.temporal.server.api.history.v1.VersionHistoryItemR parentCurrentVersionHistoryItems\"\xaf\x03\n" +
 	"\x17EnsureReplicatedRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution\x12!\n" +
 	"\farchetype_id\x18\x03 \x01(\rR\varchetypeId\x12j\n" +
 	"\x14versioned_transition\x18\x04 \x01(\v27.temporal.server.api.persistence.v1.VersionedTransitionR\x13versionedTransition\x12+\n" +
 	"\x11requester_cluster\x18\x05 \x01(\tR\x10requesterCluster\x127\n" +
-	"\x18requester_current_run_id\x18\x06 \x01(\tR\x15requesterCurrentRunId:\x1b\x92\xc4\x03\x17*\x15execution.workflow_id\"\xf9\x01\n" +
+	"\x18requester_current_run_id\x18\x06 \x01(\tR\x15requesterCurrentRunId\x12\x16\n" +
+	"\x06remark\x18\a \x01(\bR\x06remark:\x1b\x92\xc4\x03\x17*\x15execution.workflow_id\"\xf9\x01\n" +
 	"\x18EnsureReplicatedResponse\x12L\n" +
 	"\x06result\x18\x01 \x01(\x0e24.temporal.server.api.enums.v1.EnsureReplicatedResultR\x06result\x12u\n" +
 	"\x1alocal_versioned_transition\x18\x02 \x01(\v27.temporal.server.api.persistence.v1.VersionedTransitionR\x18localVersionedTransition\x12\x18\n" +

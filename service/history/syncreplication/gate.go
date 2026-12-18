@@ -76,7 +76,7 @@ func Unreleased(
 		// activeOnlyConfirm: a cluster that is not active never releases on its own confirmations; it may
 		// still release on the receiving side (the transition was written elsewhere and is present here,
 		// e.g. the passive's own close-visibility task of a run closed on the active).
-		if reason == NotReleased || (!active && reason != ReleasedReceiverSide) {
+		if reason == NotReleased || (!active && !v.PassiveLocal) {
 			out = append(out, p)
 			continue
 		}
@@ -108,6 +108,9 @@ type Verdict struct {
 	// other than the author and this cluster: the barrier round trip asks only them.
 	NeedsMembersExcept string
 	Why                string // non-empty when a rule turned a release into a hold (for the decision log)
+	// PassiveLocal: released on a NON-active cluster from the active's durable record (or receiving
+	// side), for this cluster's local readers only.
+	PassiveLocal bool
 }
 
 // ReleaseVerdict is THE release/confirm predicate (SRV-PRED). Every path that releases a held consumer
@@ -131,18 +134,70 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 	vt := in.Barrier.GetVersionedTransition()
 	author := BarrierAuthor(in.Shard, in.Key, in.Purpose, in.Barrier)
 	durable := in.Barrier.GetConfirmedClusters()
-	confirmed := IsConfirmed(current, in.View, in.Key, vt, durable, "")
+	var confirmed bool
+	if in.Active {
+		confirmed = IsConfirmed(current, in.View, in.Key, vt, durable, "")
+	} else {
+		// activeOnlyConfirm (G16): a non-active cluster never counts its own (in-memory) confirmations,
+		// e.g. those it collected before it was demoted. Only the active's durable record counts, and
+		// only for its local readers (the gate never dispatches effects on a non-active cluster).
+		confirmed = len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, "")) > 0 &&
+			DurablyConfirmed(in.View, in.Key.WorkflowID, current, "", durable)
+	}
 	v := Verdict{Reason: LocalReleaseByAuthor(in.Barrier, confirmed, current, author, in.History, in.Now), Author: author}
-	if v.Reason == ReleasedReceiverSide && in.Active &&
-		len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, author)) > 0 &&
-		!IsConfirmed(current, in.View, in.Key, vt, durable, author) {
-		v.Reason, v.NeedsMembersExcept = NotReleased, author
-		v.Why = "receiver-needs-members"
+	if v.Reason == ReleasedReceiverSide && len(RequiredConfirmers(in.View, in.Key.WorkflowID, current, author)) > 0 {
+		if in.Active {
+			if !IsConfirmed(current, in.View, in.Key, vt, durable, author) {
+				v.Reason, v.NeedsMembersExcept = NotReleased, author
+				v.Why = "receiver-needs-members"
+			}
+		} else if !DurablyConfirmed(in.View, in.Key.WorkflowID, current, author, durable) {
+			// A non-active cluster never asks anyone: its local readers (e.g. close visibility) release
+			// only once the ACTIVE's full verdict was recorded durably (confirmed_clusters) and covers
+			// every current member (SRV-5-R (d), PassiveVisibleCloseIsFinal).
+			v.Reason, v.Why = NotReleased, "receiver-awaits-durable-confirmation"
+		}
 	}
 	if v.Reason == ReleasedConfirmed && !HasTransition(in.History, vt) {
 		v.Reason, v.Why = NotReleased, "selfcheck"
 	}
+	v.PassiveLocal = !in.Active && (v.Reason == ReleasedConfirmed || v.Reason == ReleasedReceiverSide)
 	return v
+}
+
+// DurablyConfirmed reports whether the durable per-member record covers every current member other than
+// self and the author.
+func DurablyConfirmed(view *namespace.Namespace, workflowID, self, author string, durable []string) bool {
+	for _, m := range RequiredConfirmers(view, workflowID, self, author) {
+		if !slices.Contains(durable, m) {
+			return false
+		}
+	}
+	return true
+}
+
+// RecordDurableConfirmation writes the barrier's durable confirmation (SRV-5-R mark) inside an ACTIVE
+// transaction, only when the full ReleaseVerdict says CONFIRMED: confirmed_clusters is REPLACED (never
+// unioned) with the current replica set (every member, self included, has the transition). Returns
+// whether it wrote. It never gates or tags anything itself.
+func RecordDurableConfirmation(shard historyi.ShardContext, view *namespace.Namespace, key definition.WorkflowKey, purpose string,
+	b *persistencespb.ReplicationBarrier, history []*persistencespb.VersionedTransition) bool {
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		return false
+	}
+	v := ReleaseVerdict(ReleaseInput{Shard: shard, View: view, Key: key, Purpose: purpose, Barrier: b, History: history,
+		Active: true, Now: shard.GetTimeSource().Now()})
+	if v.Reason != ReleasedConfirmed && v.Reason != ReleasedReceiverSide {
+		return false
+	}
+	members := slices.Clone(view.ClusterNames(key.WorkflowID))
+	slices.Sort(members)
+	if slices.Equal(members, b.GetConfirmedClusters()) {
+		return false
+	}
+	b.ConfirmedClusters = members
+	b.Confirmed = true // historical marker only (never releases on its own)
+	return true
 }
 
 // AwaitReleased runs the barrier for every still-held barrier. It must be called WITHOUT the
@@ -256,22 +311,13 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 	if held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now()); len(held) != 0 {
 		return &HeldError{Namespace: nsEntry, Key: key, Pending: held}
 	}
-	current := shard.GetClusterMetadata().GetCurrentClusterName()
 	view := CurrentView(shard, nsEntry)
 	for _, p := range pending {
 		if p.Key == KeyStart || commonsr.IsUpdateKey(p.Key) {
 			// Kept (with its durable per-member confirmations): the start barrier marks a sync-started
 			// run; an update barrier tells later Poll/dedupe calls that the update was replicated (UPD-2).
 			if !p.Barrier.GetAsyncReleased() {
-				vt := p.Barrier.GetVersionedTransition()
-				for _, m := range ConfirmedMembers(current, key, vt, RequiredConfirmers(view, key.WorkflowID, current, "")) {
-					if !slices.Contains(p.Barrier.ConfirmedClusters, m) {
-						p.Barrier.ConfirmedClusters = append(p.Barrier.ConfirmedClusters, m)
-					}
-				}
-				if !p.Barrier.GetConfirmed() && IsConfirmed(current, view, key, vt, p.Barrier.GetConfirmedClusters(), "") {
-					p.Barrier.Confirmed = true // historical marker only (never releases on its own)
-				}
+				RecordDurableConfirmation(shard, view, key, p.Key, p.Barrier, info.GetTransitionHistory())
 			}
 			continue
 		}

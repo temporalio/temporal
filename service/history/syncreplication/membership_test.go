@@ -109,3 +109,37 @@ func TestReceiverSideReleaseNeedsTheThirdMember(t *testing.T) {
 	_ = metrics.NoopMetricsHandler
 	_ = log.NewNoopLogger
 }
+
+// SRV-5-R (d) / TLA PassiveVisibleCloseIsFinal: a NON-active cluster releases a transition another
+// member authored (its local readers, e.g. close visibility) only once the active's durable per-member
+// record covers every current member other than itself and the author. With two members that set is
+// empty (unchanged two-member rule).
+func TestPassiveLocalReleaseNeedsDurableMemberSet(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	shard := newBenchShard(true, okAdmin())
+	shard.meta.current = "C" // C is a passive; A is active and authored the close
+	nsABC := twoClusterNamespace("A", "B", "C")
+	shard.reg.ns = nsABC
+	key := definition.NewWorkflowKey("ns-id", "wf-pl", "run")
+	b := &persistencespb.ReplicationBarrier{
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 4},
+		OnUnavailable:       enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+	}
+	info := &persistencespb.WorkflowExecutionInfo{
+		TransitionHistory:   []*persistencespb.VersionedTransition{b.GetVersionedTransition()},
+		ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{KeyClose: b},
+	}
+	pending := CloseBarriers(info)
+	require.Len(t, Unreleased(shard, nsABC, key, info, pending, time.Now()), 1, "B not known to have the close")
+	b.ConfirmedClusters = []string{"A", "C"}
+	require.Len(t, Unreleased(shard, nsABC, key, info, pending, time.Now()), 1, "durable set lacks B")
+	b.ConfirmedClusters = []string{"A", "B", "C"}
+	require.Empty(t, Unreleased(shard, nsABC, key, info, pending, time.Now()))
+	// A member added later (D) is not covered: held again until the active re-marks (liveness re-mark).
+	shard.reg.ns = twoClusterNamespace("A", "B", "C", "D")
+	require.Len(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()), 1)
+	// Two members: the old rule.
+	b.ConfirmedClusters = nil
+	shard.reg.ns = twoClusterNamespace("A", "C")
+	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()))
+}
