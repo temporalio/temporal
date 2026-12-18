@@ -12,10 +12,9 @@ import (
 )
 
 type handler struct {
-	zapLogger *zap.Logger
-	logger    Logger
-	tags      []tag.Tag
-	group     string
+	logger Logger
+	tags   []tag.Tag
+	group  string
 }
 
 var _ slog.Handler = (*handler)(nil)
@@ -32,15 +31,12 @@ func NewSlogLogger(logger Logger) *slog.Logger {
 		return sl.SLog()
 	}
 	logger = withIncreasedSkip(logger, 3)
-	return slog.New(&handler{logger: logger, zapLogger: extractZapLogger(logger), group: "", tags: nil})
+	return slog.New(&handler{logger: logger, group: "", tags: nil})
 }
 
 // Enabled reports whether the handler handles records at the given level.
 func (h *handler) Enabled(_ context.Context, level slog.Level) bool {
-	if h.zapLogger == nil {
-		return true
-	}
-	return h.zapLogger.Core().Enabled(convertSlogToZapLevel(level))
+	return isLevelEnabled(h.logger, convertSlogToZapLevel(level))
 }
 
 // Handle implements slog.Handler.
@@ -76,7 +72,7 @@ func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	for _, attr := range attrs {
 		tags = append(tags, tag.Zap(convertAttrToField(h.prependGroup(attr))))
 	}
-	return &handler{logger: h.logger, zapLogger: h.zapLogger, tags: tags, group: h.group}
+	return &handler{logger: h.logger, tags: tags, group: h.group}
 }
 
 // WithGroup implements slog.Handler.
@@ -85,7 +81,7 @@ func (h *handler) WithGroup(name string) slog.Handler {
 	if h.group != "" {
 		group = h.group + "." + name
 	}
-	return &handler{logger: h.logger, zapLogger: h.zapLogger, tags: h.tags, group: group}
+	return &handler{logger: h.logger, tags: h.tags, group: group}
 }
 
 func (h *handler) prependGroup(attr slog.Attr) slog.Attr {
@@ -93,18 +89,6 @@ func (h *handler) prependGroup(attr slog.Attr) slog.Attr {
 		return attr
 	}
 	return slog.Attr{Key: h.group + "." + attr.Key, Value: attr.Value}
-}
-
-func extractZapLogger(logger Logger) *zap.Logger {
-	switch l := logger.(type) {
-	case *zapLogger:
-		return l.zl
-	case *throttledLogger:
-		return extractZapLogger(l.logger)
-	case *withLogger:
-		return extractZapLogger(l.logger)
-	}
-	return nil
 }
 
 // withIncreasedSkip increases the skip level for the given logger if it embeds a zapLogger.

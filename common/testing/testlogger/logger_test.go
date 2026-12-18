@@ -67,6 +67,32 @@ func (s *compatibilitySuite) TestOutputPreservesServerConfiguration(parallelsuit
 	}, record)
 }
 
+func (s *compatibilitySuite) TestLazyLoggerCapturesDebugAtInfoLevel(parallelsuite.Sequential) {
+	s.T().Setenv(log.TestLogFormatEnvVar, "json")
+	s.T().Setenv(log.TestLogLevelEnvVar, "info")
+	s.T().Setenv(log.TestLogFileEnvVar, "")
+	tb := &outputT{T: s.T()}
+	testLogger := testlogger.NewTestLogger(tb, testlogger.FailOnExpectedErrorOnly)
+	capture := testLogger.StartCapture()
+	expected := testLogger.Expect(testlogger.Debug, "captured debug", tag.WorkflowID("wf-testlogger"))
+
+	tagFnCalls := 0
+	lazy := log.NewLazyLogger(testLogger, func() []tag.Tag {
+		tagFnCalls++
+		return []tag.Tag{tag.WorkflowID("wf-testlogger")}
+	})
+	lazy.Debug("captured debug", tag.String("call", "1"))
+
+	s.Equal(1, tagFnCalls)
+	s.Empty(tb.logs)
+	s.True(expected.Matched())
+	snapshot := capture.Snapshot()
+	s.Len(snapshot, 1)
+	s.Equal(testlogger.Debug, snapshot[0].Level)
+	s.Equal("captured debug", snapshot[0].Message)
+	s.ElementsMatch([]tag.Tag{tag.WorkflowID("wf-testlogger"), tag.String("call", "1")}, snapshot[0].Tags)
+}
+
 func (s *compatibilitySuite) TestFailureReportsCaller() {
 	if level := os.Getenv("TESTLOGGER_FAILURE_PROBE"); level != "" {
 		logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
