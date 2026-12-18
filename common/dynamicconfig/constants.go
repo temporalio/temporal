@@ -3703,6 +3703,15 @@ existing run, SignalExternalWorkflowExecution commands with the header, and Requ
 run. The response (and the workflow task that delivers the signal) is held until the passive confirms the signal.
 It also makes losing-branch signal reapply dedupe by signal request id.`,
 	)
+	SyncReplicationSignalPauseAdmit = NewNamespaceBoolSetting(
+		"history.syncReplicationSignalPauseAdmit",
+		true,
+		`SyncReplicationSignalPauseAdmit (TLA rule pauseAdmit + fifoAdmit, SURF-W-PAUSEADMIT): a replicated signal that
+arrives while the run has a scheduled workflow task whose dispatch is held by the signal barrier waits, uncommitted and
+without the workflow lock, in a per-workflow FIFO until that task is dispatched (or the hold is released otherwise), so a
+continuous stream of replicated signals cannot keep moving the held task's barrier target. Bounded by the signal's own
+timeout; on expiry the signal is rejected before commit with ReplicationBusy (retryable, not written).`,
+	)
 	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
 		"history.syncReplicationSignalInFlightPolicy",
 		"wait",

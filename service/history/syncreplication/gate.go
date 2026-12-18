@@ -356,6 +356,11 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 		return &HeldError{Namespace: nsEntry, Key: key, Pending: held}
 	}
 	view := CurrentView(shard, nsEntry)
+	if _, ok := info.GetReplicationBarriers()[commonsr.KeySignal]; ok {
+		// pauseAdmit: the held workflow task is being dispatched; wake the queued replicated signals (they re-check
+		// under the lock, so a wake-up for a transaction that does not commit is harmless).
+		defer NotifyAdmit(shard.GetClusterMetadata().GetCurrentClusterName(), key.NamespaceID, key.WorkflowID)
+	}
 	for _, p := range pending {
 		if p.Key == KeyStart || commonsr.IsUpdateKey(p.Key) {
 			// Kept (with its durable per-member confirmations): the start barrier marks a sync-started

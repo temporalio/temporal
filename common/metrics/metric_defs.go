@@ -753,6 +753,10 @@ var (
 		"sync_replication_rejected",
 		WithDescription("Sync replication starts rejected before commit because the passive is degraded."),
 	)
+	SyncReplicationSignalPauseLatency = NewTimerDef(
+		"sync_replication_signal_pause_latency",
+		WithDescription("Time a replicated signal waited before admission because the run's next workflow task was held by the signal barrier (pauseAdmit)."),
+	)
 	SyncReplicationUnconfirmed = NewCounterDef(
 		"sync_replication_unconfirmed",
 		WithDescription("Sync replication requests that returned ReplicationUnconfirmed (outcome unknown)."),
