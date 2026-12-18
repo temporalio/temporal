@@ -28,6 +28,10 @@ import (
 // demotion, feature off), in arrival order and ahead of newer arrivals. The wait is bounded by the signal's own
 // timeout; on expiry the signal is rejected before commit with ReplicationBusy (not written; safe to retry).
 // Async signals (no barrier) never pause; a retry whose request id is already recorded bypasses the queue (dedupe).
+//
+// Global FIFO (requirement 2): EVERY replicated arrival takes a ticket and only the head of the queue is considered,
+// so while anything is queued a new arrival waits behind it even if the pause has already lifted (e.g. the held
+// workflow task is now in flight). An arrival that finds the queue empty and no pause is admitted at once.
 
 // pausePoll bounds how long a waiter sleeps without a notification (covers async-deadline and demotion releases,
 // which have no notification hook, and lost wake-ups on shard movement).
@@ -160,6 +164,10 @@ func PauseAdmit(
 				if paused {
 					metrics.SyncReplicationSignalPauseLatency.With(shard.GetMetricsHandler()).Record(time.Since(waitedFrom),
 						metrics.NamespaceTag(nsEntry.Name().String()))
+					if err := fault(ctx, shard.GetClusterMetadata().GetCurrentClusterName(), SignalAdmitted, nsEntry.ID().String(), workflowID); err != nil {
+						release()
+						return noop, err
+					}
 				}
 				return release, nil
 			}

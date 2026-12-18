@@ -39,6 +39,12 @@ var (
 	WFTBetweenPreGateAndRecord = failpoint.NewFaultKey("syncrepl.wft.betweenPreGateAndRecord",
 		"Fires in RecordWorkflowTaskStarted after the barrier confirmed out of lock and before the transaction re-checks it.")
 
+	// SignalAdmitted fires when a replicated signal that waited in the pauseAdmit FIFO is admitted, while it still
+	// holds the head of the queue (before its transaction). Blocking it keeps the queue non-empty after the pause
+	// lifted, to test that new arrivals cannot overtake the queue (fifoAdmit requirement 2).
+	SignalAdmitted = failpoint.NewFaultKey("syncrepl.signal.admitted",
+		"Fires when a paused replicated signal is admitted from the head of its workflow's FIFO, before its transaction.")
+
 	// WFTForceHeld makes RecordWorkflowTaskStarted treat the workflow task as held (for runs that carry
 	// workflow-task barriers), e.g. to hold a SPECULATIVE workflow task, which no real barrier can.
 	WFTForceHeld = failpoint.NewSwitch("syncrepl.wft.forceHeld",

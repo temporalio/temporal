@@ -205,3 +205,64 @@ func (s *SyncReplicationTestSuite) TestPauseAdmit_TimeoutGivesBusyNotWritten() {
 	s.EqualValues(2, s.signalCountOn(ctx, 0, ns.Name, wfID, runID), "written exactly once")
 	_ = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
 }
+
+// fifoAdmit requirement 2 (global FIFO): after the pause lifts (the held WFT is dispatched and now in flight) while
+// the queue is still non-empty, a NEW replicated arrival queues behind it and must not overtake it.
+func (s *SyncReplicationTestSuite) TestPauseAdmit_NewArrivalDoesNotOvertakeQueueAfterPauseLifts() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.idleSyncWorkflow(ctx, ns.Name, tq, "pauseadmit-overtake-")
+	cluster := s.clusters[0].ClusterName()
+	up := s.passiveDown(1, ns.ID, false)
+	r0 := s.syncSignal(ctx, 0, ns.Name, wfID, "s0-"+uuid.NewString(), "s0", "fail", 800)
+	s.Require().True(commonsr.IsUnconfirmedError(r0.err), "%v", r0.err)
+
+	// a and b queue while the WFT delivering s0 is held.
+	var wg sync.WaitGroup
+	results := map[string]syncSignalResult{}
+	var mu sync.Mutex
+	send := func(name string) {
+		wg.Go(func() {
+			r := s.syncSignal(ctx, 0, ns.Name, wfID, name+"-"+uuid.NewString(), name, "fail", 60_000)
+			mu.Lock()
+			results[name] = r
+			mu.Unlock()
+		})
+	}
+	for i, name := range []string{"a", "b"} {
+		send(name)
+		await.Require(ctx, s.T(), func(t *await.T) {
+			require.Equal(t, i+1, syncreplication.AdmitQueueLen(cluster, ns.ID, wfID))
+		}, await.Options(await.Timeout(20*time.Second), await.PollFixed(50*time.Millisecond)))
+	}
+	// Hold the head (a) at the moment it is admitted, so the queue stays non-empty after the pause lifts.
+	fp := injectFP(s, 0, ns.ID, syncreplication.SignalAdmitted)
+	blocked := fp.Block()
+	up()
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute) // the pause lifts: the WFT is in flight
+	s.Require().NoError(blocked(ctx))
+	s.Equal(2, syncreplication.AdmitQueueLen(cluster, ns.ID, wfID), "a (admitted, held at the head) and b still queued")
+
+	send("x") // a NEW arrival while the queue is non-empty and nothing pauses any more
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, 3, syncreplication.AdmitQueueLen(cluster, ns.ID, wfID), "x queues behind a and b")
+	}, await.Options(await.Timeout(20*time.Second), await.PollFixed(50*time.Millisecond)))
+	time.Sleep(time.Second)
+	s.EqualValues(1, s.signalCountOn(ctx, 0, ns.Name, wfID, runID), "x did not overtake: nothing committed yet")
+
+	fp.Disable()
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, 0, syncreplication.AdmitQueueLen(cluster, ns.ID, wfID))
+		require.EqualValues(t, 4, s.signalCountOn(ctx, 0, ns.Name, wfID, runID))
+	}, await.Options(await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond)))
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: task})
+	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute)})
+	wg.Wait()
+	for n, r := range results {
+		s.NoError(r.err, n)
+	}
+	s.Equal([]string{"s0", "a", "b", "x"}, s.signalOrder(ctx, ns.Name, wfID, runID), "global FIFO: x after the queued a, b")
+}
