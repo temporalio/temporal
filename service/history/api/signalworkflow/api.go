@@ -94,6 +94,11 @@ func Invoke(
 				}
 			}
 
+			if err := api.ValidateSignalBufferPause(ctx, shard, mutableState, request.GetSignalName()); err != nil {
+				releaseFn(nil)
+				return nil, err
+			}
+
 			if request.GetRequestId() != "" {
 				mutableState.AddSignalRequested(request.GetRequestId())
 			}
