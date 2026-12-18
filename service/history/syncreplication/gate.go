@@ -137,7 +137,7 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 	var confirmed bool
 	if in.Active {
 		confirmed = IsConfirmed(current, in.View, in.Key, vt, durable, "")
-	} else {
+	} else if passiveReleaseFromMark(in.Shard, in.View) {
 		// activeOnlyConfirm (G16): a non-active cluster never counts its own (in-memory) confirmations,
 		// e.g. those it collected before it was demoted. Only the active's durable record counts, and
 		// only for its local readers (the gate never dispatches effects on a non-active cluster).
@@ -151,7 +151,7 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 				v.Reason, v.NeedsMembersExcept = NotReleased, author
 				v.Why = "receiver-needs-members"
 			}
-		} else if !DurablyConfirmed(in.View, in.Key.WorkflowID, current, author, durable) {
+		} else if !passiveReleaseFromMark(in.Shard, in.View) || !DurablyConfirmed(in.View, in.Key.WorkflowID, current, author, durable) {
 			// A non-active cluster never asks anyone: its local readers (e.g. close visibility) release
 			// only once the ACTIVE's full verdict was recorded durably (confirmed_clusters) and covers
 			// every current member (SRV-5-R (d), PassiveVisibleCloseIsFinal).
@@ -163,6 +163,13 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 	}
 	v.PassiveLocal = !in.Active && (v.Reason == ReleasedConfirmed || v.Reason == ReleasedReceiverSide)
 	return v
+}
+
+// passiveReleaseFromMark: history.syncReplicationPassiveReleaseFromMark (default off while the
+// membership model's P_mark_f trace is triaged).
+func passiveReleaseFromMark(shard historyi.ShardContext, view *namespace.Namespace) bool {
+	f := shard.GetConfig().SyncReplicationPassiveReleaseFromMark
+	return f != nil && view != nil && f(view.Name().String())
 }
 
 // DurablyConfirmed reports whether the durable per-member record covers every current member other than
@@ -226,7 +233,9 @@ func AwaitReleased(
 	// readers waiting for the active's durable mark: hint the active (rate-limited, answer ignored) and
 	// keep holding; the queue task retries (non-counting) for as long as it is blocked.
 	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-		sendRemarkHints(ctx, shard, CurrentView(shard, nsEntry), key, held)
+		if view := CurrentView(shard, nsEntry); passiveReleaseFromMark(shard, view) {
+			sendRemarkHints(ctx, shard, view, key, held)
+		}
 		rescheduler.noteHeld(key.NamespaceID)
 		return consts.ErrTaskRetry
 	}

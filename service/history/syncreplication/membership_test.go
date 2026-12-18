@@ -117,6 +117,7 @@ func TestReceiverSideReleaseNeedsTheThirdMember(t *testing.T) {
 func TestPassiveLocalReleaseNeedsDurableMemberSet(t *testing.T) {
 	ResetConfirmedCacheForTest()
 	shard := newBenchShard(true, okAdmin())
+	shard.cfg.SyncReplicationPassiveReleaseFromMark = func(string) bool { return true }
 	shard.meta.current = "C" // C is a passive; A is active and authored the close
 	nsABC := twoClusterNamespace("A", "B", "C")
 	shard.reg.ns = nsABC
@@ -142,4 +143,27 @@ func TestPassiveLocalReleaseNeedsDurableMemberSet(t *testing.T) {
 	b.ConfirmedClusters = nil
 	shard.reg.ns = twoClusterNamespace("A", "C")
 	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()))
+}
+
+// With history.syncReplicationPassiveReleaseFromMark off (default), a non-active member never releases
+// from the durable mark, even a full one; with two members the receiving-side rule still applies.
+func TestPassiveReleaseFromMarkFlagOff(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	shard := newBenchShard(true, okAdmin())
+	shard.meta.current = "C"
+	shard.reg.ns = twoClusterNamespace("A", "B", "C")
+	key := definition.NewWorkflowKey("ns-id", "wf-off", "run")
+	b := &persistencespb.ReplicationBarrier{
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 4},
+		OnUnavailable:       enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+		ConfirmedClusters:   []string{"A", "B", "C"},
+	}
+	info := &persistencespb.WorkflowExecutionInfo{
+		TransitionHistory:   []*persistencespb.VersionedTransition{b.GetVersionedTransition()},
+		ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{KeyClose: b},
+	}
+	pending := CloseBarriers(info)
+	require.Len(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()), 1)
+	shard.reg.ns = twoClusterNamespace("A", "C")
+	require.Empty(t, Unreleased(shard, shard.reg.ns, key, info, pending, time.Now()), "two members: receiving side")
 }

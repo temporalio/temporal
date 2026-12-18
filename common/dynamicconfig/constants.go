@@ -3668,6 +3668,15 @@ never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets t
 		2*time.Second,
 		`SyncReplicationEnsureRPCTimeout bounds one EnsureReplicated call from a task executor gate.`,
 	)
+	SyncReplicationPassiveReleaseFromMark = NewNamespaceBoolSetting(
+		"history.syncReplicationPassiveReleaseFromMark",
+		false,
+		`SyncReplicationPassiveReleaseFromMark lets a NON-active member release its local readers (close visibility,
+long-poll masking) from the active's durable per-member mark (ReplicationBarrier.confirmed_clusters), and send re-mark
+hints when the mark does not cover its view. Default false while the membership model's P_mark_f trace is triaged:
+non-active members then never release from the mark (with three or more members, their local readers stay held; with
+two, the receiving-side rule applies as before). The active's own gates and replies are unaffected.`,
+	)
 	SyncReplicationChildInheritsParent = NewNamespaceBoolSetting(
 		"history.syncReplicationChildInheritsParent",
 		true,

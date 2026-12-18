@@ -175,6 +175,9 @@ func (s *SyncReplicationMembershipSuite) closeBarrier(ctx context.Context, clust
 func (s *SyncReplicationMembershipSuite) TestMember_RemarkExtendsCloseMarkAfterMemberJoins() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
 	defer cancel()
+	for _, c := range s.clusters {
+		c.OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationPassiveReleaseFromMark, true)
+	}
 	ns := s.createNamespace(true, s.clusters[:2]) // {A, B}, active A
 	nsID := s.nsID(ctx, ns)
 	tq := s.newTQ()

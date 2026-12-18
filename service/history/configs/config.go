@@ -484,6 +484,7 @@ type Config struct {
 	SyncReplicationPassiveHealthy            dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationDefaultTimeout            dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	SyncReplicationEnsureRPCTimeout          dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	SyncReplicationPassiveReleaseFromMark    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationReleaseHeldAsAsync        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationUpdateReapplyOntoClosed   dynamicconfig.StringPropertyFnWithNamespaceFilter
 	SyncReplicationChildInheritsParent       dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -952,6 +953,7 @@ func NewConfig(
 		SyncReplicationPassiveHealthy:            dynamicconfig.SyncReplicationPassiveHealthy.Get(dc),
 		SyncReplicationDefaultTimeout:            dynamicconfig.SyncReplicationDefaultTimeout.Get(dc),
 		SyncReplicationEnsureRPCTimeout:          dynamicconfig.SyncReplicationEnsureRPCTimeout.Get(dc),
+		SyncReplicationPassiveReleaseFromMark:    dynamicconfig.SyncReplicationPassiveReleaseFromMark.Get(dc),
 		SyncReplicationReleaseHeldAsAsync:        dynamicconfig.SyncReplicationReleaseHeldAsAsync.Get(dc),
 		SyncReplicationUpdateReapplyOntoClosed:   dynamicconfig.SyncReplicationUpdateReapplyOntoClosed.Get(dc),
 		SyncReplicationChildInheritsParent:       dynamicconfig.SyncReplicationChildInheritsParent.Get(dc),
