@@ -4,6 +4,7 @@ on:
 permissions:
   contents: read
 env:
+  MISE_DISABLE_TOOLS: go:github.com/temporalio/onelint
   MISE_HTTP_TIMEOUT: 60s
 jobs:
   lint-actions:
