@@ -28,12 +28,15 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -149,14 +152,15 @@ func (s *historyReplicationDLQSuite) SetupSuite() {
 		cluster.InjectHook(s.T(), testhooks.NewHook(
 			testhooks.HistoryReplicationTaskInterceptor,
 			s.interceptHistoryReplicationTask,
-		), testhooks.GlobalScope)
+		), testonlyfailpoint.GlobalScope)
 		cluster.InjectHook(s.T(), testhooks.NewHook(
 			testhooks.HistoryReplicationDLQWriteInterceptor,
 			s.interceptHistoryReplicationDLQWrite,
-		), testhooks.GlobalScope)
-		cluster.InjectHook(s.T(), testhooks.NewHook(
-			testhooks.NamespaceReplicationTaskInterceptor,
+		), testonlyfailpoint.GlobalScope)
+		cluster.InjectHook(s.T(), testonlyfailpoint.NewValueHook(
+			nsreplication.NamespaceReplicationTaskInterceptor,
 			s.interceptNamespaceReplicationTask,
+			failpointscope.NamespaceName.Matches[namespace.Name],
 		), namespace.Name("history-replication-dlq-test-namespace"))
 	}
 }

@@ -18,10 +18,15 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 )
+
+var NamespaceReplicationTaskInterceptor = testonlyfailpoint.NewValueKey[func(context.Context, *replicationspb.NamespaceTaskAttributes, func() error) error]("namespace.replication.task_interceptor", "Intercept an incoming namespace replication task.")
 
 var (
 	// ErrEmptyNamespaceReplicationTask is the error to indicate empty replication task
@@ -84,7 +89,7 @@ type (
 		metricsHandler               metrics.Handler
 		eventLogger                  otellog.Logger
 		emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn
-		testHooks                    testhooks.TestHooks
+		failpointRegistry            *failpoint.Registry
 		repairPolicy                 RepairPolicy
 	}
 )
@@ -103,22 +108,26 @@ const (
 )
 
 // NewTaskExecutor creates a new instance of namespace replicator
-func NewTaskExecutor(
+func NewTaskExecutor[R testhooks.RegistryInput](
 	currentCluster string,
 	metadataManagerV2 persistence.MetadataManager,
 	dataMerger NamespaceDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	registryInput R,
 	options ...TaskExecutorOption,
 ) TaskExecutor {
+	var failpointRegistry *failpoint.Registry
+	if testhooks.Enabled {
+		failpointRegistry = testhooks.RegistryOf(registryInput)
+	}
 	return newTaskExecutor(
 		currentCluster,
 		metadataManagerV2,
 		NewDefaultMutationDataMerger(dataMerger),
 		admitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 		options...,
 	)
 }
@@ -130,7 +139,7 @@ func NewMutationTaskExecutor(
 	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) MutationTaskExecutor {
 	return newTaskExecutor(
@@ -139,7 +148,7 @@ func NewMutationTaskExecutor(
 		dataMerger,
 		admitter,
 		logger,
-		testHooks,
+		failpointRegistry,
 		options...,
 	)
 }
@@ -150,16 +159,16 @@ func newTaskExecutor(
 	dataMerger MutationDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) *taskExecutorImpl {
 	executor := &taskExecutorImpl{
-		currentCluster:  currentCluster,
-		metadataManager: metadataManagerV2,
-		dataMerger:      dataMerger,
-		admitter:        admitter,
-		logger:          logger,
-		testHooks:       testHooks,
+		currentCluster:    currentCluster,
+		metadataManager:   metadataManagerV2,
+		dataMerger:        dataMerger,
+		admitter:          admitter,
+		logger:            logger,
+		failpointRegistry: failpointRegistry,
 	}
 	for _, option := range options {
 		option(executor)
@@ -209,12 +218,11 @@ func (h *taskExecutorImpl) Execute(
 		}
 		return err
 	}
-	if hook, ok := testhooks.Get(
-		h.testHooks,
-		testhooks.NamespaceReplicationTaskInterceptor,
-		namespace.Name(task.GetInfo().GetName()),
-	); ok {
-		return hook(ctx, task, execute)
+	if testonlyfailpoint.Enabled {
+		hook, ok := NamespaceReplicationTaskInterceptor.Execute(ctx, h.failpointRegistry, failpointscope.NamespaceName.Is(namespace.Name(task.GetInfo().GetName())))
+		if ok {
+			return hook(ctx, task, execute)
+		}
 	}
 	return execute()
 }
