@@ -3,6 +3,7 @@
 package testonlyfailpoint
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -41,6 +42,9 @@ func Get[T any, S any](registry *failpoint.Registry, key Key[T, S], scope S) (T,
 		// A nil registry has no registered failpoints.
 		return zero, false
 	}
+	if native, binding, ok := legacyValueKey(key); ok {
+		return native.Execute(context.Background(), registry, binding.scope(scope)...)
+	}
 	if val, ok := hookStore(registry).Load(hookKey{key.id, scope}); ok {
 		return val.(*hookEntry[T]).value, true //nolint:revive
 	}
@@ -59,6 +63,16 @@ func CallLegacy[S any](registry *failpoint.Registry, key Key[func(), S], scope S
 // Set registers a value for a legacy test-only failpoint in the given scope and returns a cleanup function.
 // The registry must be non-nil and the scope must be comparable.
 func Set[T any, S any](registry *failpoint.Registry, key Key[T, S], val T, scope S) func() {
+	return setLegacyValue(registry, key, val, scope, nil)
+}
+
+func setLegacyValue[T any, S any](registry *Registry, key Key[T, S], val T, scope S, matcher *Matcher) func() {
+	if native, binding, ok := legacyValueKey(key); ok {
+		if matcher != nil {
+			return registerValue(registry, native, val, *matcher)
+		}
+		return registerValue(registry, native, val, binding.matcher(scope))
+	}
 	data := hookStore(registry)
 	mk := hookKey{key.id, scope}
 	entry := &hookEntry[T]{value: val}
@@ -77,7 +91,7 @@ func NewKey[T any, S any]() Key[T, S] {
 // Hook bundles a legacy test-only failpoint's key and value for callers that supply the scope at runtime.
 type Hook struct {
 	scope any
-	apply func(*failpoint.Registry, any) func()
+	apply func(*failpoint.Registry, any, *Matcher) func()
 }
 
 // ScopeOf returns the zero value of the failpoint's scope type so the caller can select a scope of that type.
@@ -85,21 +99,43 @@ func (h Hook) ScopeOf() any { return h.scope }
 
 // Apply registers the test-only failpoint in the given scope and returns its cleanup function.
 // The registry must be non-nil.
-func (h Hook) Apply(registry *failpoint.Registry, scope any) func() { return h.apply(registry, scope) }
+func (h Hook) Apply(registry *failpoint.Registry, scope any) func() {
+	return h.apply(registry, scope, nil)
+}
+
+// ApplyWithMatcher registers the hook using a caller-supplied matcher for native values.
+// Hooks backed by the legacy store use scope. The registry must be non-nil.
+func (h Hook) ApplyWithMatcher(registry *Registry, scope any, matcher Matcher) func() {
+	return h.apply(registry, scope, &matcher)
+}
 
 // NewHook binds a value to a legacy test-only failpoint key without choosing a scope value.
 func NewHook[T any, S any](key Key[T, S], value T) Hook {
-	var zero S
+	return newScopedHook(func(registry *Registry, scope S, matcher *Matcher) func() {
+		return setLegacyValue(registry, key, value, scope, matcher)
+	})
+}
 
+func newScopedHook[S any](apply func(*Registry, S, *Matcher) func()) Hook {
+	var zero S
 	return Hook{
 		scope: zero,
-		apply: func(registry *failpoint.Registry, scope any) func() {
+		apply: func(registry *failpoint.Registry, scope any, matcher *Matcher) func() {
 			typedScope, ok := scope.(S)
 			if !ok {
 				//nolint:forbidigo // A mismatched scope is a test configuration error.
 				panic("testonlyfailpoint: scope type mismatch")
 			}
-			return Set(registry, key, value, typedScope)
+			return apply(registry, typedScope, matcher)
 		},
 	}
+}
+
+func newValueHook[T any, S any](key ValueKey[T], value T, matcher func(S) Matcher) Hook {
+	return newScopedHook(func(registry *Registry, scope S, override *Matcher) func() {
+		if override != nil {
+			return registerValue(registry, key, value, *override)
+		}
+		return registerValue(registry, key, value, matcher(scope))
+	})
 }

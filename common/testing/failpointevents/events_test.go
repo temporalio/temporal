@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
@@ -35,7 +36,7 @@ func (s *eventsSuite) TestLogEvents() {
 		logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 		logs := logger.StartCapture()
 		ctx := s.Context()
-		registry := failpoint.NewRegistry()
+		registry := failpointtest.NewRegistry(s.T())
 		fp := failpoint.New(testFault)
 		fp.Return(errTest)
 		registry.Set(fp, failpoint.AnyScope)
@@ -93,7 +94,7 @@ func (s *eventsSuite) TestMetricEvents() {
 		handler := metricstest.NewCaptureHandler()
 		capture := handler.StartCapture()
 		bindings := &counterBindings{Handler: handler}
-		registry := failpoint.NewRegistry()
+		registry := failpointtest.NewRegistry(s.T())
 		fp := failpoint.New(testFault)
 		fp.Return(errTest)
 		registry.Set(fp, failpoint.AnyScope)
@@ -140,7 +141,7 @@ func (b *counterBindings) Counter(name string) metrics.CounterIface {
 func (s *eventsSuite) TestModuleWithoutMetrics() {
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 	logs := logger.StartCapture()
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	fp := failpoint.New(testFault)
 	fp.Return(errTest)
 	registry.Set(fp, failpoint.AnyScope)
@@ -168,7 +169,7 @@ func (s *eventsSuite) TestModuleWithoutMetrics() {
 func (s *eventsSuite) TestDetachAfterFailedConstruction() {
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 	logs := logger.StartCapture()
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	fp := failpoint.New(testFault)
 	fp.Return(errTest)
 	registry.Set(fp, failpoint.AnyScope)
