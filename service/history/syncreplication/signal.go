@@ -70,11 +70,18 @@ type SignalCall struct {
 	AsyncDegraded bool
 	Policy        string
 
+	// Purpose is the barrier purpose this call waits on (logs, Ensure, operator release). Empty:
+	// KeySignal. Kind selects which barrier Tag records (client writes, surface-client).
+	Purpose string
+	Kind    ClientWriteKind
+	clock   func() time.Time
+
 	// Filled inside the transaction.
-	Applied  bool // the signal was added by this call (false: deduped / not reached)
-	Deduped  bool
-	TargetVT *persistencespb.VersionedTransition
-	RunID    string // the run the request resolved to
+	Applied    bool // the signal was added by this call (false: deduped / not reached)
+	Deduped    bool
+	TargetVT   *persistencespb.VersionedTransition
+	RunID      string // the run the request resolved to
+	WorkflowID string // the workflow the request resolved to (set with RunID)
 }
 
 type signalCallKey struct{}
@@ -102,6 +109,7 @@ func (c *SignalCall) OnDedupe(ms historyi.MutableState) {
 	c.Deduped = true
 	c.TargetVT = ms.CurrentVersionedTransition()
 	c.RunID = ms.GetExecutionState().GetRunId()
+	c.WorkflowID = ms.GetExecutionInfo().GetWorkflowId()
 }
 
 // Admit runs inside the transaction before the signal is added. It returns the policy-"reject"
@@ -124,10 +132,31 @@ func (c *SignalCall) Tag(ms historyi.MutableState, now time.Time) {
 	}
 	c.Applied = true
 	c.RunID = ms.GetExecutionState().GetRunId()
+	c.WorkflowID = ms.GetExecutionInfo().GetWorkflowId()
 	if c.Spec == nil {
 		return
 	}
+	if c.Kind == ClientWriteClose {
+		c.TargetVT = commonsr.TagCloseBarrier(ms, *c.Spec, now)
+		return
+	}
 	c.TargetVT = commonsr.MergeSignalBarrier(ms, *c.Spec, now)
+}
+
+// purpose is the barrier purpose key of the call (KeySignal unless set).
+func (c *SignalCall) purpose() string {
+	if c.Purpose != "" {
+		return c.Purpose
+	}
+	return commonsr.KeySignal
+}
+
+// releaseKeys are the barrier keys an operator async release drops for this call.
+func (c *SignalCall) releaseKeys() []string {
+	if c.Kind == ClientWriteClose {
+		return []string{commonsr.KeyClose}
+	}
+	return []string{commonsr.KeySignal}
 }
 
 // PlanSignal decides, before commit, how a signal request is replicated. ok=false: not a replicated
@@ -214,7 +243,7 @@ func FinishSignal(
 	key := definition.NewWorkflowKey(nsEntry.ID().String(), workflowID, runID)
 	status, err := finishSignal(ctx, shard, nsEntry, call, key)
 	status, err = GuardConfirmation(status, err, ActiveHere(shard, key.NamespaceID, workflowID))
-	logDecision(shard.GetLogger(), decision{event: "signal.outcome", key: key, vt: call.TargetVT, purpose: commonsr.KeySignal,
+	logDecision(shard.GetLogger(), decision{event: call.purpose() + ".outcome", key: key, vt: call.TargetVT, purpose: call.purpose(),
 		origin: shard.GetClusterMetadata().GetCurrentClusterName(), latency: time.Since(started), result: statusLogValue(status, err),
 		detail: fmt.Sprintf("dedupe=%t onUnavailable=%s", call.Deduped, call.Options.OnUnavailableEnum())})
 	return status, err
@@ -243,7 +272,7 @@ func finishSignal(
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
 		// Operator escape hatch: release the run's signal barrier durably as async.
-		if err := OperatorRelease(ctx, shard, nsEntry, key, []string{commonsr.KeySignal}); err != nil {
+		if err := OperatorRelease(ctx, shard, nsEntry, key, call.releaseKeys()); err != nil {
 			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
 				"operator async release could not be recorded on this cluster; retry with the same request id")
 		}
@@ -263,7 +292,7 @@ func finishSignal(
 		}
 		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
-			Purpose:        commonsr.KeySignal,
+			Purpose:        call.purpose(),
 			Namespace:      nsEntry,
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),

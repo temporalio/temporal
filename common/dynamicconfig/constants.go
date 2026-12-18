@@ -3692,6 +3692,15 @@ existing run, SignalExternalWorkflowExecution commands with the header, and Requ
 run. The response (and the workflow task that delivers the signal) is held until the passive confirms the signal.
 It also makes losing-branch signal reapply dedupe by signal request id.`,
 	)
+	EnableSyncReplicationClientOps = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationClientOps",
+		true,
+		`EnableSyncReplicationClientOps (surface-client) makes client writes that carry the temporal-replication request
+header replicated (also requires history.enableSyncReplication): RequestCancelWorkflowExecution, TerminateWorkflowExecution,
+ResetWorkflowExecution, UpdateWorkflowExecutionOptions, RespondActivityTask{Completed,Failed,Canceled}[ById], and the
+replication-consistent DescribeWorkflowExecution. The reply is held until the passive confirms the write. Default true: the
+behavior is opted into per call by the header; this is a kill switch (false: the header is ignored, status none).`,
+	)
 	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
 		"history.syncReplicationSignalInFlightPolicy",
 		"wait",

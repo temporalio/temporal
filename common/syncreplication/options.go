@@ -84,6 +84,12 @@ func FromHeader(header *commonpb.Header) (opts Options, ok bool, err error) {
 	return opts, true, nil
 }
 
+// HeaderFromJSON wraps a raw JSON Options value (the RequestHeaderName metadata, or the internal
+// history-to-history metadata) as a header, so FromHeader decodes it.
+func HeaderFromJSON(data []byte) *commonpb.Header {
+	return &commonpb.Header{Fields: map[string]*commonpb.Payload{HeaderKey: {Data: data}}}
+}
+
 // NewHeaderPayload encodes Options as the HeaderKey payload (used by tests and tools).
 func NewHeaderPayload(opts Options) *commonpb.Payload {
 	if opts.Mode == "" {

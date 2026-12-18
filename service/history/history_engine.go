@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -666,15 +667,39 @@ func (e *historyEngineImpl) DescribeWorkflowExecution(
 	ctx context.Context,
 	request *historyservice.DescribeWorkflowExecutionRequest,
 ) (_ *historyservice.DescribeWorkflowExecutionResponse, retError error) {
-	return describeworkflow.Invoke(
-		ctx,
-		request,
-		e.shardContext,
-		e.workflowConsistencyChecker,
-		e.persistenceVisibilityMgr,
-		e.outboundQueueCBPool,
-		e.destinationThrottled,
-	)
+	invoke := func() (*historyservice.DescribeWorkflowExecutionResponse, error) {
+		return describeworkflow.Invoke(
+			ctx,
+			request,
+			e.shardContext,
+			e.workflowConsistencyChecker,
+			e.persistenceVisibilityMgr,
+			e.outboundQueueCBPool,
+			e.destinationThrottled,
+		)
+	}
+	if _, isSync, _ := syncreplication.OptionsFromIncoming(ctx); !isSync {
+		return invoke()
+	}
+	// Replication-consistent describe (surface-client SURF-C-7): reply only once everything the
+	// answer could reflect is on the passive.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(request.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	var resp *historyservice.DescribeWorkflowExecutionResponse
+	execution := request.GetRequest().GetExecution()
+	status, _, err := syncreplication.ReadConsistent(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		execution.GetWorkflowId(), execution.GetRunId(), func() error {
+			var rerr error
+			resp, rerr = invoke()
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
 }
 
 func (e *historyEngineImpl) RecordActivityTaskStarted(
@@ -754,7 +779,47 @@ func (e *historyEngineImpl) RespondActivityTaskCompleted(
 	ctx context.Context,
 	req *historyservice.RespondActivityTaskCompletedRequest,
 ) (*historyservice.RespondActivityTaskCompletedResponse, error) {
-	return respondactivitytaskcompleted.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	call, err := e.planActivityResponse(ctx, req.GetNamespaceId())
+	if err != nil || call == nil {
+		if err != nil {
+			return nil, err
+		}
+		return respondactivitytaskcompleted.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	resp, err := respondactivitytaskcompleted.Invoke(api.WithTransactionHook(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = e.finishClientWrite(ctx, req.GetNamespaceId(), call)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// planActivityResponse plans a replicated activity response sent by a client (CompleteActivity /
+// async completion; surface-client SURF-C-8). nil: not replicated. No dedupe before the degraded
+// check: an activity response has no request id (a retry of a committed response finds the
+// activity closed and fails as today).
+func (e *historyEngineImpl) planActivityResponse(ctx context.Context, namespaceID string) (*syncreplication.SignalCall, error) {
+	if _, isSync, err := syncreplication.OptionsFromIncoming(ctx); err != nil || !isSync {
+		return nil, err
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(namespaceID))
+	if err != nil {
+		return nil, err
+	}
+	return syncreplication.PlanClientWrite(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		commonsyncreplication.PurposeActivityResp, syncreplication.ClientWriteInput, "", "", nil)
+}
+
+// finishClientWrite waits for the passive to confirm a committed replicated client write.
+func (e *historyEngineImpl) finishClientWrite(ctx context.Context, namespaceID string, call *syncreplication.SignalCall) (enumsspb.SyncReplicationStatus, error) {
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(namespaceID))
+	if err != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
+	}
+	return syncreplication.FinishClientWrite(ctx, e.shardContext, nsEntry, call, call.WorkflowID)
 }
 
 // RespondActivityTaskFailed completes an activity task failure.
@@ -762,7 +827,22 @@ func (e *historyEngineImpl) RespondActivityTaskFailed(
 	ctx context.Context,
 	req *historyservice.RespondActivityTaskFailedRequest,
 ) (*historyservice.RespondActivityTaskFailedResponse, error) {
-	return respondactivitytaskfailed.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	call, err := e.planActivityResponse(ctx, req.GetNamespaceId())
+	if err != nil || call == nil {
+		if err != nil {
+			return nil, err
+		}
+		return respondactivitytaskfailed.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	resp, err := respondactivitytaskfailed.Invoke(api.WithTransactionHook(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = e.finishClientWrite(ctx, req.GetNamespaceId(), call)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // RespondActivityTaskCanceled completes an activity task failure.
@@ -770,7 +850,22 @@ func (e *historyEngineImpl) RespondActivityTaskCanceled(
 	ctx context.Context,
 	req *historyservice.RespondActivityTaskCanceledRequest,
 ) (*historyservice.RespondActivityTaskCanceledResponse, error) {
-	return respondactivitytaskcanceled.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	call, err := e.planActivityResponse(ctx, req.GetNamespaceId())
+	if err != nil || call == nil {
+		if err != nil {
+			return nil, err
+		}
+		return respondactivitytaskcanceled.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	resp, err := respondactivitytaskcanceled.Invoke(api.WithTransactionHook(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = e.finishClientWrite(ctx, req.GetNamespaceId(), call)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // RecordActivityTaskHeartbeat records an hearbeat for a task.
@@ -794,7 +889,7 @@ func (e *historyEngineImpl) RequestCancelWorkflowExecution(
 	md, _ := metadata.FromIncomingContext(ctx)
 	vals := md.Get(syncreplication.RequestMetadataKey)
 	if len(vals) == 0 {
-		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+		return e.requestCancelFromClient(ctx, req)
 	}
 	opts, isSync, err := commonsyncreplication.FromHeader(&commonpb.Header{Fields: map[string]*commonpb.Payload{
 		commonsyncreplication.HeaderKey: {Data: []byte(vals[0])}}})
@@ -818,6 +913,45 @@ func (e *historyEngineImpl) RequestCancelWorkflowExecution(
 		return resp, err
 	}
 	if _, err := syncreplication.FinishSignal(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId(), call.RunID); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// requestCancelFromClient handles a client RequestCancelWorkflowExecution, replicated when the
+// request carries the temporal-replication header (surface-client SURF-C-1): the cancel request is
+// tagged like a replicated signal (the workflow task that delivers it is held) and the reply waits
+// for the passive. A retry (cancel already requested, or the run closed) re-runs the barrier.
+func (e *historyEngineImpl) requestCancelFromClient(
+	ctx context.Context,
+	req *historyservice.RequestCancelWorkflowExecutionRequest,
+) (*historyservice.RequestCancelWorkflowExecutionResponse, error) {
+	if _, isSync, err := syncreplication.OptionsFromIncoming(ctx); err != nil || !isSync {
+		if err != nil {
+			return nil, err
+		}
+		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	execution := req.GetCancelRequest().GetWorkflowExecution()
+	call, err := syncreplication.PlanClientWrite(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		commonsyncreplication.PurposeCancel, syncreplication.ClientWriteInput, execution.GetWorkflowId(), execution.GetRunId(),
+		func(ms historyi.MutableState) bool { return !ms.IsWorkflowExecutionRunning() || ms.IsCancelRequested() })
+	if err != nil {
+		return nil, err
+	}
+	if call == nil {
+		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	resp, err := requestcancelworkflow.Invoke(api.WithTransactionHook(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = syncreplication.FinishClientWrite(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId())
+	if err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -1036,7 +1170,55 @@ func (e *historyEngineImpl) TerminateWorkflowExecution(
 	ctx context.Context,
 	req *historyservice.TerminateWorkflowExecutionRequest,
 ) (*historyservice.TerminateWorkflowExecutionResponse, error) {
-	return terminateworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	if _, isSync, err := syncreplication.OptionsFromIncoming(ctx); err != nil || !isSync {
+		if err != nil {
+			return nil, err
+		}
+		return terminateworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	// Replicated terminate (surface-client SURF-C-2): the terminating transition is the run's close
+	// barrier (G20), so every consumer of the close is held, and the reply waits for the passive.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	execution := req.GetTerminateRequest().GetWorkflowExecution()
+	runID := execution.GetRunId()
+	if req.GetTerminateRequest().GetFirstExecutionRunId() != "" {
+		runID = ""
+	}
+	closed := func(ms historyi.MutableState) bool { return !ms.IsWorkflowExecutionRunning() }
+	call, err := syncreplication.PlanClientWrite(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		commonsyncreplication.PurposeTerminate, syncreplication.ClientWriteClose, execution.GetWorkflowId(), runID, closed)
+	if err != nil {
+		return nil, err
+	}
+	if call == nil {
+		return terminateworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	}
+	resp, err := terminateworkflow.Invoke(api.WithTransactionHook(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	if errors.Is(err, consts.ErrWorkflowCompleted) {
+		// The run is already closed. Confirm its close first, so the answer is durable. A run closed
+		// by termination answers success: a replicated terminate is idempotent (its own earlier
+		// attempt may have committed and been reported ReplicationUnconfirmed). Otherwise the usual error.
+		status, berr := syncreplication.BarrierCurrentState(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, call,
+			execution.GetWorkflowId(), runID)
+		if berr != nil {
+			return nil, berr
+		}
+		if syncreplication.TerminatedRun(ctx, e.workflowConsistencyChecker, nsEntry.ID().String(), execution.GetWorkflowId(), call.RunID) {
+			return &historyservice.TerminateWorkflowExecutionResponse{ReplicationStatus: status}, nil
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = syncreplication.FinishClientWrite(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId())
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (e *historyEngineImpl) DeleteWorkflowExecution(
@@ -1208,7 +1390,50 @@ func (e *historyEngineImpl) ResetWorkflowExecution(
 	ctx context.Context,
 	req *historyservice.ResetWorkflowExecutionRequest,
 ) (*historyservice.ResetWorkflowExecutionResponse, error) {
-	return resetworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	invoke := func(ctx context.Context) (*historyservice.ResetWorkflowExecutionResponse, error) {
+		return resetworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	}
+	if _, isSync, err := syncreplication.OptionsFromIncoming(ctx); err != nil || !isSync {
+		if err != nil {
+			return nil, err
+		}
+		return invoke(ctx)
+	}
+	// Replicated reset (surface-client SURF-C-3): the reset run is held like a sync start (its first
+	// workflow task waits for the passive), the current run's termination is a replicated close, and
+	// the reply waits for the passive to confirm the reset run. A retry with the same request id
+	// dedupes to the reset run (existing reset dedupe) and re-runs the barrier.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	workflowID := req.GetResetRequest().GetWorkflowExecution().GetWorkflowId()
+	requestID := req.GetResetRequest().GetRequestId()
+	call, err := syncreplication.PlanClientWrite(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		commonsyncreplication.PurposeReset, syncreplication.ClientWriteInput, workflowID, "",
+		func(ms historyi.MutableState) bool {
+			return requestID != "" && ms.GetExecutionState().GetCreateRequestId() == requestID
+		})
+	if err != nil {
+		return nil, err
+	}
+	if call == nil {
+		return invoke(ctx)
+	}
+	resp, err := invoke(commonsyncreplication.WithStartSpec(ctx, call.Spec))
+	if err != nil {
+		return nil, err
+	}
+	if call.AsyncDegraded {
+		resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+		return resp, nil
+	}
+	resp.ReplicationStatus, err = syncreplication.BarrierKey(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, call,
+		workflowID, resp.GetRunId(), commonsyncreplication.KeyStart)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 // UpdateWorkflowExecutionOptions updates the options of a specific workflow execution.
@@ -1217,7 +1442,39 @@ func (e *historyEngineImpl) UpdateWorkflowExecutionOptions(
 	ctx context.Context,
 	req *historyservice.UpdateWorkflowExecutionOptionsRequest,
 ) (*historyservice.UpdateWorkflowExecutionOptionsResponse, error) {
-	return updateworkflowoptions.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	invoke := func(ctx context.Context) (*historyservice.UpdateWorkflowExecutionOptionsResponse, error) {
+		return updateworkflowoptions.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	}
+	if _, isSync, err := syncreplication.OptionsFromIncoming(ctx); err != nil || !isSync {
+		if err != nil {
+			return nil, err
+		}
+		return invoke(ctx)
+	}
+	// Replicated options update (surface-client SURF-C-5): tagged like a replicated signal (the next
+	// workflow task, which is routed by the new options, is held) and the reply waits for the passive.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	execution := req.GetUpdateRequest().GetWorkflowExecution()
+	call, err := syncreplication.PlanClientWrite(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		commonsyncreplication.PurposeUpdateOptions, syncreplication.ClientWriteInput, execution.GetWorkflowId(), execution.GetRunId(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if call == nil {
+		return invoke(ctx)
+	}
+	resp, err := invoke(api.WithTransactionHook(ctx, call))
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus, err = syncreplication.FinishClientWrite(ctx, e.shardContext, nsEntry, call, execution.GetWorkflowId())
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (e *historyEngineImpl) NotifyNewHistoryEvent(
