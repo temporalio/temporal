@@ -621,8 +621,8 @@ func validateAndNormalizeUpdateActivityExecutionOptionsRequest(
 		}
 	}
 	if _, ok := updateFields["priority.fairnessWeight"]; ok {
-		if opts.GetPriority().GetFairnessWeight() < 0 {
-			return priorities.ErrInvalidFairnessWeight
+		if err := priorities.ValidatePriorityFairnessWeight(opts.GetPriority().GetFairnessWeight()); err != nil {
+			return err
 		}
 	}
 

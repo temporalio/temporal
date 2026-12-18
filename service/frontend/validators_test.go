@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -67,6 +68,14 @@ func TestValidateFairnessWeightUpdate(t *testing.T) {
 		}
 		unset := []string{}
 		err := validateFairnessWeightUpdate(set, unset, 10)
+		require.ErrorContains(t, err, "invalid fairness weight weight for key \"a\": must be greater than zero")
+	})
+
+	t.Run("reject NaN weight", func(t *testing.T) {
+		set := map[string]float32{
+			"a": float32(math.NaN()),
+		}
+		err := validateFairnessWeightUpdate(set, nil, 10)
 		require.ErrorContains(t, err, "invalid fairness weight weight for key \"a\": must be greater than zero")
 	})
 

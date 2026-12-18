@@ -3,6 +3,7 @@ package matching
 import (
 	"hash/maphash"
 	"maps"
+	"math"
 
 	commonpb "go.temporal.io/api/common/v1"
 )
@@ -21,8 +22,9 @@ func getEffectiveWeight(overrides fairnessWeightOverrides, pri *commonpb.Priorit
 	if !ok {
 		weight = pri.GetFairnessWeight()
 	}
-	// zero means default weight (1.0). negative doesn't make sense, map it to 1.0 also.
-	if weight <= 0.0 {
+	// zero means default weight (1.0). negative and NaN don't make sense, map them to 1.0 also.
+	// NaN has to be checked on its own: it fails every comparison, and max(NaN, minWeight) is NaN.
+	if weight <= 0.0 || math.IsNaN(float64(weight)) {
 		weight = 1.0
 	} else {
 		weight = max(weight, minWeight)
