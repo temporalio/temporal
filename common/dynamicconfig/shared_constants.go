@@ -174,6 +174,25 @@ type ScheduleInvariantsScannerParams struct {
 	// StuckOpenIdleTimeBufferMultiplier multiplies the configured schedule IdleTime to set how far
 	// past a schedule's idle-close deadline it must be before the stuck-open scanner flags it.
 	StuckOpenIdleTimeBufferMultiplier int
+
+	// SampledAuditEnabled enables the sampled schedule audit: each pass picks a few running V2
+	// (CHASM) schedules per namespace at random and checks their recent actions against their spec.
+	SampledAuditEnabled bool
+	// SampledAuditNamespaces limits the sampled audit to these namespaces. Empty means every
+	// namespace active in this cluster.
+	SampledAuditNamespaces []string
+	// SampledAuditSchedulesPerNamespace is how many schedules are picked per namespace per pass,
+	// not counting suspects carried over from the previous pass for confirmation. Capped at
+	// sampledAuditMaxSchedulesPerNamespace.
+	SampledAuditSchedulesPerNamespace int
+	// SampledAuditWindow is how far back each audit looks.
+	SampledAuditWindow time.Duration
+	// SampledAuditSettleMargin is held back from the end of the window so that starts still
+	// waiting on jitter or visibility indexing aren't counted as misses.
+	SampledAuditSettleMargin time.Duration
+	// SampledAuditFrontendRPS rate-limits the sampled audit's frontend calls (DescribeSchedule),
+	// across all namespaces. Those calls count against the customer namespace's own limits.
+	SampledAuditFrontendRPS float64
 }
 
 var DefaultScheduleInvariantsScannerParams = ScheduleInvariantsScannerParams{
@@ -185,6 +204,11 @@ var DefaultScheduleInvariantsScannerParams = ScheduleInvariantsScannerParams{
 	VisibilityRPS:                              1.0,
 	ScanInterval:                               15 * time.Minute,
 	StuckOpenIdleTimeBufferMultiplier:          2,
+	SampledAuditEnabled:                        false,
+	SampledAuditSchedulesPerNamespace:          1,
+	SampledAuditWindow:                         6 * time.Hour,
+	SampledAuditSettleMargin:                   20 * time.Minute,
+	SampledAuditFrontendRPS:                    1.0,
 }
 
 type CircuitBreakerSettings struct {

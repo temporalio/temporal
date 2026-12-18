@@ -194,7 +194,7 @@ func TestExecutionQueryPreservesLiterals(t *testing.T) {
 	ids := []string{`quote"and\\slash`, "single'quote", "a') OR CloseTime IS NULL --", "unicode-東京"}
 	start := time.Date(2026, 5, 19, 18, 0, 0, 0, time.FixedZone("offset", -5*60*60))
 	end := mustParseTime("2026-05-20T00:00:00Z")
-	stmt, err := sqlparser.Parse("select * from table1 where " + executionQuery(ids, start, end))
+	stmt, err := sqlparser.Parse("select * from table1 where " + ExecutionQuery(ids, start, end))
 	require.NoError(t, err)
 	var values []string
 	require.NoError(t, sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {

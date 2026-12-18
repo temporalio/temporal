@@ -158,6 +158,11 @@ func (l *grpcScheduleLoader) LookupSchedule(ctx context.Context, namespace, sche
 	if err != nil {
 		return ScheduleEntry{}, err
 	}
+	return ScheduleEntryFromDescribe(scheduleID, resp), nil
+}
+
+// ScheduleEntryFromDescribe converts a DescribeSchedule response into the audit's view of the schedule.
+func ScheduleEntryFromDescribe(scheduleID string, resp *workflowservice.DescribeScheduleResponse) ScheduleEntry {
 	info := resp.GetInfo()
 	sched := resp.GetSchedule()
 	state := sched.GetState()
@@ -179,7 +184,7 @@ func (l *grpcScheduleLoader) LookupSchedule(ctx context.Context, namespace, sche
 	if cw := policies.GetCatchupWindow(); cw != nil {
 		entry.CatchupWindow = cw.AsDuration()
 	}
-	return entry, nil
+	return entry
 }
 
 func (l *grpcScheduleLoader) DescribeNamespace(ctx context.Context, namespace string) (NamespaceInfo, error) {
@@ -237,11 +242,12 @@ func (l *grpcExecutionLoader) ListExecutions(ctx context.Context, namespace stri
 	if len(scheduleIDs) == 0 {
 		return map[string][]Execution{}, nil
 	}
-	query := executionQuery(scheduleIDs, queryStart, windowEnd)
+	query := ExecutionQuery(scheduleIDs, queryStart, windowEnd)
 	return l.paginate(ctx, namespace, scheduleIDs, query)
 }
 
-func executionQuery(scheduleIDs []string, queryStart, windowEnd time.Time) string {
+// ExecutionQuery is the visibility query ListExecutions runs: see ListExecutions for the two groups it selects.
+func ExecutionQuery(scheduleIDs []string, queryStart, windowEnd time.Time) string {
 	quotedIDs := make([]string, len(scheduleIDs))
 	for i, id := range scheduleIDs {
 		quotedIDs[i] = sqlparser.String(sqlparser.NewStrVal([]byte(id)))
@@ -275,7 +281,7 @@ func (l *grpcExecutionLoader) paginate(ctx context.Context, namespace string, sc
 			return nil, err
 		}
 		page++
-		pageEntries, pageSkipped := appendPageEntries(resp, wanted, out)
+		pageEntries, pageSkipped := AppendExecutions(resp.GetExecutions(), wanted, out)
 		entries += pageEntries
 		skipped += pageSkipped
 		if l.log != nil && page%pageProgressEvery == 0 {
@@ -307,14 +313,14 @@ func (l *grpcExecutionLoader) fetchPage(ctx context.Context, namespace, query st
 	return resp, err
 }
 
-// appendPageEntries parses and groups one visibility page. Rows with a missing or unexpected schedule ID, or without
-// both a nominal and start time, are skipped.
-func appendPageEntries(
-	resp *workflowservice.ListWorkflowExecutionsResponse,
+// AppendExecutions parses and groups one page of visibility rows into out, keyed by schedule ID. Rows with a missing
+// or unwanted schedule ID, or without both a nominal and start time, are skipped.
+func AppendExecutions(
+	execs []*workflowpb.WorkflowExecutionInfo,
 	wanted map[string]struct{},
 	out map[string][]Execution,
 ) (entries int, skipped int) {
-	for _, exec := range resp.GetExecutions() {
+	for _, exec := range execs {
 		sa := exec.GetSearchAttributes().GetIndexedFields()
 		id, ok := decodeScheduledByID(sa[sadefs.TemporalScheduledById])
 		if _, requested := wanted[id]; !ok || !requested {
