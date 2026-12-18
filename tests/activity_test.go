@@ -1384,24 +1384,10 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 		panic("Unexpected workflow state")
 	}
 
-	activityStartedSignal := make(chan bool) // Used by activity channel to signal the start so that the test can verify empty identity.
-	heartbeatSignalChan := make(chan bool)   // Activity task sends heartbeat when signaled on this chan. It also signals back on the same chan after sending the heartbeat.
-	endActivityTask := make(chan bool)       // Activity task completes when signaled on this chan. This is to force the task to be in pending state.
-	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
-		activityStartedSignal <- true // signal the start of activity task.
-		<-heartbeatSignalChan         // wait for signal before sending heartbeat.
-		_, err := env.FrontendClient().RecordActivityTaskHeartbeat(s.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
-			Namespace: env.Namespace().String(),
-			TaskToken: task.TaskToken,
-			Details:   payloads.EncodeString("details"),
-			Identity:  workerIdentity, // explicitly set the worker identity in the heartbeat request
-		})
-		s.NoError(err)
-		heartbeatSignalChan <- true // signal that the heartbeat is sent.
-
-		<-endActivityTask // wait for signal before completing the task
-		return payloads.EncodeString("Activity Result"), false, nil
-	}
+	activityStartedSignal := make(chan bool, 1) // Signals the start so that the test can verify the identity is empty.
+	heartbeatSignalChan := make(chan bool)      // Signals the activity to send a heartbeat.
+	heartbeatSent := make(chan bool, 1)         // Signals that the activity has sent the heartbeat.
+	endActivityTask := make(chan bool)          // Keeps the activity task pending until the test signals it to complete.
 
 	poller := &testcore.TaskPoller{
 		Client:              env.FrontendClient(),
@@ -1409,7 +1395,6 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 		TaskQueue:           taskQueue,
 		Identity:            "", // Do not send the worker identity.
 		WorkflowTaskHandler: wtHandler,
-		ActivityTaskHandler: atHandler,
 		Logger:              env.Logger,
 		T:                   s.T(),
 	}
@@ -1419,10 +1404,34 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 	s.True(err == nil || errors.Is(err, testcore.ErrNoTasks))
 
 	// execute activity task which waits for signal before sending heartbeat.
-	go func() {
-		err := poller.PollAndProcessActivityTask(false)
+	s.Go(func(s *ActivityTestSuite) {
+		activityPoller := *poller
+		activityPoller.ActivityTaskHandler = func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
+			s.Snd(activityStartedSignal, true) // signal the start of activity task.
+			select {
+			case <-heartbeatSignalChan: // wait for signal before sending heartbeat.
+			case <-s.Context().Done():
+				return nil, false, s.Context().Err()
+			}
+			_, err := env.FrontendClient().RecordActivityTaskHeartbeat(s.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: task.GetTaskToken(),
+				Details:   payloads.EncodeString("details"),
+				Identity:  workerIdentity, // explicitly set the worker identity in the heartbeat request
+			})
+			s.NoError(err)
+			s.Snd(heartbeatSent, true) // signal that the heartbeat is sent.
+
+			select {
+			case <-endActivityTask: // wait for signal before completing the task
+				return payloads.EncodeString("Activity Result"), false, nil
+			case <-s.Context().Done():
+				return nil, false, s.Context().Err()
+			}
+		}
+		err := activityPoller.PollAndProcessActivityTask(false)
 		s.True(err == nil || errors.Is(err, testcore.ErrNoTasks))
-	}()
+	})
 
 	describeWorkflowExecution := func() (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 		return env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
@@ -1441,7 +1450,7 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 	s.Empty(descRespBeforeHeartbeat.PendingActivities[0].LastWorkerIdentity)
 
 	s.Snd(heartbeatSignalChan, true) // ask the activity to send a heartbeat.
-	s.Rcv(heartbeatSignalChan)       // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
+	s.Rcv(heartbeatSent)             // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
 
 	// Verify that the worker identity is set now.
 	descRespAfterHeartbeat, err := describeWorkflowExecution()

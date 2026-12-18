@@ -1478,7 +1478,7 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 				})
 			s.NoError(err)
 
-			go func() {
+			s.Go(func(s *WorkflowUpdateSuite) {
 				// Process update in workflow task (it is sticky).
 				res, err := env.TaskPoller().
 					PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: env.Tv().StickyTaskQueue()}).
@@ -1491,9 +1491,9 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 					  6 WorkflowTaskStarted`, task.History)
 
 							updRequestMsg := task.Messages[0]
-							updRequest := protoutils.UnmarshalAny[*updatepb.Request](s.T(), updRequestMsg.GetBody())
+							updRequest := protoutils.UnmarshalAny[*updatepb.Request](s.AssertionT(), updRequestMsg.GetBody())
 							//nolint:testifylint // callback runs synchronously within HandleTask
-							s.Equal("args-value-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updRequest.GetInput().GetArgs()))
+							s.Equal("args-value-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.AssertionT(), updRequest.GetInput().GetArgs()))
 							s.Equal(env.Tv().HandlerName(), updRequest.GetInput().GetName()) //nolint:testifylint // callback runs synchronously within HandleTask
 							s.EqualValues(5, updRequestMsg.GetEventId())                     //nolint:testifylint // callback runs synchronously within HandleTask
 
@@ -1501,12 +1501,11 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete()
 								Commands: env.UpdateAcceptCompleteCommands(env.Tv()),
 								Messages: env.UpdateAcceptCompleteMessages(env.Tv(), updRequestMsg),
 							}, nil
-						})
-				//nolint:testifylint // intentional async polling pattern
+						}, taskpoller.WithContext(s.Context()))
 				s.NoError(err)
-				s.NotNil(res)                             //nolint:testifylint // intentional async polling pattern
-				s.EqualValues(0, res.ResetHistoryEventId) //nolint:testifylint // intentional async polling pattern
-			}()
+				s.NotNil(res)
+				s.EqualValues(0, res.GetResetHistoryEventId())
+			})
 
 			// This is to make sure that sticky poller above reached server first.
 			// And when update comes, stick poller is already available.

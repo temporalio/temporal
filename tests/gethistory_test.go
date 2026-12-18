@@ -108,7 +108,8 @@ func (s *GetHistorySuite) TestGetWorkflowExecutionHistory_All(enableTransitionHi
 		err    error
 	}
 	historyPageCh := make(chan historyPage, 1)
-	go func(token []byte) {
+	pageToken := token
+	s.Go(func(s *GetHistorySuite) {
 		response, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{
@@ -116,15 +117,15 @@ func (s *GetHistorySuite) TestGetWorkflowExecutionHistory_All(enableTransitionHi
 			},
 			MaximumPageSize:        100,
 			WaitNewEvent:           true,
-			NextPageToken:          token,
+			NextPageToken:          pageToken,
 			HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_UNSPECIFIED,
 		})
 		if err != nil {
-			historyPageCh <- historyPage{err: err}
+			s.Snd(historyPageCh, historyPage{err: err})
 			return
 		}
-		historyPageCh <- historyPage{events: response.History.Events, token: response.NextPageToken}
-	}(token)
+		s.Snd(historyPageCh, historyPage{events: response.History.Events, token: response.NextPageToken})
+	})
 
 	_, scheduleActivityErr := workflowPoller.HandleTask(env.Tv(), func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
@@ -376,7 +377,8 @@ func (s *RawHistorySuite) TestGetWorkflowExecutionHistory_GetRawHistoryData() {
 		err   error
 	}
 	rawHistoryPageCh := make(chan rawHistoryPage, 1)
-	go func(token []byte) {
+	pageToken := token
+	s.Go(func(s *RawHistorySuite) {
 		response, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{
@@ -385,14 +387,14 @@ func (s *RawHistorySuite) TestGetWorkflowExecutionHistory_GetRawHistoryData() {
 			// Page size has no reliable relation to the number of returned events, so use a large value.
 			MaximumPageSize: 100,
 			WaitNewEvent:    true,
-			NextPageToken:   token,
+			NextPageToken:   pageToken,
 		})
 		if err != nil {
-			rawHistoryPageCh <- rawHistoryPage{err: err}
+			s.Snd(rawHistoryPageCh, rawHistoryPage{err: err})
 			return
 		}
-		rawHistoryPageCh <- rawHistoryPage{blobs: response.RawHistory, token: response.NextPageToken}
-	}(token)
+		s.Snd(rawHistoryPageCh, rawHistoryPage{blobs: response.RawHistory, token: response.NextPageToken})
+	})
 
 	_, scheduleActivityErr := poller.PollAndHandleWorkflowTask(env.Tv(), func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{

@@ -256,8 +256,8 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 	we, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 	s.NoError(err)
 
-	go func() {
-		_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+	s.Go(func(s *SizeLimitSuite) {
+		_, err := poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			select {
 			case sigReadyToSendChan <- struct{}{}:
 			default:
@@ -281,9 +281,9 @@ func (s *SizeLimitSuite) TestWorkflowFailed_PayloadSizeTooLarge() {
 					},
 				},
 			}, nil
-		})
+		}, taskpoller.WithContext(s.Context()))
 		env.Logger.Info("PollAndHandleWorkflowTask", tag.Error(err))
-	}()
+	})
 
 	s.Rcv(sigReadyToSendChan)
 

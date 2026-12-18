@@ -638,7 +638,7 @@ func (s *WorkflowResetSuite) startVersionedPollerAndValidate(
 ) {
 	tv := env.Tv()
 	// Start versioned poller in background
-	go func() {
+	s.Go(func(s *WorkflowResetSuite) {
 		_, _ = env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: tv.TaskQueue(),
@@ -649,7 +649,7 @@ func (s *WorkflowResetSuite) startVersionedPollerAndValidate(
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
-	}()
+	})
 
 	// Validate version is present via matching RPC
 	version := &deploymentspb.WorkerDeploymentVersion{

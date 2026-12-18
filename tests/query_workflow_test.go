@@ -687,7 +687,8 @@ func (s *QueryWorkflowSuite) TestQueryWorkflow_NonStickyMultiPageHistory() {
 
 func (s *QueryWorkflowSuite) TestQueryWorkflow_FailurePropagated() {
 	env := testcore.NewEnv(s.T())
-	ctx := s.Context()
+	ctx, cancel := context.WithCancel(s.Context())
+	defer cancel()
 	taskQueue := testcore.RandomizeStr(s.T().Name())
 
 	workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, "workflow")
@@ -760,18 +761,18 @@ func (s *QueryWorkflowSuite) TestQueryWorkflow_FailurePropagated() {
 
 	// Second query, should come in the workflow task Query field and responded to via the RespondQueryTaskCompleted
 	// API.
-	go func() {
-		task, err := env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+	s.Go(func(s *QueryWorkflowSuite) {
+		task, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue},
 			Identity:  s.T().Name(),
 		})
 		if err != nil {
-			errChan <- err
+			s.Snd(errChan, err)
 			return
 		}
 
-		_, err = env.FrontendClient().RespondQueryTaskCompleted(ctx, &workflowservice.RespondQueryTaskCompletedRequest{
+		_, err = env.FrontendClient().RespondQueryTaskCompleted(s.Context(), &workflowservice.RespondQueryTaskCompletedRequest{
 			Namespace:     env.Namespace().String(),
 			TaskToken:     task.TaskToken,
 			CompletedType: enumspb.QUERY_RESULT_TYPE_FAILED,
@@ -781,8 +782,8 @@ func (s *QueryWorkflowSuite) TestQueryWorkflow_FailurePropagated() {
 			},
 		})
 
-		errChan <- err
-	}()
+		s.Snd(errChan, err)
+	})
 
 	_, err = env.FrontendClient().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{
 		Namespace: env.Namespace().String(),
