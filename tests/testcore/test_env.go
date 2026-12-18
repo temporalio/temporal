@@ -30,15 +30,16 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testcontext"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testtelemetry"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/temporal"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // shardSalt is used to distribute functional tests across shards.
@@ -63,7 +64,7 @@ type Env interface {
 	OverrideDynamicConfig(setting dynamicconfig.GenericSetting, value any) (cleanup func())
 	// Deprecated: use the suite's Context() method instead.
 	Context() context.Context
-	InjectHook(hook testhooks.Hook) (cleanup func())
+	InjectHook(hook testonlyfailpoint.Hook) (cleanup func())
 }
 
 type HistoryReader = historyrequire.Reader
@@ -445,21 +446,26 @@ func (e *TestEnv) SendSignal(nsName namespace.Name, execution *commonpb.Workflow
 // It auto-detects the scope from the hook:
 // - For namespace-scoped hooks: scopes it to the test's namespace
 // - For global hooks: requires a dedicated cluster, except for suite-scoped legacy clusters.
-func (e *TestEnv) InjectHook(hook testhooks.Hook) (cleanup func()) {
+func (e *TestEnv) InjectHook(hook testonlyfailpoint.Hook) (cleanup func()) {
 	var scope any
+	var matcher testonlyfailpoint.Matcher
 	switch hook.ScopeOf() {
 	case namespace.ID(""):
 		scope = e.nsID
-	case testhooks.GlobalScope:
+		matcher = failpointscope.NamespaceID.Matches(e.nsID)
+	case testonlyfailpoint.GlobalScope:
 		if e.functionalTestBase.isShared && !testClusterRouter.hasSuiteScoped(e.t) {
 			e.t.Fatal("InjectHook: global hooks require a dedicated cluster; use testcore.WithDedicatedCluster()")
 		}
 		e.dedicatedGuard.record("global hook injected")
-		scope = testhooks.GlobalScope
+		scope = testonlyfailpoint.GlobalScope
+		matcher = testonlyfailpoint.AnyScope
 	default:
 		e.t.Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
-	return e.cluster.host.injectHook(e.t, hook, scope)
+	cleanup = hook.ApplyWithMatcher(e.cluster.host.failpointRegistry, scope, matcher)
+	e.t.Cleanup(cleanup)
+	return cleanup
 }
 
 func (e *TestEnv) SetOnAuthorize(

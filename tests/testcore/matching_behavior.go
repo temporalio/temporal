@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // MatchingBehavior describes a test scenario for matching service behavior.
@@ -18,7 +19,7 @@ type MatchingBehavior struct {
 }
 
 type hookInjector interface {
-	InjectHook(hook testhooks.Hook) (cleanup func())
+	InjectHook(hook testonlyfailpoint.Hook) (cleanup func())
 	T() *testing.T
 	NamespaceID() namespace.ID
 	GetTestCluster() *TestCluster

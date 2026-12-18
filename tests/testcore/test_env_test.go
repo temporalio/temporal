@@ -6,8 +6,11 @@ import (
 
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/testx/failpoint/failpointtest"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type TestEnvSuite struct {
@@ -83,4 +86,47 @@ func (s *TestEnvSuite) TestStartNamespaceLogCapture() {
 			Tags:    []tag.Tag{tag.WorkflowNamespaceID("primary-id")},
 		},
 	}, capture.Snapshot())
+}
+
+var injectHookScopeTestKey = testonlyfailpoint.NewValueKey[int]("testcore.inject_hook_scope", "Exercise TestEnv hook scope isolation.")
+
+func (s *TestEnvSuite) TestInjectHookUsesValidatedNamespaceOnSharedCluster() {
+	if !testonlyfailpoint.Enabled {
+		s.T().Skip("requires test_dep")
+	}
+	localID := namespace.ID("local")
+	otherID := namespace.ID("other")
+	for _, tc := range []struct {
+		name    string
+		matcher testonlyfailpoint.Matcher
+	}{
+		{name: "global", matcher: testonlyfailpoint.AnyScope},
+		{name: "other namespace", matcher: failpointscope.NamespaceID.Matches(otherID)},
+	} {
+		s.Run(tc.name, func(s *TestEnvSuite) {
+			registry := failpointtest.NewRegistry(s.T())
+			env := &TestEnv{
+				functionalTestBase: &functionalTestBase{isShared: true},
+				cluster:            &TestCluster{host: &temporalImpl{failpointRegistry: registry}},
+				nsID:               localID,
+				t:                  s.T(),
+			}
+			hook := testonlyfailpoint.NewValueHook(injectHookScopeTestKey, 42, func(namespace.ID) testonlyfailpoint.Matcher {
+				return tc.matcher
+			})
+
+			cleanup := env.InjectHook(hook)
+			value, found := injectHookScopeTestKey.Execute(s.T().Context(), registry, failpointscope.NamespaceID.Is(localID))
+			s.True(found)
+			s.Equal(42, value)
+			_, found = injectHookScopeTestKey.Execute(s.T().Context(), registry, failpointscope.NamespaceID.Is(otherID))
+			s.False(found)
+			_, found = injectHookScopeTestKey.Execute(s.T().Context(), registry)
+			s.False(found)
+
+			cleanup()
+			_, found = injectHookScopeTestKey.Execute(s.T().Context(), registry, failpointscope.NamespaceID.Is(localID))
+			s.False(found)
+		})
+	}
 }
