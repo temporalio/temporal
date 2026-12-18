@@ -240,6 +240,7 @@ func TestInternalNexusServiceRejectsWorkflowCallers(t *testing.T) {
 	endpoint.MustRegisterServiceProcessor(newInternalNexusServiceProcessor(newTestStartRequestValidator(t, true)))
 	for _, op := range []string{
 		InternalNexusService.StartActivityExecution.Name(),
+		InternalNexusService.TerminateActivityExecution.Name(),
 	} {
 		err := endpoint.CheckWorkflowCall(InternalNexusService.ServiceName, op)
 		require.ErrorContains(t, err, "can't be called from a workflow", op)
@@ -289,6 +290,86 @@ func TestToFrontendStartRequest(t *testing.T) {
 	roundTrip := proto.CloneOf(req)
 	applyNormalizedStartRequest(frontendReq, roundTrip)
 	protorequire.ProtoEqual(t, req, roundTrip)
+}
+
+func TestTerminateActivityExecutionProcessor(t *testing.T) {
+	t.Parallel()
+	processorCtx := newTestProcessorContext()
+	newRequest := func() *activitypb.TerminateActivityRequest {
+		return &activitypb.TerminateActivityRequest{
+			ActivityId: defaultActivityID,
+			RunId:      "0f5d0b4e-4f2a-4c1e-9b1a-6a1d2b3c4d5e",
+			Reason:     "terminated by test",
+		}
+	}
+
+	t.Run("routes by activity ID", func(t *testing.T) {
+		t.Parallel()
+		processor := terminateActivityExecutionProcessor{validator: newTestStartRequestValidator(t, true)}
+		res, err := processor.ProcessInput(processorCtx, newRequest())
+		require.NoError(t, err)
+		require.Equal(t, chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: defaultActivityID}, res.RoutingKey)
+	})
+
+	t.Run("not gated by the internal operations setting", func(t *testing.T) {
+		t.Parallel()
+		processor := terminateActivityExecutionProcessor{validator: newTestStartRequestValidator(t, false)}
+		_, err := processor.ProcessInput(processorCtx, newRequest())
+		require.NoError(t, err)
+	})
+
+	t.Run("standalone activities disabled", func(t *testing.T) {
+		t.Parallel()
+		validator := newTestStartRequestValidator(t, true)
+		validator.config.Enabled = func(string) bool { return false }
+		processor := terminateActivityExecutionProcessor{validator: validator}
+		_, err := processor.ProcessInput(processorCtx, newRequest())
+		require.ErrorIs(t, err, ErrStandaloneActivityDisabled)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*activitypb.TerminateActivityRequest)
+		enabled bool
+		wantErr string
+	}{
+		{
+			name:    "missing run ID",
+			enabled: true,
+			mutate:  func(r *activitypb.TerminateActivityRequest) { r.RunId = "" },
+			wantErr: "RunId is required",
+		},
+		{
+			name:    "invalid run ID",
+			enabled: true,
+			mutate:  func(r *activitypb.TerminateActivityRequest) { r.RunId = "not-a-uuid" },
+			wantErr: "invalid run id",
+		},
+		{
+			name:    "missing activity ID",
+			enabled: true,
+			mutate:  func(r *activitypb.TerminateActivityRequest) { r.ActivityId = "" },
+			wantErr: "activity ID is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := newRequest()
+			if tc.mutate != nil {
+				tc.mutate(req)
+			}
+			processor := terminateActivityExecutionProcessor{validator: newTestStartRequestValidator(t, tc.enabled)}
+			_, err := processor.ProcessInput(processorCtx, req)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("empty request", func(t *testing.T) {
+		t.Parallel()
+		processor := terminateActivityExecutionProcessor{validator: newTestStartRequestValidator(t, true)}
+		_, err := processor.ProcessInput(processorCtx, nil)
+		require.ErrorContains(t, err, "Request is empty")
+	})
 }
 
 func TestInternalOperationToken(t *testing.T) {
@@ -627,5 +708,60 @@ func TestCallerIdentity(t *testing.T) {
 		_, _, err := callerFromCallbackHeader("namespace-id", nexus.Header{commonnexus.CallbackTokenHeader: "not a token"})
 		var invalidArgument *serviceerror.InvalidArgument
 		require.ErrorAs(t, err, &invalidArgument)
+	})
+}
+
+func TestTerminateActivityExecutionOperation(t *testing.T) {
+	t.Parallel()
+
+	newOperations := func(t *testing.T, enabled bool) (*startActivityExecutionOperation, *terminateActivityExecutionOperation, context.Context) {
+		h, ctx, _ := newStartTestHandler(t)
+		h.config.EnableInternalNexusOperations = func(string) bool { return enabled }
+		ctx = chasm.WithNexusOperationNamespace(ctx, testOperationNamespace)
+		return &startActivityExecutionOperation{handler: h}, &terminateActivityExecutionOperation{handler: h}, ctx
+	}
+	request := &activitypb.TerminateActivityRequest{ActivityId: "activity-id", Reason: "terminated by test"}
+	terminateOptions := func(t *testing.T) nexus.StartOperationOptions {
+		return nexus.StartOperationOptions{
+			RequestID:   "terminate-request-id",
+			CallbackURL: commonnexus.SystemCallbackURL,
+			CallbackHeader: nexus.Header{
+				commonnexus.CallbackTokenHeader: newCallbackToken(t, "namespace-id", chasm.SchedulerArchetypeID, "schedule-id"),
+			},
+		}
+	}
+
+	t.Run("terminates synchronously", func(t *testing.T) {
+		t.Parallel()
+		start, terminate, ctx := newOperations(t, true)
+		_, _, err := startInternalOperation(ctx, start, newTestOperationRequest(), newTestStartOptions(t, "start-request-id"))
+		require.NoError(t, err)
+
+		result, err := terminate.Start(ctx, request, terminateOptions(t))
+		require.NoError(t, err)
+		require.IsType(t, &nexus.HandlerStartOperationResultSync[*activitypb.TerminateActivityResponse]{}, result)
+		status := readTestActivity(ctx, t, func(a *Activity, _ chasm.Context) activitypb.ActivityExecutionStatus {
+			return a.GetStatus()
+		})
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_TERMINATED, status)
+
+		// A retry with the same request ID is deduplicated.
+		_, err = terminate.Start(ctx, request, terminateOptions(t))
+		require.NoError(t, err)
+	})
+
+	t.Run("terminates after the internal operations are disabled", func(t *testing.T) {
+		t.Parallel()
+		start, terminate, ctx := newOperations(t, true)
+		_, _, err := startInternalOperation(ctx, start, newTestOperationRequest(), newTestStartOptions(t, "start-request-id"))
+		require.NoError(t, err)
+		terminate.handler.config.EnableInternalNexusOperations = func(string) bool { return false }
+
+		_, err = terminate.Start(ctx, request, terminateOptions(t))
+		require.NoError(t, err)
+		status := readTestActivity(ctx, t, func(a *Activity, _ chasm.Context) activitypb.ActivityExecutionStatus {
+			return a.GetStatus()
+		})
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_TERMINATED, status)
 	})
 }

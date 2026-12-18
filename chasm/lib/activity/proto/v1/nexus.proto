@@ -55,6 +55,18 @@ message SchedulerExtension {
   temporal.api.failure.v1.Failure continued_failure = 4;
 }
 
+// Input of the internal TerminateActivityExecution system Nexus operation. The namespace, request ID and identity
+// come from the Nexus request and the server, as for StartActivityRequest.
+message TerminateActivityRequest {
+  string activity_id = 1;
+  // The run to terminate. Required, so a delayed request can't terminate a newer run that reuses the activity ID.
+  string run_id = 2;
+  // Recorded in the activity's termination failure.
+  string reason = 3;
+}
+
+message TerminateActivityResponse {}
+
 // The operation token of the internal StartActivityExecution system Nexus operation. It identifies the activity run
 // the operation started, and the start's request ID, from which the cancellation request ID is derived. It is neither
 // signed nor encrypted: the handler resolves it only in the namespace the request is authorized for, and rejects a
