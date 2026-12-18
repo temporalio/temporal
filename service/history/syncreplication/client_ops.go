@@ -392,3 +392,14 @@ func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableSt
 			origin: spec.OriginCluster, result: "tagged", detail: "cancel request / options change reapplied from a losing branch; consuming workflow task held"})
 	}
 }
+
+// ReplyWithoutBarrier is the reply for a committed write that has no barrier to run (RT-4: the reply
+// follows the REQUEST's mode): only an ASYNC request may get ASYNC_FALLBACK; a FAIL request gets
+// ReplicationUnconfirmed (committed, not confirmed), never a silent async_fallback.
+func ReplyWithoutBarrier(mode enumsspb.SyncReplicationOnUnavailable) (enumsspb.SyncReplicationStatus, error) {
+	if mode == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
+	return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+		"the write was committed without a sync replication barrier; it is not confirmed on the passive")
+}

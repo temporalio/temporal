@@ -263,8 +263,9 @@ func finishSignal(
 		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
 	}
 	if call.TargetVT == nil {
-		// Transition history unavailable (or nothing committed): nothing to barrier.
-		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+		// Transition history unavailable (or nothing committed): nothing to barrier. RT-4: only an
+		// ASYNC request may be told async_fallback.
+		return ReplyWithoutBarrier(call.Options.OnUnavailableEnum())
 	}
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
 	if IsConfirmed(current, key, call.TargetVT) {

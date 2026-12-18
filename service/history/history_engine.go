@@ -1063,8 +1063,20 @@ func (e *historyEngineImpl) SignalWithStartWorkflowExecution(
 	if !resp.GetStarted() {
 		// Only signaled an existing run.
 		if sigCall == nil {
-			// Replicated signals disabled: the signal is replicated asynchronously.
-			resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+			// Replicated signals disabled: the signal is replicated asynchronously. RT-4: only an ASYNC
+			// request is told async_fallback. A FAIL request normally failed closed before commit
+			// (SURF-C-SDK1); if a run appeared between that check and the commit, run a FAIL barrier on
+			// the run's current state (it contains the signal): CONFIRMED or ReplicationUnconfirmed.
+			if opts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+				resp.ReplicationStatus = enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
+				return resp, nil
+			}
+			barrier := &syncreplication.SignalCall{Options: opts, Timeout: plan.Timeout, Purpose: "signal-with-start"}
+			status, err := syncreplication.BarrierCurrentState(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, barrier, workflowID, resp.GetRunId())
+			if err != nil {
+				return nil, err
+			}
+			resp.ReplicationStatus = status
 			return resp, nil
 		}
 		status, err := syncreplication.FinishSignal(ctx, e.shardContext, nsEntry, sigCall, workflowID, resp.GetRunId())
