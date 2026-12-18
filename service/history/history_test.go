@@ -25,7 +25,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/visibility/manager"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api/forcedeleteworkflowexecution"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -33,6 +32,7 @@ import (
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -91,7 +91,7 @@ func (s *historyAPISuite) SetupTest() {
 		s.shardContext.GetConfig(),
 		s.logger,
 		metrics.NoopMetricsHandler,
-		testhooks.TestHooks{},
+		(*failpoint.Registry)(nil),
 	)
 
 	s.chasmRegistry = chasm.NewRegistry(s.logger)

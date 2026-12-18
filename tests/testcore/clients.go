@@ -30,7 +30,7 @@ import (
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/sdk"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc"
 )
 
@@ -40,7 +40,7 @@ type clients struct {
 	tlsConfigProvider *encryption.FixedTLSConfigProvider
 	metricsHandler    metrics.Handler
 	dcClient          *dynamicconfig.MemoryClient
-	testHooks         testhooks.TestHooks
+	failpointRegistry *failpoint.Registry
 	numHistoryShards  int32
 	metadataMgr       persistence.MetadataManager
 	tokenProvider     auth.TokenProvider
@@ -76,7 +76,7 @@ func newClients(
 	tlsConfigProvider *encryption.FixedTLSConfigProvider,
 	metricsHandler metrics.Handler,
 	dcClient *dynamicconfig.MemoryClient,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	numHistoryShards int32,
 	metadataMgr persistence.MetadataManager,
 	tokenProvider auth.TokenProvider,
@@ -87,7 +87,7 @@ func newClients(
 		tlsConfigProvider: tlsConfigProvider,
 		metricsHandler:    metricsHandler,
 		dcClient:          dcClient,
-		testHooks:         testHooks,
+		failpointRegistry: failpointRegistry,
 		numHistoryShards:  numHistoryShards,
 		metadataMgr:       metadataMgr,
 		tokenProvider:     tokenProvider,
@@ -186,7 +186,7 @@ func (c *clients) ensureMatching() {
 			monitor,
 			c.metricsHandler,
 			dynamicconfig.NewCollection(c.dcClient, c.logger),
-			c.testHooks,
+			c.failpointRegistry,
 			c.numHistoryShards,
 			c.logger,
 			c.logger,
@@ -276,7 +276,7 @@ func (p *clientFactoryProvider) NewFactory(
 	monitor membership.Monitor,
 	metricsHandler metrics.Handler,
 	dc *dynamicconfig.Collection,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	numberOfHistoryShards int32,
 	logger log.Logger,
 	throttledLogger log.Logger,
@@ -286,7 +286,7 @@ func (p *clientFactoryProvider) NewFactory(
 		monitor,
 		metricsHandler,
 		dc,
-		testHooks,
+		failpointRegistry,
 		numberOfHistoryShards,
 		logger,
 		throttledLogger,

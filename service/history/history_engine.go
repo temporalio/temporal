@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -36,6 +37,7 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
@@ -103,7 +105,11 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var HistoryReplicationTaskConversionInterceptor = testonlyfailpoint.NewValueKey[func(tasks.Task, func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error)]("history.replication.task_conversion_interceptor", "Intercept conversion of a history task to a replication task.")
 
 type (
 	engineOptions struct {
@@ -164,7 +170,7 @@ type (
 		syncStateRetriever         replication.SyncStateRetriever
 		outboundQueueCBPool        *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 		destinationThrottled       chasmnexus.DestinationThrottledFn
-		testHooks                  testhooks.TestHooks
+		failpointRegistry          *failpoint.Registry
 	}
 )
 
@@ -227,7 +233,7 @@ func NewEngineWithShardContext(
 	chasmWorkflowRegistry *chasmworkflow.Registry,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
 	persistenceRateLimiter quotas.RequestRateLimiter,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	chasmEngine chasm.Engine,
 	options ...EngineOption,
 ) historyi.Engine {
@@ -284,7 +290,7 @@ func NewEngineWithShardContext(
 		syncStateRetriever:         syncStateRetriever,
 		outboundQueueCBPool:        outboundQueueCBPool,
 		destinationThrottled:       engineOptions.destinationThrottled,
-		testHooks:                  testHooks,
+		failpointRegistry:          failpointRegistry,
 		chasmEngine:                chasmEngine,
 		versionCache:               versionCache,
 		workerDeploymentClient:     workerDeploymentClient,
@@ -339,7 +345,7 @@ func NewEngineWithShardContext(
 			persistenceRateLimiter,
 			logger,
 			shard.GetEventLogger(),
-			testHooks,
+			workflowStateReplicatorRegistry(ndc.NewWorkflowStateReplicator, failpointRegistry),
 		)
 		historyEngImpl.nDCHSMStateReplicator = ndc.NewHSMStateReplicator(
 			shard,
@@ -391,11 +397,26 @@ func NewEngineWithShardContext(
 		serializer,
 		replicationTaskFetcherFactory,
 		replicationTaskExecutorProvider,
-		testHooks,
+		taskProcessorManagerRegistry(replication.NewTaskProcessorManager, failpointRegistry),
 		dlqWriter,
 	)
 
 	return historyEngImpl
+}
+
+// Remove these adapters when the replication constructors take the registry directly.
+func workflowStateReplicatorRegistry[R testhooks.RegistryInput](
+	_ func(historyi.ShardContext, wcache.Cache, ndc.EventsReapplier, serialization.Serializer, quotas.RequestRateLimiter, log.Logger, otellog.Logger, R) *ndc.WorkflowStateReplicatorImpl,
+	registry *failpoint.Registry,
+) R {
+	return testhooks.RegistryAs[R](registry)
+}
+
+func taskProcessorManagerRegistry[R testhooks.RegistryInput, M replication.TaskProcessor](
+	_ func(*configs.Config, historyi.ShardContext, historyi.Engine, wcache.Cache, deletemanager.DeleteManager, client.Bean, serialization.Serializer, replication.TaskFetcherFactory, replication.TaskExecutorProvider, R, replication.DLQWriter) M,
+	registry *failpoint.Registry,
+) R {
+	return testhooks.RegistryAs[R](registry)
 }
 
 // Start will spin up all the components needed to start serving this shard.
@@ -503,7 +524,7 @@ func (e *historyEngineImpl) ExecuteMultiOperation(
 		e.matchingClient,
 		e.versionCache,
 		e.workerDeploymentClient.SignalVersionReactivation,
-		e.testHooks,
+		e.failpointRegistry,
 	)
 }
 
@@ -1040,12 +1061,8 @@ func (e *historyEngineImpl) ConvertReplicationTask(
 	task tasks.Task,
 	clusterID int32,
 ) (*replicationspb.ReplicationTask, error) {
-	if testhooks.Enabled {
-		hook, ok := testhooks.Get(
-			e.testHooks,
-			testhooks.HistoryReplicationTaskConversionInterceptor,
-			namespace.ID(task.GetNamespaceID()),
-		)
+	if testonlyfailpoint.Enabled && e.failpointRegistry != nil {
+		hook, ok := HistoryReplicationTaskConversionInterceptor.Execute(ctx, e.failpointRegistry, failpointscope.NamespaceID.Is(namespace.ID(task.GetNamespaceID())))
 		if ok {
 			return hook(task, func() (*replicationspb.ReplicationTask, error) {
 				return e.replicationAckMgr.ConvertTaskByCluster(ctx, task, clusterID)

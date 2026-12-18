@@ -48,15 +48,18 @@ import (
 	"go.temporal.io/server/common/persistence/versionhistory"
 	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
+	historysvc "go.temporal.io/server/service/history"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/tasks"
 	workflowpkg "go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1513,8 +1516,8 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 					workflowID: tv.WorkflowID(), committed: observed,
 				},
 			), namespace.ID(s.namespaceID)))
-			t.Cleanup(active.InjectHook(t, testhooks.NewHook(
-				testhooks.HistoryReplicationTaskConversionInterceptor,
+			t.Cleanup(active.InjectHook(t, testonlyfailpoint.NewValueHook(
+				historysvc.HistoryReplicationTaskConversionInterceptor,
 				func(task tasks.Task, convert func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error) {
 					result, err := convert()
 					artifact := result.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
@@ -1530,6 +1533,7 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 					}
 					return result, err
 				},
+				failpointscope.NamespaceID.Matches[namespace.ID],
 			), namespace.ID(s.namespaceID)))
 
 			describeRequest := func(runID string) *adminservice.DescribeMutableStateRequest {

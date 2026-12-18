@@ -42,13 +42,13 @@ import (
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testcontext"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testtelemetry"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.temporal.io/testx/softassert"
 )
 
@@ -653,13 +653,13 @@ func (s *functionalTestBase) OverrideDynamicConfig(setting dynamicconfig.Generic
 }
 
 // InjectHook sets a test hook inside the cluster.
-func (s *functionalTestBase) InjectHook(hook testhooks.Hook) (cleanup func()) {
+func (s *functionalTestBase) InjectHook(hook testonlyfailpoint.Hook) (cleanup func()) {
 	var scope any
 	switch hook.ScopeOf() {
 	case namespace.ID(""):
 		scope = s.NamespaceID()
-	case testhooks.GlobalScope:
-		scope = testhooks.GlobalScope
+	case testonlyfailpoint.GlobalScope:
+		scope = testonlyfailpoint.GlobalScope
 	default:
 		s.T().Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}

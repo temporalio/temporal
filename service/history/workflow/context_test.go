@@ -27,11 +27,11 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
-	"go.temporal.io/server/common/testing/testhooks"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -85,7 +85,7 @@ func (s *contextSuite) SetupTest() {
 		log.NewNoopLogger(),
 		metrics.NoopMetricsHandler,
 		limiter.NewKeyedBytesLimiter(),
-		testhooks.TestHooks{},
+		(*failpoint.Registry)(nil),
 	)
 }
 

@@ -35,18 +35,19 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow/update"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/proto"
 )
 
 type (
 	ContextImpl struct {
-		workflowKey     definition.WorkflowKey
-		archetypeID     chasm.ArchetypeID
-		logger          log.Logger
-		throttledLogger log.ThrottledLogger
-		metricsHandler  metrics.Handler
-		config          *configs.Config
-		testHooks       testhooks.TestHooks
+		workflowKey       definition.WorkflowKey
+		archetypeID       chasm.ArchetypeID
+		logger            log.Logger
+		throttledLogger   log.ThrottledLogger
+		metricsHandler    metrics.Handler
+		config            *configs.Config
+		failpointRegistry *failpoint.Registry
 
 		lock           locks.PrioritySemaphore
 		MutableState   historyi.MutableState
@@ -120,7 +121,7 @@ var ErrTaskCompletionBufferSizeExceeded = errors.New("workflow task completion b
 // per-namespace pagination buffer limits; it is only needed for cached contexts
 // that buffer paginated RespondWorkflowTaskCompleted requests, so transient contexts
 // (replication, reset, new-run creation) pass nil, which disables the limit.
-func NewContext(
+func NewContext[R testhooks.RegistryInput](
 	config *configs.Config,
 	workflowKey definition.WorkflowKey,
 	archetypeID chasm.ArchetypeID,
@@ -128,8 +129,12 @@ func NewContext(
 	throttledLogger log.ThrottledLogger,
 	metricsHandler metrics.Handler,
 	paginationLimiter *limiter.KeyedBytesLimiter,
-	testHooks testhooks.TestHooks,
+	registryInput R,
 ) *ContextImpl {
+	var failpointRegistry *failpoint.Registry
+	if testhooks.Enabled {
+		failpointRegistry = testhooks.RegistryOf(registryInput)
+	}
 	tags := func() []tag.Tag {
 		return []tag.Tag{
 			tag.WorkflowNamespaceID(workflowKey.NamespaceID),
@@ -146,7 +151,7 @@ func NewContext(
 		config:            config,
 		lock:              locks.NewPrioritySemaphore(1),
 		paginationLimiter: paginationLimiter,
-		testHooks:         testHooks,
+		failpointRegistry: failpointRegistry,
 	}
 	softassert.That(
 		contextImpl.throttledLogger,
@@ -880,62 +885,65 @@ func (c *ContextImpl) UpdateWorkflowExecutionWithNew(
 	updateWorkflowTransactionPolicy historyi.TransactionPolicy,
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 ) error {
-	if hook, ok := testhooks.Get(
-		c.testHooks,
-		testhooks.HistoryPassiveReplicationTest,
-		namespace.ID(c.workflowKey.NamespaceID),
-	); ok {
-		metrics.HistoryPassiveReplicationTestHookCounter.With(c.metricsHandler).Record(
-			1,
-			metrics.OperationTag("WorkflowContext"),
+	if testhooks.Enabled {
+		hook, ok := testhooks.Get(
+			testhooks.NewTestHooksOn(c.failpointRegistry),
+			testhooks.HistoryPassiveReplicationTest,
+			namespace.ID(c.workflowKey.NamespaceID),
 		)
-		request := &TestHookUpdateExecutionRequest{
-			ExecutionContext:                 c,
-			ShardContext:                     shardContext,
-			UpdateMode:                       updateMode,
-			NewContext:                       newContext,
-			NewMutableState:                  newMutableState,
-			UpdateExecutionTransactionPolicy: updateWorkflowTransactionPolicy,
-			NewExecutionTransactionPolicy:    newWorkflowTransactionPolicy,
-			PrepareMutableStateTransaction: func() error {
-				return c.prepareMutableStateTransaction(
-					shardContext,
-					newContext,
-					newMutableState,
-					newWorkflowTransactionPolicy,
-				)
-			},
-			CloseMutableStateTransaction: func() (*ExecutionTransactionPayload, error) {
-				return c.closeMutableStateTransaction(
-					ctx,
-					newContext,
-					newMutableState,
-					updateWorkflowTransactionPolicy,
-					newWorkflowTransactionPolicy,
-				)
-			},
-			ExecuteExecutionTransaction: func(payload *ExecutionTransactionPayload) error {
-				return c.executeWorkflowTransaction(
+		if ok {
+			metrics.HistoryPassiveReplicationTestHookCounter.With(c.metricsHandler).Record(
+				1,
+				metrics.OperationTag("WorkflowContext"),
+			)
+			request := &TestHookUpdateExecutionRequest{
+				ExecutionContext:                 c,
+				ShardContext:                     shardContext,
+				UpdateMode:                       updateMode,
+				NewContext:                       newContext,
+				NewMutableState:                  newMutableState,
+				UpdateExecutionTransactionPolicy: updateWorkflowTransactionPolicy,
+				NewExecutionTransactionPolicy:    newWorkflowTransactionPolicy,
+				PrepareMutableStateTransaction: func() error {
+					return c.prepareMutableStateTransaction(
+						shardContext,
+						newContext,
+						newMutableState,
+						newWorkflowTransactionPolicy,
+					)
+				},
+				CloseMutableStateTransaction: func() (*ExecutionTransactionPayload, error) {
+					return c.closeMutableStateTransaction(
+						ctx,
+						newContext,
+						newMutableState,
+						updateWorkflowTransactionPolicy,
+						newWorkflowTransactionPolicy,
+					)
+				},
+				ExecuteExecutionTransaction: func(payload *ExecutionTransactionPayload) error {
+					return c.executeWorkflowTransaction(
+						ctx,
+						shardContext,
+						updateMode,
+						newMutableState,
+						updateWorkflowTransactionPolicy,
+						payload,
+					)
+				},
+			}
+			return hook.InterceptUpdate(ctx, request, func() error {
+				return c.updateWorkflowExecutionWithNew(
 					ctx,
 					shardContext,
 					updateMode,
+					newContext,
 					newMutableState,
 					updateWorkflowTransactionPolicy,
-					payload,
+					newWorkflowTransactionPolicy,
 				)
-			},
+			})
 		}
-		return hook.InterceptUpdate(ctx, request, func() error {
-			return c.updateWorkflowExecutionWithNew(
-				ctx,
-				shardContext,
-				updateMode,
-				newContext,
-				newMutableState,
-				updateWorkflowTransactionPolicy,
-				newWorkflowTransactionPolicy,
-			)
-		})
 	}
 
 	return c.updateWorkflowExecutionWithNew(

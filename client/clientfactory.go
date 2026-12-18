@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc"
 )
 
@@ -46,7 +47,7 @@ type (
 			monitor membership.Monitor,
 			metricsHandler metrics.Handler,
 			dc *dynamicconfig.Collection,
-			testHooks testhooks.TestHooks,
+			failpointRegistry *failpoint.Registry,
 			numberOfHistoryShards int32,
 			logger log.Logger,
 			throttledLogger log.Logger,
@@ -61,7 +62,7 @@ type (
 		monitor               membership.Monitor
 		metricsHandler        metrics.Handler
 		dynConfig             *dynamicconfig.Collection
-		testHooks             testhooks.TestHooks
+		failpointRegistry     *failpoint.Registry
 		numberOfHistoryShards int32
 		logger                log.Logger
 		throttledLogger       log.Logger
@@ -86,7 +87,7 @@ func (p *factoryProviderImpl) NewFactory(
 	monitor membership.Monitor,
 	metricsHandler metrics.Handler,
 	dc *dynamicconfig.Collection,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	numberOfHistoryShards int32,
 	logger log.Logger,
 	throttledLogger log.Logger,
@@ -96,7 +97,7 @@ func (p *factoryProviderImpl) NewFactory(
 		monitor:               monitor,
 		metricsHandler:        metricsHandler,
 		dynConfig:             dc,
-		testHooks:             testHooks,
+		failpointRegistry:     failpointRegistry,
 		numberOfHistoryShards: numberOfHistoryShards,
 		logger:                logger,
 		throttledLogger:       throttledLogger,
@@ -143,7 +144,7 @@ func (cf *rpcClientFactory) NewMatchingClientWithTimeout(
 		common.NewClientCache(keyResolver, clientProvider, cf.logger),
 		cf.metricsHandler,
 		cf.logger,
-		matching.NewLoadBalancer(namespaceIDToName, cf.dynConfig, cf.testHooks),
+		matching.NewLoadBalancer(namespaceIDToName, cf.dynConfig, loadBalancerRegistry(matching.NewLoadBalancer, cf.failpointRegistry)),
 		dynamicconfig.MatchingSpreadRoutingBatchSize.Get(cf.dynConfig),
 		resolver,
 		dynamicconfig.MatchingConnectionCloseDelay.Get(cf.dynConfig),
@@ -274,4 +275,12 @@ func (r *serviceKeyResolverImpl) GetAllAddresses() ([]string, error) {
 	}
 
 	return all, nil
+}
+
+// Remove this adapter when Matching takes the registry directly.
+func loadBalancerRegistry[R testhooks.RegistryInput](
+	_ func(func(namespace.ID) (namespace.Name, error), *dynamicconfig.Collection, R) matching.LoadBalancer,
+	registry *failpoint.Registry,
+) R {
+	return testhooks.RegistryAs[R](registry)
 }

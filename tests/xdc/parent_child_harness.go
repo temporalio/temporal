@@ -30,11 +30,14 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -211,7 +214,7 @@ func (r *parentChildScenarioRuntime) initialize(ctx context.Context) error {
 		r.removeHooks = append(r.removeHooks, cluster.InjectHook(
 			r.suite.T(),
 			testhooks.NewHook(testhooks.HistoryReplicationTaskInterceptor, gate.intercept),
-			testhooks.GlobalScope,
+			testonlyfailpoint.GlobalScope,
 		))
 
 		metricsHandler, ok := cluster.Host().GetMetricsHandler().(*metricstest.CaptureHandler)
@@ -343,8 +346,8 @@ func delayParentReplicationTaskConversion(cluster parentChildCluster) parentChil
 			}
 			runtime.removeHooks = append(runtime.removeHooks, runtime.suite.clusters[clusterIndex].InjectHook(
 				runtime.suite.T(),
-				testhooks.NewHook(
-					testhooks.HistoryReplicationTaskConversionInterceptor,
+				testonlyfailpoint.NewValueHook(
+					history.HistoryReplicationTaskConversionInterceptor,
 					func(task historytasks.Task, convert func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error) {
 						if task.GetWorkflowID() != runtime.parentID {
 							return convert()
@@ -352,6 +355,7 @@ func delayParentReplicationTaskConversion(cluster parentChildCluster) parentChil
 						<-release
 						return convert()
 					},
+					failpointscope.NamespaceID.Matches[namespace.ID],
 				),
 				namespace.ID(runtime.namespaceID),
 			))
