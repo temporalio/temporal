@@ -134,6 +134,16 @@ func Ensure(
 	if len(passives) == 0 {
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
 	}
+	// Only a cluster that believes it is active (per its OWN namespace view) issues EnsureReplicated.
+	// A passive/standby/demoted cluster would get NOT_ACTIVE forever (load + log noise); its held
+	// consumers are released receiver-side once the active's transition arrives (TLA activeOnlyEnsure).
+	if req.Namespace.ActiveClusterName(namespace.RoutingKey{ID: req.Key.WorkflowID}) != req.CurrentCluster {
+		metrics.SyncReplicationBarrierSkippedNotActive.With(metricsHandler).Record(1, metrics.NamespaceTag(req.Namespace.Name().String()))
+		logDecision(logger, decision{event: "active.barrier", key: req.Key, vt: req.VT, purpose: req.Purpose,
+			result: enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE.String(),
+			detail: "this cluster is not active in its own namespace view: no EnsureReplicated issued"})
+		return enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, nil
+	}
 	v, err, shared := flight.Do(k, func() (any, error) {
 		start := time.Now()
 		nsTag := metrics.NamespaceTag(req.Namespace.Name().String())

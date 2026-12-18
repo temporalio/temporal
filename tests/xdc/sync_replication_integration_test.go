@@ -1,0 +1,282 @@
+package xdc
+
+// Integration-branch tests (michaely/syncrepl-all): rules that only exist once every phase-2 branch is
+// merged, plus the TLA follow-ups raised during the integration:
+//   - close-effect hold actively issues EnsureReplicated for the close (no other activity needed);
+//   - only the active issues EnsureReplicated (passive barrier_requests stay 0);
+//   - operator switch history.syncReplicationReleaseHeldAsAsync (durable, monotonic, covers close);
+//   - UPD-6 (C): unconfirmed replicated update is not reapplied onto a closed winner; the winner is not
+//     reset; a poll for it gets the final NotFound answer (and the "reapply" preference value).
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	updatepb "go.temporal.io/api/update/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
+	commonsr "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/common/testing/await"
+)
+
+// metricCount sums a captured counter for one namespace.
+func metricCount(c *metricstest.Capture, name, ns string) int64 {
+	var n int64
+	for _, r := range c.Snapshot()[name] {
+		if r.Tags["namespace"] != ns {
+			continue
+		}
+		switch v := r.Value.(type) {
+		case int64:
+			n += v
+		case float64:
+			n += int64(v)
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+func (s *SyncReplicationTestSuite) startCapture(clusterIdx int) (*metricstest.Capture, func()) {
+	h, ok := s.clusters[clusterIdx].Host().GetMetricsHandler().(*metricstest.CaptureHandler)
+	s.Require().True(ok, "cluster metrics handler does not support capture")
+	c := h.StartCapture()
+	return c, func() { h.StopCapture(c) }
+}
+
+// (TLA closeOwnEnsure) A replicated run closes while the passive is unreachable and the stream to it is
+// blocked; nothing else happens on the workflow (no waiter, no other command). Once the passive is
+// reachable again -- stream STILL blocked -- the close's effects (close visibility; the run closed on
+// the passive) are released within a bounded time purely by the close's own EnsureReplicated (the
+// held close tasks trigger the barrier; the passive pulls the close). Also (TLA activeOnlyEnsure):
+// throughout, the passive B never issues an EnsureReplicated for the namespace.
+func (s *SyncReplicationTestSuite) TestIntegration_CloseOwnEnsureReleasesCloseEffects() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "int-close-own-" + uuid.NewString()
+	capB, stopB := s.startCapture(1)
+	defer stopB()
+
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	s.respondWFT(ctx, 0, task, completeWithResult("done"))
+	time.Sleep(15 * time.Second) //nolint:forbidigo // the close stays held while the passive is unreachable
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, s.visStatus(ctx, 0, ns.Name, wfID, r.runID), "close held")
+	msB := s.dbMutableState(ctx, 1, ns.Name, wfID, r.runID)
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, msB.GetExecutionState().GetStatus(), "B does not have the close (stream blocked)")
+
+	up() // passive reachable; the stream for this workflow stays blocked until the end of the test
+	released := time.Now()
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.visStatus(ctx, 0, ns.Name, wfID, r.runID),
+			"close visibility released by the close's own barrier")
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			s.dbMutableState(ctx, 1, ns.Name, wfID, r.runID).GetExecutionState().GetStatus(),
+			"B pulled the close (stream still blocked)")
+	}, await.Options(await.Timeout(90*time.Second), await.PollFixed(500*time.Millisecond)))
+	s.Less(time.Since(released), 60*time.Second, "bounded release after the passive returns")
+	s.Zero(metricCount(capB, metrics.SyncReplicationBarrierRequests.Name(), ns.Name),
+		"the passive never issues EnsureReplicated")
+	s.T().Logf("passive B: barrier triggers suppressed as not-active = %d",
+		metricCount(capB, metrics.SyncReplicationBarrierSkippedNotActive.Name(), ns.Name))
+	drainBlocked(blocked)
+}
+
+// (TLA activeOnlyEnsure) Steady state with held runs on the active (passive down: a held start, a held
+// activity-less WFT and a held close): the passive's barrier_requests for the namespace stay 0.
+func (s *SyncReplicationTestSuite) TestIntegration_PassiveNeverIssuesEnsure() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	capA, stopA := s.startCapture(0)
+	defer stopA()
+	capB, stopB := s.startCapture(1)
+	defer stopB()
+
+	closing := "int-passive-close-" + uuid.NewString()
+	rc := s.syncStart(ctx, 0, ns.Name, closing, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(rc.err)
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	up := s.passiveDown(1, ns.ID, false)
+	defer up()
+	s.respondWFT(ctx, 0, task, completeWithResult("done")) // held close (stream flows: B has it)
+	held := "int-passive-held-" + uuid.NewString()
+	rh := s.syncStart(ctx, 0, ns.Name, held, uuid.NewString(), tq, "fail", 1000)
+	s.True(commonsr.IsUnconfirmedError(rh.err), "held start: %v", rh.err)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 20*time.Second), "held first WFT")
+	time.Sleep(10 * time.Second) //nolint:forbidigo // steady state: held tasks retrying on A
+
+	s.Positive(metricCount(capA, metrics.SyncReplicationBarrierRequests.Name(), ns.Name), "the active keeps trying")
+	s.Zero(metricCount(capB, metrics.SyncReplicationBarrierRequests.Name(), ns.Name), "the passive never issues EnsureReplicated")
+	s.T().Logf("active A barrier_requests=%d; passive B barrier_requests=0, suppressed-not-active=%d",
+		metricCount(capA, metrics.SyncReplicationBarrierRequests.Name(), ns.Name),
+		metricCount(capB, metrics.SyncReplicationBarrierSkippedNotActive.Name(), ns.Name))
+
+	// Demotion: fail over to B while A still has held consumers. A is now the passive; its held tasks
+	// keep retrying but must never send EnsureReplicated (B would answer NOT_ACTIVE forever).
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Positive(t, metricCount(capA, metrics.SyncReplicationBarrierSkippedNotActive.Name(), ns.Name),
+			"A's held consumers ran their trigger as a non-active cluster (and were suppressed)")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	before := metricCount(capA, metrics.SyncReplicationBarrierRequests.Name(), ns.Name)
+	time.Sleep(20 * time.Second) //nolint:forbidigo // steady state on the demoted cluster
+	s.Equal(before, metricCount(capA, metrics.SyncReplicationBarrierRequests.Name(), ns.Name),
+		"the demoted ex-active issues no EnsureReplicated")
+	s.T().Logf("demoted A: suppressed-not-active=%d; A visibility of the held close after failover: %v",
+		metricCount(capA, metrics.SyncReplicationBarrierSkippedNotActive.Name(), ns.Name),
+		s.visStatus(ctx, 0, ns.Name, closing, rc.runID))
+}
+
+// Operator escape hatch history.syncReplicationReleaseHeldAsAsync: passive permanently lost, FAIL mode.
+// Switch on (active): the held start replies async_fallback, the held WFT is dispatched, the run's close
+// is released (visibility, waiters) without the passive; every released barrier carries a durable
+// async_released marker. Switch off again: nothing is re-held (monotonic). When the passive comes back
+// it receives the markers by replication.
+func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleaseHeldAsAsync() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "int-operator-" + uuid.NewString()
+	reqID := uuid.NewString()
+	capA, stopA := s.startCapture(0)
+	defer stopA()
+
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	r := s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 1500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "passive lost: %v", r.err)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "first WFT held")
+
+	off := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true)
+	r = s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 1500)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusAsyncFallback, r.status, "operator release: the retry reports async_fallback")
+	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute)
+	s.Require().NotNil(task, "held WFT dispatched")
+	s.True(s.dbMutableState(ctx, 0, ns.Name, wfID, r.runID).GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyStart].GetAsyncReleased(),
+		"start barrier durably async_released")
+
+	s.respondWFT(ctx, 0, task, completeWithResult("done"))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.visStatus(ctx, 0, ns.Name, wfID, r.runID), "close released")
+		ms := s.dbMutableState(ctx, 0, ns.Name, wfID, r.runID)
+		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(), "close barrier durably async_released")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(500*time.Millisecond)))
+	s.GreaterOrEqual(metricCount(capA, metrics.SyncReplicationOperatorAsyncRelease.Name(), ns.Name), int64(2))
+
+	// Monotonic: the operator switches it off again; the close is still visible to waiters immediately.
+	off()
+	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}
+	select {
+	case w := <-s.closeWaiter(ctx, 0, ns.Name, exec):
+		s.Require().NoError(w.err)
+		s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, w.event.GetEventType())
+	case <-time.After(20 * time.Second):
+		s.FailNow("released close re-held after the switch was turned off")
+	}
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.visStatus(ctx, 0, ns.Name, wfID, r.runID))
+
+	// The passive returns: it receives the run, its close and the markers.
+	up()
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		ms := s.dbMutableState(ctx, 1, ns.Name, wfID, r.runID)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, ms.GetExecutionState().GetStatus())
+		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(), "marker replicated")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+}
+
+// UPD-6 (C), default "drop": an update accepted+completed on A whose confirmation never happened (passive
+// down, FAIL -> ReplicationUnconfirmed) is on A's losing branch after a forced failover. The winner B is
+// CLOSED (terminated) when A rejoins: the update is NOT reapplied, B is not reset/reopened, and a poll
+// for it on B gets the final NotFound answer (not retryable, not hanging).
+// With history.syncReplicationUpdateReapplyOntoClosed=reapply (UPD-6 A, vanilla) the closed winner is
+// reset to run it.
+func (s *SyncReplicationTestSuite) TestIntegration_UPD6_UnconfirmedUpdateNotReappliedOntoClosedWinner() {
+	for _, policy := range []string{"drop", "reapply"} {
+		s.Run(policy, func() { s.upd6(policy) })
+	}
+}
+
+func (s *SyncReplicationTestSuite) upd6(policy string) {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
+	defer cancel()
+	for _, c := range s.clusters {
+		s.T().Cleanup(c.OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationUpdateReapplyOntoClosed, policy))
+	}
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.startIdleWorkflow(ctx, ns, tq, "int-upd6-"+policy+"-")
+	capB, stopB := s.startCapture(1)
+	defer stopB()
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u-lost", "fail", 800)
+	s.completeUpdateTask(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "u-lost", "result-A")
+	s.Require().True(commonsr.IsUnconfirmedError(s.awaitUpdate(ch, time.Minute).err), "client never told")
+	s.Require().False(s.updateCompletedOn(ctx, 1, ns.Name, wfID, runID, "u-lost"))
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	// The winner closes without the update (nobody retried it there).
+	_, err := s.clusters[1].FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}, Reason: "winner closes",
+	})
+	s.Require().NoError(err)
+
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		msA := s.dbMutableState(ctx, 0, ns.Name, wfID, runID)
+		require.NotNil(t, msA)
+		require.Equal(t, s.currentRun(ctx, 1, ns.Name, wfID), s.currentRun(ctx, 0, ns.Name, wfID), "converged")
+		msB := s.dbMutableState(ctx, 1, ns.Name, wfID, runID)
+		require.Len(t, msB.GetExecutionInfo().GetVersionHistories().GetHistories(), 2, "losing branch backfilled on the winner")
+		if policy == "reapply" {
+			require.NotEqual(t, runID, s.currentRun(ctx, 1, ns.Name, wfID), "vanilla: the closed winner is reset to run the update")
+		}
+	}, await.Options(await.Timeout(3*time.Minute), await.PollFixed(time.Second)))
+
+	if policy == "reapply" {
+		return
+	}
+	time.Sleep(5 * time.Second) //nolint:forbidigo // give a (wrong) reset the chance to happen
+	s.Equal(runID, s.currentRun(ctx, 1, ns.Name, wfID), "UPD-6 C: the closed winner is never reset/reopened")
+	accepted, _ := s.updateEvents(ctx, 1, ns.Name, wfID, runID, "u-lost")
+	s.Zero(accepted, "the unconfirmed update is not applied on the final branch")
+	s.Positive(metricCount(capB, metrics.SyncReplicationUpdateReapplyDropped.Name(), ns.Name), "drop counted on the winner")
+
+	// Rule 2: a poll for the dropped update on the winner gets the final answer, promptly.
+	pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
+	defer pcancel()
+	_, err = s.clusters[1].FrontendClient().PollWorkflowExecutionUpdate(pctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace:  ns.Name,
+		UpdateRef:  &updatepb.UpdateRef{WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}, UpdateId: "u-lost"},
+		Identity:   "sync-replication-test",
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+	})
+	var nf *serviceerror.NotFound
+	s.True(errors.As(err, &nf), "final NotFound answer, got %v", err)
+	// And the client's retry of the same update id on the winner: final "workflow completed".
+	rb := s.syncUpdate(ctx, 1, ns.Name, wfID, "u-lost", "fail", 2000)
+	s.True(errors.As(rb.err, &nf), "retry on the closed winner: final answer, got %v", rb.err)
+}

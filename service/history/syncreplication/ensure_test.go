@@ -199,3 +199,20 @@ func TestGuardConfirmationActiveOnlyConfirm(t *testing.T) {
 	_, err = GuardConfirmation(enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, boom, false)
 	require.ErrorIs(t, err, boom)
 }
+
+// TLA activeOnlyEnsure: only a cluster that is active in its OWN namespace view issues EnsureReplicated.
+// A passive (or a demoted ex-active) asking the real active would be answered NOT_ACTIVE forever.
+func TestEnsureOnlyIssuedByTheActive(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	a := &fakeAdmin{result: func(*adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error) {
+		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
+	}}
+	ns := twoClusterNamespace("A", "B") // active A
+	r := req(ns, "r-passive", 1)
+	r.CurrentCluster = "B" // B is the passive in its own view
+	got, err := Ensure(context.Background(), fakeClients{"A": a}, metrics.NoopMetricsHandler, log.NewNoopLogger(), r)
+	require.NoError(t, err)
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, got)
+	require.Equal(t, int32(0), a.calls.Load(), "a passive never sends EnsureReplicated")
+	require.False(t, IsConfirmed("B", r.Key, r.VT))
+}

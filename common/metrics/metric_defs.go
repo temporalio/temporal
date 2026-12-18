@@ -701,6 +701,18 @@ var (
 		"sync_replication_barrier_requests",
 		WithDescription("EnsureReplicated barrier requests sent by the active cluster."),
 	)
+	SyncReplicationBarrierSkippedNotActive = NewCounterDef(
+		"sync_replication_barrier_skipped_not_active",
+		WithDescription("Barrier triggers suppressed because this cluster is not active in its own namespace view (only the active issues EnsureReplicated)."),
+	)
+	SyncReplicationOperatorAsyncRelease = NewCounterDef(
+		"sync_replication_operator_async_release",
+		WithDescription("Held barriers released durably as async by the operator switch history.syncReplicationReleaseHeldAsAsync."),
+	)
+	SyncReplicationUpdateReapplyDropped = NewCounterDef(
+		"sync_replication_update_reapply_dropped",
+		WithDescription("Unconfirmed replicated updates from a losing branch not reapplied because the winning run is closed (decision UPD-6 C)."),
+	)
 	SyncReplicationBarrierLatency = NewTimerDef(
 		"sync_replication_barrier_latency",
 		WithDescription("Latency of an EnsureReplicated barrier round trip, as seen by the active cluster."),

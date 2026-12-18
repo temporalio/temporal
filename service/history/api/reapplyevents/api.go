@@ -86,6 +86,13 @@ func Invoke(
 			}
 
 			if !mutableState.IsWorkflowExecutionRunning() {
+				// Sync replication, decision UPD-6 (C): never reset a closed winner to run an unconfirmed
+				// replicated update (or any update on a closed replicated run).
+				if shardContext.GetConfig().EnableSyncReplication(namespaceEntry.Name().String()) {
+					toReapplyEvents = ndc.DropUpdatesOntoClosedWinner(mutableState, toReapplyEvents,
+						shardContext.GetConfig().SyncReplicationUpdateReapplyOntoClosed(namespaceEntry.Name().String()),
+						shardContext.GetMetricsHandler(), shardContext.GetLogger())
+				}
 				if !slices.ContainsFunc(toReapplyEvents, func(event *historypb.HistoryEvent) bool {
 					return ndc.CanReapplyOnReset(shardContext.StateMachineRegistry(), event)
 				}) {

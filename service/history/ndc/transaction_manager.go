@@ -309,6 +309,12 @@ func (r *transactionMgrImpl) backfillWorkflowEventsReapply(
 		// Updates the closed target already has are never reapplied (UPD-5): drop them before deciding
 		// to reset, or the closed run would be reopened for nothing.
 		totalEvents = DropUpdateEventsAlreadyPresent(targetWorkflow.GetMutableState(), totalEvents)
+		// Sync replication, decision UPD-6 (C): never reset a closed winner to run an unconfirmed
+		// replicated update (or any update on a closed replicated run).
+		if nsName := targetWorkflow.GetMutableState().GetNamespaceEntry().Name().String(); r.shardContext.GetConfig().EnableSyncReplication(nsName) {
+			totalEvents = DropUpdatesOntoClosedWinner(targetWorkflow.GetMutableState(), totalEvents,
+				r.shardContext.GetConfig().SyncReplicationUpdateReapplyOntoClosed(nsName), r.shardContext.GetMetricsHandler(), r.logger)
+		}
 		if !slices.ContainsFunc(totalEvents, func(event *historypb.HistoryEvent) bool {
 			return CanReapplyOnReset(r.shardContext.StateMachineRegistry(), event)
 		}) {

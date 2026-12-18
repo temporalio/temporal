@@ -262,6 +262,17 @@ func finishUpdate(
 	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, t.history, shard.GetTimeSource().Now())); done {
 		return status, nil
 	}
+	if OperatorReleaseEnabled(shard, nsName) {
+		// Operator escape hatch: release the update's barrier durably as async.
+		if t.barrierKey != "" {
+			if err := OperatorRelease(ctx, shard, nsEntry, key, []string{t.barrierKey}); err != nil {
+				return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+					"operator async release could not be recorded on this cluster; retry with the same update id")
+			}
+		}
+		metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
 
 	deadline := b.GetDeadline().AsTime()
 	if b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
@@ -344,4 +355,62 @@ func CombineStatus(a, b enumsspb.SyncReplicationStatus) enumsspb.SyncReplication
 	default:
 		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED
 	}
+}
+
+// HoldFinalClosedReply implements the UPD-6 (C) reply rule (TLA updates model, rule 2): a final
+// "workflow completed / update not found" answer about a sync-replicated run (an Update or a
+// PollWorkflowExecutionUpdate whose update was dropped from reapply because the winner is closed, or
+// simply arrived after the close) is the same answer an admitted update gets when the close aborts it.
+// It is held until the run's close is confirmed (G20 close barrier) and then returned unchanged; it is
+// never turned into a retryable error forever. If the close is still unconfirmed when the caller's
+// deadline (or timeout) runs out, the reply is ReplicationUnconfirmed (retry with the same update id).
+func HoldFinalClosedReply(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	wcc api.WorkflowConsistencyChecker,
+	nsEntry *namespace.Namespace,
+	workflowID, runID string,
+	timeout time.Duration,
+	replyErr error,
+) error {
+	if _, ok := errors.AsType[*serviceerror.NotFound](replyErr); !ok || !UpdatesEnabled(shard, nsEntry) {
+		return replyErr
+	}
+	nsID := nsEntry.ID().String()
+	if runID == "" {
+		cur, err := currentRunID(ctx, wcc, nsID, workflowID)
+		if err != nil || cur == "" {
+			return replyErr
+		}
+		runID = cur
+	}
+	key := definition.NewWorkflowKey(nsID, workflowID, runID)
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Add(-50*time.Millisecond).Before(deadline) {
+		deadline = d.Add(-50 * time.Millisecond)
+	}
+	backoff := 50 * time.Millisecond
+	rechecked := false
+	for {
+		held, entry, _, err := closeHeld(ctx, shard, wcc, key)
+		if err != nil || len(held) == 0 {
+			return replyErr // not a replicated close, or already confirmed: the final answer
+		}
+		if AwaitReleased(ctx, shard, entry, key, "", held) == nil && !rechecked {
+			rechecked = true // selfCheck: re-read this cluster's own state once before replying
+			continue
+		}
+		if time.Until(deadline) < backoff {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return commonsr.NewUnconfirmedError("the workflow closed but its close is not yet confirmed by the passive; retry with the same update id")
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, time.Second)
+	}
+	logDecision(shard.GetLogger(), decision{event: "update.closed_reply", key: key, purpose: commonsr.KeyClose, result: "unconfirmed",
+		detail: "final closed-run answer held: close not confirmed in time"})
+	return commonsr.NewUnconfirmedError("the workflow closed but its close is not yet confirmed by the passive; retry with the same update id")
 }

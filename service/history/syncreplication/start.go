@@ -190,6 +190,7 @@ func finishStart(
 	if err != nil {
 		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
 	}
+	recorded := b != nil
 	if b == nil {
 		// The request resolved to an existing run that was not started with sync replication (USE_EXISTING
 		// or a dedupe). A FAIL-mode request must never succeed with a fallback status: barrier the run's
@@ -207,6 +208,17 @@ func finishStart(
 	*confirmedVT = b.GetVersionedTransition()
 	if status, done := statusOf(LocalReleaseByAuthor(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, BarrierAuthor(shard, key, KeyStart, b), history, shard.GetTimeSource().Now())); done {
 		return status, nil
+	}
+	if OperatorReleaseEnabled(shard, nsName) {
+		// Operator escape hatch: the passive is declared lost; release durably as async and say so.
+		if recorded {
+			if err := OperatorRelease(ctx, shard, nsEntry, key, []string{KeyStart}); err != nil {
+				return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+					"operator async release could not be recorded on this cluster; retry with the same request id")
+			}
+		}
+		metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
 	}
 	if deduped && planted(current, PlantedDedupeSkipsBarrier, key.NamespaceID) {
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil // PLANTED BUG (G4)

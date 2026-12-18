@@ -102,6 +102,11 @@ func AwaitReleased(
 	}
 	nsName := nsEntry.Name().String()
 	handler := shard.GetMetricsHandler()
+	// Operator escape hatch (history.syncReplicationReleaseHeldAsAsync): release durably as async instead
+	// of asking a passive that is gone.
+	if OperatorReleaseEnabled(shard, nsName) {
+		return OperatorRelease(ctx, shard, nsEntry, key, pendingKeys(held))
+	}
 	// dispatchVersionCheck: never confirm-and-release a transition written at a failover version newer
 	// than this cluster's namespace view (stale view after a forced failover).
 	if v := nsEntry.FailoverVersion(key.WorkflowID); nsEntry.IsGlobalNamespace() && v < maxBarrierVersion(held) {

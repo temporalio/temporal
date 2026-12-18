@@ -241,6 +241,15 @@ func finishSignal(
 	if IsConfirmed(current, key, call.TargetVT) {
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
+	if OperatorReleaseEnabled(shard, nsName) {
+		// Operator escape hatch: release the run's signal barrier durably as async.
+		if err := OperatorRelease(ctx, shard, nsEntry, key, []string{commonsr.KeySignal}); err != nil {
+			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+				"operator async release could not be recorded on this cluster; retry with the same request id")
+		}
+		metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
+	}
 	async := call.Options.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
 	deadline := shard.GetTimeSource().Now().Add(call.Timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {

@@ -437,6 +437,20 @@ func (e *historyEngineImpl) Start() {
 			queueProcessor.FailoverNamespace(namespaceID)
 		}
 	})
+	// Operator escape hatch (history.syncReplicationReleaseHeldAsAsync): durable async release of
+	// held barriers, written by the active as a normal (replicated) mutable-state transaction. Works on
+	// closed runs too (G20 close barriers).
+	syncreplication.RegisterDurableReleaser(e.shardContext, func(ctx context.Context, key definition.WorkflowKey, barrierKeys []string) ([]string, error) {
+		var changed []string
+		err := api.GetAndUpdateWorkflowWithNew(ctx, nil, key, func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
+			changed = syncreplication.MarkBarriersAsyncReleased(lease.GetMutableState(), barrierKeys)
+			if len(changed) == 0 {
+				return &api.UpdateWorkflowAction{Noop: true}, nil
+			}
+			return &api.UpdateWorkflowAction{}, nil
+		}, nil, e.shardContext, e.workflowConsistencyChecker)
+		return changed, err
+	})
 }
 
 // Stop the service.
@@ -453,6 +467,7 @@ func (e *historyEngineImpl) Stop() {
 	defer e.logger.Info("", tag.LifeCycleStopped)
 
 	syncreplication.UnregisterTaskRescheduler(e)
+	syncreplication.UnregisterDurableReleaser(e.shardContext)
 	for _, queueProcessor := range e.queueProcessors {
 		queueProcessor.Stop()
 	}
@@ -939,6 +954,11 @@ func (e *historyEngineImpl) UpdateWorkflowExecution(
 		syncreplication.StripSyncRequest(header)
 	}
 	resp, err := updater.Invoke(ctx) // workflow lock released when Invoke returns
+	if err != nil && plan.Enabled {
+		// UPD-6 (C) rule 2: "workflow completed" on a replicated run is final, but only once the close is confirmed.
+		return resp, syncreplication.HoldFinalClosedReply(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+			exec.GetWorkflowId(), exec.GetRunId(), plan.Timeout, err)
+	}
 	if err != nil || !plan.Enabled {
 		return resp, err
 	}
@@ -962,6 +982,13 @@ func (e *historyEngineImpl) PollWorkflowExecutionUpdate(
 ) (*historyservice.PollWorkflowExecutionUpdateResponse, error) {
 	resp, err := pollupdate.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
 	if err != nil {
+		// UPD-6 (C) rule 2: a poll for an update that is not on a closed replicated run (e.g. dropped from
+		// reapply because the winner closed) gets the final NotFound answer, held until the close is confirmed.
+		if nsEntry, nsErr := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId())); nsErr == nil {
+			exec := req.GetRequest().GetUpdateRef().GetWorkflowExecution()
+			err = syncreplication.HoldFinalClosedReply(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+				exec.GetWorkflowId(), exec.GetRunId(), e.shardContext.GetConfig().SyncReplicationDefaultTimeout(nsEntry.Name().String()), err)
+		}
 		return resp, err
 	}
 	// Sync replication (UPD-1): an outcome of a replicated update is only handed out once it is on the

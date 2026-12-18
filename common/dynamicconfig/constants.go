@@ -3646,6 +3646,23 @@ Requires history.enableSyncReplication.`,
 		`SyncReplicationUpdateHoldsWorkflowTask: when true, the next workflow task of a run is held until the
 latest accept/complete transition of each replicated update is confirmed (like activity completions).`,
 	)
+	SyncReplicationReleaseHeldAsAsync = NewNamespaceBoolSetting(
+		"history.syncReplicationReleaseHeldAsAsync",
+		false,
+		`SyncReplicationReleaseHeldAsAsync is the OPERATOR escape hatch for a permanently lost passive in FAIL mode: when
+true, every held sync replication barrier of the namespace (start, activity/child/signal/update/close holds and their
+pending replies) is released DURABLY as async: the active writes the barrier's async_released marker (monotonic: turning
+the switch off again never re-holds a released barrier), emits sync_replication_operator_async_release and logs
+operator.async_release. Replies report async_fallback.`,
+	)
+	SyncReplicationUpdateReapplyOntoClosed = NewNamespaceStringSetting(
+		"history.syncReplicationUpdateReapplyOntoClosed",
+		"drop",
+		`SyncReplicationUpdateReapplyOntoClosed (decision UPD-6): what conflict-resolution reapply does with an
+UNCONFIRMED replicated update from the losing branch. Onto a RUNNING winner it is always reapplied (dedupe by update id,
+UPD-5). Onto a CLOSED winner: "drop" (default, option C) skips it (metric sync_replication_update_reapply_dropped) and
+never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets the closed winner to run it, option A).`,
+	)
 	SyncReplicationEnsureRPCTimeout = NewNamespaceDurationSetting(
 		"history.syncReplicationEnsureRPCTimeout",
 		2*time.Second,
