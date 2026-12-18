@@ -41,7 +41,7 @@ type (
 		// TagReappliedSignals (sync replication, TLA rule tagReapply): called with the events reapplied
 		// onto the active in this transaction; replicated signals among them are tagged so the workflow
 		// task that consumes them is held until the passive confirms them.
-		TagReappliedSignals func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent)
+		TagReappliedSignals func(ctx context.Context, ms historyi.MutableState, reapplied []*historypb.HistoryEvent)
 	}
 )
 
@@ -80,7 +80,7 @@ func (r *EventsReapplierImpl) ReapplyEvents(
 		return nil, err
 	}
 	if r.TagReappliedSignals != nil {
-		r.TagReappliedSignals(ms, reappliedEvents)
+		r.TagReappliedSignals(ctx, ms, reappliedEvents)
 	}
 	if dedupeByRequestID {
 		for _, e := range reappliedEvents {

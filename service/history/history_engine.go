@@ -307,8 +307,9 @@ func NewEngineWithShardContext(
 	eventsReapplier.SignalRequestIDDedupe = func(ns string) bool {
 		return config.EnableSyncReplication(ns) && config.EnableSyncReplicationSignals(ns)
 	}
-	eventsReapplier.TagReappliedSignals = func(ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+	eventsReapplier.TagReappliedSignals = func(ctx context.Context, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
 		syncreplication.TagReappliedSignals(shard, ms, reapplied)
+		syncreplication.TagReappliedClientWrites(shard, ms, reapplied, commonsyncreplication.ReapplyProvenanceFrom(ctx))
 	}
 	historyEngImpl.eventsReapplier = eventsReapplier
 

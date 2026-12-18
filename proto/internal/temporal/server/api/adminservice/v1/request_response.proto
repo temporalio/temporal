@@ -294,6 +294,11 @@ message ReapplyEventsRequest {
   string namespace_id = 4;
   temporal.api.common.v1.WorkflowExecution workflow_execution = 2;
   temporal.api.common.v1.DataBlob events = 3;
+  // Sync replication provenance of the losing run whose events are reapplied (SURF-C-ICG1), set by
+  // the sender from the losing run's mutable state: CONFIRMED = the losing run was sync-replicated
+  // (its client writes may be replicated writes), ASYNC_FALLBACK = it was not, UNSPECIFIED = unknown
+  // (an older sender).
+  temporal.server.api.enums.v1.SyncReplicationStatus source_replication = 5;
 }
 
 message ReapplyEventsResponse {}

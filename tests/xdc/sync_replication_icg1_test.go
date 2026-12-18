@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/history/syncreplication"
@@ -94,4 +95,40 @@ func (s *SyncReplicationTestSuite) reappliedTerminate(plantBug bool) {
 		s.FailNow("the confirmed close was never delivered to the waiter")
 	}
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, s.statusOn(ctx, 0, ns.Name, wfID, runID), "and A has it")
+}
+
+// SURF-C-ICG1 provenance: a PLAIN (async-only) terminate that is reapplied after a forced failover must NOT be
+// held hostage by sync replication: with the passive (A) unable to confirm anything, the reapplied close is
+// still delivered to result waiters and visibility (no behavior the workflow never opted into).
+func (s *SyncReplicationTestSuite) TestClientOps_ReappliedAsyncTerminateNotHeld() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.plainIdleWorkflow(ctx, ns.Name, tq, "surfc-icg1-async-")
+	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+
+	_, err := s.clusters[0].FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowExecution: exec, Reason: "plain async terminate"})
+	s.Require().NoError(err)
+	s.False(s.dbMutableState(ctx, 0, ns.Name, wfID, runID).GetExecutionInfo().GetSyncReplicated())
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	s.signalWorkflowOn(ctx, 1, ns.Name, wfID, "b-progress")
+	downA := s.passiveDown(0, ns.ID, false) // A can never confirm
+	defer downA()
+	waiter := s.closeWaiter(ctx, 1, ns.Name, exec)
+	drainBlocked(blocked)
+
+	select {
+	case res := <-waiter:
+		s.Require().NoError(res.err)
+		s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED, res.event.GetEventType())
+	case <-time.After(90 * time.Second):
+		s.FailNow("the reapplied ASYNC terminate's close was held (an async workflow must never wait for sync confirmation)")
+	}
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, s.visStatus(ctx, 1, ns.Name, wfID, runID))
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
 }

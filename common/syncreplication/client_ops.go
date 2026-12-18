@@ -1,7 +1,10 @@
 package syncreplication
 
 import (
+	"context"
 	"time"
+
+	enumsspb "go.temporal.io/server/api/enums/v1"
 
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 )
@@ -35,4 +38,28 @@ const (
 // (G20), so closeTransactionTagReplicatedClose leaves this barrier in place.
 func TagCloseBarrier(ms MutableState, spec Spec, now time.Time) *persistencespb.VersionedTransition {
 	return AddBarrier(ms, KeyClose, spec, now).GetVersionedTransition()
+}
+
+type reapplyProvenanceKey struct{}
+
+// WithReapplyProvenance records whether the losing run whose events are being reapplied was
+// sync-replicated (SURF-C-ICG1): CONFIRMED = yes, ASYNC_FALLBACK = no, UNSPECIFIED = unknown.
+func WithReapplyProvenance(ctx context.Context, p enumsspb.SyncReplicationStatus) context.Context {
+	return context.WithValue(ctx, reapplyProvenanceKey{}, p)
+}
+
+// ReapplyProvenanceFrom returns the provenance recorded by WithReapplyProvenance (UNSPECIFIED if none).
+func ReapplyProvenanceFrom(ctx context.Context) enumsspb.SyncReplicationStatus {
+	p, _ := ctx.Value(reapplyProvenanceKey{}).(enumsspb.SyncReplicationStatus)
+	return p
+}
+
+// ProvenanceOf is the provenance of a losing run: CONFIRMED if it is sync-replicated (flag or any
+// barrier), else ASYNC_FALLBACK.
+func ProvenanceOf(ms MutableState) enumsspb.SyncReplicationStatus {
+	info := ms.GetExecutionInfo()
+	if info.GetSyncReplicated() || len(info.GetReplicationBarriers()) > 0 {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED
+	}
+	return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK
 }

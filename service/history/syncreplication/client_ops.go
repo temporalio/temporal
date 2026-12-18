@@ -342,19 +342,28 @@ func RunningRunExists(ctx context.Context, wcc api.WorkflowConsistencyChecker, n
 // winner, its close is observed (parent, waiters), and a second failover reopens the run
 // (ObservedCloseIsFinal).
 //
-// The events carry no replication marker (the APIs have no header), so every such reapplied event is
-// tagged while client ops are enabled for the namespace: conservative (an asynchronously sent
-// terminate that is reapplied after a forced failover is also held until confirmed; latency only,
-// on a rare path). Must run inside the active transaction that reapplies the events.
-func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent) {
+// Provenance (the events carry no replication marker; the sender knows the losing run):
+//   - CONFIRMED (the losing run was sync-replicated): FAIL semantics, held until confirmed;
+//   - ASYNC_FALLBACK (it was not): not tagged; async workflows keep today's behavior;
+//   - UNSPECIFIED (unknown: NDC local reapply of an incoming branch, an older sender): ASYNC
+//     semantics, held at most the default barrier timeout, so a workflow that never asked for sync
+//     replication can never stay held (residual: see SURF-C-ICG1).
+//
+// Must run inside the active transaction that reapplies the events.
+func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableState, reapplied []*historypb.HistoryEvent,
+	provenance enumsspb.SyncReplicationStatus) {
 	nsEntry := ms.GetNamespaceEntry()
-	if !ClientOpsEnabled(shard, nsEntry) ||
+	if len(reapplied) == 0 || provenance == enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK || !ClientOpsEnabled(shard, nsEntry) ||
 		planted(shard.GetClusterMetadata().GetCurrentClusterName(), PlantedSkipTagReapplyTerm, nsEntry.ID().String()) {
 		return
 	}
+	mode := enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL
+	if provenance != enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED {
+		mode = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+	}
 	nsName := nsEntry.Name().String()
 	spec := Spec{
-		OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL,
+		OnUnavailable: mode,
 		Timeout:       shard.GetConfig().SyncReplicationDefaultTimeout(nsName),
 		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
 	}
@@ -372,7 +381,7 @@ func TagReappliedClientWrites(shard historyi.ShardContext, ms historyi.MutableSt
 			}
 			vt := commonsr.TagCloseBarrier(ms, spec, now)
 			logDecision(shard.GetLogger(), decision{event: "terminate.reapply_tagged", key: key, vt: vt, purpose: commonsr.KeyClose,
-				origin: spec.OriginCluster, result: "tagged", detail: "user terminate reapplied from a losing branch; close consumers held until confirmed"})
+				origin: spec.OriginCluster, result: "tagged", detail: "user terminate reapplied from a losing branch; close consumers held; provenance=" + provenance.String()})
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
 			input = true
 		}

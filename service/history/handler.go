@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"io"
 	"math"
 	"sync"
@@ -1681,7 +1682,7 @@ func (h *Handler) ReapplyEvents(ctx context.Context, request *historyservice.Rea
 
 	execution := request.GetRequest().GetWorkflowExecution()
 	if err := engine.ReapplyEvents(
-		ctx,
+		commonsyncreplication.WithReapplyProvenance(ctx, request.GetRequest().GetSourceReplication()),
 		namespace.ID(request.GetNamespaceId()),
 		execution.GetWorkflowId(),
 		execution.GetRunId(),
