@@ -68,7 +68,6 @@ type (
 		WorkerConfig              WorkerConfig
 		ESConfig                  *esconfig.Config
 		MockAdminClient           map[string]adminservice.AdminServiceClient
-		FaultInjection            *config.FaultInjection
 		DCRedirectionPolicy       config.DCRedirectionPolicy
 		DynamicConfigOverrides    map[dynamicconfig.Key]any
 		EnableMTLS                bool
@@ -129,13 +128,6 @@ func (f *defaultPersistenceTestBaseFactory) NewTestBase(options *persistencetest
 	defaults := GetPersistenceTestDefaults()
 	options.ApplyDefaults(&defaults)
 
-	if cliFlags.enableFaultInjection != "" && options.FaultInjection == nil {
-		// If -enableFaultInjection is passed to the test runner, then default fault injection config is added to the persistence options.
-		// If FaultInjectionConfig is already set by test, then it means that this test requires
-		// a specific fault injection configuration that takes precedence over a default one.
-		options.FaultInjection = config.DefaultFaultInjection()
-	}
-
 	return persistencetests.NewTestBase(options)
 }
 
@@ -192,7 +184,6 @@ func newClusterWithPersistenceTestBaseFactory(
 		}
 	}
 	clusterConfig.Persistence.Logger = logger
-	clusterConfig.Persistence.FaultInjection = clusterConfig.FaultInjection
 
 	testBase := tbFactory.NewTestBase(&clusterConfig.Persistence)
 

@@ -99,7 +99,6 @@ type (
 		DynamicConfigOverrides    map[dynamicconfig.Key]any
 		EnableMTLS                bool
 		EnableWorkerService       bool
-		FaultInjectionConfig      *config.FaultInjection
 		NumHistoryShards          int32
 		Logger                    log.Logger
 		SharedCluster             bool
@@ -158,12 +157,6 @@ func withMTLS() TestClusterOption {
 func withWorkerService(enabled bool) TestClusterOption {
 	return func(params *testClusterParams) {
 		params.EnableWorkerService = enabled
-	}
-}
-
-func WithFaultInjectionConfig(cfg *config.FaultInjection) TestClusterOption {
-	return func(params *testClusterParams) {
-		params.FaultInjectionConfig = cfg
 	}
 }
 
@@ -310,7 +303,6 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 	}
 
 	s.testClusterConfig = &TestClusterConfig{
-		FaultInjection: params.FaultInjectionConfig,
 		HistoryConfig: HistoryConfig{
 			NumHistoryShards: cmp.Or(params.NumHistoryShards, 4),
 		},

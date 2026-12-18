@@ -427,20 +427,6 @@ func copyPersistenceConfig(cfg config.Persistence) config.Persistence {
 		panic("copy persistence config: " + err.Error())
 	}
 
-	// Preserve fault injection injectors after the JSON copy.
-	for name, dataStore := range cfg.DataStores {
-		if dataStore.FaultInjection == nil {
-			continue
-		}
-		newDataStore := newCfg.DataStores[name]
-		if newDataStore.FaultInjection == nil {
-			newDataStore.FaultInjection = &config.FaultInjection{}
-		}
-		//nolint:staticcheck // Preserve support for legacy runtime injection.
-		newDataStore.FaultInjection.Injector = dataStore.FaultInjection.Injector
-		newCfg.DataStores[name] = newDataStore
-	}
-
 	return newCfg
 }
 

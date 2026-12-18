@@ -16,18 +16,18 @@ type (
 	// faultInjectionQueueV2 implements QueueV2 interface with fault injection.
 	faultInjectionQueueV2 struct {
 		_sourcePersistence.QueueV2
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionQueueV2 returns faultInjectionQueueV2.
 func newFaultInjectionQueueV2(
 	baseStore _sourcePersistence.QueueV2,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionQueueV2 {
 	return &faultInjectionQueueV2{
-		QueueV2:   baseStore,
-		generator: generator,
+		QueueV2:    baseStore,
+		failpoints: failpoints,
 	}
 }
 
@@ -43,7 +43,7 @@ var queueV2Methods = []string{
 // CreateQueue wraps QueueV2.CreateQueue.
 func (d faultInjectionQueueV2) CreateQueue(ctx context.Context, request *_sourcePersistence.InternalCreateQueueRequest) (ip1 *_sourcePersistence.InternalCreateQueueResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "CreateQueue", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "CreateQueue", scoped(request), func() error {
 		ip1, err = d.QueueV2.CreateQueue(ctx, request)
 		return err
 	}, func() any {
@@ -59,7 +59,7 @@ func (d faultInjectionQueueV2) CreateQueue(ctx context.Context, request *_source
 // EnqueueMessage wraps QueueV2.EnqueueMessage.
 func (d faultInjectionQueueV2) EnqueueMessage(ctx context.Context, request *_sourcePersistence.InternalEnqueueMessageRequest) (ip1 *_sourcePersistence.InternalEnqueueMessageResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "EnqueueMessage", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "EnqueueMessage", scoped(request), func() error {
 		ip1, err = d.QueueV2.EnqueueMessage(ctx, request)
 		return err
 	}, func() any {
@@ -75,7 +75,7 @@ func (d faultInjectionQueueV2) EnqueueMessage(ctx context.Context, request *_sou
 // ListQueues wraps QueueV2.ListQueues.
 func (d faultInjectionQueueV2) ListQueues(ctx context.Context, request *_sourcePersistence.InternalListQueuesRequest) (ip1 *_sourcePersistence.InternalListQueuesResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ListQueues", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ListQueues", scoped(request), func() error {
 		ip1, err = d.QueueV2.ListQueues(ctx, request)
 		return err
 	}, func() any {
@@ -91,7 +91,7 @@ func (d faultInjectionQueueV2) ListQueues(ctx context.Context, request *_sourceP
 // RangeDeleteMessages wraps QueueV2.RangeDeleteMessages.
 func (d faultInjectionQueueV2) RangeDeleteMessages(ctx context.Context, request *_sourcePersistence.InternalRangeDeleteMessagesRequest) (ip1 *_sourcePersistence.InternalRangeDeleteMessagesResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "RangeDeleteMessages", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "RangeDeleteMessages", scoped(request), func() error {
 		ip1, err = d.QueueV2.RangeDeleteMessages(ctx, request)
 		return err
 	}, func() any {
@@ -107,7 +107,7 @@ func (d faultInjectionQueueV2) RangeDeleteMessages(ctx context.Context, request 
 // ReadMessages wraps QueueV2.ReadMessages.
 func (d faultInjectionQueueV2) ReadMessages(ctx context.Context, request *_sourcePersistence.InternalReadMessagesRequest) (ip1 *_sourcePersistence.InternalReadMessagesResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadMessages", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ReadMessages", scoped(request), func() error {
 		ip1, err = d.QueueV2.ReadMessages(ctx, request)
 		return err
 	}, func() any {

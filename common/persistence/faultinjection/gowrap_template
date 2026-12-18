@@ -4,18 +4,18 @@ type (
     // {{$decorator}} implements {{.Interface.Name}} interface with fault injection.
     {{$decorator}} struct {
         {{.Interface.Type}}
-        generator *storeFaultInjector
+        failpoints storeFailpoints
     }
 )
 
 // new{{upFirst $decorator}} returns {{$decorator}}.
 func new{{upFirst $decorator}} (
     baseStore {{.Interface.Type}},
-    generator *storeFaultInjector,
+    failpoints storeFailpoints,
 ) *{{$decorator}} {
     return &{{$decorator}} {
         {{.Interface.Name}}: baseStore,
-        generator: generator,
+        failpoints: failpoints,
     }
 }
 
@@ -46,7 +46,7 @@ var {{downFirst .Interface.Name}}Methods = []string{
             {{- if $responses }}
             var replaced bool
             {{- end }}
-            {{if $responses}}replaced{{else}}_{{end}}, err = d.generator.generate({{$ctx.Name}}, "{{$method.Name}}", {{$requestArg}}).inject(func() error {
+            {{if $responses}}replaced{{else}}_{{end}}, err = d.failpoints.invoke({{$ctx.Name}}, "{{$method.Name}}", {{$requestArg}}, func() error {
                 {{$method.ResultsNames}} = d.{{$.Interface.Name}}.{{$method.Call}}
                 return err
             }, func() any {

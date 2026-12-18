@@ -16,18 +16,18 @@ type (
 	// faultInjectionMetadataStore implements MetadataStore interface with fault injection.
 	faultInjectionMetadataStore struct {
 		_sourcePersistence.MetadataStore
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionMetadataStore returns faultInjectionMetadataStore.
 func newFaultInjectionMetadataStore(
 	baseStore _sourcePersistence.MetadataStore,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionMetadataStore {
 	return &faultInjectionMetadataStore{
 		MetadataStore: baseStore,
-		generator:     generator,
+		failpoints:    failpoints,
 	}
 }
 
@@ -46,7 +46,7 @@ var metadataStoreMethods = []string{
 // CreateNamespace wraps MetadataStore.CreateNamespace.
 func (d faultInjectionMetadataStore) CreateNamespace(ctx context.Context, request *_sourcePersistence.InternalCreateNamespaceRequest) (cp1 *_sourcePersistence.CreateNamespaceResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "CreateNamespace", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "CreateNamespace", scoped(request), func() error {
 		cp1, err = d.MetadataStore.CreateNamespace(ctx, request)
 		return err
 	}, func() any {
@@ -61,7 +61,7 @@ func (d faultInjectionMetadataStore) CreateNamespace(ctx context.Context, reques
 
 // DeleteNamespace wraps MetadataStore.DeleteNamespace.
 func (d faultInjectionMetadataStore) DeleteNamespace(ctx context.Context, request *_sourcePersistence.DeleteNamespaceRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteNamespace", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteNamespace", scoped(request), func() error {
 		err = d.MetadataStore.DeleteNamespace(ctx, request)
 		return err
 	}, func() any {
@@ -72,7 +72,7 @@ func (d faultInjectionMetadataStore) DeleteNamespace(ctx context.Context, reques
 
 // DeleteNamespaceByName wraps MetadataStore.DeleteNamespaceByName.
 func (d faultInjectionMetadataStore) DeleteNamespaceByName(ctx context.Context, request *_sourcePersistence.DeleteNamespaceByNameRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteNamespaceByName", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteNamespaceByName", scoped(request), func() error {
 		err = d.MetadataStore.DeleteNamespaceByName(ctx, request)
 		return err
 	}, func() any {
@@ -84,7 +84,7 @@ func (d faultInjectionMetadataStore) DeleteNamespaceByName(ctx context.Context, 
 // GetMetadata wraps MetadataStore.GetMetadata.
 func (d faultInjectionMetadataStore) GetMetadata(ctx context.Context) (gp1 *_sourcePersistence.GetMetadataResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetMetadata", nil).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetMetadata", nil, func() error {
 		gp1, err = d.MetadataStore.GetMetadata(ctx)
 		return err
 	}, func() any {
@@ -100,7 +100,7 @@ func (d faultInjectionMetadataStore) GetMetadata(ctx context.Context) (gp1 *_sou
 // GetNamespace wraps MetadataStore.GetNamespace.
 func (d faultInjectionMetadataStore) GetNamespace(ctx context.Context, request *_sourcePersistence.GetNamespaceRequest) (ip1 *_sourcePersistence.InternalGetNamespaceResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetNamespace", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetNamespace", scoped(request), func() error {
 		ip1, err = d.MetadataStore.GetNamespace(ctx, request)
 		return err
 	}, func() any {
@@ -116,7 +116,7 @@ func (d faultInjectionMetadataStore) GetNamespace(ctx context.Context, request *
 // ListNamespaces wraps MetadataStore.ListNamespaces.
 func (d faultInjectionMetadataStore) ListNamespaces(ctx context.Context, request *_sourcePersistence.InternalListNamespacesRequest) (ip1 *_sourcePersistence.InternalListNamespacesResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ListNamespaces", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ListNamespaces", scoped(request), func() error {
 		ip1, err = d.MetadataStore.ListNamespaces(ctx, request)
 		return err
 	}, func() any {
@@ -131,7 +131,7 @@ func (d faultInjectionMetadataStore) ListNamespaces(ctx context.Context, request
 
 // RenameNamespace wraps MetadataStore.RenameNamespace.
 func (d faultInjectionMetadataStore) RenameNamespace(ctx context.Context, request *_sourcePersistence.InternalRenameNamespaceRequest) (err error) {
-	_, err = d.generator.generate(ctx, "RenameNamespace", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "RenameNamespace", scoped(request), func() error {
 		err = d.MetadataStore.RenameNamespace(ctx, request)
 		return err
 	}, func() any {
@@ -142,7 +142,7 @@ func (d faultInjectionMetadataStore) RenameNamespace(ctx context.Context, reques
 
 // UpdateNamespace wraps MetadataStore.UpdateNamespace.
 func (d faultInjectionMetadataStore) UpdateNamespace(ctx context.Context, request *_sourcePersistence.InternalUpdateNamespaceRequest) (err error) {
-	_, err = d.generator.generate(ctx, "UpdateNamespace", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpdateNamespace", scoped(request), func() error {
 		err = d.MetadataStore.UpdateNamespace(ctx, request)
 		return err
 	}, func() any {

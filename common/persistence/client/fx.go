@@ -208,8 +208,8 @@ func DataStoreFactoryProvider(
 		logger.Fatal("invalid config: one of cassandra, sql, or custom datastore params must be specified")
 	}
 
-	if defaultStoreCfg.FaultInjection != nil || failpointRegistry != nil {
-		dataStoreFactory = faultinjection.NewFaultInjectionDatastoreFactory(defaultStoreCfg.FaultInjection, dataStoreFactory, failpointRegistry)
+	if failpointRegistry != nil {
+		dataStoreFactory = faultinjection.NewDataStoreFactory(dataStoreFactory, failpointRegistry)
 	}
 
 	tracer := tracerProvider.Tracer(otel.ComponentPersistence)
