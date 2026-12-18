@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -91,6 +92,18 @@ func (m *sqlShardStore) UpdateShard(
 			m.logger,
 		); err != nil {
 			return err
+		}
+		if request.PreviousShardInfo != nil {
+			row, err := tx.SelectFromShards(ctx, sqlplugin.ShardsFilter{ShardID: request.ShardID})
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(row.Data, request.PreviousShardInfo.Data) {
+				return &persistence.ConditionFailedError{
+					Msg: fmt.Sprintf("Failed to update shard %v: shard info changed at range ID %v",
+						request.ShardID, request.PreviousRangeID),
+				}
+			}
 		}
 		result, err := tx.UpdateShards(ctx, &sqlplugin.ShardsRow{
 			ShardID:      request.ShardID,

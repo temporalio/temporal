@@ -235,6 +235,9 @@ type (
 		Owner           string
 		ShardInfo       *commonpb.DataBlob
 		PreviousRangeID int64
+		// PreviousShardInfo is optional. When set, the update applies only if the stored shard info data equals
+		// its data, and fails with ConditionFailedError otherwise.
+		PreviousShardInfo *commonpb.DataBlob
 	}
 
 	InternalCreateTaskQueueRequest struct {
