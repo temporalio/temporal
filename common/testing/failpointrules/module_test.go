@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
@@ -28,14 +29,14 @@ func rulesValue(seed any, key string, fireProbability any) map[string]any {
 	return v
 }
 
-func newTestApplier(value any) (*applier, *failpoint.Registry, *dynamicconfig.MemoryClient) {
-	registry := failpoint.NewRegistry()
+func newTestApplier(t testing.TB, value any) (*applier, *failpoint.Registry, *dynamicconfig.MemoryClient) {
+	registry := failpointtest.NewRegistry(t)
 	client := dynamicconfig.NewMemoryClient()
 	if value != nil {
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, value)
 	}
 	// The applier gets a client that can't notify, so the tests apply changes by hand.
-	return newApplier(registry, struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
+	return newApplier(newRuleController(registry), struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
 }
 
 // constrainedClient has only a namespace-constrained value for every setting.
@@ -56,7 +57,7 @@ func TestApplierSuite(t *testing.T) {
 func (s *applierSuite) TestApplier() {
 
 	s.Run("a rule fires its key only in the configured namespace ID", func(s *applierSuite) {
-		a, registry, _ := newTestApplier(failpoint.RuleSetSpec{
+		a, registry, _ := newTestApplier(s.T(), failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{
 				Key:                   testKey.Name(),
 				Scope:                 map[string]string{failpointscope.NamespaceIDName: "id-1"},
@@ -70,13 +71,13 @@ func (s *applierSuite) TestApplier() {
 	})
 
 	s.Run("refuses to start with an invalid value", func(s *applierSuite) {
-		a, registry, _ := newTestApplier(rulesValue(1, "failpointrules.undeclared", nil))
+		a, registry, _ := newTestApplier(s.T(), rulesValue(1, "failpointrules.undeclared", nil))
 		s.ErrorContains(a.start(s.Context()), dynamicconfig.TestingFailpointRules.Key().String())
 		s.False(testKey.Trip(s.Context(), registry))
 	})
 
 	s.Run("keeps the previous rules after an invalid update", func(s *applierSuite) {
-		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		a, registry, client := newTestApplier(s.T(), rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 2))
@@ -89,7 +90,7 @@ func (s *applierSuite) TestApplier() {
 	})
 
 	s.Run("keeps the previous rules when an update has only constrained values", func(s *applierSuite) {
-		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		a, registry, _ := newTestApplier(s.T(), rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 
 		a.watcher.client = constrainedClient{value: rulesValue(1, testKey.Name(), 0)}
@@ -98,7 +99,7 @@ func (s *applierSuite) TestApplier() {
 	})
 
 	s.Run("removing the setting removes the rules that it applied", func(s *applierSuite) {
-		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		a, registry, client := newTestApplier(s.T(), rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 		s.True(testKey.Trip(s.Context(), registry))
 
@@ -108,7 +109,7 @@ func (s *applierSuite) TestApplier() {
 	})
 
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {
-		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		a, registry, client := newTestApplier(s.T(), rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 		s.NoError(a.stop(s.Context()))
 		s.False(testKey.Trip(s.Context(), registry))
@@ -140,7 +141,7 @@ func (s *applierSuite) TestModuleWithoutRegistry() {
 func (s *applierSuite) TestModuleAppliesTheRulesWhenTheServerStarts() {
 	client := dynamicconfig.NewMemoryClient()
 	client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 1))
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 
 	app := fxtest.New(s.T(),
 		fx.Supply(
