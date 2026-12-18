@@ -361,6 +361,9 @@ func Ensure(
 		}
 	}
 	if len(missing) == 0 {
+		// Every required member already confirmed, or there is none (single member, F-HO-6): held
+		// consumers of the namespace can be re-evaluated now (liveness driver after the member list shrinks).
+		rescheduler.confirmed(req.Key.NamespaceID)
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
 	}
 	// Only a cluster that believes it is active (per its OWN namespace view) issues EnsureReplicated.

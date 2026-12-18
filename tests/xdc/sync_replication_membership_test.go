@@ -334,3 +334,56 @@ func (s *SyncReplicationMembershipSuite) TestMember_MacroLatency() {
 		run("3m-sync", ns3, "fail")
 	}
 }
+
+// F-HO-6: a replicated run's close is held under {A,B} (B down); B is then REMOVED, leaving a single
+// member. Within a bound every reader must see the close: the close long-poll returns, Describe works,
+// and visibility shows Closed (the sole member's verdict releases; nothing stays masked).
+func (s *SyncReplicationMembershipSuite) TestMember_SoleMemberReleasesHeldClose() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createNamespace(true, s.clusters[:2]) // {A, B}, active A
+	nsID := s.nsID(ctx, ns)
+	tq := s.newTQ()
+	wfID := "member-sole-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+
+	upB := s.passiveDown(1, nsID, false)
+	defer upB()
+	s.blockReplicationForWorkflow(1, wfID)
+	wft := s.pollWFTEventually(ctx, 0, ns, tq, 30*time.Second)
+	_, err := s.clusters[0].FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		TaskToken: wft.GetTaskToken(), Identity: "sync-replication-test", Commands: []*commandpb.Command{completeWorkflowCommand()},
+	})
+	s.Require().NoError(err)
+	closeEvent := func(wait time.Duration) bool {
+		pctx, pcancel := context.WithTimeout(ctx, wait)
+		defer pcancel()
+		resp, err := s.clusters[0].FrontendClient().GetWorkflowExecutionHistory(pctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+			WaitNewEvent: true, HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT,
+		})
+		return err == nil && len(resp.GetHistory().GetEvents()) > 0
+	}
+	s.False(closeEvent(3*time.Second), "precondition: the close is held (B cannot confirm)")
+
+	s.updateNamespaceClusters(ns, 0, s.clusters[:1]) // B removed: {A}
+	started := time.Now()
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		require.True(t, closeEvent(5*time.Second), "the close long-poll returns")
+	}, 2*time.Minute, time.Second)
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		d, err := s.clusters[0].FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+		})
+		require.NoError(t, err, "Describe works")
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, d.GetWorkflowExecutionInfo().GetStatus())
+		l, err := s.clusters[0].FrontendClient().ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Namespace: ns, Query: "WorkflowId = '" + wfID + "' AND ExecutionStatus = 'Completed'",
+		})
+		require.NoError(t, err)
+		require.Len(t, l.GetExecutions(), 1, "visibility shows Closed")
+	}, 3*time.Minute, time.Second)
+	s.T().Logf("sole-member release: every reader saw the close %v after the member list shrank", time.Since(started))
+}
