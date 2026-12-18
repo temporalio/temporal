@@ -251,6 +251,9 @@ func ResetBreakerForTest() {
 	breaker.mu.Unlock()
 }
 
+// errMemberBusy is the ERROR of a call that found the member's in-flight budget full (PERF-4).
+var errMemberBusy = errors.New("sync replication: too many EnsureReplicated calls in flight to this member; retry")
+
 // errMemberCoolingDown is the ERROR of a call suppressed by the breaker.
 var errMemberCoolingDown = errors.New("sync replication: member recently unreachable; EnsureReplicated suppressed for a short cooldown")
 
@@ -272,6 +275,9 @@ type EnsureRequest struct {
 	// Author, when set, is the cluster that wrote VT (receiving-side release, G17). It is never asked:
 	// it had the transition when it wrote it.
 	Author string
+	// NoWait: never queue for a per-member in-flight slot (queue tasks; PERF-4). The call fails fast
+	// and the task retries with backoff.
+	NoWait bool
 }
 
 // ErrNoPassive is returned when the namespace has no other cluster to confirm with.
@@ -405,6 +411,13 @@ func ensureOne(ctx context.Context, clients RemoteAdminClients, passive string, 
 	if !breaker.allow(bk, time.Now()) {
 		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, errMemberCoolingDown
 	}
+	slotCtx, cancel := context.WithTimeout(ctx, max(req.Timeout, 10*time.Millisecond))
+	release, ok := acquireMember(slotCtx, req.CurrentCluster, passive, req.NoWait)
+	cancel()
+	if !ok {
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, errMemberBusy
+	}
+	defer release()
 	r, err := ensureCall(ctx, clients, passive, req)
 	// Only transport-level failures (no answer) open the breaker; any answer, even NOT_READY or ERROR
 	// for this run, proves the member is reachable.

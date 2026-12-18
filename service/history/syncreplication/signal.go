@@ -62,6 +62,7 @@ func SignalsEnabled(shard historyi.ShardContext, nsEntry *namespace.Namespace) b
 type SignalCall struct {
 	Options commonsr.Options
 	Timeout time.Duration
+	Arrival time.Time // the client's timeout is measured from here (PERF-4)
 	// Spec is the barrier to record; nil when the signal is committed untagged (degraded + ASYNC).
 	Spec          *Spec
 	AsyncDegraded bool
@@ -143,6 +144,7 @@ func PlanSignal(
 	}
 	nsName := nsEntry.Name().String()
 	call := &SignalCall{
+		Arrival: time.Now(),
 		Options: opts,
 		Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)),
 		Policy:  shard.GetConfig().SyncReplicationSignalInFlightPolicy(nsName),
@@ -152,7 +154,7 @@ func PlanSignal(
 		Timeout:       call.Timeout,
 		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
 	}
-	if shard.GetConfig().SyncReplicationPassiveHealthy(nsName) {
+	if degraded, _ := PassiveDegraded(shard, nsEntry, workflowID); !degraded {
 		call.Spec = &spec
 		return call, nil
 	}
@@ -248,49 +250,25 @@ func finishSignal(
 		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
 	}
 	async := call.Options.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
-	deadline := shard.GetTimeSource().Now().Add(call.Timeout)
+	deadline := replyDeadline(call.Arrival, call.Timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
 	}
-	backoff := 25 * time.Millisecond
-	for attempt := 0; ; attempt++ {
-		remaining := time.Until(deadline)
-		if remaining <= 0 && attempt > 0 {
-			break
-		}
-		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
-		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
-			Purpose:        commonsr.KeySignal,
-			Namespace:      CurrentView(shard, nsEntry),
-			Key:            key,
-			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
-			VT:             call.TargetVT,
-			CurrentRunID:   key.RunID,
-			CurrentCluster: current,
-			Timeout:        rpcTimeout,
-		})
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
-			return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
-		}
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE {
-			break
-		}
-		if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-			break
-		}
-		// NOT_READY (a workflow task is in flight and the signal is buffered) is retried here until the
-		// task finishes and flushes it (SIG-1 option a).
-		sleep := min(backoff, time.Until(deadline))
-		if sleep <= 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
-				"the signal was committed on the active cluster but the request ended before the passive confirmed it; retry with the same request id")
-		case <-time.After(sleep):
-		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+	result, ctxErr := waitConfirmed(ctx, shard, handler, EnsureRequest{
+		Purpose:        commonsr.KeySignal,
+		Namespace:      CurrentView(shard, nsEntry),
+		Key:            key,
+		ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
+		VT:             call.TargetVT,
+		CurrentRunID:   key.RunID,
+		CurrentCluster: current,
+	}, deadline)
+	if ctxErr != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+			"the signal was committed on the active cluster but the request ended before the passive confirmed it; retry with the same request id")
+	}
+	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 	if async {
 		// The barrier's stored deadline releases the delivering workflow task (durable, monotonic).

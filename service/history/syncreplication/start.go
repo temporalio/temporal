@@ -37,6 +37,8 @@ type StartPlan struct {
 	Timeout       time.Duration
 	// RequestID of the start request (selfCheck: a deduped start must still find it recorded).
 	RequestID string
+	// Arrival is when the request was planned: the client's timeout is measured from here (PERF-4).
+	Arrival time.Time
 }
 
 // Enabled reports whether sync replication applies to the namespace at all.
@@ -62,6 +64,7 @@ func PlanStart(
 	}
 	nsName := nsEntry.Name().String()
 	plan := StartPlan{
+		Arrival:   time.Now(),
 		RequestID: requestID,
 		Enabled:   true,
 		Options:   opts,
@@ -72,7 +75,7 @@ func PlanStart(
 		Timeout:       plan.Timeout,
 		OriginCluster: shard.GetClusterMetadata().GetCurrentClusterName(),
 	}
-	if shard.GetConfig().SyncReplicationPassiveHealthy(nsName) {
+	if degraded, _ := PassiveDegraded(shard, nsEntry, workflowID); !degraded {
 		plan.Spec = &spec
 		return plan, nil
 	}
@@ -235,50 +238,26 @@ func finishStart(
 	// full barrier of its own timeout.
 	deadline := b.GetDeadline().AsTime()
 	if b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-		deadline = shard.GetTimeSource().Now().Add(plan.Timeout)
+		deadline = replyDeadline(plan.Arrival, plan.Timeout)
 	}
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
 	}
-	backoff := 25 * time.Millisecond
-	for attempt := 0; ; attempt++ {
-		remaining := time.Until(deadline)
-		if remaining <= 0 && attempt > 0 {
-			break
-		}
-		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
-		// request's own deadline.
-		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
-		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
-			Purpose:        KeyStart,
-			Author:         verdict.NeedsMembersExcept,
-			Namespace:      CurrentView(shard, nsEntry),
-			Key:            key,
-			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
-			VT:             b.GetVersionedTransition(),
-			CurrentRunID:   runID,
-			CurrentCluster: current,
-			Timeout:        rpcTimeout,
-		})
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
-			return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
-		}
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE {
-			break // another run is current on the passive: this run can never be confirmed (G2)
-		}
-		if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-			break // demoted while waiting: fail fast (activeOnlyConfirm)
-		}
-		sleep := min(backoff, time.Until(deadline))
-		if sleep <= 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctx.Err()
-		case <-time.After(sleep):
-		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+	result, ctxErr := waitConfirmed(ctx, shard, handler, EnsureRequest{
+		Purpose:        KeyStart,
+		Author:         verdict.NeedsMembersExcept,
+		Namespace:      CurrentView(shard, nsEntry),
+		Key:            key,
+		ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
+		VT:             b.GetVersionedTransition(),
+		CurrentRunID:   runID,
+		CurrentCluster: current,
+	}, deadline)
+	if ctxErr != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctxErr
+	}
+	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 
 	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {

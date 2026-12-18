@@ -244,6 +244,7 @@ func AwaitReleased(
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Purpose:        p.Key,
 			Author:         p.Author,
+			NoWait:         true, // queue task: never queue for a slot (PERF-4 re-drive limit)
 			Namespace:      view,
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),

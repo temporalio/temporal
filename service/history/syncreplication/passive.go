@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"golang.org/x/sync/singleflight"
 )
 
 func executionOf(key definition.WorkflowKey) *commonpb.WorkflowExecution {
@@ -42,7 +43,7 @@ type DeleteFn func(ctx context.Context, key definition.WorkflowKey) error
 type localRun struct {
 	exists     bool
 	zombie     bool
-	closed     bool // state COMPLETED (closed, not a zombie)
+	closed     bool                                // state COMPLETED (closed, not a zombie)
 	closeVT    *persistencespb.VersionedTransition // this copy's close barrier transition (G20), if any
 	history    []*persistencespb.VersionedTransition
 	vt         *persistencespb.VersionedTransition
@@ -206,28 +207,57 @@ func HandleEnsureReplicated(
 
 	pc := pullCtx{wcc: wcc, remote: remote, replicate: replicate, deleteRun: deleteRun, archetypeID: archetypeID,
 		source: source, targetClusterID: targetClusterID, cluster: currentCluster, logger: logger, pulled: &pulled}
-	if planted(currentCluster, PlantedNarrowPull, key.NamespaceID) {
-		// PLANTED BUG (old G15): the requester's current run, then the requested run.
-		if cur := req.GetRequesterCurrentRunId(); cur != "" && cur != key.RunID {
-			_, _ = pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, cur))
-		}
-	} else {
-		// G15 (pullPassiveCurFirst): first bring this cluster's own current run of the workflow id up
-		// to the requester's state, so applying the requested run cannot overtake (and zombify or
-		// terminate) a previous run whose completion is still in flight. A run the requester doesn't
-		// have is skipped; any other failure of this pre-step stops here (never continue silently).
-		passiveCur, err := currentRunID(ctx, wcc, key.NamespaceID, key.WorkflowID)
-		if err != nil {
-			return respond(enumsspb.ENSURE_REPLICATED_RESULT_ERROR, run, err.Error()), nil
-		}
-		if passiveCur != "" && passiveCur != key.RunID {
-			if r, msg := pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, passiveCur)); r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED && !pullSkippable(msg) {
-				return respond(r, run, "pulling this cluster's current run "+passiveCur+": "+msg), nil
+	// doPulls brings this cluster up to the requester's state for the run (UNSPECIFIED = done).
+	doPulls := func(ctx context.Context, pc pullCtx) pullOutcome {
+		if planted(currentCluster, PlantedNarrowPull, key.NamespaceID) {
+			// PLANTED BUG (old G15): the requester's current run, then the requested run.
+			if cur := req.GetRequesterCurrentRunId(); cur != "" && cur != key.RunID {
+				_, _ = pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, cur))
+			}
+		} else {
+			// G15 (pullPassiveCurFirst): first bring this cluster's own current run of the workflow id up
+			// to the requester's state, so applying the requested run cannot overtake (and zombify or
+			// terminate) a previous run whose completion is still in flight. A run the requester doesn't
+			// have is skipped; any other failure of this pre-step stops here (never continue silently).
+			passiveCur, err := currentRunID(ctx, wcc, key.NamespaceID, key.WorkflowID)
+			if err != nil {
+				return pullOutcome{enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err.Error()}
+			}
+			if passiveCur != "" && passiveCur != key.RunID {
+				if r, msg := pc.pull(ctx, definition.NewWorkflowKey(key.NamespaceID, key.WorkflowID, passiveCur)); r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED && !pullSkippable(msg) {
+					return pullOutcome{r, "pulling this cluster's current run " + passiveCur + ": " + msg}
+				}
 			}
 		}
+		r, msg := pc.pull(ctx, key)
+		return pullOutcome{r, msg}
 	}
-	if r, msg := pc.pull(ctx, key); r != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
-		return respond(r, run, msg), nil
+	// PERF-4: concurrent barriers for the same run from the same requester share ONE pull (the pull
+	// brings the whole run up to the source's current state). Each caller then re-evaluates its OWN
+	// transition on local state (evaluate below): an OK is never derived from another caller's request.
+	// The shared pull runs detached from the first caller's cancellation, bounded by its deadline.
+	flightKey := source + "|" + key.NamespaceID + "|" + key.WorkflowID + "|" + key.RunID
+	ch := pullFlight.DoChan(flightKey, func() (any, error) {
+		budget := maxPullBudget
+		if d, ok := ctx.Deadline(); ok {
+			budget = min(max(time.Until(d), minPullBudget), maxPullBudget)
+		}
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
+		return doPulls(fctx, pc), nil
+	})
+	var po pullOutcome
+	select {
+	case res := <-ch:
+		po, _ = res.Val.(pullOutcome)
+		if res.Shared {
+			pulled = append(pulled, "shared-pull")
+		}
+	case <-ctx.Done():
+		return respond(enumsspb.ENSURE_REPLICATED_RESULT_ERROR, run, ctx.Err().Error()), nil
+	}
+	if po.result != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
+		return respond(po.result, run, po.msg), nil
 	}
 
 	result, run, err = evaluate()
@@ -239,6 +269,19 @@ func HandleEnsureReplicated(
 	}
 	return respond(result, run, ""), nil
 }
+
+type pullOutcome struct {
+	result enumsspb.EnsureReplicatedResult
+	msg    string
+}
+
+const (
+	minPullBudget = 500 * time.Millisecond
+	maxPullBudget = 10 * time.Second
+)
+
+// pullFlight coalesces passive pulls per (requester, run) (PERF-4).
+var pullFlight singleflight.Group
 
 type pullCtx struct {
 	wcc             api.WorkflowConsistencyChecker

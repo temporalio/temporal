@@ -717,6 +717,10 @@ var (
 		"sync_replication_remark_hints",
 		WithDescription("Re-mark hints a non-active member sent to the active for local readers blocked on the durable mark."),
 	)
+	SyncReplicationOverload = NewCounterDef(
+		"sync_replication_overload",
+		WithDescription("Sync replication overload protection decisions (reason: waiter-budget, member-unreachable)."),
+	)
 	SyncReplicationUpdateReapplyDropped = NewCounterDef(
 		"sync_replication_update_reapply_dropped",
 		WithDescription("Unconfirmed replicated updates from a losing branch not reapplied because the winning run is closed (decision UPD-6 C)."),
