@@ -29,6 +29,7 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	if enabled := shard.GetConfig().EnableSyncReplication; err != nil || enabled == nil || !enabled(nsEntry.Name().String()) {
 		return nil
 	}
+	key := definition.NewWorkflowKey(task.GetNamespaceID(), task.GetWorkflowID(), task.GetRunID())
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, shard, cache, task)
 	if err != nil {
 		return closeGateLoadError(err)
@@ -36,6 +37,9 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	ms, err := weContext.LoadMutableState(ctx, shard)
 	if err != nil || ms == nil {
 		release(err)
+		if _, notFound := errors.AsType[*serviceerror.NotFound](err); notFound {
+			syncreplication.UntrackHeld(shard, key, syncreplication.AnyKey) // RT-2: the run is gone
+		}
 		return closeGateLoadError(err)
 	}
 	// A close barrier exists only on a closed run (it is added by the closing transaction).
@@ -43,9 +47,11 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	pending := syncreplication.CloseBarriers(info)
 	if len(pending) == 0 || ms.IsWorkflowExecutionRunning() {
 		release(nil)
+		if len(pending) == 0 {
+			syncreplication.UntrackHeld(shard, key, syncreplication.IsKey(syncreplication.KeyClose)) // RT-2
+		}
 		return nil
 	}
-	key := definition.NewWorkflowKey(task.GetNamespaceID(), task.GetWorkflowID(), task.GetRunID())
 	nsEntry = ms.GetNamespaceEntry()
 	held := syncreplication.Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now())
 	needsMark := syncreplication.NeedsDurableMark(syncreplication.CurrentView(shard, nsEntry), key.WorkflowID, pending[0].Barrier)

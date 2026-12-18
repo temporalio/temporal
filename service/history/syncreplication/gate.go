@@ -442,13 +442,13 @@ func GuardConfirmation(status enumsspb.SyncReplicationStatus, err error, active 
 // heldConsumers tracks distinct (cluster, run, barrier) consumers currently held, for the
 // sync_replication_held_tasks gauge (bounded; a lost entry only skews the gauge).
 //
-// RT-2: an entry is removed when the gate releases the consumer, but a held task can also leave the
-// queue WITHOUT passing the gate again: its run closed (timeout, terminate, cancel) and the executor
-// drops the task before the gate runs, a stale reference, a failover (task becomes standby), or a shard
-// moving to another host. Such entries used to stay forever: the gauge reported thousands of "held"
-// consumers indefinitely (observed: 7190 after a partition + heal, with nothing held) and the map grew
-// toward its 1M cap. A held consumer re-enters the gate at least every taskRescheduleMaxInterval (3m),
-// so an entry not refreshed for heldEntryTTL is swept.
+// RT-2: an entry is added when the gate holds a consumer and removed when the gate releases it. A held
+// task can also leave the queue WITHOUT passing the gate again: its run closed (timeout, terminate,
+// cancel) and the executor drops it before the gate runs, a stale reference, a failover (the task is
+// processed by the standby executor), a deleted run. Those exits untrack explicitly (UntrackHeld, called
+// from the executors' common exit). As a safety net, an entry not refreshed for heldEntryTTL is swept
+// (a held consumer re-enters the gate at least every taskRescheduleMaxInterval = 3m) and counted in
+// sync_replication_held_swept, which should stay 0.
 const (
 	heldEntryTTL      = 10 * time.Minute
 	heldSweepInterval = 30 * time.Second
@@ -457,39 +457,120 @@ const (
 
 var heldConsumers = struct {
 	sync.Mutex
-	m         map[string]time.Time
+	runs      map[string]map[string]time.Time // cluster|ns|run -> barrier key -> last seen held
+	n         int
 	lastSweep time.Time
 	now       func() time.Time
-}{m: make(map[string]time.Time), now: time.Now}
+}{runs: make(map[string]map[string]time.Time), now: time.Now}
+
+func heldRunKey(cluster string, key definition.WorkflowKey) string {
+	return cluster + "|" + key.NamespaceID + "|" + key.RunID
+}
 
 func trackHeld(shard historyi.ShardContext, key definition.WorkflowKey, purpose string, held bool) {
-	k := shard.GetClusterMetadata().GetCurrentClusterName() + "|" + key.NamespaceID + "|" + key.RunID + "|" + purpose
-	n := trackHeldKey(k, held)
+	n, swept := trackHeldKey(heldRunKey(shard.GetClusterMetadata().GetCurrentClusterName(), key), purpose, held)
+	recordHeld(shard, n, swept)
+}
+
+func recordHeld(shard historyi.ShardContext, n, swept int) {
+	if swept > 0 {
+		metrics.SyncReplicationHeldSwept.With(shard.GetMetricsHandler()).Record(int64(swept))
+	}
 	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
 	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
 }
 
-func trackHeldKey(k string, held bool) int {
+// sweepLocked removes entries not refreshed for heldEntryTTL; it returns how many it removed.
+func sweepLocked(now time.Time) int {
+	if now.Sub(heldConsumers.lastSweep) < heldSweepInterval {
+		return 0
+	}
+	heldConsumers.lastSweep = now
+	swept := 0
+	for rk, purposes := range heldConsumers.runs {
+		for p, seen := range purposes {
+			if now.Sub(seen) > heldEntryTTL {
+				delete(purposes, p)
+				swept++
+			}
+		}
+		if len(purposes) == 0 {
+			delete(heldConsumers.runs, rk)
+		}
+	}
+	heldConsumers.n -= swept
+	return swept
+}
+
+func trackHeldKey(runKey, purpose string, held bool) (n int, swept int) {
 	heldConsumers.Lock()
 	defer heldConsumers.Unlock()
 	now := heldConsumers.now()
-	if now.Sub(heldConsumers.lastSweep) >= heldSweepInterval {
-		heldConsumers.lastSweep = now
-		for e, seen := range heldConsumers.m {
-			if now.Sub(seen) > heldEntryTTL {
-				delete(heldConsumers.m, e)
-			}
-		}
-	}
+	swept = sweepLocked(now)
+	purposes := heldConsumers.runs[runKey]
 	if held {
-		if _, ok := heldConsumers.m[k]; ok || len(heldConsumers.m) < maxHeldEntries {
-			heldConsumers.m[k] = now
+		if _, ok := purposes[purpose]; ok {
+			purposes[purpose] = now
+		} else if heldConsumers.n < maxHeldEntries {
+			if purposes == nil {
+				purposes = make(map[string]time.Time)
+				heldConsumers.runs[runKey] = purposes
+			}
+			purposes[purpose] = now
+			heldConsumers.n++
 		}
-	} else {
-		delete(heldConsumers.m, k)
+	} else if _, ok := purposes[purpose]; ok {
+		delete(purposes, purpose)
+		heldConsumers.n--
+		if len(purposes) == 0 {
+			delete(heldConsumers.runs, runKey)
+		}
 	}
-	return len(heldConsumers.m)
+	return heldConsumers.n, swept
 }
+
+func untrackHeldKeys(runKey string, match func(purpose string) bool) (n int, removed int) {
+	heldConsumers.Lock()
+	defer heldConsumers.Unlock()
+	purposes := heldConsumers.runs[runKey]
+	for p := range purposes {
+		if match(p) {
+			delete(purposes, p)
+			removed++
+		}
+	}
+	if purposes != nil && len(purposes) == 0 {
+		delete(heldConsumers.runs, runKey)
+	}
+	heldConsumers.n -= removed
+	return heldConsumers.n, removed
+}
+
+// UntrackHeld removes the held entries of a run whose barrier key matches: called when a task that
+// consumes those barriers leaves the queue on any path other than "still held" (RT-2).
+func UntrackHeld(shard historyi.ShardContext, key definition.WorkflowKey, match func(purpose string) bool) {
+	n, removed := untrackHeldKeys(heldRunKey(shard.GetClusterMetadata().GetCurrentClusterName(), key), match)
+	if removed > 0 {
+		recordHeld(shard, n, 0)
+	}
+}
+
+// Consumers of barrier keys, by task kind (for UntrackHeld).
+
+// IsWorkflowTaskConsumerKey: barriers whose held consumer is the run's next workflow task.
+func IsWorkflowTaskConsumerKey(k string) bool {
+	switch commonsr.KeyKind(k) {
+	case "start", "act-complete", "child-complete", "signal", "signal-complete", "cancel-complete", "update":
+		return true
+	}
+	return false
+}
+
+// IsKey matches exactly one barrier key.
+func IsKey(want string) func(string) bool { return func(k string) bool { return k == want } }
+
+// AnyKey matches every barrier key of the run.
+func AnyKey(string) bool { return true }
 
 // StaleView reports whether this cluster's namespace view is older than the run's last write: the
 // namespace failover version is below the failover version of the run's last versioned transition.

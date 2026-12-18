@@ -205,6 +205,7 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	default:
 		err = errUnknownTransferTask
 	}
+	syncReplicationUntrackOnExit(t.shardContext, task, err, false)
 
 	return queues.ExecuteResponse{
 		ExecutionMetricTags: metricsTags,
