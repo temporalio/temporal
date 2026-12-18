@@ -20,8 +20,8 @@ import (
 var (
 	errorRuleKey   = failpoint.NewFaultKey("errrule.a", "A fault key for rule tests.")
 	exactOnlyFault = failpoint.NewFaultKey("errrule.exactonly", "An ExactOnly fault key for rule tests.", failpoint.ExactOnly)
-	errBoom        = failpoint.DeclareError("errrule.Boom", errors.New("boom"))
-	errBang        = failpoint.DeclareError("errrule.Bang", errors.New("bang"))
+	errBoom        = failpoint.DeclareError("errrule.boom", errors.New("boom"))
+	errBang        = failpoint.DeclareError("errrule.bang", errors.New("bang"))
 )
 
 type errorWithPayload struct{ payload any }
@@ -178,6 +178,21 @@ func (s *rulesSuite) TestRuleValidation() {
 		{
 			name: "declared fault key",
 			set:  set(exactFault),
+		},
+		{
+			name:    "wrong-case exact key",
+			set:     set(scoped("test.Switch", failpoint.AnyScope)),
+			wantErr: "must be lowercase and dot-separated (^[a-z0-9_]+(\\.[a-z0-9_]+)*$); did you mean `test.switch`?",
+		},
+		{
+			name:    "uppercase pattern",
+			set:     set(scoped("Test.*", failpoint.AnyScope)),
+			wantErr: "key patterns must use only lowercase letters, digits, underscores, dots, and '*'",
+		},
+		{
+			name:    "pattern with an invalid character",
+			set:     set(scoped("test.bad-*", failpoint.AnyScope)),
+			wantErr: "key patterns must use only lowercase letters, digits, underscores, dots, and '*'",
 		},
 		{
 			name: "ExactOnly fault key",

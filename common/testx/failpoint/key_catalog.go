@@ -3,14 +3,18 @@ package failpoint
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 )
 
+const declaredNamePattern = `^[a-z0-9_]+(\.[a-z0-9_]+)*$`
+
 var (
-	keysMu       sync.Mutex
-	declaredKeys = map[string]keyInfo{}
+	validDeclaredName = regexp.MustCompile(declaredNamePattern)
+	keysMu            sync.Mutex
+	declaredKeys      = map[string]keyInfo{}
 )
 
 type keyKind uint8
@@ -139,6 +143,10 @@ func validateKeyLocked(name, description string, kind keyKind, pending map[strin
 		//nolint:forbidigo // a name with a wildcard cannot be named exactly by a rule
 		panic(fmt.Sprintf("failpoint: key %q contains \"*\", which a rule reads as a pattern", name))
 	}
+	if !validDeclaredName.MatchString(name) {
+		//nolint:forbidigo // an invalid key name is a programming error
+		panic(fmt.Sprintf("failpoint: key %q must be lowercase and dot-separated (%s)", name, declaredNamePattern))
+	}
 	if description == "" {
 		//nolint:forbidigo // an undocumented key is a programming error
 		panic(fmt.Sprintf("failpoint: key %q has no description", name))
@@ -174,20 +182,24 @@ func newKeyInfo(description string, kind keyKind, opts []KeyOption) keyInfo {
 }
 
 // lookupKey returns the declaration that name names, which is a wrapper's if name is a wrapper's name,
-// or, if there is none, the sorted names of the declared keys.
-func lookupKey(name string) (keyInfo, bool, []string) {
+// or, if there is none, the sorted names of the declared keys and any case-insensitive match.
+func lookupKey(name string) (keyInfo, bool, []string, string) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	// A value key exists in the process only, so to a rule it does not exist.
 	if info, ok := declaredKeys[name]; ok && info.kind != kindValue {
-		return info, true, nil
+		return info, true, nil, ""
 	}
 	var names []string
-	for name, info := range declaredKeys {
+	var caseMatch string
+	for candidate, info := range declaredKeys {
+		if info.kind != kindValue && strings.EqualFold(name, candidate) {
+			caseMatch = candidate
+		}
 		if info.kind != kindWrapper && info.kind != kindValue {
-			names = append(names, name)
+			names = append(names, candidate)
 		}
 	}
 	slices.Sort(names)
-	return keyInfo{}, false, names
+	return keyInfo{}, false, names, caseMatch
 }

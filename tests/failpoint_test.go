@@ -73,7 +73,7 @@ func (s *failpointSuite) TestFailpointRulesLoadAndReloadFromDynamicConfig() {
 				Scope:                 ruleScope,
 				ActivationProbability: new(1.0),
 				FireProbability:       new(1.0),
-				Errors:                map[string]*float64{"persistence.ResourceExhausted": new(1.0)},
+				Errors:                map[string]*float64{"persistence.resource_exhausted": new(1.0)},
 			}},
 		})
 

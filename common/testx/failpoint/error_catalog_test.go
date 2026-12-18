@@ -52,6 +52,12 @@ func (s *catalogSuite) TestDeclareError() {
 			want:  `failpoint: duplicate error "errcatalog.declared"`,
 		},
 		{
+			name:  "uppercase in the name",
+			given: "errcatalog.Upper",
+			err:   errors.New("e"),
+			want:  `failpoint: error name "errcatalog.Upper" must be lowercase and dot-separated (^[a-z0-9_]+(\.[a-z0-9_]+)*$)`,
+		},
+		{
 			name:  "nil error",
 			given: "errcatalog.nil",
 			want:  `failpoint: error "errcatalog.nil" is a nil error`,

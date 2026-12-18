@@ -5,6 +5,9 @@
 // overhead). Tests create a registry, pass it to the code under test, and configure which failpoints
 // should fire.
 //
+// Declare key, wrapper, and error names in lowercase, using dot-separated segments of letters,
+// digits, and underscores. Follow the area.component.snake_case convention.
+//
 // # Registry selection
 //
 // Pass a registry directly to execute against it. Pass nil to disable failpoints.
@@ -22,7 +25,7 @@
 // behind a nil guard:
 //
 //	var BeforeLoad = failpoint.NewFaultKey(
-//		"billing.beforeLoad",
+//		"billing.before_load",
 //		"Fires before Load reads from storage.",
 //	)
 //
@@ -122,7 +125,7 @@
 // of a fault key:
 //
 //	var SkipCache = failpoint.NewSwitch(
-//		"billing.skipCache",
+//		"billing.skip_cache",
 //		"Fires before Load checks the cache, forcing an uncached read.",
 //	)
 //
@@ -145,7 +148,7 @@
 // To inject faults either before a call (skipping it) or after it (replacing its result), declare a
 // [Wrapper] instead of two separate fault keys:
 //
-//	var StoreGet = failpoint.NewWrapper("billing.storeGet", "store.Get")
+//	var StoreGet = failpoint.NewWrapper("billing.store_get", "store.Get")
 //
 //	func (s *Service) Load(ctx context.Context, id string) (*Account, error) {
 //		return StoreGet.Wrap(ctx, s.failpoints, id, func() (*Account, error) {
@@ -217,12 +220,12 @@
 //
 //	seed: 42
 //	rules:
-//	  - key: billing.beforeLoad
+//	  - key: billing.before_load
 //	    activationProbability: 1
 //	    fireProbability: 0.2
 //	    scope: {tenant: acme}
 //	    errors: {billing.busy: 3, billing.timeout: 1}
-//	  - key: billing.storeGet.after
+//	  - key: billing.store_get.after
 //	    activationProbability: 0.5
 //	    fireProbability: 0.1
 //	    delay: {min: 50ms, max: 2s}
