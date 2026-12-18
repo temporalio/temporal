@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
@@ -34,6 +35,7 @@ type (
 		NamespaceRegistry         namespace.Registry
 		HistoryClient             resource.HistoryClient
 		FrontendClient            workflowservice.WorkflowServiceClient
+		VisibilityManager         manager.VisibilityManager
 		ClientFactory             serverClient.Factory
 		ClientBean                serverClient.Bean
 		ClusterMetadata           cluster.Metadata
@@ -191,6 +193,7 @@ func (wc *replicationWorkerComponent) activities() *activities {
 		NamespaceRegistry:                wc.NamespaceRegistry,
 		HistoryClient:                    wc.HistoryClient,
 		frontendClient:                   wc.FrontendClient,
+		visibilityManager:                wc.VisibilityManager,
 		clientFactory:                    wc.ClientFactory,
 		clientBean:                       wc.ClientBean,
 		namespaceReplicationQueue:        wc.NamespaceReplicationQueue,
@@ -223,6 +226,7 @@ func newShardedActivities(params initParams) (*shardedActivities, error) {
 		NamespaceRegistry:                params.NamespaceRegistry,
 		HistoryClient:                    params.HistoryClient,
 		frontendClient:                   params.FrontendClient,
+		visibilityManager:                params.VisibilityManager,
 		adminClient:                      localAdmin,
 		clientFactory:                    params.ClientFactory,
 		clientBean:                       params.ClientBean,

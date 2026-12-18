@@ -11,6 +11,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
 	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/testsuite"
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/testing/mockapi/workflowservicemock/v1"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protomock"
@@ -48,6 +50,7 @@ type activitiesSuite struct {
 	mockNamespaceRegistry         *namespace.MockRegistry
 	mockClientFactory             *client.MockFactory
 	mockClientBean                *client.MockBean
+	mockVisibilityManager         *manager.MockVisibilityManager
 
 	mockFrontendClient    *workflowservicemock.MockWorkflowServiceClient
 	mockAdminClient       *adminservicemock.MockAdminServiceClient
@@ -110,6 +113,7 @@ func (s *activitiesSuite) SetupTest() {
 	s.mockNamespaceReplicationQueue = persistence.NewMockNamespaceReplicationQueue(s.controller)
 	s.mockNamespaceRegistry = namespace.NewMockRegistry(s.controller)
 	s.mockClientBean = client.NewMockBean(s.controller)
+	s.mockVisibilityManager = manager.NewMockVisibilityManager(s.controller)
 
 	s.mockFrontendClient = workflowservicemock.NewMockWorkflowServiceClient(s.controller)
 	s.mockAdminClient = adminservicemock.NewMockAdminServiceClient(s.controller)
@@ -135,6 +139,7 @@ func (s *activitiesSuite) SetupTest() {
 		clientBean:                       s.mockClientBean,
 		taskManager:                      s.mockTaskManager,
 		frontendClient:                   s.mockFrontendClient,
+		visibilityManager:                s.mockVisibilityManager,
 		adminClient:                      s.mockAdminClient,
 		HistoryClient:                    s.mockHistoryClient,
 		Logger:                           s.logger,
@@ -826,23 +831,67 @@ func (s *activitiesSuite) TestGenerateReplicationTasks_Success_ViaFrontend() {
 	s.Equal(2, lastHeartBeat)
 }
 
+func (s *activitiesSuite) TestListWorkflows() {
+	env, _ := s.initEnv()
+
+	startTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	closeTime := startTime.Add(time.Hour)
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceID(namespace.Name(mockedNamespace)).Return(namespace.ID(mockedNamespaceID), nil)
+	s.mockVisibilityManager.EXPECT().ListWorkflowExecutions(gomock.Any(), &manager.ListWorkflowExecutionsRequestV2{
+		NamespaceID:   mockedNamespaceID,
+		Namespace:     mockedNamespace,
+		PageSize:      2,
+		NextPageToken: []byte("token"),
+		Query:         "abc",
+	}).Return(&manager.ListWorkflowExecutionsResponse{
+		Executions: []*workflowpb.WorkflowExecutionInfo{
+			{
+				Execution: &commonpb.WorkflowExecution{WorkflowId: execution1.BusinessID, RunId: execution1.RunID},
+				StartTime: timestamppb.New(startTime),
+				CloseTime: timestamppb.New(closeTime),
+			},
+		},
+		NextPageToken: []byte("next"),
+	}, nil)
+
+	f, err := env.ExecuteActivity(s.a.ListWorkflows, &workflowservice.ListWorkflowExecutionsRequest{
+		Namespace:     mockedNamespace,
+		PageSize:      2,
+		NextPageToken: []byte("token"),
+		Query:         "abc",
+	})
+	s.NoError(err)
+	var output *listWorkflowsResponse
+	s.NoError(f.Get(&output))
+	s.Equal(&listWorkflowsResponse{
+		Executions: []*ExecutionInfo{{
+			BusinessID:  execution1.BusinessID,
+			RunID:       execution1.RunID,
+			ArchetypeID: chasm.UnspecifiedArchetypeID,
+		}},
+		NextPageToken: []byte("next"),
+		LastCloseTime: closeTime,
+		LastStartTime: startTime,
+	}, output)
+}
+
 func (s *activitiesSuite) TestCountWorkflows() {
 	env, _ := s.initEnv()
 
-	request := &workflowservice.CountWorkflowExecutionsRequest{
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceID(namespace.Name(mockedNamespace)).Return(namespace.ID(mockedNamespaceID), nil)
+	s.mockVisibilityManager.EXPECT().CountWorkflowExecutions(gomock.Any(), &manager.CountWorkflowExecutionsRequest{
+		NamespaceID: mockedNamespaceID,
+		Namespace:   mockedNamespace,
+		Query:       "abc",
+	}).Return(&manager.CountWorkflowExecutionsResponse{Count: 100}, nil)
+
+	f, err := env.ExecuteActivity(s.a.CountWorkflow, &workflowservice.CountWorkflowExecutionsRequest{
 		Namespace: mockedNamespace,
 		Query:     "abc",
-	}
-
-	s.mockFrontendClient.EXPECT().CountWorkflowExecutions(gomock.Any(), protomock.Eq(request)).Return(&workflowservice.CountWorkflowExecutionsResponse{
-		Count: 100,
-	}, nil).Times(1)
-
-	f, err := env.ExecuteActivity(s.a.CountWorkflow, request)
+	})
 	s.NoError(err)
 	var output *countWorkflowResponse
-	err = f.Get(&output)
-	s.NoError(err)
+	s.NoError(f.Get(&output))
 	s.Equal(int64(100), output.WorkflowCount)
 }
 
