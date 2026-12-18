@@ -439,7 +439,9 @@ func (d *matcherData) MatchPollerImmediately(poller *waitingPoller) *matchResult
 	return nil
 }
 
-// RefreshLimiters applies a whole-queue rate change to tasks already in the matcher.
+// RefreshLimiters applies rate limit changes to tasks already in the matcher. Both the whole-queue
+// and per-key limits can change without a user data change (e.g. when the partition count changes),
+// so both are refreshed.
 func (d *matcherData) RefreshLimiters() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
@@ -452,6 +454,7 @@ func (d *matcherData) RefreshLimiters() {
 	d.tasks.tree.Scan(func(task *internalTask) bool {
 		if !task.isPollForwarder() {
 			task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
+			task.limiters = d.fcManager.updateFairnessRateLimiter(task.limiters, task.getPriority())
 		}
 		return true
 	})

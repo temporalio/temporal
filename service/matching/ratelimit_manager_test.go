@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -303,6 +304,58 @@ func (s *RateLimitManagerSuite) TestFractionScaling_FairnessKeyRateLimitDefault(
 	s.InEpsilon(want, got, 1e-9)
 }
 
+// TestScaledNumReadPartitions_TakesPrecedenceOverConfig verifies that both the whole-queue and
+// per-key limits are split across the read partition count from dynamic partition scaling when it
+// is set, instead of the count from dynamic config.
+func (s *RateLimitManagerSuite) TestScaledNumReadPartitions_TakesPrecedenceOverConfig() {
+	const rps = 100
+	dcClient := dynamicconfig.NewMemoryClient()
+	dcClient.OverrideSetting(dynamicconfig.MatchingNumTaskqueueReadPartitions, 4)
+	dc := dynamicconfig.NewCollection(dcClient, log.NewNoopLogger())
+	dc.Start()
+	defer dc.Stop()
+	config := newTaskQueueConfig(
+		tqid.UnsafeTaskQueueFamily("test-ns", "test-tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		NewConfig(dc),
+		"test-ns",
+	)
+	udm := &mockUserDataManager{
+		data: &persistencespb.VersionedTaskQueueUserData{
+			Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+						Config: &taskqueuepb.TaskQueueConfig{
+							QueueRateLimit: &taskqueuepb.RateLimitConfig{
+								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
+							},
+							FairnessKeysRateLimitDefault: &taskqueuepb.RateLimitConfig{
+								RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	rlm := newRateLimitManager(udm, config, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	rlm.Start()
+	defer rlm.Stop()
+	rlm.UserDataChanged()
+
+	requireSplitAcross := func(partitions float64) {
+		want := simplelimiter.MakeParams(rps/partitions, defaultBurstDuration)
+		s.Equal(want, *rlm.GetWholeQueueLimit())
+		s.Equal(want, rlm.GetPerKeyLimit(nil))
+	}
+	requireSplitAcross(4)
+
+	// While scaling down, partitions beyond the write count still dispatch their backlog, so the
+	// limits are split across the read count.
+	udm.setPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 8, Write: 6})
+	rlm.PartitionScaleChanged()
+	requireSplitAcross(8)
+}
+
 // TestFractionScaling_ZeroFraction verifies that a zero fraction (fully drained) reduces
 // the effective RPS to zero even when an API rate limit is set.
 func (s *RateLimitManagerSuite) TestFractionScaling_ZeroFraction() {
@@ -362,10 +415,12 @@ func TestUserDataRateLimitChangeDoesNotNotify(t *testing.T) {
 
 func TestRateLimitChangeNotifications(t *testing.T) {
 	t.Parallel()
+	udm := &mockUserDataManager{}
 	r := &rateLimitManager{
-		timeSource:  clock.NewEventTimeSource().Update(time.Now()),
-		config:      &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }, FairnessKeyRateLimitCacheSize: func() int { return 100 }},
-		adminNsRate: 100, adminTqRate: 100, numReadPartitions: 1,
+		userDataManager: udm,
+		timeSource:      clock.NewEventTimeSource().Update(time.Now()),
+		config:          &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }, FairnessKeyRateLimitCacheSize: func() int { return 100 }},
+		adminNsRate:     100, adminTqRate: 100, configNumReadPartitions: 1, numReadPartitions: 1,
 		effectiveRPS: 100, wholeQueueLimit: simplelimiter.MakeParams(100, defaultBurstDuration),
 	}
 	notifications := 0
@@ -376,6 +431,14 @@ func TestRateLimitChangeNotifications(t *testing.T) {
 	}
 	workerRate := func(rate float64) *pollMetadata {
 		return &pollMetadata{taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rate)}}
+	}
+	scaledReadPartitions := func(read int32) {
+		var scale *taskqueuespb.PartitionScaleInfo
+		if read > 0 {
+			scale = &taskqueuespb.PartitionScaleInfo{Read: read, Write: read}
+		}
+		udm.setPartitionScale(scale)
+		r.PartitionScaleChanged()
 	}
 	for _, tc := range []struct {
 		name   string
@@ -389,7 +452,11 @@ func TestRateLimitChangeNotifications(t *testing.T) {
 		{"task queue cap", func() { r.setAdminTqRate(4) }, 4},
 		{"partition count unchanged effective rate", func() { r.setNumReadPartitions(2) }, 4},
 		{"partition count reduces rate", func() { r.setNumReadPartitions(4) }, 5},
-		{"worker removes rate", func() { r.InjectWorkerRPS(nil) }, 6},
+		{"scaled partition count reduces rate", func() { scaledReadPartitions(5) }, 6},
+		{"same scaled partition count", func() { scaledReadPartitions(5) }, 6},
+		{"config partition count hidden by scaled count", func() { r.setNumReadPartitions(8) }, 6},
+		{"scaled partition count cleared", func() { scaledReadPartitions(0) }, 7},
+		{"worker removes rate", func() { r.InjectWorkerRPS(nil) }, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.update()
