@@ -305,6 +305,238 @@ func (s *defaultClaimMapperSuite) TestIgnoreAudience() {
 	s.NoError(err)
 }
 
+func (s *defaultClaimMapperSuite) TestRoleRulesGoogleIDToken() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":            "google-user-id",
+		"email":          "alice@example.com",
+		"email_verified": true,
+		"hd":             "example.com",
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "hd", Equals: "example.com", Grant: []string{primitives.SystemLocalNamespace + ":read"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal("google-user-id", claims.Subject)
+	s.Equal(RoleReader, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesEmailInList() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":            "google-user-id",
+		"email":          "alice@example.com",
+		"email_verified": true,
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "email", In: []string{"alice@example.com", "bob@example.com"}, Grant: []string{"payments:write"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Len(claims.Namespaces, 1)
+	s.Equal(RoleWriter, claims.Namespaces["payments"])
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesEmailNotInList() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":            "google-user-id",
+		"email":          "mallory@other.com",
+		"email_verified": true,
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "email", In: []string{"alice@example.com", "bob@example.com"}, Grant: []string{"payments:write"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesEmailRequiresVerified() {
+	for name, extraClaims := range map[string]jwt.MapClaims{
+		"unverified":       {"email_verified": false},
+		"missing":          {},
+		"nonBooleanString": {"email_verified": "true"},
+	} {
+		s.Run(name, func() {
+			tokenClaims := jwt.MapClaims{
+				"sub":   "google-user-id",
+				"email": "alice@example.com",
+			}
+			for k, v := range extraClaims {
+				tokenClaims[k] = v
+			}
+			tokenString, err := s.tokenGenerator.generateMapClaimsToken(tokenClaims)
+			s.NoError(err)
+			authConfig := &config.Authorization{
+				RoleRules: []config.RoleRule{
+					{Claim: "email", Equals: "alice@example.com", Grant: []string{"payments:write"}},
+				},
+			}
+			claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+			claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+			s.NoError(err)
+			s.Equal(RoleUndefined, claims.System)
+			s.Empty(claims.Namespaces)
+		})
+	}
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesGroupsContains() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":    "okta-user-id",
+		"groups": []any{"temporal-admins", 42, "everyone"},
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "groups", Contains: "temporal-admins", Grant: []string{primitives.SystemLocalNamespace + ":admin"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleAdmin, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesGroupsNotMember() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":    "okta-user-id",
+		"groups": []any{"everyone"},
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "groups", Contains: "temporal-admins", Grant: []string{primitives.SystemLocalNamespace + ":admin"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesMissingClaim() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub": "google-user-id",
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "hd", Equals: "example.com", Grant: []string{primitives.SystemLocalNamespace + ":read"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesWrongClaimType() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":    "user-id",
+		"hd":     12345,
+		"groups": "temporal-admins",
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "hd", Equals: "example.com", Grant: []string{primitives.SystemLocalNamespace + ":read"}},
+			{Claim: "groups", Contains: "temporal-admins", Grant: []string{primitives.SystemLocalNamespace + ":admin"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Empty(claims.Namespaces)
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesUnionWithPermissionsClaim() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":         testSubject,
+		"permissions": []any{"default:read"},
+		"hd":          "example.com",
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "hd", Equals: "example.com", Grant: []string{"payments:write", "default:write"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	claims, err := claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"})
+	s.NoError(err)
+	s.Equal(RoleUndefined, claims.System)
+	s.Len(claims.Namespaces, 2)
+	s.Equal(RoleReader|RoleWriter, claims.Namespaces[defaultNamespace])
+	s.Equal(RoleWriter, claims.Namespaces["payments"])
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesEmptyBackwardCompatible() {
+	tokenString, err := s.tokenGenerator.generateToken(RSA, testSubject, permissionsAdmin, errorTestOptionNoError)
+	s.NoError(err)
+	authConfig := &config.Authorization{RoleRules: []config.RoleRule{}}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	authInfo := &AuthInfo{AuthToken: AddBearer(tokenString), Audience: "test-audience"}
+	claims, err := claimMapper.GetClaims(authInfo)
+	s.NoError(err)
+	s.Equal(testSubject, claims.Subject)
+	s.Equal(RoleAdmin, claims.System)
+	s.Len(claims.Namespaces, 1)
+	s.Equal(RoleReader, claims.Namespaces[defaultNamespace])
+}
+
+func (s *defaultClaimMapperSuite) TestRoleRulesWrongAudience() {
+	tokenString, err := s.tokenGenerator.generateMapClaimsToken(jwt.MapClaims{
+		"sub":            "google-user-id",
+		"email":          "alice@example.com",
+		"email_verified": true,
+		"hd":             "example.com",
+	})
+	s.NoError(err)
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "hd", Equals: "example.com", Grant: []string{primitives.SystemLocalNamespace + ":read"}},
+		},
+	}
+	claimMapper := NewDefaultJWTClaimMapper(s.tokenGenerator, authConfig, s.logger)
+	_, err = claimMapper.GetClaims(&AuthInfo{AuthToken: AddBearer(tokenString), Audience: "wrong-audience"})
+	s.Error(err)
+}
+
+func (s *defaultClaimMapperSuite) TestGetClaimMapperWithInvalidRoleRules() {
+	authConfig := &config.Authorization{
+		RoleRules: []config.RoleRule{
+			{Claim: "", Equals: "example.com", Grant: []string{"default:read"}},
+			{Claim: "hd", Grant: []string{"default:read"}},
+			{Claim: "hd", Equals: "example.com", In: []string{"other.com"}, Grant: []string{"default:read"}},
+			{Claim: "hd", Equals: "example.com", Contains: "x", Grant: []string{"default:read"}},
+			{Claim: "hd", Equals: "example.com"},
+			{Claim: "hd", Equals: "example.com", Grant: []string{"default:read"}},
+		},
+	}
+	mapper := NewDefaultJWTClaimMapper(nil, authConfig, log.NewNoopLogger()).(*defaultJWTClaimMapper)
+	s.Len(mapper.roleRules, 1)
+	s.Equal("hd", mapper.roleRules[0].Claim)
+}
+
 func (s *defaultClaimMapperSuite) testGetClaimMapperFromConfig(name string, valid bool, cmType reflect.Type) {
 
 	cfg := config.Authorization{}
@@ -407,6 +639,18 @@ func (tg *tokenGenerator) generateToken(alg keyAlgorithm, subject string, permis
 		return token.SignedString(tg.ecdsaPrivateKey)
 	}
 	return "", fmt.Errorf("unexpected condition")
+}
+
+func (tg *tokenGenerator) generateMapClaimsToken(claims jwt.MapClaims) (string, error) {
+	if _, ok := claims["exp"]; !ok {
+		claims["exp"] = jwt.NewNumericDate(time.Now().Add(time.Hour))
+	}
+	if _, ok := claims["aud"]; !ok {
+		claims["aud"] = []string{"test-audience"}
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = "test-key"
+	return token.SignedString(tg.rsaPrivateKey)
 }
 
 func (tg *tokenGenerator) EcdsaKey(alg string, kid string) (*ecdsa.PublicKey, error) {
