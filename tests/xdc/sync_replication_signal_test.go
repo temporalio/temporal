@@ -620,3 +620,44 @@ func (s *SyncReplicationTestSuite) TestSignal_TagReapply() {
 	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
 	s.True(taskHasSignal(task, "reapplied"))
 }
+
+// SIG-4 on the CLOSED-winner (reset) path: unconfirmed signal s1 (and another unconfirmed signal) on A;
+// forced failover; the client's same-request-id retry of s1 is confirmed on B; B's run closes; A's losing
+// branch is then reapplied through the reset path (the closed winner is reset to accept "other"). s1 must be
+// delivered exactly once in the reset run.
+func (s *SyncReplicationTestSuite) TestSignal_ClosedWinnerResetReapplyDedupesByRequestID() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.idleSyncWorkflow(ctx, ns.Name, tq, "sync-sig-closedreset-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+
+	up := s.passiveDown(1, ns.ID, false)
+	reqID, otherID := uuid.NewString(), uuid.NewString()
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "s1-signal", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	r = s.syncSignal(ctx, 0, ns.Name, wfID, otherID, "other", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	retry := s.syncSignal(ctx, 1, ns.Name, wfID, reqID, "s1-signal", "fail", 5000)
+	s.Require().NoError(retry.err)
+	_, err := s.clusters[1].FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}, Reason: "winner closes",
+	})
+	s.Require().NoError(err)
+
+	drainBlocked(blocked)
+	var resetRun string
+	await.Require(ctx, s.T(), func(t *await.T) {
+		resetRun = s.currentRun(ctx, 1, ns.Name, wfID)
+		require.NotEqual(t, runID, resetRun, "the closed winner is reset to accept the losing branch's other signal")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	time.Sleep(5 * time.Second) //nolint:forbidigo // a duplicate would appear in this window
+	h := s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: resetRun})
+	s.Equal(1, countSignalsWithRequestID(h, reqID), "s1 delivered exactly once in the reset run")
+	s.Equal(1, countSignalsWithRequestID(h, otherID), "the other losing-branch signal is reapplied once")
+}
