@@ -3,6 +3,8 @@ syntax = "proto3";
 package temporal.server.chasm.lib.tests.proto.v1;
 
 import "google/protobuf/timestamp.proto";
+import "temporal/api/common/v1/message.proto";
+import "temporal/api/failure/v1/message.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/tests/gen/testspb;testspb";
 
@@ -21,4 +23,45 @@ message TestPayloadTTLPureTask {
 
 message TestPayloadTTLSideEffectTask {
   string payload_key = 1;
+}
+
+// TestNexusCaller is the state of NexusCaller, a test component that owns Nexus Operations on the
+// __temporal_system endpoint and records what it observes about each, keyed by a caller-chosen key.
+message TestNexusCaller {
+  map<string, TestNexusCallerOperation> operations = 1;
+  bool closed = 2;
+}
+
+enum TestNexusCallerOperationStatus {
+  TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED = 0;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED = 1;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED = 2;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED = 3;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED = 4;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED = 5;
+  TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT = 6;
+}
+
+enum TestNexusCallerCancellationStatus {
+  TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED = 0;
+  TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED = 1;
+  TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED = 2;
+  TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED = 3;
+}
+
+message TestNexusCallerOperation {
+  // The input sent to the operation handler.
+  temporal.api.common.v1.Payload input = 1;
+  TestNexusCallerOperationStatus status = 2;
+  // Set when the operation started asynchronously.
+  string operation_token = 3;
+  // Links reported by the handler when the operation started or completed.
+  repeated temporal.api.common.v1.Link links = 4;
+  // Set when the operation succeeded.
+  temporal.api.common.v1.Payload result = 5;
+  // Set when the operation failed, was canceled, or timed out.
+  temporal.api.failure.v1.Failure failure = 6;
+  TestNexusCallerCancellationStatus cancellation_status = 7;
+  // Set when the cancellation request failed.
+  temporal.api.failure.v1.Failure cancellation_failure = 8;
 }

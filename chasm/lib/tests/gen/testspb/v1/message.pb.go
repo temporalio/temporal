@@ -8,9 +8,12 @@ package testspb
 
 import (
 	reflect "reflect"
+	"strconv"
 	sync "sync"
 	unsafe "unsafe"
 
+	v1 "go.temporal.io/api/common/v1"
+	v11 "go.temporal.io/api/failure/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -22,6 +25,149 @@ const (
 	// Verify that runtime/protoimpl is sufficiently up-to-date.
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
+
+type TestNexusCallerOperationStatus int32
+
+const (
+	TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED TestNexusCallerOperationStatus = 0
+	TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED   TestNexusCallerOperationStatus = 1
+	TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED     TestNexusCallerOperationStatus = 2
+	TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED   TestNexusCallerOperationStatus = 3
+	TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED      TestNexusCallerOperationStatus = 4
+	TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED    TestNexusCallerOperationStatus = 5
+	TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT   TestNexusCallerOperationStatus = 6
+)
+
+// Enum value maps for TestNexusCallerOperationStatus.
+var (
+	TestNexusCallerOperationStatus_name = map[int32]string{
+		0: "TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED",
+		1: "TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED",
+		2: "TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED",
+		3: "TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED",
+		4: "TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED",
+		5: "TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED",
+		6: "TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT",
+	}
+	TestNexusCallerOperationStatus_value = map[string]int32{
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED": 0,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED":   1,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED":     2,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED":   3,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED":      4,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED":    5,
+		"TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT":   6,
+	}
+)
+
+func (x TestNexusCallerOperationStatus) Enum() *TestNexusCallerOperationStatus {
+	p := new(TestNexusCallerOperationStatus)
+	*p = x
+	return p
+}
+
+func (x TestNexusCallerOperationStatus) String() string {
+	switch x {
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED:
+		return "Unspecified"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED:
+		return "Scheduled"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED:
+		return "Started"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED:
+		return "Succeeded"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED:
+		return "Failed"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED:
+		return "Canceled"
+	case TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT:
+		return "TimedOut"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (TestNexusCallerOperationStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes[0].Descriptor()
+}
+
+func (TestNexusCallerOperationStatus) Type() protoreflect.EnumType {
+	return &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes[0]
+}
+
+func (x TestNexusCallerOperationStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TestNexusCallerOperationStatus.Descriptor instead.
+func (TestNexusCallerOperationStatus) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescGZIP(), []int{0}
+}
+
+type TestNexusCallerCancellationStatus int32
+
+const (
+	TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED TestNexusCallerCancellationStatus = 0
+	TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED   TestNexusCallerCancellationStatus = 1
+	TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED   TestNexusCallerCancellationStatus = 2
+	TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED      TestNexusCallerCancellationStatus = 3
+)
+
+// Enum value maps for TestNexusCallerCancellationStatus.
+var (
+	TestNexusCallerCancellationStatus_name = map[int32]string{
+		0: "TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED",
+		1: "TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED",
+		2: "TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED",
+		3: "TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED",
+	}
+	TestNexusCallerCancellationStatus_value = map[string]int32{
+		"TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED": 0,
+		"TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED":   1,
+		"TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED":   2,
+		"TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED":      3,
+	}
+)
+
+func (x TestNexusCallerCancellationStatus) Enum() *TestNexusCallerCancellationStatus {
+	p := new(TestNexusCallerCancellationStatus)
+	*p = x
+	return p
+}
+
+func (x TestNexusCallerCancellationStatus) String() string {
+	switch x {
+	case TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED:
+		return "Unspecified"
+	case TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED:
+		return "Requested"
+	case TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED:
+		return "Succeeded"
+	case TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED:
+		return "Failed"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (TestNexusCallerCancellationStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes[1].Descriptor()
+}
+
+func (TestNexusCallerCancellationStatus) Type() protoreflect.EnumType {
+	return &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes[1]
+}
+
+func (x TestNexusCallerCancellationStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TestNexusCallerCancellationStatus.Descriptor instead.
+func (TestNexusCallerCancellationStatus) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescGZIP(), []int{1}
+}
 
 type TestPayloadStore struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
@@ -188,11 +334,171 @@ func (x *TestPayloadTTLSideEffectTask) GetPayloadKey() string {
 	return ""
 }
 
+// TestNexusCaller is the state of NexusCaller, a test component that owns Nexus Operations on the
+// __temporal_system endpoint and records what it observes about each, keyed by a caller-chosen key.
+type TestNexusCaller struct {
+	state         protoimpl.MessageState               `protogen:"open.v1"`
+	Operations    map[string]*TestNexusCallerOperation `protobuf:"bytes,1,rep,name=operations,proto3" json:"operations,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Closed        bool                                 `protobuf:"varint,2,opt,name=closed,proto3" json:"closed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TestNexusCaller) Reset() {
+	*x = TestNexusCaller{}
+	mi := &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TestNexusCaller) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TestNexusCaller) ProtoMessage() {}
+
+func (x *TestNexusCaller) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TestNexusCaller.ProtoReflect.Descriptor instead.
+func (*TestNexusCaller) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *TestNexusCaller) GetOperations() map[string]*TestNexusCallerOperation {
+	if x != nil {
+		return x.Operations
+	}
+	return nil
+}
+
+func (x *TestNexusCaller) GetClosed() bool {
+	if x != nil {
+		return x.Closed
+	}
+	return false
+}
+
+type TestNexusCallerOperation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The input sent to the operation handler.
+	Input  *v1.Payload                    `protobuf:"bytes,1,opt,name=input,proto3" json:"input,omitempty"`
+	Status TestNexusCallerOperationStatus `protobuf:"varint,2,opt,name=status,proto3,enum=temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperationStatus" json:"status,omitempty"`
+	// Set when the operation started asynchronously.
+	OperationToken string `protobuf:"bytes,3,opt,name=operation_token,json=operationToken,proto3" json:"operation_token,omitempty"`
+	// Links reported by the handler when the operation started or completed.
+	Links []*v1.Link `protobuf:"bytes,4,rep,name=links,proto3" json:"links,omitempty"`
+	// Set when the operation succeeded.
+	Result *v1.Payload `protobuf:"bytes,5,opt,name=result,proto3" json:"result,omitempty"`
+	// Set when the operation failed, was canceled, or timed out.
+	Failure            *v11.Failure                      `protobuf:"bytes,6,opt,name=failure,proto3" json:"failure,omitempty"`
+	CancellationStatus TestNexusCallerCancellationStatus `protobuf:"varint,7,opt,name=cancellation_status,json=cancellationStatus,proto3,enum=temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerCancellationStatus" json:"cancellation_status,omitempty"`
+	// Set when the cancellation request failed.
+	CancellationFailure *v11.Failure `protobuf:"bytes,8,opt,name=cancellation_failure,json=cancellationFailure,proto3" json:"cancellation_failure,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *TestNexusCallerOperation) Reset() {
+	*x = TestNexusCallerOperation{}
+	mi := &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TestNexusCallerOperation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TestNexusCallerOperation) ProtoMessage() {}
+
+func (x *TestNexusCallerOperation) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TestNexusCallerOperation.ProtoReflect.Descriptor instead.
+func (*TestNexusCallerOperation) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *TestNexusCallerOperation) GetInput() *v1.Payload {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+func (x *TestNexusCallerOperation) GetStatus() TestNexusCallerOperationStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED
+}
+
+func (x *TestNexusCallerOperation) GetOperationToken() string {
+	if x != nil {
+		return x.OperationToken
+	}
+	return ""
+}
+
+func (x *TestNexusCallerOperation) GetLinks() []*v1.Link {
+	if x != nil {
+		return x.Links
+	}
+	return nil
+}
+
+func (x *TestNexusCallerOperation) GetResult() *v1.Payload {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *TestNexusCallerOperation) GetFailure() *v11.Failure {
+	if x != nil {
+		return x.Failure
+	}
+	return nil
+}
+
+func (x *TestNexusCallerOperation) GetCancellationStatus() TestNexusCallerCancellationStatus {
+	if x != nil {
+		return x.CancellationStatus
+	}
+	return TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED
+}
+
+func (x *TestNexusCallerOperation) GetCancellationFailure() *v11.Failure {
+	if x != nil {
+		return x.CancellationFailure
+	}
+	return nil
+}
+
 var File_temporal_server_chasm_lib_tests_proto_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"6temporal/server/chasm/lib/tests/proto/v1/message.proto\x12(temporal.server.chasm.lib.tests.proto.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xe2\x02\n" +
+	"6temporal/server/chasm/lib/tests/proto/v1/message.proto\x12(temporal.server.chasm.lib.tests.proto.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a$temporal/api/common/v1/message.proto\x1a%temporal/api/failure/v1/message.proto\"\xe2\x02\n" +
 	"\x10TestPayloadStore\x12\x1f\n" +
 	"\vtotal_count\x18\x01 \x01(\x03R\n" +
 	"totalCount\x12\x1d\n" +
@@ -209,7 +515,37 @@ const file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDesc = "" +
 	"payloadKey\"?\n" +
 	"\x1cTestPayloadTTLSideEffectTask\x12\x1f\n" +
 	"\vpayload_key\x18\x01 \x01(\tR\n" +
-	"payloadKeyB;Z9go.temporal.io/server/chasm/lib/tests/gen/testspb;testspbb\x06proto3"
+	"payloadKey\"\x98\x02\n" +
+	"\x0fTestNexusCaller\x12i\n" +
+	"\n" +
+	"operations\x18\x01 \x03(\v2I.temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller.OperationsEntryR\n" +
+	"operations\x12\x16\n" +
+	"\x06closed\x18\x02 \x01(\bR\x06closed\x1a\x81\x01\n" +
+	"\x0fOperationsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12X\n" +
+	"\x05value\x18\x02 \x01(\v2B.temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperationR\x05value:\x028\x01\"\xd8\x04\n" +
+	"\x18TestNexusCallerOperation\x125\n" +
+	"\x05input\x18\x01 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\x05input\x12`\n" +
+	"\x06status\x18\x02 \x01(\x0e2H.temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperationStatusR\x06status\x12'\n" +
+	"\x0foperation_token\x18\x03 \x01(\tR\x0eoperationToken\x122\n" +
+	"\x05links\x18\x04 \x03(\v2\x1c.temporal.api.common.v1.LinkR\x05links\x127\n" +
+	"\x06result\x18\x05 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\x06result\x12:\n" +
+	"\afailure\x18\x06 \x01(\v2 .temporal.api.failure.v1.FailureR\afailure\x12|\n" +
+	"\x13cancellation_status\x18\a \x01(\x0e2K.temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerCancellationStatusR\x12cancellationStatus\x12S\n" +
+	"\x14cancellation_failure\x18\b \x01(\v2 .temporal.api.failure.v1.FailureR\x13cancellationFailure*\xfa\x02\n" +
+	"\x1eTestNexusCallerOperationStatus\x122\n" +
+	".TEST_NEXUS_CALLER_OPERATION_STATUS_UNSPECIFIED\x10\x00\x120\n" +
+	",TEST_NEXUS_CALLER_OPERATION_STATUS_SCHEDULED\x10\x01\x12.\n" +
+	"*TEST_NEXUS_CALLER_OPERATION_STATUS_STARTED\x10\x02\x120\n" +
+	",TEST_NEXUS_CALLER_OPERATION_STATUS_SUCCEEDED\x10\x03\x12-\n" +
+	")TEST_NEXUS_CALLER_OPERATION_STATUS_FAILED\x10\x04\x12/\n" +
+	"+TEST_NEXUS_CALLER_OPERATION_STATUS_CANCELED\x10\x05\x120\n" +
+	",TEST_NEXUS_CALLER_OPERATION_STATUS_TIMED_OUT\x10\x06*\xf6\x01\n" +
+	"!TestNexusCallerCancellationStatus\x125\n" +
+	"1TEST_NEXUS_CALLER_CANCELLATION_STATUS_UNSPECIFIED\x10\x00\x123\n" +
+	"/TEST_NEXUS_CALLER_CANCELLATION_STATUS_REQUESTED\x10\x01\x123\n" +
+	"/TEST_NEXUS_CALLER_CANCELLATION_STATUS_SUCCEEDED\x10\x02\x120\n" +
+	",TEST_NEXUS_CALLER_CANCELLATION_STATUS_FAILED\x10\x03B;Z9go.temporal.io/server/chasm/lib/tests/gen/testspb;testspbb\x06proto3"
 
 var (
 	file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescOnce sync.Once
@@ -223,22 +559,40 @@ func file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescGZIP() [
 	return file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_temporal_server_chasm_lib_tests_proto_v1_message_proto_goTypes = []any{
-	(*TestPayloadStore)(nil),             // 0: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore
-	(*TestPayloadTTLPureTask)(nil),       // 1: temporal.server.chasm.lib.tests.proto.v1.TestPayloadTTLPureTask
-	(*TestPayloadTTLSideEffectTask)(nil), // 2: temporal.server.chasm.lib.tests.proto.v1.TestPayloadTTLSideEffectTask
-	nil,                                  // 3: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry
-	(*timestamppb.Timestamp)(nil),        // 4: google.protobuf.Timestamp
+	(TestNexusCallerOperationStatus)(0),    // 0: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperationStatus
+	(TestNexusCallerCancellationStatus)(0), // 1: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerCancellationStatus
+	(*TestPayloadStore)(nil),               // 2: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore
+	(*TestPayloadTTLPureTask)(nil),         // 3: temporal.server.chasm.lib.tests.proto.v1.TestPayloadTTLPureTask
+	(*TestPayloadTTLSideEffectTask)(nil),   // 4: temporal.server.chasm.lib.tests.proto.v1.TestPayloadTTLSideEffectTask
+	(*TestNexusCaller)(nil),                // 5: temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller
+	(*TestNexusCallerOperation)(nil),       // 6: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation
+	nil,                                    // 7: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry
+	nil,                                    // 8: temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller.OperationsEntry
+	(*v1.Payload)(nil),                     // 9: temporal.api.common.v1.Payload
+	(*v1.Link)(nil),                        // 10: temporal.api.common.v1.Link
+	(*v11.Failure)(nil),                    // 11: temporal.api.failure.v1.Failure
+	(*timestamppb.Timestamp)(nil),          // 12: google.protobuf.Timestamp
 }
 var file_temporal_server_chasm_lib_tests_proto_v1_message_proto_depIdxs = []int32{
-	3, // 0: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.expiration_times:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry
-	4, // 1: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry.value:type_name -> google.protobuf.Timestamp
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	7,  // 0: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.expiration_times:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry
+	8,  // 1: temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller.operations:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller.OperationsEntry
+	9,  // 2: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.input:type_name -> temporal.api.common.v1.Payload
+	0,  // 3: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.status:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperationStatus
+	10, // 4: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.links:type_name -> temporal.api.common.v1.Link
+	9,  // 5: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.result:type_name -> temporal.api.common.v1.Payload
+	11, // 6: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.failure:type_name -> temporal.api.failure.v1.Failure
+	1,  // 7: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.cancellation_status:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerCancellationStatus
+	11, // 8: temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation.cancellation_failure:type_name -> temporal.api.failure.v1.Failure
+	12, // 9: temporal.server.chasm.lib.tests.proto.v1.TestPayloadStore.ExpirationTimesEntry.value:type_name -> google.protobuf.Timestamp
+	6,  // 10: temporal.server.chasm.lib.tests.proto.v1.TestNexusCaller.OperationsEntry.value:type_name -> temporal.server.chasm.lib.tests.proto.v1.TestNexusCallerOperation
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_tests_proto_v1_message_proto_init() }
@@ -251,13 +605,14 @@ func file_temporal_server_chasm_lib_tests_proto_v1_message_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDesc), len(file_temporal_server_chasm_lib_tests_proto_v1_message_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   4,
+			NumEnums:      2,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_temporal_server_chasm_lib_tests_proto_v1_message_proto_goTypes,
 		DependencyIndexes: file_temporal_server_chasm_lib_tests_proto_v1_message_proto_depIdxs,
+		EnumInfos:         file_temporal_server_chasm_lib_tests_proto_v1_message_proto_enumTypes,
 		MessageInfos:      file_temporal_server_chasm_lib_tests_proto_v1_message_proto_msgTypes,
 	}.Build()
 	File_temporal_server_chasm_lib_tests_proto_v1_message_proto = out.File

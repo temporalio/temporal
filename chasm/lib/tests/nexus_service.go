@@ -32,11 +32,20 @@ var TestOperationStringOutput = nexus.NewSyncOperation("TestOperationStringOutpu
 	return "Hello, " + input, nil
 })
 
+// TestInternalOperation behaves like TestOperation, but its processor is registered with
+// chasm.WithInternalCallersOnly, so workflows can't schedule it. It exists to exercise that gate.
+var TestInternalOperation = nexus.NewSyncOperation(
+	"TestInternalOperation",
+	func(ctx context.Context, input string, options nexus.StartOperationOptions) (*commonpb.DataBlob, error) {
+		return &commonpb.DataBlob{Data: []byte("Hello, " + input)}, nil
+	})
+
 func NewTestServiceNexusService() *nexus.Service {
 	service := nexus.NewService("TestService")
 	service.MustRegister(TestOperation)
 	service.MustRegister(TestOperationWithPayload)
 	service.MustRegister(TestOperationStringOutput)
+	service.MustRegister(TestInternalOperation)
 	return service
 }
 
@@ -57,5 +66,9 @@ func NewTestServiceNexusServiceProcessor() *chasm.NexusServiceProcessor {
 	sp.MustRegisterOperation("TestOperation", chasm.NewRegisterableNexusOperationProcessor(testOperationProcessor{}))
 	sp.MustRegisterOperation("TestOperationWithPayload", chasm.NewRegisterableNexusOperationProcessor(testOperationProcessor{}))
 	sp.MustRegisterOperation("TestOperationStringOutput", chasm.NewRegisterableNexusOperationProcessor(testOperationProcessor{}))
+	sp.MustRegisterOperation(
+		"TestInternalOperation",
+		chasm.NewRegisterableNexusOperationProcessor(testOperationProcessor{}, chasm.WithInternalCallersOnly()),
+	)
 	return sp
 }
