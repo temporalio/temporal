@@ -17,6 +17,7 @@ import (
 var (
 	faultKey    = testonlyfailpoint.NewFaultKey("testonly.fault", "Inject a test error.", testonlyfailpoint.ExactOnly)
 	valueKey    = testonlyfailpoint.NewValueKey[int]("testonly.value", "Inject a test value.")
+	callKey     = testonlyfailpoint.NewValueKey[func()]("testonly.call", "Inject a test callback.")
 	switchKey   = testonlyfailpoint.NewSwitch("testonly.switch", "Enable a test branch.")
 	tenant      = testonlyfailpoint.NewDimension("tenant")
 	originalErr = errors.New("declared test error")
@@ -29,6 +30,24 @@ type failpointSuite struct {
 
 func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
+}
+
+func (s *failpointSuite) TestCall() {
+	registry := failpointtest.NewRegistry(s.T())
+	fp := failpoint.New(callKey)
+	registry.Set(fp, tenant.Matches("selected"))
+	ctx := s.Context()
+	calls := 0
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	s.Zero(calls)
+
+	fp.Return(func() { calls++ }, testonlyfailpoint.Once)
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("other"))
+	s.Zero(calls)
+
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	s.Equal(1, calls)
 }
 
 func (s *failpointSuite) TestDeclarationsEnabled() {

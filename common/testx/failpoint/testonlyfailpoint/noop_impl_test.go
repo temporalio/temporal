@@ -23,7 +23,7 @@ func (s *hooksSuite) TestLegacyFailpointsDisabled() {
 	value, ok := Get(registry, key, "scope")
 	s.Zero(value)
 	s.False(ok)
-	Call(registry, NewKey[func(), string](), "scope")
+	CallLegacy(registry, NewKey[func(), string](), "scope")
 	s.Panics(func() { Set(registry, key, 42, "scope") })
 }
 

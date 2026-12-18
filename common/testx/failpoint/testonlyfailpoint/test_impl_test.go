@@ -62,11 +62,11 @@ func (s *hooksSuite) TestGet() {
 	})
 }
 
-func (s *hooksSuite) TestCall() {
+func (s *hooksSuite) TestCallLegacy() {
 	registry := failpoint.NewRegistry()
 
 	s.RunSequential("does nothing for unset key", func(s *hooksSuite) {
-		Call(registry, funcKey, scopeID("scope1")) // should not panic
+		CallLegacy(registry, funcKey, scopeID("scope1")) // should not panic
 	})
 
 	s.RunSequential("calls set function", func(s *hooksSuite) {
@@ -74,7 +74,7 @@ func (s *hooksSuite) TestCall() {
 		cleanup := Set(registry, funcKey, func() { called = true }, scopeID("scope1"))
 		defer cleanup()
 
-		Call(registry, funcKey, scopeID("scope1"))
+		CallLegacy(registry, funcKey, scopeID("scope1"))
 		s.True(called)
 	})
 }
@@ -205,7 +205,7 @@ func (s *hooksSuite) TestLegacyFailpointsOnRegistry() {
 		value, ok := Get(nil, intKey, scope)
 		s.Zero(value)
 		s.False(ok)
-		Call(nil, funcKey, scope)
+		CallLegacy(nil, funcKey, scope)
 		s.Panics(func() { Set(nil, intKey, 7, scope) })
 	})
 }
