@@ -452,3 +452,38 @@ func (s *SyncReplicationTestSuite) TestIntegration_UpdateConfirmsUnderSignalStre
 	}
 	s.T().Logf("update reply %.2fs after send, %.2fs after completion", repliedAt.Sub(sentAt).Seconds(), repliedAt.Sub(completedAt).Seconds())
 }
+
+// ParentChild model (async-released child start): the passive is lost while a replicated child start is
+// held. The operator flips history.syncReplicationReleaseHeldAsAsync: the parent's start-child task is
+// unblocked with the async outcome, ChildWorkflowExecutionStarted is recorded on the parent, and the
+// parent's TERMINATE close policy covers that child (no orphan).
+func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleasedChildStartIsCoveredByClosePolicy() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parentTQ, childTQ := s.newTQ(), s.newTQ()
+	parentID, childID := "int-oprel-pc-parent-"+uuid.NewString(), "int-oprel-pc-child-"+uuid.NewString()
+	parentRun, first := s.pcStartParent(ctx, ns, parentID, parentTQ)
+
+	s.blockReplicationForWorkflow(1, parentID) // never drained: the passive is lost
+	s.blockReplicationForWorkflow(1, childID)
+	up := s.passiveDown(1, ns.ID, false)
+	defer up()
+	s.pcRespond(ctx, 0, first, pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_TERMINATE, syncHeader("fail", 60_000)))
+	time.Sleep(8 * time.Second) //nolint:forbidigo // the replicated child start is held
+	s.Equal("", s.currentRun(ctx, 0, ns.Name, childID), "child start held while the passive is lost")
+
+	s.T().Cleanup(s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true))
+	childRun := s.pcAwaitChild(ctx, 0, ns.Name, childID, 2*time.Minute)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, 1, pcCount(s.pcHistory(ctx, 0, ns.Name, parentID, parentRun), enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED),
+			"ChildWorkflowExecutionStarted recorded on the parent (async outcome)")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+
+	// The parent closes; its TERMINATE policy must reach the released child.
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, 2*time.Minute), pcComplete("parent-done"))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		_, _, st := s.runOnCluster(ctx, 0, ns.ID, childID, childRun)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "the parent's close policy covers the released child")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+}
