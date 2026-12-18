@@ -441,25 +441,54 @@ func GuardConfirmation(status enumsspb.SyncReplicationStatus, err error, active 
 
 // heldConsumers tracks distinct (cluster, run, barrier) consumers currently held, for the
 // sync_replication_held_tasks gauge (bounded; a lost entry only skews the gauge).
+//
+// RT-2: an entry is removed when the gate releases the consumer, but a held task can also leave the
+// queue WITHOUT passing the gate again: its run closed (timeout, terminate, cancel) and the executor
+// drops the task before the gate runs, a stale reference, a failover (task becomes standby), or a shard
+// moving to another host. Such entries used to stay forever: the gauge reported thousands of "held"
+// consumers indefinitely (observed: 7190 after a partition + heal, with nothing held) and the map grew
+// toward its 1M cap. A held consumer re-enters the gate at least every taskRescheduleMaxInterval (3m),
+// so an entry not refreshed for heldEntryTTL is swept.
+const (
+	heldEntryTTL      = 10 * time.Minute
+	heldSweepInterval = 30 * time.Second
+	maxHeldEntries    = 1_000_000
+)
+
 var heldConsumers = struct {
 	sync.Mutex
-	m map[string]struct{}
-}{m: make(map[string]struct{})}
+	m         map[string]time.Time
+	lastSweep time.Time
+	now       func() time.Time
+}{m: make(map[string]time.Time), now: time.Now}
 
 func trackHeld(shard historyi.ShardContext, key definition.WorkflowKey, purpose string, held bool) {
 	k := shard.GetClusterMetadata().GetCurrentClusterName() + "|" + key.NamespaceID + "|" + key.RunID + "|" + purpose
+	n := trackHeldKey(k, held)
+	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
+	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
+}
+
+func trackHeldKey(k string, held bool) int {
 	heldConsumers.Lock()
+	defer heldConsumers.Unlock()
+	now := heldConsumers.now()
+	if now.Sub(heldConsumers.lastSweep) >= heldSweepInterval {
+		heldConsumers.lastSweep = now
+		for e, seen := range heldConsumers.m {
+			if now.Sub(seen) > heldEntryTTL {
+				delete(heldConsumers.m, e)
+			}
+		}
+	}
 	if held {
-		if len(heldConsumers.m) < 1_000_000 {
-			heldConsumers.m[k] = struct{}{}
+		if _, ok := heldConsumers.m[k]; ok || len(heldConsumers.m) < maxHeldEntries {
+			heldConsumers.m[k] = now
 		}
 	} else {
 		delete(heldConsumers.m, k)
 	}
-	n := len(heldConsumers.m)
-	heldConsumers.Unlock()
-	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
-	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
+	return len(heldConsumers.m)
 }
 
 // StaleView reports whether this cluster's namespace view is older than the run's last write: the
