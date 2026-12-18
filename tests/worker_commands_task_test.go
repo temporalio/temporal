@@ -370,10 +370,10 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
 			})
-			s.Require().NoError(err)
-			s.Require().NotEmpty(history.GetHistory().GetEvents())
+			s.NoError(err)
+			s.NotEmpty(history.GetHistory().GetEvents())
 			for _, event := range history.GetHistory().GetEvents() {
-				s.Require().NotContains([]enumspb.EventType{
+				s.NotContains([]enumspb.EventType{
 					enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
 					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
 				}, event.GetEventType(), "workflow closure must not synthesize an activity terminal event")
@@ -596,13 +596,13 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 					Namespace: env.Namespace().String(),
 					Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: startResp.GetRunId()},
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				expiration := description.GetDatabaseMutableState().GetExecutionInfo().GetWorkflowRunExpirationTime()
-				s.Require().NotNil(expiration)
+				s.NotNil(expiration)
 				workflowDeadline = expiration.AsTime()
 				// The capped Activity timeouts must expire after the Workflow.
 				setupTime := workflowDeadline.Add(-time.Second)
-				s.Require().True(controlledClock.advanceTo(setupTime), "setup clock must advance forward to %v", setupTime)
+				s.True(controlledClock.advanceTo(setupTime), "setup clock must advance forward to %v", setupTime)
 			}
 			// Schedule the activity
 			_, err = poller.PollAndHandleWorkflowTask(tv,
@@ -642,41 +642,41 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), tc.handoff)
 			if controlledClock != nil {
 				started := activityPollResp.GetStartedTime()
-				s.Require().NotNil(started)
-				s.Require().True(started.AsTime().Before(workflowDeadline), "Activity start %v must precede Workflow expiration %v", started.AsTime(), workflowDeadline)
+				s.NotNil(started)
+				s.True(started.AsTime().Before(workflowDeadline), "Activity start %v must precede Workflow expiration %v", started.AsTime(), workflowDeadline)
 				controlledClock.resume()
 			}
 			if tc.complete {
 				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), SignalName: "complete",
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
 						CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 						Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
 					}}}, nil
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 			}
 			if tc.cancel {
 				_, err = env.FrontendClient().RequestCancelWorkflowExecution(s.Context(), &workflowservice.RequestCancelWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), RequestId: tv.RequestID(),
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
 						CommandType: enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION,
 						Attributes:  &commandpb.Command_CancelWorkflowExecutionCommandAttributes{CancelWorkflowExecutionCommandAttributes: &commandpb.CancelWorkflowExecutionCommandAttributes{}},
 					}}}, nil
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 			}
 			if tc.retry {
 				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), SignalName: "retry",
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
 						CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
@@ -685,18 +685,18 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 						}},
 					}}}, nil
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 					Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 				var nextRunID string
 				for _, event := range history.GetHistory().GetEvents() {
 					if event.GetWorkflowExecutionFailedEventAttributes() != nil {
 						nextRunID = event.GetWorkflowExecutionFailedEventAttributes().GetNewExecutionRunId()
 					}
 				}
-				s.Require().NotEmpty(nextRunID, "workflow failure must produce a retry run")
+				s.NotEmpty(nextRunID, "workflow failure must produce a retry run")
 				retryRunID = nextRunID
 				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
@@ -707,7 +707,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 						}},
 					}}}, nil
 				})
-				s.Require().NoError(err)
+				s.NoError(err)
 			}
 
 			// Both closure paths must dispatch a cancel command to the active worker.
@@ -747,12 +747,12 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
 			})
-			s.Require().NoError(err)
+			s.NoError(err)
 			events := history.GetHistory().GetEvents()
-			s.Require().NotEmpty(events)
+			s.NotEmpty(events)
 			if controlledClock != nil {
 				timeoutEvent := events[len(events)-1]
-				s.Require().Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, timeoutEvent.GetEventType())
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT, timeoutEvent.GetEventType())
 			}
 			for _, event := range events {
 				s.NotContains([]enumspb.EventType{
@@ -764,8 +764,8 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 				description, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 					Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: retryRunID},
 				})
-				s.Require().NoError(err)
-				s.Require().Len(description.GetPendingActivities(), 1, "the old token must not complete the new run's activity")
+				s.NoError(err)
+				s.Len(description.GetPendingActivities(), 1, "the old token must not complete the new run's activity")
 				s.Equal(tv.ActivityID(), description.GetPendingActivities()[0].GetActivityId())
 			}
 		})
@@ -957,8 +957,8 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
 			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
 			})
-			s.Require().NoError(err)
-			s.Require().NotEmpty(history.GetHistory().GetEvents())
+			s.NoError(err)
+			s.NotEmpty(history.GetHistory().GetEvents())
 			continuedAsNew := false
 			for _, event := range history.GetHistory().GetEvents() {
 				continuedAsNew = continuedAsNew || event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW
