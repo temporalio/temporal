@@ -39,6 +39,9 @@ import (
 // in-process clusters: cluster 0 starts active, cluster 1 is the passive.
 type SyncReplicationTestSuite struct {
 	xdcBaseSuite
+	// childrenSuite: this instance runs only the TestPC_* (phase 2 parent/child) tests, on several
+	// history shards; the default instance skips them (see sync_replication_children_test.go).
+	childrenSuite bool
 }
 
 func TestSyncReplicationTestSuite(t *testing.T) {
@@ -52,8 +55,14 @@ func TestSyncReplicationTestSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
-func (s *SyncReplicationTestSuite) SetupSuite()    { s.setupSuite() }
-func (s *SyncReplicationTestSuite) SetupTest()     { s.setupTest() }
+func (s *SyncReplicationTestSuite) SetupSuite() {
+	if s.childrenSuite {
+		s.setupSuite(testcore.WithNumHistoryShards(childrenSuiteShards))
+		return
+	}
+	s.setupSuite()
+}
+func (s *SyncReplicationTestSuite) SetupTest()     { s.setupTest(); s.skipOtherSuiteTests() }
 func (s *SyncReplicationTestSuite) TearDownSuite() { s.tearDownSuite() }
 
 // ---------------------------------------------------------------- helpers

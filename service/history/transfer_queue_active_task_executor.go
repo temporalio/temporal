@@ -972,6 +972,12 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 			return t.processStartChildExecution(ctx, task)
 		}
 	}
+	// dispatchVersionCheck (TLA): a released replicated child start (or its first-WFT scheduling /
+	// completion recovery below) fires only where this cluster is active at the parent's last write
+	// version; a stale ex-active never acts on the new active's transitions.
+	if err := t.syncReplicationChildVersionCheck(mutableState, task); err != nil {
+		return err
+	}
 
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
