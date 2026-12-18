@@ -2,6 +2,7 @@ package backoff
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -296,4 +297,19 @@ func TestExponentialBackoffOverflow(t *testing.T) {
 		}, 100)
 		require.Equal(t, 100*time.Second, interval)
 	})
+}
+
+type nonComparableRetryError []string
+
+func (nonComparableRetryError) Error() string { return "non-comparable retry error" }
+
+func (s *RetrySuite) TestIgnoreErrorsComparableAndNonComparable() {
+	sentinel := errors.New("sentinel")
+	var nonComparable error = nonComparableRetryError{"value"}
+	predicate := IgnoreErrors([]error{nonComparable, sentinel, nil})
+
+	s.True(predicate(nonComparable))
+	s.False(predicate(sentinel))
+	s.True(predicate(errors.New("sentinel")))
+	s.False(predicate(nil))
 }
