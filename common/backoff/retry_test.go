@@ -297,3 +297,42 @@ func TestExponentialBackoffOverflow(t *testing.T) {
 		require.Equal(t, 100*time.Second, interval)
 	})
 }
+
+func (s *RetrySuite) TestThrottleRetryHonorsPolicyExpiration() {
+	resourceErr := &serviceerror.ResourceExhausted{}
+	for _, conditional := range []bool{false, true} {
+		var selected int
+		exponential := NewExponentialRetryPolicy(time.Millisecond).
+			WithExpirationInterval(50 * time.Millisecond)
+		var policy RetryPolicy = exponential
+		if conditional {
+			policy = NewConditionalRetryPolicy(func(error) bool {
+				selected++
+				return true
+			}, exponential, DisabledRetryPolicy)
+		}
+		attempts := 0
+		err := ThrottleRetryContext(context.Background(), func(context.Context) error {
+			attempts++
+			return resourceErr
+		}, policy, nil)
+		s.Equal(resourceErr, err)
+		s.Equal(1, attempts)
+		if conditional {
+			s.Equal(1, selected)
+		}
+
+		selected = 0
+		attempts = 0
+		result, err := ThrottleRetryContextWithReturn(context.Background(), func(context.Context) (string, error) {
+			attempts++
+			return "ignored", resourceErr
+		}, policy, nil)
+		s.Equal(resourceErr, err)
+		s.Empty(result)
+		s.Equal(1, attempts)
+		if conditional {
+			s.Equal(1, selected)
+		}
+	}
+}
