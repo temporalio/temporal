@@ -9,6 +9,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
@@ -96,14 +97,37 @@ func updateRequestMsg(task *workflowservice.PollWorkflowTaskQueueResponse, updat
 	return nil, nil
 }
 
+// updateAdmittedEvent returns the UpdateAdmitted event for updateID in the task's history (how a
+// reapplied update reaches the worker), or nil.
+func updateAdmittedEvent(task *workflowservice.PollWorkflowTaskQueueResponse, updateID string) *historypb.HistoryEvent {
+	for _, e := range task.GetHistory().GetEvents() {
+		if e.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetMeta().GetUpdateId() == updateID {
+			return e
+		}
+	}
+	return nil
+}
+
+// taskCarriesUpdate reports whether the task delivers updateID: as a protocol message or as an
+// UpdateAdmitted event.
+func taskCarriesUpdate(task *workflowservice.PollWorkflowTaskQueueResponse, updateID string) bool {
+	m, _ := updateRequestMsg(task, updateID)
+	return m != nil || updateAdmittedEvent(task, updateID) != nil
+}
+
 // completeUpdateTask answers a workflow task carrying updateID: accept + complete with result.
 func (s *SyncReplicationTestSuite) completeUpdateTask(ctx context.Context, clusterIdx int, task *workflowservice.PollWorkflowTaskQueueResponse, updateID, result string, extra ...*commandpb.Command) {
 	s.T().Helper()
 	msg, req := updateRequestMsg(task, updateID)
-	s.Require().NotNil(msg, "workflow task must carry update %s", updateID)
-	acc, err := anypb.New(&updatepb.Acceptance{
-		AcceptedRequestMessageId: msg.GetId(), AcceptedRequestSequencingEventId: msg.GetEventId(), AcceptedRequest: req,
-	})
+	acceptance := &updatepb.Acceptance{AcceptedRequestMessageId: msg.GetId(), AcceptedRequestSequencingEventId: msg.GetEventId(), AcceptedRequest: req}
+	if msg == nil {
+		ev := updateAdmittedEvent(task, updateID)
+		s.Require().NotNil(ev, "workflow task must carry update %s", updateID)
+		req = ev.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest()
+		// As the SDK does for an admitted-event update: the request is in history, not in the acceptance.
+		acceptance = &updatepb.Acceptance{AcceptedRequestMessageId: updateID + "/request", AcceptedRequestSequencingEventId: ev.GetEventId()}
+	}
+	acc, err := anypb.New(acceptance)
 	s.Require().NoError(err)
 	done, err := anypb.New(&updatepb.Response{Meta: req.GetMeta(), Outcome: &updatepb.Outcome{
 		Value: &updatepb.Outcome_Success{Success: payloads.EncodeString(result)},

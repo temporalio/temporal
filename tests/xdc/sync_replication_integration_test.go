@@ -11,7 +11,6 @@ package xdc
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"time"
 
@@ -326,13 +325,9 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleasesCloseOfRunClo
 // client's retry on the new active with the SAME update id attaches to the reapplied update
 // (registry / UpdateInfos dedupe): exactly one final outcome on the final branch.
 func (s *SyncReplicationTestSuite) TestIntegration_UpdateDemotedFailsFastAndRetryAttaches() {
-	// Part (1) (demoted ex-active fails fast, retryable) passes; part (2) is blocked by an open finding:
-	// B answers the same-id retry with Internal "update has not completed" ~0.5s after the failover, its
-	// UpdateInfo pointing at completion event id -123 (common.BufferedEventID) while A's branch is still
-	// blocked from B. See STATUS-integration.md "UpdateDemoted". Re-enable with SYNCREPL_RUN_UPDATE_DEMOTED=1.
-	if os.Getenv("SYNCREPL_RUN_UPDATE_DEMOTED") == "" {
-		s.T().Skip("open finding UpdateDemoted (STATUS-integration.md); set SYNCREPL_RUN_UPDATE_DEMOTED=1 to run")
-	}
+	// UPD-DEMOTED-1: the reapplied u1 is written to B's mutable state by conflict resolution, after B's
+	// update registry was built; the registry must load it on lookup (it used to answer the same-id
+	// retry with Internal "update has not completed").
 	ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
 	defer cancel()
 	ns := s.createBufferedEventsNamespace(ctx)
@@ -363,8 +358,10 @@ func (s *SyncReplicationTestSuite) TestIntegration_UpdateDemotedFailsFastAndRetr
 	// Retry on the new active with the same update id (no header: B cannot confirm against the old
 	// active's losing branch; what matters is the id). It attaches to the reapplied update.
 	ch = s.asyncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	// A reapplied update reaches the worker as an UpdateAdmitted event in the task's history (the
+	// registry has no request payload for it), not as a protocol message.
 	var task *workflowservice.PollWorkflowTaskQueueResponse
-	for task == nil || func() bool { m, _ := updateRequestMsg(task, "u1"); return m == nil }() {
+	for task == nil || !taskCarriesUpdate(task, "u1") {
 		if task != nil {
 			s.respondEmpty(ctx, 1, task)
 		}

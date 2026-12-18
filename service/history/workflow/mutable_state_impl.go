@@ -128,7 +128,7 @@ var (
 	ErrPinnedWorkflowCannotTransition = serviceerror.NewInternal("unable to start transition on pinned workflows")
 
 	errUpdateNotFound    = serviceerror.NewNotFound("update not found")
-	errUpdateNotComplete = serviceerror.NewInternal("update has not completed")
+	errUpdateNotComplete = update.ErrUpdateNotCompleted
 
 	timeZeroUTC = time.Unix(0, 0).UTC()
 )
@@ -1862,6 +1862,11 @@ func (ms *MutableStateImpl) getUpdateOutcomeEvent(
 	completion := ui.GetCompletion()
 	if completion == nil {
 		return nil, errUpdateNotComplete
+	}
+	if completion.EventId == common.BufferedEventID {
+		// UpdateCompleted is never buffered, so this pointer is not expected. If it ever happens the
+		// outcome is not readable until the buffer is flushed: report "in progress", not Internal.
+		return nil, update.ErrUpdateOutcomeNotDurable
 	}
 
 	currentBranchToken, version, err := ms.getCurrentBranchTokenAndEventVersion(completion.EventId)
