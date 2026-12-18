@@ -25,6 +25,11 @@ const (
 	UnknownStateWorkflowID   = "temporal-sys-schedule-invariants-unknown-state-scanner"
 	UnknownStateTaskQueue    = "temporal-sys-schedule-invariants-unknown-state-scanner-taskqueue-0"
 
+	SampledAuditWorkflowName = "schedule-invariants-sampled-audit-scanner"
+	SampledAuditActivityName = "scan-schedule-invariants-sampled-audit"
+	SampledAuditWorkflowID   = "temporal-sys-schedule-invariants-sampled-audit-scanner"
+	SampledAuditTaskQueue    = "temporal-sys-schedule-invariants-sampled-audit-scanner-taskqueue-0"
+
 	// activityStartToCloseTimeout is "effectively infinite" - the activity runs an
 	// internal scan ticker forever and is only ever expected to exit on transient
 	// failures (worker restart, network glitch, etc.).
@@ -64,6 +69,12 @@ var (
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowRunTimeout:    workflowRunTimeout,
 	}
+	SampledAuditWFStartOptions = client.StartWorkflowOptions{
+		ID:                    SampledAuditWorkflowID,
+		TaskQueue:             SampledAuditTaskQueue,
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		WorkflowRunTimeout:    workflowRunTimeout,
+	}
 )
 
 // OverdueNextActionTimeWorkflow scans for schedules whose TemporalScheduleNextActionTime
@@ -88,6 +99,13 @@ func UnknownStateWorkflow(ctx workflow.Context) error {
 	var a *Activities
 	runScanActivity(ctx, a.ScanUnknownState)
 	return workflow.NewContinueAsNewError(ctx, UnknownStateWorkflow)
+}
+
+// SampledAuditWorkflow audits a few randomly picked V2 schedules per namespace on each pass.
+func SampledAuditWorkflow(ctx workflow.Context) error {
+	var a *Activities
+	runScanActivity(ctx, a.ScanSampledAudit)
+	return workflow.NewContinueAsNewError(ctx, SampledAuditWorkflow)
 }
 
 // runScanActivity executes the long-running scan activity. The activity is expected

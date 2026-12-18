@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"math/rand/v2"
+	"sync"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -34,7 +36,7 @@ const (
 	scheduleListPageSize = 100
 )
 
-// Activities holds shared dependencies for all three schedule-invariants scanner activities.
+// Activities holds shared dependencies for all the schedule-invariants scanner activities.
 type Activities struct {
 	logger             log.Logger
 	metricsHandler     metrics.Handler
@@ -47,6 +49,15 @@ type Activities struct {
 	// opts is the live schedule-invariants scanner config, re-read on each scan pass.
 	opts        dynamicconfig.TypedPropertyFn[dynamicconfig.ScheduleInvariantsScannerParams]
 	rateLimiter quotas.RateLimiter
+	// frontendLimiter paces the sampled audit's frontend calls across all namespaces.
+	frontendLimiter quotas.RateLimiter
+	// shuffle picks the sampled audit's schedules; tests replace it to make the pick fixed.
+	shuffle func(n int, swap func(i, j int))
+
+	// suspects holds schedules the sampled audit found unexplained misses for, keyed by
+	// namespace and schedule ID, until the next pass confirms or clears them.
+	suspectsMu sync.Mutex
+	suspects   map[suspectKey][]time.Time
 }
 
 func NewActivities(
@@ -69,6 +80,8 @@ func NewActivities(
 		timeSource:         timeSource,
 		opts:               opts,
 		rateLimiter:        quotas.NewDefaultOutgoingRateLimiter(quotas.RateFn(func() float64 { return opts().VisibilityRPS })),
+		frontendLimiter:    quotas.NewDefaultOutgoingRateLimiter(quotas.RateFn(func() float64 { return opts().SampledAuditFrontendRPS })),
+		shuffle:            rand.Shuffle,
 	}
 }
 

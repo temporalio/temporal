@@ -216,7 +216,7 @@ func (s *Scanner) Start() error {
 	}
 
 	siOpts := s.context.cfg.ScheduleInvariantsScannerOptions()
-	if siOpts.OverdueNextActionTimeEnabled || siOpts.StuckOpenEnabled || siOpts.UnknownStateEnabled {
+	if siOpts.OverdueNextActionTimeEnabled || siOpts.StuckOpenEnabled || siOpts.UnknownStateEnabled || siOpts.SampledAuditEnabled {
 		scheduleActivities := scheduleinvariants.NewActivities(
 			s.context.logger,
 			s.context.metricsHandler,
@@ -261,6 +261,19 @@ func (s *Scanner) Start() error {
 			work := s.context.sdkClientFactory.NewWorker(s.context.sdkClientFactory.GetSystemClient(), scheduleinvariants.UnknownStateTaskQueue, workerOpts)
 			work.RegisterWorkflowWithOptions(scheduleinvariants.UnknownStateWorkflow, workflow.RegisterOptions{Name: scheduleinvariants.UnknownStateWorkflowName})
 			work.RegisterActivityWithOptions(scheduleActivities.ScanUnknownState, activity.RegisterOptions{Name: scheduleinvariants.UnknownStateActivityName})
+
+			if err := s.startWorker(work); err != nil {
+				return err
+			}
+		}
+
+		if siOpts.SampledAuditEnabled {
+			s.wg.Add(1)
+			go s.startWorkflowWithRetry(ctx, scheduleinvariants.SampledAuditWFStartOptions, scheduleinvariants.SampledAuditWorkflowName)
+
+			work := s.context.sdkClientFactory.NewWorker(s.context.sdkClientFactory.GetSystemClient(), scheduleinvariants.SampledAuditTaskQueue, workerOpts)
+			work.RegisterWorkflowWithOptions(scheduleinvariants.SampledAuditWorkflow, workflow.RegisterOptions{Name: scheduleinvariants.SampledAuditWorkflowName})
+			work.RegisterActivityWithOptions(scheduleActivities.ScanSampledAudit, activity.RegisterOptions{Name: scheduleinvariants.SampledAuditActivityName})
 
 			if err := s.startWorker(work); err != nil {
 				return err

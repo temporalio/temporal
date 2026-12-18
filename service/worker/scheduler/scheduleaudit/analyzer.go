@@ -687,6 +687,23 @@ func (r Result) auditStatus() string {
 	return r.AuditStatus
 }
 
+// Complete reports whether the schedule was fully analyzed. An inconclusive result (for example, the schedule was
+// updated inside the window) has no per-fire classification.
+func (r Result) Complete() bool { return r.auditStatus() == auditStatusComplete }
+
+// RealMisses returns, in order, the nominal times classified real_miss: fires that should have started and did not,
+// with no overlap policy, pause, or pending start to explain them.
+func (r Result) RealMisses() []time.Time {
+	var out []time.Time
+	for t, c := range r.Missed {
+		if c == categoryRealMiss {
+			out = append(out, t)
+		}
+	}
+	sortTimes(out)
+	return out
+}
+
 // Count returns how many missed times fall in the given category.
 func (r Result) Count(category string) int {
 	n := 0

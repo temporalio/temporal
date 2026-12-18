@@ -751,7 +751,9 @@ is currently processing a task.
 		`ScheduleInvariantsScannerOptions configures the schedule-invariants scanners.
 Fields: OverdueNextActionTimeEnabled, StuckOpenEnabled, UnknownStateEnabled (per-invariant
 toggles, all default false), OverdueNextActionTimeTolerance, OverdueNextActionTimeMaxChecksPerNamespace,
-VisibilityRPS, ScanInterval, and StuckOpenIdleTimeBufferMultiplier. See
+VisibilityRPS, ScanInterval, StuckOpenIdleTimeBufferMultiplier, and the sampled audit's
+SampledAuditEnabled (default false), SampledAuditNamespaces, SampledAuditSchedulesPerNamespace,
+SampledAuditWindow, SampledAuditSettleMargin and SampledAuditFrontendRPS. See
 ScheduleInvariantsScannerParams comments for details.`,
 	)
 
