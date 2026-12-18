@@ -3810,18 +3810,18 @@ func (n *Node) applyUpdates(
 			node.serializedNode.Metadata.LastUpdateVersionedTransition,
 			updatedNode.Metadata.LastUpdateVersionedTransition,
 		) != 0 {
-			wasPlaceholder := node.serializedNode == nil
 			localComponentAttr := node.serializedNode.GetMetadata().GetComponentAttributes()
 			updatedComponentAttr := updatedNode.GetMetadata().GetComponentAttributes()
-			if localComponentAttr != nil && updatedComponentAttr != nil {
+			if updatedComponentAttr != nil {
+				// A placeholder has no local tasks, so all incoming task statuses are reset.
 				n.carryOverTaskStatus(
-					localComponentAttr.SideEffectTasks,
-					updatedComponentAttr.SideEffectTasks,
+					localComponentAttr.GetSideEffectTasks(),
+					updatedComponentAttr.GetSideEffectTasks(),
 					compareSideEffectTasks,
 				)
 				n.carryOverTaskStatus(
-					localComponentAttr.PureTasks,
-					updatedComponentAttr.PureTasks,
+					localComponentAttr.GetPureTasks(),
+					updatedComponentAttr.GetPureTasks(),
 					comparePureTasks,
 				)
 			}
@@ -3836,11 +3836,6 @@ func (n *Node) applyUpdates(
 			node.setValue(nil)
 			node.setValueState(valueStateNeedDeserialize)
 			node.serializedNode = updatedNode
-			if wasPlaceholder {
-				// Child updates can create an empty parent before its own update arrives.
-				// Reset source-cluster task statuses so this cluster generates its own tasks.
-				node.resetTaskStatus()
-			}
 			n.clearAncestorNodeValues(node.parent)
 		}
 	}
