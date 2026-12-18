@@ -85,6 +85,7 @@ func invokeOnce(
 	var sessionWorkerHasNoCache bool
 
 	syncKey := definition.NewWorkflowKey(req.NamespaceId, req.WorkflowExecution.WorkflowId, req.WorkflowExecution.RunId)
+	var held *syncreplication.HeldError
 
 	err := api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -259,6 +260,14 @@ func invokeOnce(
 			// Sync replication: the workflow task stays held until its barriers are confirmed.
 			if workflowTask.StartedEventID == common.EmptyEventID {
 				if err := syncreplication.OnWorkflowTaskStarted(shardContext, mutableState, syncKey); err != nil {
+					if h, ok := errors.AsType[*syncreplication.HeldError](err); ok {
+						// Report "held" WITHOUT failing the transaction: an error here would release the
+						// lease with an error, which clears the cached mutable state -- dropping in-memory
+						// state such as a SPECULATIVE workflow task and the admitted Updates it carries
+						// (they would be aborted). Nothing has been mutated yet, so a no-op is exact.
+						held = h
+						return &api.UpdateWorkflowAction{Noop: true}, nil
+					}
 					return nil, err
 				}
 			}
@@ -384,6 +393,9 @@ func invokeOnce(
 		workflowConsistencyChecker,
 	)
 
+	if err == nil && held != nil {
+		return nil, held
+	}
 	if err != nil {
 		return nil, err
 	}

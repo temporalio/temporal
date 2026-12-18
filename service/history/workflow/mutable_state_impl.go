@@ -6191,6 +6191,7 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateAcceptedEvent(
 	if err := ms.ApplyWorkflowExecutionUpdateAcceptedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationUpdateAccepted(updateID, acceptedRequest)
 	return event, nil
 }
 
@@ -6265,6 +6266,10 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateCompletedEvent(
 	event, batchID := ms.hBuilder.AddWorkflowExecutionUpdateCompletedEvent(acceptedEventID, updResp)
 	if err := ms.ApplyWorkflowExecutionUpdateCompletedEvent(event, batchID); err != nil {
 		return nil, err
+	}
+	if ms.syncReplicationUpdatesEnabled() {
+		commonsyncreplication.OnUpdateCompleted(ms, updResp.GetMeta().GetUpdateId(),
+			ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
 	}
 	return event, nil
 }
@@ -10962,4 +10967,31 @@ func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64
 func (ms *MutableStateImpl) syncReplicationChildClosed(initiatedEventID int64, hold bool) {
 	commonsyncreplication.OnChildClosed(ms, initiatedEventID, hold,
 		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+}
+
+// syncReplicationUpdatesEnabled reports whether replicated updates apply to this run's namespace
+// (history.enableSyncReplication + history.enableSyncReplicationUpdates + transition history + a
+// replicated namespace).
+func (ms *MutableStateImpl) syncReplicationUpdatesEnabled() bool {
+	nsEntry := ms.GetNamespaceEntry()
+	if nsEntry == nil || ms.config == nil {
+		return false
+	}
+	nsName := nsEntry.Name().String()
+	return ms.config.EnableSyncReplication(nsName) && ms.config.EnableSyncReplicationUpdates(nsName) &&
+		ms.config.EnableTransitionHistory(nsName) && nsEntry.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster
+}
+
+// syncReplicationUpdateAccepted tags the transition that accepts a replicated update (the request's
+// Input.Header carries the replication options). Active side only: passives apply events/state, they
+// never call the Add* path.
+func (ms *MutableStateImpl) syncReplicationUpdateAccepted(updateID string, acceptedRequest *updatepb.Request) {
+	if acceptedRequest == nil || !ms.syncReplicationUpdatesEnabled() {
+		return
+	}
+	nsName := ms.GetNamespaceEntry().Name().String()
+	commonsyncreplication.OnUpdateAccepted(ms, updateID, acceptedRequest,
+		ms.config.SyncReplicationUpdateHoldsWorkflowTask(nsName),
+		ms.config.SyncReplicationDefaultTimeout(nsName),
+		ms.clusterMetadata.GetCurrentClusterName(), ms.timeSource.Now())
 }

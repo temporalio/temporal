@@ -142,11 +142,13 @@ type Pending struct {
 }
 
 // WorkflowTaskBarriers returns the barriers that hold the next workflow task: the run's start
-// barrier and the completion barriers of replicated activities. Sorted by key.
+// barrier, the completion barriers of replicated activities/children, and the accept/complete
+// barriers of replicated updates that hold workflow tasks (UPD-2). Sorted by key.
 func WorkflowTaskBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending {
 	var out []Pending
 	for _, k := range slices.Sorted(maps.Keys(info.GetReplicationBarriers())) {
-		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) {
+		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) ||
+			strings.HasPrefix(k, prefixUpdateHold) {
 			out = append(out, Pending{Key: k, Barrier: info.GetReplicationBarriers()[k]})
 		}
 	}
@@ -228,6 +230,8 @@ func KeyKind(k string) string {
 		return "child-dispatch"
 	case strings.HasPrefix(k, prefixChildComplete):
 		return "child-complete"
+	case IsUpdateKey(k):
+		return "update"
 	default:
 		return "other"
 	}

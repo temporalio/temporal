@@ -526,6 +526,12 @@ func (e *historyEngineImpl) ExecuteMultiOperation(
 	ctx context.Context,
 	request *historyservice.ExecuteMultiOperationRequest,
 ) (*historyservice.ExecuteMultiOperationResponse, error) {
+	if plan, ok, err := e.planUpdateWithStart(ctx, request); err != nil || ok {
+		if err != nil {
+			return nil, err
+		}
+		return e.executeSyncUpdateWithStart(ctx, request, plan)
+	}
 	return multioperation.Invoke(
 		ctx,
 		request,
@@ -809,14 +815,75 @@ func (e *historyEngineImpl) UpdateWorkflowExecution(
 		e.matchingClient,
 		req,
 	)
-	return updater.Invoke(ctx)
+	header := req.GetRequest().GetRequest().GetInput().GetHeader()
+	if header.GetFields()[commonsyncreplication.HeaderKey] == nil {
+		return updater.Invoke(ctx)
+	}
+	// Sync replication (phase 2, UPD-1..3): plan before admission, wait after the stage is reached.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	exec := req.GetRequest().GetWorkflowExecution()
+	updateID := req.GetRequest().GetRequest().GetMeta().GetUpdateId()
+	plan, err := syncreplication.PlanUpdate(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, header,
+		definition.NewWorkflowKey(req.GetNamespaceId(), exec.GetWorkflowId(), exec.GetRunId()), updateID)
+	if err != nil {
+		return nil, err
+	}
+	if plan.AsyncDegraded {
+		syncreplication.StripSyncRequest(header)
+	}
+	resp, err := updater.Invoke(ctx) // workflow lock released when Invoke returns
+	if err != nil || !plan.Enabled {
+		return resp, err
+	}
+	ref := resp.GetResponse().GetUpdateRef().GetWorkflowExecution()
+	status, err := syncreplication.FinishUpdate(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan,
+		syncreplication.UpdateResponse{
+			Key:      definition.NewWorkflowKey(req.GetNamespaceId(), ref.GetWorkflowId(), ref.GetRunId()),
+			UpdateID: updateID,
+			Stage:    resp.GetResponse().GetStage(),
+		})
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
 }
 
 func (e *historyEngineImpl) PollWorkflowExecutionUpdate(
 	ctx context.Context,
 	req *historyservice.PollWorkflowExecutionUpdateRequest,
 ) (*historyservice.PollWorkflowExecutionUpdateResponse, error) {
-	return pollupdate.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	resp, err := pollupdate.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+	if err != nil {
+		return resp, err
+	}
+	// Sync replication (UPD-1): an outcome of a replicated update is only handed out once it is on the
+	// passive. The poll carries no header: the update's own barrier says whether it was replicated.
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	plan := syncreplication.PollPlan(e.shardContext, nsEntry)
+	if !plan.Enabled {
+		return resp, nil
+	}
+	ref := resp.GetResponse().GetUpdateRef()
+	status, err := syncreplication.FinishUpdate(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan,
+		syncreplication.UpdateResponse{
+			Key: definition.NewWorkflowKey(req.GetNamespaceId(), ref.GetWorkflowExecution().GetWorkflowId(),
+				ref.GetWorkflowExecution().GetRunId()),
+			UpdateID:      ref.GetUpdateId(),
+			Stage:         resp.GetResponse().GetStage(),
+			RequireTagged: true,
+		})
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = status
+	return resp, nil
 }
 
 func (e *historyEngineImpl) PollWorkflowExecutionTimeSkipping(
@@ -1341,4 +1408,107 @@ func (e *historyEngineImpl) UnpauseWorkflowExecution(
 	req *historyservice.UnpauseWorkflowExecutionRequest,
 ) (resp *historyservice.UnpauseWorkflowExecutionResponse, retError error) {
 	return unpauseworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+}
+
+// planUpdateWithStart decides whether an Update-with-Start is a sync replication request (UPD-7):
+// a replication header on EITHER operation makes the start a sync start and the reply wait for the
+// update's reported stage. ok=false: run it as usual.
+func (e *historyEngineImpl) planUpdateWithStart(
+	ctx context.Context,
+	request *historyservice.ExecuteMultiOperationRequest,
+) (syncreplication.StartPlan, bool, error) {
+	if len(request.GetOperations()) != 2 {
+		return syncreplication.StartPlan{}, false, nil
+	}
+	startReq := request.GetOperations()[0].GetStartWorkflow().GetStartRequest()
+	updReq := request.GetOperations()[1].GetUpdateWorkflow().GetRequest().GetRequest()
+	opts, isSync, err := commonsyncreplication.FromHeader(startReq.GetHeader())
+	if err != nil {
+		return syncreplication.StartPlan{}, false, serviceerror.NewInvalidArgument(err.Error())
+	}
+	if !isSync {
+		if opts, isSync, err = commonsyncreplication.FromHeader(updReq.GetInput().GetHeader()); err != nil {
+			return syncreplication.StartPlan{}, false, serviceerror.NewInvalidArgument(err.Error())
+		}
+	}
+	if !isSync {
+		return syncreplication.StartPlan{}, false, nil
+	}
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(request.GetNamespaceId()))
+	if err != nil {
+		return syncreplication.StartPlan{}, false, err
+	}
+	if !syncreplication.UpdatesEnabled(e.shardContext, nsEntry) {
+		return syncreplication.StartPlan{}, false, nil
+	}
+	plan, err := syncreplication.PlanStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, opts,
+		startReq.GetWorkflowId(), startReq.GetRequestId())
+	if err != nil {
+		// Degraded + FAIL: nothing committed, the update was never admitted.
+		return syncreplication.StartPlan{}, false, err
+	}
+	return plan, plan.Enabled, nil
+}
+
+func (e *historyEngineImpl) executeSyncUpdateWithStart(
+	ctx context.Context,
+	request *historyservice.ExecuteMultiOperationRequest,
+	plan syncreplication.StartPlan,
+) (*historyservice.ExecuteMultiOperationResponse, error) {
+	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(request.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	startReq := request.GetOperations()[0].GetStartWorkflow().GetStartRequest()
+	updReq := request.GetOperations()[1].GetUpdateWorkflow().GetRequest().GetRequest()
+	if plan.AsyncDegraded {
+		// Neither the start nor the update is tagged.
+		syncreplication.StripSyncRequest(startReq.GetHeader())
+		syncreplication.StripSyncRequest(updReq.GetInput().GetHeader())
+	} else if _, tagged, _ := commonsyncreplication.FromHeader(updReq.GetInput().GetHeader()); !tagged {
+		// Only the start op carried the header: the update is replicated too (UPD-7 A).
+		if updReq.GetInput() != nil {
+			if updReq.Input.Header == nil {
+				updReq.Input.Header = &commonpb.Header{}
+			}
+			if updReq.Input.Header.Fields == nil {
+				updReq.Input.Header.Fields = map[string]*commonpb.Payload{}
+			}
+			updReq.Input.Header.Fields[commonsyncreplication.HeaderKey] = commonsyncreplication.NewHeaderPayload(plan.Options)
+		}
+	}
+	resp, err := multioperation.Invoke(
+		syncreplication.WithStartSpec(ctx, plan.Spec),
+		request,
+		e.shardContext,
+		e.workflowConsistencyChecker,
+		e.tokenSerializer,
+		e.matchingClient,
+		e.versionCache,
+		e.workerDeploymentClient.SignalVersionReactivation,
+		e.testHooks,
+	)
+	if err != nil || len(resp.GetResponses()) != 2 {
+		return resp, err
+	}
+	startResp := resp.GetResponses()[0].GetStartWorkflow()
+	updResp := resp.GetResponses()[1].GetUpdateWorkflow().GetResponse()
+	workflowID := startReq.GetWorkflowId()
+	startStatus, err := syncreplication.FinishStart(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, plan,
+		workflowID, startResp.GetRunId(), !startResp.GetStarted())
+	if err != nil {
+		return nil, err
+	}
+	updStatus, err := syncreplication.FinishUpdate(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry,
+		syncreplication.UpdatePlan{Enabled: true, AsyncDegraded: plan.AsyncDegraded, Options: plan.Options, Timeout: plan.Timeout},
+		syncreplication.UpdateResponse{
+			Key:      definition.NewWorkflowKey(request.GetNamespaceId(), workflowID, startResp.GetRunId()),
+			UpdateID: updReq.GetMeta().GetUpdateId(),
+			Stage:    updResp.GetStage(),
+		})
+	if err != nil {
+		return nil, err
+	}
+	resp.ReplicationStatus = syncreplication.CombineStatus(startStatus, updStatus)
+	return resp, nil
 }

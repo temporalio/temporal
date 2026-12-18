@@ -154,7 +154,9 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 	}
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
 	for _, p := range pending {
-		if p.Key == KeyStart {
+		if p.Key == KeyStart || commonsr.IsUpdateKey(p.Key) {
+			// Kept (marked confirmed): the start barrier marks a sync-started run; an update barrier
+			// tells later Poll/dedupe calls that the update was replicated (UPD-2).
 			if !p.Barrier.GetConfirmed() && !p.Barrier.GetAsyncReleased() && IsConfirmed(current, key, p.Barrier.GetVersionedTransition()) {
 				p.Barrier.Confirmed = true
 			}

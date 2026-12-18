@@ -844,6 +844,9 @@ func (wh *WorkflowHandler) ExecuteMultiOperation(
 		return nil, err
 	}
 
+	if v := commonsyncreplication.StatusHeaderValue(historyResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	response, err := wh.convertToMultiOperationResponse(historyResp, namespaceName)
 	if err != nil {
 		return nil, err
@@ -5607,6 +5610,9 @@ func (wh *WorkflowHandler) UpdateWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	if v := commonsyncreplication.StatusHeaderValue(histResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	return histResp.GetResponse(), nil
 }
 
@@ -5726,6 +5732,9 @@ func (wh *WorkflowHandler) PollWorkflowExecutionUpdate(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if v := commonsyncreplication.StatusHeaderValue(histResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
 	}
 	return histResp.GetResponse(), nil
 }
