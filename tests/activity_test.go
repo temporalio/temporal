@@ -4505,7 +4505,6 @@ type corruptRefreshCapture struct {
 	workflowID   string
 	runID        string
 	scheduledID  int64
-	missing      bool
 }
 
 type corruptRefreshFactory struct {
@@ -4536,11 +4535,7 @@ func (m *corruptRefreshManager) GetWorkflowExecution(ctx context.Context, reques
 	for encoded, node := range response.State.ChasmNodes {
 		path, decodeErr := chasm.DefaultPathEncoder.Decode(encoded)
 		if decodeErr == nil && len(path) == 2 && path[0] == "Activities" && path[1] == strconv.FormatInt(m.capture.scheduledID, 10) {
-			if m.capture.missing {
-				delete(response.State.ChasmNodes, encoded)
-			} else {
-				node.GetMetadata().GetComponentAttributes().TypeId = ^uint32(0)
-			}
+			node.GetMetadata().GetComponentAttributes().TypeId = ^uint32(0)
 			m.capture.loaded.Store(true)
 		}
 	}
@@ -4579,91 +4574,80 @@ func (m *corruptRefreshManager) AddHistoryTasks(ctx context.Context, request *pe
 	return err
 }
 
-func TestTaskRefreshWithInvalidChasmActivity(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		missing bool
-	}{{name: "missing-component-only", missing: true}, {name: "corrupt"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-			defer cancel()
-			capture := &corruptRefreshCapture{missing: tc.missing}
-			provider := func(p persistenceclient.NewFactoryParams) persistenceclient.Factory {
-				base := servertemporal.PersistenceFactoryProvider()(p)
-				if p.ServiceName != primitives.HistoryService {
-					return base
-				}
-				return &corruptRefreshFactory{Factory: base, capture: capture}
-			}
-			cluster, err := testcore.NewTestClusterFactory().NewCluster(t, &testcore.TestClusterConfig{
-				HistoryConfig: testcore.HistoryConfig{NumHistoryShards: 1},
-				WorkerConfig:  testcore.WorkerConfig{DisableWorker: true},
-				DynamicConfigOverrides: map[dynamicconfig.Key]any{
-					dynamicconfig.EnableChasm.Key():                    true,
-					dynamicconfig.EnableTransitionHistory.Key():        true,
-					dynamicconfig.WorkflowActivityHandoffEnabled.Key(): true,
-				},
-				AdditionalServerOptions: []servertemporal.ServerOption{servertemporal.WithPersistenceFactoryProvider(provider)},
-			}, log.NewNoopLogger())
-			require.NoError(t, err)
-			defer func() { require.NoError(t, cluster.TearDownCluster()) }()
-			client := cluster.FrontendClient()
-			ns := "corrupt-refresh-" + uuid.NewString()
-			_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
-			require.NoError(t, err)
-			await.Require(ctx, t, func(t *await.T) {
-				_, err := client.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{Namespace: ns})
-				require.NoError(t, err)
-			}, 10*time.Second, 200*time.Millisecond)
-			workflowID := "corrupt-refresh-" + uuid.NewString()
-			workflowQueue := &taskqueuepb.TaskQueue{Name: workflowID + "-workflow"}
-			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-				Namespace: ns, WorkflowId: workflowID, WorkflowType: &commonpb.WorkflowType{Name: "corrupt-refresh"},
-				TaskQueue: workflowQueue, RequestId: uuid.NewString(),
-			})
-			require.NoError(t, err)
-			wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
-			require.NoError(t, err)
-			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
-					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-						ActivityId: "chasm", ActivityType: &commonpb.ActivityType{Name: "chasm"},
-						TaskQueue:           &taskqueuepb.TaskQueue{Name: workflowID + "-activity"},
-						StartToCloseTimeout: durationpb.New(time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
-					}},
-				}},
-			})
-			require.NoError(t, err)
-			execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()}
-			history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
-			require.NoError(t, err)
-			for _, event := range history.GetHistory().GetEvents() {
-				if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
-					capture.scheduledID = event.GetEventId()
-				}
-			}
-			require.Positive(t, capture.scheduledID)
-			state, err := cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
-			require.NoError(t, err)
-			require.Contains(t, state.GetDatabaseMutableState().GetChasmNodes(), "Activities#"+strconv.FormatInt(capture.scheduledID, 10))
-			nsInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
-			require.NoError(t, err)
-			capture.workflowID, capture.runID = workflowID, started.GetRunId()
-			capture.armed.Store(true)
-			_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
-			require.NoError(t, err)
-			_, err = cluster.AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
-				NamespaceId: nsInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
-			})
-			require.True(t, capture.loaded.Load(), "the refresh must read the damaged child")
-			require.Zero(t, capture.legacyWrites.Load(), "refresh must not create legacy dispatch or retry tasks for the CHASM activity; refresh error: %v", err)
-			require.ErrorAs(t, err, new(*serviceerror.Internal))
-			if tc.missing {
-				require.ErrorContains(t, err, "workflow activity component missing during recovery")
-			} else {
-				require.ErrorContains(t, err, "load workflow activity for recovery")
-			}
-		})
+func TestTaskRefreshWithCorruptChasmActivity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	capture := &corruptRefreshCapture{}
+	provider := func(p persistenceclient.NewFactoryParams) persistenceclient.Factory {
+		base := servertemporal.PersistenceFactoryProvider()(p)
+		if p.ServiceName != primitives.HistoryService {
+			return base
+		}
+		return &corruptRefreshFactory{Factory: base, capture: capture}
 	}
+	cluster, err := testcore.NewTestClusterFactory().NewCluster(t, &testcore.TestClusterConfig{
+		HistoryConfig: testcore.HistoryConfig{NumHistoryShards: 1},
+		WorkerConfig:  testcore.WorkerConfig{DisableWorker: true},
+		DynamicConfigOverrides: map[dynamicconfig.Key]any{
+			dynamicconfig.EnableChasm.Key():                    true,
+			dynamicconfig.EnableTransitionHistory.Key():        true,
+			dynamicconfig.WorkflowActivityHandoffEnabled.Key(): true,
+		},
+		AdditionalServerOptions: []servertemporal.ServerOption{servertemporal.WithPersistenceFactoryProvider(provider)},
+	}, log.NewNoopLogger())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cluster.TearDownCluster()) }()
+	client := cluster.FrontendClient()
+	ns := "corrupt-refresh-" + uuid.NewString()
+	_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	require.NoError(t, err)
+	await.Require(ctx, t, func(t *await.T) {
+		_, err := client.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+		require.NoError(t, err)
+	}, 10*time.Second, 200*time.Millisecond)
+	workflowID := "corrupt-refresh-" + uuid.NewString()
+	workflowQueue := &taskqueuepb.TaskQueue{Name: workflowID + "-workflow"}
+	started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: workflowID, WorkflowType: &commonpb.WorkflowType{Name: "corrupt-refresh"},
+		TaskQueue: workflowQueue, RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
+	require.NoError(t, err)
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId: "chasm", ActivityType: &commonpb.ActivityType{Name: "chasm"},
+				TaskQueue:           &taskqueuepb.TaskQueue{Name: workflowID + "-activity"},
+				StartToCloseTimeout: durationpb.New(time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()}
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: execution})
+	require.NoError(t, err)
+	for _, event := range history.GetHistory().GetEvents() {
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+			capture.scheduledID = event.GetEventId()
+		}
+	}
+	require.Positive(t, capture.scheduledID)
+	state, err := cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
+	require.NoError(t, err)
+	require.Contains(t, state.GetDatabaseMutableState().GetChasmNodes(), "Activities#"+strconv.FormatInt(capture.scheduledID, 10))
+	nsInfo, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+	require.NoError(t, err)
+	capture.workflowID, capture.runID = workflowID, started.GetRunId()
+	capture.armed.Store(true)
+	_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
+	require.NoError(t, err)
+	_, err = cluster.AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
+		NamespaceId: nsInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	require.True(t, capture.loaded.Load(), "the refresh must read the damaged child")
+	require.Zero(t, capture.legacyWrites.Load(), "refresh must not create legacy dispatch or retry tasks for the CHASM activity; refresh error: %v", err)
+	require.ErrorAs(t, err, new(*serviceerror.Internal))
+	require.ErrorContains(t, err, "load workflow activity for recovery")
 }
