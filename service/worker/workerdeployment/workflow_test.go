@@ -11,6 +11,8 @@ import (
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -1134,6 +1136,73 @@ func (s *WorkerDeploymentSuite) Test_HandlePropagationComplete() {
 	s.NotContains(state.State.PropagatingRevisions[buildID].RevisionNumbers, revisionNumber)
 	s.Contains(state.State.PropagatingRevisions[buildID].RevisionNumbers, int64(3))
 	s.Contains(state.State.PropagatingRevisions[buildID].RevisionNumbers, int64(7))
+
+	var canErr *workflow.ContinueAsNewError
+	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
+	var nextArgs deploymentspb.WorkerDeploymentWorkflowArgs
+	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
+	s.Equal([]int64{3, 7}, nextArgs.GetState().GetPropagatingRevisions()[buildID].GetRevisionNumbers())
+}
+
+func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdateIsCarriedIntoNextRun() {
+	s.skipBeforeVersion(AsyncSetCurrentAndRamping)
+	s.env.OnUpsertMemo(mock.Anything).Return(nil)
+	tv := testvars.New(s.T())
+	currentVersion := tv.DeploymentVersionString()
+	const previousBuild = "previous"
+	const completedRevision int64 = 98
+	const pendingRevision int64 = 99
+
+	var a *Activities
+	s.env.RegisterActivity(a.IsVersionMissingTaskQueues)
+	s.env.OnActivity(a.IsVersionMissingTaskQueues, mock.Anything, mock.Anything).
+		Return((*deploymentspb.IsVersionMissingTaskQueuesResult)(nil), activity.ErrResultPending).Once()
+	s.env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
+		s.env.RegisterDelayedCallback(func() {
+			// Deliver both inputs in one workflow task, as in the reported history.
+			s.env.SignalWorkflowSkippingWorkflowTask(PropagationCompleteSignal, &deploymentspb.PropagationCompletionInfo{
+				BuildId:        previousBuild,
+				RevisionNumber: completedRevision,
+			})
+			s.Require().NoError(s.env.CompleteActivity(info.TaskToken, &deploymentspb.IsVersionMissingTaskQueuesResult{}, nil))
+		}, time.Millisecond)
+	})
+
+	updateCompleted := false
+	s.env.RegisterDelayedCallback(func() {
+		s.env.UpdateWorkflow(SetCurrentVersion, "set-current", &testsuite.TestUpdateCallback{
+			OnReject: func(err error) { s.Fail("update rejected", "%v", err) },
+			OnAccept: func() {},
+			OnComplete: func(_ any, err error) {
+				s.NoError(err)
+				updateCompleted = err == nil
+			},
+		}, &deploymentspb.SetCurrentVersionArgs{Version: currentVersion, Identity: tv.ClientIdentity()})
+	}, time.Millisecond)
+	s.env.ExecuteWorkflow(WorkerDeploymentWorkflowType, &deploymentspb.WorkerDeploymentWorkflowArgs{
+		NamespaceName:  tv.NamespaceName().String(),
+		NamespaceId:    tv.NamespaceID().String(),
+		DeploymentName: tv.DeploymentSeries(),
+		State: &deploymentspb.WorkerDeploymentLocalState{
+			RoutingConfig: &deploymentpb.RoutingConfig{
+				CurrentVersion: currentVersion, //nolint:staticcheck // The deployment workflow reads this persisted field.
+				RevisionNumber: 100,
+			},
+			Versions: map[string]*deploymentspb.WorkerDeploymentVersionSummary{
+				currentVersion: {Version: currentVersion},
+			},
+			PropagatingRevisions: map[string]*deploymentspb.PropagatingRevisions{
+				previousBuild: {RevisionNumbers: []int64{completedRevision, pendingRevision}},
+			},
+		},
+	})
+
+	s.Require().True(updateCompleted)
+	var canErr *workflow.ContinueAsNewError
+	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
+	var nextArgs deploymentspb.WorkerDeploymentWorkflowArgs
+	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
+	s.Equal([]int64{pendingRevision}, nextArgs.GetState().GetPropagatingRevisions()[previousBuild].GetRevisionNumbers())
 }
 
 // Test_HandlePropagationComplete_RemovesEmptyBuildId tests that the deployment workflow
