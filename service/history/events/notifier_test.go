@@ -97,6 +97,162 @@ func (s *notifierSuite) TestSingleSubscriberWatchingEvents() {
 	s.NoError(err)
 }
 
+func (s *notifierSuite) TestDispatchKeepsNewestNotification() {
+	namespaceID := "namespace ID"
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: "workflow ID",
+		RunId:      "run ID",
+	}
+	workflowKey := definition.NewWorkflowKey(namespaceID, execution.GetWorkflowId(), execution.GetRunId())
+
+	_, channel, err := s.notifier.WatchHistoryEvent(workflowKey)
+	s.NoError(err)
+
+	running := &Notification{
+		ID:             workflowKey,
+		NextEventID:    15,
+		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}
+	closed := &Notification{
+		ID:             workflowKey,
+		NextEventID:    17,
+		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+	}
+
+	// The subscriber has not received the first notification when the second
+	// one is dispatched. The close notification must replace the unread one;
+	// otherwise a long poll waiting for it only returns when it expires.
+	s.notifier.dispatchHistoryEventNotification(running)
+	s.notifier.dispatchHistoryEventNotification(closed)
+
+	s.Equal(closed, <-channel)
+	s.Zero(len(channel))
+}
+
+func (s *notifierSuite) TestDispatchDeliversUncontestedNotification() {
+	namespaceID := "namespace ID"
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: "workflow ID",
+		RunId:      "run ID",
+	}
+	workflowKey := definition.NewWorkflowKey(namespaceID, execution.GetWorkflowId(), execution.GetRunId())
+
+	_, channel, err := s.notifier.WatchHistoryEvent(workflowKey)
+	s.NoError(err)
+
+	notification := &Notification{
+		ID:             workflowKey,
+		NextEventID:    15,
+		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}
+	s.notifier.dispatchHistoryEventNotification(notification)
+
+	s.Equal(notification, <-channel)
+	s.Zero(len(channel))
+}
+
+func (s *notifierSuite) TestDispatchDeliversEachNotificationWhenDrained() {
+	namespaceID := "namespace ID"
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: "workflow ID",
+		RunId:      "run ID",
+	}
+	workflowKey := definition.NewWorkflowKey(namespaceID, execution.GetWorkflowId(), execution.GetRunId())
+
+	_, channel, err := s.notifier.WatchHistoryEvent(workflowKey)
+	s.NoError(err)
+
+	// The subscriber drains the slot between dispatches, so every
+	// notification is delivered in order and nothing is replaced.
+	for nextEventID := int64(15); nextEventID < 20; nextEventID++ {
+		notification := &Notification{
+			ID:             workflowKey,
+			NextEventID:    nextEventID,
+			WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		}
+		s.notifier.dispatchHistoryEventNotification(notification)
+		s.Equal(notification, <-channel)
+	}
+	s.Zero(len(channel))
+}
+
+func (s *notifierSuite) TestDispatchAfterUnwatchDeliversNothing() {
+	namespaceID := "namespace ID"
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: "workflow ID",
+		RunId:      "run ID",
+	}
+	workflowKey := definition.NewWorkflowKey(namespaceID, execution.GetWorkflowId(), execution.GetRunId())
+
+	subscriberID, channel, err := s.notifier.WatchHistoryEvent(workflowKey)
+	s.NoError(err)
+
+	err = s.notifier.UnwatchHistoryEvent(workflowKey, subscriberID)
+	s.NoError(err)
+
+	notification := &Notification{
+		ID:             workflowKey,
+		NextEventID:    15,
+		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}
+	s.notifier.dispatchHistoryEventNotification(notification)
+
+	s.Zero(len(channel))
+}
+
+func (s *notifierSuite) TestDispatchKeepsCloseNotificationUnderConcurrentReceive() {
+	namespaceID := "namespace ID"
+	execution := &commonpb.WorkflowExecution{
+		WorkflowId: "workflow ID",
+		RunId:      "run ID",
+	}
+	workflowKey := definition.NewWorkflowKey(namespaceID, execution.GetWorkflowId(), execution.GetRunId())
+
+	_, channel, err := s.notifier.WatchHistoryEvent(workflowKey)
+	s.NoError(err)
+
+	closed := &Notification{
+		ID:             workflowKey,
+		NextEventID:    10000,
+		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+	}
+	closedReceived := make(chan *Notification, 1)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case notification := <-channel:
+				if notification.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+					closedReceived <- notification
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	// Dispatch from a single goroutine, as dequeueHistoryEventNotifications
+	// does, while the subscriber keeps receiving, so the slot is sometimes
+	// free and sometimes taken.
+	for nextEventID := int64(2); nextEventID < 10000; nextEventID++ {
+		s.notifier.dispatchHistoryEventNotification(&Notification{
+			ID:             workflowKey,
+			NextEventID:    nextEventID,
+			WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		})
+	}
+	s.notifier.dispatchHistoryEventNotification(closed)
+
+	select {
+	case notification := <-closedReceived:
+		s.Same(closed, notification)
+	case <-time.After(10 * time.Second):
+		s.FailNow("subscriber did not receive the close notification")
+	}
+}
+
 func (s *notifierSuite) TestMultipleSubscriberWatchingEvents() {
 	namespaceID := "namespace ID"
 	execution := &commonpb.WorkflowExecution{

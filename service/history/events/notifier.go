@@ -188,12 +188,20 @@ func (notifier *NotifierImpl) dispatchHistoryEventNotification(event *Notificati
 		subscribers := value.(map[string]chan *Notification)
 
 		for _, channel := range subscribers {
+			// A notification carries the full execution state, so a newer one
+			// makes an older one the subscriber has not received yet obsolete.
+			// Replace the unread notification instead of dropping the newer
+			// one: the dropped notification can be the last one for the
+			// execution (e.g. its close), and a long poll waiting for it
+			// would only return when the long poll interval expires.
+			// The channel has capacity 1 and this goroutine is its only
+			// sender, so discarding the buffered notification frees the slot
+			// for the send below without blocking.
 			select {
-			case channel <- event:
+			case <-channel:
 			default:
-				// in case the channel is already filled with message
-				// this should NOT happen, unless there is a bug or high load
 			}
+			channel <- event
 		}
 		return nil
 	})
