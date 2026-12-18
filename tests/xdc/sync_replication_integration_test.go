@@ -344,23 +344,103 @@ func (s *SyncReplicationTestSuite) TestIntegration_UpdateDemotedFailsFastAndRetr
 	s.Less(time.Since(demoted), 30*time.Second, "fails fast on demotion (timeout was 60s)")
 
 	up()
+	// The winner writes at its own version first, so A's branch (with u1) DIVERGES and loses: u1 is
+	// reapplied onto B as UPDATE_ADMITTED (otherwise B would simply adopt A's events as its own).
+	s.signalWorkflowOn(ctx, 1, ns.Name, wfID, "winner-writes")
 	drainBlocked(blocked)
-	// Retry on the new active with the same update id (no header: B cannot confirm against the old
-	// active's losing branch; what matters is the id).
-	ch = s.asyncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
-	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
-	s.completeUpdateTask(ctx, 1, task, "u1", "result-B")
-	rb := s.awaitUpdate(ch, time.Minute)
-	s.Require().NoError(rb.err)
-	s.Equal("result-B", rb.outcome)
 	await.Require(ctx, s.T(), func(t *await.T) {
 		require.Len(t, s.dbMutableState(ctx, 1, ns.Name, wfID, runID).GetExecutionInfo().GetVersionHistories().GetHistories(), 2,
 			"A's losing branch (with u1) backfilled on B")
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	// Retry on the new active with the same update id (no header: B cannot confirm against the old
+	// active's losing branch; what matters is the id). It attaches to the reapplied update.
+	ch = s.asyncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for task == nil || func() bool { m, _ := updateRequestMsg(task, "u1"); return m == nil }() {
+		if task != nil {
+			s.respondEmpty(ctx, 1, task)
+		}
+		task = s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	}
+	s.completeUpdateTask(ctx, 1, task, "u1", "result-B")
+	rb := s.awaitUpdate(ch, time.Minute)
+	s.Require().NoError(rb.err)
+	s.Equal("result-B", rb.outcome)
 	time.Sleep(5 * time.Second) //nolint:forbidigo // let any (wrong) second application happen
 	_, outcomes := s.updateEvents(ctx, 1, ns.Name, wfID, runID, "u1")
 	s.Equal([]string{"result-B"}, outcomes, "exactly one final outcome for u1 on the final branch")
 	rc := s.syncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
 	s.Require().NoError(rc.err)
 	s.Equal("result-B", rc.outcome, "a further retry attaches to the same outcome")
+}
+
+// Updates model (barrierStageVT + holdNextWFT, negative controls X_noStageVT_sig / X_noHoldNextWFT_sig_nr):
+// a replicated update sent while signals stream into the same workflow confirms within a bound. Its
+// reply barriers the VT of the transition that reached the reported stage (not the run's current VT,
+// which keeps moving and is often behind a buffering in-flight WFT = NOT_READY), and the run's next WFT
+// (which would consume the streamed signals) is held until the update is confirmed.
+func (s *SyncReplicationTestSuite) TestIntegration_UpdateConfirmsUnderSignalStream() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, _ := s.startIdleWorkflow(ctx, ns, tq, "int-upd-sigstream-")
+
+	stop := make(chan struct{})
+	var sent sync.WaitGroup
+	sent.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			_, _ = s.clusters[0].FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID},
+				SignalName: "stream", RequestId: uuid.NewString(), Identity: "sync-replication-test",
+			})
+		}
+	})
+	defer func() { close(stop); sent.Wait() }()
+
+	// Keep the worker busy with the signal WFTs for a moment so signals are buffered behind in-flight tasks.
+	for range 3 {
+		if t := s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second); t != nil {
+			time.Sleep(300 * time.Millisecond) //nolint:forbidigo // an in-flight WFT buffers the streamed signals
+			s.respondEmpty(ctx, 0, t)
+		}
+	}
+	sentAt := time.Now()
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u-stream", "fail", 10_000)
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for task == nil || func() bool { m, _ := updateRequestMsg(task, "u-stream"); return m == nil }() {
+		if task != nil {
+			s.respondEmpty(ctx, 0, task)
+		}
+		task = s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+	}
+	s.completeUpdateTask(ctx, 0, task, "u-stream", "done")
+	completedAt := time.Now()
+
+	// holdNextWFT: the next task (streamed signals) is not dispatched before the update is confirmed.
+	next := make(chan time.Time, 1)
+	go func() {
+		if t := s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute); t != nil {
+			next <- time.Now()
+			s.respondEmpty(ctx, 0, t)
+		}
+	}()
+	r := s.awaitUpdate(ch, 30*time.Second)
+	repliedAt := time.Now()
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	s.Equal("done", r.outcome)
+	s.Less(repliedAt.Sub(completedAt), 10*time.Second, "confirmed within a bound despite the signal stream")
+	select {
+	case at := <-next:
+		s.False(at.Before(repliedAt.Add(-time.Second)), "the next WFT is held until the update is confirmed")
+	case <-time.After(30 * time.Second):
+		s.Fail("the next WFT never arrived after confirmation")
+	}
+	s.T().Logf("update reply %.2fs after send, %.2fs after completion", repliedAt.Sub(sentAt).Seconds(), repliedAt.Sub(completedAt).Seconds())
 }
