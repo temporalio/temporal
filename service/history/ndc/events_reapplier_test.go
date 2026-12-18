@@ -16,6 +16,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -237,6 +238,51 @@ func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Signal() {
 	appliedEvent, err := s.nDCReapplication.ReapplyEvents(context.Background(), msCurrent, updateRegistry, events, runID)
 	s.NoError(err)
 	s.Len(appliedEvent, 1)
+}
+
+// INV-CHAOS4: a reapplied child event (here the ChildWorkflowExecutionStarted of a pending child) is
+// an event added to the run: it is reported as reapplied, so a workflow task is scheduled for it.
+// Before the fix nothing was reported and no workflow task was scheduled: the parent was stuck.
+func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedChildEvent_SchedulesWorkflowTask() {
+	runID := uuid.NewString()
+	const initiatedEventID = int64(5)
+	child := &commonpb.WorkflowExecution{WorkflowId: "child", RunId: uuid.NewString()}
+	childType := &commonpb.WorkflowType{Name: "child-type"}
+	event := &historypb.HistoryEvent{
+		EventId:   6,
+		Version:   1,
+		EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &historypb.ChildWorkflowExecutionStartedEventAttributes{
+			InitiatedEventId:  initiatedEventID,
+			WorkflowExecution: child,
+			WorkflowType:      childType,
+		}},
+	}
+
+	msCurrent := historyi.NewMockMutableState(s.controller)
+	msCurrent.EXPECT().VisitUpdates(gomock.Any()).Return()
+	msCurrent.EXPECT().GetCurrentVersion().Return(int64(0))
+	updateRegistry := update.NewRegistry(msCurrent)
+	msCurrent.EXPECT().IsWorkflowExecutionRunning().Return(true).Times(2)
+	msCurrent.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{NamespaceId: uuid.NewString()}).AnyTimes()
+	msCurrent.EXPECT().HSM().Return(s.hsmNode).AnyTimes()
+	dedupResource := definition.NewEventReappliedID(runID, event.GetEventId(), event.GetVersion())
+	msCurrent.EXPECT().IsResourceDuplicated(dedupResource).Return(false)
+	msCurrent.EXPECT().UpdateDuplicatedResource(dedupResource)
+	msCurrent.EXPECT().GetChildExecutionInfo(initiatedEventID).Return(&persistencespb.ChildExecutionInfo{StartedEventId: common.EmptyEventID}, true)
+	gomock.InOrder(
+		msCurrent.EXPECT().GetNextEventID().Return(int64(7)),
+		msCurrent.EXPECT().AddChildWorkflowExecutionStartedEvent(child, childType, initiatedEventID, nil, nil).Return(event, nil),
+		msCurrent.EXPECT().GetNextEventID().Return(int64(8)),
+	)
+	msCurrent.EXPECT().IsWorkflowPendingOnWorkflowTaskBackoff().Return(false)
+	msCurrent.EXPECT().HasPendingWorkflowTask().Return(false)
+	msCurrent.EXPECT().IsWorkflowExecutionStatusPaused().Return(false)
+	msCurrent.EXPECT().AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL).Return(&historyi.WorkflowTaskInfo{}, nil)
+
+	applied, err := s.nDCReapplication.ReapplyEvents(context.Background(), msCurrent, updateRegistry, []*historypb.HistoryEvent{event}, runID)
+	s.NoError(err)
+	s.Len(applied, 1)
 }
 
 func (s *nDCEventReapplicationSuite) TestReapplyEvents_AppliedEvent_Update() {

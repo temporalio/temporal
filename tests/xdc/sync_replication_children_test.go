@@ -17,7 +17,9 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace/nsregistry"
@@ -669,4 +671,98 @@ func (s *SyncReplicationTestSuite) TestPC_ParentClosePolicyNotLostAcrossFailover
 		_, _, st := s.runOnCluster(ctx, 1, ns.ID, childID, childRun)
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "the new active applies the parent close policy")
 	}, await.Options(await.Timeout(3*time.Minute), await.PollFixed(2*time.Second)))
+}
+
+// INV-CHAOS4 (live: chaos run pc-chaos-5102-125723, parents -00091/-00102/-00123 stuck RUNNING forever
+// after "ChildWorkflowExecutionStarted" with no workflow task after it). Both branches of a forced
+// failover initiate the same child at the same event ID: the loser (A) also started it (run L); the
+// winner's (B) replicated dispatch is still held (ASYNC, passive refusing) when A's branch reaches B.
+// B's backfill of the losing branch reapplied A's ChildWorkflowExecutionStarted onto B's pending
+// child (a different initiation that only shares the event ID), bound it to run L, and scheduled no
+// workflow task (a child event never counted as "reapplied"); the held dispatch then saw the child as
+// started and did nothing more. Now only cross-branch events (signals, updates, ...) are reapplied:
+// B's own start resolves the child and the parent always gets its next workflow task.
+func (s *SyncReplicationTestSuite) TestPC_LosingBranchChildStartedNeverReappliedOntoWinner() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 7*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parentTQ, childTQ := s.newTQ(), s.newTQ()
+	parentID, parentShard := pcIDOnShard(ns.ID, "pc-chaos4-parent", 0)
+	childID, _ := pcIDOnShard(ns.ID, "pc-chaos4-child", parentShard)
+	timer := &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+		Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+			TimerId: "t", StartToFireTimeout: durationpb.New(2 * time.Second),
+		}},
+	}
+	findInitiated := func(h []*historypb.HistoryEvent) int64 {
+		for _, e := range h {
+			if e.GetEventType() == enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED {
+				return e.GetEventId()
+			}
+		}
+		return 0
+	}
+
+	// Common prefix (on both clusters): a plain parent whose first task starts a timer. Nothing on the
+	// losing branch below is a cross-branch event (no signal), so nothing legitimately schedules a task.
+	resp, err := s.clusters[0].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowId: parentID, WorkflowType: &commonpb.WorkflowType{Name: "pc-chaos4"}, TaskQueue: parentTQ,
+		RequestId: uuid.NewString(), WorkflowRunTimeout: durationpb.New(10 * time.Minute), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+	})
+	s.Require().NoError(err)
+	parentRun := resp.GetRunId()
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute), timer)
+	s.pcAwaitSynced(ctx, ns.Name, parentID, parentRun)
+
+	// Losing branch (A): nothing of the parent reaches B any more. The timer fires, the parent
+	// initiates the child and A starts it (run L).
+	toB := s.blockReplicationForWorkflow(1, parentID)
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute),
+		pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_ABANDON, nil))
+	var loserRun string
+	var aInit int64
+	await.Require(ctx, s.T(), func(t *await.T) {
+		h := s.getWorkflowHistory(ctx, t.AssertionT(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: parentID, RunId: parentRun})
+		aInit = findInitiated(h)
+		for _, e := range h {
+			if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+				loserRun = a.GetWorkflowExecution().GetRunId()
+			}
+		}
+		require.NotEmpty(t, loserRun, "A started the child")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+
+	// Forced failover to B. A (now passive) refuses to confirm the parent's transitions, so B's
+	// replicated child dispatch is held until its ASYNC deadline (as after the chaos run's failover).
+	aDown := s.pcChildEnsureDown(0, ns.ID, parentID)
+	defer aDown()
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	// Winning branch (B): the timer fires on B; the same decision at the same event ID.
+	s.pcRespond(ctx, 1, s.pollWFTEventually(ctx, 1, ns.Name, parentTQ, 2*time.Minute),
+		pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_ABANDON, syncHeader("async", 30_000)))
+	initiatedAt := time.Now()
+	bInit := findInitiated(s.pcHistory(ctx, 1, ns.Name, parentID, parentRun))
+	s.Require().Equal(aInit, bInit, "both branches initiate the child at the same event ID")
+
+	// A's branch (with A's ChildWorkflowExecutionStarted for that event ID) now reaches B while B's
+	// own dispatch is still held.
+	drainBlocked(toB)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		ms, err := s.clusters[1].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+			Namespace: ns.Name, Execution: &commonpb.WorkflowExecution{WorkflowId: parentID, RunId: parentRun}, ArchetypeId: chasm.WorkflowArchetypeID,
+		})
+		require.NoError(t, err)
+		require.Len(t, ms.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories().GetHistories(), 2, "B backfilled A's losing branch")
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(500*time.Millisecond)))
+	s.Require().Less(time.Since(initiatedAt), 25*time.Second, "the losing branch must arrive while B's dispatch is still held")
+
+	// Liveness: once the child start is resolved, the parent gets its next workflow task.
+	task := s.pollWFTEventually(ctx, 1, ns.Name, parentTQ, 2*time.Minute)
+	s.Equal(parentRun, task.GetWorkflowExecution().GetRunId())
+	for _, e := range s.pcHistory(ctx, 1, ns.Name, parentID, parentRun) {
+		if a := e.GetChildWorkflowExecutionStartedEventAttributes(); a != nil {
+			s.NotEqual(loserRun, a.GetWorkflowExecution().GetRunId(), "B's initiation is never bound to the losing branch's child run")
+		}
+	}
 }
