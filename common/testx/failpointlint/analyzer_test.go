@@ -50,8 +50,8 @@ func (s *analyzerSuite) TestGuardedCallNames() {
 		}
 		// Named methods exclude compiler-generated forwarding methods for promoted core methods.
 		for method := range key.Methods() {
-			// Hook.Apply registers a test-only failpoint for test setup.
-			if key.Obj().Name() == "Hook" && method.Name() == "Apply" {
+			// Hook.Apply and Hook.ApplyWithMatcher register test-only failpoints for test setup.
+			if key.Obj().Name() == "Hook" && (method.Name() == "Apply" || method.Name() == "ApplyWithMatcher") {
 				continue
 			}
 			for param := range method.Signature().Params().Variables() {
