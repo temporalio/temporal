@@ -432,10 +432,21 @@ func (s *SyncReplicationTestSuite) TestIntegration_UpdateConfirmsUnderSignalStre
 
 	// holdNextWFT: the next task (streamed signals) is not dispatched before the update is confirmed.
 	next := make(chan time.Time, 1)
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
 	go func() {
-		if t := s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute); t != nil {
-			next <- time.Now()
-			s.respondEmpty(ctx, 0, t)
+		// No suite assertions in this goroutine: it may outlive the test (it would fail a later test).
+		for pollCtx.Err() == nil {
+			t, err := s.clusters[0].FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: ns.Name, TaskQueue: tq, Identity: "sync-replication-test",
+			})
+			if err == nil && len(t.GetTaskToken()) > 0 {
+				next <- time.Now()
+				_, _ = s.clusters[0].FrontendClient().RespondWorkflowTaskCompleted(pollCtx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken: t.GetTaskToken(), Identity: "sync-replication-test",
+				})
+				return
+			}
 		}
 	}()
 	r := s.awaitUpdate(ch, 30*time.Second)
