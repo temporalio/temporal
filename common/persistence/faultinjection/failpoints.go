@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/iancoleman/strcase"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
@@ -29,11 +30,15 @@ var failpointWrappers = declareFailpointWrappers()
 func declareFailpointWrappers() map[config.DataStoreName]map[string]failpoint.Wrapper {
 	wrappers := make(map[config.DataStoreName]map[string]failpoint.Wrapper, len(failpointStoreMethods))
 	for store, methods := range failpointStoreMethods {
+		storeName := strcase.ToSnake(string(store))
+		if store == config.QueueV2Name {
+			storeName = "queue_v2"
+		}
 		wrappers[store] = make(map[string]failpoint.Wrapper, len(methods))
 		for _, method := range methods {
 			//nolint:failpointlint // runs once, from the package-level initializer of failpointWrappers
 			wrappers[store][method] = failpoint.NewWrapper(
-				fmt.Sprintf("persistence.%s.%s", store, method),
+				fmt.Sprintf("persistence.%s.%s", storeName, strcase.ToSnake(method)),
 				fmt.Sprintf("the %s method of the %s persistence store", method, store),
 			)
 		}

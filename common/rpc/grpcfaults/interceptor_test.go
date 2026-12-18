@@ -122,7 +122,7 @@ func (s *requestStream) RecvMsg(message any) error {
 }
 
 func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
-	injectedErr, err := failpoint.ResolveError("persistence.Unavailable")
+	injectedErr, err := failpoint.ResolveError("persistence.unavailable")
 	s.NoError(err)
 	key := grpcfaults.UnaryCall.Before()
 	registry := failpoint.NewRegistry()
@@ -131,7 +131,7 @@ func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
 		ActivationProbability: new(1.0),
 		Scope:                 map[string]string{failpointscope.NamespaceIDName: "target-id", failpointscope.EndpointName: "/test.Service/Start"},
 		FireProbability:       new(1.0),
-		Errors:                map[string]*float64{"persistence.Unavailable": new(1.0)},
+		Errors:                map[string]*float64{"persistence.unavailable": new(1.0)},
 	}}}
 	rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
 	s.NoError(err)
@@ -209,7 +209,7 @@ func (s *interceptorSuite) registryWithRule(key, method string) *failpoint.Regis
 		ActivationProbability: new(1.0),
 		Scope:                 map[string]string{failpointscope.EndpointName: method},
 		FireProbability:       new(1.0),
-		Errors:                map[string]*float64{"persistence.Unavailable": new(1.0)},
+		Errors:                map[string]*float64{"persistence.unavailable": new(1.0)},
 	}}}
 	rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
 	s.NoError(err)
