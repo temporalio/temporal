@@ -1,0 +1,231 @@
+syntax = "proto3";
+
+package testx.failpointservice.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
+option go_package = "go.temporal.io/testx/failpoint/failpointservice/v1;failpointservicev1";
+
+enum FailpointRecurrence {
+  FAILPOINT_RECURRENCE_UNSPECIFIED = 0;
+  FAILPOINT_RECURRENCE_ONCE = 1;
+  FAILPOINT_RECURRENCE_ALWAYS = 2;
+  // A finite number of fires, more than one. Only listings report it; see Registration.remaining_fires.
+  FAILPOINT_RECURRENCE_TIMES = 3;
+}
+
+enum FailpointKeyKind {
+  FAILPOINT_KEY_KIND_UNSPECIFIED = 0;
+  FAILPOINT_KEY_KIND_SWITCH = 1;
+  FAILPOINT_KEY_KIND_FAULT = 2;
+}
+
+enum FailpointKeyClass {
+  FAILPOINT_KEY_CLASS_UNSPECIFIED = 0;
+  FAILPOINT_KEY_CLASS_CHAOS = 1;
+  FAILPOINT_KEY_CLASS_EXACT_ONLY = 2;
+}
+
+enum FailpointAction {
+  FAILPOINT_ACTION_UNSPECIFIED = 0;
+  FAILPOINT_ACTION_ON = 1;
+  FAILPOINT_ACTION_RETURN = 2;
+  FAILPOINT_ACTION_BLOCK = 3;
+  FAILPOINT_ACTION_PANIC = 4;
+  FAILPOINT_ACTION_PAUSE = 5;
+  FAILPOINT_ACTION_CALL = 6;
+}
+
+// Target selects a declared key and an exact registration scope.
+message Target {
+  // Name of the declared key.
+  string key = 1;
+  // Dimension values keyed by the names of the scope dimensions that the serving process accepts.
+  // ListFailpoints returns the same names. An empty map selects the unscoped registration.
+  map<string, string> scope = 2;
+}
+
+// Registration describes a failpoint registered for a single scope.
+message Registration {
+  // Dimension values that must all match. An empty map matches any execution.
+  map<string, string> scope = 1;
+  // Whether the action is currently armed. A spent one-shot falls through to other registrations or rules.
+  bool enabled = 2;
+  // Current action. Unspecified when disabled.
+  FailpointAction action = 3;
+  // Current recurrence. Unspecified when disabled.
+  FailpointRecurrence recurrence = 4;
+  // Fires left of a finite action, for TIMES and ONCE. Zero for an unlimited or a disabled action.
+  int32 remaining_fires = 5;
+}
+
+// FailpointInfo describes a declared key and all registrations for it.
+message FailpointInfo {
+  // Declared key name.
+  string key = 1;
+  // Kind of handle the key supports.
+  FailpointKeyKind kind = 2;
+  // Whether rules may address the key by pattern.
+  FailpointKeyClass key_class = 3;
+  // Description from the key declaration.
+  string description = 4;
+  // The individual registrations, including any disabled ones.
+  repeated Registration registrations = 5;
+}
+
+message InjectReturnRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // Set to ONCE or ALWAYS.
+  FailpointRecurrence recurrence = 2;
+  // A name from the declared error catalog. Set exactly one of error_name and error_message.
+  google.protobuf.StringValue error_name = 3;
+  // A free-form error message. Set exactly one of error_name and error_message.
+  google.protobuf.StringValue error_message = 4; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
+  string request_id = 5;
+}
+
+message InjectReturnResponse {}
+
+message InjectBlockRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // Set to ONCE or ALWAYS.
+  FailpointRecurrence recurrence = 2; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
+  string request_id = 3;
+}
+
+message InjectBlockResponse {}
+
+message AwaitBlockRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+}
+
+message AwaitBlockResponse {}
+
+message UnblockFailpointRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // A name from the declared error catalog. Set at most one of error_name and error_message.
+  google.protobuf.StringValue error_name = 2;
+  // A free-form error message. If both error fields are unset, the execution proceeds without an error.
+  google.protobuf.StringValue error_message = 3;
+
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not release another execution. Empty turns this off.
+  string request_id = 4;
+}
+
+message UnblockFailpointResponse {}
+
+message InjectPanicRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // Set to ONCE or ALWAYS.
+  FailpointRecurrence recurrence = 2;
+  // The message of the injected panic error.
+  string message = 3; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
+  string request_id = 4;
+}
+
+message InjectPanicResponse {}
+
+message InjectPauseRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // Set to ONCE or ALWAYS.
+  FailpointRecurrence recurrence = 2;
+  // The positive length of the pause.
+  google.protobuf.Duration duration = 3; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
+  string request_id = 4;
+}
+
+message InjectPauseResponse {}
+
+message EnableSwitchRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+  // Set to ONCE or ALWAYS.
+  FailpointRecurrence recurrence = 2; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
+  string request_id = 3;
+}
+
+message EnableSwitchResponse {}
+
+message DisableFailpointRequest {
+  // The key and scope of the registration.
+  Target target = 1;
+}
+
+message DisableFailpointResponse {}
+
+message DisableAllFailpointsRequest {}
+
+message DisableAllFailpointsResponse {}
+
+message ListFailpointsRequest {
+  // Maximum keys to return. The default is 50 and the maximum is 100.
+  int32 page_size = 1;
+  // Token returned by the previous page. Empty starts at the first key.
+  string page_token = 2;
+}
+
+message ListFailpointsResponse {
+  // Declared keys sorted by name.
+  repeated FailpointInfo failpoints = 1;
+  // Token for the next page. Empty when this is the last page.
+  string next_page_token = 2;
+}
+
+message ApplyRulesRequest {
+  // The data form of a failpoint rule set as a JSON object. Empty input or an empty rule set clears the rules.
+  string rules_json = 1;
+}
+
+message ApplyRulesResponse {}
+
+// FailpointService controls the failpoint registry of the process that receives the request.
+// It is for test environments only: whoever can reach it can change failpoints, hold or release
+// executions, or panic the process.
+service FailpointService {
+  // Configures a fault key to return an error.
+  rpc InjectReturn(InjectReturnRequest) returns (InjectReturnResponse);
+
+  // Holds executions at a fault key until release or context cancellation.
+  rpc InjectBlock(InjectBlockRequest) returns (InjectBlockResponse);
+
+  // Waits for the specified block to be reached.
+  rpc AwaitBlock(AwaitBlockRequest) returns (AwaitBlockResponse);
+
+  // Releases the longest-waiting execution held by the block registration at the exact target scope.
+  // The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+  rpc UnblockFailpoint(UnblockFailpointRequest) returns (UnblockFailpointResponse);
+
+  // Configures a fault key to panic with the given message.
+  rpc InjectPanic(InjectPanicRequest) returns (InjectPanicResponse);
+
+  // Delays executions at a fault key for a bounded duration.
+  rpc InjectPause(InjectPauseRequest) returns (InjectPauseResponse);
+
+  // Turns on a switch key.
+  rpc EnableSwitch(EnableSwitchRequest) returns (EnableSwitchResponse);
+
+  // Removes the remote registration for the specified key and scope.
+  rpc DisableFailpoint(DisableFailpointRequest) returns (DisableFailpointResponse);
+
+  // Removes all remote registrations from this process.
+  rpc DisableAllFailpoints(DisableAllFailpointsRequest) returns (DisableAllFailpointsResponse);
+
+  // Lists a page of declared keys and their matching registry entries.
+  rpc ListFailpoints(ListFailpointsRequest) returns (ListFailpointsResponse);
+
+  // Replaces the rule set of this process unless another source owns the rules.
+  rpc ApplyRules(ApplyRulesRequest) returns (ApplyRulesResponse);
+}
