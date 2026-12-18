@@ -40,6 +40,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -694,11 +695,6 @@ func TestGrantEagerActivityDispatchBatch(t *testing.T) {
 		{PriorityKey: 3, FairnessKey: "fairness-key-2"},
 	}
 	deployment := &deploymentpb.Deployment{SeriesName: "deployment", BuildId: "build-id"}
-	candidates := []eagerActivityCandidate{
-		{attr: &commandpb.ScheduleActivityTaskCommandAttributes{Priority: priorities[0]}},
-		{attr: &commandpb.ScheduleActivityTaskCommandAttributes{Priority: priorities[1]}},
-	}
-
 	testCases := []struct {
 		name     string
 		response *matchingservice.GrantEagerDispatchResponse
@@ -746,7 +742,7 @@ func TestGrantEagerActivityDispatchBatch(t *testing.T) {
 					require.Len(t, request.GetItems(), 2)
 					for index, item := range request.GetItems() {
 						require.Equal(t, int32(1), item.GetCount())
-						require.True(t, proto.Equal(priorities[index], item.GetPriority()))
+						protorequire.ProtoEqual(t, priorities[index], item.GetPriority())
 						require.Equal(t, "deployment", item.GetVersion().GetDeploymentName())
 						require.Equal(t, "build-id", item.GetVersion().GetBuildId())
 					}
@@ -763,8 +759,8 @@ func TestGrantEagerActivityDispatchBatch(t *testing.T) {
 				},
 				workflowTaskDeployment: deployment,
 				eagerActivityCandidates: []eagerActivityCandidate{
-					{attr: candidates[0].attr},
-					{attr: candidates[1].attr},
+					{activityInfo: &persistencespb.ActivityInfo{Priority: priorities[0]}},
+					{activityInfo: &persistencespb.ActivityInfo{Priority: priorities[1]}},
 				},
 			}
 			handler.grantEagerActivityDispatchBatch(
@@ -896,6 +892,9 @@ func TestHandleEagerActivityCandidatesPartialGrant(t *testing.T) {
 	ms := historyi.NewMockMutableState(ctrl)
 	shardCtx := historyi.NewMockShardContext(ctrl)
 	matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+	workflowPriority := &commonpb.Priority{PriorityKey: 3, FairnessKey: "tenant", FairnessWeight: 2}
+	activityPriority := &commonpb.Priority{PriorityKey: 1}
+	wantOverriddenPriority := &commonpb.Priority{PriorityKey: 1, FairnessKey: "tenant", FairnessWeight: 2}
 	attrs := []*commandpb.ScheduleActivityTaskCommandAttributes{
 		{
 			ActivityId:   "granted-activity",
@@ -911,14 +910,15 @@ func TestHandleEagerActivityCandidatesPartialGrant(t *testing.T) {
 			ActivityId:   "second-granted-activity",
 			ActivityType: &commonpb.ActivityType{Name: "activity-type"},
 			TaskQueue:    &taskqueuepb.TaskQueue{Name: "activity-task-queue"},
+			Priority:     activityPriority,
 		},
 	}
 	activityInfos := []*persistencespb.ActivityInfo{
 		{ScheduledEventId: 11, ActivityId: attrs[0].GetActivityId(), Attempt: 1, TaskQueue: "activity-task-queue"},
 		{ScheduledEventId: 12, ActivityId: attrs[1].GetActivityId(), Attempt: 1, TaskQueue: "activity-task-queue"},
-		{ScheduledEventId: 13, ActivityId: attrs[2].GetActivityId(), Attempt: 1, TaskQueue: "activity-task-queue"},
+		{ScheduledEventId: 13, ActivityId: attrs[2].GetActivityId(), Attempt: 1, TaskQueue: "activity-task-queue", Priority: activityPriority},
 	}
-	executionInfo := &persistencespb.WorkflowExecutionInfo{NamespaceId: "namespace-id", WorkflowId: "workflow-id"}
+	executionInfo := &persistencespb.WorkflowExecutionInfo{NamespaceId: "namespace-id", WorkflowId: "workflow-id", Priority: workflowPriority}
 	executionState := &persistencespb.WorkflowExecutionState{RunId: "run-id"}
 	clock := &clockspb.VectorClock{ClusterId: 1, ShardId: 2, Clock: 3}
 
@@ -942,6 +942,8 @@ func TestHandleEagerActivityCandidatesPartialGrant(t *testing.T) {
 	matchingClient.EXPECT().GrantEagerDispatch(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, request *matchingservice.GrantEagerDispatchRequest, _ ...grpc.CallOption) (*matchingservice.GrantEagerDispatchResponse, error) {
 			require.Len(t, request.GetItems(), 3)
+			protorequire.ProtoEqual(t, workflowPriority, request.GetItems()[0].GetPriority())
+			protorequire.ProtoEqual(t, wantOverriddenPriority, request.GetItems()[2].GetPriority())
 			return &matchingservice.GrantEagerDispatchResponse{Items: []*matchingservice.GrantEagerDispatchResponse_Item{
 				{GrantedCount: 1},
 				{},
@@ -977,6 +979,8 @@ func TestHandleEagerActivityCandidatesPartialGrant(t *testing.T) {
 	require.Len(t, response.GetActivityTasks(), 2)
 	require.Equal(t, attrs[0].GetActivityId(), response.GetActivityTasks()[0].GetActivityId())
 	require.Equal(t, attrs[2].GetActivityId(), response.GetActivityTasks()[1].GetActivityId())
+	protorequire.ProtoEqual(t, workflowPriority, response.GetActivityTasks()[0].GetPriority())
+	protorequire.ProtoEqual(t, wantOverriddenPriority, response.GetActivityTasks()[1].GetPriority())
 }
 
 func TestHandleEagerActivityCandidatesDispatchCheckDisabled(t *testing.T) {
