@@ -138,7 +138,7 @@ func (s *failpointSuite) TestRecurrence() {
 					defer fp.Disable()
 					var waitBlocked func(context.Context) error
 					if action == "block" {
-						waitBlocked = fp.Block(failpoint.Once)
+						waitBlocked = fp.Block(failpoint.Once).WaitBlocked
 					} else {
 						fp.Pause(time.Minute, failpoint.Once)
 					}
@@ -408,10 +408,10 @@ func (s *failpointSuite) TestBlock() {
 	s.Run("retired at configuration", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			fp := failpoint.New(testFault)
-			waitBlocked := fp.Block(failpoint.Times(0))
+			waitBlocked := fp.Block(failpoint.Times(0)).WaitBlocked
 			ctx, cancel := context.WithTimeout(s.Context(), time.Second)
 			defer cancel()
-			s.ErrorIs(waitBlocked(ctx), failpoint.ErrNotBlocking)
+			s.ErrorIs(waitBlocked(ctx), failpoint.ErrNotBlocked)
 			fp.Disable()
 		})
 	})
@@ -419,7 +419,7 @@ func (s *failpointSuite) TestBlock() {
 	s.Run("wait before and after arrival", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			waitBlocked := fp.Block()
+			waitBlocked := fp.Block().WaitBlocked
 			defer fp.Disable()
 
 			// The wait function waits until an execution arrives.
@@ -449,21 +449,6 @@ func (s *failpointSuite) TestBlock() {
 		})
 	})
 
-	s.Run("arrival wins over release", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
-		ctx, cancel := context.WithCancel(s.Context())
-		cancel()
-		// Make arrival and release observable before the wait selects between them.
-		waitCtx := waitContext{s.Context(), func() {
-			s.ErrorIs(testFault.Fail(ctx, registry), context.Canceled)
-			fp.Disable()
-		}}
-		for range 32 {
-			waitBlocked := fp.Block()
-			s.NoError(waitBlocked(waitCtx))
-		}
-	})
-
 	for _, tc := range []struct {
 		name    string
 		release func(*failpoint.Failpoint[error], context.CancelFunc)
@@ -472,12 +457,12 @@ func (s *failpointSuite) TestBlock() {
 		{
 			name:    "disable before arrival",
 			release: func(fp *failpoint.Failpoint[error], _ context.CancelFunc) { fp.Disable() },
-			want:    failpoint.ErrNotBlocking,
+			want:    failpoint.ErrNotBlocked,
 		},
 		{
 			name:    "rearm before arrival",
 			release: func(fp *failpoint.Failpoint[error], _ context.CancelFunc) { fp.Block() },
-			want:    failpoint.ErrNotBlocking,
+			want:    failpoint.ErrNotBlocked,
 		},
 		{
 			name:    "context canceled",
@@ -489,7 +474,7 @@ func (s *failpointSuite) TestBlock() {
 			s.Synctest(func(s *failpointSuite) {
 				// A block that no execution arrives at.
 				fp := failpoint.New(testFault)
-				waitBlocked := fp.Block()
+				waitBlocked := fp.Block().WaitBlocked
 				defer fp.Disable()
 
 				// The wait function is called and keeps waiting.
@@ -505,34 +490,6 @@ func (s *failpointSuite) TestBlock() {
 			})
 		})
 	}
-}
-
-type waitContext struct {
-	context.Context
-	beforeDone func()
-}
-
-func (c waitContext) Done() <-chan struct{} {
-	c.beforeDone()
-	return c.Context.Done()
-}
-
-func (s *failpointSuite) TestBlockContext() {
-	s.Synctest(func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
-		waitBlocked := fp.Block()
-		defer fp.Disable()
-		ctx, cancel := context.WithCancel(s.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- testFault.FailWith(ctx, registry, 21) }()
-		s.NoError(waitBlocked(s.Context()))
-		synctest.Wait()
-		s.Empty(done)
-
-		cancel()
-		s.ErrorIs(s.Rcv(done), context.Canceled)
-	})
 }
 
 func (s *failpointSuite) TestPause() {
@@ -602,6 +559,261 @@ func (s *failpointSuite) TestPause() {
 	})
 }
 
+func (s *failpointSuite) TestGate() {
+	s.Run("releases one execution at a time", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+			events := make(chan failpoint.Event, 2)
+			defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events <- event })()
+
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			synctest.Wait()
+			s.EqualValues(2, fp.TotalFires())
+			for range 2 {
+				s.Equal(failpoint.Fire{KeyName: testFault.Name(), Action: failpoint.ActionBlock}, s.Rcv(events))
+			}
+			s.Empty(first)
+			s.Empty(second)
+
+			// The longest-waiting execution is released first, with the error that the test chose.
+			gate.UnblockOne(errBoom)
+			synctest.Wait()
+			s.Len(first, 1)
+			s.ErrorIs(s.Rcv(first), errBoom)
+			s.Empty(second)
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(second))
+		})
+	})
+
+	s.Run("the failpoint releases and waits on its current gate", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			s.ErrorIs(fp.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+			s.Rcv(fp.Blocked())
+			fp.UnblockOne(nil)
+
+			fp.Block()
+			defer fp.Disable()
+			held := fp.Blocked()
+			result := make(chan error, 1)
+			go func() { result <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(fp.WaitBlocked(s.Context()))
+			s.Rcv(held)
+			s.Empty(result)
+
+			fp.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(result), errBoom)
+
+			fp.Disable()
+			s.ErrorIs(fp.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("drops a canceled execution and disabling releases the rest", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			canceled, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			first := make(chan error, 1)
+			go func() { first <- testFault.Fail(canceled, registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			synctest.Wait()
+			s.Empty(first)
+			cancel()
+			s.ErrorIs(s.Rcv(first), context.Canceled)
+
+			// The canceled execution left the gate, so a release goes to the next one.
+			pending := make(chan error, 2)
+			for range 2 {
+				go func() { pending <- testFault.Fail(s.Context(), registry) }()
+			}
+			synctest.Wait()
+			gate.UnblockOne(errBang)
+			s.ErrorIs(s.Rcv(pending), errBang)
+			s.Empty(pending)
+
+			// Disabling releases the execution that is still held, and waiting for another ends at once.
+			fp.Disable()
+			s.NoError(s.Rcv(pending))
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("skips a canceled waiter still queued when releasing one", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block(failpoint.Times(2))
+			defer fp.Disable()
+
+			firstCtx, cancelFirst := context.WithCancel(s.Context())
+			defer cancelFirst()
+			resumeCtx, resumeFirst := context.WithCancel(s.Context())
+			defer resumeFirst()
+			firstQueued := make(chan struct{})
+			defer registry.OnEvent(func(ctx context.Context, _ failpoint.Event) {
+				if ctx == firstCtx {
+					// Pause after enqueueing so the first execution cannot remove itself on cancellation.
+					close(firstQueued)
+					<-resumeCtx.Done()
+				}
+			})()
+
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(firstCtx, registry) }()
+			s.Rcv(firstQueued)
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			synctest.Wait()
+			s.EqualValues(2, fp.TotalFires())
+
+			cancelFirst()
+			gate.UnblockOne(errBang)
+			s.ErrorIs(s.Rcv(second), errBang)
+			resumeFirst()
+			s.ErrorIs(s.Rcv(first), context.Canceled)
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("tells in a select when it holds an execution", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			// Nothing is held, so waiting ends with the context.
+			waitCtx, cancelWait := context.WithCancel(s.Context())
+			cancelWait()
+			s.ErrorIs(gate.WaitBlocked(waitCtx), context.Canceled)
+
+			// Blocked waits for the next arrival while nothing is held, and is closed at once while something is.
+			next := gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed with nothing held")
+			default:
+			}
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(s.Context(), registry) }()
+			s.Rcv(next)
+			s.Rcv(gate.Blocked())
+
+			// After a release, the gate holds nothing again until the next arrival.
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(first))
+			next = gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed after the release")
+			default:
+			}
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			s.Rcv(next)
+			fp.Disable()
+			s.NoError(s.Rcv(second))
+
+			// A gate of a disabled failpoint holds nothing for good, so waiting does not block.
+			s.Rcv(gate.Blocked())
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("falls through for an execution a When predicate rejects", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, general := registryWithFailpoint(testFault)
+			general.Return(errBang)
+			scoped := failpoint.New(testFault)
+			registry.Set(scoped, tenant.Matches("acme"))
+			gate := scoped.Block(failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+			defer scoped.Disable()
+
+			s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
+			s.Zero(scoped.TotalFires())
+
+			done := make(chan error, 1)
+			go func() { done <- testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			s.ErrorIs(testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")), errBang)
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(done))
+			s.EqualValues(1, scoped.TotalFires())
+		})
+	})
+
+	s.Run("does not show an execution whose context ended before it arrived", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			ended, cancel := context.WithCancel(s.Context())
+			cancel()
+			s.ErrorIs(testFault.Fail(ended, registry), context.Canceled)
+			s.EqualValues(1, fp.TotalFires())
+
+			// Nothing is held, so neither a wait nor a release finds the execution.
+			s.ErrorIs(gate.WaitBlocked(ended), context.Canceled)
+			next := gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed by an execution that was never held")
+			default:
+			}
+			gate.UnblockOne(errBoom)
+		})
+	})
+
+	s.Run("keeps no entry of an execution that panics before it is held", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			remove := registry.OnEvent(func(context.Context, failpoint.Event) { panic("handler") })
+			s.PanicsWithValue("handler", func() { _ = testFault.Fail(s.Context(), registry) })
+			remove()
+
+			// The stale entry would be held, and would take the release of the next execution.
+			ended, cancel := context.WithCancel(s.Context())
+			cancel()
+			s.ErrorIs(gate.WaitBlocked(ended), context.Canceled)
+			second := make(chan error, 1)
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(second), errBoom)
+		})
+	})
+
+	s.Run("ends once a Once gate released its execution", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block(failpoint.Once)
+			defer fp.Disable()
+
+			done := make(chan error, 1)
+			go func() { done <- testFault.Fail(s.Context(), registry) }()
+			// The failpoint fired for the last time, but its execution is still held.
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(done))
+
+			// Nothing can arrive any more, so waiting ends instead of waiting for ever.
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+			s.Rcv(gate.Blocked())
+		})
+	})
+}
+
 func (s *failpointSuite) TestRelease() {
 	for _, tc := range []struct {
 		name    string
@@ -636,11 +848,19 @@ func (s *failpointSuite) TestRelease() {
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
 				},
 				{
+					name:      "gate",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
+				},
+				{
 					name:      "pause",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Pause(time.Hour) },
 				},
 				{
 					name:      "block once",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
+				},
+				{
+					name:      "gate once",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
 				},
 				{
@@ -654,7 +874,7 @@ func (s *failpointSuite) TestRelease() {
 						action.configure(fp)
 						defer fp.Disable()
 
-						// An execution is held by the block or pause.
+						// An execution is held by the block, gate, or pause.
 						ctx := s.Context()
 						done := make(chan error, 1)
 						go func() { done <- testFault.Fail(ctx, registry) }()
