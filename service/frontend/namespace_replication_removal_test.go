@@ -20,7 +20,6 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
@@ -121,7 +120,7 @@ func TestAuthoritativeRemovalConvergesUnderReorderingAndContention(t *testing.T)
 				admitter = rejectRemovalAdmitter{}
 			}
 			handler := &AdminHandler{logger: log.NewNoopLogger(), clusterMetadata: clusters,
-				namespaceMutationExecutor: nsreplication.NewMutationTaskExecutor("cellC", metadata, nsreplication.NewDefaultMutationDataMerger(nsreplication.NewNoopDataMerger()), admitter, log.NewNoopLogger(), testhooks.TestHooks{}),
+				namespaceMutationExecutor: nsreplication.NewMutationTaskExecutor("cellC", metadata, nsreplication.NewDefaultMutationDataMerger(nsreplication.NewNoopDataMerger()), admitter, log.NewNoopLogger(), nil),
 			}
 			for _, removed := range []bool{tc.removalFirst, !tc.removalFirst} {
 				payload, err := nsreplication.MarshalNamespaceTask(removalTestTask(removed))

@@ -25,12 +25,15 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -148,7 +151,7 @@ func (t *hrsuTest) newHrsuTestCluster(ns string, cluster *testcore.TestCluster) 
 	// Buffer namespace replication tasks so tests can inspect and release them in a controlled order.
 	cluster.InjectHook(
 		t.s.T(),
-		testhooks.NewHook(testhooks.NamespaceReplicationTaskInterceptor, func(
+		testonlyfailpoint.NewValueHook(nsreplication.NamespaceReplicationTaskInterceptor, func(
 			_ context.Context,
 			task *replicationspb.NamespaceTaskAttributes,
 			execute func() error,
@@ -158,7 +161,7 @@ func (t *hrsuTest) newHrsuTestCluster(ns string, cluster *testcore.TestCluster) 
 				execute: execute,
 			}
 			return nil
-		}),
+		}, failpointscope.NamespaceName.Matches[namespace.Name]),
 		namespace.Name(ns),
 	)
 
@@ -174,7 +177,7 @@ func (t *hrsuTest) newHrsuTestCluster(ns string, cluster *testcore.TestCluster) 
 			c.inboundHistoryReplicationTasks <- historyTask
 			return <-historyTask.result
 		}),
-		testhooks.GlobalScope,
+		testonlyfailpoint.GlobalScope,
 	)
 	return c
 }

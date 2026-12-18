@@ -14,7 +14,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 )
@@ -89,7 +88,7 @@ func TestNamespaceMutationExecutorUsesMutationDataMerger(t *testing.T) {
 		log.NewNoopLogger(),
 		wideevents.NoopLogger(),
 		metrics.NoopMetricsHandler,
-		testhooks.TestHooks{},
+		nil,
 		nsreplication.NewDefaultRepairPolicy(),
 	)
 	_, err := executor.ExecuteWithOutcome(t.Context(), removalTestTask(false), nsreplication.MutationApplyOptions{})

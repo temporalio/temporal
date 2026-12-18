@@ -2,10 +2,7 @@
 
 package testonlyfailpoint
 
-import (
-	"strings"
-	"sync"
-)
+import "sync"
 
 type legacyBinding[S any] struct {
 	name    string
@@ -45,9 +42,6 @@ func bindLegacyKey[T any, S any](key Key[T, S], binding legacyBinding[S]) {
 }
 
 func rememberLegacyValueKey[T any](name string, key ValueKey[T]) {
-	if !strings.HasPrefix(name, "testhooks.") {
-		return
-	}
 	legacyMu.Lock()
 	defer legacyMu.Unlock()
 	legacyValues[name] = key
