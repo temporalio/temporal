@@ -165,8 +165,11 @@ func ReleaseVerdict(in ReleaseInput) Verdict {
 	return v
 }
 
-// passiveReleaseFromMark: history.syncReplicationPassiveReleaseFromMark (default off while the
-// membership model's P_mark_f trace is triaged).
+// passiveReleaseFromMark: history.syncReplicationPassiveReleaseFromMark (default on). Precondition SRV-7:
+// every history host of EVERY member cluster (passives included) applies a membership change before the
+// control plane catches a new member up, makes it failover-eligible, or tears an old member down. A host
+// whose view is stale can release against the old set (e.g. the receiving side on {A,B}); that is safe
+// only because no newly added member can become active before every host has refreshed.
 func passiveReleaseFromMark(shard historyi.ShardContext, view *namespace.Namespace) bool {
 	f := shard.GetConfig().SyncReplicationPassiveReleaseFromMark
 	return f != nil && view != nil && f(view.Name().String())

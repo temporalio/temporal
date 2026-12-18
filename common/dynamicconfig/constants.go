@@ -3670,12 +3670,14 @@ never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets t
 	)
 	SyncReplicationPassiveReleaseFromMark = NewNamespaceBoolSetting(
 		"history.syncReplicationPassiveReleaseFromMark",
-		false,
+		true,
 		`SyncReplicationPassiveReleaseFromMark lets a NON-active member release its local readers (close visibility,
 long-poll masking) from the active's durable per-member mark (ReplicationBarrier.confirmed_clusters), and send re-mark
-hints when the mark does not cover its view. Default false while the membership model's P_mark_f trace is triaged:
-non-active members then never release from the mark (with three or more members, their local readers stay held; with
-two, the receiving-side rule applies as before). The active's own gates and replies are unaffected.`,
+hints when the mark does not cover its view. Default true (the P_mark_f trace was the SRV-7 precondition, not the mark).
+Safe only under SRV-7: every history host of EVERY member cluster has applied a membership change before catch-up,
+failover eligibility, or teardown. Set false to make non-active members never release from the mark (with three or
+more members their local readers then stay held; with two, the receiving-side rule applies). The active's own gates
+and replies are unaffected.`,
 	)
 	SyncReplicationChildInheritsParent = NewNamespaceBoolSetting(
 		"history.syncReplicationChildInheritsParent",
