@@ -121,7 +121,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("an error on the before key skips the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.Before())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.Before())
 		fp.Return(errWrapperFault)
 		var runs int
 		value, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 7, nil))
@@ -129,7 +129,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("an error on the after key replaces the result of the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		var runs int
 		value, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 7, nil))
@@ -137,7 +137,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("the after key fires when the call failed", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		var runs int
 		_, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 0, errWrapperCall))
@@ -209,7 +209,7 @@ func (s *wrapperSuite) TestAfterKeyOfFailpointsAddressedAtStart() {
 			})
 
 			s.Run("removed during the call", func(s *wrapperSuite) {
-				registry, fp := registryWithFailpoint(testWrapper.After())
+				registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 				fp.Return(errWrapperFault)
 				s.NoError(tc.wrap(s.Context(), registry, func() { fp.Disable() }))
 				s.Zero(fp.TotalFires())
@@ -221,7 +221,7 @@ func (s *wrapperSuite) TestAfterKeyOfFailpointsAddressedAtStart() {
 func (s *wrapperSuite) TestExactOnlyWrapperRegistered() {
 	for _, key := range []failpoint.FaultKey{exactOnlyWrapper.Before(), exactOnlyWrapper.After()} {
 		s.Run("registered "+key.Name(), func(s *wrapperSuite) {
-			registry, fp := registryWithFailpoint(key)
+			registry, fp := registryWithFailpoint(s.T(), key)
 			fp.Return(errWrapperFault)
 			_, err := exactOnlyWrapper.Wrap(s.Context(), registry, nil, func() (int, error) { return 7, nil })
 			s.ErrorIs(err, errWrapperFault)
@@ -247,14 +247,14 @@ func (s *wrapperSuite) TestDo() {
 	})
 
 	s.Run("an error on the before key skips the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.Before())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.Before())
 		fp.Return(errWrapperFault)
 		runs, err := run(s.Context(), registry, nil)
 		s.Equal([2]any{errWrapperFault, 0}, [2]any{err, runs})
 	})
 
 	s.Run("the after key fires when the call failed and replaces its error", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		runs, err := run(s.Context(), registry, errWrapperCall)
 		s.Equal([2]any{errWrapperFault, 1}, [2]any{err, runs})

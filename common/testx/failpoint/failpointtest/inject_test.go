@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
@@ -59,6 +60,37 @@ type injectSuite struct {
 
 func TestInjectSuite(t *testing.T) {
 	parallelsuite.Run(t, &injectSuite{})
+}
+
+func (s *injectSuite) TestNewRegistryCleanup() {
+	s.Synctest(func(s *injectSuite) {
+		rec := &recordingTB{TB: s.T()}
+		registry := failpointtest.NewRegistry(rec)
+		other := failpointtest.NewRegistry(s.T())
+		for _, r := range []*failpoint.Registry{registry, other} {
+			fp := failpoint.New(faultKey)
+			fp.Block()
+			r.Set(fp, failpoint.AnyScope)
+			defer fp.Disable()
+		}
+
+		ctx := s.Context()
+		done, otherDone := make(chan error, 1), make(chan error, 1)
+		go func() { done <- faultKey.Fail(ctx, registry) }()
+		go func() { otherDone <- faultKey.Fail(ctx, other) }()
+		synctest.Wait()
+		s.Empty(done)
+		s.Empty(otherDone)
+
+		s.Len(rec.cleanups, 1)
+		rec.finish()
+		synctest.Wait()
+		s.Len(done, 1)
+		s.NoError(s.Rcv(done))
+		s.False(registry.Configured())
+		s.Empty(otherDone)
+		s.True(other.Configured())
+	})
 }
 
 func (s *injectSuite) TestInjectContext() {
