@@ -26,6 +26,12 @@ func (c *queryConverter) GetDatetimeFormat() string {
 	return "2006-01-02 15:04:05.999999-07:00"
 }
 
+// BuildStringLiteral returns a string literal for the value. SQLite treats backslashes in
+// string literals literally, so only single quotes must be escaped.
+func (c *queryConverter) BuildStringLiteral(value string) *query.UnsafeSQLString {
+	return query.NewUnsafeSQLString(strings.ReplaceAll(value, "'", "''"))
+}
+
 func (c *queryConverter) GetCoalesceCloseTimeExpr() sqlparser.Expr {
 	return query.NewFuncExpr(
 		"coalesce",

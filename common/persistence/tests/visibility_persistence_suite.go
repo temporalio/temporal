@@ -835,6 +835,71 @@ func (s *VisibilityPersistenceSuite) TestFilteringByWorkflowID() {
 	)
 }
 
+func (s *VisibilityPersistenceSuite) TestFilteringByWorkflowIDWithSpecialChars() {
+	testNamespaceUUID := namespace.ID(uuid.NewString())
+	startTime := time.Now()
+
+	testCases := []struct {
+		workflowID string
+		// literal is the query string literal matching workflowID.
+		literal string
+		// prefixLiteral is the query string literal matching a prefix of workflowID.
+		prefixLiteral string
+	}{
+		{workflowID: `wid-foo\bar`, literal: `'wid-foo\\bar'`, prefixLiteral: `'wid-foo\\'`},
+		{workflowID: `wid-say "hi"`, literal: `'wid-say "hi"'`, prefixLiteral: `'wid-say "'`},
+		{workflowID: "wid-foo\nbar", literal: `'wid-foo\nbar'`, prefixLiteral: `'wid-foo\n'`},
+		{workflowID: "wid-foo\tbar", literal: `'wid-foo\tbar'`, prefixLiteral: `'wid-foo\t'`},
+		{workflowID: "wid-it's", literal: `'wid-it''s'`, prefixLiteral: `'wid-it'''`},
+		{workflowID: `wid-x\' OR 1=1 --`, literal: `'wid-x\\'' OR 1=1 --'`, prefixLiteral: `'wid-x\\'''`},
+	}
+
+	records := make(map[string]*manager.RecordWorkflowExecutionStartedRequest, len(testCases))
+	for _, tc := range testCases {
+		records[tc.workflowID] = s.createOpenWorkflowRecord(
+			testNamespaceUUID,
+			tc.workflowID,
+			"visibility-workflow",
+			startTime,
+			startTime,
+			"test-queue",
+		)
+	}
+
+	for _, tc := range testCases {
+		for _, query := range []string{
+			fmt.Sprintf("%s = %s", sadefs.WorkflowID, tc.literal),
+			fmt.Sprintf("%s IN (%s)", sadefs.WorkflowID, tc.literal),
+			fmt.Sprintf("%s STARTS_WITH %s", sadefs.WorkflowID, tc.prefixLiteral),
+		} {
+			s.assertListWorkflowExecutions(
+				&manager.ListWorkflowExecutionsRequestV2{
+					NamespaceID: testNamespaceUUID,
+					PageSize:    len(testCases),
+					Query:       query,
+				},
+				func(t require.TestingT, resp *manager.ListWorkflowExecutionsResponse, err error) {
+					require.NoError(t, err, query)
+					require.Len(t, resp.Executions, 1, query)
+					s.assertOpenExecutionEquals(t, records[tc.workflowID], resp.Executions[0])
+				},
+			)
+		}
+
+		query := fmt.Sprintf("%s != %s", sadefs.WorkflowID, tc.literal)
+		s.assertCountWorkflowExecutions(
+			&manager.CountWorkflowExecutionsRequest{
+				NamespaceID: testNamespaceUUID,
+				Query:       query,
+			},
+			func(t require.TestingT, resp *manager.CountWorkflowExecutionsResponse, err error) {
+				require.NoError(t, err, query)
+				require.Equal(t, int64(len(testCases)-1), resp.Count, query)
+			},
+		)
+	}
+}
+
 // TestFilteringByStatus test
 func (s *VisibilityPersistenceSuite) TestFilteringByStatus() {
 	testNamespaceUUID := namespace.ID(uuid.NewString())
