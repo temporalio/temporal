@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/effect"
 	"go.temporal.io/server/common/future"
 	"go.temporal.io/server/common/payloads"
@@ -32,6 +33,8 @@ const (
 	skipAlreadySent             = false
 )
 
+// The fixtures below are shared by parallel tests. Marshaling writes a message's internal size cache,
+// so helpers that send a fixture to an Update must marshal a clone of it.
 var (
 	rejectionFailure = &failurepb.Failure{Message: "rejection failure"}
 	rejectionOutcome = &updatepb.Outcome{Value: &updatepb.Outcome_Failure{Failure: rejectionFailure}}
@@ -762,7 +765,7 @@ func TestUpdateState(t *testing.T) {
 
 					err = upd.OnProtocolMessage(&protocolpb.Message{
 						Body: MarshalAny(t, &updatepb.Response{
-							Outcome: failureOutcome,
+							Outcome: common.CloneProto(failureOutcome),
 						}),
 					}, store)
 					require.ErrorAs(t, err, &invalidArg)
@@ -1061,7 +1064,7 @@ func reject(t *testing.T, store mockEventStore, upd *update.Update) error {
 				Meta:  &updatepb.Meta{UpdateId: upd.ID()},
 				Input: &updatepb.Input{Name: "not_empty"},
 			},
-			Failure: rejectionFailure,
+			Failure: common.CloneProto(rejectionFailure),
 		})}, store)
 }
 
@@ -1118,7 +1121,7 @@ func respondSuccess(t *testing.T, store mockEventStore, upd *update.Update) erro
 	return upd.OnProtocolMessage(&protocolpb.Message{
 		Body: MarshalAny(t, &updatepb.Response{
 			Meta:    &updatepb.Meta{UpdateId: upd.ID()},
-			Outcome: successOutcome,
+			Outcome: common.CloneProto(successOutcome),
 		})}, store)
 }
 
@@ -1127,7 +1130,7 @@ func respondFailure(t *testing.T, store mockEventStore, upd *update.Update) erro
 	return upd.OnProtocolMessage(&protocolpb.Message{
 		Body: MarshalAny(t, &updatepb.Response{
 			Meta:    &updatepb.Meta{UpdateId: upd.ID()},
-			Outcome: failureOutcome,
+			Outcome: common.CloneProto(failureOutcome),
 		})}, store)
 }
 

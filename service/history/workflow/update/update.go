@@ -324,10 +324,11 @@ func (u *Update) abort(
 			return
 		}
 
-		// If Update was aborted without being accepted,
-		// then accepted future must be also set with failure/error.
-		const preAcceptedStates = stateSet(stateCreated | stateProvisionallyAdmitted | stateAdmitted | stateSent | stateProvisionallyAccepted)
-		if prevState.Matches(preAcceptedStates) {
+		// If acceptance was never published, then the accepted future must be also set with failure/error.
+		// This covers Updates aborted before acceptance and provisional states that the registry clear
+		// aborts before a failed write rolls them back, e.g. a provisional rejection or a provisional
+		// acceptance followed by a completion in the same WFT. An already published acceptance is kept.
+		if !u.accepted.Ready() {
 			u.accepted.(*future.FutureImpl[*failurepb.Failure]).Set(abortFailure, abortErr)
 		}
 	})
