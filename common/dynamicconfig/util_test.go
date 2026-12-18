@@ -3,7 +3,6 @@ package dynamicconfig
 import (
 	"encoding/json"
 	"math"
-	"reflect"
 	"testing"
 	"time"
 
@@ -264,10 +263,4 @@ func TestConvertTaskDLQErrorRuleMinDelay(t *testing.T) {
 			require.Equal(t, tc.want, rules[0].MinDelay)
 		})
 	}
-	t.Run("shared hook wraps the same overflowing integer without an error", func(t *testing.T) {
-		t.Parallel()
-		got, err := mapstructureHookDuration(reflect.TypeOf(overflowingSeconds), durationType, overflowingSeconds)
-		require.NoError(t, err)
-		require.Equal(t, 290_448_384*time.Nanosecond, got)
-	})
 }

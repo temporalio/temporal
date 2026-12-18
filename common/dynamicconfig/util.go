@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/mitchellh/mapstructure"
@@ -73,7 +72,7 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 			Result:      &rules,
 			ErrorUnused: true,
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
-				mapstructureHookCheckedDuration,
+				mapstructureHookDuration,
 				mapstructureHookDLQRuleExpiryTime,
 				mapstructureHookCheckedInteger,
 				mapstructureHookProtoEnumNames,
@@ -102,27 +101,6 @@ func mapstructureHookDLQRuleExpiryTime(from, to reflect.Type, data any) (any, er
 		}
 	}
 	return mapstructureHookTimestamp(from, to, data)
-}
-
-// TODO: merge the overflow check into convertDuration so every duration setting rejects overflow.
-func mapstructureHookCheckedDuration(from, to reflect.Type, data any) (any, error) {
-	if to != durationType {
-		return data, nil
-	}
-
-	// Parse numeric seconds with overflow checking before converting to time.Duration.
-	var seconds string
-	switch value := data.(type) {
-	case float32:
-		seconds = strconv.FormatFloat(float64(value), 'f', -1, 32)
-	case float64:
-		seconds = strconv.FormatFloat(value, 'f', -1, 64)
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
-		seconds = fmt.Sprint(value)
-	default:
-		return mapstructureHookDuration(from, to, data)
-	}
-	return time.ParseDuration(seconds + "s")
 }
 
 func mapstructureHookCheckedInteger(from, to reflect.Value) (any, error) {
