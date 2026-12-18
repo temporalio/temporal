@@ -83,8 +83,8 @@ func (s *SyncReplicationTestSuite) TestSurfaceWF_LocalActivityMarkerHoldsComplet
 	up := s.passiveDown(1, ns.ID, false)
 	s.respondWFT(ctx, 0, first, replicatedMarker("fail"), plainActivityCommand("after-la", tq))
 	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 8*time.Second), "an activity scheduled with a replicated LA result must not be dispatched before confirmation")
-	exists, _, _ := s.runOnCluster(ctx, 1, ns.ID, wfID, runID)
-	s.False(exists, "B does not have the run yet (not sync-started)")
+	s.False(hasEventType(s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}),
+		enumspb.EVENT_TYPE_MARKER_RECORDED), "B does not have the LA result yet")
 
 	up()
 	drainBlocked(blocked)

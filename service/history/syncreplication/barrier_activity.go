@@ -45,12 +45,17 @@ func CompleteBarrierActivity(ctx context.Context, shard historyi.ShardContext, w
 			heldAgain = true
 			return &api.UpdateWorkflowAction{Noop: true}, nil
 		}
-		started, err := ms.AddActivityTaskStartedEvent(ai, scheduledEventID, "server-completed-barrier", consts.IdentityHistoryService,
-			nil, nil, nil, "", nil)
-		if err != nil {
+		if _, err := ms.AddActivityTaskStartedEvent(ai, scheduledEventID, "server-completed-barrier", consts.IdentityHistoryService,
+			nil, nil, nil, "", nil); err != nil {
 			return nil, err
 		}
-		if _, err := ms.AddActivityTaskCompletedEvent(scheduledEventID, started.GetEventId(), &workflowservice.RespondActivityTaskCompletedRequest{
+		// With a retry policy the started event is transient (written together with the completion), so read the
+		// started id back from the activity info rather than from the returned event.
+		startedAI, ok := ms.GetActivityInfo(scheduledEventID)
+		if !ok {
+			return nil, consts.ErrActivityTaskNotFound
+		}
+		if _, err := ms.AddActivityTaskCompletedEvent(scheduledEventID, startedAI.StartedEventId, &workflowservice.RespondActivityTaskCompletedRequest{
 			Identity: consts.IdentityHistoryService,
 		}); err != nil {
 			return nil, err
