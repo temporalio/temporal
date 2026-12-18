@@ -437,6 +437,25 @@ func CurrentView(shard historyi.ShardContext, fallback *namespace.Namespace) *na
 	return fallback
 }
 
+// FailDispatchRetryAfter returns the reschedule cap for a held activity task that opted in to fail-fast
+// (fail_dispatch_at set): the time left until its fail-dispatch deadline plus a small epsilon, so the
+// task is retried right after the deadline and the activity is failed on time instead of one queue
+// backoff later (PERF-Q4a). ok is false when no held barrier has a fail-dispatch deadline.
+func FailDispatchRetryAfter(held []Pending, now time.Time) (time.Duration, bool) {
+	var best time.Time
+	for _, p := range held {
+		if at := p.Barrier.GetFailDispatchAt(); at != nil && (best.IsZero() || at.AsTime().Before(best)) {
+			best = at.AsTime()
+		}
+	}
+	if best.IsZero() {
+		return 0, false
+	}
+	return max(best.Sub(now), 0) + failDispatchEpsilon, true
+}
+
+const failDispatchEpsilon = 50 * time.Millisecond
+
 // ActiveHere reports whether this cluster's CURRENT namespace view says it is the active cluster for
 // the workflow (activeOnlyConfirm: only the active may reply CONFIRMED or release a gate).
 func ActiveHere(shard historyi.ShardContext, namespaceID, workflowID string) bool {

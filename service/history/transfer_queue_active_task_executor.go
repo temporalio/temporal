@@ -358,6 +358,10 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 			return syncreplication.FailUnconfirmedActivity(ctx, t.shardContext,
 				api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
 		}
+		if after, ok := syncreplication.FailDispatchRetryAfter(syncHeld, t.shardContext.GetTimeSource().Now()); ok && errors.Is(err, consts.ErrTaskRetry) {
+			// PERF-Q4a: retry no later than the fail-dispatch deadline, so the activity fails on time.
+			return &consts.TaskRetryAfterError{After: after}
+		}
 		return err
 	}
 	if len(syncPending) > 0 {

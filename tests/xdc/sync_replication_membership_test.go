@@ -387,3 +387,51 @@ func (s *SyncReplicationMembershipSuite) TestMember_SoleMemberReleasesHeldClose(
 	}, 3*time.Minute, time.Second)
 	s.T().Logf("sole-member release: every reader saw the close %v after the member list shrank", time.Since(started))
 }
+
+// PERF-Q4a: a replicated FAIL activity with FailDispatchAfter is failed with ReplicationUnavailable
+// within ~1s of the deadline while the passive is partitioned (workflow started before the partition),
+// not one queue backoff later (the held task is rescheduled at its own deadline).
+func (s *SyncReplicationMembershipSuite) TestMember_FailDispatchAfterFiresOnTime() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	ns := s.createNamespace(true, s.clusters[:2]) // {A, B}
+	nsID := s.nsID(ctx, ns)
+	tq := s.newTQ()
+	wfID := "member-faildispatch-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	wft := s.pollWFTEventually(ctx, 0, ns, tq, 30*time.Second)
+
+	// Partition the passive, then schedule the activity (FailDispatchAfter 16s: the ErrTaskRetry backoff
+	// alone would retry at ~14s and ~24s, i.e. fail ~8s late).
+	upB := s.passiveDown(1, nsID, false)
+	defer upB()
+	s.blockReplicationForWorkflow(1, wfID)
+	const failAfter = 16 * time.Second
+	s.respondWFT(ctx, 0, wft, syncActivityCommandFailAfter("act-fda", tq, 2000, failAfter.Milliseconds()))
+
+	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}
+	var scheduled, failed time.Time
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		scheduled, failed = time.Time{}, time.Time{}
+		for _, e := range s.getWorkflowHistory(ctx, t, 0, ns, exec) {
+			switch e.GetEventType() {
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+				scheduled = e.GetEventTime().AsTime()
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+				failed = e.GetEventTime().AsTime()
+				require.Equal(t, commonsr.ActivityUnavailableFailureType,
+					e.GetActivityTaskFailedEventAttributes().GetFailure().GetApplicationFailureInfo().GetType())
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+				require.FailNow(t, "a FAIL activity must never be dispatched unconfirmed")
+			}
+		}
+		require.False(t, failed.IsZero(), "the activity is failed at its FailDispatchAfter deadline")
+	}, time.Minute, 250*time.Millisecond)
+	late := failed.Sub(scheduled) - failAfter
+	s.T().Logf("FailDispatchAfter=%v: failed %v after scheduling (%v late)", failAfter, failed.Sub(scheduled), late)
+	s.GreaterOrEqual(late, time.Duration(0), "never before the deadline")
+	s.Less(late, 1500*time.Millisecond, "within ~1s of the deadline")
+	s.Nil(s.pollAT(ctx, 0, ns, tq, time.Second), "never dispatched")
+}
