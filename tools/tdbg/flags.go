@@ -98,6 +98,7 @@ var (
 	FlagListRPS                    = "list-rps"
 	FlagDelayThreshold             = "delay-threshold"
 	FlagIncludePaused              = "include-paused"
+	FlagClosed                     = "closed"
 	FlagQuiet                      = "quiet"
 	FlagMinPendingAge              = "min-pending-age"
 	FlagMaxHistoryPages            = "max-history-pages"

@@ -13,6 +13,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/searchattribute/sadefs"
@@ -385,4 +387,97 @@ func decodeNominalStartTime(payload *commonpb.Payload) (time.Time, bool) {
 	}
 	t, ok := raw.(time.Time)
 	return t, ok
+}
+
+// NewGRPCClosedScheduleLoader returns a ClosedScheduleLoader that lists closed schedules through the workflow-service
+// frontend and reads their CHASM state with the admin DescribeMutableState API. limiter paces DescribeMutableState
+// requests, while listLimiter paces ListWorkflowExecutions.
+func NewGRPCClosedScheduleLoader(
+	client workflowservice.WorkflowServiceClient,
+	adminClient adminservice.AdminServiceClient,
+	log io.Writer,
+	limiter, listLimiter *NamespaceRateLimiter,
+) ClosedScheduleLoader {
+	return &grpcClosedScheduleLoader{
+		client:      client,
+		adminClient: adminClient,
+		retrier:     &grpcRetrier{log: log},
+		limiter:     limiter,
+		listLimiter: listLimiter,
+	}
+}
+
+type grpcClosedScheduleLoader struct {
+	client      workflowservice.WorkflowServiceClient
+	adminClient adminservice.AdminServiceClient
+	retrier     *grpcRetrier
+	limiter     requestLimiter
+	listLimiter requestLimiter
+}
+
+// closedScheduleQuery selects V2 schedules that closed in [closedAfter, closedBefore). The TemporalNamespaceDivision
+// filter is what restricts results to CHASM schedulers.
+func closedScheduleQuery(closedAfter, closedBefore time.Time) string {
+	return fmt.Sprintf("TemporalNamespaceDivision = '%d' AND ExecutionStatus != 'Running' AND CloseTime >= %q AND CloseTime < %q",
+		chasm.SchedulerArchetypeID, closedAfter.UTC().Format(time.RFC3339), closedBefore.UTC().Format(time.RFC3339))
+}
+
+func (l *grpcClosedScheduleLoader) ListClosedSchedules(
+	ctx context.Context,
+	namespace string,
+	closedAfter, closedBefore time.Time,
+	yield func(ClosedSchedule) error,
+) error {
+	query := closedScheduleQuery(closedAfter, closedBefore)
+	var pageToken []byte
+	pageSize := int32(visibilityPageSize)
+	for {
+		var resp *workflowservice.ListWorkflowExecutionsResponse
+		err := l.retrier.page(ctx, fmt.Sprintf("ListWorkflowExecutions(%s closed schedules)", namespace), &pageSize, func() error {
+			if err := l.listLimiter.Wait(ctx, namespace); err != nil {
+				return err
+			}
+			var rpcErr error
+			resp, rpcErr = l.client.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+				Namespace:     namespace,
+				Query:         query,
+				PageSize:      pageSize,
+				NextPageToken: pageToken,
+			})
+			return rpcErr
+		})
+		if err != nil {
+			return err
+		}
+		for _, exec := range resp.GetExecutions() {
+			// CHASM scheduler executions use the schedule ID as their business (workflow) ID.
+			if err := yield(ClosedSchedule{ID: exec.GetExecution().GetWorkflowId(), RunID: exec.GetExecution().GetRunId()}); err != nil {
+				return err
+			}
+		}
+		if len(resp.GetNextPageToken()) == 0 {
+			return nil
+		}
+		pageToken = resp.GetNextPageToken()
+	}
+}
+
+func (l *grpcClosedScheduleLoader) LookupClosedSchedule(ctx context.Context, namespace, scheduleID, runID string) (ClosedScheduleState, error) {
+	var resp *adminservice.DescribeMutableStateResponse
+	err := l.retrier.do(ctx, fmt.Sprintf("DescribeMutableState(%s/%s)", namespace, scheduleID), func() error {
+		if err := l.limiter.Wait(ctx, namespace); err != nil {
+			return err
+		}
+		var rpcErr error
+		resp, rpcErr = l.adminClient.DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+			Namespace:   namespace,
+			Execution:   &commonpb.WorkflowExecution{WorkflowId: scheduleID, RunId: runID},
+			ArchetypeId: chasm.SchedulerArchetypeID,
+		})
+		return rpcErr
+	})
+	if err != nil {
+		return ClosedScheduleState{}, err
+	}
+	return decodeClosedScheduleState(resp.GetDatabaseMutableState())
 }

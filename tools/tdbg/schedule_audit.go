@@ -46,6 +46,9 @@ func AdminAuditSchedules(c *cli.Context, factory ClientFactory) error {
 		Executions:     scheduleaudit.NewGRPCExecutionLoader(wfClient, progress, listLimiter),
 		Stats:          stats,
 	}
+	if in.Closed {
+		auditor.Closed = scheduleaudit.NewGRPCClosedScheduleLoader(wfClient, factory.AdminClient(c), progress, limiter, listLimiter)
+	}
 
 	auditStart := time.Now()
 	rw := scheduleaudit.NewRowWriter(c.App.Writer, in.DelayThreshold)
@@ -71,8 +74,8 @@ func AdminAuditSchedules(c *cli.Context, factory ClientFactory) error {
 	}
 	summary := stats.Snapshot()
 	_, _ = fmt.Fprintf(progress,
-		"audit complete: %d listed, %d audited, %d skipped, %d flagged in %s\n",
-		summary.Listed, summary.Audited, summary.Skipped, flagged, time.Since(auditStart).Round(time.Second))
+		"audit complete: %d listed (%d closed), %d audited, %d skipped, %d flagged in %s\n",
+		summary.Listed, summary.ClosedListed, summary.Audited, summary.Skipped, flagged, time.Since(auditStart).Round(time.Second))
 	return nil
 }
 
@@ -92,6 +95,7 @@ type auditInputs struct {
 	ListRPS        int
 	DelayThreshold time.Duration
 	IncludePaused  bool
+	Closed         bool
 	Quiet          bool
 }
 
@@ -106,6 +110,7 @@ func parseAuditInputs(c *cli.Context) (*auditInputs, error) {
 		ListRPS:        c.Int(FlagListRPS),
 		DelayThreshold: c.Duration(FlagDelayThreshold),
 		IncludePaused:  c.Bool(FlagIncludePaused),
+		Closed:         c.Bool(FlagClosed),
 		Quiet:          c.Bool(FlagQuiet),
 	}
 	if in.Concurrency <= 0 {

@@ -34,6 +34,16 @@ type ScheduledTime struct {
 
 var errScheduledTimesExceededCap = errors.New("scheduled times exceeded cap (100k)")
 
+// scheduleNotFoundError is returned for an explicitly named schedule that DescribeSchedule couldn't find.
+type scheduleNotFoundError struct {
+	namespace  string
+	scheduleID string
+}
+
+func (e scheduleNotFoundError) Error() string {
+	return fmt.Sprintf("schedule %q not found in namespace %q", e.scheduleID, e.namespace)
+}
+
 // scheduledTimes returns the fires whose jittered fire time falls in (start, end]. It uses the server's spec compiler.
 //
 // jitterSeed must be the same seed the scheduler uses (see jitterSeed) so the returned Jittered times match the real
@@ -542,16 +552,20 @@ type Auditor struct {
 
 	Schedules  ScheduleLoader
 	Executions ExecutionLoader
-	Stats      *Stats
+	// Closed, when set, also audits the V2 schedules that closed in the window, up to their close time. Whole-namespace
+	// targets list them; an explicit schedule target that DescribeSchedule can't find is audited as a closed schedule.
+	Closed ClosedScheduleLoader
+	Stats  *Stats
 }
 
 // Stats summarizes schedules discovered and processed during an audit. Its methods are safe for concurrent namespace
 // workers and schedule jobs.
 type Stats struct {
-	mu      sync.Mutex
-	listed  int
-	audited int
-	skipped int
+	mu           sync.Mutex
+	listed       int
+	audited      int
+	skipped      int
+	closedListed int
 }
 
 // StatsSnapshot is a stable view of audit progress after the audit has completed.
@@ -559,6 +573,8 @@ type StatsSnapshot struct {
 	Listed  int
 	Audited int
 	Skipped int
+	// ClosedListed is how many of Listed are closed schedules.
+	ClosedListed int
 }
 
 func NewStats() *Stats {
@@ -592,13 +608,27 @@ func (s *Stats) addSkipped() {
 	s.mu.Unlock()
 }
 
+func (s *Stats) addClosedListed() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closedListed++
+	s.mu.Unlock()
+}
+
 func (s *Stats) Snapshot() StatsSnapshot {
 	if s == nil {
 		return StatsSnapshot{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return StatsSnapshot{Listed: s.listed, Audited: s.audited, Skipped: s.skipped}
+	return StatsSnapshot{
+		Listed:       s.listed,
+		Audited:      s.audited,
+		Skipped:      s.skipped,
+		ClosedListed: s.closedListed,
+	}
 }
 
 // Classification bucket names. Used as values in Result.Missed and as JSONL count keys.
@@ -653,6 +683,10 @@ type Result struct {
 	Matched  int
 	// Missed maps each unmatched nominal time to its category.
 	Missed map[time.Time]string
+
+	// Closed is set for a closed schedule, whose window ends at its close time. Starts left buffered when it closed are
+	// in Missed as idle_dropped, dropped_on_close, or unverified_on_close.
+	Closed *ClosedDetails
 }
 
 // ActionDelay decomposes how late one started action was, from four timestamps: the nominal (pre-jitter) time N, the
@@ -787,6 +821,10 @@ type scheduleJob struct {
 	windowStart time.Time // effective window start after retention clamping
 	scheduleID  string
 	explicit    bool
+	// closed marks a closed V2 schedule, read from its CHASM state instead of DescribeSchedule. runID is the closed
+	// run; empty reads the schedule ID's current execution.
+	closed bool
+	runID  string
 }
 
 type preparedJob struct {
@@ -794,6 +832,10 @@ type preparedJob struct {
 	entry       ScheduleEntry
 	scheduled   []ScheduledTime
 	auditStatus string
+	// windowEnd is the effective window end: Auditor.WindowEnd, or a closed schedule's close time if earlier.
+	windowEnd time.Time
+	// closedState is set for a closed schedule.
+	closedState *ClosedScheduleState
 }
 
 func (p preparedJob) scheduleChangedInWindow() bool {
@@ -1023,7 +1065,31 @@ func (a *Auditor) processNamespaceWork(
 		return err
 	}
 	if len(work.targets) == 1 && work.targets[0].ScheduleID == "" {
-		return a.fanOutNamespace(ctx, work.namespace, ns.info.ID, ns.windowStart, results)
+		listOpen := func(yield func(scheduleJob) error) error {
+			return a.Schedules.ListScheduleIDs(ctx, work.namespace, func(id string) error {
+				return yield(scheduleJob{namespace: work.namespace, namespaceID: ns.info.ID, windowStart: ns.windowStart, scheduleID: id})
+			})
+		}
+		if a.Closed == nil {
+			return a.fanOutNamespace(ctx, work.namespace, "schedules", listOpen, results)
+		}
+		listClosed := func(yield func(scheduleJob) error) error {
+			return a.Closed.ListClosedSchedules(ctx, work.namespace, ns.windowStart, a.WindowEnd, func(s ClosedSchedule) error {
+				a.Stats.addClosedListed()
+				return yield(scheduleJob{
+					namespace:   work.namespace,
+					namespaceID: ns.info.ID,
+					windowStart: ns.windowStart,
+					scheduleID:  s.ID,
+					closed:      true,
+					runID:       s.RunID,
+				})
+			})
+		}
+		var g errgroup.Group
+		g.Go(func() error { return a.fanOutNamespace(ctx, work.namespace, "schedules", listOpen, results) })
+		g.Go(func() error { return a.fanOutNamespace(ctx, work.namespace, "closed schedules", listClosed, results) })
+		return g.Wait()
 	}
 	jobs := make([]scheduleJob, 0, len(work.targets))
 	for _, target := range work.targets {
@@ -1038,15 +1104,20 @@ func (a *Auditor) processNamespaceWork(
 	return a.runBatch(ctx, jobs, results)
 }
 
-// fanOutNamespace pages schedule IDs into a fixed number of concurrent batches. Request limiters independently pace
-// describe and visibility calls. Backpressure keeps memory bounded regardless of namespace size.
-func (a *Auditor) fanOutNamespace(ctx context.Context, namespace, namespaceID string, windowStart time.Time, results chan<- Result) error {
+// fanOutNamespace pages the jobs list yields into a fixed number of concurrent batches. Request limiters independently
+// pace describe and visibility calls. Backpressure keeps memory bounded regardless of namespace size.
+func (a *Auditor) fanOutNamespace(
+	ctx context.Context,
+	namespace, what string,
+	list func(yield func(scheduleJob) error) error,
+	results chan<- Result,
+) error {
 	// A failed schedule must not cancel ListSchedules or retry backoff for its siblings. Only the caller's context
 	// cancels requests in this namespace; g.Wait reports the first schedule error after the in-flight work drains.
 	var g errgroup.Group
 	g.SetLimit(batchesPerNamespace)
 
-	_, _ = fmt.Fprintf(a.Progress, "  listing schedules in %s...\n", namespace)
+	_, _ = fmt.Fprintf(a.Progress, "  listing %s in %s...\n", what, namespace)
 	batch := make([]scheduleJob, 0, executionBatchSize)
 	flush := func() {
 		jobs := batch
@@ -1055,12 +1126,12 @@ func (a *Auditor) fanOutNamespace(ctx context.Context, namespace, namespaceID st
 			return a.runBatch(ctx, jobs, results)
 		})
 	}
-	listErr := a.Schedules.ListScheduleIDs(ctx, namespace, func(id string) error {
+	listErr := list(func(job scheduleJob) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		a.Stats.addListed()
-		batch = append(batch, scheduleJob{namespace: namespace, namespaceID: namespaceID, windowStart: windowStart, scheduleID: id})
+		batch = append(batch, job)
 		if len(batch) == executionBatchSize {
 			flush()
 		}
@@ -1071,7 +1142,7 @@ func (a *Auditor) fanOutNamespace(ctx context.Context, namespace, namespaceID st
 	}
 	waitErr := g.Wait()
 	if listErr != nil {
-		return fmt.Errorf("list schedules in %s: %w", namespace, listErr)
+		return fmt.Errorf("list %s in %s: %w", what, namespace, listErr)
 	}
 	return waitErr
 }
@@ -1081,6 +1152,14 @@ func (a *Auditor) runBatch(ctx context.Context, jobs []scheduleJob, results chan
 	var firstErr error
 	for _, job := range jobs {
 		p, err := a.prepareJob(ctx, job)
+		if _, ok := errors.AsType[scheduleNotFoundError](err); ok && a.Closed != nil {
+			// DescribeSchedule doesn't return closed schedules, so a named schedule it can't find may be one.
+			closedJob := job
+			closedJob.closed = true
+			if closedP, closedErr := a.prepareJob(ctx, closedJob); status.Code(closedErr) != codes.NotFound {
+				p, err = closedP, closedErr
+			}
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -1113,7 +1192,7 @@ func (a *Auditor) runBatch(ctx context.Context, jobs []scheduleJob, results chan
 		return fmt.Errorf("list executions in %s for %d schedules: %w", prepared[0].namespace, len(prepared), err)
 	}
 	for _, p := range prepared {
-		res := a.analyzeSchedule(p, entries[p.scheduleID])
+		res := a.analyzeSchedule(p, entries[p.scheduleID], queryStart)
 		a.Stats.addAudited()
 		select {
 		case results <- *res:
@@ -1190,11 +1269,14 @@ func (a *Auditor) clampToRetention(namespace string, retention time.Duration) ti
 
 // prepareJob describes and filters one schedule, then computes its expected fires before any visibility query.
 func (a *Auditor) prepareJob(ctx context.Context, job scheduleJob) (*preparedJob, error) {
+	if job.closed {
+		return a.prepareClosedJob(ctx, job)
+	}
 	entry, err := a.Schedules.LookupSchedule(ctx, job.namespace, job.scheduleID)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			if job.explicit {
-				return nil, fmt.Errorf("schedule %q not found in namespace %q", job.scheduleID, job.namespace)
+				return nil, scheduleNotFoundError{namespace: job.namespace, scheduleID: job.scheduleID}
 			}
 			return nil, nil // deleted between listing and describe
 		}
@@ -1203,26 +1285,28 @@ func (a *Auditor) prepareJob(ctx context.Context, job scheduleJob) (*preparedJob
 	if entry.Exhausted {
 		return nil, nil
 	}
+	return a.prepareEntry(job, entry, a.WindowEnd, nil)
+}
+
+// prepareEntry filters a described schedule and computes its expected fires in (windowStart, windowEnd].
+func (a *Auditor) prepareEntry(job scheduleJob, entry ScheduleEntry, windowEnd time.Time, closed *ClosedScheduleState) (*preparedJob, error) {
 	if entry.Paused && !a.IncludePaused {
 		return nil, nil
 	}
-	if !entry.CreateTime.IsZero() && !entry.CreateTime.Before(a.WindowEnd) {
+	if !entry.CreateTime.IsZero() && !entry.CreateTime.Before(windowEnd) {
 		return nil, nil
 	}
 
-	inconclusive := !entry.UpdateTime.IsZero() && entry.UpdateTime.After(job.windowStart)
-	if inconclusive {
-		return &preparedJob{
-			scheduleJob: job,
-			entry:       entry,
-			auditStatus: auditStatusInconclusiveScheduleChanged,
-		}, nil
+	p := &preparedJob{scheduleJob: job, entry: entry, windowEnd: windowEnd, closedState: closed, auditStatus: auditStatusComplete}
+	if p.scheduleChangedInWindow() {
+		p.auditStatus = auditStatusInconclusiveScheduleChanged
+		return p, nil
 	}
 	scheduledStart := job.windowStart
 	if !entry.CreateTime.IsZero() && entry.CreateTime.After(scheduledStart) {
 		scheduledStart = entry.CreateTime
 	}
-	scheduled, err := scheduledTimes(entry.Spec, jitterSeed(job.namespaceID, entry.ID), scheduledStart, a.WindowEnd)
+	scheduled, err := scheduledTimes(entry.Spec, jitterSeed(job.namespaceID, entry.ID), scheduledStart, windowEnd)
 	if err != nil {
 		if errors.Is(err, errScheduledTimesExceededCap) && !job.explicit {
 			_, _ = fmt.Fprintf(a.Progress, "    %s: WARNING - skipping schedule with more than 100k fires in the audit window\n", entry.ID)
@@ -1230,14 +1314,25 @@ func (a *Auditor) prepareJob(ctx context.Context, job scheduleJob) (*preparedJob
 		}
 		return nil, fmt.Errorf("scheduled times for %s: %w", entry.ID, err)
 	}
-	if len(scheduled) == 0 {
+	// A closed schedule with no fires in the window may still have starts left buffered when it closed.
+	if len(scheduled) == 0 && (closed == nil || len(closed.PendingStarts()) == 0) {
 		return nil, nil
 	}
-	return &preparedJob{scheduleJob: job, entry: entry, scheduled: scheduled, auditStatus: auditStatusComplete}, nil
+	p.scheduled = scheduled
+	return p, nil
 }
 
-// analyzeSchedule classifies one prepared schedule against its visibility rows.
-func (a *Auditor) analyzeSchedule(p preparedJob, entries []Execution) *Result {
+// analyzeSchedule classifies one prepared schedule against its visibility rows. queryStart is where the visibility query
+// began, which bounds which buffered starts of a closed schedule could be confirmed.
+func (a *Auditor) analyzeSchedule(p preparedJob, entries []Execution, queryStart time.Time) *Result {
+	r := a.classifySchedule(p, entries)
+	if p.closedState != nil {
+		classifyClosedStarts(r, p.closedState, entries, queryStart)
+	}
+	return r
+}
+
+func (a *Auditor) classifySchedule(p preparedJob, entries []Execution) *Result {
 	s := p.entry
 	nominals := nominalTimes(p.scheduled)
 	// The query returns in-window-nominal actions plus pre-window long-runners (blockers). Overlap classification and
@@ -1246,7 +1341,7 @@ func (a *Auditor) analyzeSchedule(p preparedJob, entries []Execution) *Result {
 	active := groupExecutions(entries)
 	inWindowEntries := filterScheduled(entries, p.scheduled)
 	if p.scheduleChangedInWindow() {
-		inWindowEntries = filterInWindow(entries, p.windowStart, a.WindowEnd)
+		inWindowEntries = filterInWindow(entries, p.windowStart, p.windowEnd)
 	}
 	inWindow := groupExecutions(inWindowEntries)
 	r := a.baseResult(p, inWindowEntries)
@@ -1309,7 +1404,7 @@ func (a *Auditor) baseResult(p preparedJob, observed []Execution) *Result {
 		ScheduleID:     s.ID,
 		WorkflowType:   s.WorkflowType,
 		WindowStart:    p.windowStart,
-		WindowEnd:      a.WindowEnd,
+		WindowEnd:      p.windowEnd,
 		AsOf:           a.AsOf,
 		AuditStatus:    p.auditStatus,
 		OverlapPolicy:  s.Policies.GetOverlapPolicy(),
@@ -1320,5 +1415,6 @@ func (a *Auditor) baseResult(p preparedJob, observed []Execution) *Result {
 		DelayThreshold: effectiveLateThreshold(a.DelayThreshold),
 		Scheduled:      p.scheduled,
 		Observed:       observed,
+		Closed:         p.closedState.details(),
 	}
 }
