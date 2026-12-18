@@ -940,3 +940,50 @@ func drawCronStrings() *rapid.Generator[[]string] {
 		return crons
 	})
 }
+
+func TestCursorBeforeUpdateDenseInterval(t *testing.T) {
+	t.Parallel()
+	spec, err := newSpecBuilderForTest(0, 0).NewCompiledSpec(&schedulepb.ScheduleSpec{
+		Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Second)}},
+		Jitter:   durationpb.New(24 * time.Hour),
+	})
+	require.NoError(t, err)
+	update := time.Date(2030, 1, 1, 0, 0, 0, 500000000, time.UTC)
+	cursor := spec.CursorBeforeUpdate(update.Add(-48*time.Hour), update)
+	require.Equal(t, update.Truncate(time.Second).Add(-time.Second), cursor)
+}
+
+func TestCursorBeforeUpdateKeepsPendingSlot(t *testing.T) {
+	t.Parallel()
+	spec, err := newSpecBuilderForTest(0, 0).NewCompiledSpec(&schedulepb.ScheduleSpec{
+		Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(15 * time.Minute)}},
+		Jitter:   durationpb.New(10 * time.Minute),
+	})
+	require.NoError(t, err)
+	cursor := time.Date(2026, 10, 26, 21, 59, 59, 0, time.UTC)
+	const seed = "ns-id-sched-id"
+	pending, err := spec.GetNextTime(seed, cursor)
+	require.NoError(t, err)
+	require.True(t, pending.Next.After(pending.Nominal))
+	for _, update := range []time.Time{pending.Nominal, pending.Nominal.Add(time.Millisecond), pending.Next} {
+		after := spec.CursorBeforeUpdate(cursor, update)
+		next, err := spec.GetNextTime(seed, after)
+		require.NoError(t, err)
+		require.Equal(t, pending, next, "update at %v", update)
+	}
+	// A duplicate wakeup or a clock rollback must not reopen an already processed slot.
+	require.Equal(t, pending.Next, spec.CursorBeforeUpdate(pending.Next, pending.Nominal))
+}
+
+func TestCursorBeforeUpdateWithoutPositiveJitter(t *testing.T) {
+	t.Parallel()
+	update := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, jitter := range []time.Duration{0, -time.Hour} {
+		spec, err := newSpecBuilderForTest(0, 0).NewCompiledSpec(&schedulepb.ScheduleSpec{
+			Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Minute)}},
+			Jitter:   durationpb.New(jitter),
+		})
+		require.NoError(t, err)
+		require.Equal(t, update, spec.CursorBeforeUpdate(update.Add(-time.Minute), update))
+	}
+}

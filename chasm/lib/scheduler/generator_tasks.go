@@ -73,22 +73,26 @@ func (g *GeneratorTaskHandler) Execute(
 		g.logSchedule(ctx, logger, "starting schedule", generator, scheduler)
 	}
 
-	// If the high water mark is earlier than when a schedule was updated, we must skip any actions that hadn't
-	// yet been processed.
-	generator.LastProcessedTime = timestamppb.New(
-		util.MaxTime(generator.LastProcessedTime.AsTime(), scheduler.Info.GetUpdateTime().AsTime()))
-
-	// Process time range between last high water mark and system time.
-	t1 := generator.LastProcessedTime.AsTime()
+	tweakables := g.config.Tweakables(scheduler.Namespace)
+	cursor := generator.LastProcessedTime.AsTime()
+	update := scheduler.Info.GetUpdateTime().AsTime()
+	watermark := util.MaxTime(cursor, update)
+	t1 := watermark
+	if tweakables.EnableGeneratorJitterFix && update.After(cursor) && scheduler.Schedule.GetSpec().GetJitter().AsDuration() > 0 {
+		spec, err := scheduler.getCompiledSpec(g.specBuilder)
+		if err != nil {
+			return queueerrors.NewUnprocessableTaskError(fmt.Sprintf("failed to compile schedule: %s", err))
+		}
+		t1 = spec.CursorBeforeUpdate(cursor, update)
+	}
 	t2 := now.UTC()
-	if t2.Before(t1) {
+	if t2.Before(watermark) {
 		logger.Error("time went backwards",
-			tag.Stringer("time", t1),
+			tag.Stringer("time", watermark),
 			tag.Stringer("time", t2))
-		t2 = t1
+		t2 = watermark
 	}
 
-	tweakables := g.config.Tweakables(scheduler.Namespace)
 	var limit *int
 	if tweakables.MaxBufferSize > 0 {
 		remaining := tweakables.MaxBufferSize - len(invoker.GetBufferedStarts())
@@ -210,11 +214,7 @@ func (g *GeneratorTaskHandler) rearmTasks(
 		// watermark. Defer the wakeup to the next queue tick after that watermark
 		// so it remains valid. Keep the action cursor so the delayed action is
 		// processed when the clock catches up, subject to the catchup window.
-		validationWatermark := util.MaxTime(
-			generator.GetLastProcessedTime().AsTime(),
-			generator.GetLastProcessedTaskTime().AsTime(),
-		)
-		earliestWakeup := validationWatermark.
+		earliestWakeup := generator.taskWatermark().
 			Truncate(common.ScheduledTaskMinPrecision).
 			Add(common.ScheduledTaskMinPrecision)
 		generator.scheduleTask(ctx, util.MaxTime(nextWakeupTime, earliestWakeup))
@@ -241,7 +241,7 @@ func (g *GeneratorTaskHandler) Validate(
 	_ *schedulerpb.GeneratorTask,
 ) (bool, error) {
 	return validateTaskHighWaterMark(
-		timestamppb.New(util.MaxTime(generator.GetLastProcessedTime().AsTime(), generator.GetLastProcessedTaskTime().AsTime())),
+		timestamppb.New(generator.taskWatermark()),
 		attrs.ScheduledTime,
 	)
 }

@@ -334,6 +334,15 @@ func (i *Invoker) recordCompletedAction(
 	return
 }
 
+func (i *Invoker) hasOutstandingWork() bool {
+	if len(i.GetCancelWorkflows()) > 0 || len(i.GetTerminateWorkflows()) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(i.GetBufferedStarts(), func(start *schedulespb.BufferedStart) bool {
+		return start.GetCompleted() == nil
+	})
+}
+
 // hasPendingOrRunningStart reports whether completion-tracked work can still
 // block another start, including requests executing or backing off before a
 // RunId has been recorded. ALLOW_ALL starts do not block other actions.

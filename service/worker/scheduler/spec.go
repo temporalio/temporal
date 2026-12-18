@@ -398,6 +398,31 @@ func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) (GetNext
 	return GetNextTimeResult{Nominal: nominal, Next: next, ComputeLimitWarning: warned}, nil
 }
 
+// CursorBeforeUpdate skips nominal times whose jitter cannot reach the update.
+// Only the last raw match at or before the update can still be pending: jitter
+// is capped by the distance to the following raw match, even for excluded times.
+func (cs *CompiledSpec) CursorBeforeUpdate(cursor, update time.Time) time.Time {
+	jitter := min(timestamp.DurationValue(cs.spec.Jitter), time.Duration(math.MaxUint32)*time.Millisecond)
+	if jitter <= 0 || !cursor.Before(update) {
+		return util.MaxTime(cursor, update)
+	}
+
+	cursor = util.MaxTime(cursor, update.Add(-jitter))
+	// Bisect long gaps instead of enumerating every match of a newly dense spec.
+	// Nominal times are whole seconds. Keep the candidate itself in the search.
+	end := update.Unix()
+	for end-cursor.Unix() > 1 {
+		mid := time.Unix(cursor.Unix()+(end-cursor.Unix())/2, 0).UTC()
+		next := cs.rawNextTime(mid)
+		if !next.IsZero() && !next.After(update) {
+			cursor = mid
+		} else {
+			end = mid.Unix()
+		}
+	}
+	return cursor
+}
+
 // Returns the next matching time (without jitter), or the zero value if no time matches.
 func (cs *CompiledSpec) rawNextTime(after time.Time) (nominal time.Time) {
 	var minTimestamp int64 = math.MaxInt64 // unix seconds-since-epoch as int64
