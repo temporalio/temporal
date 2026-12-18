@@ -233,6 +233,10 @@ func AwaitReleased(
 	// readers waiting for the active's durable mark: hint the active (rate-limited, answer ignored) and
 	// keep holding; the queue task retries (non-counting) for as long as it is blocked.
 	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		metrics.SyncReplicationBarrierSkippedNotActive.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		logDecision(shard.GetLogger(), decision{event: "active.barrier", key: key, purpose: held[0].Key,
+			result: enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE.String(),
+			detail: "this cluster is not active in its own namespace view: no EnsureReplicated issued"})
 		if view := CurrentView(shard, nsEntry); passiveReleaseFromMark(shard, view) {
 			sendRemarkHints(ctx, shard, view, key, held)
 		}
