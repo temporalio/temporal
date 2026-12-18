@@ -4627,7 +4627,7 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 }
 
 func (s *nodeSuite) TestApplySpeculativeTransition_RejectsUnregisteredTask() {
-	s.enableSpeculativePureTasks()
+	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
 	logger, ok := s.logger.(*testlogger.TestLogger)
 	s.True(ok)
@@ -4645,8 +4645,873 @@ func (s *nodeSuite) TestApplySpeculativeTransition_RejectsUnregisteredTask() {
 	s.ErrorContains(internalErr, "task type for goType is not registered: *struct {}")
 }
 
-func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureAndKeepsSideEffects() {
-	s.enableSpeculativePureTasks()
+func (n *Node) takeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([]SpeculativeTask, error) {
+	due, err := n.dueSpeculativeTasks(now)
+	if err != nil {
+		return nil, err
+	}
+	return n.takeSpeculativeTasks(due, maxSideEffectTasks)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_RemovesDueOnly() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("now")})
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: now.Add(time.Minute)}, &TestPureTask{Data: []byte("later")})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Len(due, 1)
+	s.Equal([]byte("now"), due[0].task.(*TestSideEffectTask).Data)
+	s.False(due[0].isPure)
+	s.Same(root, due[0].node)
+
+	next, ok := root.nextSpeculativeTaskTime()
+	s.True(ok)
+	s.Equal(now.Add(time.Minute), next)
+
+	due, err = root.takeDueSpeculativeTasks(now.Add(time.Minute), 0)
+	s.NoError(err)
+	s.Len(due, 1)
+	s.True(due[0].isPure)
+	s.Empty(root.newTasks)
+
+	_, ok = root.nextSpeculativeTaskTime()
+	s.False(ok)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_DropsDeletedComponent() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	subComponent1 := testComponent.SubComponent1.Get(mutableContext)
+	mutableContext.AddTask(subComponent1, TaskAttributes{}, &TestSideEffectTask{Data: []byte("deleted")})
+	testComponent.SubComponent1 = NewEmptyField[*TestSubComponent1]()
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Empty(due)
+	s.NotContains(root.newTasks, subComponent1)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_TakesChildTasks() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	subComponent11 := component.(*TestComponent).SubComponent1.Get(mutableContext).SubComponent11.Get(mutableContext)
+	mutableContext.AddTask(subComponent11, TaskAttributes{}, &TestSideEffectTask{Data: []byte("child")})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Len(due, 1)
+	s.Equal([]byte("child"), due[0].task.(*TestSideEffectTask).Data)
+	s.Same(root.valueToNode[subComponent11], due[0].node)
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_DropsReplacedComponentTasks() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	oldSubComponent1 := testComponent.SubComponent1.Get(mutableContext)
+	now := time.Now()
+	mutableContext.AddTask(oldSubComponent1, TaskAttributes{ScheduledTime: now.Add(time.Minute)}, &TestPureTask{Data: []byte("old")})
+	// Replacing the component in place detaches the old one, so its tasks must not run.
+	testComponent.SubComponent1 = NewComponentField(mutableContext, &TestSubComponent1{
+		SubComponent1Data: &protoMessageType{CreateRequestId: "new"},
+	})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	_, ok := root.nextSpeculativeTaskTime()
+	s.False(ok)
+	due, err := root.takeDueSpeculativeTasks(now.Add(time.Hour), 0)
+	s.NoError(err)
+	s.Empty(due)
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_RootNotOptedIn() {
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 1 }
+	s.nodeBackend.HandleGetCurrentVersion = func() int64 { return 1 }
+	var nilSerializedNodes map[string]*persistencespb.ChasmNode
+	root, err := s.newTestTree(nilSerializedNodes)
+	s.NoError(err)
+	s.NoError(root.SetRootComponent(&TestTimeSkippingImplComponent{
+		ComponentData: &protoMessageType{CreateRequestId: "not-opted-in"},
+	}))
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.nodeBackend.TasksByCategory = nil
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("not-opted-in")})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Empty(due)
+	_, ok := root.nextSpeculativeTaskTime()
+	s.False(ok)
+
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativeTasks_Singleton() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("replace-first")})
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("replace-second")})
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("ignore-first")})
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("ignore-second")})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Len(due, 2)
+	s.Equal([]byte("replace-second"), due[0].task.(*TestSingletonReplaceSideEffectTask).Data)
+	s.Equal([]byte("ignore-first"), due[1].task.(*TestSingletonIgnoreSideEffectTask).Data)
+}
+
+func (s *nodeSuite) TestSpeculativeSingletonReplacesPersistedTasks() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.nodeBackend.HandleChasmSkipPersistenceEnabled = func() bool { return true }
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	nextPureTime := now.Add(time.Hour)
+
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestSingletonReplacePureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: nextPureTime}, &TestPureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.nodeBackend.TasksByCategory = nil
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 3 }
+
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	replacementPure := &TestSingletonReplacePureTask{Data: []byte("next pure task")}
+	replacementSideEffect := &TestSingletonReplaceSideEffectTask{Data: []byte("next side effect")}
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, replacementPure)
+	mutableCtx.AddTask(component, TaskAttributes{}, replacementSideEffect)
+	s.NoError(root.ApplySpeculativeTransition(ctx))
+
+	s.Empty(s.nodeBackend.TasksByCategory)
+
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Require().Len(due, 2)
+	s.ProtoEqual(replacementSideEffect, due[0].task.(*TestSingletonReplaceSideEffectTask))
+	s.Same(replacementPure, due[1].task)
+
+	// The old pure timer sees no due logical task, even after the replacement leaves newTasks.
+	s.NoError(root.EachPureTask(now, func(NodePureTask, TaskAttributes, any) (bool, error) {
+		s.FailNow("superseded pure task reached its executor")
+		return false, nil
+	}))
+
+	mutation, err := root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	componentAttr := mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes()
+	s.Require().Len(componentAttr.GetPureTasks(), 1)
+	s.Equal(testPureTaskTypeID, componentAttr.GetPureTasks()[0].GetTypeId())
+	s.Empty(componentAttr.GetSideEffectTasks())
+
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.Equal(nextPureTime, s.nodeBackend.TasksByCategory[tasks.CategoryTimer][0].GetVisibilityTime())
+}
+
+func (s *nodeSuite) TestInvalidSpeculativeSingletonReplacementKeepsPersistedTask() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	ctx := context.Background()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("old")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	persisted := root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
+	s.Require().Len(persisted, 1)
+	oldTask := common.CloneProto(persisted[0])
+
+	tl, ok := s.logger.(*testlogger.TestLogger)
+	s.Require().True(ok)
+	tl.Expect(testlogger.Error, "task attributes cannot have both destination and scheduled specified")
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{
+		ScheduledTime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Destination:   "outbound",
+	}, &TestSingletonReplaceSideEffectTask{Data: []byte("replacement")})
+	var internalErr *serviceerror.Internal
+	s.ErrorAs(root.ApplySpeculativeTransition(ctx), &internalErr)
+
+	persisted = root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
+	s.Require().Len(persisted, 1)
+	s.ProtoEqual(oldTask, persisted[0])
+}
+
+func (s *nodeSuite) TestSpeculativeSingletonIgnoresNewTaskWhilePersistedTaskIsValid() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	oldValid := true
+	s.testLibrary.mockSingletonIgnoreSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonIgnoreSideEffectTask) (bool, error) {
+			return string(task.Data) != "old" || oldValid, nil
+		}).AnyTimes()
+	ctx := context.Background()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("old")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	replacement := &TestSingletonIgnoreSideEffectTask{Data: []byte("new")}
+	s.addSpeculativeTasks(root, replacement)
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Empty(due)
+	s.Len(root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks(), 1)
+
+	oldValid = false
+	s.addSpeculativeTasks(root, replacement)
+	due, err = root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.ProtoEqual(replacement, due[0].task.(*TestSingletonIgnoreSideEffectTask))
+	s.Empty(root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks())
+}
+
+// allowSpeculativeTaskValidation accepts every task that ApplySpeculativeTransition validates.
+func (s *nodeSuite) allowSpeculativeTaskValidation() {
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.testLibrary.mockSingletonReplaceSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.testLibrary.mockSingletonIgnoreSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+}
+
+// addSpeculativeTasks adds tasks to the root component in one speculative transition.
+func (s *nodeSuite) addSpeculativeTasks(root *Node, newTasks ...any) {
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	for _, task := range newTasks {
+		mutableContext.AddTask(component, TaskAttributes{}, task)
+	}
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+func (s *nodeSuite) TestApplySpeculativeTransition_InvalidReplaceTaskKeepsEarlier() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSingletonReplaceSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonReplaceSideEffectTask) (bool, error) {
+			return string(task.Data) == "valid", nil
+		}).AnyTimes()
+
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("valid")})
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("invalid")})
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Equal([]byte("valid"), due[0].task.(*TestSingletonReplaceSideEffectTask).Data)
+}
+
+func (s *nodeSuite) TestApplySpeculativeTransition_InvalidIgnoreTaskKeepsLater() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSingletonIgnoreSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonIgnoreSideEffectTask) (bool, error) {
+			return string(task.Data) == "valid", nil
+		}).AnyTimes()
+
+	s.addSpeculativeTasks(root,
+		&TestSingletonIgnoreSideEffectTask{Data: []byte("invalid")},
+		&TestSingletonIgnoreSideEffectTask{Data: []byte("valid")},
+	)
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Equal([]byte("valid"), due[0].task.(*TestSingletonIgnoreSideEffectTask).Data)
+}
+
+func (s *nodeSuite) TestApplySpeculativeTransition_ReplacedTaskStaysReplaced() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	replacementValid := true
+	s.testLibrary.mockSingletonReplaceSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonReplaceSideEffectTask) (bool, error) {
+			return string(task.Data) == "replaced" || replacementValid, nil
+		}).AnyTimes()
+
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("replaced")})
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("replacement")})
+	// A later transition invalidates the replacement. The replaced task must not come back.
+	replacementValid = false
+	s.addSpeculativeTasks(root)
+
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Empty(due)
+}
+
+func (s *nodeSuite) TestRequeueSpeculativeTask_ReplacedComponent() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	now := time.Now()
+	task := s.takeOneSpeculativeSideEffectTask(root, testComponent.SubComponent1.Get(mutableContext), now)
+
+	mutableContext = NewMutableContext(context.Background(), root)
+	component, err = root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).SubComponent1 = NewComponentField(mutableContext, &TestSubComponent1{
+		SubComponent1Data: &protoMessageType{CreateRequestId: "new"},
+	})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	s.False(root.RequeueSpeculativeTask(task, now.Add(time.Second)))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestRequeueSpeculativeTask_DurableReplacementWins() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	ctx := context.Background()
+	now := s.timeSource.Now()
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("old")})
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.Require().NoError(err)
+	s.Require().Len(due, 1)
+
+	// A normal update persists a replacement while the old handler is running.
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.Require().NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("new")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.Require().NoError(err)
+	s.False(root.RequeueSpeculativeTask(due[0], now))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestRequeueSpeculativeTask_NewerSingletonWins() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSingletonReplaceSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("older")})
+	due, err := root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+
+	s.addSpeculativeTasks(root, &TestSingletonReplaceSideEffectTask{Data: []byte("newer")})
+	s.False(root.RequeueSpeculativeTask(due[0], time.Time{}))
+
+	due, err = root.takeDueSpeculativeTasks(time.Now(), 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Equal([]byte("newer"), due[0].task.(*TestSingletonReplaceSideEffectTask).Data)
+}
+
+func (s *nodeSuite) TestComponent_InMemoryRef_SameNode() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	subComponent1 := component.(*TestComponent).SubComponent1.Get(mutableContext)
+	node := root.valueToNode[subComponent1]
+	ref := ComponentRef{componentPath: node.path(), inMemoryNode: node}
+
+	resolved, err := root.Component(NewContext(context.Background(), root), ref)
+	s.NoError(err)
+	s.Same(subComponent1, resolved)
+}
+
+func (s *nodeSuite) TestComponent_InMemoryRef_Recreated() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	node := root.valueToNode[testComponent.SubComponent1.Get(mutableContext)]
+	ref := ComponentRef{componentPath: node.path(), inMemoryNode: node}
+
+	testComponent.SubComponent1 = NewEmptyField[*TestSubComponent1]()
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	mutableContext = NewMutableContext(context.Background(), root)
+	component, err = root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).SubComponent1 = NewComponentField(mutableContext, &TestSubComponent1{
+		SubComponent1Data: &protoMessageType{CreateRequestId: "recreated"},
+	})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	recreatedNode, ok := root.findNode(ref.componentPath)
+	s.True(ok)
+	s.NotSame(node, recreatedNode)
+
+	_, err = root.Component(NewContext(context.Background(), root), ref)
+	s.ErrorIs(err, errComponentNotFound)
+}
+
+func (s *nodeSuite) takeOneSpeculativeSideEffectTask(
+	root *Node,
+	component Component,
+	now time.Time,
+) SpeculativeTask {
+	mutableContext := NewMutableContext(context.Background(), root)
+	mutableContext.AddTask(component, TaskAttributes{Destination: "destination"}, &TestSideEffectTask{Data: []byte("speculative")})
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	return due[0]
+}
+
+func (s *nodeSuite) TestExecuteSpeculativeSideEffectTask_InMemoryRef() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	subComponent1 := component.(*TestComponent).SubComponent1.Get(mutableContext)
+	task := s.takeOneSpeculativeSideEffectTask(root, subComponent1, time.Now())
+
+	executionKey := ExecutionKey{NamespaceID: "ns", BusinessID: "id", RunID: "run"}
+	validated := false
+	validate := func(NodeBackend, Context, Component) error {
+		validated = true
+		return nil
+	}
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Eq(TaskAttributes{Destination: "destination"}), gomock.Any()).
+		DoAndReturn(func(_ context.Context, ref ComponentRef, _ TaskAttributes, task *TestSideEffectTask) error {
+			s.Equal(executionKey, ref.ExecutionKey)
+			s.Equal(root.ArchetypeID(), ref.archetypeID)
+			s.Equal([]string{"SubComponent1"}, ref.componentPath)
+			s.Same(root.valueToNode[subComponent1], ref.inMemoryNode)
+			encoded, err := ref.Serialize(s.registry)
+			s.ErrorContains(err, "cannot serialize an in-memory CHASM task reference")
+			s.Empty(encoded)
+			s.Nil(ref.componentInitialVT)
+			s.Nil(ref.executionLastUpdateVT)
+			s.Equal([]byte("speculative"), task.Data)
+
+			resolved, err := root.Component(NewContext(context.Background(), root), ref)
+			s.NoError(err)
+			s.Same(subComponent1, resolved)
+			return nil
+		}).Times(1)
+
+	ctx := NewEngineContext(context.Background(), NewMockEngine(s.controller))
+	s.NoError(root.ExecuteSpeculativeSideEffectTask(ctx, executionKey, task, validate))
+	s.True(validated)
+}
+
+func (s *nodeSuite) TestSpeculativeSideEffectTask_PayloadSnapshot() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	input := &TestSideEffectTask{Data: []byte("A")}
+	s.addSpeculativeTasks(root, input)
+	now := s.timeSource.Now()
+	due, err := root.takeDueSpeculativeTasks(now, 1)
+	s.Require().NoError(err)
+	s.Require().Len(due, 1)
+	input.Data[0] = 'B'
+
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ ComponentRef, _ TaskAttributes, payload *TestSideEffectTask) error {
+			s.Same(due[0].task, payload)
+			s.Equal("A", string(payload.Data))
+			payload.Data[0] = 'C'
+			return errors.New("retry")
+		})
+	ctx := NewEngineContext(context.Background(), NewMockEngine(s.controller))
+	err = root.ExecuteSpeculativeSideEffectTask(ctx, ExecutionKey{}, due[0], nil)
+	s.Require().ErrorContains(err, "retry")
+	s.Equal("B", string(input.Data))
+	s.Require().True(root.RequeueSpeculativeTask(due[0], now))
+	retry, err := root.takeDueSpeculativeTasks(now, 1)
+	s.Require().NoError(err)
+	s.Require().Len(retry, 1)
+	s.Equal("A", string(retry[0].task.(*TestSideEffectTask).Data))
+}
+
+func (s *nodeSuite) TestExecuteSpeculativeSideEffectTask_ArchetypeIDFromTake() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	task := s.takeOneSpeculativeSideEffectTask(root, component, time.Now())
+	takenArchetypeID := root.ArchetypeID()
+
+	// The handler runs without the execution lock, so a locked writer may replace the root node.
+	replacedRoot := common.CloneProto(root.serializedNode)
+	replacedRoot.GetMetadata().GetComponentAttributes().TypeId = takenArchetypeID + 1
+	root.serializedNode = replacedRoot
+
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, ref ComponentRef, _ TaskAttributes, _ *TestSideEffectTask) error {
+			s.Equal(takenArchetypeID, ref.archetypeID)
+			return nil
+		}).Times(1)
+
+	ctx := NewEngineContext(context.Background(), NewMockEngine(s.controller))
+	s.NoError(root.ExecuteSpeculativeSideEffectTask(ctx, ExecutionKey{}, task,
+		func(NodeBackend, Context, Component) error { return nil }))
+}
+
+func (s *nodeSuite) TestSpeculativeSideEffectTask_ValidationAttempts() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	var attempts []int
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, invocation TaskInvocation, _ *TestSideEffectTask) (bool, error) {
+			attempts = append(attempts, invocation.Attempt)
+			return true, nil
+		}).AnyTimes()
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, ref ComponentRef, _ TaskAttributes, _ *TestSideEffectTask) error {
+			_, err := root.Component(NewContext(ctx, root), ref)
+			return err
+		}).Times(2)
+
+	executionKey := ExecutionKey{NamespaceID: "ns", BusinessID: "id", RunID: "run"}
+	validate := func(NodeBackend, Context, Component) error { return nil }
+	ctx := NewEngineContext(context.Background(), NewMockEngine(s.controller))
+	runDueTask := func() SpeculativeTask {
+		due, err := root.takeDueSpeculativeTasks(now, 0)
+		s.NoError(err)
+		s.Require().Len(due, 1)
+		s.NoError(root.ExecuteSpeculativeSideEffectTask(ctx, executionKey, due[0], validate))
+		return due[0]
+	}
+
+	s.addSpeculativeTasks(root, &TestSideEffectTask{})
+	task := runDueTask()
+	s.True(root.RequeueSpeculativeTask(task, now))
+	s.addSpeculativeTasks(root)
+	runDueTask()
+
+	// Validation when a transition is applied reports 0; runs report 1 and then 2.
+	s.Equal([]int{0, 1, 0, 2}, attempts)
+}
+
+func (s *nodeSuite) TestRequeueSpeculativeTask_RetryOnceThenDrop() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	task := s.takeOneSpeculativeSideEffectTask(root, component, now)
+
+	s.True(root.RequeueSpeculativeTask(task, now.Add(time.Second)))
+	next, ok := root.nextSpeculativeTaskTime()
+	s.True(ok)
+	s.Equal(now.Add(time.Second), next)
+
+	due, err := root.takeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Empty(due)
+
+	due, err = root.takeDueSpeculativeTasks(now.Add(time.Second), 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Equal(1, due[0].attempt)
+	s.Equal(TaskAttributes{Destination: "destination"}, due[0].attributes)
+
+	s.False(root.RequeueSpeculativeTask(due[0], now.Add(2*time.Second)))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestDeferSpeculativeTask_PreservesHandlerAttempts() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	component, err := root.Component(NewMutableContext(context.Background(), root), ComponentRef{})
+	s.Require().NoError(err)
+	task := s.takeOneSpeculativeSideEffectTask(root, component, now)
+
+	take := func() SpeculativeTask {
+		due, err := root.takeDueSpeculativeTasks(now, 0)
+		s.Require().NoError(err)
+		s.Require().Len(due, 1)
+		return due[0]
+	}
+	deferAndTake := func(task SpeculativeTask) SpeculativeTask {
+		s.Require().True(root.DeferSpeculativeTask(task, now.Add(time.Second)))
+		due, err := root.takeDueSpeculativeTasks(now, 0)
+		s.Require().NoError(err)
+		s.Empty(due)
+		now = now.Add(time.Second)
+		return take()
+	}
+
+	task.BreakerRejections = 2
+	first := deferAndTake(task)
+	s.Equal(2, first.BreakerRejections)
+	s.Equal(0, first.attempt)
+	s.Require().True(root.RequeueSpeculativeTask(first, now))
+	last := deferAndTake(take())
+	s.Zero(last.BreakerRejections)
+	s.Equal(1, last.attempt)
+	s.False(root.RequeueSpeculativeTask(last, now))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestRequeueSpeculativeTask_ComponentGone() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	task := s.takeOneSpeculativeSideEffectTask(root, testComponent.SubComponent1.Get(mutableContext), time.Now())
+
+	mutableContext = NewMutableContext(context.Background(), root)
+	component, err = root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).SubComponent1 = NewEmptyField[*TestSubComponent1]()
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	s.False(root.RequeueSpeculativeTask(task, time.Now()))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) TestRunMemoryWakeup_RunsPureReturnsSideEffect() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.nodeBackend.HandleNow = func() time.Time { return now }
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestPureTask{Data: []byte("pure")})
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("side-effect")})
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+
+	// A scheduled pure task is validated when its transition is applied, before it runs, and after,
+	// to check it invalidated itself.
+	gomock.InOrder(
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ MutableContext, c any, _ TaskAttributes, _ *TestPureTask) error {
+				c.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: "pure-ran"}
+				return nil
+			}),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil),
+	)
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	result, err := root.RunMemoryWakeup(context.Background(), now, 0)
+	s.NoError(err)
+	s.Equal(TransitionDecision{NotifyPollers: true}, result.Decision)
+	s.Require().Len(result.SideEffectTasks, 1)
+	s.Equal([]byte("side-effect"), result.SideEffectTasks[0].task.(*TestSideEffectTask).Data)
+	s.Equal("pure-ran", component.(*TestComponent).ComponentData.GetCreateRequestId())
+	s.Empty(root.newTasks)
+
+	// Nothing is left to run.
+	result, err = root.RunMemoryWakeup(context.Background(), now, 0)
+	s.NoError(err)
+	s.Equal(MemoryWakeupResult{}, result)
+}
+
+func (s *nodeSuite) TestRunMemoryWakeup_PureTaskForcesDurableSideEffect() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := s.timeSource.Now()
+	ctx := s.T().Context()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.Require().NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestPureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{Destination: "endpoint"}, &TestSideEffectTask{})
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	ran := false
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(Context, any, TaskInvocation, *TestPureTask) (bool, error) { return !ran, nil }).AnyTimes()
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx MutableContext, c any, _ TaskAttributes, _ *TestPureTask) error {
+			ran = true
+			c.(*TestComponent).Complete(ctx)
+			return nil
+		})
+	s.Require().NoError(root.ApplySpeculativeTransition(ctx))
+	result, err := root.RunMemoryWakeup(ctx, now, 1)
+	s.Require().NoError(err)
+	s.True(result.Decision.PersistNow)
+	s.Empty(result.SideEffectTasks)
+	s.nodeBackend.TasksByCategory = nil
+	_, err = root.CloseTransaction(ctx, true)
+	s.Require().NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryOutbound], 1)
+}
+
+func (s *nodeSuite) TestRunMemoryWakeup_LimitsSideEffectTasks() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.nodeBackend.HandleNow = func() time.Time { return now }
+	scheduled := s.recordMemoryTimers()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	for _, ago := range []time.Duration{time.Second, 3 * time.Second, 2 * time.Second} {
+		mutableContext.AddTask(component, TaskAttributes{ScheduledTime: now.Add(-ago)}, &TestSideEffectTask{Data: []byte(ago.String())})
+	}
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	taskData := func(result MemoryWakeupResult) []string {
+		var data []string
+		for _, task := range result.SideEffectTasks {
+			data = append(data, string(task.task.(*TestSideEffectTask).Data))
+		}
+		return data
+	}
+
+	result, err := root.RunMemoryWakeup(context.Background(), now, 2)
+	s.NoError(err)
+	s.Equal(TransitionDecision{}, result.Decision)
+	s.Equal([]string{"3s", "2s"}, taskData(result))
+
+	// The task left behind gets another wake-up.
+	s.NoError(root.ScheduleMemoryWakeup())
+	s.Equal([]time.Time{now.Add(-3 * time.Second), now.Add(-time.Second)}, *scheduled)
+
+	result, err = root.RunMemoryWakeup(context.Background(), now, 2)
+	s.NoError(err)
+	s.Equal([]string{"1s"}, taskData(result))
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) enableSpeculativeTasks() {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{EnableTasks: true}
+	})
+}
+
+func (s *nodeSuite) TestMemoryWakeup_SpeculativeTasksAndAutoPersist() {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{
+			EnableTasks: true,
+			AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: time.Minute},
+		}
+	})
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	scheduled := s.recordMemoryTimers()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: start.Add(time.Hour)}, &TestSideEffectTask{})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	persistAt := start.Add(time.Minute + autoPersistWakeupBuffer)
+	s.Equal([]time.Time{persistAt}, *scheduled)
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour), 0)
+	s.NoError(err)
+	s.True(result.Decision.PersistNow)
+	s.Empty(result.SideEffectTasks)
+	s.Len(root.newTasks[component], 1)
+}
+
+func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureWhenDue() {
+	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
 	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 	s.timeSource.Update(now)
@@ -4657,7 +5522,6 @@ func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureAndKeepsSideEffects() {
 	component, err := root.Component(mutableContext, ComponentRef{})
 	s.NoError(err)
 	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: due}, &TestPureTask{Data: []byte("pure")})
-	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("side-effect")})
 
 	// A scheduled pure task is validated when its transition is applied, before it runs, and after,
 	// to check it invalidated itself.
@@ -4678,54 +5542,21 @@ func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureAndKeepsSideEffects() {
 	s.NoError(root.ApplySpeculativeTransition(context.Background()))
 	s.Equal([]time.Time{due}, *scheduled)
 
-	result, err := root.RunMemoryWakeup(context.Background(), now)
+	result, err := root.RunMemoryWakeup(context.Background(), now, 0)
 	s.NoError(err)
 	s.Equal(MemoryWakeupResult{}, result)
 
 	s.timeSource.Update(due)
-	result, err = root.RunMemoryWakeup(context.Background(), due)
+	result, err = root.RunMemoryWakeup(context.Background(), due, 0)
 	s.NoError(err)
-	s.True(result.NotifyPollers)
-	s.False(result.PersistNow)
+	s.Equal(TransitionDecision{NotifyPollers: true}, result.Decision)
 	s.Equal("pure-ran", component.(*TestComponent).ComponentData.GetCreateRequestId())
 	_, hasWakeup := root.nextMemoryWakeupTime()
 	s.False(hasWakeup)
-
-	// The normal close validates and persists the pending side-effect task.
-	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
-		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
-	_, err = root.CloseTransaction(context.Background(), true)
-	s.NoError(err)
-	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
-}
-
-func (s *nodeSuite) TestTakeDueSpeculativePureTasks_DropsReplacedComponentTasks() {
-	s.enableSpeculativePureTasks()
-	root, _ := s.cleanTestComponentTree()
-
-	mutableContext := NewMutableContext(context.Background(), root)
-	component, err := root.Component(mutableContext, ComponentRef{})
-	s.NoError(err)
-	testComponent := component.(*TestComponent)
-	oldSubComponent1 := testComponent.SubComponent1.Get(mutableContext)
-	now := s.timeSource.Now()
-	mutableContext.AddTask(oldSubComponent1, TaskAttributes{ScheduledTime: now.Add(time.Minute)}, &TestPureTask{Data: []byte("old")})
-	// Replacing the component in place detaches the old one, so its tasks must not run.
-	testComponent.SubComponent1 = NewComponentField(mutableContext, &TestSubComponent1{
-		SubComponent1Data: &protoMessageType{CreateRequestId: "new"},
-	})
-	s.NoError(root.ApplySpeculativeTransition(context.Background()))
-
-	_, ok := root.nextSpeculativePureTaskTime()
-	s.False(ok)
-	due, err := root.takeDueSpeculativePureTasks(now.Add(time.Hour))
-	s.NoError(err)
-	s.Empty(due)
-	s.Empty(root.newTasks)
 }
 
 func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
-	s.enableSpeculativePureTasks()
+	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
 	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
 		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
@@ -4755,7 +5586,7 @@ func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
 	s.NoError(root.ApplySpeculativeTransition(ctx))
 	s.Empty(s.nodeBackend.TasksByCategory)
 
-	due, err := root.takeDueSpeculativePureTasks(now)
+	due, err := root.takeDueSpeculativeTasks(now, 0)
 	s.NoError(err)
 	s.Require().Len(due, 1)
 	s.Same(replacement, due[0].task)
@@ -4774,7 +5605,7 @@ func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
 }
 
 func (s *nodeSuite) TestInvalidSpeculativePureSingletonReplacementKeepsPersistedTask() {
-	s.enableSpeculativePureTasks()
+	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
 	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
 		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
@@ -4809,7 +5640,7 @@ func (s *nodeSuite) TestInvalidSpeculativePureSingletonReplacementKeepsPersisted
 }
 
 func (s *nodeSuite) TestSpeculativePureSingletonIgnoresNewTaskWhilePersistedTaskIsValid() {
-	s.enableSpeculativePureTasks()
+	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
 	oldValid := true
 	s.testLibrary.mockSingletonIgnorePureTaskHandler.EXPECT().
@@ -4832,7 +5663,7 @@ func (s *nodeSuite) TestSpeculativePureSingletonIgnoresNewTaskWhilePersistedTask
 	replacement := &TestSingletonIgnorePureTask{Data: []byte("new")}
 	addTask(replacement)
 	s.NoError(root.ApplySpeculativeTransition(ctx))
-	due, err := root.takeDueSpeculativePureTasks(now)
+	due, err := root.takeDueSpeculativeTasks(now, 0)
 	s.NoError(err)
 	s.Empty(due)
 	s.Len(root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks(), 1)
@@ -4840,20 +5671,14 @@ func (s *nodeSuite) TestSpeculativePureSingletonIgnoresNewTaskWhilePersistedTask
 	oldValid = false
 	addTask(replacement)
 	s.NoError(root.ApplySpeculativeTransition(ctx))
-	due, err = root.takeDueSpeculativePureTasks(now)
+	due, err = root.takeDueSpeculativeTasks(now, 0)
 	s.NoError(err)
 	s.Require().Len(due, 1)
 	s.Same(replacement, due[0].task)
 	s.Empty(root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks())
 }
 
-func (s *nodeSuite) enableSpeculativePureTasks() {
-	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
-		return SpeculativeOptions{EnableTasks: true}
-	})
-}
-
-func (s *nodeSuite) TestMemoryWakeup_SpeculativeTasksAndAutoPersist() {
+func (s *nodeSuite) TestMemoryWakeup_ScheduledPureAndAutoPersist() {
 	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
 		return SpeculativeOptions{
 			EnableTasks: true,
@@ -4875,9 +5700,9 @@ func (s *nodeSuite) TestMemoryWakeup_SpeculativeTasksAndAutoPersist() {
 
 	persistAt := start.Add(time.Minute + autoPersistWakeupBuffer)
 	s.Equal([]time.Time{persistAt}, *scheduled)
-	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour), 0)
 	s.NoError(err)
-	s.True(result.PersistNow)
+	s.True(result.Decision.PersistNow)
 	s.Len(root.newTasks[component], 1)
 }
 
@@ -4991,13 +5816,13 @@ func (s *nodeSuite) TestAutoPersist_WakeupPersistsWhenDue() {
 	s.timeSource.Update(start)
 	s.applySpeculativeChange(root, "a")
 
-	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Second))
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Second), 0)
 	s.NoError(err)
-	s.False(result.PersistNow)
+	s.False(result.Decision.PersistNow)
 
-	result, err = root.RunMemoryWakeup(context.Background(), start.Add(5*time.Second))
+	result, err = root.RunMemoryWakeup(context.Background(), start.Add(5*time.Second), 0)
 	s.NoError(err)
-	s.True(result.PersistNow)
+	s.True(result.Decision.PersistNow)
 }
 
 func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
@@ -5014,9 +5839,9 @@ func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
 	s.False(ok)
 
 	// A stale timer finds nothing to persist.
-	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour), 0)
 	s.NoError(err)
-	s.False(result.PersistNow)
+	s.False(result.Decision.PersistNow)
 
 	next := start.Add(3 * time.Second)
 	s.timeSource.Update(next)
@@ -6766,27 +7591,38 @@ func (s *nodeSuite) TestCloseTransaction_EphemeralComponent_RejectsDurableDataPo
 	s.ErrorContains(err, "targets ephemeral data")
 }
 
-func (s *nodeSuite) TestCloseTransaction_EphemeralComponent_RejectsTasks() {
-	root := s.testComponentTree()
-	_, err := root.CloseTransaction(context.Background(), true)
-	s.NoError(err)
+func (s *nodeSuite) TestEphemeralComponent_RejectsTasks() {
+	s.enableSpeculativeTasks()
+	for name, finish := range map[string]func(*Node) error{
+		"durable": func(root *Node) error {
+			_, err := root.CloseTransaction(context.Background(), true)
+			return err
+		},
+		"speculative": func(root *Node) error { return root.ApplySpeculativeTransition(context.Background()) },
+	} {
+		s.Run(name, func() {
+			root := s.testComponentTree()
+			_, err := root.CloseTransaction(context.Background(), true)
+			s.NoError(err)
 
-	tl, ok := s.logger.(*testlogger.TestLogger)
-	s.Require().True(ok)
-	tl.Expect(testlogger.Error, "tasks can't be added to ephemeral components")
+			tl, ok := s.logger.(*testlogger.TestLogger)
+			s.Require().True(ok)
+			tl.Expect(testlogger.Error, "tasks can't be added to ephemeral components")
 
-	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
-	ctx := NewMutableContext(context.Background(), root)
-	c, err := root.Component(ctx, ComponentRef{})
-	s.NoError(err)
-	ephemeral := &TestSubComponent1{SubComponent1Data: &protoMessageType{}}
-	c.(*TestComponent).SubComponents = Map[string, *TestSubComponent1]{
-		"ephemeral": NewComponentField(ctx, ephemeral, ComponentFieldEphemeral()),
+			s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
+			ctx := NewMutableContext(context.Background(), root)
+			c, err := root.Component(ctx, ComponentRef{})
+			s.NoError(err)
+			ephemeral := &TestSubComponent1{SubComponent1Data: &protoMessageType{}}
+			c.(*TestComponent).SubComponents = Map[string, *TestSubComponent1]{
+				"ephemeral": NewComponentField(ctx, ephemeral, ComponentFieldEphemeral()),
+			}
+			ctx.AddTask(ephemeral, TaskAttributes{}, &TestSideEffectTask{Data: []byte("task")})
+			err = finish(root)
+			var internalErr *serviceerror.Internal
+			s.ErrorAs(err, &internalErr)
+		})
 	}
-	ctx.AddTask(ephemeral, TaskAttributes{}, &TestSideEffectTask{Data: []byte("task")})
-	_, err = root.CloseTransaction(context.Background(), true)
-	var internalErr *serviceerror.Internal
-	s.ErrorAs(err, &internalErr)
 }
 
 func (s *nodeSuite) TestApplyMutation_ReplacesEphemeralNode() {

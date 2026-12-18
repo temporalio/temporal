@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sony/gobreaker"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
@@ -36,9 +37,11 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
@@ -69,11 +72,15 @@ type chasmEngineSuite struct {
 	config         *configs.Config
 	archetypeID    chasm.ArchetypeID
 
-	engine *ChasmEngine
+	engine             *ChasmEngine
+	circuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 
 	timeSource *clock.EventTimeSource
 	// sentMemoryTimers records every CHASM memory timer sent to the shard.
 	sentMemoryTimers []*tasks.ChasmMemoryTimerTask
+
+	sideEffectTaskHandler *testSideEffectTaskHandler
+	childTaskHandler      *testChildTaskHandler
 }
 
 func TestChasmEngineSuite(t *testing.T) {
@@ -122,6 +129,9 @@ func (s *chasmEngineSuite) SetupTest() {
 	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(s.namespaceEntry.ID()).Return(s.namespaceEntry, nil).AnyTimes()
 	s.mockNamespaceRegistry.EXPECT().GetNamespace(s.namespaceEntry.Name()).Return(s.namespaceEntry, nil).AnyTimes()
 
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceName(s.namespaceEntry.ID()).Return(s.namespaceEntry.Name(), nil).AnyTimes()
+	s.circuitBreakerPool = circuitbreakerpool.OutboundQueueCircuitBreakerPoolProvider(s.mockNamespaceRegistry, s.config, s.mockShard.GetLogger())
+
 	reg := hsm.NewRegistry()
 	err := workflow.RegisterStateMachine(reg)
 	s.NoError(err)
@@ -138,11 +148,15 @@ func (s *chasmEngineSuite) SetupTest() {
 	}).AnyTimes()
 	s.mockEngine.EXPECT().NotifyNewHistoryEvent(gomock.Any()).AnyTimes()
 
+	s.sideEffectTaskHandler = &testSideEffectTaskHandler{}
+	s.childTaskHandler = &testChildTaskHandler{}
 	s.registerLibrary(&testChasmLibrary{})
 }
 
 // registerLibrary replaces the registry with one holding lib and creates a new engine on it.
 func (s *chasmEngineSuite) registerLibrary(lib *testChasmLibrary) {
+	lib.sideEffectTaskHandler = s.sideEffectTaskHandler
+	lib.childTaskHandler = s.childTaskHandler
 	s.registry = chasm.NewRegistry(s.mockShard.GetLogger())
 	s.NoError(s.registry.Register(lib))
 	s.mockShard.SetChasmRegistry(s.registry)
@@ -1986,10 +2000,9 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistOnTransiti
 
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistByWakeup() {
 	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
-	//nolint:revive // unchecked-type-assertion
 	executor := newTimerQueueActiveTaskExecutor(
 		s.mockShard, s.executionCache, nil, s.mockShard.GetLogger(), metrics.NoopMetricsHandler, s.config, nil, nil,
-	).(*timerQueueActiveTaskExecutor)
+	)
 	ref := s.loadRunningTestExecution(1)
 
 	for _, id := range []string{"a", "b"} {
@@ -2104,6 +2117,203 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_TasksDeferredToNextWr
 	s.Len(chasmTasks, 1)
 }
 
+func (s *chasmEngineSuite) enableSpeculativeTasks() {
+	s.registerLibrary(&testChasmLibrary{
+		speculativeOptions: func(*namespace.Namespace) chasm.SpeculativeOptions {
+			return chasm.SpeculativeOptions{EnableTasks: true}
+		},
+	})
+}
+
+func (s *chasmEngineSuite) addSideEffectTaskSpeculatively(ref chasm.ComponentRef, data string) {
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			ctx.AddTask(component, chasm.TaskAttributes{}, &commonpb.Payload{Data: []byte(data)})
+			return nil
+		}, chasm.WithSpeculative())
+	s.NoError(err)
+}
+
+func (s *chasmEngineSuite) runSpeculativeWakeup(wakeup *tasks.ChasmMemoryTimerTask) {
+	executor := newTimerQueueActiveTaskExecutor(
+		s.mockShard,
+		s.executionCache,
+		nil,
+		s.mockShard.GetLogger(),
+		metrics.NoopMetricsHandler,
+		s.config,
+		nil,
+		s.engine,
+	)
+	executor.circuitBreakerPool = s.circuitBreakerPool
+	runHandlers := captureChasmSideEffects(executor)
+	s.NoError(executor.executeChasmMemoryTimerTask(context.Background(), wakeup))
+	runHandlers()
+}
+
+func (s *chasmEngineSuite) TestSpeculativeUpdate_ArmsWakeupForOptedInComponent() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+
+	s.addSideEffectTaskSpeculatively(ref, "speculative")
+
+	s.Require().Len(s.sentMemoryTimers, 1)
+	wakeup := s.sentMemoryTimers[0]
+	s.Equal(ref.BusinessID, wakeup.WorkflowID)
+	s.Equal(ref.RunID, wakeup.RunID)
+	s.Equal(s.archetypeID, chasm.ArchetypeID(wakeup.ArchetypeID))
+	s.NotZero(wakeup.TaskID)
+}
+
+func (s *chasmEngineSuite) TestSpeculativeUpdate_NoWakeupWithoutOptIn() {
+	s.enableSpeculativeTasks()
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	ref := chasm.NewComponentRef[*testComponentNoMetadata](chasm.ExecutionKey{
+		NamespaceID: string(tests.NamespaceID),
+		BusinessID:  tv.WorkflowID(),
+		RunID:       tv.RunID(),
+	})
+	noOptInTypeID, ok := s.registry.ComponentIDFor(&testComponentNoMetadata{})
+	s.True(ok)
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+			state := s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{},
+				enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil)
+			state.ChasmNodes[""].Metadata.GetComponentAttributes().TypeId = noOptInTypeID
+			return &persistence.GetWorkflowExecutionResponse{State: state}, nil
+		}).Times(1)
+
+	s.addSideEffectTaskSpeculatively(ref, "speculative")
+
+	s.Empty(s.sentMemoryTimers)
+}
+
+func (s *chasmEngineSuite) TestSpeculativeUpdate_WakeupRunsSideEffect() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+	s.addSideEffectTaskSpeculatively(ref, "speculative")
+	s.Require().Len(s.sentMemoryTimers, 1)
+
+	var executed []string
+	s.sideEffectTaskHandler.executeFn = func(ctx context.Context, taskRef chasm.ComponentRef, payload *commonpb.Payload) error {
+		executed = append(executed, string(payload.Data))
+		// The in-memory ref resolves through the engine without the execution lock held.
+		return s.engine.ReadComponent(ctx, taskRef, func(chasm.Context, chasm.Component) error { return nil })
+	}
+
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+	s.Equal([]string{"speculative"}, executed)
+
+	// The task was taken; firing the same wake-up again runs nothing.
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+	s.Equal([]string{"speculative"}, executed)
+}
+
+func (s *chasmEngineSuite) TestSpeculativeUpdate_DestinationTaskGetsOutboundTimeout() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			ctx.AddTask(component, chasm.TaskAttributes{Destination: "destination"}, &commonpb.Payload{})
+			return nil
+		}, chasm.WithSpeculative())
+	s.NoError(err)
+	s.Require().Len(s.sentMemoryTimers, 1)
+
+	var remaining time.Duration
+	s.sideEffectTaskHandler.executeFn = func(ctx context.Context, _ chasm.ComponentRef, _ *commonpb.Payload) error {
+		deadline, ok := ctx.Deadline()
+		s.True(ok)
+		remaining = time.Until(deadline)
+		return nil
+	}
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+	s.Greater(remaining, taskTimeout)
+}
+
+func (s *chasmEngineSuite) TestSpeculativeOutboundSharesCircuitBreaker() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+	taskID, ok := s.registry.TaskIDFor(&commonpb.Payload{})
+	s.Require().True(ok)
+	rt, ok := s.registry.TaskByID(taskID)
+	s.Require().True(ok)
+	breaker := s.circuitBreakerPool.Get(tasks.TaskGroupNamespaceIDAndDestination{
+		TaskGroup: rt.TaskGroup(), NamespaceID: ref.NamespaceID, Destination: "destination",
+	})
+	addTask := func() {
+		_, err := s.engine.UpdateComponent(context.Background(), ref,
+			func(ctx chasm.MutableContext, component chasm.Component) error {
+				ctx.AddTask(component, chasm.TaskAttributes{Destination: "destination"}, &commonpb.Payload{})
+				return nil
+			}, chasm.WithSpeculative())
+		s.Require().NoError(err)
+	}
+	var calls int
+	var handlerErr error
+	s.sideEffectTaskHandler.executeFn = func(context.Context, chasm.ComponentRef, *commonpb.Payload) error {
+		calls++
+		return queueserrors.NewDestinationDownError("unavailable", handlerErr)
+	}
+
+	// The handler recorded the failure itself. The breaker sees it and the task is complete.
+	addTask()
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+	s.Equal(uint32(1), breaker.Counts().TotalFailures)
+	s.Len(s.sentMemoryTimers, 1)
+
+	// An underlying handler error needs its one retry.
+	handlerErr = errors.New("failed to record the result")
+	addTask()
+	s.Require().Len(s.sentMemoryTimers, 2)
+	s.runSpeculativeWakeup(s.sentMemoryTimers[1])
+	s.Require().Len(s.sentMemoryTimers, 3)
+	s.Equal(2, calls)
+
+	// Other outbound traffic opens the same breaker before the last attempt runs.
+	for range 6 {
+		if breaker.State() == gobreaker.StateOpen {
+			break
+		}
+		done, err := breaker.Allow()
+		s.Require().NoError(err)
+		done(false)
+	}
+	s.Require().Equal(gobreaker.StateOpen, breaker.State())
+	// The shared policy jitters each delay between 80% and 100% of its nominal interval.
+	for rejection, nominalDelay := range []time.Duration{3 * time.Second, 4500 * time.Millisecond, 6750 * time.Millisecond} {
+		i := rejection + 2
+		wakeup := s.sentMemoryTimers[i]
+		s.timeSource.Update(wakeup.VisibilityTimestamp)
+		s.runSpeculativeWakeup(wakeup)
+		s.Require().Len(s.sentMemoryTimers, i+2)
+		delay := s.sentMemoryTimers[i+1].VisibilityTimestamp.Sub(wakeup.VisibilityTimestamp)
+		s.GreaterOrEqual(delay, nominalDelay*8/10)
+		s.LessOrEqual(delay, nominalDelay)
+		s.Equal(2, calls)
+	}
+}
+
+func (s *chasmEngineSuite) TestSpeculativeUpdate_NormalWriteThenStaleWakeup() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+	s.addSideEffectTaskSpeculatively(ref, "speculative")
+	s.Require().Len(s.sentMemoryTimers, 1)
+
+	// A normal write persists the speculative task as a regular CHASM task.
+	s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(chasm.MutableContext, chasm.Component) error { return nil })
+	s.NoError(err)
+
+	s.sideEffectTaskHandler.executeFn = func(context.Context, chasm.ComponentRef, *commonpb.Payload) error {
+		s.Fail("persisted task must not also run from memory")
+		return nil
+	}
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+}
+
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_RefUsable() {
 	ref := s.loadRunningTestExecution(1)
 
@@ -2122,6 +2332,46 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_RefUsable() {
 	s.NoError(err)
 	s.Equal("a", persisted.ActivityId)
 	s.Equal("b", persisted.TaskQueue)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_UnsavedChildNilRef() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+
+	// A speculative transition creates a child with a side-effect task.
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			child := &testChildComponent{ActivityInfo: &persistencespb.ActivityInfo{}}
+			component.(*testComponent).Child = chasm.NewComponentField(ctx, child)
+			ctx.AddTask(child, chasm.TaskAttributes{}, &commonpb.Memo{})
+			return nil
+		}, chasm.WithSpeculative())
+	s.NoError(err)
+	s.Require().Len(s.sentMemoryTimers, 1)
+
+	// The task updates its own unsaved child through the in-memory ref.
+	var executed int
+	var childRef []byte
+	var updateErr error
+	s.childTaskHandler.executeFn = func(ctx context.Context, taskRef chasm.ComponentRef) error {
+		executed++
+		childRef, updateErr = s.engine.UpdateComponent(ctx, taskRef,
+			func(_ chasm.MutableContext, component chasm.Component) error {
+				component.(*testChildComponent).ActivityInfo.ActivityId = "updated"
+				return nil
+			}, chasm.WithSpeculative())
+		return updateErr
+	}
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+
+	s.NoError(updateErr)
+	s.Nil(childRef)
+	s.Equal(1, executed)
+	s.NoError(s.engine.ReadComponent(context.Background(), ref, func(ctx chasm.Context, component chasm.Component) error {
+		child := component.(*testComponent).Child.Get(ctx)
+		s.Equal("updated", child.ActivityInfo.GetActivityId())
+		return nil
+	}))
 }
 
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_CloseIsPersisted() {
@@ -4193,6 +4443,17 @@ type testComponent struct {
 	chasm.UnimplementedComponent
 
 	ActivityInfo *persistencespb.ActivityInfo
+	Child        chasm.Field[*testChildComponent]
+}
+
+type testChildComponent struct {
+	chasm.UnimplementedComponent
+
+	ActivityInfo *persistencespb.ActivityInfo
+}
+
+func (c *testChildComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	return chasm.LifecycleStateRunning
 }
 
 func (l *testComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
@@ -4267,6 +4528,9 @@ type testChasmLibrary struct {
 	chasm.UnimplementedLibrary
 
 	speculativeOptions func(*namespace.Namespace) chasm.SpeculativeOptions
+
+	sideEffectTaskHandler *testSideEffectTaskHandler
+	childTaskHandler      *testChildTaskHandler
 }
 
 func (l *testChasmLibrary) Name() string {
@@ -4280,24 +4544,68 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 			chasm.WithRecordPrincipals(func(*namespace.Namespace) bool { return true }),
 			chasm.WithSpeculativeOptions(l.speculativeOptions)),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
+		chasm.NewRegistrableComponent[*testChildComponent]("test_child_component"),
 	}
 }
 
 func (l *testChasmLibrary) Tasks() []*chasm.RegistrableTask {
+	sideEffectTaskHandler := l.sideEffectTaskHandler
+	if sideEffectTaskHandler == nil {
+		sideEffectTaskHandler = &testSideEffectTaskHandler{}
+	}
+	childTaskHandler := l.childTaskHandler
+	if childTaskHandler == nil {
+		childTaskHandler = &testChildTaskHandler{}
+	}
 	return []*chasm.RegistrableTask{
-		chasm.NewRegistrableSideEffectTask("test_side_effect", &testSideEffectTaskHandler{}),
+		chasm.NewRegistrableSideEffectTask("test_side_effect", sideEffectTaskHandler),
+		chasm.NewRegistrableSideEffectTask("test_child_side_effect", childTaskHandler),
 	}
 }
 
 type testSideEffectTaskHandler struct {
 	chasm.SideEffectTaskHandlerBase[*commonpb.Payload]
+
+	// executeFn, when set, runs in Execute.
+	executeFn func(context.Context, chasm.ComponentRef, *commonpb.Payload) error
 }
 
 func (h *testSideEffectTaskHandler) Validate(chasm.Context, *testComponent, chasm.TaskInvocation, *commonpb.Payload) (bool, error) {
 	return true, nil
 }
 
-func (h *testSideEffectTaskHandler) Execute(context.Context, chasm.ComponentRef, chasm.TaskAttributes, *commonpb.Payload) error {
+func (h *testSideEffectTaskHandler) Execute(
+	ctx context.Context,
+	ref chasm.ComponentRef,
+	_ chasm.TaskAttributes,
+	payload *commonpb.Payload,
+) error {
+	if h.executeFn != nil {
+		return h.executeFn(ctx, ref, payload)
+	}
+	return nil
+}
+
+type testChildTaskHandler struct {
+	chasm.SideEffectTaskHandlerBase[*commonpb.Memo]
+
+	// executeFn, when set, runs in Execute.
+	executeFn func(context.Context, chasm.ComponentRef) error
+}
+
+func (h *testChildTaskHandler) Validate(chasm.Context, *testChildComponent, chasm.TaskInvocation, *commonpb.Memo) (bool, error) {
+	return true, nil
+}
+
+func (h *testChildTaskHandler) Execute(
+	ctx context.Context,
+	ref chasm.ComponentRef,
+	_ chasm.TaskAttributes,
+	_ *commonpb.Memo,
+) error {
+	if h.executeFn != nil {
+		return h.executeFn(ctx, ref)
+	}
 	return nil
 }
 

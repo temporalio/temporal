@@ -19,7 +19,9 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/queues"
@@ -30,6 +32,53 @@ import (
 	"go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
 )
+
+func TestSpeculativeAndDurableSideEffectsShareOutboundCapacity(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	config := configs.NewConfig(dynamicconfig.NewNoopCollection(), 1)
+	config.OutboundQueueGroupLimiterConcurrency = dynamicconfig.GetIntPropertyFnFilteredByDestination(1)
+	config.OutboundQueueGroupLimiterBufferSize = dynamicconfig.GetIntPropertyFnFilteredByDestination(0)
+	registry := namespace.NewMockRegistry(ctrl)
+	registry.EXPECT().GetNamespaceName(tests.NamespaceID).Return(tests.Namespace, nil).AnyTimes()
+	logger := log.NewTestLogger()
+	outbound := newOutboundHostScheduler(QueueFactoryBaseParams{
+		NamespaceRegistry: registry,
+		Config:            config,
+		MetricsHandler:    metrics.NoopMetricsHandler,
+		Logger:            logger,
+	}, circuitbreakerpool.OutboundQueueCircuitBreakerPoolProvider(registry, config, logger))
+	outbound.Start()
+	t.Cleanup(outbound.Stop)
+	memory := &memoryScheduledQueueFactory{outboundScheduler: outbound}
+	key := tasks.TaskGroupNamespaceIDAndDestination{
+		TaskGroup: "callback", NamespaceID: tests.NamespaceID.String(), Destination: "destination-a",
+	}
+	started := make(chan struct{}, 1)
+	work := ctasks.NewMockRunnable(ctrl)
+	work.EXPECT().Run(gomock.Any()).Do(func(ctx context.Context) {
+		started <- struct{}{}
+		<-ctx.Done()
+	})
+	require.True(t, memory.trySubmitSideEffect(key, work))
+	await.Rcv(t, started)
+
+	task := &tasks.ChasmTask{
+		WorkflowKey: definition.NewWorkflowKey(key.NamespaceID, "workflow", "run"),
+		Destination: key.Destination,
+	}
+	task.SetOutboundTaskGroup(key.TaskGroup)
+	durable := queues.NewMockExecutable(ctrl)
+	durable.EXPECT().GetTask().Return(task).AnyTimes()
+	require.False(t, outbound.TrySubmit(durable))
+
+	key.Destination = "destination-b"
+	ran := make(chan struct{}, 1)
+	other := ctasks.NewMockRunnable(ctrl)
+	other.EXPECT().Run(gomock.Any()).Do(func(context.Context) { ran <- struct{}{} })
+	require.True(t, memory.trySubmitSideEffect(key, other))
+	await.Rcv(t, ran)
+}
 
 func TestOutboundQueueFactory_ChasmTaskGroupWiring(t *testing.T) {
 	t.Parallel()
@@ -103,27 +152,28 @@ func TestOutboundQueueFactory_ChasmTaskGroupWiring(t *testing.T) {
 	}
 
 	taskCh := make(chan tasks.Task, 1)
+	baseParams := QueueFactoryBaseParams{
+		NamespaceRegistry:    nsRegistry,
+		ClusterMetadata:      mockShard.Resource.ClusterMetadata,
+		WorkflowCache:        cache.NewMockCache(ctrl),
+		Config:               configs.NewConfig(dynamicconfig.NewNoopCollection(), 1),
+		TimeSource:           clock.NewRealTimeSource(),
+		MetricsHandler:       metrics.NoopMetricsHandler,
+		TracerProvider:       telemetry.NoopTracerProvider,
+		Logger:               log.NewTestLogger(),
+		SchedulerRateLimiter: rateLimiter,
+		DLQWriter:            nil,
+		ExecutorWrapper:      &captureExecutorWrapper{taskCh: taskCh},
+		Serializer:           serialization.NewSerializer(),
+		RemoteHistoryFetcher: eventhandler.NewMockHistoryPaginatedFetcher(ctrl),
+		ChasmEngine:          chasm.NewMockEngine(ctrl),
+		ChasmRegistry:        chasmRegistry,
+	}
 	factory := NewOutboundQueueFactory(outboundQueueFactoryParams{
-		QueueFactoryBaseParams: QueueFactoryBaseParams{
-			NamespaceRegistry:    nsRegistry,
-			ClusterMetadata:      mockShard.Resource.ClusterMetadata,
-			WorkflowCache:        cache.NewMockCache(ctrl),
-			Config:               configs.NewConfig(dynamicconfig.NewNoopCollection(), 1),
-			TimeSource:           clock.NewRealTimeSource(),
-			MetricsHandler:       metrics.NoopMetricsHandler,
-			TracerProvider:       telemetry.NoopTracerProvider,
-			Logger:               log.NewTestLogger(),
-			SchedulerRateLimiter: rateLimiter,
-			DLQWriter:            nil,
-			ExecutorWrapper:      &captureExecutorWrapper{taskCh: taskCh},
-			Serializer:           serialization.NewSerializer(),
-			RemoteHistoryFetcher: eventhandler.NewMockHistoryPaginatedFetcher(ctrl),
-			ChasmEngine:          chasm.NewMockEngine(ctrl),
-			ChasmRegistry:        chasmRegistry,
-		},
-		ClientBean:         client.NewMockBean(ctrl),
-		CircuitBreakerPool: cbPool,
-		MatchingClient:     nil,
+		QueueFactoryBaseParams: baseParams,
+		ClientBean:             client.NewMockBean(ctrl),
+		HostScheduler:          newOutboundHostScheduler(baseParams, cbPool),
+		MatchingClient:         nil,
 	})
 
 	queue := factory.CreateQueue(mockShard)

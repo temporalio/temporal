@@ -54,6 +54,10 @@ type ComponentRef struct {
 	componentPath      []string
 	componentInitialVT *persistencespb.VersionedTransition
 
+	// inMemoryNode identifies a component that may not be persisted yet. When set, the ref
+	// resolves only while this node is still at componentPath.
+	inMemoryNode *Node
+
 	validationFn func(NodeBackend, Context, Component, *Registry) error
 }
 
@@ -140,6 +144,11 @@ func (r *ComponentRef) Serialize(
 ) ([]byte, error) {
 	if r == nil {
 		return nil, nil
+	}
+
+	// Serialization cannot preserve a speculative handler's node identity.
+	if r.inMemoryNode != nil {
+		return nil, serviceerror.NewFailedPrecondition("cannot serialize an in-memory CHASM task reference")
 	}
 
 	archetypeID, err := r.ArchetypeID(registry)
