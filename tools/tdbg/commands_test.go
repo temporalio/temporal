@@ -10,6 +10,7 @@ import (
 	"github.com/urfave/cli/v2"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/grpc"
 )
@@ -70,6 +71,45 @@ func TestAdminListClusterMembersHeartbeatedWithin(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, client.requests, 1)
 			require.Equal(t, tc.expected, client.requests[0].GetLastHeartbeatWithin().AsDuration())
+		})
+	}
+}
+
+func TestAdminListClusterMembersRole(t *testing.T) {
+	testCases := []struct {
+		name        string
+		args        []string
+		expected    enumsspb.ClusterMemberRole
+		expectedErr string
+	}{
+		{name: "default", expected: enumsspb.CLUSTER_MEMBER_ROLE_UNSPECIFIED},
+		{name: "all", args: []string{"--role", "all"}, expected: enumsspb.CLUSTER_MEMBER_ROLE_UNSPECIFIED},
+		{name: "frontend", args: []string{"--role", "frontend"}, expected: enumsspb.CLUSTER_MEMBER_ROLE_FRONTEND},
+		{name: "history", args: []string{"--role", "history"}, expected: enumsspb.CLUSTER_MEMBER_ROLE_HISTORY},
+		{name: "matching", args: []string{"--role", "matching"}, expected: enumsspb.CLUSTER_MEMBER_ROLE_MATCHING},
+		{name: "worker case-insensitive", args: []string{"--role", "Worker"}, expected: enumsspb.CLUSTER_MEMBER_ROLE_WORKER},
+		{name: "unknown", args: []string{"--role", "bogus"}, expectedErr: "bogus"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &listClusterMembersClient{}
+			app := NewCliApp(func(params *Params) {
+				params.ClientFactory = client
+				params.Writer = io.Discard
+				params.ErrWriter = io.Discard
+			})
+			app.ExitErrHandler = func(*cli.Context, error) {}
+
+			err := app.Run(append([]string{"tdbg", "membership", "list-db"}, tc.args...))
+			if tc.expectedErr != "" {
+				require.ErrorContains(t, err, tc.expectedErr)
+				require.Empty(t, client.requests)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, client.requests, 1)
+			require.Equal(t, tc.expected, client.requests[0].GetRole())
 		})
 	}
 }
