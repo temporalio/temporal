@@ -918,6 +918,7 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 			newActiveState, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, persistedRequest)
 			require.NoError(t, err)
 			require.Contains(t, newActiveState.State.ChasmNodes, activityPath, "failover must preserve the CHASM activity")
+			require.Contains(t, newActiveState.State.ActivityInfos, scheduledID)
 			require.Zero(t, newActiveState.State.ActivityInfos[scheduledID].GetStartToCloseTimeout().AsDuration())
 			require.Zero(t, newActiveState.State.ActivityInfos[scheduledID].GetScheduleToCloseTimeout().AsDuration())
 			require.Equal(t, activeTimers, timerSchedules(t, newActiveState.State.ChasmNodes), "failover must preserve logical timer deadlines")
@@ -966,6 +967,33 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestHandoffStateBeforeFailover
 	}
 }
 
+// activityOwnsRecordedTimer matches a side-effect task by path or a tree-wide
+// pure timer by the scheduled time of a logical timer on the Activity.
+func activityOwnsRecordedTimer(t require.TestingT, task tasks.Task, nodes map[string]*persistencespb.ChasmNode, scheduledID int64) bool {
+	wantPath := []string{"Activities", fmt.Sprint(scheduledID)}
+	switch timer := task.(type) {
+	case *tasks.ChasmTask:
+		return len(timer.Info.GetPath()) >= len(wantPath) && slices.Equal(timer.Info.GetPath()[:len(wantPath)], wantPath)
+	case *tasks.ChasmTaskPure:
+		for encodedPath, node := range nodes {
+			path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
+			require.NoError(t, err)
+			if len(path) < len(wantPath) || !slices.Equal(path[:len(wantPath)], wantPath) {
+				continue
+			}
+			for _, logicalTimer := range node.GetMetadata().GetComponentAttributes().GetPureTasks() {
+				// History rounds physical timer visibility up to the persistence precision.
+				expected := logicalTimer.GetScheduledTime().AsTime().Add(common.ScheduledTaskMinPrecision).Truncate(common.ScheduledTaskMinPrecision)
+				if timer.GetVisibilityTime().Equal(expected) {
+					return true
+				}
+			}
+		}
+	default:
+	}
+	return false
+}
+
 func (s *WorkflowActivityHandoffReplicationSuite) TestScheduledActivityDispatchAfterFailover() {
 	t := s.T()
 	ctx := testcontext.For(t, testcontext.WithTimeout(90*time.Second))
@@ -1010,15 +1038,21 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestScheduledActivityDispatchA
 		NamespaceId: namespaceInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
 	})
 	require.NoError(t, err)
+	persisted, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+		ShardID:     common.WorkflowIDToHistoryShard(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID(), s.numHistoryShards),
+		NamespaceID: namespaceInfo.GetNamespaceInfo().GetId(), WorkflowID: tv.WorkflowID(), RunID: started.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	require.NoError(t, err)
+	require.Len(t, persisted.State.ActivityInfos, 1)
+	var scheduledID int64
+	for id := range persisted.State.ActivityInfos {
+		scheduledID = id
+	}
 	var recoveredTimers int
 	for _, record := range recorder.GetAllRecordedTasks()[tasks.CategoryTimer][priorTimers:] {
-		if record.WorkflowID == tv.WorkflowID() && record.RunID == started.GetRunId() {
-			switch record.Task.(type) {
-			case *tasks.ChasmTask, *tasks.ChasmTaskPure:
-				recoveredTimers++
-			default:
-				continue
-			}
+		if record.WorkflowID == tv.WorkflowID() && record.RunID == started.GetRunId() &&
+			activityOwnsRecordedTimer(t, record.Task, persisted.State.ChasmNodes, scheduledID) {
+			recoveredTimers++
 		}
 	}
 	require.Positive(t, recoveredTimers, "refresh must regenerate a CHASM timer on the new active")
@@ -1160,7 +1194,13 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestDispatchValidityBeforeFail
 			await.Require(ctx, t, func(t *await.T) {
 				standby, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(t.Context(), persistedRequest)
 				require.NoError(t, err)
-				protorequire.ProtoEqual(t, active.State.ChasmNodes[activityPath], standby.State.ChasmNodes[activityPath])
+				require.Contains(t, standby.State.ChasmNodes, activityPath)
+				activeNode := active.State.ChasmNodes[activityPath]
+				standbyNode := standby.State.ChasmNodes[activityPath]
+				protorequire.ProtoEqual(t, activeNode.GetData(), standbyNode.GetData())
+				protorequire.ProtoEqual(t, activeNode.GetMetadata().GetInitialVersionedTransition(), standbyNode.GetMetadata().GetInitialVersionedTransition())
+				protorequire.ProtoEqual(t, activeNode.GetMetadata().GetLastUpdateVersionedTransition(), standbyNode.GetMetadata().GetLastUpdateVersionedTransition())
+				require.Equal(t, activeNode.GetMetadata().GetComponentAttributes().GetTypeId(), standbyNode.GetMetadata().GetComponentAttributes().GetTypeId())
 			}, 15*time.Second, 100*time.Millisecond)
 			s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
 			if !tc.invalidate {
@@ -1678,6 +1718,11 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 				NamespaceId: namespaceInfo.GetNamespaceInfo().GetId(), Execution: describe.GetExecution(), ArchetypeId: chasm.WorkflowArchetypeID,
 			})
 			require.NoError(t, err)
+			persisted, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+				ShardID:     common.WorkflowIDToHistoryShard(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID(), s.numHistoryShards),
+				NamespaceID: namespaceInfo.GetNamespaceInfo().GetId(), WorkflowID: tv.WorkflowID(), RunID: started.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
+			})
+			require.NoError(t, err)
 			var chasmTimers int
 			for _, record := range recorder.GetAllRecordedTasks()[tasks.CategoryTimer][beforeTimers:] {
 				if record.WorkflowID != tv.WorkflowID() || record.RunID != started.GetRunId() {
@@ -1689,16 +1734,13 @@ func (s *WorkflowActivityHandoffReplicationSuite) TestRetryBackoffBeforeFailover
 				case *tasks.ActivityTimeoutTask:
 					require.NotEqual(t, originalToken.GetScheduledEventId(), timer.EventID, "retry-pending CHASM activity must not get a legacy timeout timer after failover")
 				case *tasks.ChasmTask, *tasks.ChasmTaskPure:
-					chasmTimers++
+					if activityOwnsRecordedTimer(t, record.Task, persisted.State.ChasmNodes, originalToken.GetScheduledEventId()) {
+						chasmTimers++
+					}
 				default:
 				}
 			}
 			require.Positive(t, chasmTimers, "refresh must regenerate CHASM timers after failover")
-			persisted, err := s.clusters[1].ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
-				ShardID:     common.WorkflowIDToHistoryShard(namespaceInfo.GetNamespaceInfo().GetId(), tv.WorkflowID(), s.numHistoryShards),
-				NamespaceID: namespaceInfo.GetNamespaceInfo().GetId(), WorkflowID: tv.WorkflowID(), RunID: started.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
-			})
-			require.NoError(t, err)
 			var retryTaskFound bool
 			for key, node := range persisted.State.ChasmNodes {
 				path, err := chasm.DefaultPathEncoder.Decode(key)

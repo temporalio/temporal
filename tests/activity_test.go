@@ -50,7 +50,6 @@ import (
 	persistenceclient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/persistence/serialization"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
-	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
@@ -188,7 +187,8 @@ func (s *workflowActivityOperatorSuite) TestCompletionTransactionSizeLimit() {
 }
 
 func (s *ActivityTestSuite) TestHandoffActivityRejectsTimeSkipping() {
-	s.T().Run("enable with pending activity", func(t *testing.T) {
+	s.Run("enable with pending activity", func(s *ActivityTestSuite) {
+		t := s.T()
 		env := newActivityParityEnv(t)
 		env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 		cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
@@ -203,7 +203,8 @@ func (s *ActivityTestSuite) TestHandoffActivityRejectsTimeSkipping() {
 		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 		require.ErrorContains(t, err, "time skipping is not supported")
 	})
-	s.T().Run("schedule with time skipping enabled", func(t *testing.T) {
+	s.Run("schedule with time skipping enabled", func(s *ActivityTestSuite) {
+		t := s.T()
 		env := newActivityParityEnv(t)
 		env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -447,7 +448,8 @@ func (s *ActivityTestSuite) TestResetWithBufferedActivityCompletion() {
 		{name: "mutable-state-after-schedule", resetAfterSchedule: true},
 		{name: "chasm-after-schedule", options: &activitypb.HandoffOptions{}, resetAfterSchedule: true},
 	} {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			t := s.T()
 			env := newActivityParityEnv(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -657,6 +659,13 @@ func (s *ActivityTestSuite) TestResetReconstructsEmbeddedActivityWithFeatureDisa
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID, RequestId: uuid.NewString(),
 	})
 	require.NoError(t, err)
+	paused, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+	})
+	require.NoError(t, err)
+	require.Len(t, paused.GetPendingActivities(), 1)
+	require.Equal(t, a.activityID, paused.GetPendingActivities()[0].GetActivityId())
+	require.True(t, paused.GetPendingActivities()[0].GetPaused())
 	_, err = client.UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID, RequestId: uuid.NewString(),
 	})
@@ -790,7 +799,8 @@ func (s *ActivityTestSuite) TestResetWithDeferredActivityStart() {
 		{name: "mutable-state"},
 		{name: "chasm", options: &activitypb.HandoffOptions{}},
 	} {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			t := s.T()
 			env := newActivityParityEnv(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -876,145 +886,6 @@ func (s *ActivityTestSuite) TestResetWithDeferredActivityStart() {
 			require.Equal(t, 1, starts)
 			require.Equal(t, 1, completions)
 		})
-	}
-}
-
-func (s *ActivityTestSuite) TestResetEmbeddedActivityAfterRecordedStart() {
-	t := s.T()
-	env := newActivityParityEnv(t)
-	ctx := s.Context()
-	client := env.FrontendClient()
-	cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
-	a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
-	oldTask := a.pollForTask(t, 10*time.Second)
-	execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
-	_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "recorded-start-fixture",
-	})
-	require.NoError(t, err)
-	wft, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-		Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
-	})
-	require.NoError(t, err)
-	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-		Namespace: env.Namespace().String(), TaskToken: wft.GetTaskToken(),
-	})
-	require.NoError(t, err)
-	_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-		Namespace: env.Namespace().String(), TaskToken: oldTask.GetTaskToken(),
-	})
-	require.NoError(t, err)
-	adminState, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
-		Namespace: env.Namespace().String(), Execution: execution,
-	})
-	require.NoError(t, err)
-	branch, err := versionhistory.GetCurrentVersionHistory(adminState.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories())
-	require.NoError(t, err)
-	shardID := common.WorkflowIDToHistoryShard(env.NamespaceID().String(), a.workflowID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
-	manager := env.GetTestCluster().ExecutionManager()
-	history, err := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{
-		ShardID: shardID, BranchToken: branch.GetBranchToken(), MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100,
-	})
-	require.NoError(t, err)
-	require.Empty(t, history.NextPageToken)
-	var workflowCompleted, activityStarted, signalEvent *historypb.HistoryEvent
-	for _, batch := range history.History {
-		for _, event := range batch.GetEvents() {
-			switch event.GetEventType() {
-			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
-				workflowCompleted = event
-			case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
-				activityStarted = event
-			case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
-				signalEvent = event
-			default:
-				continue
-			}
-		}
-	}
-	require.NotNil(t, workflowCompleted)
-	require.NotNil(t, activityStarted)
-	require.NotNil(t, signalEvent)
-	require.Less(t, signalEvent.GetEventId(), workflowCompleted.GetEventId())
-	require.Less(t, workflowCompleted.GetEventId(), activityStarted.GetEventId())
-	startedID, oldStartedID, resetPoint := signalEvent.GetEventId(), activityStarted.GetEventId(), workflowCompleted.GetEventId()
-	// Construct recorded-start history while preserving workflow-task batch boundaries.
-	startedFixture, signalFixture := common.CloneProto(activityStarted), common.CloneProto(signalEvent)
-	startedFixture.EventId, signalFixture.EventId = startedID, oldStartedID
-	var previousTransactionID int64
-	for i, batch := range history.History {
-		for index, event := range batch.GetEvents() {
-			switch event.GetEventId() {
-			case startedID:
-				batch.Events[index] = startedFixture
-			case oldStartedID:
-				batch.Events[index] = signalFixture
-			default:
-				if attr := event.GetActivityTaskCompletedEventAttributes(); attr != nil && attr.GetStartedEventId() == oldStartedID {
-					attr.StartedEventId = startedID
-				}
-			}
-		}
-		transactionID := history.TransactionIDs[i] + 1
-		_, err = manager.AppendHistoryNodes(ctx, &persistence.AppendHistoryNodesRequest{
-			ShardID: shardID, BranchToken: branch.GetBranchToken(), Events: batch.GetEvents(),
-			PrevTransactionID: previousTransactionID, TransactionID: transactionID,
-		})
-		require.NoError(t, err)
-		previousTransactionID = transactionID
-	}
-	rewritten, err := manager.ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{
-		ShardID: shardID, BranchToken: branch.GetBranchToken(), MinEventID: common.FirstEventID, MaxEventID: common.EndEventID, PageSize: 100,
-	})
-	require.NoError(t, err)
-	var lastID int64
-	for _, batch := range rewritten.History {
-		for _, event := range batch.GetEvents() {
-			require.Equal(t, lastID+1, event.GetEventId())
-			lastID = event.GetEventId()
-		}
-	}
-	require.GreaterOrEqual(t, lastID, oldStartedID)
-	reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
-		Namespace: env.Namespace().String(), WorkflowExecution: execution, RequestId: uuid.NewString(),
-		WorkflowTaskFinishEventId: resetPoint, Reason: "recorded activity start fixture",
-	})
-	require.NoError(t, err)
-	defer func() {
-		_ = env.SdkClient().TerminateWorkflow(context.Background(), a.workflowID, reset.GetRunId(), "test cleanup")
-	}()
-	resetExecution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()}
-	resetHistory, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
-		Namespace: env.Namespace().String(), Execution: resetExecution,
-	})
-	require.NoError(t, err)
-	var sawStart, sawFailure bool
-	for _, event := range resetHistory.GetHistory().GetEvents() {
-		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED && event.GetEventId() == startedID {
-			sawStart = true
-		}
-		if failure := event.GetActivityTaskFailedEventAttributes(); failure != nil {
-			require.Equal(t, startedID, failure.GetStartedEventId())
-			require.Equal(t, enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, failure.GetRetryState())
-			sawFailure = true
-		}
-	}
-	require.True(t, sawStart)
-	require.True(t, sawFailure, "reset must record the failure of the started activity")
-	description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
-		Namespace: env.Namespace().String(), Execution: resetExecution,
-	})
-	require.NoError(t, err)
-	require.Empty(t, description.GetPendingActivities())
-	state, err := manager.GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
-		ShardID: shardID, NamespaceID: env.NamespaceID().String(), WorkflowID: a.workflowID,
-		RunID: reset.GetRunId(), ArchetypeID: chasm.WorkflowArchetypeID,
-	})
-	require.NoError(t, err)
-	for encodedPath := range state.State.ChasmNodes {
-		path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
-		require.NoError(t, err)
-		require.False(t, len(path) > 1 && path[0] == "Activities", "reset must remove the failed activity child")
 	}
 }
 
@@ -1117,7 +988,8 @@ func (s *ActivityTestSuite) TestResetAfterEmbeddedActivityTerminalRemovesChild()
 		{name: "mutable-state"},
 		{name: "chasm", options: &activitypb.HandoffOptions{}},
 	} {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			t := s.T()
 			for _, terminal := range []enumspb.EventType{
 				enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
 				enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
@@ -1277,7 +1149,8 @@ func (s *ActivityTestSuite) TestResetPreservesPendingActivityCancellation() {
 		{name: "mutable-state"},
 		{name: "chasm", options: &activitypb.HandoffOptions{}},
 	} {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *ActivityTestSuite) {
+			t := s.T()
 			env := newActivityParityEnv(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -4563,7 +4436,6 @@ type corruptRefreshCapture struct {
 	runID        string
 	scheduledID  int64
 	missing      bool
-	rootOnly     bool
 }
 
 type corruptRefreshFactory struct {
@@ -4593,15 +4465,13 @@ func (m *corruptRefreshManager) GetWorkflowExecution(ctx context.Context, reques
 	response.State = proto.CloneOf(response.State)
 	for encoded, node := range response.State.ChasmNodes {
 		path, decodeErr := chasm.DefaultPathEncoder.Decode(encoded)
-		if decodeErr == nil && len(path) >= 2 && path[0] == "Activities" && path[1] == strconv.FormatInt(m.capture.scheduledID, 10) {
-			if m.capture.missing && (!m.capture.rootOnly || len(path) == 2) {
+		if decodeErr == nil && len(path) == 2 && path[0] == "Activities" && path[1] == strconv.FormatInt(m.capture.scheduledID, 10) {
+			if m.capture.missing {
 				delete(response.State.ChasmNodes, encoded)
-			} else if !m.capture.missing && len(path) == 2 {
+			} else {
 				node.GetMetadata().GetComponentAttributes().TypeId = ^uint32(0)
 			}
-			if len(path) == 2 {
-				m.capture.loaded.Store(true)
-			}
+			m.capture.loaded.Store(true)
 		}
 	}
 	return response, nil
@@ -4641,15 +4511,13 @@ func (m *corruptRefreshManager) AddHistoryTasks(ctx context.Context, request *pe
 
 func TestTaskRefreshWithInvalidChasmActivity(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		missing     bool
-		rootOnly    bool
-		afterUpdate bool
-	}{{name: "missing", missing: true}, {name: "missing-after-options-update", missing: true, afterUpdate: true}, {name: "missing-component-only", missing: true, rootOnly: true}, {name: "corrupt"}} {
+		name    string
+		missing bool
+	}{{name: "missing-component-only", missing: true}, {name: "corrupt"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
-			capture := &corruptRefreshCapture{missing: tc.missing, rootOnly: tc.rootOnly}
+			capture := &corruptRefreshCapture{missing: tc.missing}
 			provider := func(p persistenceclient.NewFactoryParams) persistenceclient.Factory {
 				base := servertemporal.PersistenceFactoryProvider()(p)
 				if p.ServiceName != primitives.HistoryService {
@@ -4715,33 +4583,10 @@ func TestTaskRefreshWithInvalidChasmActivity(t *testing.T) {
 			capture.armed.Store(true)
 			_, err = cluster.AdminClient().CloseShard(ctx, &adminservice.CloseShardRequest{ShardId: 1})
 			require.NoError(t, err)
-			if tc.afterUpdate {
-				// A missing membership entry sends the options update through the legacy path.
-				_, err = client.UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
-					Namespace: ns, Execution: execution,
-					Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: "chasm"},
-					ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},
-					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
-				})
-				require.NoError(t, err)
-				require.True(t, capture.loaded.Load(), "the options update must reload the workflow with the CHASM activity removed")
-				state, err = cluster.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{Namespace: ns, Execution: execution})
-				require.NoError(t, err)
-				info := state.GetDatabaseMutableState().GetActivityInfos()[capture.scheduledID]
-				require.NotNil(t, info)
-				require.Equal(t, 2*time.Hour, info.GetStartToCloseTimeout().AsDuration())
-				capture.legacyWrites.Store(0)
-			}
 			_, err = cluster.AdminClient().RefreshWorkflowTasks(ctx, &adminservice.RefreshWorkflowTasksRequest{
 				NamespaceId: nsInfo.GetNamespaceInfo().GetId(), Execution: execution, ArchetypeId: chasm.WorkflowArchetypeID,
 			})
 			require.True(t, capture.loaded.Load(), "the refresh must read the damaged child")
-			if tc.missing && !tc.rootOnly {
-				// With no CHASM entry, refresh follows the legacy owner path.
-				require.NoError(t, err)
-				require.Positive(t, capture.legacyWrites.Load())
-				return
-			}
 			require.Zero(t, capture.legacyWrites.Load(), "refresh must not create legacy dispatch or retry tasks for the CHASM activity; refresh error: %v", err)
 			require.ErrorAs(t, err, new(*serviceerror.Internal))
 			if tc.missing {

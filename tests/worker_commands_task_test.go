@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/rpc/grpcfaults"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
@@ -40,6 +41,13 @@ import (
 
 type WorkerCommandsTaskSuite struct {
 	parallelsuite.Suite[*WorkerCommandsTaskSuite]
+}
+
+func requireActivityOwner(t *testing.T, taskToken []byte, chasmOwned bool) {
+	t.Helper()
+	token, err := tasktoken.NewSerializer().Deserialize(taskToken)
+	require.NoError(t, err)
+	require.Equal(t, chasmOwned, len(token.GetComponentRef()) > 0, "unexpected Activity owner")
 }
 
 func TestWorkerCommandsTaskSuite(t *testing.T) {
@@ -125,6 +133,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelToWorker() {
 			s.NoError(err)
 			s.NotNil(activityPollResp)
 			s.NotEmpty(activityPollResp.TaskToken)
+			requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), testCase.withHandoffOptions)
 			s.T().Log("Activity started with WorkerInstanceKey")
 
 			// Request workflow cancellation
@@ -289,6 +298,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 			s.NoError(err)
 			s.NotNil(activityPollResp)
 			s.NotEmpty(activityPollResp.TaskToken)
+			requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), testCase.withHandoffOptions)
 
 			if testCase.handoffRetry {
 				staleTaskToken := activityPollResp.GetTaskToken()
@@ -309,6 +319,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 
 				activityPollResp, err = env.FrontendClient().PollActivityTaskQueue(s.Context(), activityPollRequest)
 				s.NoError(err)
+				requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), testCase.withHandoffOptions)
 				s.EqualValues(1, activityPollResp.GetAttempt())
 				s.EqualValues(2, activityPollResp.GetHandoffAttempt())
 				s.NotEqual(staleTaskToken, activityPollResp.GetTaskToken())
@@ -628,6 +639,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
 			s.NoError(err)
 			s.NotNil(activityPollResp)
 			s.NotEmpty(activityPollResp.TaskToken)
+			requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), tc.handoff)
 			if controlledClock != nil {
 				started := activityPollResp.GetStartedTime()
 				s.Require().NotNil(started)
@@ -906,6 +918,7 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
 			s.NoError(err)
 			s.NotNil(activityPollResp)
 			s.NotEmpty(activityPollResp.TaskToken)
+			requireActivityOwner(s.T(), activityPollResp.GetTaskToken(), tc.handoff)
 
 			// Signal the workflow to trigger a new workflow task
 			_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
