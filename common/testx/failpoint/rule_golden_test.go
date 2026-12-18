@@ -10,7 +10,7 @@ import (
 	"go.temporal.io/testx/failpoint"
 )
 
-var errGoldenZap = failpoint.DeclareError("errgolden.Zap", errors.New("zap"))
+var errGoldenZap = failpoint.DeclareError("errgolden.zap", errors.New("zap"))
 
 // TestGoldenDecisions pins the decisions that rules make for fixed seeds. A seed replays a run, so
 // these digests must not change when the engine does.
