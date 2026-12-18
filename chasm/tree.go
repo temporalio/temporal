@@ -3812,15 +3812,16 @@ func (n *Node) applyUpdates(
 		) != 0 {
 			localComponentAttr := node.serializedNode.GetMetadata().GetComponentAttributes()
 			updatedComponentAttr := updatedNode.GetMetadata().GetComponentAttributes()
-			if localComponentAttr != nil && updatedComponentAttr != nil {
+			if updatedComponentAttr != nil {
+				// A placeholder has no local tasks, so all incoming task statuses are reset.
 				n.carryOverTaskStatus(
-					localComponentAttr.SideEffectTasks,
-					updatedComponentAttr.SideEffectTasks,
+					localComponentAttr.GetSideEffectTasks(),
+					updatedComponentAttr.GetSideEffectTasks(),
 					compareSideEffectTasks,
 				)
 				n.carryOverTaskStatus(
-					localComponentAttr.PureTasks,
-					updatedComponentAttr.PureTasks,
+					localComponentAttr.GetPureTasks(),
+					updatedComponentAttr.GetPureTasks(),
 					comparePureTasks,
 				)
 			}
@@ -4896,6 +4897,9 @@ func (n *Node) ComponentByPath(
 		return nil, err
 	}
 
+	if node.value == nil {
+		return nil, errComponentNotFound
+	}
 	componentValue, ok := node.value.(Component)
 	if !ok {
 		return nil, softassert.UnexpectedInternalErr(
