@@ -159,7 +159,7 @@ func (f *timerQueueFactory) CreateQueue(
 		standbyExecutor,
 		logger,
 		metricsHandler,
-		f.TestHooks,
+		f.FailpointRegistry,
 	)
 	if f.ExecutorWrapper != nil {
 		executor = f.ExecutorWrapper.Wrap(executor)

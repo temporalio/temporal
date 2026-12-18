@@ -17,7 +17,6 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/quotas/calculator"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -26,6 +25,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
 
@@ -59,7 +59,7 @@ type (
 		RemoteHistoryFetcher eventhandler.HistoryPaginatedFetcher
 		ChasmEngine          chasm.Engine
 		ChasmRegistry        *chasm.Registry
-		TestHooks            testhooks.TestHooks
+		FailpointRegistry    *failpoint.Registry
 		ThrottleState        *queues.ThrottleState
 	}
 
@@ -125,12 +125,12 @@ func dlqErrorRuleMatcherProvider(
 	lc fx.Lifecycle,
 	dc *dynamicconfig.Collection,
 	logger log.SnTaggedLogger,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 ) *queues.DLQErrorRuleMatcher {
 	matcher := &queues.DLQErrorRuleMatcher{}
 	var cancel func()
 	lc.Append(fx.StartStopHook(
-		func() { cancel = matcher.Subscribe(dc, logger, testHooks) },
+		func() { cancel = matcher.Subscribe(dc, logger, failpointRegistry) },
 		func() { cancel() },
 	))
 	return matcher

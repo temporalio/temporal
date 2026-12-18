@@ -1,6 +1,7 @@
 package queues
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sync/atomic"
@@ -11,8 +12,11 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var HistoryDLQErrorRulesPublished = testonlyfailpoint.NewValueKey[func()]("history.dlq.error_rules_published", "Notify tests when updated history DLQ error rules are published.")
 
 const invalidDLQErrorRulesMsg = "Ignoring invalid DLQ error rules"
 
@@ -32,13 +36,13 @@ type dlqErrorRule struct {
 }
 
 // Subscribe loads the initial rules and subscribes to updates until canceled.
-func (m *DLQErrorRuleMatcher) Subscribe(dc *dynamicconfig.Collection, logger log.Logger, testHooks testhooks.TestHooks) func() {
+func (m *DLQErrorRuleMatcher) Subscribe(dc *dynamicconfig.Collection, logger log.Logger, failpointRegistry *failpoint.Registry) func() {
 	initialized := make(chan struct{})
 	initial, cancel := dynamicconfig.HistoryTaskDLQErrorRules.Subscribe(dc)(func(rules []dynamicconfig.TaskDLQErrorRule) {
 		// A config update can arrive before Subscribe's initial value has been published.
 		<-initialized
 		m.update(rules, logger)
-		testhooks.CallLegacy(testHooks, testhooks.HistoryDLQErrorRulesPublished, testhooks.GlobalScope)
+		testonlyfailpoint.Call(context.Background(), HistoryDLQErrorRulesPublished, failpointRegistry)
 	})
 	m.update(initial, logger)
 	close(initialized)
