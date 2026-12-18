@@ -19,6 +19,7 @@ func New() *analysis.Analyzer {
 			checkSuiteSequential(pass)
 			checkRequiredSuites(pass, allowedPackages)
 			checkSuiteChannels(pass)
+			checkSuiteOrder(pass)
 			return nil, nil //nolint:nilnil // Analysis reports diagnostics and has no result value.
 		},
 	}
