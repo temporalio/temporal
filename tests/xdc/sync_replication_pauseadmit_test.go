@@ -43,8 +43,12 @@ func (s *SyncReplicationTestSuite) signalOrder(ctx context.Context, ns, wfID, ru
 // Liveness under continuous replicated-signal traffic from several senders to one run: every sender's signals are
 // confirmed and delivered, workflow tasks keep being dispatched, and per-signal latency stays bounded.
 func (s *SyncReplicationTestSuite) TestPauseAdmit_ContinuousSignalsFromManySendersAllDelivered() {
-	for _, on := range []bool{true, false} {
-		s.Run(fmt.Sprintf("pauseAdmit=%t", on), func() {
+	type variant struct{ on, fast bool }
+	for _, v := range []variant{{true, true}, {true, false}, {false, false}, {true, true}, {true, false}} {
+		on := v.on
+		s.Run(fmt.Sprintf("pauseAdmit=%t/fastReschedule=%t", on, v.fast), func() {
+			f := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationSignalPauseFastReschedule, v.fast)
+			defer f()
 			ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
 			defer cancel()
 			defer s.enableSignals()()
@@ -77,7 +81,7 @@ func (s *SyncReplicationTestSuite) TestPauseAdmit_ContinuousSignalsFromManySende
 				}
 			}()
 
-			const senders, perSender = 3, 12
+			const senders, perSender = 3, 20
 			var mu sync.Mutex
 			var lat []time.Duration
 			var failures []string
@@ -119,8 +123,8 @@ func (s *SyncReplicationTestSuite) TestPauseAdmit_ContinuousSignalsFromManySende
 				}
 				return lat[int(float64(len(lat)-1)*q)]
 			}
-			s.T().Logf("pauseAdmit=%t: %d/%d signals confirmed, busy retries=%d, WFTs=%d, latency p50=%s p95=%s max=%s",
-				on, len(lat), senders*perSender, busy.Load(), wfts.Load(), p(.5), p(.95), p(1))
+			s.T().Logf("pauseAdmit=%t fastReschedule=%t: %d/%d signals confirmed, busy retries=%d, WFTs=%d, latency p50=%s p95=%s max=%s",
+				on, v.fast, len(lat), senders*perSender, busy.Load(), wfts.Load(), p(.5), p(.95), p(1))
 			if !on {
 				return // control: measured only (the starvation is probabilistic)
 			}

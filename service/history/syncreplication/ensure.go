@@ -436,7 +436,6 @@ func Ensure(
 		}
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
 			rescheduler.confirmed(req.Key.NamespaceID)
-			rescheduleForAdmitWaiters(req.CurrentCluster, req.Key.NamespaceID, req.Key.WorkflowID) // SURF-W-PAUSE-PERF
 		}
 		return result, firstErr
 	})

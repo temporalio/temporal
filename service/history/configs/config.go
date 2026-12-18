@@ -492,6 +492,7 @@ type Config struct {
 	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
 	SyncReplicationSignalPauseAdmit          dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationSignalPauseFastReschedule dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationUpdates             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationUpdateHoldsWorkflowTask   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	BusinessIDReuseRate                      dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -963,6 +964,7 @@ func NewConfig(
 		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
 		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),
 		SyncReplicationSignalPauseAdmit:          dynamicconfig.SyncReplicationSignalPauseAdmit.Get(dc),
+		SyncReplicationSignalPauseFastReschedule: dynamicconfig.SyncReplicationSignalPauseFastReschedule.Get(dc),
 		EnableSyncReplicationUpdates:             dynamicconfig.EnableSyncReplicationUpdates.Get(dc),
 		SyncReplicationUpdateHoldsWorkflowTask:   dynamicconfig.SyncReplicationUpdateHoldsWorkflowTask.Get(dc),
 		BusinessIDReuseRate:                      dynamicconfig.BusinessIDReuseRate.Get(dc),

@@ -3712,6 +3712,13 @@ without the workflow lock, in a per-workflow FIFO until that task is dispatched 
 continuous stream of replicated signals cannot keep moving the held task's barrier target. Bounded by the signal's own
 timeout; on expiry the signal is rejected before commit with ReplicationBusy (retryable, not written).`,
 	)
+	SyncReplicationSignalPauseFastReschedule = NewNamespaceBoolSetting(
+		"history.syncReplicationSignalPauseFastReschedule",
+		true,
+		`SyncReplicationSignalPauseFastReschedule (SURF-W-PAUSE-PERF): when a barrier of a workflow with replicated signals
+queued by pauseAdmit is confirmed, re-drive the namespace's held tasks immediately (at most every 25ms) instead of
+waiting for the 1s-debounced namespace rescheduler.`,
+	)
 	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
 		"history.syncReplicationSignalInFlightPolicy",
 		"wait",
