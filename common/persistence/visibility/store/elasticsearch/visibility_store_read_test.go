@@ -2328,3 +2328,36 @@ func TestBuildPaginationQueryOmitsFromTo(t *testing.T) {
 	require.Contains(t, string(body), `"lt"`)
 	require.Contains(t, string(body), `"gt"`)
 }
+
+func TestConvertElasticsearchClientErrorRootCause(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		body            string
+		expectedMessage string
+	}{
+		{
+			// Response body of Elasticsearch 9 for a range query with the removed from/to parameters.
+			name: "root cause differs from reason",
+			body: `{"error":{"root_cause":[{"type":"parsing_exception","reason":"[range] query does not support [from]","line":1,"col":59}],"type":"x_content_parse_exception","reason":"[1:59] [bool] failed to parse field [filter]","caused_by":{"type":"parsing_exception","reason":"[range] query does not support [from]","line":1,"col":59}},"status":400}`,
+			expectedMessage: "ListWorkflowExecutions failed: VisibilityStore: Error 400 (Bad Request): " +
+				"[1:59] [bool] failed to parse field [filter] [type=x_content_parse_exception] " +
+				"(root cause: [range] query does not support [from] [type=parsing_exception])",
+		},
+		{
+			name:            "root cause same as reason",
+			body:            `{"error":{"root_cause":[{"type":"parsing_exception","reason":"unknown query [foo]"}],"type":"parsing_exception","reason":"unknown query [foo]"},"status":400}`,
+			expectedMessage: "ListWorkflowExecutions failed: VisibilityStore: Error 400 (Bad Request): unknown query [foo] [type=parsing_exception]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			esErr := &elastic.Error{}
+			require.NoError(t, json.Unmarshal([]byte(tc.body), esErr))
+
+			err := ConvertElasticsearchClientError("ListWorkflowExecutions", esErr, log.NewNoopLogger())
+
+			require.Equal(t, serviceerror.NewInvalidArgument(tc.expectedMessage), err)
+		})
+	}
+}
