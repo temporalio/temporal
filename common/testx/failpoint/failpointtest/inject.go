@@ -10,6 +10,16 @@ import (
 	"go.temporal.io/testx/failpoint"
 )
 
+// NewRegistry creates a registry owned by one test and calls [failpoint.Registry.DisableAll]
+// at cleanup to release blocked executions. For a registry shared between tests, use
+// per-registration cleanup (t.Cleanup(registry.Set(...))) so parallel tests keep their own registrations.
+func NewRegistry(t testing.TB) *failpoint.Registry {
+	t.Helper()
+	registry := failpoint.NewRegistry()
+	t.Cleanup(registry.DisableAll)
+	return registry
+}
+
 // Option changes how Inject treats the failpoint.
 type Option func(*options)
 
@@ -84,7 +94,7 @@ func Inject[F Injectable](
 // It uses Inject for cleanup and for checking that the failpoint fired.
 func InjectContext[F Injectable](t testing.TB, ctx context.Context, key failpoint.KeyOf[F], opts ...Option) (context.Context, F) {
 	t.Helper()
-	registry := failpoint.NewRegistry()
+	registry := NewRegistry(t)
 	fp := Inject(t, registry, key, opts...)
 	return failpoint.WithRegistry(ctx, registry), fp
 }

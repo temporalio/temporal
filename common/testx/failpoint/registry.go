@@ -237,6 +237,19 @@ func (r *Registry) Delete(key anyKey, matcher Matcher) {
 	r.compareAndDelete(key.registryKey(), matcher, nil)
 }
 
+// DisableAll removes all registrations and rules and releases their blocked executions.
+func (r *Registry) DisableAll() {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.snapshot()
+	r.replaceRules(registrySnapshot{rules: snapshot.rules}, nil)
+	for _, regs := range snapshot.registrations {
+		for _, reg := range regs {
+			reg.entry.Disable()
+		}
+	}
+}
+
 func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *registration) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -324,12 +337,9 @@ func (r *Registry) ClearRules(set RuleSet) bool {
 // replaceRules publishes next and releases retired rules while the caller holds writeMu.
 func (r *Registry) replaceRules(snapshot registrySnapshot, next *ruleList) {
 	prev := snapshot.rules
-	if prev == next {
-		return
-	}
 	snapshot.rules = next
 	r.publish(snapshot)
-	if prev == nil {
+	if prev == nil || prev == next {
 		return
 	}
 	for _, rule := range prev.rules {
