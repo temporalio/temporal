@@ -28,7 +28,6 @@ import (
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -87,7 +86,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 	var fwdr *priForwarder
 	if partition.IsChild() {
 		var err error
-		fwdr, err = newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(partition), opts.client, testhooks.TestHooks{})
+		fwdr, err = newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(partition), opts.client, nil)
 		if err != nil {
 			panic(err) // only fails for non-normal partitions
 		}
@@ -363,7 +362,7 @@ func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
 			}).
 			Times(1)
 
-		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(childPartition), mockClient, testhooks.TestHooks{})
+		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(childPartition), mockClient, nil)
 		require.NoError(t, err)
 
 		tm := newPriTaskMatcher(
@@ -1097,7 +1096,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 
 		queue := UnversionedQueueKey(childPartition)
-		fwdr, err := newPriForwarder(&cfg.forwarderConfig, queue, mockClient, testhooks.TestHooks{})
+		fwdr, err := newPriForwarder(&cfg.forwarderConfig, queue, mockClient, nil)
 		require.NoError(t, err)
 
 		userDataManager := &mockUserDataManager{}
@@ -1172,7 +1171,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 				}
 			},
 		).Times(workers * 2)
-		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(child), client, testhooks.TestHooks{})
+		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(child), client, nil)
 		require.NoError(t, err)
 		userDataManager := &mockUserDataManager{}
 		ts := clock.NewRealTimeSource()

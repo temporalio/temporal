@@ -25,7 +25,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/searchattribute"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
@@ -72,7 +71,6 @@ type (
 		NamespaceReplicationQueue     persistence.NamespaceReplicationQueue
 		VisibilityManager             manager.VisibilityManager
 		NexusEndpointManager          persistence.NexusEndpointManager
-		TestHooks                     testhooks.TestHooks
 		FailpointRegistry             *failpoint.Registry
 		SearchAttributeProvider       searchattribute.Provider
 		SearchAttributeMapperProvider searchattribute.MapperProvider
@@ -119,7 +117,6 @@ func NewHandler(
 			params.NamespaceReplicationQueue,
 			params.VisibilityManager,
 			params.NexusEndpointManager,
-			params.TestHooks,
 			params.FailpointRegistry,
 			params.SearchAttributeProvider,
 			params.SearchAttributeMapperProvider,
