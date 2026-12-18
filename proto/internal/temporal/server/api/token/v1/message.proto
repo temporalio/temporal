@@ -93,3 +93,33 @@ message NexusOperationCompletion {
   // Reference to the CHASM component to be informed of the completion.
   bytes component_ref = 6;
 }
+
+// SignedToken wraps a token minted by the server with a signature, so the server can tell
+// whether a token it receives back was edited. On the wire a signed token is the byte 0x00
+// followed by a serialized SignedToken; see go.temporal.io/server/common/tokensign.
+message SignedToken {
+  // Serialized SignedToken.Body. The signature covers these exact bytes, never a
+  // re-serialization, because protobuf encoding is not canonical.
+  bytes body = 1;
+  bytes signature = 2;
+
+  message Body {
+    // Format of this message. A verifier rejects any value it does not know.
+    // Bump it with every change to SignedToken or SignedToken.Body, including a new field,
+    // so a verifier can tell a field that did not exist yet from one left unset, and never
+    // silently ignores a field it was meant to enforce. See tokensign's formatVersion.
+    int32 version = 1;
+    // ID of the key that signed the token, never the key itself.
+    string key_id = 2;
+    // Earliest time the token is valid. Unset means valid now.
+    google.protobuf.Timestamp start_time = 3;
+    // Time the token expires. Unset means it never expires.
+    // (-- api-linter: core::0214::resource-expiry=disabled
+    //     aip.dev/not-precedent: Only the server sets this, when it mints a token. --)
+    google.protobuf.Timestamp expire_time = 4;
+    // The token as it was before signing, unchanged.
+    bytes payload = 5;
+    // Namespace the token was minted for. Read unverified only to route the token.
+    string namespace_id = 6;
+  }
+}
