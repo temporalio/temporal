@@ -4043,6 +4043,8 @@ func (s *transferQueueActiveTaskExecutorSuite) TestPendingCloseExecutionTasks() 
 			mockClusterMetadata := cluster.NewMockMetadata(ctrl)
 			mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(false).AnyTimes()
 			mockClusterMetadata.EXPECT().GetClusterID().Return(cluster.TestCurrentClusterInitialFailoverVersion).AnyTimes()
+			// RT-2: a close task leaving the queue untracks its held consumers (reads the current cluster name).
+			mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
 
 			mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 			mockShard.EXPECT().CurrentVectorClock().Return(
