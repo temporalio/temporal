@@ -490,6 +490,7 @@ type Config struct {
 	SyncReplicationChildInheritsParent       dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationServerCompletesBarrier    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSyncReplicationClientOps           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
 	SyncReplicationSignalPauseAdmit          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalPauseFastReschedule dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -962,6 +963,7 @@ func NewConfig(
 		SyncReplicationChildInheritsParent:       dynamicconfig.SyncReplicationChildInheritsParent.Get(dc),
 		SyncReplicationServerCompletesBarrier:    dynamicconfig.SyncReplicationServerCompletesBarrier.Get(dc),
 		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
+		EnableSyncReplicationClientOps:           dynamicconfig.EnableSyncReplicationClientOps.Get(dc),
 		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),
 		SyncReplicationSignalPauseAdmit:          dynamicconfig.SyncReplicationSignalPauseAdmit.Get(dc),
 		SyncReplicationSignalPauseFastReschedule: dynamicconfig.SyncReplicationSignalPauseFastReschedule.Get(dc),

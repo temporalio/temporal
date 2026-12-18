@@ -3719,6 +3719,15 @@ timeout; on expiry the signal is rejected before commit with ReplicationBusy (re
 queued by pauseAdmit is confirmed, re-drive the namespace's held tasks immediately (at most every 25ms) instead of
 waiting for the 1s-debounced namespace rescheduler.`,
 	)
+	EnableSyncReplicationClientOps = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationClientOps",
+		true,
+		`EnableSyncReplicationClientOps (surface-client) makes client writes that carry the temporal-replication request
+header replicated (also requires history.enableSyncReplication): RequestCancelWorkflowExecution, TerminateWorkflowExecution,
+ResetWorkflowExecution, UpdateWorkflowExecutionOptions, RespondActivityTask{Completed,Failed,Canceled}[ById], and the
+replication-consistent DescribeWorkflowExecution. The reply is held until the passive confirms the write. Default true: the
+behavior is opted into per call by the header; this is a kill switch (false: the header is ignored, status none).`,
+	)
 	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
 		"history.syncReplicationSignalInFlightPolicy",
 		"wait",

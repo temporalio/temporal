@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"errors"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"math"
 	"slices"
 	"strconv"
@@ -1406,6 +1408,12 @@ func (c *ContextImpl) ReapplyEvents(
 		return err
 	}
 
+	// Sync replication provenance of the losing run (SURF-C-ICG1): the winner tags reapplied client
+	// writes only when they may have been replicated writes.
+	provenance := enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED
+	if c.MutableState != nil {
+		provenance = commonsyncreplication.ProvenanceOf(c.MutableState)
+	}
 	activeCluster := namespaceEntry.ActiveClusterName(namespace.RoutingKey{ID: workflowID})
 	if activeCluster == shardContext.GetClusterMetadata().GetCurrentClusterName() {
 		engine, err := shardContext.GetEngine(ctx)
@@ -1413,7 +1421,7 @@ func (c *ContextImpl) ReapplyEvents(
 			return err
 		}
 		return engine.ReapplyEvents(
-			ctx,
+			commonsyncreplication.WithReapplyProvenance(ctx, provenance),
 			namespaceID,
 			workflowID,
 			runID,
@@ -1445,6 +1453,7 @@ func (c *ContextImpl) ReapplyEvents(
 			NamespaceId:       namespaceEntry.ID().String(),
 			WorkflowExecution: execution,
 			Events:            reapplyEventsDataBlob,
+			SourceReplication: provenance,
 		},
 	)
 

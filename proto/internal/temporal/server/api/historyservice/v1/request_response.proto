@@ -490,7 +490,10 @@ message RespondActivityTaskCompletedRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest complete_request = 2;
 }
 
-message RespondActivityTaskCompletedResponse {}
+message RespondActivityTaskCompletedResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message RespondActivityTaskFailedRequest {
   option (routing).task_token = "failed_request.task_token";
@@ -499,7 +502,10 @@ message RespondActivityTaskFailedRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest failed_request = 2;
 }
 
-message RespondActivityTaskFailedResponse {}
+message RespondActivityTaskFailedResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message RespondActivityTaskCanceledRequest {
   option (routing).task_token = "cancel_request.task_token";
@@ -508,7 +514,10 @@ message RespondActivityTaskCanceledRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest cancel_request = 2;
 }
 
-message RespondActivityTaskCanceledResponse {}
+message RespondActivityTaskCanceledResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message IsActivityTaskValidRequest {
   option (routing) = {
@@ -590,7 +599,10 @@ message TerminateWorkflowExecutionRequest {
   bool child_workflow_only = 4;
 }
 
-message TerminateWorkflowExecutionResponse {}
+message TerminateWorkflowExecutionResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message DeleteWorkflowExecutionRequest {
   option (routing).workflow_id = "workflow_execution.workflow_id";
@@ -612,6 +624,8 @@ message ResetWorkflowExecutionRequest {
 
 message ResetWorkflowExecutionResponse {
   string run_id = 1;
+  // Sync replication outcome of a replicated reset (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message RequestCancelWorkflowExecutionRequest {
@@ -633,7 +647,10 @@ message SyncReplicationOptions {
   google.protobuf.Duration timeout = 2;
 }
 
-message RequestCancelWorkflowExecutionResponse {}
+message RequestCancelWorkflowExecutionResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message ScheduleWorkflowTaskRequest {
   option (routing).workflow_id = "workflow_execution.workflow_id";
@@ -710,6 +727,8 @@ message DescribeWorkflowExecutionResponse {
   repeated temporal.api.workflow.v1.CallbackInfo callbacks = 6;
   repeated temporal.api.workflow.v1.PendingNexusOperationInfo pending_nexus_operations = 7;
   temporal.api.workflow.v1.WorkflowExecutionExtendedInfo workflow_extended_info = 8;
+  // Sync replication outcome of a replication-consistent describe (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 9;
 }
 
 message ReplicateEventsV2Request {
@@ -1463,6 +1482,8 @@ message UpdateWorkflowExecutionOptionsResponse {
   // Time of the workflow execution at the moment the options were applied.
   // If time skipping happened in this execution, it will return virtual time.
   google.protobuf.Timestamp update_time = 2;
+  // Sync replication outcome of a replicated options update (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 3;
 }
 
 message PauseWorkflowExecutionRequest {

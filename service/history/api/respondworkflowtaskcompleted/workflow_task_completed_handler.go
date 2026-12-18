@@ -24,6 +24,7 @@ import (
 	sessionpb "go.temporal.io/api/session/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -47,6 +48,7 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/configs"
+	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
@@ -578,6 +580,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	if syncActivity {
 		eagerStartActivity = false
 	}
+	// Fail closed (SURF-C-SDK1): a FAIL-mode replicated activity (incl. the AwaitReplicated barrier) on a
+	// namespace where sync replication does not apply is never dispatched; it fails at once with the
+	// non-retryable ReplicationUnavailable failure (in history, so the workflow reacts deterministically).
+	failNotEnabled := syncRequested && !syncActivity &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL
+	if failNotEnabled {
+		eagerStartActivity = false
+	}
 
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
 	bypassActivityTaskGeneration := eagerStartActivity
@@ -589,10 +599,27 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	event, _, err := handler.mutableState.AddActivityTaskScheduledEvent(
 		handler.workflowTaskCompletedID,
 		attr,
-		bypassActivityTaskGeneration,
+		bypassActivityTaskGeneration || failNotEnabled,
 	)
 	if err != nil {
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
+	}
+	if failNotEnabled {
+		f := &failurepb.Failure{
+			Message: commonsyncreplication.NewNotEnabledError("activity").Error(),
+			Source:  "Server",
+			FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+				Type:         commonsyncreplication.ActivityUnavailableFailureType,
+				NonRetryable: true,
+			}},
+		}
+		if _, err := handler.mutableState.AddActivityTaskFailedEvent(event.GetEventId(), common.EmptyEventID, f,
+			enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, consts.IdentityHistoryService, nil); err != nil {
+			return nil, nil, err
+		}
+		// Resolved without starting: the workflow needs a new workflow task to see the failure.
+		handler.activityNotStartedCancelled = true
+		return event, &handleCommandResponse{}, nil
 	}
 
 	if syncActivity {
@@ -1516,6 +1543,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartChildWorkflow(
 	if syncErr != nil {
 		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, syncErr)
 	}
+	if syncRequested && !syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		// Fail closed (SURF-C-SDK1): there is no StartChildWorkflowExecutionFailed cause for this (PC-3), so
+		// the command is refused: the workflow task fails with this message and nothing is started.
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES,
+			commonsyncreplication.NewNotEnabledError("child workflow start"))
+	}
 	event, _, err := handler.mutableState.AddStartChildWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, attr, targetNamespaceID,
 	)
@@ -1588,6 +1622,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandSignalExternalWorkflow
 	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
 	if syncErr != nil {
 		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, syncErr)
+	}
+
+	if syncRequested && !syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		// Fail closed (SURF-C-SDK1): the command is refused (workflow task failed), nothing is sent.
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES,
+			commonsyncreplication.NewNotEnabledError("external signal"))
 	}
 
 	signalRequestID := uuid.NewString() // for deduplicate

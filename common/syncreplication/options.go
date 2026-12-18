@@ -25,6 +25,9 @@ const (
 	// ResponseStatusHeader is the gRPC response header the frontend sets on a sync start. The DC
 	// redirection interceptor forwards it (interceptor.SyncReplicationStatusHeader, same value).
 	ResponseStatusHeader = "temporal-replication-status"
+	// CapabilityHeader is the GetSystemInfo response header that advertises sync replication support
+	// (prototype stand-in for GetSystemInfoResponse.Capabilities.sync_replication; SURF-C-SDK1).
+	CapabilityHeader = "temporal-capability-sync-replication"
 	// StatusConfirmed and StatusAsyncFallback are the ResponseStatusHeader values.
 	StatusConfirmed     = "confirmed"
 	StatusAsyncFallback = "async_fallback"
@@ -84,6 +87,12 @@ func FromHeader(header *commonpb.Header) (opts Options, ok bool, err error) {
 	return opts, true, nil
 }
 
+// HeaderFromJSON wraps a raw JSON Options value (the RequestHeaderName metadata, or the internal
+// history-to-history metadata) as a header, so FromHeader decodes it.
+func HeaderFromJSON(data []byte) *commonpb.Header {
+	return &commonpb.Header{Fields: map[string]*commonpb.Payload{HeaderKey: {Data: data}}}
+}
+
 // NewHeaderPayload encodes Options as the HeaderKey payload (used by tests and tools).
 func NewHeaderPayload(opts Options) *commonpb.Payload {
 	if opts.Mode == "" {
@@ -120,6 +129,24 @@ func NewUnavailableError(detail string) error {
 // NewUnconfirmedError is the post-commit "outcome unknown" error (OnUnavailable=FAIL).
 func NewUnconfirmedError(detail string) error {
 	return serviceerrors.NewSyncReplicationUnconfirmed(detail)
+}
+
+// NotEnabledMarker follows UnavailablePrefix in the message of a fail-closed rejection (SURF-C-SDK1):
+// sync replication does not apply to the namespace (feature off, or the namespace is not replicated
+// to another cluster), so a FAIL-mode request is refused before anything is written.
+const NotEnabledMarker = "NOT_ENABLED:"
+
+// NewNotEnabledError is the definitive fail-closed rejection of a FAIL-mode request on a namespace
+// where sync replication does not apply.
+func NewNotEnabledError(what string) error {
+	return NewUnavailableError(NotEnabledMarker + " sync replication is not enabled for " +
+		"this namespace (feature off, or the namespace is not replicated to another cluster); the " + what +
+		" was not applied. Use OnUnavailable=ASYNC to proceed without sync replication.")
+}
+
+// IsNotEnabledError reports whether err is a fail-closed NOT_ENABLED rejection.
+func IsNotEnabledError(err error) bool {
+	return IsUnavailableError(err) && strings.Contains(err.Error(), UnavailablePrefix+" "+NotEnabledMarker)
 }
 
 // IsUnavailableError reports whether err is a pre-commit rejection (typed; SRV-ERR).

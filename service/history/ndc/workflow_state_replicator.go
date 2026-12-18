@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"slices"
 	"sort"
 	"sync"
@@ -315,6 +316,9 @@ func (r *WorkflowStateReplicatorImpl) ReplicateVersionedTransition(
 		workflowStatus:     executionState.GetStatus(),
 		sourceClusterName:  sourceClusterName,
 	})
+	// Sync replication provenance of the source run (SURF-C-ICG1): if its events end up backfilled to a
+	// non-current branch and reapplied here, the reapply knows whether they may be replicated writes.
+	ctx = commonsyncreplication.WithReapplyProvenance(ctx, commonsyncreplication.ProvenanceOfInfo(executionInfo))
 
 	namespaceID := namespace.ID(executionInfo.GetNamespaceId())
 	wid := executionInfo.GetWorkflowId()

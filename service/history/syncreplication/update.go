@@ -74,8 +74,11 @@ func PlanUpdate(
 	if err != nil {
 		return UpdatePlan{}, serviceerror.NewInvalidArgument(err.Error())
 	}
-	if !ok || !UpdatesEnabled(shard, nsEntry) {
+	if !ok {
 		return UpdatePlan{}, nil
+	}
+	if !UpdatesEnabled(shard, nsEntry) {
+		return UpdatePlan{}, RejectNotEnabled(shard, nsEntry, opts, "update")
 	}
 	nsName := nsEntry.Name().String()
 	plan := UpdatePlan{Enabled: true, Options: opts, Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)), Arrival: time.Now()}

@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api/updateworkflowoptions"
 	"go.temporal.io/server/service/history/consts"
@@ -173,6 +174,10 @@ func (r *workflowResetterImpl) ResetWorkflow(
 		}
 	} else if currentMutableState := currentWorkflow.GetMutableState(); currentMutableState.IsWorkflowExecutionRunning() {
 		currentMutableState.GetExecutionInfo().WorkflowWasReset = true
+		if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+			// Replicated reset (SURF-C-3): the termination of the current run is a replicated close (G20).
+			commonsyncreplication.TagCloseBarrier(currentMutableState, *spec, r.shardContext.GetTimeSource().Now())
+		}
 		if err := r.terminateWorkflow(
 			currentMutableState,
 			resetReason,
@@ -273,6 +278,11 @@ func (r *workflowResetterImpl) ResetWorkflow(
 
 	if err := workflow.ScheduleWorkflowTask(resetMS); err != nil {
 		return err
+	}
+	if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+		// Replicated reset (SURF-C-3): the reset run is a sync-started run; its first workflow task
+		// is held until the passive confirms the reset (start barrier, as for a sync start).
+		commonsyncreplication.AddBarrier(resetMS, commonsyncreplication.KeyStart, *spec, r.shardContext.GetTimeSource().Now())
 	}
 
 	if err = r.persistToDB(
