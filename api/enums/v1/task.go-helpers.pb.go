@@ -62,6 +62,7 @@ var (
 		"TimeskippingTimer":                  36,
 		"TransferReleaseLimiter":             37,
 		"ChasmMemoryTimer":                   38,
+		"DeferredChildCompletionTimer":       39,
 	}
 )
 
