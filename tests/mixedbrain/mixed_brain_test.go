@@ -16,13 +16,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/temporalio/omes/devserver"
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/common/headers"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -93,6 +91,7 @@ var scenarios = []omesScenario{
 // throughput_stress and scheduler_stress scenarios to ensure that the mixed
 // brain works correctly.
 // Uses shared SQLite files by default so both server processes access the same persistence stores.
+// Restarts either server periodically while the Omes scenarios are running.
 func TestMixedBrain(t *testing.T) {
 	tmpDir := t.TempDir()
 	logRoot := logDir(t)
@@ -102,12 +101,15 @@ func TestMixedBrain(t *testing.T) {
 	currentLog := filepath.Join(logRoot, "mixedbrain_process-current.log")
 	releaseLog := filepath.Join(logRoot, "mixedbrain_process-release.log")
 
-	var releaseTag string
+	var currentBinary, releaseBinary string
 	t.Run("setup", func(t *testing.T) {
-		t.Run("resolve release tag", func(t *testing.T) {
+		t.Run("build current server", func(t *testing.T) {
 			t.Parallel()
-			releaseTag = fetchPreviousMinorTag(t)
-			t.Logf("Release tag: %s (current server version: %s)", releaseTag, headers.ServerVersion)
+			currentBinary = buildServer(t, sourceRoot())
+		})
+		t.Run("download and build release server", func(t *testing.T) {
+			t.Parallel()
+			releaseBinary = downloadAndBuildReleaseServer(t, tmpDir)
 		})
 		t.Run("download and build Omes", func(t *testing.T) {
 			t.Parallel()
@@ -121,7 +123,8 @@ func TestMixedBrain(t *testing.T) {
 	persistenceDriver := cmp.Or(os.Getenv("PERSISTENCE_DRIVER"), "sqlite")
 	switch persistenceDriver {
 	case "sqlite":
-		configureSharedSQLite(t)
+		setDefaultEnv(t, "DBNAME", filepath.Join(tmpDir, "temporal.db"))
+		setDefaultEnv(t, "VISIBILITY_DBNAME", filepath.Join(tmpDir, "temporal_visibility.db"))
 	case "postgres12", "postgres12_pgx":
 		setDefaultEnv(t, "POSTGRES_SEEDS", "127.0.0.1")
 		setDefaultEnv(t, "POSTGRES_USER", "temporal")
@@ -129,13 +132,13 @@ func TestMixedBrain(t *testing.T) {
 	default:
 		t.Fatalf("unsupported mixedbrain persistence driver %q", persistenceDriver)
 	}
-	persistence := devserver.PersistenceOptions{Driver: persistenceDriver}
+	portsCurrent, portsRelease := allocateServerPorts(t)
 
-	var currentSrv, releaseSrv *devserver.Server
-	var currentLogFile, releaseLogFile *os.File
+	var currentSrv, releaseSrv *serverProcess
 	var conn *grpc.ClientConn
 	var proxy *frontendProxy
 	runID := fmt.Sprintf("mixed-brain-%d", time.Now().Unix())
+	chaosInterval := processChaosInterval(t)
 
 	pollShutdownConfig := map[string]any{
 		// TODO: remove this override once Mixed Brain uses v1.33 as its release server. This is the current main default
@@ -154,14 +157,11 @@ func TestMixedBrain(t *testing.T) {
 		}
 		maps.Copy(currentDynamicConfig, pollShutdownConfig)
 		// Server processes use the parent t so their context survives this sub-test.
-		currentSrv, currentLogFile = startDevServer(t, "current", currentLog, devserver.Options{
-			SourceDir:           sourceRoot(),
-			Persistence:         persistence,
-			DynamicConfigValues: currentDynamicConfig,
-		})
+		env := serverEnvironment(t, portsCurrent, portsCurrent, persistenceDriver, currentDynamicConfig)
+		currentSrv = startServerProcess(t, "current", currentBinary, currentLog, env)
 
 		var err error
-		conn, err = grpc.NewClient(currentSrv.FrontendHostPort(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(portsCurrent.frontendAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(st, err)
 
 		// This ensures the current server is fully booted before starting the release
@@ -187,21 +187,15 @@ func TestMixedBrain(t *testing.T) {
 			"nexusoperation.enableStandalone": true,
 		}
 		maps.Copy(releaseDynamicConfig, pollShutdownConfig)
-		releaseSrv, releaseLogFile = startDevServer(t, "release", releaseLog, devserver.Options{
-			Ref:         releaseTag,
-			Persistence: persistence,
-			ClusterEndpoint: devserver.ClusterEndpoint{
-				RPCAddress: currentSrv.FrontendHostPort(),
-			},
-			DynamicConfigValues: releaseDynamicConfig,
-		})
+		env := serverEnvironment(t, portsRelease, portsCurrent, persistenceDriver, releaseDynamicConfig)
+		releaseSrv = startServerProcess(t, "release", releaseBinary, releaseLog, env)
 	})
 	if t.Failed() {
 		return
 	}
 
 	t.Run("form cluster", func(st *testing.T) {
-		waitForClusterFormation(st, conn, 90*time.Second, currentSrv.Ports(), releaseSrv.Ports())
+		waitForClusterFormation(st, conn, 90*time.Second, portsCurrent, portsRelease)
 	})
 	if t.Failed() {
 		return
@@ -209,8 +203,8 @@ func TestMixedBrain(t *testing.T) {
 
 	t.Run("batch operations across versions", func(st *testing.T) {
 		frontends := map[string]string{
-			"current": currentSrv.FrontendHostPort(),
-			"release": releaseSrv.FrontendHostPort(),
+			"current": portsCurrent.frontendAddr(),
+			"release": portsRelease.frontendAddr(),
 		}
 		for _, d := range batchDirections {
 			st.Run(d.namespace, func(sst *testing.T) {
@@ -229,8 +223,13 @@ func TestMixedBrain(t *testing.T) {
 		throughput := scenarios[0]
 		createNexusEndpoint(st, conn, nexusEndpoint, throughput.namespace, "omes-"+runID+"-"+throughput.name)
 
-		proxy = startFrontendProxy(st, currentSrv.FrontendHostPort(), releaseSrv.FrontendHostPort())
+		proxy = startFrontendProxy(st, portsCurrent.frontendAddr(), portsRelease.frontendAddr())
 		st.Cleanup(proxy.stop)
+		startProcessChaos(
+			st, t.Context(), chaosInterval, []portSet{portsCurrent, portsRelease},
+			processChaosTarget{proc: currentSrv, addr: portsCurrent.frontendAddr()},
+			processChaosTarget{proc: releaseSrv, addr: portsRelease.frontendAddr()},
+		)
 
 		for _, scenario := range scenarios {
 			st.Run(scenario.name, func(sst *testing.T) {
@@ -245,8 +244,8 @@ func TestMixedBrain(t *testing.T) {
 	}
 
 	t.Run("verify", func(st *testing.T) {
-		requireServerAlive(st, "current", currentSrv.FrontendHostPort())
-		requireServerAlive(st, "release", releaseSrv.FrontendHostPort())
+		requireServerAlive(st, "current", portsCurrent.frontendAddr())
+		requireServerAlive(st, "release", portsRelease.frontendAddr())
 
 		for i, backend := range []string{"current", "release"} {
 			count := proxy.callCount[i].Load()
@@ -259,10 +258,11 @@ func TestMixedBrain(t *testing.T) {
 	// panics, soft-assertion failures, and other problems that don't surface as
 	// a process exit. Runs regardless of whether "verify" failed, since a crashed
 	// server's log is exactly what we want to inspect.
-	_ = currentSrv.Stop()
-	_ = releaseSrv.Stop()
-	_ = currentLogFile.Close()
-	_ = releaseLogFile.Close()
+	for _, server := range []*serverProcess{currentSrv, releaseSrv} {
+		if err := server.stop(); err != nil {
+			t.Error(err)
+		}
+	}
 
 	t.Run("scan server logs", func(st *testing.T) {
 		problems, err := scanServerLogs(serverLogValidators, currentLog, releaseLog)
