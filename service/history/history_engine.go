@@ -846,7 +846,15 @@ func (e *historyEngineImpl) SignalWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	// pauseAdmit + fifoAdmit (SURF-W-PAUSEADMIT): wait, uncommitted and without the lock, while the run's next
+	// workflow task is held by the signal barrier.
+	admitted, err := syncreplication.PauseAdmit(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, call,
+		execution.GetWorkflowId(), execution.GetRunId(), req.GetSignalRequest().GetRequestId())
+	if err != nil {
+		return nil, err
+	}
 	resp, err = signalworkflow.Invoke(syncreplication.WithSignalCall(ctx, call), req, e.shardContext, e.workflowConsistencyChecker)
+	admitted()
 	if err != nil || call == nil {
 		return resp, err
 	}
@@ -897,8 +905,14 @@ func (e *historyEngineImpl) SignalWithStartWorkflowExecution(
 		sigCall = &syncreplication.SignalCall{Options: opts, Timeout: plan.Timeout, Spec: plan.Spec, AsyncDegraded: plan.AsyncDegraded,
 			Policy: e.shardContext.GetConfig().SyncReplicationSignalInFlightPolicy(nsEntry.Name().String())}
 	}
+	admitted, err := syncreplication.PauseAdmit(ctx, e.shardContext, e.workflowConsistencyChecker, nsEntry, sigCall,
+		workflowID, "", req.GetSignalWithStartRequest().GetRequestId())
+	if err != nil {
+		return nil, err
+	}
 	resp, err := signalwithstartworkflow.Invoke(syncreplication.WithSignalCall(commonsyncreplication.WithStartSpec(ctx, plan.Spec), sigCall), req, e.shardContext,
 		e.workflowConsistencyChecker, e.matchingClient, e.versionCache, e.workerDeploymentClient.SignalVersionReactivation)
+	admitted()
 	if err != nil || !plan.Enabled {
 		return resp, err
 	}
