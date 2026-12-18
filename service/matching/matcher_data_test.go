@@ -494,7 +494,7 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 }
 
 func (s *MatcherDataSuite) TestPerKeyRateLimit() {
-	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0)
 	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
 	// register some backlog with three keys
 	keys := []string{"key1", "key2", "key3"}
@@ -541,7 +541,7 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 // prevent a ready task for key2 from being dispatched, even when key2's task has lower priority.
 func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 	// Set per-key limit low (1 RPS) so consuming one token puts key1 well into the future.
-	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0)
 	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}
@@ -570,7 +570,7 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 func (s *MatcherDataSuite) TestPerKeyRateLimitCancelWakesBlockedMatch() {
 	// Set low per-key limit (1 RPS, no burst) so consuming one token for a key puts its
 	// next allowed dispatch a full second into the future.
-	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0)
 	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}

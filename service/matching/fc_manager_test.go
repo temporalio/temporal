@@ -44,7 +44,7 @@ func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) 
 	t.Cleanup(readiness.Stop)
 
 	// Pause local dispatch.
-	rateLimit := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(0, 0)}
+	rateLimit := &rateLimitManager{wholeQueueLimit: new(simplelimiter.MakeParams(0, 0))}
 	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness, dynamicconfig.GetBoolPropertyFn(false))
 	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
 	t.Cleanup(data.Stop)
@@ -98,7 +98,7 @@ func TestFCManagerGrantTokens(t *testing.T) {
 	t.Run("new matcher applies the whole queue limit", func(t *testing.T) {
 		manager := &rateLimitManager{
 			config:          &taskQueueConfig{},
-			wholeQueueLimit: simplelimiter.MakeParams(2, 500*time.Millisecond),
+			wholeQueueLimit: new(simplelimiter.MakeParams(2, 500*time.Millisecond)),
 		}
 
 		fcManager := newGrantTestFCManager(t, manager, clock.NewEventTimeSource().Update(time.Now()), dynamicconfig.GetBoolPropertyFn(false))
@@ -112,7 +112,7 @@ func TestFCManagerGrantTokens(t *testing.T) {
 		timeSource := clock.NewEventTimeSource().Update(time.Now())
 		manager := &rateLimitManager{
 			config:          &taskQueueConfig{},
-			wholeQueueLimit: simplelimiter.NoLimit(),
+			wholeQueueLimit: new(simplelimiter.NoLimit()),
 			perKeyLimit:     simplelimiter.MakeParams(1, 0),
 		}
 
@@ -160,7 +160,7 @@ func TestRegularDispatchConsumesRateTokenForEagerDispatch(t *testing.T) {
 func newTaskWithSharedDispatchRate(t *testing.T) (*fcManager, *internalTask) {
 	t.Helper()
 	rateLimit := &rateLimitManager{
-		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
+		wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
 	}
 	manager := newGrantTestFCManager(t, rateLimit, clock.NewEventTimeSource().Update(time.Now()), dynamicconfig.GetBoolPropertyFn(false))
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
@@ -171,7 +171,7 @@ func newTaskWithSharedDispatchRate(t *testing.T) (*fcManager, *internalTask) {
 func TestEagerDispatchFairnessGrantPreservesOtherKeysCapacity(t *testing.T) {
 	t.Parallel()
 	manager := newGrantTestFCManager(t, &rateLimitManager{
-		wholeQueueLimit: simplelimiter.MakeParams(2, 500*time.Millisecond),
+		wholeQueueLimit: new(simplelimiter.MakeParams(2, 500*time.Millisecond)),
 		perKeyLimit:     simplelimiter.MakeParams(1, 0),
 	}, clock.NewEventTimeSource().Update(time.Now()), dynamicconfig.GetBoolPropertyFn(false))
 	first := &commonpb.Priority{FairnessKey: "first"}
@@ -185,7 +185,7 @@ func TestEagerDispatchFairnessGrantPreservesOtherKeysCapacity(t *testing.T) {
 func TestEagerDispatchConcurrentGrants(t *testing.T) {
 	t.Parallel()
 	manager := newGrantTestFCManager(t, &rateLimitManager{
-		wholeQueueLimit: simplelimiter.MakeParams(10, time.Second),
+		wholeQueueLimit: new(simplelimiter.MakeParams(10, time.Second)),
 	}, clock.NewEventTimeSource().Update(time.Now()), dynamicconfig.GetBoolPropertyFn(false))
 	const callers = 16
 	results := make(chan int32, callers)
@@ -203,7 +203,7 @@ func newConcurrencyLimitedFCManager(t *testing.T) *fcManager {
 	t.Helper()
 
 	manager := newGrantTestFCManager(t, &rateLimitManager{
-		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
+		wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
 	}, clock.NewEventTimeSource().Update(time.Now()), dynamicconfig.GetBoolPropertyFn(true))
 	manager.userDataManager = &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
 		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
