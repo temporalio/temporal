@@ -87,10 +87,11 @@ var closedChannel = func() chan struct{} {
 
 // UnblockOne releases the longest-waiting execution, so that its call of the failpoint returns err, or
 // does nothing if none is held. It does not release the next arrival in advance.
-func (g *Gate) UnblockOne(err error) {
+// It reports whether it released an execution.
+func (g *Gate) UnblockOne(err error) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.release(1, err)
+	return g.release(1, err)
 }
 
 // liveLocked counts the held executions whose context has not ended.
@@ -194,21 +195,24 @@ func (g *Gate) notify() {
 	}
 }
 
-func (g *Gate) release(n int, err error) {
+func (g *Gate) release(n int, err error) bool {
 	released := false
+	changed := false
 	for n > 0 && len(g.pending) > 0 {
 		w := g.pending[0]
 		if canceled := w.ctx.Err(); canceled != nil {
 			w.result <- gateResult{err: canceled}
 		} else {
 			w.result <- gateResult{err: err, released: true}
+			released = true
 			n--
 		}
 		g.pending[0] = nil
 		g.pending = g.pending[1:]
-		released = true
+		changed = true
 	}
-	if released {
+	if changed {
 		g.notify()
 	}
+	return released
 }
