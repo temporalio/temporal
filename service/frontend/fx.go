@@ -1094,14 +1094,12 @@ func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry n
 		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
 		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
 		RejectNexusSystemHeaders:         dynamicconfig.FrontendRejectNexusSystemCallbackHeaders.Get(dc),
-		MetricsHandler:                   metricsHandler,
-		Logger:                           logger,
 		EndpointRules:                    chasmcallback.AllowedAddresses.Get(dc),
 		MaxServiceNameLength:             chasmnexus.MaxServiceNameLength.Get(dc),
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
 		NexusHandlerSourceContextMaxSize: chasmcallback.NexusHandlerSourceContextMaxSize.Get(dc),
 	}
-	return callbacks.NewValidator(cfg, namespaceRegistry)
+	return callbacks.NewValidator(cfg, namespaceRegistry, metricsHandler, logger)
 }
 
 func HandlerProvider(

@@ -27,8 +27,6 @@ func NewCallbacksValidatorConfig() callbacks.ValidatorConfig {
 		HeaderMaxSize:                    func(string) int { return 4096 },
 		EndpointRules:                    func(string) callbacks.AddressMatchRules { return allowAllAddresses },
 		RejectNexusSystemHeaders:         func(string) bool { return false },
-		MetricsHandler:                   metrics.NoopMetricsHandler,
-		Logger:                           log.NewNoopLogger(),
 		MaxServiceNameLength:             func(string) int { return 100 },
 		MaxOperationNameLength:           func(string) int { return 100 },
 		NexusHandlerSourceContextMaxSize: func(string) int { return 1000 },
@@ -40,7 +38,7 @@ func NewCallbacksValidatorConfig() callbacks.ValidatorConfig {
 func NewCallbacksValidator(t *testing.T, cfg callbacks.ValidatorConfig) callbacks.Validator {
 	t.Helper()
 
-	v, err := callbacks.NewValidator(cfg, nil)
+	v, err := callbacks.NewValidator(cfg, nil, metrics.NoopMetricsHandler, log.NewNoopLogger())
 	require.NoError(t, err)
 	return v
 }

@@ -61,8 +61,6 @@ type ValidatorConfig struct {
 	HeaderMaxSize            dynamicconfig.IntPropertyFnWithNamespaceFilter
 	EndpointRules            dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
 	RejectNexusSystemHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	MetricsHandler           metrics.Handler
-	Logger                   log.Logger
 
 	// NexusHandler-variant limits.
 	MaxServiceNameLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -92,12 +90,6 @@ func (vc *ValidatorConfig) Validate() error {
 	if vc.RejectNexusSystemHeaders == nil {
 		missingFields = append(missingFields, "RejectNexusSystemHeaders")
 	}
-	if vc.MetricsHandler == nil {
-		missingFields = append(missingFields, "MetricsHandler")
-	}
-	if vc.Logger == nil {
-		missingFields = append(missingFields, "Logger")
-	}
 
 	assertGetterIsSet("MaxServiceNameLength", vc.MaxServiceNameLength)
 	assertGetterIsSet("MaxOperationNameLength", vc.MaxOperationNameLength)
@@ -112,14 +104,32 @@ func (vc *ValidatorConfig) Validate() error {
 type validator struct {
 	config            ValidatorConfig
 	namespaceRegistry namespace.Registry
+	metricsHandler    metrics.Handler
+	logger            log.Logger
 }
 
 // NewValidator returns a new Validator.
-func NewValidator(config ValidatorConfig, namespaceRegistry namespace.Registry) (Validator, error) {
+func NewValidator(
+	config ValidatorConfig,
+	namespaceRegistry namespace.Registry,
+	metricsHandler metrics.Handler,
+	logger log.Logger,
+) (Validator, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return &validator{config: config, namespaceRegistry: namespaceRegistry}, nil
+	if metricsHandler == nil {
+		return nil, errors.New("missing metrics handler")
+	}
+	if logger == nil {
+		return nil, errors.New("missing logger")
+	}
+	return &validator{
+		config:            config,
+		namespaceRegistry: namespaceRegistry,
+		metricsHandler:    metricsHandler,
+		logger:            logger,
+	}, nil
 }
 
 // Validate validates completion callbacks: their kind, their count, and the fields of each variant.
@@ -132,7 +142,7 @@ func (v *validator) Validate(
 ) error {
 	maxCount := v.config.MaxCallbacksPerExecution(namespaceName)
 	if len(cbs) > maxCount {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitMaxCallbacksPerExecution))
 		return serviceerror.NewInvalidArgumentf(
 			"cannot attach more than %d callbacks to an execution", maxCount,
@@ -158,7 +168,7 @@ func (v *validator) ValidateAdditions(
 	// Check aggregate callback count.
 	maxCount := v.config.MaxCallbacksPerExecution(namespaceName)
 	if existing.Count+len(newCBs) > maxCount {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitMaxCallbacksPerExecution))
 		return serviceerror.NewFailedPreconditionf(
 			"cannot attach more than %d callbacks to an execution (%d callbacks already attached)",
@@ -174,7 +184,7 @@ func (v *validator) ValidateAdditions(
 	}
 	maxSize := v.config.TotalCallbacksMaxSize(namespaceName)
 	if existing.TotalSize+addedBytes > maxSize {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitTotalCallbacksMaxSize))
 		return serviceerror.NewFailedPreconditionf(
 			"cannot attach more than %d bytes of callbacks to an execution "+
@@ -211,7 +221,7 @@ func (v *validator) validateCallback(cb *commonpb.Callback, namespaceName string
 func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Nexus) error {
 	rawURL := cb.GetUrl()
 	if maxLength := v.config.URLMaxLength(namespaceName); len(rawURL) > maxLength {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitCallbackURLMaxLength))
 		return serviceerror.NewInvalidArgumentf(
 			"invalid url: url length longer than max length allowed of %d",
@@ -234,7 +244,7 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 		lowerCaseHeaders[strings.ToLower(k)] = val
 	}
 	if maxSize := v.config.HeaderMaxSize(namespaceName); headerSize > maxSize {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitCallbackHeaderMaxSize))
 		return serviceerror.NewInvalidArgumentf(
 			"invalid header: header size longer than max allowed size of %d",
@@ -260,12 +270,12 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 		if rawURL == commonnexus.SystemCallbackURL {
 			callbackURLType = "system"
 		}
-		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
+		NexusHeaderUsageCounter.With(v.metricsHandler).Record(1,
 			metrics.StringTag("callback_url_type", callbackURLType),
 			metrics.StringTag("rejected", fmt.Sprint(rejected)),
 		)
 		if rejected {
-			v.config.Logger.Info("Nexus callback with user headers rejected",
+			v.logger.Info("Nexus callback with user headers rejected",
 				tag.WorkflowNamespace(namespaceName),
 				tag.NexusStageHandlerInbound,
 				tag.String("callback_url_type", callbackURLType),
@@ -282,7 +292,7 @@ func (v *validator) validateNexusHandler(namespaceName string, cb *commonpb.Call
 	// Task Queue
 	if err := tqid.Validate(cb.GetTaskQueueName(), v.config.MaxIDLengthLimit()); err != nil {
 		if errors.Is(err, tqid.ErrTaskQueueNameTooLong) {
-			metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+			metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 				metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitMaxIDLength))
 		}
 		return err
@@ -302,7 +312,7 @@ func (v *validator) validateNexusHandler(namespaceName string, cb *commonpb.Call
 			return serviceerror.NewInvalidArgumentf("%s is required", field.name)
 		}
 		if len(field.value) > field.maxLength {
-			metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+			metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 				metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(field.limit))
 			return serviceerror.NewInvalidArgumentf(
 				"%s exceeds length limit. Length=%d Limit=%d",
@@ -313,7 +323,7 @@ func (v *validator) validateNexusHandler(namespaceName string, cb *commonpb.Call
 	// Source Context blob
 	maxSize := v.config.NexusHandlerSourceContextMaxSize(namespaceName)
 	if size := cb.GetSourceContext().Size(); size > maxSize {
-		metrics.AttachLimitExceeded.With(v.config.MetricsHandler).Record(1,
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitCallbackSourceContextSize))
 		return serviceerror.NewInvalidArgumentf(
 			"source_context exceeds size limit. Length=%d Limit=%d",

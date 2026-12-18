@@ -200,14 +200,12 @@ func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry n
 		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
 		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
 		RejectNexusSystemHeaders:         dynamicconfig.FrontendRejectNexusSystemCallbackHeaders.Get(dc),
-		MetricsHandler:                   metricsHandler,
-		Logger:                           logger,
 		EndpointRules:                    callback.AllowedAddresses.Get(dc),
 		MaxServiceNameLength:             chasmnexus.MaxServiceNameLength.Get(dc),
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
 		NexusHandlerSourceContextMaxSize: callback.NexusHandlerSourceContextMaxSize.Get(dc),
 	}
-	return commoncallbacks.NewValidator(cfg, namespaceRegistry)
+	return commoncallbacks.NewValidator(cfg, namespaceRegistry, metricsHandler, logger)
 }
 
 func ServerProvider(grpcServerOptions []grpc.ServerOption) *grpc.Server {

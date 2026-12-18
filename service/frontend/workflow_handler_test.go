@@ -309,7 +309,7 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 	healthInterceptor := interceptor.NewHealthInterceptor()
 	healthInterceptor.SetHealthy(true)
 
-	cbValidator, err := callbacks.NewValidator(test.NewCallbacksValidatorConfig(), s.mockNamespaceCache)
+	cbValidator, err := callbacks.NewValidator(test.NewCallbacksValidatorConfig(), s.mockNamespaceCache, metrics.NoopMetricsHandler, log.NewNoopLogger())
 	s.NoError(err)
 	linkValidator := test.NewLinksValidator(s.T(), test.NewLinksValidatorConfig())
 
