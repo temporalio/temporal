@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -30,7 +31,7 @@ type (
 
 		HappensAfter(that Workflow) (bool, error)
 		Revive(ctx context.Context, taskRefresher workflow.TaskRefresher) error
-		SuppressBy(incomingWorkflow Workflow, metricsHandler metrics.Handler) (historyi.TransactionPolicy, error)
+		SuppressBy(ctx context.Context, incomingWorkflow Workflow, metricsHandler metrics.Handler) (historyi.TransactionPolicy, error)
 		FlushBufferedEvents() error
 	}
 
@@ -138,7 +139,9 @@ func (r *WorkflowImpl) Revive(ctx context.Context, taskRefresher workflow.TaskRe
 	return taskRefresher.Refresh(ctx, r.mutableState, false)
 }
 
+// SuppressBy is where conflict resolution supersedes a run, so it records the run_superseded event.
 func (r *WorkflowImpl) SuppressBy(
+	ctx context.Context,
 	incomingWorkflow Workflow,
 	metricsHandler metrics.Handler,
 ) (historyi.TransactionPolicy, error) {
@@ -177,13 +180,21 @@ func (r *WorkflowImpl) SuppressBy(
 	currentCluster := r.clusterMetadata.GetCurrentClusterName()
 
 	if currentCluster == lastWriteCluster {
-		return historyi.TransactionPolicyActive, r.terminateMutableState(lastWriteVersion, incomingLastWriteVersion, metricsHandler)
+		if err := r.terminateMutableState(lastWriteVersion, incomingLastWriteVersion, metricsHandler); err != nil {
+			return historyi.TransactionPolicyActive, err
+		}
+		addRunSupersededEvent(ctx, incomingWorkflow, r, wideevents.ConflictResolutionOutcomeTerminated)
+		return historyi.TransactionPolicyActive, nil
 	}
 	_, err = r.mutableState.UpdateWorkflowStateStatus(
 		enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE,
 		enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 	)
-	return historyi.TransactionPolicyPassive, err
+	if err != nil {
+		return historyi.TransactionPolicyPassive, err
+	}
+	addRunSupersededEvent(ctx, incomingWorkflow, r, wideevents.ConflictResolutionOutcomeZombie)
+	return historyi.TransactionPolicyPassive, nil
 }
 
 func (r *WorkflowImpl) FlushBufferedEvents() error {

@@ -191,11 +191,14 @@ func (r *transactionMgrImpl) CreateWorkflow(
 	targetWorkflow Workflow,
 ) error {
 
-	return r.createMgr.dispatchForNewWorkflow(
+	// Flushed only on a normal return, so a panic before commit emits nothing.
+	err := r.createMgr.dispatchForNewWorkflow(
 		ctx,
 		archetypeID,
 		targetWorkflow,
 	)
+	conflictEventsFor(ctx).flush(err)
+	return err
 }
 
 func (r *transactionMgrImpl) UpdateWorkflow(
@@ -206,13 +209,16 @@ func (r *transactionMgrImpl) UpdateWorkflow(
 	newWorkflow Workflow,
 ) error {
 
-	return r.updateMgr.dispatchForExistingWorkflow(
+	// Flushed only on a normal return, so a panic before commit emits nothing.
+	err := r.updateMgr.dispatchForExistingWorkflow(
 		ctx,
 		isWorkflowRebuilt,
 		archetypeID,
 		targetWorkflow,
 		newWorkflow,
 	)
+	conflictEventsFor(ctx).flush(err)
+	return err
 }
 
 func (r *transactionMgrImpl) BackfillWorkflow(
@@ -221,8 +227,12 @@ func (r *transactionMgrImpl) BackfillWorkflow(
 	targetWorkflowEventsSlice ...*persistence.WorkflowEvents,
 ) (retError error) {
 
+	conflictEvents := conflictEventsFor(ctx)
+	defer func() { conflictEvents.flush(retError) }()
 	defer func() {
 		if rec := recover(); rec != nil {
+			// Nothing was committed; drop the events before the deferred flush runs.
+			conflictEvents.discard()
 			targetWorkflow.GetReleaseFn()(errPanic)
 			panic(rec)
 		} else {

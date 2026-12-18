@@ -216,6 +216,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 ) error {
 
 	targetWorkflowPolicy, err := targetWorkflow.SuppressBy(
+		ctx,
 		currentWorkflow,
 		r.shardContext.GetMetricsHandler(),
 	)
@@ -224,6 +225,10 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	}
 	if !r.bypassVersionSemanticsCheck && targetWorkflowPolicy != historyi.TransactionPolicyPassive {
 		return serviceerror.NewInternal("transactionMgrForNewWorkflow createAsZombie encountered target workflow policy not being passive")
+	}
+	// Superseded on the cluster that wrote it before it arrived here, so SuppressBy had nothing to end.
+	if conflictEventsFor(ctx) != nil && terminatedByVersionConflict(ctx, targetWorkflow.GetMutableState()) {
+		addRunTerminatedBySourceEvent(ctx, currentWorkflow, targetWorkflow)
 	}
 
 	// release lock on current workflow, since current cluster maybe the active cluster
@@ -293,7 +298,8 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) persistBypassCurrent(
 	case nil:
 		return nil
 	case *persistence.WorkflowConditionFailedError:
-		// workflow already created
+		// workflow already created; nothing was written, so its conflict events did not take effect
+		conflictEventsFor(ctx).discardRun(ms.GetExecutionState().GetRunId())
 		return nil
 	default:
 		return err
@@ -357,6 +363,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) suppressCurrentAndCreateAsCurrent(
 ) error {
 
 	currentWorkflowPolicy, err := currentWorkflow.SuppressBy(
+		ctx,
 		targetWorkflow,
 		r.shardContext.GetMetricsHandler(),
 	)

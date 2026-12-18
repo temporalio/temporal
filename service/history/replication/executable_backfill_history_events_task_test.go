@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"context"
 	"errors"
 	"math/rand"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
@@ -205,6 +207,59 @@ func (s *executableBackfillHistoryEventsTaskSuite) TestExecute_Process() {
 
 	err := s.task.Execute()
 	s.NoError(err)
+}
+
+// The task records its origin on the context it applies with, so conflict-resolution events from the
+// backfill can be traced to the task that delivered it.
+func (s *executableBackfillHistoryEventsTaskSuite) TestExecute_RecordsTaskOrigin() {
+	task := NewExecutableBackfillHistoryEventsTask(
+		ProcessToolBox{
+			ClusterMetadata:         s.clusterMetadata,
+			ShardController:         s.shardController,
+			NamespaceCache:          s.namespaceCache,
+			MetricsHandler:          s.metricsHandler,
+			Logger:                  s.logger,
+			ThrottledLogger:         s.logger,
+			Serializer:              s.eventSerializer,
+			EagerNamespaceRefresher: s.eagerNamespaceRefresher,
+			DLQWriter:               NewExecutionManagerDLQWriter(s.mockExecutionManager),
+			Config:                  s.config,
+		},
+		s.taskID,
+		time.Now(),
+		s.sourceClusterName,
+		s.sourceShardKey,
+		s.replicationTask,
+	)
+	s.namespaceCache.EXPECT().GetNamespaceByID(namespace.ID(task.NamespaceID)).Return(namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: task.NamespaceID, Name: "test-namespace"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: cluster.TestCurrentClusterName,
+			Clusters:          []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+		},
+		s.replicationTask.VersionedTransition.NamespaceFailoverVersion,
+	), nil).AnyTimes()
+
+	s.clusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestAlternativeClusterName).AnyTimes()
+
+	shardContext := historyi.NewMockShardContext(s.controller)
+	engine := historyi.NewMockEngine(s.controller)
+	s.shardController.EXPECT().GetShardByNamespaceWorkflow(namespace.ID(task.NamespaceID), task.WorkflowID).Return(shardContext, nil)
+	shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
+	var origin wideevents.ReplicationTaskOrigin
+	engine.EXPECT().BackfillHistoryEvents(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *historyi.BackfillHistoryEventsRequest) error {
+			origin = wideevents.ReplicationTaskOriginFromContext(ctx)
+			return nil
+		},
+	)
+
+	s.NoError(task.Execute())
+	s.Equal(s.sourceClusterName, origin.ClusterName)
+	s.Equal(s.sourceShardKey.ShardID, origin.ShardID)
+	s.Equal(s.taskID, origin.TaskID)
+	s.Equal(wideevents.ReplApplyArtifactSourceTaskPayload, origin.ApplyArtifactSource)
 }
 
 func (s *executableBackfillHistoryEventsTaskSuite) TestExecute_Skip_TerminalState() {
