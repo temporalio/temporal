@@ -1,0 +1,5 @@
+review:
+  policy: auto
+  skills:
+    - https://github.com/temporalio/temporal/blob/main/.github/copilot-instructions.md
+  strategy: claude-code
