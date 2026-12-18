@@ -250,6 +250,45 @@ func (s *matchingTaskSuite) TestInsertDeleteSelect_Multiple() {
 	s.Equal([]sqlplugin.TasksRow(nil), rows)
 }
 
+func (s *matchingTaskSuite) TestDeleteRange_HonorsLimitInOrder() {
+	queueID := shuffle.Bytes(testMatchingTaskTaskQueueID)
+
+	tasks := []sqlplugin.TasksRow{
+		s.newRandomTasksRow(queueID, 30),
+		s.newRandomTasksRow(queueID, 10),
+		s.newRandomTasksRow(queueID, 50),
+		s.newRandomTasksRow(queueID, 20),
+		s.newRandomTasksRow(queueID, 40),
+	}
+	_, err := s.store.InsertIntoTasks(newExecutionContext(), tasks)
+	s.NoError(err)
+
+	result, err := s.store.DeleteFromTasks(newExecutionContext(), sqlplugin.TasksFilter{
+		RangeHash:          testMatchingTaskRangeHash,
+		TaskQueueID:        queueID,
+		ExclusiveMaxTaskID: new(int64(45)),
+		Limit:              new(3),
+	})
+	s.NoError(err)
+	rowsAffected, err := result.RowsAffected()
+	s.NoError(err)
+	s.Equal(3, int(rowsAffected))
+
+	rows, err := s.store.SelectFromTasks(newExecutionContext(), sqlplugin.TasksFilter{
+		RangeHash:          testMatchingTaskRangeHash,
+		TaskQueueID:        queueID,
+		InclusiveMinTaskID: new(int64(0)),
+		ExclusiveMaxTaskID: new(int64(100)),
+		PageSize:           new(len(tasks)),
+	})
+	s.NoError(err)
+	ids := make([]int64, len(rows))
+	for i, r := range rows {
+		ids[i] = r.TaskID
+	}
+	s.Equal([]int64{40, 50}, ids)
+}
+
 func (s *matchingTaskSuite) newRandomTasksRow(
 	queueID []byte,
 	taskID int64,
