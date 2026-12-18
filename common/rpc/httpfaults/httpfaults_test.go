@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -29,7 +30,7 @@ func (s *wrapSuite) request(method, path string) *http.Request {
 
 func (s *wrapSuite) TestRuleScopedByNamespaceAndEndpoint() {
 	key := httpfaults.Call.Before()
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	injectedErr := errors.New("injected")
 	s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
 		Key:                   failpoint.KeyPattern(key.Name()),

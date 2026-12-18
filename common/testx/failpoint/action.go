@@ -72,7 +72,11 @@ type whenOption func(any) bool
 // When fires an action only when pred accepts the execution argument. An execution that pred rejects
 // is not a fire and does not consume a recurrence, and less specific registrations and rules decide it.
 // An argument that cannot be asserted to A does not match. Predicates can run concurrently.
+// A predicate accepting any also accepts nil when the execution has no argument.
 func When[A any](pred func(A) bool) Option {
+	if predicate, ok := any(pred).(func(any) bool); ok {
+		return whenOption(predicate)
+	}
 	return whenOption(func(arg any) bool {
 		value, ok := arg.(A)
 		return ok && pred(value)

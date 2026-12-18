@@ -185,7 +185,7 @@ func (s *storeFaultInjectorSuite) TestFailpointsAndLegacyInjectionAreExclusive()
 	}
 
 	s.Run("a failpoint of the called method panics", func(s *storeFaultInjectorSuite) {
-		registry := failpoint.NewRegistry()
+		registry := failpointtest.NewRegistry(s.T())
 		failpointtest.Inject(s.T(), registry, FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution").Before(), failpointtest.MayNotFire()).
 			Return(errors.New("failpoint error"))
 
@@ -193,7 +193,7 @@ func (s *storeFaultInjectorSuite) TestFailpointsAndLegacyInjectionAreExclusive()
 	})
 
 	s.Run("a failpoint of another method leaves the legacy injection", func(s *storeFaultInjectorSuite) {
-		registry := failpoint.NewRegistry()
+		registry := failpointtest.NewRegistry(s.T())
 		failpointtest.Inject(s.T(), registry, FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before(), failpointtest.MayNotFire()).
 			Return(errors.New("failpoint error"))
 
@@ -212,7 +212,7 @@ func (r *scopeCountingRequest) RequestScope() persistence.RequestScope {
 }
 
 func (s *storeFaultInjectorSuite) TestScopeExtractionRequiresKeyCandidate() {
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	inject := failpointFaultInjector(registry, false)
 	const store = config.ExecutionStoreName
 	request := &scopeCountingRequest{}

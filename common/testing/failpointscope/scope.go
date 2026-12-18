@@ -15,6 +15,9 @@ const (
 // NamespaceID is the ID of the namespace a call site reports for an execution.
 var NamespaceID = failpoint.NewDimension(NamespaceIDName)
 
+// NamespaceName is the name reported by in-process namespace hooks.
+var NamespaceName = failpoint.NewDimension("namespaceName")
+
 // ShardID is the ID of the history shard a call site reports for an execution.
 var ShardID = failpoint.NewDimension(ShardIDName)
 
