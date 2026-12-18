@@ -1,6 +1,10 @@
 package workflow
 
 import (
+	"errors"
+	"strconv"
+	"time"
+
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -73,8 +77,39 @@ func (w *Workflow) HasActivity(scheduledEventID int64) bool {
 	return exists
 }
 
+// ValidateActivityComponent verifies that an owned activity can be loaded.
+func (w *Workflow) ValidateActivityComponent(
+	ctx chasm.Context,
+	tree interface {
+		ComponentByPath(chasm.Context, []string) (chasm.Component, error)
+	},
+	scheduledEventID int64,
+) error {
+	component, err := tree.ComponentByPath(ctx, []string{"Activities", strconv.FormatInt(scheduledEventID, 10)})
+	if err != nil {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return serviceerror.NewInternalf("workflow activity component missing during recovery: %d", scheduledEventID)
+		}
+		return serviceerror.NewInternalf("load workflow activity for recovery: %v", err)
+	}
+	if _, ok := component.(*activity.Activity); !ok {
+		return serviceerror.NewInternalf("expected workflow activity component, got %T", component)
+	}
+	return nil
+}
+
 func (w *Workflow) HasActivities() bool {
 	return len(w.Activities) != 0
+}
+
+// RemoveClosedActivity removes a reconstructed activity after a terminal history event.
+func (w *Workflow) RemoveClosedActivity(scheduledEventID int64) {
+	delete(w.Activities, scheduledEventID)
+}
+
+// RescheduleOnWorkflowReset applies reset timing to a reconstructed activity.
+func (w *Workflow) RescheduleOnWorkflowReset(ctx chasm.MutableContext, scheduledEventID int64, resetTime time.Time) {
+	w.Activities[scheduledEventID].Get(ctx).RescheduleOnWorkflowReset(ctx, resetTime)
 }
 
 func (w *Workflow) PrepareAddActivityTaskRequest(

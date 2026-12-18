@@ -580,12 +580,12 @@ func (r *TaskGeneratorImpl) GenerateActivityTasks(
 	activityScheduledEventID int64,
 ) error {
 	// CHASM-owned activities manage their own dispatch tasks.
-	wf, _, err := r.mutableState.ChasmWorkflowForActivity(context.Background(), activityScheduledEventID)
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityScheduledEventID)
 	if err != nil {
 		return err
 	}
 
-	if wf != nil {
+	if owned {
 		return nil
 	}
 
@@ -608,12 +608,12 @@ func (r *TaskGeneratorImpl) GenerateActivityTasks(
 
 func (r *TaskGeneratorImpl) GenerateActivityRetryTasks(activityInfo *persistencespb.ActivityInfo) error {
 	// CHASM-owned activities manage their own retry tasks.
-	wf, _, err := r.mutableState.ChasmWorkflowForActivity(context.Background(), activityInfo.GetScheduledEventId())
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityInfo.GetScheduledEventId())
 	if err != nil {
 		return err
 	}
 
-	if wf != nil {
+	if owned {
 		return nil
 	}
 

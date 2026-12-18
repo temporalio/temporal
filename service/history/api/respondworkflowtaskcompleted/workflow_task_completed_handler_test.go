@@ -1186,7 +1186,7 @@ func TestHandleCommandScheduleActivityCollectsEagerCandidate(t *testing.T) {
 	require.Equal(t, event.GetEventId(), handler.eagerActivityCandidates[0].scheduledEventID)
 }
 
-func TestScheduleHandoffActivityRequiresStateReplicationForGlobalNamespace(t *testing.T) {
+func TestScheduleActivityHandoffReplicationRequirements(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string

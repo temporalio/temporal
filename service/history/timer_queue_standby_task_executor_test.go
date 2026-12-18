@@ -21,6 +21,8 @@ import (
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -643,6 +645,39 @@ func (s *timerQueueStandbyTaskExecutorSuite) TestProcessActivityTimeout_Heartbea
 	s.mockShard.SetCurrentTime(s.clusterName, s.now)
 	resp := s.timerQueueStandbyTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
 	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueStandbyTaskExecutorSuite) TestProcessActivityTimeout_HeartbeatChasmOwner() {
+	ms := historyi.NewMockMutableState(s.controller)
+	activityID := int64(123)
+	ai := &persistencespb.ActivityInfo{ScheduledEventId: activityID, TimerTaskStatus: workflow.TimerTaskStatusCreatedHeartbeat}
+	timerTask := &tasks.ActivityTimeoutTask{
+		WorkflowKey: tests.WorkflowKey, EventID: activityID, TaskID: s.mustGenerateTaskID(),
+		TimeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT, VisibilityTimestamp: s.now,
+	}
+	ms.EXPECT().GetWorkflowKey().Return(tests.WorkflowKey).AnyTimes()
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+	ms.EXPECT().GetNextEventID().Return(activityID + 1).AnyTimes()
+	ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	ms.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{activityID: ai}).AnyTimes()
+	ms.EXPECT().IsWorkflow().Return(true).AnyTimes()
+	ms.EXPECT().GetActivityInfoWithTimerHeartbeat(activityID).Return(ai, s.now, true)
+	ms.EXPECT().ToPhysicalTimeWithCurrentTimeSkippingOffset(s.now).Return(s.now)
+	ms.EXPECT().ChasmEnabled().Return(true).AnyTimes()
+	parent := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{activityID: {}}}
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(parent, nil, nil).AnyTimes()
+
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil)
+	cache := wcache.NewMockCache(s.controller)
+	cache.EXPECT().GetOrCreateChasmExecution(gomock.Any(), s.mockShard, gomock.Any(), gomock.Any(), gomock.Any(), locks.PriorityLow).
+		Return(wfCtx, wcache.NoopReleaseFn, nil)
+	//nolint:revive // unchecked-type-assertion
+	executor := newTimerQueueStandbyTaskExecutor(s.mockShard, cache, s.mockDeleteManager, s.mockMatchingClient, s.mockChasmEngine, s.logger, metrics.NoopMetricsHandler, s.clusterName, s.config, s.clientBean).(*timerQueueStandbyTaskExecutor)
+	s.mockShard.SetCurrentTime(s.clusterName, s.now)
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(timerTask))
+	s.NoError(resp.ExecutionErr)
+	s.EqualValues(workflow.TimerTaskStatusCreatedHeartbeat, ai.TimerTaskStatus)
 }
 
 func (s *timerQueueStandbyTaskExecutorSuite) TestProcessActivityTimeout_Multiple_CanUpdate() {

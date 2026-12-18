@@ -20,6 +20,8 @@ import (
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -93,6 +95,24 @@ type (
 func TestTimerQueueActiveTaskExecutorSuite(t *testing.T) {
 	s := new(timerQueueActiveTaskExecutorSuite)
 	suite.Run(t, s)
+}
+
+func TestExpiredLegacyHeartbeatTimerDoesNotMutateChasmActivity(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	ms := historyi.NewMockMutableState(ctrl)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ai := &persistencespb.ActivityInfo{ScheduledEventId: 123, TimerTaskStatus: workflow.TimerTaskStatusCreatedHeartbeat}
+	task := &tasks.ActivityTimeoutTask{EventID: 123, TimeoutType: enumspb.TIMEOUT_TYPE_HEARTBEAT, VisibilityTimestamp: now}
+	ms.EXPECT().GetActivityInfoWithTimerHeartbeat(int64(123)).Return(ai, now, true)
+	ms.EXPECT().ToPhysicalTimeWithCurrentTimeSkippingOffset(now).Return(now)
+	ms.EXPECT().ChasmEnabled().Return(true)
+	parent := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(parent, nil, nil)
+
+	updated, err := clearExpiredActivityHeartbeatTimer(t.Context(), ms, task)
+	require.NoError(t, err)
+	require.False(t, updated)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) SetupSuite() {

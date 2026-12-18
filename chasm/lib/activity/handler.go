@@ -690,11 +690,8 @@ func (h *handler) RespondActivityTaskHandoff(
 	}
 
 	namespaceName := ns.Name().String()
-	if token.GetWorkflowId() != "" {
-		if !h.config.WorkflowActivityHandoffEnabled(namespaceName) {
-			return nil, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
-		}
-	} else if !h.config.Enabled(namespaceName) || !h.config.StandaloneHandoffEnabled(namespaceName) {
+	// Workflow activities check the flag after loading their handoff state.
+	if token.GetWorkflowId() == "" && (!h.config.Enabled(namespaceName) || !h.config.StandaloneHandoffEnabled(namespaceName)) {
 		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
 	}
 

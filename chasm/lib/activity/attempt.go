@@ -398,6 +398,18 @@ func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	}
 }
 
+// RescheduleOnWorkflowReset applies workflow reset time to a reconstructed scheduled activity.
+func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
+	a.ScheduleTime = timestamppb.New(resetTime)
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Stamp++
+	attempt.DispatchTime = timestamppb.New(resetTime)
+	a.reissueScheduleToClose(ctx)
+	if a.StoreOrSelf(ctx).CanDispatch(ctx) {
+		a.reissueDispatchAndScheduleToStart(ctx, attempt)
+	}
+}
+
 func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 	switch {
 	case delay <= 0:

@@ -1373,6 +1373,8 @@ func TestHandoffRetryOptionsUpdate(t *testing.T) {
 func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 	t.Parallel()
 
+	t.Run("WorkflowOwner", testWorkflowHandoffOptionsAdmissionUsesOwner)
+
 	for _, testCase := range []struct {
 		name                                 string
 		update, enabled, waiting, keepPaused bool
@@ -1491,7 +1493,7 @@ func (s *workflowHandoffAdmissionTestStore) HandoffEnabled(chasm.Context) bool {
 	return s.enabled
 }
 
-func TestWorkflowHandoffOptionsAdmissionUsesOwner(t *testing.T) {
+func testWorkflowHandoffOptionsAdmissionUsesOwner(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {

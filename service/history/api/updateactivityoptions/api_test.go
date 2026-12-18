@@ -135,44 +135,45 @@ func TestActivityOptionsSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
-func (s *activityOptionsSuite) TestLegacyActivityRejectsHandoffOptIn() {
-	ai := &persistencespb.ActivityInfo{
-		ScheduledEventId:    1,
-		ActivityId:          "activity-id",
-		ActivityType:        &commonpb.ActivityType{Name: "activity-type"},
-		TaskQueue:           "task-queue",
-		StartToCloseTimeout: durationpb.New(time.Minute),
-	}
-	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
-	s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
-	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
-		Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
-		ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
-		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
-	}, string(tests.NamespaceID), "")
-	s.ErrorAs(err, new(*serviceerror.InvalidArgument), "a legacy-owned activity must not opt into handoff through an options update")
-}
-
-func (s *activityOptionsSuite) TestLegacyActivityIgnoresUnselectedHandoffOptions() {
-	ai := &persistencespb.ActivityInfo{
-		ScheduledEventId:    1,
-		ActivityId:          "activity-id",
-		ActivityType:        &commonpb.ActivityType{Name: "activity-type"},
-		TaskQueue:           "task-queue",
-		StartToCloseTimeout: durationpb.New(time.Minute),
-	}
-	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
-	s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
-	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
-	s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
-	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
-		Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
-		ActivityOptions: &activitypb.ActivityOptions{
-			HandoffOptions: &activitypb.HandoffOptions{}, StartToCloseTimeout: durationpb.New(2 * time.Minute),
-		},
-		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
-	}, string(tests.NamespaceID), "")
-	s.NoError(err)
+func (s *activityOptionsSuite) TestLegacyActivityHandoffOptions() {
+	s.Run("RejectsOptIn", func() {
+		ai := &persistencespb.ActivityInfo{
+			ScheduledEventId:    1,
+			ActivityId:          "activity-id",
+			ActivityType:        &commonpb.ActivityType{Name: "activity-type"},
+			TaskQueue:           "task-queue",
+			StartToCloseTimeout: durationpb.New(time.Minute),
+		}
+		s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+		s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
+		_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
+			Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
+			ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
+			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
+		}, string(tests.NamespaceID), "")
+		s.ErrorAs(err, new(*serviceerror.InvalidArgument), "a legacy-owned activity must not opt into handoff through an options update")
+	})
+	s.Run("IgnoresUnselectedOptions", func() {
+		ai := &persistencespb.ActivityInfo{
+			ScheduledEventId:    1,
+			ActivityId:          "activity-id",
+			ActivityType:        &commonpb.ActivityType{Name: "activity-type"},
+			TaskQueue:           "task-queue",
+			StartToCloseTimeout: durationpb.New(time.Minute),
+		}
+		s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+		s.mockMutableState.EXPECT().GetActivityByActivityID(ai.GetActivityId()).Return(ai, true)
+		s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
+		s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
+		_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, &workflowservice.UpdateActivityOptionsRequest{
+			Activity: &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
+			ActivityOptions: &activitypb.ActivityOptions{
+				HandoffOptions: &activitypb.HandoffOptions{}, StartToCloseTimeout: durationpb.New(2 * time.Minute),
+			},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
+		}, string(tests.NamespaceID), "")
+		s.NoError(err)
+	})
 }
 
 func (s *activityOptionsSuite) SetupSuite() {

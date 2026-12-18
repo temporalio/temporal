@@ -75,6 +75,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -5944,6 +5945,7 @@ func (s *mutableStateSuite) TestCloseTransactionTrackTombstones() {
 						DeletedNodes: map[string]struct{}{deletedNodePath: {}},
 					}, nil),
 				)
+				mutableState.(*MutableStateImpl).pendingActivityInfoIDs = nil
 				mutableState.(*MutableStateImpl).chasmTree = mockChasmTree
 
 				return tombstone, nil
@@ -6086,6 +6088,7 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_Workf
 
 	// Switch to a mock CHASM tree
 	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.pendingActivityInfoIDs = nil
 	mutableState.chasmTree = mockChasmTree
 
 	// Is workflow, should not generate retention task
@@ -8535,6 +8538,7 @@ func (s *mutableStateSuite) TestCloseTransaction_ChasmTreeReceivesPrincipal() {
 			s.NoError(err)
 
 			mockChasmTree := historyi.NewMockChasmTree(s.controller)
+			mutableState.pendingActivityInfoIDs = nil
 			mutableState.chasmTree = mockChasmTree
 			mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 			mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
@@ -10369,11 +10373,12 @@ func (s *mutableStateSuite) TestFlagSkipDurationUpdateInPassive() {
 func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	// newChasmTree installs a real workflow CHASM tree whose initial state is already persisted, so any
 	// dirtiness observed afterwards comes from the hook under test.
-	newChasmTree := func(withOperation bool) *chasm.Node {
+	newChasmTree := func(withOperation, withActivity bool) *chasm.Node {
 		registry := chasm.NewRegistry(s.logger)
 		s.NoError(registry.Register(&chasm.CoreLibrary{}))
 		s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
 		s.NoError(registry.Register(chasmnexus.NewNilLibrary()))
+		s.NoError(registry.Register(chasmactivity.NewNilLibrary()))
 
 		tree := chasm.NewEmptyTree(registry, s.mutableState, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
 		s.mutableState.chasmTree = tree
@@ -10385,6 +10390,10 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 			wf.Operations = chasm.Map[int64, *chasmnexus.Operation]{
 				5: chasm.NewComponentField(mutableCtx, op),
 			}
+		}
+		if withActivity {
+			child := chasmactivity.NewEmbeddedActivity(mutableCtx, &commonpb.ActivityType{Name: "activity-type"}, timestamppb.New(time.Unix(100, 0)), &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}})
+			wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{5: chasm.NewComponentField(mutableCtx, child)}
 		}
 		s.NoError(tree.SetRootComponent(wf))
 		_, err := tree.CloseTransaction(context.Background(), true)
@@ -10399,7 +10408,15 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	}
 
 	s.Run("ClosingWithOperationDirtiesTree", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
+		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
+
+		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.True(tree.IsStateDirty())
+	})
+
+	s.Run("ClosingWithActivityDirtiesTree", func() {
+		tree := newChasmTree(false, true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -10407,7 +10424,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	})
 
 	s.Run("ClosingWithoutOperationsSkipsWithoutSkipPersistence", func() {
-		tree := newChasmTree(false)
+		tree := newChasmTree(false, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -10419,7 +10436,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 		s.mockConfig.EnableCHASMSkipPersistence = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 		defer func() { s.mockConfig.EnableCHASMSkipPersistence = originalSkipPersistence }()
 
-		tree := newChasmTree(false)
+		tree := newChasmTree(false, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -10432,7 +10449,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	})
 
 	s.Run("StillRunning", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -10440,7 +10457,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	})
 
 	s.Run("AlreadyClosedInDB", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -10448,7 +10465,7 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	})
 
 	s.Run("PassivePolicy", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionInvalidateChasmTasksOnClose(context.Background(), historyi.TransactionPolicyPassive))
@@ -10582,6 +10599,7 @@ func (s *mutableStateSuite) TestStorageUsage_PassiveThenActive() {
 	local := common.CloneProto(mutableState.GetExecutionInfo().GetExecutionStats().GetStorageUsage())
 
 	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.pendingActivityInfoIDs = nil
 	mutableState.chasmTree = mockChasmTree
 	mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
@@ -10855,14 +10873,125 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		r.NoError(err)
 		r.Equal(expectedSize, reloaded.activityFailureSize)
 
+		// Replication replaces the child failure and must adjust the shared total.
+		replicatedFailure := stackHeavyActivityFailure(1200)
+		child.LastAttempt.Get(ctx).LastFailureDetails.Failure = replicatedFailure
+		_, err = tree.CloseTransaction(context.Background(), true)
+		r.NoError(err)
+		incoming := s.mutableState.CloneToProto()
+		mutationReplica, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, reloaded.CloneToProto(), 123)
+		r.NoError(err)
+		previousNodes := reloaded.CloneToProto().GetChasmNodes()
+		for path, node := range incoming.GetChasmNodes() {
+			if !proto.Equal(node, previousNodes[path]) {
+				node.Metadata.LastUpdateVersionedTransition = &persistencespb.VersionedTransition{
+					NamespaceFailoverVersion: 1, TransitionCount: 99,
+				}
+			}
+		}
+		fromSnapshot, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, incoming, 123)
+		r.NoError(err)
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), fromSnapshot.activityFailureSize)
+		r.NoError(reloaded.ApplySnapshot(incoming))
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), reloaded.activityFailureSize)
+		r.NoError(mutationReplica.ApplyMutation(&persistencespb.WorkflowMutableStateMutation{
+			ExecutionInfo: incoming.GetExecutionInfo(), ExecutionState: incoming.GetExecutionState(),
+			UpdatedChasmNodes: incoming.GetChasmNodes(),
+		}))
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), mutationReplica.activityFailureSize)
+
 		// Replacing the CHASM failure must enforce the combined limit after reload.
 		updated, err := reloaded.RetainWorkflowActivityFailure(
 			chasmActivity.ScheduledEventId,
-			stored,
+			replicatedFailure,
 			stackHeavyActivityFailure(1800),
 		)
 		r.NoError(err)
 		r.LessOrEqual(updated.Size(), minRetainedActivityFailureSize)
 		r.Equal(ordinary.RetryLastFailure.Size()+updated.Size(), reloaded.activityFailureSize)
 	})
+}
+
+// setupChasmActivityForRecovery tests the interaction between workflow mutable state and a CHASM activity.
+func (s *mutableStateSuite) setupChasmActivityForRecovery() (*persistencespb.ActivityInfo, *chasmworkflow.Workflow, *chasmactivity.Activity, chasm.MutableContext) {
+	originalEnableChasm := s.mockConfig.EnableChasm
+	originalRegistry := s.mockShard.ChasmRegistry()
+	s.T().Cleanup(func() {
+		s.mockConfig.EnableChasm = originalEnableChasm
+		s.mockShard.SetChasmRegistry(originalRegistry)
+	})
+
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	ai := s.scheduleAndStartActivity("chasm-recovery")
+	ai.Paused = true
+
+	registry := chasm.NewRegistry(s.logger)
+	s.Require().NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.Require().NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	app := fx.New(fx.NopLogger, fx.Supply(registry, dynamicconfig.NewNoopCollection()), chasmactivity.FrontendModule)
+	s.Require().NoError(app.Err())
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	tree := chasm.NewEmptyTree(registry, s.mutableState, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	s.mutableState.chasmTree = tree
+	ctx := chasm.NewMutableContext(context.Background(), tree)
+	wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(s.mutableState))
+	child := chasmactivity.NewEmbeddedActivity(ctx, ai.GetActivityType(), ai.GetScheduledTime(), &activitypb.ActivityOptions{
+		HandoffOptions:      &activitypb.HandoffOptions{},
+		StartToCloseTimeout: durationpb.New(time.Minute),
+	})
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
+	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
+	s.Require().NoError(tree.SetRootComponent(wf))
+	return ai, wf, child, ctx
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutActiveAttempt() {
+	ai, wf, _, ctx := s.setupChasmActivityForRecovery()
+	workerToken, err := wf.ActivityTaskToken(ctx, ai.GetScheduledEventId())
+	s.Require().NoError(err)
+	s.Empty(workerToken, "an activity without an active worker task must not generate a cancel token")
+
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ai.WorkerControlTaskQueue = "old-worker-queue"
+	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
+	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
+	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
+	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a child without an active task must not produce a worker cancel command")
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutControlQueue() {
+	ai, _, child, _ := s.setupChasmActivityForRecovery()
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
+	ai.WorkerControlTaskQueue = ""
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_STARTED
+	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
+	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
+	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a heartbeat-only worker must not receive a worker control command")
+}
+
+func (s *mutableStateSuite) TestWorkflowPauseAndUnpauseRegeneratesChasmDispatch() {
+	ai, _, child, ctx := s.setupChasmActivityForRecovery()
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+	ai.Paused = false
+	ai.StartedEventId = common.EmptyEventID
+	previousStamp := child.LastAttempt.Get(ctx).GetStamp()
+	_, err := s.mutableState.UpdateWorkflowStateStatus(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	s.Require().NoError(err)
+	_, err = s.mutableState.AddWorkflowExecutionPausedEvent("operator", "test", "pause-request")
+	s.Require().NoError(err)
+	s.Greater(child.LastAttempt.Get(ctx).GetStamp(), previousStamp, "workflow pause must invalidate queued CHASM pickups")
+	valid, err := child.IsDispatchTaskValid(ctx, previousStamp)
+	s.Require().NoError(err)
+	s.False(valid)
+	_, err = s.mutableState.AddWorkflowExecutionUnpausedEvent("operator", "test", "unpause-request")
+	s.Require().NoError(err)
+	valid, err = child.IsDispatchTaskValid(ctx, previousStamp)
+	s.Require().NoError(err)
+	s.False(valid, "pre-pause pickup must remain stale after workflow unpause")
+	valid, err = child.IsDispatchTaskValid(ctx, child.LastAttempt.Get(ctx).GetStamp())
+	s.Require().NoError(err)
+	s.True(valid, "the reissued pickup must be eligible after workflow unpause")
 }
