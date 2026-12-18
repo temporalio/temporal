@@ -12,6 +12,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/persistence/serialization"
 	commonsr "go.temporal.io/server/common/syncreplication"
@@ -196,4 +197,78 @@ func (s *SyncReplicationTestSuite) TestInvChaos1_LateFirstSyncTaskNoRequestIDOnt
 	s.Positive(releaseHeldTasks(ctx, blocked, 10*time.Second), "R1's delayed stream tasks reach cluster 1")
 	s.invChaos1RequireDeliveredOnce(ctx, ns, wfID)
 	s.Equal(reset, s.currentRun(ctx, 1, ns.Name, wfID), "the closed reset run is not reset again")
+}
+
+// INV-CHAOS1 shape 2 (chaos seed 5103): a replicated signal with request id X is committed on the old
+// active A but not confirmed (B unreachable); after a forced failover the new active B writes X again
+// (the sender's transfer task re-ran there) and that write is itself UNCONFIRMED (A unreachable), then
+// confirmed by a same-id retry (dedupe). Only then does A's branch reach B. The losing copy of X must be
+// dropped by the request-id dedupe (SIG-4), not reapplied.
+func (s *SyncReplicationTestSuite) TestInvChaos1_SameRequestIDUnconfirmedOnNewActiveThenReapplied() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.idleSyncWorkflow(ctx, ns.Name, tq, "inv-chaos1-sameid-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+
+	up1 := s.passiveDown(1, ns.ID, false)
+	reqID := uuid.NewString()
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "x", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up1()
+	up0 := s.passiveDown(0, ns.ID, false)
+	r = s.syncSignal(ctx, 1, ns.Name, wfID, reqID, "x", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "B's own write of X is unconfirmed: %v", r.err)
+	up0()
+	await.Require(ctx, s.T(), func(t *await.T) {
+		rr := s.syncSignal(ctx, 1, ns.Name, wfID, reqID, "x", "fail", 2000)
+		require.NoError(t, rr.err)
+	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
+
+	s.Positive(releaseHeldTasks(ctx, blocked, 10*time.Second), "A's branch reaches B")
+	time.Sleep(5 * time.Second) //nolint:forbidigo // a reapply-driven duplicate would appear in this window
+	exec := &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}
+	h := s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, exec)
+	s.Equal(1, countSignalsWithRequestID(h, reqID), "X delivered once on the new active")
+	s.Equal(1, countSignalsNamed(h, "x"))
+}
+
+// INV-CHAOS1 shape 2, exact: X is a SignalExternal request id. After the new active B delivers X (the
+// sender's SignalExecutionTask re-ran there), that task removes X from the target's recorded request ids
+// (RemoveSignalMutableState, transfer_queue_active_task_executor.go). When A's losing copy of X then
+// reaches B, the request-id dedupe no longer knows X and the signal is reapplied a second time.
+func (s *SyncReplicationTestSuite) TestInvChaos1_SignalExternalCleanupThenLosingCopyReapplied() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	defer s.enableSignals()()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.idleSyncWorkflow(ctx, ns.Name, tq, "inv-chaos1-sigext-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+
+	up1 := s.passiveDown(1, ns.ID, false)
+	reqID := uuid.NewString()
+	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "x", "fail", 500)
+	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up1()
+	r = s.syncSignal(ctx, 1, ns.Name, wfID, reqID, "x", "fail", 5000)
+	s.Require().NoError(r.err)
+	// What the sender's transfer task does after a successful SignalExternal delivery.
+	_, err := s.clusters[1].HistoryClient().RemoveSignalMutableState(ctx, &historyservice.RemoveSignalMutableStateRequest{
+		NamespaceId:       ns.ID,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID},
+		RequestId:         reqID,
+	})
+	s.Require().NoError(err)
+
+	s.Positive(releaseHeldTasks(ctx, blocked, 10*time.Second), "A's branch reaches B")
+	time.Sleep(5 * time.Second) //nolint:forbidigo // a reapply-driven duplicate would appear in this window
+	h := s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID})
+	s.Equal(1, countSignalsWithRequestID(h, reqID), "X delivered once on the new active")
 }

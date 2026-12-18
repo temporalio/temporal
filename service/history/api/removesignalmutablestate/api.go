@@ -17,9 +17,18 @@ func Invoke(
 	shard historyi.ShardContext,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 ) (resp *historyservice.RemoveSignalMutableStateResponse, retError error) {
-	_, err := api.GetActiveNamespace(shard, namespace.ID(req.GetNamespaceId()), req.WorkflowExecution.WorkflowId)
+	nsEntry, err := api.GetActiveNamespace(shard, namespace.ID(req.GetNamespaceId()), req.WorkflowExecution.WorkflowId)
 	if err != nil {
 		return nil, err
+	}
+	// INV-CHAOS1 (chaos shape 2): with replicated signals, a SignalExternal can be delivered twice to the
+	// target -- once by the sender's transfer task on the new active after a forced failover, once as the
+	// reapplied copy from the old active's losing branch. The request id is the only thing that recognizes
+	// the second copy (SIG-4 reapply dedupe), so it must outlive the delivery: keep it. The set stays
+	// bounded by the per-execution signal limit (and CHASM signal backlinks already ignore this deletion).
+	if cfg := shard.GetConfig(); cfg.EnableSyncReplication(nsEntry.Name().String()) &&
+		cfg.EnableSyncReplicationSignals(nsEntry.Name().String()) {
+		return &historyservice.RemoveSignalMutableStateResponse{}, nil
 	}
 
 	err = api.GetAndUpdateWorkflowWithNew(
