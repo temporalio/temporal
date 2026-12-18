@@ -302,8 +302,8 @@ func (s *SyncReplicationTestSuite) TestUpdate_ForcedFailoverAfterConfirmed() {
 
 	var md metadata.MD
 	poll, err := s.clusters[1].FrontendClient().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
-		Namespace: ns.Name,
-		UpdateRef: &updatepb.UpdateRef{WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID}, UpdateId: "u1"},
+		Namespace:  ns.Name,
+		UpdateRef:  &updatepb.UpdateRef{WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID}, UpdateId: "u1"},
 		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
 	}, grpc.Header(&md))
 	s.Require().NoError(err)
@@ -403,7 +403,7 @@ func (s *SyncReplicationTestSuite) TestUpdate_UpdateWithStartSync() {
 				{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{UpdateWorkflow: &workflowservice.UpdateWorkflowExecutionRequest{
 					Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID},
 					WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
-					Request: &updatepb.Request{Meta: &updatepb.Meta{UpdateId: "u1"}, Input: &updatepb.Input{Name: "sync-update"}},
+					Request:    &updatepb.Request{Meta: &updatepb.Meta{UpdateId: "u1"}, Input: &updatepb.Input{Name: "sync-update"}},
 				}}},
 			},
 		}, grpc.Header(&md))
