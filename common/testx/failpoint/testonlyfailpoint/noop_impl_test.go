@@ -5,31 +5,35 @@ package testonlyfailpoint
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestHooksDisabled(t *testing.T) {
-	t.Parallel()
+type hooksSuite struct {
+	parallelsuite.Suite[*hooksSuite]
+}
 
+func TestLegacyFailpointsSuite(t *testing.T) {
+	parallelsuite.Run(t, &hooksSuite{})
+}
+
+func (s *hooksSuite) TestLegacyFailpointsDisabled() {
 	registry := failpoint.NewRegistry()
 	key := NewKey[int, string]()
 	value, ok := Get(registry, key, "scope")
-	require.Zero(t, value)
-	require.False(t, ok)
+	s.Zero(value)
+	s.False(ok)
 	Call(registry, NewKey[func(), string](), "scope")
-	require.Panics(t, func() { Set(registry, key, 42, "scope") })
+	s.Panics(func() { Set(registry, key, 42, "scope") })
 }
 
-func TestHookDisabled(t *testing.T) {
-	t.Parallel()
-
+func (s *hooksSuite) TestHookDisabled() {
 	var hook Hook
-	require.Panics(t, func() { NewHook(NewGlobalKey[int](), 42) })
-	require.Panics(t, func() { hook.ScopeOf() })
-	require.Panics(t, func() { hook.Apply(nil, GlobalScope) })
+	s.Panics(func() { NewHook(NewGlobalKey[int](), 42) })
+	s.Panics(func() { hook.ScopeOf() })
+	s.Panics(func() { hook.Apply(nil, GlobalScope) })
 }
 
-func TestEnabled(t *testing.T) { //nolint:parallelsuitelint // Enabled is a package variable that no other test changes
-	require.False(t, Enabled)
+func (s *hooksSuite) TestEnabled() {
+	s.False(Enabled)
 }
