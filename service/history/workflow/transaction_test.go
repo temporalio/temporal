@@ -431,21 +431,16 @@ func (s *transactionSuite) TestConflictResolveWorkflowExecution_NotifyChasmExecu
 	s.setupMockForTaskNotification() // for current workflow mutation
 
 	// Only snapshots can wake polls waiting for an execution to be created.
-	s.mockEngine.EXPECT().NotifyChasmExecution(chasm.ExecutionKey{
-		NamespaceID: tests.NamespaceID.String(),
-		BusinessID:  tests.WorkflowID,
-		RunID:       tests.RunID,
-	}, chasm.WorkflowArchetypeID)
-	s.mockEngine.EXPECT().NotifyChasmExecution(chasm.ExecutionKey{
-		NamespaceID: tests.NamespaceID.String(),
-		BusinessID:  tests.WorkflowID,
-		RunID:       "new-run-id",
-	}, chasm.WorkflowArchetypeID)
+	for _, runID := range []string{tests.RunID, "new-run-id"} {
+		key := chasm.ExecutionKey{NamespaceID: tests.NamespaceID.String(), BusinessID: tests.WorkflowID, RunID: runID}
+		s.mockEngine.EXPECT().NotifyChasmExecution(key, nil)
+		s.mockEngine.EXPECT().NotifyChasmExecutionCreated(key, chasm.WorkflowArchetypeID)
+	}
 	s.mockEngine.EXPECT().NotifyChasmExecution(chasm.ExecutionKey{
 		NamespaceID: tests.NamespaceID.String(),
 		BusinessID:  tests.WorkflowID,
 		RunID:       "current-run-id",
-	}, chasm.UnspecifiedArchetypeID)
+	}, nil)
 
 	_, _, _, err := s.transaction.ConflictResolveWorkflowExecution(
 		context.Background(),

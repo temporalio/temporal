@@ -471,6 +471,11 @@ func (s *chasmEngineSuite) TestPassiveNamespaceReadsAndDelete() {
 	s.NoError(s.engine.DeleteExecution(s.T().Context(), ref, chasm.DeleteExecutionRequest{}))
 }
 
+func (s *chasmEngineSuite) expectSnapshotNotifications() {
+	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), nil)
+	s.mockEngine.EXPECT().NotifyChasmExecutionCreated(gomock.Any(), s.archetypeID)
+}
+
 func (s *chasmEngineSuite) TestStartExecution_BrandNew() {
 	tv := testvars.New(s.T())
 
@@ -494,7 +499,7 @@ func (s *chasmEngineSuite) TestStartExecution_BrandNew() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	result, err := s.engine.StartExecution(
 		context.Background(),
@@ -591,7 +596,7 @@ func (s *chasmEngineSuite) TestStartExecution_RecordsStartedByPrincipal() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	_, err := s.engine.StartExecution(
 		headers.SetPrincipal(context.Background(), principal),
@@ -620,7 +625,7 @@ func (s *chasmEngineSuite) TestStartExecution_SetsContextMetadata() {
 		tests.CreateWorkflowExecutionResponse,
 		nil,
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	requestCtx := newTestMetadataContext("start-request")
 
@@ -726,7 +731,7 @@ func (s *chasmEngineSuite) TestStartExecution_ReusePolicy_AllowDuplicate() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	result, err := s.engine.StartExecution(
 		context.Background(),
@@ -802,7 +807,7 @@ func (s *chasmEngineSuite) TestStartExecution_ReusePolicy_FailedOnly_Success() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	result, err := s.engine.StartExecution(
 		context.Background(),
@@ -2318,7 +2323,7 @@ func (s *chasmEngineSuite) TestPollComponentWaitForExecution() {
 	// The snapshot notification races with the first lookup returning NotFound.
 	s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
 		Do(func(context.Context, *persistence.GetCurrentExecutionRequest) {
-			s.engine.NotifyExecution(key, s.archetypeID)
+			s.engine.NotifyExecutionCreated(key, s.archetypeID)
 		}).Return(nil, serviceerror.NewNotFound("execution not found"))
 	s.expectRunningExecutionLookup(key, "")
 
@@ -2454,8 +2459,11 @@ func (s *chasmEngineSuite) testPollComponentWait(useEmptyRunID bool) {
 	s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).
 		Return(tests.UpdateWorkflowExecutionResponse, nil).
 		Times(numUpdatesTotal)
-	s.mockEngine.EXPECT().NotifyChasmExecution(resolvedKey, chasm.UnspecifiedArchetypeID).
-		Do(s.engine.NotifyExecution).Times(numChasmNodeUpdates)
+	s.mockEngine.EXPECT().NotifyChasmExecution(resolvedKey, gomock.Any()).DoAndReturn(
+		func(key chasm.ExecutionKey, ref []byte) {
+			s.engine.notifier.Notify(key)
+		},
+	).Times(numChasmNodeUpdates)
 
 	pollErr := make(chan error)
 	pollResult := make(chan []byte)
@@ -3111,7 +3119,7 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_NotFound() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	newFnCalled := false
 	updateFnCalled := false
@@ -3196,7 +3204,7 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_Speculative_CreatesNorma
 		Return(nil, serviceerror.NewNotFound("execution not found")).Times(1)
 	s.mockExecutionManager.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).
 		Return(tests.CreateWorkflowExecutionResponse, nil).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	result, err := s.engine.UpdateWithStartExecution(
 		context.Background(),
@@ -3224,7 +3232,7 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_NotFound_SetsContextMeta
 		Return(nil, serviceerror.NewNotFound("execution not found")).Times(1)
 	s.mockExecutionManager.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).
 		Return(tests.CreateWorkflowExecutionResponse, nil).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	requestCtx := newTestMetadataContext("update-with-start-create")
 
@@ -3279,7 +3287,7 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_AssumeNew_NotFound() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	result, err := s.engine.UpdateWithStartExecution(
 		context.Background(),
@@ -3671,7 +3679,7 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_ExistingClosed() {
 			return tests.CreateWorkflowExecutionResponse, nil
 		},
 	).Times(1)
-	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+	s.expectSnapshotNotifications()
 
 	newFnCalled := false
 	updateFnCalled := false

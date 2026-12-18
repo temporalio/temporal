@@ -981,12 +981,18 @@ func (e *historyEngineImpl) NotifyFastForwardUpdate(
 	e.fastForwardNotifier.Notify(key, fastforwardNotification)
 }
 
-func (e *historyEngineImpl) NotifyChasmExecution(
+func (e *historyEngineImpl) NotifyChasmExecution(executionKey chasm.ExecutionKey, componentRef []byte) {
+	if e.chasmEngine != nil {
+		e.chasmEngine.NotifyExecution(executionKey)
+	}
+}
+
+func (e *historyEngineImpl) NotifyChasmExecutionCreated(
 	executionKey chasm.ExecutionKey,
-	snapshotArchetypeID chasm.ArchetypeID,
+	archetypeID chasm.ArchetypeID,
 ) {
 	if e.chasmEngine != nil {
-		e.chasmEngine.NotifyExecution(executionKey, snapshotArchetypeID)
+		e.chasmEngine.NotifyExecutionCreated(executionKey, archetypeID)
 	}
 }
 

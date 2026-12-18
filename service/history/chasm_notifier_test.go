@@ -33,7 +33,7 @@ func TestChasmNotifier_SubscribeAndNotify(t *testing.T) {
 	}
 
 	// Single notification
-	notifier.Notify(executionKey, chasm.UnspecifiedArchetypeID)
+	notifier.Notify(executionKey)
 
 	// All subscribers should receive it
 	for i, sub := range subscribers {
@@ -63,7 +63,7 @@ func TestChasmNotifier_KeyIsolation(t *testing.T) {
 
 	channel, unsubscribe := notifier.Subscribe(executionKey1)
 	defer unsubscribe()
-	notifier.Notify(executionKey2, chasm.UnspecifiedArchetypeID)
+	notifier.Notify(executionKey2)
 	select {
 	case <-channel:
 		t.Fatal("should not receive notification for different entity")
@@ -83,9 +83,9 @@ func TestChasmNotifierCreation(t *testing.T) {
 	unsubscribe()
 
 	key.RunID = "run"
-	notifier.Notify(key, chasm.UnspecifiedArchetypeID)
-	notifier.Notify(key, chasm.SchedulerArchetypeID)
-	notifier.Notify(chasm.ExecutionKey{NamespaceID: "other", BusinessID: key.BusinessID, RunID: "run"}, creation.archetypeID)
+	notifier.Notify(key)
+	notifier.NotifyCreated(key, chasm.SchedulerArchetypeID)
+	notifier.NotifyCreated(chasm.ExecutionKey{NamespaceID: "other", BusinessID: key.BusinessID, RunID: "run"}, creation.archetypeID)
 	select {
 	case <-created:
 		t.Fatal("a mutation or an unrelated snapshot woke the creation poll")
@@ -94,14 +94,18 @@ func TestChasmNotifierCreation(t *testing.T) {
 
 	run, release := notifier.Subscribe(key)
 	defer release()
-	notifier.Notify(key, creation.archetypeID)
-	for _, ch := range []<-chan struct{}{created, run} {
-		select {
-		case <-ch:
-		default:
-			t.Fatal("snapshot did not wake both creation and run subscribers")
-		}
+	notifier.NotifyCreated(key, creation.archetypeID)
+	select {
+	case <-created:
+	default:
+		t.Fatal("creation notification did not wake the creation poll")
 	}
+	select {
+	case <-run:
+		t.Fatal("creation notification woke a run-specific poll")
+	default:
+	}
+	notifier.Notify(key)
 	require.Empty(t, notifier.executions)
 }
 
@@ -115,10 +119,10 @@ func TestChasmNotifier_ConstantMemory(t *testing.T) {
 	require.Empty(t, notifier.executions)
 	notifier.Subscribe(key)
 	require.Len(t, notifier.executions, 1)
-	notifier.Notify(key, chasm.UnspecifiedArchetypeID)
+	notifier.Notify(key)
 	require.Empty(t, notifier.executions)
 	// Ignored: no subscribers
-	notifier.Notify(key, chasm.UnspecifiedArchetypeID)
+	notifier.Notify(key)
 	require.Empty(t, notifier.executions)
 }
 
@@ -132,7 +136,7 @@ func TestChasmNotifier_Unsubscribe(t *testing.T) {
 	t.Run("StaleUnsubscribeIsSafe", func(t *testing.T) {
 		notifier := NewChasmNotifier()
 		_, u1 := notifier.Subscribe(key)
-		notifier.Notify(key, chasm.UnspecifiedArchetypeID)
+		notifier.Notify(key)
 		// The notify call closed and deleted the original channel.
 		ch2, u2 := notifier.Subscribe(key)
 		defer u2()
@@ -143,7 +147,7 @@ func TestChasmNotifier_Unsubscribe(t *testing.T) {
 			t.Fatal("notification channel was closed by stale unsubscribe function")
 		case <-time.After(1 * time.Second):
 		}
-		notifier.Notify(key, chasm.UnspecifiedArchetypeID)
+		notifier.Notify(key)
 		select {
 		case <-ch2:
 		case <-time.After(1 * time.Second):
@@ -165,7 +169,7 @@ func TestChasmNotifier_Unsubscribe(t *testing.T) {
 			t.Fatal("unsubscribe should be idempotent; notification channel was closed by second call")
 		default:
 		}
-		notifier.Notify(key, chasm.UnspecifiedArchetypeID)
+		notifier.Notify(key)
 		<-ch2
 	})
 }

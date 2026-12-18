@@ -1177,7 +1177,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 			NamespaceID: task.NamespaceID,
 			BusinessID:  task.WorkflowID,
 			RunID:       task.RunID,
-		}, chasm.UnspecifiedArchetypeID)
+		})
 	}
 	return tree.ScheduleMemoryWakeup()
 }

@@ -63,18 +63,20 @@ func (n *ChasmNotifier) subscribe(key chasmNotificationKey) (<-chan struct{}, fu
 	})
 }
 
-// Notify wakes subscribers to this run. A snapshot can also establish the current run.
-func (n *ChasmNotifier) Notify(key chasm.ExecutionKey, snapshotArchetypeID chasm.ArchetypeID) {
-	n.lock.Lock()
-	defer n.lock.Unlock()
-	n.notifyLocked(chasmNotificationKey{ExecutionKey: key})
-	if snapshotArchetypeID != chasm.UnspecifiedArchetypeID {
-		key.RunID = ""
-		n.notifyLocked(chasmNotificationKey{ExecutionKey: key, archetypeID: snapshotArchetypeID})
-	}
+// Notify wakes subscribers to this run.
+func (n *ChasmNotifier) Notify(key chasm.ExecutionKey) {
+	n.notify(chasmNotificationKey{ExecutionKey: key})
 }
 
-func (n *ChasmNotifier) notifyLocked(key chasmNotificationKey) {
+// NotifyCreated wakes creation subscribers that do not yet know the run ID.
+func (n *ChasmNotifier) NotifyCreated(key chasm.ExecutionKey, archetypeID chasm.ArchetypeID) {
+	key.RunID = ""
+	n.notify(chasmNotificationKey{ExecutionKey: key, archetypeID: archetypeID})
+}
+
+func (n *ChasmNotifier) notify(key chasmNotificationKey) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
 	if s, ok := n.executions[key]; ok {
 		close(s.ch)
 		delete(n.executions, key)

@@ -104,11 +104,15 @@ func (e *ChasmEngine) SetShardController(
 	e.shardController = shardController
 }
 
-func (e *ChasmEngine) NotifyExecution(
+func (e *ChasmEngine) NotifyExecution(key chasm.ExecutionKey) {
+	e.notifier.Notify(key)
+}
+
+func (e *ChasmEngine) NotifyExecutionCreated(
 	key chasm.ExecutionKey,
-	snapshotArchetypeID chasm.ArchetypeID,
+	archetypeID chasm.ArchetypeID,
 ) {
-	e.notifier.Notify(key, snapshotArchetypeID)
+	e.notifier.NotifyCreated(key, archetypeID)
 }
 
 func (e *ChasmEngine) setContextMetadata(
@@ -597,7 +601,7 @@ func (e *ChasmEngine) applyUpdateWithLease(
 				NamespaceID: workflowKey.NamespaceID,
 				BusinessID:  workflowKey.WorkflowID,
 				RunID:       workflowKey.RunID,
-			}, chasm.UnspecifiedArchetypeID)
+			})
 		}
 	}
 

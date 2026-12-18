@@ -54,9 +54,11 @@ type Engine interface {
 		DeleteExecutionRequest,
 	) error
 
-	// NotifyExecution wakes callers waiting on the run. Pass the archetype ID for snapshots
-	// to also wake callers waiting for creation. Pass [UnspecifiedArchetypeID] for mutations.
-	NotifyExecution(
+	// NotifyExecution notifies any PollComponent callers waiting on the execution.
+	NotifyExecution(ExecutionKey)
+
+	// NotifyExecutionCreated wakes callers waiting for a current run of the given archetype.
+	NotifyExecutionCreated(
 		ExecutionKey,
 		ArchetypeID,
 	)
