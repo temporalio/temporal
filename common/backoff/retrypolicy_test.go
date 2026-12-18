@@ -389,3 +389,19 @@ func getNextBackoffRange(duration time.Duration) (time.Duration, time.Duration) 
 	rangeMin := time.Duration(0.8 * float64(duration))
 	return rangeMin, duration
 }
+
+func (s *RetryPolicySuite) TestRetrierRealClockKeepsMonotonicReading() {
+	source := clock.NewRealTimeSource()
+	for _, realSource := range []clock.TimeSource{source, &source} {
+		r := NewRetrier(NewConstantDelayRetryPolicy(time.Second), realSource).(*retrierImpl)
+		s.NotEqual(r.startTime.Round(0), r.startTime)
+		r.Reset()
+		s.NotEqual(r.startTime.Round(0), r.startTime)
+	}
+
+	r, eventSource := createRetrier(NewConstantDelayRetryPolicy(time.Second))
+	eventSource.Advance(3 * time.Second)
+	s.Equal(3*time.Second, r.(*retrierImpl).getElapsedTime())
+	r.Reset()
+	s.Zero(r.(*retrierImpl).getElapsedTime())
+}
