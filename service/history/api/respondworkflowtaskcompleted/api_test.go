@@ -1053,16 +1053,21 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination
 		s.NotNil(upd)
 		writtenHistoryCh := s.captureWrittenHistory(1)
 
-		_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		commands := s.UpdateAcceptCompleteCommands(tv)
+		ctx, completionCommands := contextutil.WithTaskCompletionCommands(context.Background())
+		_, err = s.workflowTaskCompletedHandler.Invoke(ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
 			NamespaceId: tv.NamespaceID().String(),
 			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
 				TaskToken: serializedTaskToken,
-				Commands:  s.UpdateAcceptCompleteCommands(tv),
+				Commands:  commands,
 				Messages:  s.UpdateAcceptCompleteMessages(tv, updRequestMsg),
 				Identity:  tv.Any().String(),
 			},
 		})
 		s.NoError(err)
+		gotCommands, ok := completionCommands.Get()
+		s.True(ok)
+		s.Equal(commands, gotCommands)
 
 		updStatus, err := upd.WaitLifecycleStage(context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED, time.Duration(0))
 		s.NoError(err)
@@ -1091,11 +1096,13 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination
 		writtenHistoryCh := s.captureWrittenHistory(1)
 
 		// Page 0: intermediate, carries the accept command only
-		resp, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		page0Commands := s.UpdateAcceptCommands(tv)
+		page0Ctx, page0CompletionCommands := contextutil.WithTaskCompletionCommands(context.Background())
+		resp, err := s.workflowTaskCompletedHandler.Invoke(page0Ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
 			NamespaceId: tv.NamespaceID().String(),
 			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
 				TaskToken:        serializedTaskToken,
-				Commands:         s.UpdateAcceptCommands(tv),
+				Commands:         page0Commands,
 				IntermediatePage: true,
 				PageNumber:       0,
 				Identity:         tv.Any().String(),
@@ -1103,19 +1110,26 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination
 		})
 		s.NoError(err)
 		s.NotNil(resp)
+		_, ok := page0CompletionCommands.Get()
+		s.False(ok)
 
 		// Final page: carries the complete command and the messages
-		_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		page1Commands := s.UpdateCompleteCommands(tv)
+		page1Ctx, page1CompletionCommands := contextutil.WithTaskCompletionCommands(context.Background())
+		_, err = s.workflowTaskCompletedHandler.Invoke(page1Ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
 			NamespaceId: tv.NamespaceID().String(),
 			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
 				TaskToken:  serializedTaskToken,
-				Commands:   s.UpdateCompleteCommands(tv),
+				Commands:   page1Commands,
 				Messages:   s.UpdateAcceptCompleteMessages(tv, updRequestMsg),
 				PageNumber: 1,
 				Identity:   tv.Any().String(),
 			},
 		})
 		s.NoError(err)
+		gotCommands, ok := page1CompletionCommands.Get()
+		s.True(ok)
+		s.Equal(append(page0Commands, page1Commands...), gotCommands)
 
 		updStatus, err := upd.WaitLifecycleStage(context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED, time.Duration(0))
 		s.NoError(err)
@@ -1213,7 +1227,8 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination
 
 		wfContext.Clear()
 
-		_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		ctx, completionCommands := contextutil.WithTaskCompletionCommands(context.Background())
+		_, err = s.workflowTaskCompletedHandler.Invoke(ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
 			NamespaceId: tv.NamespaceID().String(),
 			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
 				TaskToken:  serializedTaskToken,
@@ -1224,6 +1239,8 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination
 		s.Error(err)
 		var bufferLost *serviceerror.WorkflowTaskCompletionBufferLost
 		s.ErrorAs(err, &bufferLost)
+		_, ok := completionCommands.Get()
+		s.False(ok, "a failed completion must not set commands in the context")
 	})
 
 	s.Run("Buffer cleared when the workflow task times out", func() {
