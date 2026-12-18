@@ -82,7 +82,7 @@ func (s *grpcSuite) TestRegisterWithoutRegistry() {
 	server := grpc.NewServer()
 	failpointservice.Register(server, nil)()
 	s.Empty(server.GetServiceInfo())
-	s.Nil(failpointservice.New(nil))
+	s.Nil(failpointservice.New(nil).Control())
 }
 
 func (s *grpcSuite) TestRegisterOnSharesControl() {
@@ -96,18 +96,13 @@ func (s *grpcSuite) TestRegisterOnSharesControl() {
 	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
 
-	_, err := secondClient.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: remoteFault.Name()},
-		ErrorMessage: wrapperspb.String("unscoped"),
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
-	})
-	s.NoError(err)
+	s.NoError(service.Control().Return(ctx, remoteFault.Name(), errors.New("unscoped")))
 	scoped := &failpointservicev1.Target{Key: remoteFault.Name(), Scope: map[string]string{"tenant": "acme"}}
 	request := &failpointservicev1.InjectReturnRequest{
 		Target: scoped, ErrorMessage: wrapperspb.String("for acme"),
 		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
 	}
-	_, err = firstClient.InjectReturn(ctx, request)
+	_, err := firstClient.InjectReturn(ctx, request)
 	s.NoError(err)
 	s.EqualError(remoteFault.Fail(ctx, registry, remoteTenant.Is("acme")), "for acme")
 

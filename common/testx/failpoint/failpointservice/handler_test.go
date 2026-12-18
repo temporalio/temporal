@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc/codes"
@@ -21,26 +22,19 @@ import (
 )
 
 var (
-	testFault  = failpoint.NewFaultKey("remote.fault", "A remote fault.", failpoint.ExactOnly)
-	testSwitch = failpoint.NewSwitch("remote.switch", "A remote switch.")
-	testError  = failpoint.DeclareError("remote.error", errors.New("a declared error"))
-
-	tenant    = failpoint.NewDimension("tenant")
-	partition = failpoint.NewDimension("partition")
-	endpoint  = failpoint.NewDimension("endpoint")
-
-	testDimensions = map[string]failpoint.Dimension{"tenant": tenant, "partition": partition, "endpoint": endpoint}
+	testFault        = failpoint.NewFaultKey("remote.fault", "A remote fault.", failpoint.ExactOnly)
+	configuredSwitch = failpoint.NewSwitch("remote.configured", "A switch controlled by configured rules.")
 )
 
-type controllerSuite struct {
-	parallelsuite.Suite[*controllerSuite]
+type handlerSuite struct {
+	parallelsuite.Suite[*handlerSuite]
 }
 
-func TestControllerSuite(t *testing.T) {
-	parallelsuite.Run(t, &controllerSuite{})
+func TestHandlerSuite(t *testing.T) {
+	parallelsuite.Run(t, &handlerSuite{})
 }
 
-func (s *controllerSuite) TestValidation() {
+func (s *handlerSuite) TestWireValidation() {
 	fault := &failpointservicev1.Target{Key: testFault.Name()}
 	for _, tc := range []struct {
 		name                    string
@@ -50,21 +44,14 @@ func (s *controllerSuite) TestValidation() {
 		code                    codes.Code
 		message                 string
 	}{
-		{name: "unknown key", target: &failpointservicev1.Target{Key: "remote.unknown"}, code: codes.NotFound, message: testFault.Name()},
-		{name: "missing key", code: codes.InvalidArgument, message: "key is required"},
-		{name: "wrong kind", target: &failpointservicev1.Target{Key: testSwitch.Name()}, code: codes.InvalidArgument, message: "requires a fault key"},
-		{name: "unknown scope", target: &failpointservicev1.Target{Key: testFault.Name(), Scope: map[string]string{"cluster": "a"}}, code: codes.InvalidArgument, message: "known dimensions: endpoint, partition, tenant"},
-		{name: "oversize scope", target: &failpointservicev1.Target{Key: testFault.Name(), Scope: map[string]string{"tenant": strings.Repeat("a", maxScopeBytes)}}, code: codes.InvalidArgument, message: "scope exceeds"},
-		{name: "empty scope value", target: &failpointservicev1.Target{Key: testFault.Name(), Scope: map[string]string{"tenant": ""}}, code: codes.InvalidArgument, message: "empty value"},
 		{name: "unspecified recurrence", target: fault, errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
 		{name: "unknown recurrence", target: fault, recurrence: failpointservicev1.FailpointRecurrence(42), errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
 		{name: "no error", target: fault, recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, code: codes.InvalidArgument, message: "exactly one"},
 		{name: "both errors", target: fault, recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, errorName: wrapperspb.String("remote.error"), errorMessage: wrapperspb.String(""), code: codes.InvalidArgument, message: "exactly one"},
-		{name: "unknown error", target: fault, recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, errorName: wrapperspb.String("remote.unknown"), code: codes.InvalidArgument, message: "known errors: remote.error"},
 	} {
-		s.Run(tc.name, func(s *controllerSuite) {
+		s.Run(tc.name, func(s *handlerSuite) {
 			registry := failpoint.NewRegistry()
-			_, err := New(registry, WithDimensions(testDimensions)).InjectReturn(s.Context(), &failpointservicev1.InjectReturnRequest{
+			_, err := New(registry).InjectReturn(s.Context(), &failpointservicev1.InjectReturnRequest{
 				Target: tc.target, Recurrence: tc.recurrence, ErrorName: tc.errorName, ErrorMessage: tc.errorMessage,
 			})
 			s.Equal(tc.code, status.Code(err))
@@ -82,8 +69,8 @@ func (s *controllerSuite) TestValidation() {
 		{name: "invalid nanos", duration: &durationpb.Duration{Nanos: 1_000_000_000}},
 		{name: "overflow", duration: &durationpb.Duration{Seconds: 10_000_000_000}},
 	} {
-		s.Run(tc.name, func(s *controllerSuite) {
-			_, err := New(failpoint.NewRegistry(), WithDimensions(testDimensions)).InjectPause(s.Context(), &failpointservicev1.InjectPauseRequest{
+		s.Run(tc.name, func(s *handlerSuite) {
+			_, err := New(failpoint.NewRegistry()).InjectPause(s.Context(), &failpointservicev1.InjectPauseRequest{
 				Target: fault, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, Duration: tc.duration,
 			})
 			s.Equal(codes.InvalidArgument, status.Code(err))
@@ -91,108 +78,15 @@ func (s *controllerSuite) TestValidation() {
 	}
 }
 
-func (s *controllerSuite) TestRulesSeedPrecision() {
-	set, err := parseRules(testDimensions, `{"seed":18446744073709551615,"rules":[]}`)
+func (s *handlerSuite) TestRulesSeedPrecision() {
+	set, err := parseRules(`{"seed":18446744073709551615,"rules":[]}`)
 	s.NoError(err)
-	s.Equal(uint64(math.MaxUint64), set.Seed)
+	s.Equal(uint64(math.MaxUint64), *set.Seed)
 }
 
-func (s *controllerSuite) TestAwaitBlockCanceled() {
-	handler := New(failpoint.NewRegistry(), WithDimensions(testDimensions))
-	target := &failpointservicev1.Target{Key: testFault.Name()}
-	_, err := handler.InjectBlock(s.Context(), &failpointservicev1.InjectBlockRequest{
-		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
-	})
-	s.NoError(err)
-
-	ctx, cancel := context.WithCancel(s.Context())
-	cancel()
-	_, err = handler.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target})
-	s.Equal(codes.Canceled, status.Code(err))
-}
-
-func (s *controllerSuite) TestRegistrationLimitAndRetirement() {
+func (s *handlerSuite) TestMessageSizeLimits() {
 	registry := failpoint.NewRegistry()
-	controller := New(registry, WithDimensions(testDimensions))
-	ctx := s.Context()
-	request := &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: testFault.Name()},
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
-		ErrorMessage: wrapperspb.String("injected"),
-	}
-	for i := range maxRegistrations {
-		request.Target.Scope = map[string]string{"partition": fmt.Sprint(i)}
-		_, err := controller.InjectReturn(ctx, request)
-		s.NoError(err)
-	}
-	// Replacing an existing registration uses the same slot.
-	_, err := controller.InjectReturn(ctx, request)
-	s.NoError(err)
-	request.Target.Scope = nil
-	_, err = controller.InjectReturn(ctx, request)
-	s.Equal(codes.ResourceExhausted, status.Code(err))
-
-	for i := range maxRegistrations {
-		s.EqualError(testFault.Fail(ctx, registry, partition.Is(fmt.Sprint(i))), "injected")
-	}
-	s.False(registry.Configured())
-	_, err = controller.InjectReturn(ctx, request)
-	s.NoError(err)
-}
-
-func (s *controllerSuite) TestOnceBlockRetiredAfterCancellation() {
-	registry := failpoint.NewRegistry()
-	controller := New(registry, WithDimensions(testDimensions))
-	target := &failpointservicev1.Target{Key: testFault.Name()}
-	_, err := controller.InjectBlock(s.Context(), &failpointservicev1.InjectBlockRequest{
-		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
-	})
-	s.NoError(err)
-	ctx, cancel := context.WithCancel(s.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- testFault.Fail(ctx, registry) }()
-	_, err = controller.AwaitBlock(s.Context(), &failpointservicev1.AwaitBlockRequest{Target: target})
-	s.NoError(err)
-	s.True(registry.Configured())
-	s.NoError(testFault.Fail(s.Context(), registry))
-
-	cancel()
-	s.ErrorIs(s.Rcv(done), context.Canceled)
-	s.False(registry.Configured())
-}
-
-func (s *controllerSuite) TestAnotherSourceOwnsNonemptyRules() {
-	registry := failpoint.NewRegistry()
-	rules := failpoint.NewRuleController(registry, testDimensions)
-	_, err := rules.ApplyConfig(map[string]any{
-		"rules": []any{map[string]any{"key": testSwitch.Name(), "activationProbability": 1, "fireProbability": 1}},
-	})
-	s.NoError(err)
-	controller := New(registry, WithDimensions(testDimensions), WithRules(rules))
-	ctx := s.Context()
-	_, err = controller.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{})
-	s.Equal(codes.FailedPrecondition, status.Code(err))
-	s.True(testSwitch.Trip(s.Context(), registry))
-
-	_, err = rules.ApplyConfig(nil)
-	s.NoError(err)
-	s.False(registry.Configured())
-	request := &failpointservicev1.ApplyRulesRequest{
-		RulesJson: `{"rules":[{"key":"remote.switch","activationProbability":1,"fireProbability":1}]}`,
-	}
-	_, err = controller.ApplyRules(ctx, request)
-	s.NoError(err)
-	s.True(testSwitch.Trip(s.Context(), registry))
-
-	controller.Close()
-	_, err = controller.ApplyRules(ctx, request)
-	s.Equal(codes.Unavailable, status.Code(err))
-}
-
-func (s *controllerSuite) TestLimits() {
-	registry := failpoint.NewRegistry()
-	controller := New(registry, WithDimensions(testDimensions))
+	controller := New(registry)
 	ctx := s.Context()
 	target := &failpointservicev1.Target{Key: testFault.Name()}
 	long := strings.Repeat("a", maxMessageBytes+1)
@@ -205,18 +99,20 @@ func (s *controllerSuite) TestLimits() {
 		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, Message: long,
 	})
 	s.Equal(codes.InvalidArgument, status.Code(err))
+	_, err = controller.InjectBlock(ctx, &failpointservicev1.InjectBlockRequest{
+		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+		RequestId: strings.Repeat("a", maxRequestIDBytes+1),
+	})
+	s.Equal(codes.InvalidArgument, status.Code(err))
+	s.ErrorContains(err, "request_id exceeds")
 	s.False(registry.Configured())
 
 	_, err = controller.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: `{"rules":[],"padding":"` + strings.Repeat("a", maxRulesBytes) + `"}`})
 	s.Equal(codes.InvalidArgument, status.Code(err))
-	rules := strings.Repeat(`{"key":"remote.switch","activationProbability":1,"fireProbability":1},`, maxRules+1)
-	_, err = controller.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: `{"rules":[` + strings.TrimSuffix(rules, ",") + `]}`})
-	s.Equal(codes.InvalidArgument, status.Code(err))
-	s.ErrorContains(err, "at most")
 }
 
-func (s *controllerSuite) TestAwaitBlockIsBounded() {
-	controller := New(failpoint.NewRegistry(), WithDimensions(testDimensions))
+func (s *handlerSuite) TestAwaitBlockIsBounded() {
+	controller := New(failpoint.NewRegistry())
 	target := &failpointservicev1.Target{Key: testFault.Name()}
 	_, err := controller.InjectBlock(s.Context(), &failpointservicev1.InjectBlockRequest{
 		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
@@ -224,9 +120,14 @@ func (s *controllerSuite) TestAwaitBlockIsBounded() {
 	s.NoError(err)
 
 	ctx, cancel := context.WithCancel(s.Context())
+	defer cancel()
 	var waiting sync.WaitGroup
+	errs := make(chan error, maxAwaiting)
 	for range maxAwaiting {
-		waiting.Go(func() { _, _ = controller.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target}) })
+		waiting.Go(func() {
+			_, err := controller.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target})
+			errs <- err
+		})
 	}
 	s.AwaitTrue(func() bool { return len(controller.awaiting) == maxAwaiting })
 	_, err = controller.AwaitBlock(s.Context(), &failpointservicev1.AwaitBlockRequest{Target: target})
@@ -234,10 +135,13 @@ func (s *controllerSuite) TestAwaitBlockIsBounded() {
 
 	cancel()
 	s.Join(&waiting)
+	for range maxAwaiting {
+		s.Equal(codes.Canceled, status.Code(s.Rcv(errs)))
+	}
 	s.AwaitTrue(func() bool { return len(controller.awaiting) == 0 })
 }
 
-func (s *controllerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
+func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	registry := failpoint.NewRegistry()
 	controller := New(registry)
 	ctx := s.Context()
@@ -297,7 +201,7 @@ func (s *controllerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	s.NoError(err)
 }
 
-func (s *controllerSuite) TestRequestIDLength() {
+func (s *handlerSuite) TestRequestIDLength() {
 	var log requestLog
 	runs := 0
 	do := func() error { runs++; return nil }
@@ -310,7 +214,7 @@ func (s *controllerSuite) TestRequestIDLength() {
 	s.Equal(1, runs)
 }
 
-func (s *controllerSuite) TestRequestLogForgetsTheOldestIDs() {
+func (s *handlerSuite) TestRequestLogForgetsTheOldestIDs() {
 	var log requestLog
 	runs := 0
 	do := func() error { runs++; return nil }
@@ -323,7 +227,7 @@ func (s *controllerSuite) TestRequestLogForgetsTheOldestIDs() {
 	s.Equal(maxRequestIDs+2, runs, "the oldest ID is forgotten")
 }
 
-func (s *controllerSuite) TestRequestLogConcurrentDuplicates() {
+func (s *handlerSuite) TestRequestLogConcurrentDuplicates() {
 	var log requestLog
 	request := &failpointservicev1.InjectReturnRequest{
 		Target:    &failpointservicev1.Target{Key: testFault.Name(), Scope: map[string]string{"tenant": "acme", "region": "west"}},
@@ -359,80 +263,66 @@ func (s *controllerSuite) TestRequestLogConcurrentDuplicates() {
 	s.NoError(log.once("InjectReturn", retry, unexpected))
 }
 
-func (s *controllerSuite) TestListReportsTheRecurrenceOfLocalRegistrations() {
-	for _, tc := range []struct {
-		name       string
-		option     failpoint.Option
-		recurrence failpointservicev1.FailpointRecurrence
-		remaining  int32
-	}{
-		{"once", failpoint.Once, failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE, 1},
-		{"times", failpoint.Times(3), failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_TIMES, 3},
-		{"always", nil, failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, 0},
-	} {
-		s.Run(tc.name, func(s *controllerSuite) {
-			registry := failpoint.NewRegistry()
-			controller := New(registry, WithDimensions(testDimensions))
-			fp := failpoint.New(testFault)
-			if tc.option == nil {
-				fp.Return(errors.New("local"))
-			} else {
-				fp.Return(errors.New("local"), tc.option)
-			}
-			registry.Set(fp, failpoint.AnyScope)
-			defer fp.Disable()
-
-			var info *failpointservicev1.FailpointInfo
-			token := ""
-			for info == nil {
-				page, err := controller.ListFailpoints(s.Context(), &failpointservicev1.ListFailpointsRequest{PageSize: 100, PageToken: token})
-				s.NoError(err)
-				for _, candidate := range page.GetFailpoints() {
-					if candidate.GetKey() == testFault.Name() {
-						info = candidate
-					}
-				}
-				if token = page.GetNextPageToken(); token == "" {
-					break
-				}
-			}
-			s.NotNil(info)
-			s.Len(info.GetRegistrations(), 1)
-			s.Equal(tc.recurrence, info.GetRegistrations()[0].GetRecurrence())
-			s.Equal(tc.remaining, info.GetRegistrations()[0].GetRemainingFires())
-		})
-	}
-}
-
-func (s *controllerSuite) TestDimensionsAreNotAliased() {
-	s.Panics(func() {
-		WithDimensions(map[string]failpoint.Dimension{"tenant": failpoint.NewDimension("customer")})
-	})
-	s.NotPanics(func() { WithDimensions(testDimensions) })
-}
-
-type stubRules struct{ err error }
-
-func (r stubRules) ApplyRemote(failpoint.RuleSet) error { return r.err }
-func (stubRules) CloseRemote()                          {}
-
-func (s *controllerSuite) TestApplyRulesKeepsTheStatusOfTheWriter() {
+func (s *handlerSuite) TestControlStatus() {
 	for _, tc := range []struct {
 		name string
 		err  error
 		code codes.Code
 	}{
+		{"unknown key", failpointcontrol.ErrNotFound, codes.NotFound},
+		{"invalid argument", failpointcontrol.ErrInvalidArgument, codes.InvalidArgument},
+		{"process owned", failpointcontrol.ErrProcessOwned, codes.FailedPrecondition},
+		{"limit", failpointcontrol.ErrLimit, codes.ResourceExhausted},
+		{"closing", failpointcontrol.ErrClosed, codes.Unavailable},
+		{"no block", failpoint.ErrNotBlocked, codes.FailedPrecondition},
 		{"owned", failpoint.ErrRulesOwned, codes.FailedPrecondition},
 		{"closed", failpoint.ErrRulesClosed, codes.Unavailable},
 		{"invalid", fmt.Errorf("%w: bad", failpoint.ErrInvalidRules), codes.InvalidArgument},
 		{"status", status.Error(codes.Unavailable, "backing store"), codes.Unavailable},
 		{"canceled", context.Canceled, codes.Canceled},
+		{"deadline", context.DeadlineExceeded, codes.DeadlineExceeded},
 		{"unknown", errors.New("disk full"), codes.Internal},
 	} {
-		s.Run(tc.name, func(s *controllerSuite) {
-			controller := New(failpoint.NewRegistry(), WithDimensions(testDimensions), WithRules(stubRules{err: tc.err}))
-			_, err := controller.ApplyRules(s.Context(), &failpointservicev1.ApplyRulesRequest{})
+		s.Run(tc.name, func(s *handlerSuite) {
+			err := controlStatus(tc.err)
 			s.Equal(tc.code, status.Code(err))
+			message := tc.err.Error()
+			if original, ok := status.FromError(tc.err); ok {
+				message = original.Message()
+			}
+			s.Equal(message, status.Convert(err).Message())
 		})
 	}
+}
+
+func (s *handlerSuite) TestDimensionsAreNotAliased() {
+	s.Panics(func() {
+		WithDimensions(map[string]failpoint.Dimension{"tenant": failpoint.NewDimension("customer")})
+	})
+	s.NotPanics(func() { WithDimensions(map[string]failpoint.Dimension{"tenant": failpoint.NewDimension("tenant")}) })
+}
+
+func (s *handlerSuite) TestSharedRuleController() {
+	registry := failpoint.NewRegistry()
+	rules := failpoint.NewRuleController(registry, nil)
+	service := New(registry, WithRuleController(rules))
+	s.T().Cleanup(service.Close)
+	ctx := s.Context()
+	spec := failpointcontrol.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+		Key: configuredSwitch.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0),
+	}}}
+
+	_, err := rules.ApplyConfig(spec)
+	s.NoError(err)
+	s.ErrorIs(service.Control().ApplyRules(ctx, spec), failpoint.ErrRulesOwned)
+	request := &failpointservicev1.ApplyRulesRequest{}
+	_, err = service.ApplyRules(ctx, request)
+	s.Equal(codes.FailedPrecondition, status.Code(err))
+
+	service.Close()
+	service.Close()
+	s.True(configuredSwitch.Trip(ctx, registry), "closing the service leaves configured rules in place")
+	s.NoError(rules.ReleaseConfig())
+	_, err = service.ApplyRules(ctx, request)
+	s.Equal(codes.Unavailable, status.Code(err))
 }

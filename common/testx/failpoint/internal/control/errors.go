@@ -1,0 +1,15 @@
+package control
+
+import "fmt"
+
+type controlError struct {
+	cause   error
+	message string
+}
+
+func (e controlError) Error() string { return e.message }
+func (e controlError) Unwrap() error { return e.cause }
+
+func errorf(cause error, format string, args ...any) error {
+	return controlError{cause: cause, message: fmt.Sprintf(format, args...)}
+}
