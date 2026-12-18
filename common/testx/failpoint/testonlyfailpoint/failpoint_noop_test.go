@@ -131,3 +131,9 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 		s.Empty(testonlyfailpoint.Registries(guarded))
 	})
 }
+
+func (s *failpointSuite) TestValueHookRequiresTestDep() {
+	s.Panics(func() {
+		testonlyfailpoint.NewValueHook(valueKey, 42, testonlyfailpoint.GlobalMatcher)
+	})
+}

@@ -6,21 +6,9 @@ import (
 	"go/types"
 )
 
-const (
-	testOnlyFailpointPath = failpointPath + "/testonlyfailpoint"
-	legacyTestHooksPath   = "go.temporal.io/server/common/testing/testhooks"
-)
+const testOnlyFailpointPath = failpointPath + "/testonlyfailpoint"
 
-// testOnlyPaths are the packages with calls that compile to nothing without the test_dep build
-// tag. This includes the server's legacy testhooks package.
-var testOnlyPaths = map[string]bool{
-	testOnlyFailpointPath: true,
-	legacyTestHooksPath:   true,
-}
-
-var legacyTestOnlyFuncs = map[string]bool{"Get": true, "CallLegacy": true}
-
-var testOnlyFuncs = map[string]bool{"Call": true, "CallLegacy": true}
+var testOnlyFuncs = map[string]bool{"Call": true}
 
 var testOnlyMethods = map[string]bool{
 	"Fail": true, "FailWith": true,
@@ -33,14 +21,12 @@ var testOnlyMethods = map[string]bool{
 // An Enabled guard also prevents evaluation of the receiver and arguments.
 func (c *checker) checkTestOnlyArgs(call *ast.CallExpr) {
 	fn := c.calledFunc(call)
-	if fn == nil || fn.Pkg() == nil || !testOnlyPaths[fn.Pkg().Path()] {
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != testOnlyFailpointPath {
 		return
 	}
-	path := fn.Pkg().Path()
-	checked := path == testOnlyFailpointPath && testOnlyFuncs[fn.Name()] ||
-		path == legacyTestHooksPath && legacyTestOnlyFuncs[fn.Name()]
+	checked := testOnlyFuncs[fn.Name()]
 	if fn.Type().(*types.Signature).Recv() != nil {
-		checked = path == testOnlyFailpointPath && testOnlyMethods[fn.Name()]
+		checked = testOnlyMethods[fn.Name()]
 	}
 	if !checked || c.inEnabledGuard() {
 		return
@@ -136,8 +122,8 @@ func (c *checker) plainScopeValue(call *ast.CallExpr) bool {
 		recv.Obj().Pkg().Path() == failpointPath && c.plain(sel.X) && c.plain(call.Args[0])
 }
 
-// inEnabledGuard reports whether evaluating the call requires the Enabled constant of a test-only
-// package to be true. Without test_dep, the compiler removes the guarded code.
+// inEnabledGuard reports whether evaluating the call requires testonlyfailpoint.Enabled to be true.
+// Without test_dep, the compiler removes the guarded code.
 func (c *checker) inEnabledGuard() bool {
 	for k := len(c.stack) - 2; k >= 0; k-- {
 		child := c.stack[k+1]
@@ -162,7 +148,7 @@ func (c *checker) enabledCond(cond ast.Expr) bool {
 		return e.Op == token.LAND && (c.enabledCond(e.X) || c.enabledCond(e.Y))
 	case *ast.SelectorExpr:
 		k, ok := c.pass.TypesInfo.Uses[e.Sel].(*types.Const)
-		return ok && k.Name() == "Enabled" && k.Pkg() != nil && testOnlyPaths[k.Pkg().Path()]
+		return ok && k.Name() == "Enabled" && k.Pkg() != nil && k.Pkg().Path() == testOnlyFailpointPath
 	default:
 		return false
 	}

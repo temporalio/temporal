@@ -180,3 +180,20 @@ func (s *failpointSuite) TestGuardedFailpointsFromCtx() {
 	s.True(injected)
 	s.True(switchKey.Trip(ctx, testonlyfailpoint.FromCtx))
 }
+
+func (s *failpointSuite) TestValueHookUsesTypedScopeAndCleansUp() {
+	registry := testonlyfailpoint.NewRegistry()
+	type tenantID string
+	scope := tenantID("selected")
+	hook := testonlyfailpoint.NewValueHook(valueKey, 42, tenant.Matches[tenantID])
+	s.Equal(tenantID(""), hook.ScopeOf())
+	s.Panics(func() { hook.Apply(registry, string(scope)) })
+	remove := hook.Apply(registry, scope)
+	s.T().Cleanup(remove)
+
+	value, found := valueKey.Execute(s.Context(), registry, tenant.Is(scope))
+	s.Equal([2]any{42, true}, [2]any{value, found})
+	remove()
+	_, found = valueKey.Execute(s.Context(), registry, tenant.Is(scope))
+	s.False(found)
+}

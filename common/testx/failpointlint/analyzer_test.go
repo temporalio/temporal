@@ -67,8 +67,7 @@ func (s *analyzerSuite) TestGuardedCallNames() {
 	for _, name := range scope.Names() {
 		fn, ok := scope.Lookup(name).(*types.Func)
 		// WithRegistry attaches a registry to the context for a later execution.
-		// The legacy Get is checked through the server's testhooks package. Set is for test setup.
-		if !ok || !fn.Exported() || name == "WithRegistry" || name == "Get" || name == "Set" {
+		if !ok || !fn.Exported() || name == "WithRegistry" {
 			continue
 		}
 		for param := range fn.Signature().Params().Variables() {

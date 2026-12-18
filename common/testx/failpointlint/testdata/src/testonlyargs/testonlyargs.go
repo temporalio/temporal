@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	legacy "go.temporal.io/server/common/testing/testhooks"
 	hooks "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
@@ -25,54 +24,48 @@ func (i *impl) RefreshID() string {
 
 func (i *impl) Lookup(key string) string { return key }
 
-var (
-	key       legacy.Key[int, scope]
-	fkey      legacy.Key[func(), scope]
-	facadeKey hooks.Key[func(), scope]
-)
-
 const constScope scope = "constant"
 
-func plain(h *hooks.Registry, s scope, i *impl) {
-	legacy.Get(h, key, s)
-	legacy.Get(h, key, constScope)
-	legacy.Get(h, key, "literal")
-	legacy.Get(h, key, scope(i.id))
-	legacy.Get(h, key, scope(i.sub.id))
-	legacy.CallLegacy(h, fkey, s)
+func plain(ctx context.Context, r *hooks.Registry, s scope, i *impl) {
+	hooks.Call(ctx, callKey, r, tenant.Is(s))
+	hooks.Call(ctx, callKey, r, tenant.Is(constScope))
+	hooks.Call(ctx, callKey, r, tenant.Is("literal"))
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(i.id)))
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(i.sub.id)))
+	hooks.Call(ctx, callKey, r)
 }
 
-func work(h *hooks.Registry, i *impl, t task) {
-	legacy.Get(h, key, scope(i.Lookup("a")))                // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(t.NamespaceID()))              // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(fmt.Sprint(1)))                // want `argument of Get runs even without the test_dep build tag`
-	legacy.CallLegacy(h, fkey, scope(strings.ToUpper("a"))) // want `argument of CallLegacy runs even without the test_dep build tag`
-	hooks.CallLegacy(h, facadeKey, scope(i.Lookup("a")))    // want `argument of CallLegacy runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(i.sub.Lookup("a")))            // want `argument of Get runs even without the test_dep build tag`
-	legacy.Get(h, key, scope(i.RefreshID()))                // want `argument of Get runs even without the test_dep build tag`
+func work(ctx context.Context, r *hooks.Registry, i *impl, t task) {
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(i.Lookup("a"))))        // want `argument of Call runs even without the test_dep build tag`
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(t.NamespaceID())))      // want `argument of Call runs even without the test_dep build tag`
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(fmt.Sprint(1))))        // want `argument of Call runs even without the test_dep build tag`
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(strings.ToUpper("a")))) // want `argument of Call runs even without the test_dep build tag`
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(i.sub.Lookup("a"))))    // want `argument of Call runs even without the test_dep build tag`
+	hooks.Call(ctx, callKey, r, tenant.Is(scope(i.RefreshID())))        // want `argument of Call runs even without the test_dep build tag`
 }
 
-func guarded(h *hooks.Registry, i *impl, t task) {
-	if legacy.Enabled {
-		legacy.Get(h, key, scope(t.NamespaceID()))
+func guarded(ctx context.Context, r *hooks.Registry, i *impl, t task) {
+	if hooks.Enabled {
+		hooks.Call(ctx, callKey, r, tenant.Is(scope(t.NamespaceID())))
 	}
-	if i != nil && legacy.Enabled {
-		legacy.CallLegacy(h, fkey, scope(i.Lookup("a")))
+	if i != nil && hooks.Enabled {
+		hooks.Call(ctx, callKey, r, tenant.Is(scope(i.Lookup("a"))))
 	}
 }
 
-func notGuarded(h *hooks.Registry, i *impl, t task) {
+func notGuarded(ctx context.Context, r *hooks.Registry, i *impl, t task) {
 	if t != nil {
-		legacy.Get(h, key, scope(t.NamespaceID())) // want `argument of Get runs even without the test_dep build tag`
+		hooks.Call(ctx, callKey, r, tenant.Is(scope(t.NamespaceID()))) // want `argument of Call runs even without the test_dep build tag`
 	}
-	if !legacy.Enabled {
-		legacy.Get(h, key, scope(i.Lookup("a"))) // want `argument of Get runs even without the test_dep build tag`
+	if !hooks.Enabled {
+		hooks.Call(ctx, callKey, r, tenant.Is(scope(i.Lookup("a")))) // want `argument of Call runs even without the test_dep build tag`
 	}
 }
 
 var (
 	faultKey  = hooks.NewFaultKey("testonlyargs.fault", "Inject a fault.")
 	valueKey  = hooks.NewValueKey[int]("testonlyargs.value", "Inject a value.")
+	callKey   = hooks.NewValueKey[func()]("testonlyargs.call", "Inject a callback.")
 	switchKey = hooks.NewSwitch("testonlyargs.switch", "Enable a branch.")
 	tenant    = hooks.NewDimension("tenant")
 )
