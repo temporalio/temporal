@@ -6,6 +6,7 @@ package matching
 import (
 	"time"
 
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
@@ -109,6 +110,7 @@ type (
 		EnableTaskQueueConcurrencyLimits    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		EnableTaskQueueConcurrencyLimitsSub dynamicconfig.TypedSubscribableWithNamespaceFilter[bool]
 		MaxTaskQueueConcurrencyLimit        dynamicconfig.IntPropertyFnWithNamespaceFilter
+		PreRelease                          dynamicconfig.TypedPropertyFnWithNamespaceFilter[concurrency.PreReleaseOptions]
 
 		// Time to hold a poll request before returning an empty response if there are no tasks
 		LongPollExpirationInterval   dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -383,6 +385,7 @@ func NewConfig(
 		EnableTaskQueueConcurrencyLimits:         dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Get(dc),
 		EnableTaskQueueConcurrencyLimitsSub:      dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Subscribe(dc),
 		MaxTaskQueueConcurrencyLimit:             dynamicconfig.MatchingMaxTaskQueueConcurrencyLimit.Get(dc),
+		PreRelease:                               concurrency.PreRelease.Get(dc),
 		MaxIDLengthLimit:                         dynamicconfig.MaxIDLengthLimit.Get(dc),
 
 		AdminNamespaceToPartitionDispatchRate:          dynamicconfig.AdminMatchingNamespaceToPartitionDispatchRate.Get(dc),

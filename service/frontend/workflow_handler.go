@@ -39,6 +39,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
@@ -175,6 +176,7 @@ type (
 		httpEnabled                     bool
 		registry                        *chasm.Registry
 		workerDeploymentReadRateLimiter quotas.RequestRateLimiter
+		limiterPreReleaser              *concurrency.PreReleaser
 	}
 )
 
@@ -354,6 +356,7 @@ func NewWorkflowHandler(
 	registry *chasm.Registry,
 	workerDeploymentReadRateLimiter quotas.RequestRateLimiter,
 	validator *workflow.RequestValidator,
+	limiterPreReleaser *concurrency.PreReleaser,
 ) *WorkflowHandler {
 	handler := &WorkflowHandler{
 		ActivityHandler:                 activityHandler,
@@ -394,6 +397,7 @@ func NewWorkflowHandler(
 		registry:                        registry,
 		workerDeploymentReadRateLimiter: workerDeploymentReadRateLimiter,
 		validator:                       validator,
+		limiterPreReleaser:              limiterPreReleaser,
 	}
 
 	return handler
@@ -1713,6 +1717,10 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 	sizeLimitError := wh.config.BlobSizeLimitError(namespaceName)
 	sizeLimitWarn := wh.config.BlobSizeLimitWarn(namespaceName)
 
+	// The worker says this attempt is done, so its limiter slots can be released now, without
+	// waiting for history to record the result and run a release task.
+	released := wh.limiterPreReleaser.Release(ctx, namespaceId, namespaceEntry.Name(), taskToken.GetLimiters())
+
 	if err := common.CheckEventBlobSizeLimit(
 		request.GetResult().Size(),
 		sizeLimitWarn,
@@ -1731,16 +1739,18 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 			Identity:  request.Identity,
 		}
 		_, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
-			NamespaceId:   namespaceId.String(),
-			FailedRequest: failRequest,
+			NamespaceId:      namespaceId.String(),
+			FailedRequest:    failRequest,
+			ReleasedLimiters: released,
 		})
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		_, err = wh.historyClient.RespondActivityTaskCompleted(ctx, &historyservice.RespondActivityTaskCompletedRequest{
-			NamespaceId:     namespaceId.String(),
-			CompleteRequest: request,
+			NamespaceId:      namespaceId.String(),
+			CompleteRequest:  request,
+			ReleasedLimiters: released,
 		})
 		if err != nil {
 			return nil, err
@@ -1966,9 +1976,13 @@ func (wh *WorkflowHandler) RespondActivityTaskFailed(
 		response.Failures = append(response.Failures, serverFailure)
 	}
 
+	// The worker says this attempt is done, so its limiter slots can be released now, without
+	// waiting for history to record the result and run a release task.
+	released := wh.limiterPreReleaser.Release(ctx, namespaceID, namespaceEntry.Name(), taskToken.GetLimiters())
 	_, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
-		NamespaceId:   namespaceID.String(),
-		FailedRequest: request,
+		NamespaceId:      namespaceID.String(),
+		FailedRequest:    request,
+		ReleasedLimiters: released,
 	})
 	if err != nil {
 		return nil, err
@@ -2146,6 +2160,10 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceled(ctx context.Context, requ
 	sizeLimitError := wh.config.BlobSizeLimitError(namespaceName)
 	sizeLimitWarn := wh.config.BlobSizeLimitWarn(namespaceName)
 
+	// The worker says this attempt is done, so its limiter slots can be released now, without
+	// waiting for history to record the result and run a release task.
+	released := wh.limiterPreReleaser.Release(ctx, namespaceID, namespaceEntry.Name(), taskToken.GetLimiters())
+
 	if err := common.CheckEventBlobSizeLimit(
 		request.GetDetails().Size(),
 		sizeLimitWarn,
@@ -2164,16 +2182,18 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceled(ctx context.Context, requ
 			Identity:  request.Identity,
 		}
 		_, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
-			NamespaceId:   taskToken.GetNamespaceId(),
-			FailedRequest: failRequest,
+			NamespaceId:      taskToken.GetNamespaceId(),
+			FailedRequest:    failRequest,
+			ReleasedLimiters: released,
 		})
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		_, err = wh.historyClient.RespondActivityTaskCanceled(ctx, &historyservice.RespondActivityTaskCanceledRequest{
-			NamespaceId:   taskToken.GetNamespaceId(),
-			CancelRequest: request,
+			NamespaceId:      taskToken.GetNamespaceId(),
+			CancelRequest:    request,
+			ReleasedLimiters: released,
 		})
 		if err != nil {
 			return nil, err

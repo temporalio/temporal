@@ -403,6 +403,7 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 			saValidator,
 			linkValidator,
 		),
+		nil, // no limiter pre-releaser
 	)
 }
 
