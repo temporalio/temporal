@@ -525,6 +525,7 @@ func VisibilityManagerConfigProvider(
 		SecondaryVisibilityWritingMode: serviceConfig.SecondaryVisibilityWritingMode,
 		DisableOrderByClause:           serviceConfig.VisibilityDisableOrderByClause,
 		EnableManualPagination:         serviceConfig.VisibilityEnableManualPagination,
+		EnableNamespaceFirstListSort:   serviceConfig.VisibilityEnableNamespaceFirstListSort,
 	}
 }
 
