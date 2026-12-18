@@ -1,14 +1,12 @@
 package await_test
 
 import (
-	"context"
 	"sync"
 	"testing"
 	"time"
 
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/parallelsuite"
-	"go.temporal.io/testx/testcontext"
 )
 
 type BlockingSuite struct {
@@ -41,7 +39,7 @@ func (s *BlockingSuite) TestRcv() {
 		tb := newRecordingTB()
 
 		tb.run(func() {
-			cancelTestContext(tb)
+			tb.cancelCtx()
 			await.Rcv(tb, ch)
 		})
 
@@ -74,7 +72,7 @@ func (s *BlockingSuite) TestSnd() {
 		tb := newRecordingTB()
 
 		tb.run(func() {
-			cancelTestContext(tb)
+			tb.cancelCtx()
 			await.Snd(tb, ch, "value")
 		})
 
@@ -111,18 +109,10 @@ func (s *BlockingSuite) TestJoin() {
 
 		tb := newRecordingTB()
 		tb.run(func() {
-			cancelTestContext(tb)
+			tb.cancelCtx()
 			await.Join(tb, &group)
 		})
 
 		s.Contains(tb.fatals(), "context canceled")
-	})
-}
-
-func cancelTestContext(tb testing.TB) {
-	testcontext.AttachDecorator(tb, "cancel", func(ctx context.Context) context.Context {
-		ctx, cancel := context.WithCancel(ctx)
-		cancel()
-		return ctx
 	})
 }

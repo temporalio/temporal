@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/testcontext"
@@ -27,15 +26,16 @@ func TestAttachTestNameIsIdempotent(t *testing.T) {
 	require.Equal(t, []string{t.Name()}, md.Get("temporal-test-name"))
 }
 
-func TestEnsureRemainingPreservesTestNameMetadata(t *testing.T) {
+func TestAttachTestNameAfterForIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	AttachTestName(t)
 	ctx := testcontext.For(t)
-	refreshed := testcontext.EnsureRemaining(ctx, t, testcontext.DefaultTimeout()+10*time.Second)
+	// Helpers such as SetupTest attach the name again once the context is out.
+	AttachTestName(t)
 
-	require.NotSame(t, ctx, refreshed, "context should have been replaced")
-	md, ok := metadata.FromOutgoingContext(refreshed)
+	require.Same(t, ctx, testcontext.For(t))
+	md, ok := metadata.FromOutgoingContext(ctx)
 	require.True(t, ok)
 	require.Equal(t, []string{t.Name()}, md.Get("temporal-test-name"))
 }

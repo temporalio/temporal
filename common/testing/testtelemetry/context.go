@@ -14,6 +14,11 @@ type testNameDecoratorKey struct{}
 func AttachTestName(tb testing.TB) {
 	tb.Helper()
 	testcontext.AttachDecorator(tb, testNameDecoratorKey{}, func(ctx context.Context) context.Context {
-		return metadata.AppendToOutgoingContext(ctx, "temporal-test-name", tb.Name())
+		return WithTestName(ctx, tb)
 	})
+}
+
+// WithTestName returns ctx with the test name attached to outgoing gRPC requests.
+func WithTestName(ctx context.Context, tb testing.TB) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, "temporal-test-name", tb.Name())
 }

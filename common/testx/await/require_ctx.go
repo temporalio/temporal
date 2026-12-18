@@ -38,9 +38,6 @@ func hardDeadlockTimeout() time.Duration {
 	return envDuration(hardDeadlockTimeoutEnvVar, defaultHardDeadlockTimeout)
 }
 
-// postAwaitTimeoutReserve is the minimum time to keep for *after* Await returns.
-const postAwaitTimeoutReserve = 10 * time.Second
-
 // Require polls condition until it returns without assertion failures, or
 // until ctx is canceled or the timeout expires (whichever is earliest). Pass
 // [Timeout] to set the timeout; the default is 10s.
@@ -79,10 +76,6 @@ func run(
 		tb.Fatalf("%s: nil context", funcName)
 		return
 	}
-
-	// Ensure enough context time for the await itself plus post-await reserve.
-	// This only works for [testcontext]s; other contexts will be left unchanged.
-	parentCtx = testcontext.EnsureRemaining(parentCtx, tb, cfg.totalTimeout+postAwaitTimeoutReserve)
 
 	deadline := time.Now().Add(cfg.totalTimeout)
 	if parentDeadline, hasDeadline := parentCtx.Deadline(); hasDeadline {
