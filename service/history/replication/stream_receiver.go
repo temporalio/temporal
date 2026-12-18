@@ -21,7 +21,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives/timestamp"
 	ctasks "go.temporal.io/server/common/tasks"
-	"go.temporal.io/server/common/testing/testhooks"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -470,7 +469,7 @@ func (r *StreamReceiverImpl) processMessages(
 			}
 
 			// Tests use this hook to pause replication tasks before they are applied.
-			if hook, ok := testhooks.Get(r.TestHooks, testhooks.HistoryReplicationTaskInterceptor, testhooks.GlobalScope); ok {
+			if hook, ok := HistoryReplicationTaskInterceptor.Execute(context.Background(), r.FailpointRegistry); ok {
 				originalTask := task
 				task = executeInterceptedTask{
 					TrackableExecutableTask: originalTask,

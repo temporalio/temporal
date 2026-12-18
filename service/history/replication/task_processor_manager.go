@@ -17,7 +17,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/deletemanager"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -25,6 +24,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -47,7 +47,7 @@ type (
 		taskPollerManager             pollerManager
 		metricsHandler                metrics.Handler
 		logger                        log.Logger
-		testHooks                     testhooks.TestHooks
+		failpointRegistry             *failpoint.Registry
 		dlqWriter                     DLQWriter
 
 		enableFetcher     bool
@@ -68,7 +68,7 @@ func NewTaskProcessorManager(
 	eventSerializer serialization.Serializer,
 	replicationTaskFetcherFactory TaskFetcherFactory,
 	taskExecutorProvider TaskExecutorProvider,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	dlqWriter DLQWriter,
 ) *taskProcessorManagerImpl {
 	historyFetcher := eventhandler.NewHistoryPaginatedFetcher(shardContext.GetNamespaceRegistry(), clientBean, eventSerializer, shardContext.GetLogger())
@@ -84,7 +84,7 @@ func NewTaskProcessorManager(
 		removeHistoryFetcher:          historyFetcher,
 		logger:                        shardContext.GetLogger(),
 		metricsHandler:                shardContext.GetMetricsHandler(),
-		testHooks:                     testHooks,
+		failpointRegistry:             failpointRegistry,
 		dlqWriter:                     dlqWriter,
 
 		enableFetcher:        !config.EnableReplicationStream(),
@@ -197,7 +197,7 @@ func (r *taskProcessorManagerImpl) handleClusterMetadataUpdate(
 					WorkflowCache:        r.workflowCache,
 				}),
 				r.eventSerializer,
-				r.testHooks,
+				r.failpointRegistry,
 				r.dlqWriter,
 			)
 			replicationTaskProcessor.Start()

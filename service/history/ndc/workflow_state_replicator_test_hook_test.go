@@ -7,11 +7,15 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/testhooks"
+	historyi "go.temporal.io/server/service/history/interfaces"
 	historytasks "go.temporal.io/server/service/history/tasks"
+	wcache "go.temporal.io/server/service/history/workflow/cache"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type workflowStateReplicatorPassiveReplicationTestHook struct{}
@@ -34,9 +38,8 @@ func (workflowStateReplicatorPassiveReplicationTestHook) ShouldExecuteTaskAsPass
 
 func (s *workflowReplicatorSuite) Test_GetWorkflowContext_PassiveReplicationHookRecordsMetric() {
 	namespaceID := namespace.ID("namespace-id")
-	testHooks := s.workflowStateReplicator.testHooks
-	s.T().Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
+	s.T().Cleanup(testonlyfailpoint.Set[testhooks.HistoryPassiveReplicationTestHook](
+		s.failpointRegistry,
 		testhooks.HistoryPassiveReplicationTest,
 		workflowStateReplicatorPassiveReplicationTestHook{},
 		namespaceID,
@@ -46,16 +49,41 @@ func (s *workflowReplicatorSuite) Test_GetWorkflowContext_PassiveReplicationHook
 	s.T().Cleanup(func() { metricsHandler.StopCapture(capture) })
 	s.mockShard.SetMetricsHandler(metricsHandler)
 
+	ctx := s.T().Context()
+	execution := &commonpb.WorkflowExecution{WorkflowId: s.workflowID, RunId: s.runID}
 	wfCtx, releaseFn, err := s.workflowStateReplicator.getWorkflowContext(
-		context.Background(),
+		ctx,
 		namespaceID,
-		&commonpb.WorkflowExecution{WorkflowId: s.workflowID, RunId: s.runID},
+		execution,
 		chasm.WorkflowArchetypeID,
 	)
 	s.Require().NoError(err)
 	s.Require().NotNil(wfCtx)
 	releaseFn(nil)
-	recordings := capture.Snapshot()[metrics.HistoryPassiveReplicationTestHookCounter.Name()]
+	metricName := metrics.HistoryPassiveReplicationTestHookCounter.Name()
+	recordings := capture.SnapshotMetric(metricName)
 	s.Require().Len(recordings, 1)
 	s.Require().Equal("ReplicateVersionedTransition", recordings[0].Tags[metrics.OperationTagName])
+
+	otherNamespaceID := namespace.ID("other-namespace-id")
+	cachedWfCtx := historyi.NewMockWorkflowContext(s.controller)
+	s.mockWorkflowCache.EXPECT().GetOrCreateChasmExecution(
+		ctx,
+		s.mockShard,
+		otherNamespaceID,
+		execution,
+		chasm.WorkflowArchetypeID,
+		locks.PriorityHigh,
+	).Return(cachedWfCtx, wcache.NoopReleaseFn, nil)
+
+	wfCtx, releaseFn, err = s.workflowStateReplicator.getWorkflowContext(
+		ctx,
+		otherNamespaceID,
+		execution,
+		chasm.WorkflowArchetypeID,
+	)
+	s.Require().NoError(err)
+	s.Require().Same(cachedWfCtx, wfCtx)
+	releaseFn(nil)
+	s.Require().Equal(recordings, capture.SnapshotMetric(metricName))
 }
