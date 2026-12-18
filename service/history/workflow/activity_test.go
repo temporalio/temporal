@@ -2,31 +2,49 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	rulespb "go.temporal.io/api/rules/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmactivitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
+	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -62,7 +80,8 @@ func (s *activitySuite) SetupTest() {
 
 	s.mockMutableState = historyi.NewMockMutableState(s.controller)
 	s.mockMutableState.EXPECT().Now().DoAndReturn(s.mockShard.GetTimeSource().Now).AnyTimes()
-
+	s.mockMutableState.EXPECT().ChasmEnabled().Return(false).AnyTimes()
+	s.mockMutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), gomock.Any()).Return(nil, nil, nil).AnyTimes()
 	s.mockNamespaceRegistry = s.mockShard.Resource.NamespaceCache
 
 	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.GlobalNamespaceEntry, nil).AnyTimes()
@@ -357,8 +376,95 @@ func (s *activitySuite) AddActivityInfo() *persistencespb.ActivityInfo {
 	return ai
 }
 
+// setupChasmActivity creates a paused CHASM-owned activity for operator tests.
+func (s *activitySuite) setupChasmActivity() (*persistencespb.ActivityInfo, *chasmworkflow.Workflow, *chasmactivity.Activity, chasm.MutableContext) {
+	s.T().Helper()
+	ai := s.AddActivityInfo()
+	ai.Paused = true
+	ai.ScheduledTime = timestamppb.Now()
+	registry := chasm.NewRegistry(s.mockShard.GetLogger())
+	s.Require().NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.Require().NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	app := fx.New(fx.NopLogger, fx.Supply(registry, dynamicconfig.NewNoopCollection()), chasmactivity.FrontendModule)
+	s.Require().NoError(app.Err())
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockShard.GetConfig().EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	tree := chasm.NewEmptyTree(registry, s.mutableState, chasm.DefaultPathEncoder, s.mockShard.GetLogger(), metrics.NoopMetricsHandler)
+	s.mutableState.chasmTree = tree
+	ctx := chasm.NewMutableContext(s.T().Context(), tree)
+	wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(s.mutableState))
+	child := chasmactivity.NewEmbeddedActivity(ctx, ai.GetActivityType(), ai.GetScheduledTime(), &activitypb.ActivityOptions{
+		HandoffOptions: &activitypb.HandoffOptions{}, StartToCloseTimeout: durationpb.New(time.Minute),
+	})
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
+	child.LastAttempt.Get(ctx).HandoffState = &chasmactivitypb.ActivityAttemptState_HandoffState{Count: 1}
+	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
+	s.Require().NoError(tree.SetRootComponent(wf))
+	return ai, wf, child, ctx
+}
+
+func (s *activitySuite) TestUnpauseChasmActivity() {
+	ai, _, child, _ := s.setupChasmActivity()
+	for _, flags := range []struct{ attempts, heartbeat bool }{{true, false}, {false, true}} {
+		s.Require().Error(UnpauseActivity(s.T().Context(), s.mutableState, ai, flags.attempts, flags.heartbeat, 0, "", "", ""))
+		s.True(child.IsPaused())
+		s.True(ai.GetPaused())
+	}
+	s.Require().NoError(UnpauseActivity(s.T().Context(), s.mutableState, ai, false, false, 0, "operator", "resume", "unpause-request"))
+	s.False(child.IsPaused())
+	s.False(ai.GetPaused())
+}
+
+func (s *activitySuite) TestResetChasmActivity() {
+	ai, _, child, ctx := s.setupChasmActivity()
+	child.LastAttempt.Get(ctx).Count = 5
+	s.Require().NoError(ResetActivity(s.T().Context(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
+	s.Equal(int32(1), child.LastAttempt.Get(ctx).GetCount())
+	s.True(child.IsPaused())
+	s.True(ai.GetPaused())
+}
+
+func (s *activitySuite) TestUpdateChasmActivityOptions() {
+	ai, wf, child, ctx := s.setupChasmActivity()
+	updated, err := wf.UpdateActivityOptions(ctx, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace:       s.mutableState.GetNamespaceEntry().Name().String(),
+		ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 3}},
+		UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority.priority_key"}}, RequestId: "options-request",
+	})
+	s.Require().NoError(err)
+	s.Equal(int32(3), updated.GetPriority().GetPriorityKey())
+	s.Equal(int32(3), child.GetPriority().GetPriorityKey())
+}
+
+func (s *activitySuite) TestWorkflowRulePausesChasmActivityOnStart() {
+	ai, _, child, ctx := s.setupChasmActivity()
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+	ai.Paused = false
+	child.LastAttempt.Get(ctx).Count = 5
+	s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: tests.NamespaceID.String(), Name: tests.Namespace.String()},
+		&persistencespb.NamespaceConfig{WorkflowRules: map[string]*rulespb.WorkflowRule{
+			"pause-rule": {Spec: &rulespb.WorkflowRuleSpec{
+				Id:      "pause-rule",
+				Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 5"}},
+				Actions: []*rulespb.WorkflowRuleAction{{Variant: &rulespb.WorkflowRuleAction_ActivityPause{ActivityPause: &rulespb.WorkflowRuleAction_ActionActivityPause{}}}},
+			}},
+		}}, cluster.TestCurrentClusterName,
+	)
+	parentData, err := anypb.New(&chasmworkflowpb.ActivityParentData{ScheduledEventId: ai.GetScheduledEventId()})
+	s.Require().NoError(err)
+	child.ParentData = chasm.NewDataField(ctx, parentData)
+	started, err := child.HandleStarted(ctx, &historyservice.RecordActivityTaskStartedRequest{Stamp: child.LastAttempt.Get(ctx).GetStamp()})
+	s.Require().NoError(err)
+	s.Nil(started, "a rule-paused activity must reject pickup")
+	s.True(child.IsPaused())
+	s.True(ai.GetPaused())
+	s.Equal("pause-rule", ai.GetPauseInfo().GetRuleId())
+}
+
 func (s *activitySuite) TestResetPausedActivityAcceptance() {
 	ai := s.AddActivityInfo()
+	ai.HandoffTime = timestamppb.New(time.Unix(100, 0))
 
 	prevStamp := ai.Stamp
 	pauseInfo := &persistencespb.ActivityInfo_PauseInfo{
@@ -371,7 +477,7 @@ func (s *activitySuite) TestResetPausedActivityAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
 	s.NotNil(ai.PauseInfo)
@@ -385,13 +491,14 @@ func (s *activitySuite) TestResetPausedActivityAcceptance() {
 
 	prevStamp = ai.Stamp
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, true, false, 0)
+		false, true, false, 0, "", "")
 	s.Require().NoError(err)
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is not reset")
 	s.Equal(prevStamp, ai.Stamp, "ActivityInfo.Stamp should not change")
 	s.True(ai.Paused, "ActivityInfo.Paused shouldn't change by reset")
 	s.Equal(pauseInfo, ai.PauseInfo, "ActivityInfo.PauseInfo shouldn't change by reset")
 	s.Equal(timerTaskStatus, ai.TimerTaskStatus, "ActivityInfo.TimerTaskStatus shouldn't change by reset")
+	s.Nil(ai.HandoffTime, "an applied reset must clear the handoff time even while kept paused")
 }
 
 func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
@@ -408,7 +515,7 @@ func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
 	s.NotNil(ai.PauseInfo)
@@ -421,7 +528,7 @@ func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
 
 	prevStamp = ai.Stamp
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, false, false, 0)
+		false, false, false, 0, "", "")
 	s.Require().NoError(err)
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is not reset")
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
@@ -439,6 +546,9 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 	ai := s.AddActivityInfo()
 	ai.StartedEventId = 2
 	ai.StartedTime = timestamppb.New(s.mockShard.GetTimeSource().Now())
+	handoffTime := timestamppb.New(time.Unix(100, 0))
+	ai.HandoffTime = handoffTime
+	ai.HandedOff = true
 
 	pauseInfo := &persistencespb.ActivityInfo_PauseInfo{
 		PauseTime: timestamppb.New(s.mockShard.GetTimeSource().Now()),
@@ -449,7 +559,7 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 			},
 		},
 	}
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.Require().NoError(err)
 	ai.TimerTaskStatus = TimerTaskStatusCreatedScheduleToClose |
 		TimerTaskStatusCreatedScheduleToStart |
@@ -457,11 +567,15 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 		TimerTaskStatusCreatedHeartbeat
 
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, false, false, 0)
+		false, false, false, 0, "", "")
 	s.Require().NoError(err)
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by reset")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by reset")
 	s.Equal(int32(TimerTaskStatusNone), ai.TimerTaskStatus, "ActivityInfo.TimerTaskStatus should be reset to none")
+
+	// The running task keeps its handoff state until the pending reset applies.
+	s.Equal(handoffTime, ai.HandoffTime)
+	s.True(ai.HandedOff)
 
 	// Simulate the transaction-close step that recreates activity timers.
 	timerCreated, err := NewTimerSequence(s.mutableState).CreateNextActivityTimer()
@@ -480,7 +594,7 @@ func (s *activitySuite) TestUnpauseActivityAcceptance() {
 			},
 		},
 	}
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.Require().NoError(err)
 	ai.TimerTaskStatus = TimerTaskStatusCreatedScheduleToClose |
 		TimerTaskStatusCreatedScheduleToStart |
@@ -488,7 +602,7 @@ func (s *activitySuite) TestUnpauseActivityAcceptance() {
 		TimerTaskStatusCreatedHeartbeat
 	prevStamp := ai.Stamp
 
-	err = UnpauseActivity(s.mutableState, ai, false, false, 0)
+	err = UnpauseActivity(s.T().Context(), s.mutableState, ai, false, false, 0, "", "", "")
 	s.Require().NoError(err)
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by unpause")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by unpause")
@@ -505,7 +619,7 @@ func (s *activitySuite) TestUnpauseActivityWithResumeAcceptance() {
 	ai := s.AddActivityInfo()
 
 	prevStamp := ai.Stamp
-	err := PauseActivity(s.mutableState, ai.ActivityId, nil)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, nil)
 	s.NoError(err)
 	s.Nil(ai.PauseInfo)
 
@@ -535,7 +649,7 @@ func (s *activitySuite) TestUnpauseActivityWithNewRun() {
 	ai := s.AddActivityInfo()
 
 	prevStamp := ai.Stamp
-	err := PauseActivity(s.mutableState, ai.ActivityId, nil)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, nil)
 	s.NoError(err)
 
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is shouldn't change")
@@ -565,7 +679,7 @@ func (s *activitySuite) TestUnpauseActivityWithResetAcceptance() {
 		},
 	}
 
-	err := PauseActivity(s.mutableState, ai.ActivityId, pauseInfo)
+	err := PauseActivity(s.T().Context(), s.mutableState, ai.ActivityId, pauseInfo)
 	s.NoError(err)
 	s.NotNil(ai.PauseInfo)
 	s.Equal("rule_id", ai.PauseInfo.GetRuleId())
@@ -625,7 +739,7 @@ func (s *activitySuite) TestResetActivity_ScheduledEventLookupErrors() {
 
 			// resetOptions is what makes ResetActivity read the scheduled event.
 			err := ResetActivity(context.Background(), s.mockMutableState, ai.ActivityId,
-				false, false, true, 0)
+				false, false, true, 0, "", "")
 			s.Require().Error(err)
 			tc.assertErr(err)
 		})
@@ -688,6 +802,137 @@ func (s *activitySuite) TestActivitySessionMembershipSurvivesHistoryAndRetry() {
 	}
 }
 
+func TestIsActivityTaskNotFoundForToken(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NotStarted", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{}
+		ai := &persistencespb.ActivityInfo{StartedEventId: common.EmptyEventID}
+
+		// isCompletedByID unset -> treat as false
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// isCompletedByID = false -> still true if not started
+		completed := false
+		r.True(IsActivityTaskNotFoundForToken(token, ai, &completed))
+	})
+
+	t.Run("CompletionByIDBeforeStart", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{}
+		ai := &persistencespb.ActivityInfo{StartedEventId: common.EmptyEventID}
+
+		completed := true
+		// When completed-by-ID path, missing StartedEventId should not trigger not-found
+		r.False(IsActivityTaskNotFoundForToken(token, ai, &completed))
+	})
+
+	t.Run("AttemptMismatch", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{ScheduledEventId: 10, Attempt: 2}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, Attempt: 3}
+
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// Match attempt -> not found should be false (no other mismatches)
+		ai.Attempt = 2
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
+
+	t.Run("StartVersion", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{StartVersion: 5}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, StartVersion: 6}
+
+		// Both non-empty and different -> true
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// Equal -> false
+		ai.StartVersion = 5
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// One side empty -> start-version check is skipped
+		ai.StartVersion = common.EmptyVersion
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
+
+	t.Run("Version", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{Version: 7}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, Version: 8}
+
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		ai.Version = 7
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// If token.Version is empty, version check is skipped -> false
+		token.Version = common.EmptyVersion
+		ai.Version = 12345
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
+}
+
+func TestIsChasmOwnedActivity(t *testing.T) {
+	t.Parallel()
+	lookupErr := errors.New("CHASM lookup failed")
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		present  bool
+		err      error
+		preserve bool
+		dataLoss bool
+	}{
+		{name: "CHASM disabled"},
+		{name: "mutable state activity", enabled: true},
+		{name: "CHASM activity", enabled: true, present: true},
+		{name: "lookup error", enabled: true, err: lookupErr},
+		{name: "typed error", enabled: true, err: serviceerror.NewUnavailable("unavailable"), preserve: true},
+		{name: "canceled", enabled: true, err: context.Canceled, preserve: true},
+		{name: "deadline", enabled: true, err: context.DeadlineExceeded, preserve: true},
+		{name: "deserialization", enabled: true, err: serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, lookupErr), dataLoss: true},
+		{name: "serialization", enabled: true, err: serialization.NewSerializationError(enumspb.ENCODING_TYPE_PROTO3, lookupErr), dataLoss: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().ChasmEnabled().Return(tc.enabled)
+			if tc.enabled {
+				wf := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{}}
+				if tc.present {
+					wf.Activities[123] = chasm.Field[*chasmactivity.Activity]{}
+				}
+				ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, nil, tc.err)
+			}
+			owned, err := IsChasmOwnedActivity(t.Context(), ms, 123)
+			if tc.preserve {
+				require.ErrorIs(t, err, tc.err)
+			} else if tc.dataLoss {
+				require.ErrorAs(t, err, new(*serviceerror.DataLoss))
+				require.ErrorContains(t, err, tc.err.Error())
+			} else if tc.err != nil {
+				require.ErrorAs(t, err, new(*serviceerror.Internal))
+				require.ErrorContains(t, err, tc.err.Error())
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.present, owned)
+		})
+	}
+}
+
 func (s *activitySuite) TestActivityTaskQueue() {
 	inSession := &persistencespb.ActivitySessionState{Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
 	multiSession := &persistencespb.SessionState{}
@@ -713,6 +958,53 @@ func (s *activitySuite) TestActivityTaskQueue() {
 				expected = &taskqueuepb.TaskQueue{Name: "X", Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: "task-queue"}
 			}
 			protorequire.ProtoEqual(s.T(), expected, ActivityTaskQueue(s.mutableState, ai))
+		})
+	}
+}
+
+func TestChasmPendingActivityDoesNotProjectWorkflowVersionMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return time.Unix(0, 0) }}}
+	child := &chasmactivity.Activity{ActivityState: &chasmactivitypb.ActivityState{Status: chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED}, LastAttempt: chasm.NewDataField(ctx, &chasmactivitypb.ActivityAttemptState{})}
+	wf := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{42: chasm.NewComponentField(ctx, child)}}
+	ms := historyi.NewMockMutableState(gomock.NewController(t))
+	ms.EXPECT().ChasmEnabled().Return(true)
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, ctx, nil)
+	ai := &persistencespb.ActivityInfo{
+		ScheduledEventId: 42, ActivityId: "activity", LastWorkerDeploymentVersion: "deployment:build",
+		LastDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "deployment", BuildId: "build"},
+		BuildIdInfo:           &persistencespb.ActivityInfo_LastIndependentlyAssignedBuildId{LastIndependentlyAssignedBuildId: "build"},
+	}
+	info, err := GetPendingActivityInfo(context.Background(), ms, ai)
+	require.NoError(t, err)
+	require.Empty(t, info.GetLastWorkerDeploymentVersion()) //nolint:staticcheck // Verify the deprecated Describe field stays empty.
+	require.Nil(t, info.GetLastDeploymentVersion())
+	require.Nil(t, info.GetAssignedBuildId())
+}
+
+func TestChasmPendingActivityCancellationTakesPrecedenceOverPause(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		cancelRequested bool
+		wantState       enumspb.PendingActivityState
+	}{
+		{name: "paused", wantState: enumspb.PENDING_ACTIVITY_STATE_PAUSED},
+		{name: "paused with cancellation requested", cancelRequested: true, wantState: enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return time.Unix(0, 0) }}}
+			child := &chasmactivity.Activity{ActivityState: &chasmactivitypb.ActivityState{Status: chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED}, LastAttempt: chasm.NewDataField(ctx, &chasmactivitypb.ActivityAttemptState{})}
+			wf := &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{42: chasm.NewComponentField(ctx, child)}}
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().ChasmEnabled().Return(true)
+			ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, ctx, nil)
+			ai := &persistencespb.ActivityInfo{ScheduledEventId: 42, ActivityId: "activity", Paused: true, CancelRequested: tc.cancelRequested}
+
+			info, err := GetPendingActivityInfo(context.Background(), ms, ai)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantState, info.GetState())
+			require.True(t, info.GetPaused())
 		})
 	}
 }

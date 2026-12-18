@@ -849,7 +849,8 @@ func (s *commandAttrValidatorSuite) TestValidateStartChildExecutionAttributes_In
 	}
 }
 
-func (s *commandAttrValidatorSuite) TestValidateActivityScheduleRejectsHandoffOptions() {
+func (s *commandAttrValidatorSuite) TestValidateActivityScheduleRejectsHandoffWhenDisabled() {
+	s.validator.config.WorkflowActivityHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
 	namespaceEntry := namespace.NewLocalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Name: s.testNamespaceID.String()}, nil, cluster.TestCurrentClusterName,
 	)
@@ -970,6 +971,84 @@ func TestValidateActivitySessionOptions(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
 			}
+		})
+	}
+}
+
+func (s *commandAttrValidatorSuite) TestScheduleActivityHandoffOptions() {
+	for _, testCase := range []struct {
+		name            string
+		handoff         *activitypb.HandoffOptions
+		session         *sessionpb.ActivitySessionOptions
+		expectedError   bool
+		expectedMessage string
+	}{
+		{
+			name: "workflow-session placement",
+			handoff: &activitypb.HandoffOptions{
+				StartToHandoffTimeout: durationpb.New(time.Minute),
+				HandoffToCloseTimeout: durationpb.New(time.Minute),
+			},
+			session: &sessionpb.ActivitySessionOptions{
+				Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{
+					WorkflowSession: &emptypb.Empty{},
+				},
+			},
+			expectedError:   true,
+			expectedMessage: "workflow-session activities do not support handoff options",
+		},
+		{
+			name: "phase-only timeouts",
+			handoff: &activitypb.HandoffOptions{
+				StartToHandoffTimeout: durationpb.New(time.Minute),
+				HandoffToCloseTimeout: durationpb.New(2 * time.Minute),
+			},
+		},
+		{
+			name:          "incomplete phase coverage",
+			handoff:       &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute)},
+			expectedError: true,
+		},
+	} {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			s.validator.config.WorkflowActivityHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+			ns := namespace.NewLocalNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: "namespace"},
+				nil,
+				cluster.TestCurrentClusterName,
+			)
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(s.testNamespaceID).Return(ns, nil)
+			attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId:     "activity",
+				ActivityType:   &commonpb.ActivityType{Name: "activity"},
+				TaskQueue:      &taskqueuepb.TaskQueue{Name: "workflow-queue"},
+				HandoffOptions: testCase.handoff,
+				SessionOptions: testCase.session,
+			}
+
+			cause, err := s.validator.ValidateActivityScheduleAttributes(
+				s.testNamespaceID,
+				attributes,
+				durationpb.New(30*time.Second),
+				"workflow-queue",
+				false,
+			)
+			if testCase.expectedError {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				if testCase.expectedMessage != "" {
+					require.ErrorContains(t, err, testCase.expectedMessage)
+				}
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
+			require.Zero(t, attributes.GetStartToCloseTimeout().AsDuration())
+			require.Equal(t, 30*time.Second, attributes.GetHandoffOptions().GetStartToHandoffTimeout().AsDuration())
+			require.Equal(t, 30*time.Second, attributes.GetHandoffOptions().GetHandoffToCloseTimeout().AsDuration())
+			require.NotNil(t, attributes.GetHandoffOptions().GetRetryPolicy())
 		})
 	}
 }

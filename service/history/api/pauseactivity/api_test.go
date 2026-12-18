@@ -60,6 +60,7 @@ func (s *pauseActivitySuite) SetupTest() {
 	s.controller = gomock.NewController(s.T())
 	s.mockTaskGenerator = workflow.NewMockTaskGenerator(s.controller)
 	s.mockMutableState = historyi.NewMockMutableState(s.controller)
+	s.mockMutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), gomock.Any()).Return(nil, nil, nil).AnyTimes()
 
 	s.mockShard = shard.NewTestContext(
 		s.controller,
@@ -113,6 +114,6 @@ func (s *pauseActivitySuite) TestPauseActivityAcceptance() {
 	s.mockMutableState.EXPECT().GetActivityByActivityID(gomock.Any()).Return(activityInfo, true)
 	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any())
 
-	err := workflow.PauseActivity(s.mockMutableState, activityId, nil)
+	err := workflow.PauseActivity(s.T().Context(), s.mockMutableState, activityId, nil)
 	s.NoError(err)
 }

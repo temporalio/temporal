@@ -64,7 +64,6 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
-	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/configs"
@@ -176,7 +175,7 @@ type (
 		// Running approximate total size of mutable state fields (except buffered events) when written to DB in bytes.
 		// Buffered events are added to this value when calling GetApproximatePersistedSize.
 		approximateSize int
-		// Running total of RetryLastFailure.Size() over pendingActivityInfoIDs.
+		// Total size of stored retry failures across all workflow activities.
 		activityFailureSize   int
 		chasmNodeSizes        map[string]int // chasm node path -> key + node size in bytes
 		sizeAtLastTransaction int64
@@ -623,6 +622,13 @@ func NewMutableStateFromDB(
 			return nil, err
 		}
 	}
+
+	chasmActivityFailureSize, err := mutableState.chasmActivityFailureSize()
+	if err != nil {
+		return nil, err
+	}
+	mutableState.activityFailureSize += chasmActivityFailureSize
+
 	if mutableState.executionInfo.GetTimeSkippingInfo() != nil {
 		mutableState.wrapTimeSourceWithTimeSkipping()
 	}
@@ -3681,6 +3687,16 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionPausedEvent(event *historypb.H
 
 	// Invalidate all the pending activities. Do not mark individual activities as paused.
 	for _, ai := range ms.GetPendingActivityInfos() {
+		wf, wfCtx, err := ms.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return err
+		}
+		if wf != nil {
+			if err := wf.InvalidateActivityDispatch(wfCtx, ai.GetScheduledEventId()); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			activityInfo.Stamp = activityInfo.Stamp + 1
 			return nil
@@ -3754,6 +3770,14 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUnpausedEvent(event *historypb
 	// Reschedule any pending activities
 	// Note: workflow task is scheduled in the unpause API. So no need to schedule it here.
 	for _, ai := range ms.GetPendingActivityInfos() {
+		wf, wfCtx, err := ms.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return err
+		}
+		if wf != nil {
+			wf.ResumeActivityDispatch(wfCtx, ai.GetScheduledEventId())
+			continue
+		}
 		// Bump activity stamp to force replication so that the passive cluster can recreate the activity task.
 		if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			activityInfo.Stamp = activityInfo.Stamp + 1
@@ -4804,8 +4828,29 @@ func (ms *MutableStateImpl) ApplyActivityTaskScheduledEvent(
 		}
 	}
 
+	// CHASM manages timeouts for activities with handoff options.
+	// Clear the legacy timeout fields to prevent duplicate timers.
+	if attributes.GetHandoffOptions() != nil {
+		ai.ScheduleToCloseTimeout = nil
+		ai.ScheduleToStartTimeout = nil
+		ai.StartToCloseTimeout = nil
+		ai.HeartbeatTimeout = nil
+		ai.RetryExpirationTime = nil
+	}
+
 	ms.addPendingActivityInfo(ai)
 	ms.writeEventToCache(event)
+	if attributes.GetHandoffOptions() != nil {
+		wf, ctx, err := ms.ChasmWorkflowComponent(context.Background())
+		if err != nil {
+			return nil, err
+		}
+
+		if err := wf.AddActivity(ctx, event); err != nil {
+			return nil, err
+		}
+	}
+
 	return ai, nil
 }
 
@@ -4902,6 +4947,9 @@ func (ms *MutableStateImpl) AddActivityTaskStartedEvent(
 		ai.LastWorkerDeploymentVersion = worker_versioning.WorkerDeploymentVersionToStringV31(worker_versioning.DeploymentVersionFromDeployment(deployment))
 		ai.LastDeploymentVersion = worker_versioning.ExternalWorkerDeploymentVersionFromDeployment(deployment)
 	}
+
+	ai.HandedOff = false
+	ai.HandoffTime = nil
 	ai.WorkerControlTaskQueue = workerControlTaskQueue
 	ai.StartedClock = startedClock
 	ms.approximateSize += ai.Size()
@@ -5206,9 +5254,7 @@ func (ms *MutableStateImpl) GenerateActivityCancelCommandsForClose() error {
 		return nil
 	}
 
-	serializer := tasktoken.NewSerializer()
 	wfKey := ms.GetWorkflowKey()
-	nsID := ms.GetNamespaceEntry().ID().String()
 
 	commandsByQueue := make(map[string][]*workerpb.WorkerCommand)
 	for _, ai := range ms.pendingActivityInfoIDs {
@@ -5228,22 +5274,14 @@ func (ms *MutableStateImpl) GenerateActivityCancelCommandsForClose() error {
 			continue
 		}
 
-		taskToken, err := serializer.Serialize(tasktoken.NewActivityTaskToken(
-			nsID,
-			wfKey.WorkflowID,
-			wfKey.RunID,
-			ai.ScheduledEventId,
-			ai.ActivityId,
-			ai.ActivityType.GetName(),
-			ai.Attempt,
-			ai.StartedClock,
-			ai.Version,
-			ai.StartVersion,
-			nil,
-			0,
-		))
+		taskToken, err := ActivityTaskToken(context.Background(), ms, ai)
 		if err != nil {
 			return err
+		}
+
+		// CHASM-backed activities return no token when no worker task is active.
+		if len(taskToken) == 0 {
+			continue
 		}
 
 		commandsByQueue[ai.WorkerControlTaskQueue] = append(
@@ -6361,6 +6399,31 @@ func (ms *MutableStateImpl) AddWorkflowExecutionOptionsUpdatedEvent(
 	if err := ms.checkMutability(tag.WorkflowActionWorkflowOptionsUpdated); err != nil {
 		return nil, err
 	}
+
+	// TODO: Integrate time skipping with CHASM activity clocks before allowing this combination.
+	if timeSkippingConfig.GetEnabled() && ms.ChasmEnabled() {
+		wf, _, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+		if err != nil {
+			return nil, err
+		}
+
+		if wf.HasActivities() {
+			return nil, serviceerror.NewInvalidArgument("workflow time skipping is not supported while async handoff workflow activities are pending")
+		}
+	}
+
+	// TODO: Allow versioning changes once CHASM-backed activities use workflow routing/deployment rules.
+	if versioningOverride != nil && ms.ChasmEnabled() {
+		wf, _, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+		if err != nil {
+			return nil, err
+		}
+
+		if wf.HasActivities() {
+			return nil, serviceerror.NewInvalidArgument("worker versioning is not supported while async handoff workflow activities are pending")
+		}
+	}
+
 	event := ms.hBuilder.AddWorkflowExecutionOptionsUpdatedEvent(
 		versioningOverride,
 		unsetVersioningOverride,
@@ -7277,6 +7340,7 @@ func (ms *MutableStateImpl) ApplyChildWorkflowExecutionTimedOutEvent(
 }
 
 func (ms *MutableStateImpl) RetryActivity(
+	ctx context.Context,
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
 ) (enumspb.RetryState, error) {
@@ -7315,7 +7379,7 @@ func (ms *MutableStateImpl) RetryActivity(
 
 	// check workflow rules
 	if !ai.Paused {
-		ActivityMatchWorkflowRules(ms, ms.shard.GetTimeSource(), ms.logger, ai)
+		ActivityMatchWorkflowRules(ctx, ms, ms.shard.GetTimeSource(), ms.logger, ai)
 	}
 
 	// if activity is paused
@@ -9039,8 +9103,8 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 //   - Enabled: the tree is always marked dirty. Only nodes whose tasks were removed are written; the root is
 //     unchanged and skipped. New workflow sub-components are covered without updating this method.
 //   - Disabled: every dirty node is written, including the unchanged root. To avoid that write when there is
-//     nothing to revalidate, the tree is only marked dirty when there are Nexus operations, the only
-//     sub-components today whose tasks depend on the workflow being open.
+//     nothing to revalidate, the tree is only marked dirty when there are Nexus operations or CHASM-backed
+//     workflow activities, whose tasks depend on the workflow being open.
 func (ms *MutableStateImpl) closeTransactionMarkChasmWorkflowDirtyOnClose(
 	ctx context.Context,
 	transactionPolicy historyi.TransactionPolicy,
@@ -9059,7 +9123,8 @@ func (ms *MutableStateImpl) closeTransactionMarkChasmWorkflowDirtyOnClose(
 		if err != nil {
 			return err
 		}
-		if len(wf.Operations) == 0 {
+
+		if len(wf.Operations) == 0 && !wf.HasActivities() {
 			return nil
 		}
 	}
@@ -9987,6 +10052,11 @@ func (ms *MutableStateImpl) CurrentVersionedTransition() *persistencespb.Version
 func (ms *MutableStateImpl) ApplyMutation(
 	mutation *persistencespb.WorkflowMutableStateMutation,
 ) error {
+	previousChasmActivityFailureSize, err := ms.chasmActivityFailureSize()
+	if err != nil {
+		return err
+	}
+
 	prevExecutionInfoSize := ms.executionInfo.Size()
 	currentVersionedTransition := ms.CurrentVersionedTransition()
 
@@ -9996,10 +10066,11 @@ func (ms *MutableStateImpl) ApplyMutation(
 	preAccumulatedSkipDuration := ms.accumulatedSkippedDuration()
 
 	ms.applySignalRequestedIds(mutation.SignalRequestedIds, mutation.ExecutionInfo)
-	err := ms.applyTombstones(mutation.SubStateMachineTombstoneBatches, currentVersionedTransition)
+	err = ms.applyTombstones(mutation.SubStateMachineTombstoneBatches, currentVersionedTransition)
 	if err != nil {
 		return err
 	}
+
 	err = ms.syncExecutionInfo(ms.executionInfo, mutation.ExecutionInfo, false)
 	if err != nil {
 		return err
@@ -10035,6 +10106,13 @@ func (ms *MutableStateImpl) ApplyMutation(
 	}); err != nil {
 		return err
 	}
+
+	chasmActivityFailureSize, err := ms.chasmActivityFailureSize()
+	if err != nil {
+		return err
+	}
+
+	ms.activityFailureSize += chasmActivityFailureSize - previousChasmActivityFailureSize
 	// Must run after syncExecutionInfo, which is where the incoming TimeSkippingInfo becomes
 	// visible. It only sets a flag consumed later at CloseTransaction, so its position relative
 	// to chasmTree.ApplyMutation does not matter.
@@ -10046,12 +10124,17 @@ func (ms *MutableStateImpl) ApplyMutation(
 func (ms *MutableStateImpl) ApplySnapshot(
 	snapshot *persistencespb.WorkflowMutableState,
 ) error {
+	previousChasmActivityFailureSize, err := ms.chasmActivityFailureSize()
+	if err != nil {
+		return err
+	}
+
 	prevExecutionInfoSize := ms.executionInfo.Size()
 	prevTimeSkippingVT := ms.executionInfo.GetTimeSkippingInfo().GetLastUpdateVersionedTransition()
 	preAccumulatedSkipDuration := ms.accumulatedSkippedDuration()
 
 	ms.applySignalRequestedIds(snapshot.SignalRequestedIds, snapshot.ExecutionInfo)
-	err := ms.syncExecutionInfo(ms.executionInfo, snapshot.ExecutionInfo, true)
+	err = ms.syncExecutionInfo(ms.executionInfo, snapshot.ExecutionInfo, true)
 	if err != nil {
 		return err
 	}
@@ -10086,6 +10169,13 @@ func (ms *MutableStateImpl) ApplySnapshot(
 	}); err != nil {
 		return err
 	}
+
+	chasmActivityFailureSize, err := ms.chasmActivityFailureSize()
+	if err != nil {
+		return err
+	}
+
+	ms.activityFailureSize += chasmActivityFailureSize - previousChasmActivityFailureSize
 	// Must run after syncExecutionInfo, which is where the incoming TimeSkippingInfo becomes
 	// visible. It only sets a flag consumed later at CloseTransaction, so its position relative
 	// to chasmTree.ApplySnapshot does not matter.
@@ -10858,6 +10948,7 @@ func (ms *MutableStateImpl) SetSuccessorRunID(runID string) {
 // In this case this function return true.
 // If activity was not changed it will return false.
 func ActivityMatchWorkflowRules(
+	ctx context.Context,
 	ms historyi.MutableState,
 	timeSource clock.TimeSource,
 	logger log.Logger,
@@ -10895,7 +10986,7 @@ func ActivityMatchWorkflowRules(
 							RuleId: rule.GetSpec().GetId(),
 						},
 					}
-					if err = PauseActivity(ms, ai.ActivityId, pauseInfo); err != nil {
+					if err = PauseActivity(ctx, ms, ai.ActivityId, pauseInfo); err != nil {
 						logError(logger, "error pausing activity", ms.GetExecutionInfo(), ms.GetExecutionState(), tag.Error(err))
 					}
 					activityChanged = true

@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -583,6 +584,16 @@ func (r *TaskGeneratorImpl) GenerateStartWorkflowTaskTasks(
 func (r *TaskGeneratorImpl) GenerateActivityTasks(
 	activityScheduledEventID int64,
 ) error {
+	// CHASM-owned activities manage their own dispatch tasks.
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityScheduledEventID)
+	if err != nil {
+		return err
+	}
+
+	if owned {
+		return nil
+	}
+
 	activityInfo, ok := r.mutableState.GetActivityInfo(activityScheduledEventID)
 	if !ok {
 		return serviceerror.NewInternalf("it could be a bug, cannot get pending activity: %v", activityScheduledEventID)
@@ -601,6 +612,16 @@ func (r *TaskGeneratorImpl) GenerateActivityTasks(
 }
 
 func (r *TaskGeneratorImpl) GenerateActivityRetryTasks(activityInfo *persistencespb.ActivityInfo) error {
+	// CHASM-owned activities manage their own retry tasks.
+	owned, err := IsChasmOwnedActivity(context.Background(), r.mutableState, activityInfo.GetScheduledEventId())
+	if err != nil {
+		return err
+	}
+
+	if owned {
+		return nil
+	}
+
 	r.mutableState.AddTasks(&tasks.ActivityRetryTimerTask{
 		// TaskID is set by shard
 		WorkflowKey:         r.mutableState.GetWorkflowKey(),

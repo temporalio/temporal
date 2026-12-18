@@ -14,6 +14,17 @@ message WorkflowState {
   temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata callback_metadata = 1;
 }
 
+// ActivityParentData links a CHASM-backed workflow activity to its workflow history.
+message ActivityParentData {
+  // Event ID of the ACTIVITY_TASK_SCHEDULED event.
+  int64 scheduled_event_id = 1;
+  // Token for loading the scheduled event without retaining its input in mutable state.
+  bytes scheduled_event_token = 2;
+
+  // Exact current worker token, used by worker cancellation commands.
+  bytes started_task_token = 3;
+}
+
 // NexusOperationParentData contains workflow-specific data stored in a nexus operation's
 // parent_data field when the operation is embedded in a workflow.
 message NexusOperationParentData {

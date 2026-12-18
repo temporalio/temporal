@@ -18,7 +18,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/searchattribute"
-	"go.temporal.io/server/common/util"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -572,18 +571,12 @@ func (h *frontendHandler) UpdateActivityExecutionOptions(
 		return nil, ErrStandaloneActivityOperatorCommandsDisabled
 	}
 
-	updatesWorkflowHandoffOptions := req.GetWorkflowId() != "" && req.GetUpdateMask() != nil &&
-		util.FieldMaskHasPathOrSubPath(util.ParseFieldMask(req.GetUpdateMask()), "handoffOptions")
-	// Workflow activity updates do not yet persist handoff options, regardless of the feature flag.
-	if updatesWorkflowHandoffOptions {
-		return nil, serviceerror.NewInvalidArgument("handoff options are not supported for workflow activities")
-	}
-
-	if err := validateAndNormalizeUpdateActivityExecutionOptionsRequest(
+	err := ValidateAndNormalizeUpdateActivityExecutionOptionsRequest(
 		req,
 		h.config.DefaultActivityRetryPolicy,
 		h.config.MaxIDLengthLimit(),
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
 

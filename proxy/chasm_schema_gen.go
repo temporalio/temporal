@@ -14,6 +14,7 @@ import (
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	proto "google.golang.org/protobuf/proto"
+	anypb "google.golang.org/protobuf/types/known/anypb"
 )
 
 // chasmComponents maps each registered CHASM component ID to its schema.
@@ -91,6 +92,7 @@ var chasmComponents = map[uint32]*chasmComponent{
 		fqn:     "workflow.workflow",
 		newData: func() proto.Message { return &workflowpb.WorkflowState{} },
 		fields: map[string]chasmField{
+			"Activities":      {kind: chasmFieldMapComponent, componentID: 3332429922},
 			"Callbacks":       {kind: chasmFieldMapComponent, componentID: 4052090371},
 			"IncomingSignals": {kind: chasmFieldMapData, newData: func() proto.Message { return &workflowpb.IncomingSignalData{} }},
 			"Operations":      {kind: chasmFieldMapComponent, componentID: 131748067},
@@ -105,6 +107,7 @@ var chasmComponents = map[uint32]*chasmComponent{
 			"LastAttempt":   {kind: chasmFieldData, newData: func() proto.Message { return &activitypb.ActivityAttemptState{} }},
 			"LastHeartbeat": {kind: chasmFieldData, newData: func() proto.Message { return &activitypb.ActivityHeartbeatState{} }},
 			"Outcome":       {kind: chasmFieldData, newData: func() proto.Message { return &activitypb.ActivityOutcome{} }},
+			"ParentData":    {kind: chasmFieldData, newData: func() proto.Message { return &anypb.Any{} }},
 			"RequestData":   {kind: chasmFieldData, newData: func() proto.Message { return &activitypb.ActivityRequestData{} }},
 			"Visibility":    {kind: chasmFieldComponent, componentID: 2662156547},
 		},

@@ -499,7 +499,7 @@ func (h *handler) RequestCancelActivityExecution(
 	response, _, err = chasm.UpdateComponent(
 		ctx,
 		ref,
-		(*Activity).handleCancellationRequested,
+		(*Activity).RequestCancel,
 		req,
 	)
 	if err != nil {
@@ -538,7 +538,7 @@ func (h *handler) PauseActivityExecution(ctx context.Context, req *activitypb.Pa
 		RunID:       frontendReq.GetRunId(),
 	})
 
-	_, _, err := chasm.UpdateComponent(ctx, ref, (*Activity).handlePauseRequested, req)
+	_, _, err := chasm.UpdateComponent(ctx, ref, (*Activity).Pause, req)
 	if err != nil {
 		return nil, err
 	}
@@ -548,9 +548,10 @@ func (h *handler) PauseActivityExecution(ctx context.Context, req *activitypb.Pa
 func (h *handler) UnpauseActivityExecution(ctx context.Context, req *activitypb.UnpauseActivityExecutionRequest) (*activitypb.UnpauseActivityExecutionResponse, error) {
 	frontendReq := req.GetFrontendRequest()
 	if frontendReq.GetWorkflowId() != "" {
-		// TODO: Forward the request ID once workflow activity unpause supports idempotency.
 		_, err := h.historyHandler.UnpauseActivity(ctx, &historyservice.UnpauseActivityRequest{
 			NamespaceId: req.GetNamespaceId(),
+			RequestId:   frontendReq.GetRequestId(),
+			Reason:      frontendReq.GetReason(),
 			FrontendRequest: &workflowservice.UnpauseActivityRequest{
 				Namespace: frontendReq.GetNamespace(),
 				Execution: &commonpb.WorkflowExecution{
@@ -574,7 +575,7 @@ func (h *handler) UnpauseActivityExecution(ctx context.Context, req *activitypb.
 		RunID:       frontendReq.GetRunId(),
 	})
 
-	_, _, err := chasm.UpdateComponent(ctx, ref, (*Activity).handleUnpauseRequested, req)
+	_, _, err := chasm.UpdateComponent(ctx, ref, (*Activity).Unpause, req)
 	if err != nil {
 		return nil, err
 	}
@@ -584,9 +585,9 @@ func (h *handler) UnpauseActivityExecution(ctx context.Context, req *activitypb.
 func (h *handler) ResetActivityExecution(ctx context.Context, req *activitypb.ResetActivityExecutionRequest) (*activitypb.ResetActivityExecutionResponse, error) {
 	frontendReq := req.GetFrontendRequest()
 	if frontendReq.GetWorkflowId() != "" {
-		// TODO: Forward the request ID once workflow activity reset supports idempotency.
 		_, err := h.historyHandler.ResetActivity(ctx, &historyservice.ResetActivityRequest{
 			NamespaceId: req.GetNamespaceId(),
+			RequestId:   frontendReq.GetRequestId(),
 			FrontendRequest: &workflowservice.ResetActivityRequest{
 				Namespace: frontendReq.GetNamespace(),
 				Execution: &commonpb.WorkflowExecution{
@@ -615,7 +616,7 @@ func (h *handler) ResetActivityExecution(ctx context.Context, req *activitypb.Re
 	_, _, err := chasm.UpdateComponent(
 		ctx,
 		ref,
-		(*Activity).handleReset,
+		(*Activity).Reset,
 		req,
 	)
 	if err != nil {
@@ -627,9 +628,9 @@ func (h *handler) ResetActivityExecution(ctx context.Context, req *activitypb.Re
 func (h *handler) UpdateActivityExecutionOptions(ctx context.Context, req *activitypb.UpdateActivityExecutionOptionsRequest) (*activitypb.UpdateActivityExecutionOptionsResponse, error) {
 	frontendReq := req.GetFrontendRequest()
 	if frontendReq.GetWorkflowId() != "" {
-		// TODO: Forward the request ID once workflow activity options updates support idempotency.
 		resp, err := h.historyHandler.UpdateActivityOptions(ctx, &historyservice.UpdateActivityOptionsRequest{
 			NamespaceId: req.GetNamespaceId(),
+			RequestId:   frontendReq.GetRequestId(),
 			UpdateRequest: &workflowservice.UpdateActivityOptionsRequest{
 				Namespace: frontendReq.GetNamespace(),
 				Execution: &commonpb.WorkflowExecution{
@@ -683,23 +684,43 @@ func (h *handler) RespondActivityTaskHandoff(
 		return nil, err
 	}
 
-	// TODO: Implement workflow activity handoff.
-	if len(token.GetComponentRef()) == 0 {
-		return nil, serviceerror.NewUnimplemented("workflow activity handoff is not supported")
-	}
-
 	ns, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}
 
 	namespaceName := ns.Name().String()
-	if !h.config.Enabled(namespaceName) {
+	// Workflow activities check their gate after loading their handoff state.
+	if token.GetWorkflowId() == "" && !h.config.Enabled(namespaceName) {
 		return nil, serviceerror.NewUnimplemented("standalone activity is disabled")
 	}
 
-	result, _, err := chasm.UpdateComponent(ctx, token.GetComponentRef(), (*Activity).HandleHandoff,
-		WithToken[*activitypb.RespondActivityTaskHandoffRequest]{Token: token, Request: req})
+	ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
+
+	input := WithToken[*activitypb.RespondActivityTaskHandoffRequest]{Token: token, Request: req}
+	var result *HandoffResult
+	// Workflow activities scheduled without handoff options can still report handoff.
+	if len(token.GetComponentRef()) == 0 {
+		ref := chasm.NewComponentRefByArchetypeID(chasm.ExecutionKey{
+			NamespaceID: token.GetNamespaceId(),
+			BusinessID:  token.GetWorkflowId(),
+			RunID:       token.GetRunId(),
+		}, chasm.WorkflowArchetypeID)
+		result, _, err = chasm.UpdateComponent(
+			ctx,
+			ref,
+			func(
+				target workflowActivityHandoffTarget,
+				mutableContext chasm.MutableContext,
+				input WithToken[*activitypb.RespondActivityTaskHandoffRequest],
+			) (*HandoffResult, error) {
+				return target.HandoffActivity(mutableContext, input)
+			},
+			input,
+		)
+	} else {
+		result, _, err = chasm.UpdateComponent(ctx, token.GetComponentRef(), (*Activity).HandleHandoff, input)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -709,4 +730,11 @@ func (h *handler) RespondActivityTaskHandoff(
 	}
 
 	return &activitypb.RespondActivityTaskHandoffResponse{FrontendResponse: result.Response}, nil
+}
+
+// workflowActivityHandoffTarget allows handoff reporting through the workflow root.
+// The interface avoids importing the workflow package, which already imports activity.
+// TODO: Remove this interface once workflow activities are fully ported to CHASM.
+type workflowActivityHandoffTarget interface {
+	HandoffActivity(chasm.MutableContext, WithToken[*activitypb.RespondActivityTaskHandoffRequest]) (*HandoffResult, error)
 }

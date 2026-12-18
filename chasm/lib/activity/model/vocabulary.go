@@ -34,10 +34,10 @@ const (
 
 // AbstractState is the projection of observable internal state that the model predicts.
 type AbstractState struct {
-	Status             Status
-	AttemptCount       int32
-	HandoffAttempt     int32 // Starts at one when handoff options are present.
-	AwaitingCompletion bool  // Handoff was recorded and the activity awaits completion.
+	Status         Status
+	AttemptCount   int32
+	HandoffAttempt int32 // Starts at one when handoff options are present.
+	HandedOff      bool  // Handoff was recorded and the activity awaits completion.
 	// Tracks whether the carried start-to-close clock has started when handoff options are present.
 	HandoffStartToCloseStarted bool
 	Dispatchability            Dispatchability

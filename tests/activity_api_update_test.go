@@ -3,17 +3,22 @@ package tests
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
@@ -104,6 +109,43 @@ func updateAPIs() []activityUpdateAPI {
 
 type ActivityAPIUpdateSuite struct {
 	parallelsuite.Suite[*ActivityAPIUpdateSuite]
+}
+
+func (s *workflowActivityOperatorSuite) TestWorkflowActivityOptionsRejectInvalidTaskQueue() {
+	for _, tc := range []struct {
+		name    string
+		handoff *activitypb.HandoffOptions
+	}{
+		{"MutableState", nil}, {"CHASM", &activitypb.HandoffOptions{}},
+	} {
+		s.Run(tc.name, func(s *workflowActivityOperatorSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			a := newWFADriver(t, env, activityConfig{MaxAttempts: 1, HandoffOptions: tc.handoff}).driveTrace(t, []model.Event{})
+			validName := "valid-update-queue"
+			req := &workflowservice.UpdateActivityOptionsRequest{
+				Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+				Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: a.activityID},
+				ActivityOptions: &activitypb.ActivityOptions{TaskQueue: &taskqueuepb.TaskQueue{Name: validName}},
+				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}},
+			}
+			response, err := env.FrontendClient().UpdateActivityOptions(a.testContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, validName, response.GetActivityOptions().GetTaskQueue().GetName())
+			require.Equal(t, validName, a.pendingActivityInfo(t).GetActivityOptions().GetTaskQueue().GetName())
+			for _, invalidName := range []string{"", strings.Repeat("x", 10000), "/_sys/invalid"} {
+				req.ActivityOptions.TaskQueue.Name = invalidName
+				_, err = env.FrontendClient().UpdateActivityOptions(a.testContext(), req)
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				require.Equal(t, validName, a.pendingActivityInfo(t).GetActivityOptions().GetTaskQueue().GetName())
+			}
+			req.UpdateMask = &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}}
+			req.ActivityOptions.HeartbeatTimeout = durationpb.New(time.Minute)
+			_, err = env.FrontendClient().UpdateActivityOptions(a.testContext(), req)
+			require.NoError(t, err, "unselected task queue must not affect another field update")
+			require.Equal(t, validName, a.pendingActivityInfo(t).GetActivityOptions().GetTaskQueue().GetName())
+		})
+	}
 }
 
 func TestActivityAPIUpdateSuite(t *testing.T) {
