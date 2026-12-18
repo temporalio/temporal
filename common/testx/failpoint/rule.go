@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 )
+
+var validRulePattern = regexp.MustCompile(`^[a-z0-9_.*]+$`)
 
 // RuleSet is the rules of a registry and the seed of their draws. A seed only means something
 // together with its rules.
@@ -91,6 +94,9 @@ func (r Rule) validate() error {
 	if r.Key.exact() {
 		return validateExactKey(string(r.Key), r.kind())
 	}
+	if !validRulePattern.MatchString(string(r.Key)) {
+		return errors.New("key patterns must use only lowercase letters, digits, underscores, dots, and '*'")
+	}
 	return nil
 }
 
@@ -113,7 +119,7 @@ func (r Rule) Equal(other Rule) bool {
 // a pattern before a narrower one, and it does not find every case.
 func (r Rule) shadows(later Rule) bool {
 	if !r.Key.exact() && later.Key.exact() {
-		if info, declared, _ := lookupKey(string(later.Key)); declared && info.exactOnly {
+		if info, declared, _, _ := lookupKey(string(later.Key)); declared && info.exactOnly {
 			return false
 		}
 	}
@@ -197,8 +203,14 @@ func validProbability(p float64) bool {
 }
 
 func validateExactKey(name string, kind keyKind) error {
-	info, declared, names := lookupKey(name)
+	info, declared, names, caseMatch := lookupKey(name)
 	if !declared {
+		if caseMatch != "" {
+			return fmt.Errorf("key %q must be lowercase and dot-separated (%s); did you mean `%s`?", name, declaredNamePattern, caseMatch)
+		}
+		if !validDeclaredName.MatchString(name) {
+			return fmt.Errorf("key %q must be lowercase and dot-separated (%s)", name, declaredNamePattern)
+		}
 		return fmt.Errorf("key %q is not declared; declared keys: %s", name, strings.Join(names, ", "))
 	}
 	if info.kind == kindWrapper {

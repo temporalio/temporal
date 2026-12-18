@@ -280,7 +280,7 @@ func indexByMatcher(regs []*registration, matcher Matcher) int {
 // SetRules returns an error for a rule that an earlier rule always decides first, such as an exact
 // key after a pattern that matches it, since it could never fire.
 //
-// SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
+// SetRules changes nothing and returns an error if a rule is invalid: an invalid key name or pattern, a probability
 // outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
 // another rule. A pattern that matches no key is valid. An empty RuleSet clears the rules.
 //
