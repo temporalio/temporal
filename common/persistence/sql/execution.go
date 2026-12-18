@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	p "go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
@@ -20,6 +21,8 @@ import (
 type sqlExecutionStore struct {
 	SqlStore
 	p.HistoryBranchUtil
+
+	appendHistoryInTransaction bool
 }
 
 var _ p.ExecutionStore = (*sqlExecutionStore)(nil)
@@ -57,20 +60,87 @@ func (m *sqlExecutionStore) txExecuteShardLocked(
 	})
 }
 
+// appendHistoryNodesBeforeTx appends each node with its own commit. With
+// appendHistoryInTransaction, it returns the existing-branch rows for the mutable-state
+// transaction instead. A new branch keeps its own transaction with its history_tree row.
+func (m *sqlExecutionStore) appendHistoryNodesBeforeTx(
+	ctx context.Context,
+	batches ...[]*p.InternalAppendHistoryNodesRequest,
+) ([]*sqlplugin.HistoryNodeRow, error) {
+	var rows []*sqlplugin.HistoryNodeRow
+	for _, batch := range batches {
+		for _, req := range batch {
+			if !m.appendHistoryInTransaction || req.IsNewBranch {
+				if err := m.AppendHistoryNodes(ctx, req); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			row, err := newHistoryNodeRow(req)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+// txExecuteShardLockedWithHistory writes the history nodes in the transaction of fn, so they
+// commit together. The nodes go before the shard read lock, as the separate append runs before
+// the shard check, so a slow insert does not hold that lock and delay UpdateShard.
+func (m *sqlExecutionStore) txExecuteShardLockedWithHistory(
+	ctx context.Context,
+	operation string,
+	shardID int32,
+	rangeID int64,
+	nodeRows []*sqlplugin.HistoryNodeRow,
+	fn func(tx sqlplugin.Tx) error,
+) error {
+	var appendTimeout *p.AppendHistoryTimeoutError
+	nodesWritten := false
+	err := m.txExecute(ctx, operation, func(tx sqlplugin.Tx) error {
+		for _, row := range nodeRows {
+			_, err := tx.InsertIntoHistoryNode(ctx, row)
+			if err = m.convertAppendHistoryNodeError(err); err != nil {
+				appendTimeout, _ = err.(*p.AppendHistoryTimeoutError)
+				return err
+			}
+		}
+		nodesWritten = true
+		if err := readLockShard(ctx, tx, shardID, rangeID); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+	// The separate append would have met a deadline that passes before the inserts finish.
+	_, unavailable := err.(*serviceerror.Unavailable)
+	if (unavailable || common.IsContextCanceledErr(err) || common.IsContextDeadlineExceededErr(err)) &&
+		len(nodeRows) > 0 && !nodesWritten && ctx.Err() != nil {
+		appendTimeout = &p.AppendHistoryTimeoutError{Msg: err.Error()}
+	}
+	// txExecute turns this error into Unavailable. The transaction rolled back, so the
+	// history engine can still retry it without a shard reload.
+	if appendTimeout != nil {
+		return appendTimeout
+	}
+	return err
+}
+
 func (m *sqlExecutionStore) CreateWorkflowExecution(
 	ctx context.Context,
 	request *p.InternalCreateWorkflowExecutionRequest,
 ) (response *p.InternalCreateWorkflowExecutionResponse, err error) {
-	for _, req := range request.NewWorkflowNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return nil, err
-		}
+	nodeRows, err := m.appendHistoryNodesBeforeTx(ctx, request.NewWorkflowNewEvents)
+	if err != nil {
+		return nil, err
 	}
 
-	err = m.txExecuteShardLocked(ctx,
+	err = m.txExecuteShardLockedWithHistory(ctx,
 		"CreateWorkflowExecution",
 		request.ShardID,
 		request.RangeID,
+		nodeRows,
 		func(tx sqlplugin.Tx) error {
 			response, err = m.createWorkflowExecutionTx(ctx, tx, request)
 			return err
@@ -336,22 +406,17 @@ func (m *sqlExecutionStore) UpdateWorkflowExecution(
 	request *p.InternalUpdateWorkflowExecutionRequest,
 ) error {
 	// first append history
-	for _, req := range request.UpdateWorkflowNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return err
-		}
-	}
-	for _, req := range request.NewWorkflowNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return err
-		}
+	nodeRows, err := m.appendHistoryNodesBeforeTx(ctx, request.UpdateWorkflowNewEvents, request.NewWorkflowNewEvents)
+	if err != nil {
+		return err
 	}
 
 	// then update mutable state
-	return m.txExecuteShardLocked(ctx,
+	return m.txExecuteShardLockedWithHistory(ctx,
 		"UpdateWorkflowExecution",
 		request.ShardID,
 		request.RangeID,
+		nodeRows,
 		func(tx sqlplugin.Tx) error {
 			return m.updateWorkflowExecutionTx(ctx, tx, request)
 		})
@@ -448,26 +513,20 @@ func (m *sqlExecutionStore) ConflictResolveWorkflowExecution(
 	request *p.InternalConflictResolveWorkflowExecutionRequest,
 ) error {
 	// first append history
-	for _, req := range request.CurrentWorkflowEventsNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return err
-		}
-	}
-	for _, req := range request.ResetWorkflowEventsNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return err
-		}
-	}
-	for _, req := range request.NewWorkflowEventsNewEvents {
-		if err := m.AppendHistoryNodes(ctx, req); err != nil {
-			return err
-		}
+	nodeRows, err := m.appendHistoryNodesBeforeTx(ctx,
+		request.CurrentWorkflowEventsNewEvents,
+		request.ResetWorkflowEventsNewEvents,
+		request.NewWorkflowEventsNewEvents,
+	)
+	if err != nil {
+		return err
 	}
 
-	return m.txExecuteShardLocked(ctx,
+	return m.txExecuteShardLockedWithHistory(ctx,
 		"ConflictResolveWorkflowExecution",
 		request.ShardID,
 		request.RangeID,
+		nodeRows,
 		func(tx sqlplugin.Tx) error {
 			return m.conflictResolveWorkflowExecutionTx(ctx, tx, request)
 		})
