@@ -3,8 +3,10 @@ package syncreplication
 import (
 	"context"
 	"errors"
-	"fmt"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.temporal.io/server/api/adminservice/v1"
@@ -17,57 +19,99 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// confirmedCache is the in-memory record of transitions the passive confirmed. It is an
-// optimization only: losing it (restart) re-runs the barrier, whose fast path answers from the
-// passive's own state. A confirmed fact never becomes false (the passive never deletes on a
-// barrier pull), so entries never need invalidation; the cache is bounded and evicts FIFO.
+// confirmedCache is the in-memory record of which MEMBER confirmed which transition (SRV-MEMBER).
+// Entries are keyed by (requester cluster, run, VT, confirming member): a confirmation is a fact
+// about one member, never about "the passives" as a whole, so a confirmation collected while the
+// namespace's replica set was {B} can never satisfy a barrier after C joins. Release decisions
+// recompute "every CURRENT member except me (and the author, G17) confirmed" at gate time.
+//
+// It is an optimization only: losing it (restart) re-runs the barrier, whose fast path answers from
+// the passive's own state. A confirmed fact never becomes false (the passive never deletes on a
+// barrier pull), so entries need no invalidation. The cache is lock-striped (all shards of a host
+// share it) and each stripe evicts FIFO from a fixed ring (no per-op allocation).
+type confirmKey struct {
+	requester, namespaceID, workflowID, runID, member string
+	version, count                                    int64
+}
+
+const confirmStripes = 64
+
+type confirmStripe struct {
+	mu   sync.Mutex
+	set  map[confirmKey]struct{}
+	ring []confirmKey
+	next int
+	full bool
+}
+
 type confirmedCache struct {
-	mu    sync.Mutex
-	max   int
-	set   map[string]struct{}
-	order []string
+	stripes [confirmStripes]confirmStripe
+	n       atomic.Int64 // entries, for the gauge (no stripe locks on the hot path)
 }
 
 func newConfirmedCache(maxEntries int) *confirmedCache {
-	return &confirmedCache{max: maxEntries, set: make(map[string]struct{})}
+	c := &confirmedCache{}
+	per := max(maxEntries/confirmStripes, 1)
+	for i := range c.stripes {
+		c.stripes[i].set = make(map[confirmKey]struct{}, per)
+		c.stripes[i].ring = make([]confirmKey, per)
+	}
+	return c
 }
 
-func (c *confirmedCache) has(k string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, ok := c.set[k]
+func (c *confirmedCache) stripe(k confirmKey) *confirmStripe {
+	// FNV-1a over the run id and transition count: cheap and spreads one workflow's transitions.
+	h := uint32(2166136261)
+	for i := 0; i < len(k.runID); i++ {
+		h = (h ^ uint32(k.runID[i])) * 16777619
+	}
+	h = (h ^ uint32(k.count)) * 16777619
+	return &c.stripes[h%confirmStripes]
+}
+
+func (c *confirmedCache) has(k confirmKey) bool {
+	s := c.stripe(k)
+	s.mu.Lock()
+	_, ok := s.set[k]
+	s.mu.Unlock()
 	return ok
 }
 
-func (c *confirmedCache) add(k string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.set[k]; ok {
+func (c *confirmedCache) add(k confirmKey) {
+	s := c.stripe(k)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.set[k]; ok {
 		return
 	}
-	c.set[k] = struct{}{}
-	c.order = append(c.order, k)
-	for len(c.order) > c.max {
-		delete(c.set, c.order[0])
-		c.order = c.order[1:]
+	if s.full {
+		delete(s.set, s.ring[s.next])
+	} else {
+		c.n.Add(1)
+	}
+	s.ring[s.next] = k
+	s.set[k] = struct{}{}
+	s.next++
+	if s.next == len(s.ring) {
+		s.next, s.full = 0, true
 	}
 }
 
-func (c *confirmedCache) size() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.set)
-}
+func (c *confirmedCache) size() int { return int(c.n.Load()) }
 
 func (c *confirmedCache) reset() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.set = make(map[string]struct{})
-	c.order = nil
+	for i := range c.stripes {
+		s := &c.stripes[i]
+		s.mu.Lock()
+		s.set = make(map[confirmKey]struct{}, len(s.ring))
+		s.next, s.full = 0, false
+		s.mu.Unlock()
+	}
+	c.n.Store(0)
 }
 
-// The cache and singleflight group are process-wide; keys include the cluster name so that
-// in-process multi-cluster tests don't share confirmations.
+// The cache and singleflight group are process-wide; keys include the requester cluster name so
+// that in-process multi-cluster tests don't share confirmations.
 var (
 	cache  = newConfirmedCache(200_000)
 	flight singleflight.Group
@@ -76,13 +120,60 @@ var (
 // ResetConfirmedCacheForTest drops every in-memory confirmation (simulates a restart).
 func ResetConfirmedCacheForTest() { cache.reset() }
 
-func cacheKey(cluster string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s", cluster, key.NamespaceID, key.WorkflowID, key.RunID, FormatVT(vt))
+func confirmKeyOf(requester string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition, member string) confirmKey {
+	return confirmKey{requester: requester, namespaceID: key.NamespaceID, workflowID: key.WorkflowID, runID: key.RunID,
+		member: member, version: vt.GetNamespaceFailoverVersion(), count: vt.GetTransitionCount()}
 }
 
-// IsConfirmed reports whether the passive confirmed vt of the run (in-memory record).
-func IsConfirmed(cluster string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition) bool {
-	return cache.has(cacheKey(cluster, key, vt))
+// MemberConfirmed reports whether member confirmed vt of the run to requester (in-memory record).
+func MemberConfirmed(requester string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition, member string) bool {
+	return cache.has(confirmKeyOf(requester, key, vt, member))
+}
+
+// RequiredConfirmers returns the members of the namespace's CURRENT replica set (per ns, which the
+// caller must read fresh from the registry) that must confirm a transition before requester releases
+// it: every member except requester itself and, when given, the transition's author (G17: the author
+// had it when it wrote it).
+func RequiredConfirmers(ns *namespace.Namespace, workflowID, requester, author string) []string {
+	var out []string
+	for _, c := range ns.ClusterNames(workflowID) {
+		if c != requester && c != author {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// IsConfirmed reports whether every required member of the namespace's current replica set confirmed
+// vt of the run, from memory or from the barrier's durable per-member record (durable may be nil).
+// author excludes the transition's author ("" = none). An empty requirement is NOT a confirmation
+// (the caller decides what an unreplicated namespace means).
+func IsConfirmed(requester string, ns *namespace.Namespace, key definition.WorkflowKey, vt *persistencespb.VersionedTransition,
+	durable []string, author string) bool {
+	if ns == nil {
+		return false
+	}
+	required := RequiredConfirmers(ns, key.WorkflowID, requester, author)
+	if len(required) == 0 {
+		return false
+	}
+	for _, m := range required {
+		if !slices.Contains(durable, m) && !MemberConfirmed(requester, key, vt, m) {
+			return false
+		}
+	}
+	return true
+}
+
+// ConfirmedMembers returns the members of required that confirmed vt (in memory), for the durable record.
+func ConfirmedMembers(requester string, key definition.WorkflowKey, vt *persistencespb.VersionedTransition, required []string) []string {
+	var out []string
+	for _, m := range required {
+		if MemberConfirmed(requester, key, vt, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // RemoteAdminClients resolves admin clients of remote clusters.
@@ -100,6 +191,9 @@ type EnsureRequest struct {
 	CurrentCluster string
 	Timeout        time.Duration
 	Purpose        string // barrier key ("start", "act-dispatch/5", ...), for logs
+	// Author, when set, is the cluster that wrote VT (receiving-side release, G17). It is never asked:
+	// it had the transition when it wrote it.
+	Author string
 }
 
 // ErrNoPassive is returned when the namespace has no other cluster to confirm with.
@@ -126,12 +220,16 @@ func Ensure(
 	logger log.Logger,
 	req EnsureRequest,
 ) (enumsspb.EnsureReplicatedResult, error) {
-	k := cacheKey(req.CurrentCluster, req.Key, req.VT)
-	if cache.has(k) {
-		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
+	// Members of the CURRENT replica set (req.Namespace) that still have to confirm VT. Members that
+	// already confirmed it (per-member record) are not asked again, so a member that joined later
+	// (migration / passive migration) is the only one asked.
+	var missing []string
+	for _, m := range RequiredConfirmers(req.Namespace, req.Key.WorkflowID, req.CurrentCluster, req.Author) {
+		if !MemberConfirmed(req.CurrentCluster, req.Key, req.VT, m) {
+			missing = append(missing, m)
+		}
 	}
-	passives := PassiveClusters(req.Namespace, req.Key.WorkflowID, req.CurrentCluster)
-	if len(passives) == 0 {
+	if len(missing) == 0 {
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
 	}
 	// Only a cluster that believes it is active (per its OWN namespace view) issues EnsureReplicated.
@@ -144,21 +242,43 @@ func Ensure(
 			detail: "this cluster is not active in its own namespace view: no EnsureReplicated issued"})
 		return enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, nil
 	}
-	v, err, shared := flight.Do(k, func() (any, error) {
+	// The flight key includes the members asked: callers with different replica-set views never share
+	// a result (a caller that must also hear from C never takes an OK that only B gave).
+	flightKey := req.CurrentCluster + "|" + req.Key.NamespaceID + "|" + req.Key.WorkflowID + "|" + req.Key.RunID + "|" +
+		FormatVT(req.VT) + "|" + strings.Join(missing, ",")
+	// The shared round trip must not die with whichever caller happened to start it: it runs on a
+	// context detached from the caller's cancellation and bounded by the RPC timeout; each caller
+	// still returns as soon as its own context ends.
+	flightCtx := ctx
+	if req.Timeout > 0 {
+		flightCtx = context.WithoutCancel(ctx)
+	}
+	ch := flight.DoChan(flightKey, func() (any, error) {
 		start := time.Now()
 		nsTag := metrics.NamespaceTag(req.Namespace.Name().String())
+		results := make([]enumsspb.EnsureReplicatedResult, len(missing))
+		errs := make([]error, len(missing))
+		var wg sync.WaitGroup
+		for i, passive := range missing {
+			metrics.SyncReplicationBarrierRequests.With(metricsHandler).Record(1, nsTag)
+			if len(missing) == 1 {
+				results[i], errs[i] = ensureOne(flightCtx, clients, passive, req)
+				continue
+			}
+			wg.Go(func() { results[i], errs[i] = ensureOne(flightCtx, clients, passive, req) })
+		}
+		wg.Wait()
 		result := enumsspb.ENSURE_REPLICATED_RESULT_OK
 		var firstErr error
-		for _, passive := range passives {
-			metrics.SyncReplicationBarrierRequests.With(metricsHandler).Record(1, nsTag)
-			r, err := ensureOne(ctx, clients, passive, req)
-			if err != nil && firstErr == nil {
-				firstErr = err
+		for i := range missing {
+			r := results[i]
+			if errs[i] != nil && firstErr == nil {
+				firstErr = errs[i]
 			}
+			metrics.SyncReplicationBarrierResult.With(metricsHandler).Record(1, nsTag, metrics.StringTag("result", r.String()))
 			if r != enumsspb.ENSURE_REPLICATED_RESULT_OK {
 				result = r
 			}
-			metrics.SyncReplicationBarrierResult.With(metricsHandler).Record(1, nsTag, metrics.StringTag("result", r.String()))
 		}
 		metrics.SyncReplicationBarrierLatency.With(metricsHandler).Record(time.Since(start), nsTag)
 		detail := ""
@@ -167,25 +287,39 @@ func Ensure(
 		}
 		logDecision(logger, decision{event: "active.barrier", key: req.Key, vt: req.VT, purpose: req.Purpose,
 			latency: time.Since(start), result: result.String(), detail: detail})
+		// Crash/deadline window between "passive confirmed" and "active recorded it".
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
-			// Crash/deadline window between "passive confirmed" and "active recorded it".
-			if err := fault(ctx, req.CurrentCluster, ActiveAfterOKBeforeCache, req.Key.NamespaceID, req.Key); err != nil {
+			if err := fault(flightCtx, req.CurrentCluster, ActiveAfterOKBeforeCache, req.Key.NamespaceID, req.Key); err != nil {
 				return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err
 			}
-			cache.add(k)
+		}
+		// Per-member record: every member that answered OK is recorded, even if another did not (its
+		// next attempt only asks the rest).
+		for i, passive := range missing {
+			if results[i] == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+				cache.add(confirmKeyOf(req.CurrentCluster, req.Key, req.VT, passive))
+			}
+		}
+		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
 			rescheduler.confirmed(req.Key.NamespaceID)
 		}
 		return result, firstErr
 	})
-	r, _ := v.(enumsspb.EnsureReplicatedResult)
-	if shared {
+	var res singleflight.Result
+	select {
+	case res = <-ch:
+	case <-ctx.Done():
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, ctx.Err()
+	}
+	r, _ := res.Val.(enumsspb.EnsureReplicatedResult)
+	if res.Shared {
 		logDecision(logger, decision{event: "active.barrier", key: req.Key, vt: req.VT, purpose: req.Purpose,
 			result: r.String(), detail: "result shared with concurrent barrier callers (singleflight)"})
 	}
 	if r == enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
 		r = enumsspb.ENSURE_REPLICATED_RESULT_ERROR
 	}
-	return r, err
+	return r, res.Err
 }
 
 func ensureOne(ctx context.Context, clients RemoteAdminClients, passive string, req EnsureRequest) (enumsspb.EnsureReplicatedResult, error) {

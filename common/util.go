@@ -863,13 +863,10 @@ func IsRetryableRPCError(err error) bool {
 	}
 }
 
-// SyncReplicationUnconfirmedPrefix prefixes the Unavailable message of a sync replication request
-// whose barrier was not confirmed in time (outcome unknown). Such errors are retried by the caller,
-// never inside the server.
-const SyncReplicationUnconfirmedPrefix = "ReplicationUnconfirmed:"
-
-// IsSyncReplicationUnconfirmedError reports whether err is a sync replication "unconfirmed" error.
+// IsSyncReplicationUnconfirmedError reports whether err is a sync replication "unconfirmed" error
+// (outcome unknown). Such errors are retried by the caller with the same request id, never inside
+// the server.
 func IsSyncReplicationUnconfirmedError(err error) bool {
-	var u *serviceerror.Unavailable
-	return errors.As(err, &u) && strings.HasPrefix(u.Message, SyncReplicationUnconfirmedPrefix)
+	_, ok := errors.AsType[*serviceerrors.SyncReplicationUnconfirmed](err)
+	return ok
 }

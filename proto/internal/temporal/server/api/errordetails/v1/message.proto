@@ -63,3 +63,17 @@ message StalePartitionCountsFailure {}
 // FlowControlBlockedFailure indicates that the task was blocked by a flow control limiter and
 // should be spooled to backlog.
 message FlowControlBlockedFailure {}
+
+// SyncReplicationUnavailableFailure: a sync replication request was rejected BEFORE commit because
+// the passive replica is known to be degraded and the request asked for OnUnavailable=FAIL. Nothing
+// was committed by this attempt. It is a "FailedPrecondition" error.
+message SyncReplicationUnavailableFailure {}
+
+// SyncReplicationUnconfirmedFailure: a sync replication request was committed on the active cluster
+// but the passive did not confirm it before the deadline; the outcome is unknown (retry with the same
+// request id). It is an "Unavailable" error and must not be retried inside the server.
+message SyncReplicationUnconfirmedFailure {}
+
+// SyncReplicationBusyFailure: a replicated signal was rejected before commit because a workflow task
+// is in flight (in-flight policy "reject"); the caller retries. It is a "ResourceExhausted" error.
+message SyncReplicationBusyFailure {}

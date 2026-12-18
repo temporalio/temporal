@@ -206,7 +206,9 @@ func finishStart(
 		}
 	}
 	*confirmedVT = b.GetVersionedTransition()
-	if status, done := statusOf(LocalReleaseByAuthor(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, BarrierAuthor(shard, key, KeyStart, b), history, shard.GetTimeSource().Now())); done {
+	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: KeyStart, Barrier: b,
+		History: history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
+	if status, done := statusOf(verdict.Reason); done {
 		return status, nil
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
@@ -249,7 +251,8 @@ func finishStart(
 		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Purpose:        KeyStart,
-			Namespace:      nsEntry,
+			Author:         verdict.NeedsMembersExcept,
+			Namespace:      CurrentView(shard, nsEntry),
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
 			VT:             b.GetVersionedTransition(),
@@ -333,6 +336,7 @@ func clone(b *persistencespb.ReplicationBarrier) *persistencespb.ReplicationBarr
 		AsyncReleased:       b.GetAsyncReleased(),
 		OriginCluster:       b.GetOriginCluster(),
 		Confirmed:           b.GetConfirmed(),
+		ConfirmedClusters:   b.GetConfirmedClusters(),
 	}
 }
 
@@ -382,6 +386,16 @@ func MaskUnconfirmedClose(
 ) *historyservice.GetMutableStateResponse {
 	if resp == nil || resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING ||
 		resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+		return resp
+	}
+	// Feature off for the namespace (or a namespace that does not exist here): nothing can be held, and
+	// the read path must not pay for an extra workflow lock (PERF-OFF). The gate's own kill switch
+	// releases every barrier in that case, so this is exactly equivalent.
+	if shard == nil || shard.GetConfig().EnableSyncReplication == nil {
+		return resp
+	}
+	if ns, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(namespaceID)); err != nil ||
+		!shard.GetConfig().EnableSyncReplication(ns.Name().String()) {
 		return resp
 	}
 	key := definition.NewWorkflowKey(namespaceID, resp.GetExecution().GetWorkflowId(), resp.GetExecution().GetRunId())

@@ -259,7 +259,9 @@ func finishUpdate(
 	if purpose == "" {
 		purpose = "update-reply/" + resp.UpdateID
 	}
-	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, t.history, shard.GetTimeSource().Now())); done {
+	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: purpose, Barrier: b,
+		History: t.history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
+	if status, done := statusOf(verdict.Reason); done {
 		return status, nil
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
@@ -290,7 +292,7 @@ func finishUpdate(
 		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Purpose:        purpose,
-			Namespace:      nsEntry,
+			Namespace:      CurrentView(shard, nsEntry),
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
 			VT:             b.GetVersionedTransition(),

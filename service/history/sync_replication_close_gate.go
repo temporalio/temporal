@@ -2,6 +2,9 @@ package history
 
 import (
 	"context"
+	"errors"
+
+	"go.temporal.io/api/serviceerror"
 
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/namespace"
@@ -27,12 +30,12 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	}
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, shard, cache, task)
 	if err != nil {
-		return nil // the task's own processing reports it
+		return closeGateLoadError(err)
 	}
 	ms, err := weContext.LoadMutableState(ctx, shard)
 	if err != nil || ms == nil {
-		release(nil)
-		return nil
+		release(err)
+		return closeGateLoadError(err)
 	}
 	// A close barrier exists only on a closed run (it is added by the closing transaction).
 	info := ms.GetExecutionInfo()
@@ -59,12 +62,12 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 func syncReplicationCloseGateRecheck(ctx context.Context, shard historyi.ShardContext, cache wcache.Cache, task tasks.Task) error {
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, shard, cache, task)
 	if err != nil {
-		return nil
+		return closeGateLoadError(err)
 	}
 	ms, err := weContext.LoadMutableState(ctx, shard)
 	if err != nil || ms == nil {
-		release(nil)
-		return nil
+		release(err)
+		return closeGateLoadError(err)
 	}
 	info := ms.GetExecutionInfo()
 	key := definition.NewWorkflowKey(task.GetNamespaceID(), task.GetWorkflowID(), task.GetRunID())
@@ -74,5 +77,18 @@ func syncReplicationCloseGateRecheck(ctx context.Context, shard historyi.ShardCo
 		return consts.ErrTaskRetry
 	}
 	return nil
+}
 
+// closeGateLoadError: the gate fails CLOSED (SRV-FAILOPEN). A transient error loading the run must not
+// let a close consumer through unchecked (the task's own processing could succeed a moment later and
+// act on an unconfirmed close). NotFound passes: the run is gone (or never existed here), so the
+// task's own processing finds nothing to act on.
+func closeGateLoadError(err error) error {
+	if err == nil {
+		return consts.ErrTaskRetry // no mutable state and no error: retry rather than guess
+	}
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil
+	}
+	return err
 }

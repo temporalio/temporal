@@ -107,7 +107,6 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
-	"google.golang.org/grpc/metadata"
 )
 
 type (
@@ -790,17 +789,12 @@ func (e *historyEngineImpl) RequestCancelWorkflowExecution(
 	req *historyservice.RequestCancelWorkflowExecutionRequest,
 ) (resp *historyservice.RequestCancelWorkflowExecutionResponse, retError error) {
 	// Replicated cancel request (SIG-3): only a history-to-history request from a replicated
-	// RequestCancelExternal carries the option, in internal gRPC metadata (the API has no header).
-	md, _ := metadata.FromIncomingContext(ctx)
-	vals := md.Get(syncreplication.RequestMetadataKey)
-	if len(vals) == 0 {
+	// RequestCancelExternal carries the options, in the internal request (the public API has no header).
+	sr := req.GetSyncReplication()
+	if sr == nil {
 		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
 	}
-	opts, isSync, err := commonsyncreplication.FromHeader(&commonpb.Header{Fields: map[string]*commonpb.Payload{
-		commonsyncreplication.HeaderKey: {Data: []byte(vals[0])}}})
-	if err != nil || !isSync {
-		return requestcancelworkflow.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
-	}
+	opts := commonsyncreplication.OptionsFromInternal(sr)
 	nsEntry, err := e.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
 	if err != nil {
 		return nil, err

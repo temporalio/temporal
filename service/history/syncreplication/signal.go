@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/service/history/api"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -42,17 +43,13 @@ const (
 	SignalInFlightReject = "reject"
 
 	// BusyPrefix prefixes the ResourceExhausted message of a SignalInFlightReject rejection.
-	BusyPrefix = "ReplicationBusy:"
+	BusyPrefix = serviceerrors.SyncReplicationBusyPrefix
 )
 
 // NewBusyError is the pre-commit rejection of a replicated signal while a workflow task is in flight
 // (policy "reject"). Nothing was committed; the caller retries (BUSY_WORKFLOW).
 func NewBusyError() error {
-	return &serviceerror.ResourceExhausted{
-		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
-		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
-		Message: BusyPrefix + " a workflow task is in flight; the replicated signal was not committed, retry",
-	}
+	return serviceerrors.NewSyncReplicationBusy("a workflow task is in flight; the replicated signal was not committed, retry")
 }
 
 // SignalsEnabled reports whether replicated signals apply to the namespace.
@@ -238,7 +235,7 @@ func finishSignal(
 		return enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK, nil
 	}
 	current := shard.GetClusterMetadata().GetCurrentClusterName()
-	if IsConfirmed(current, key, call.TargetVT) {
+	if IsConfirmed(current, CurrentView(shard, nsEntry), key, call.TargetVT, nil, "") {
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
@@ -264,7 +261,7 @@ func finishSignal(
 		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
 			Purpose:        commonsr.KeySignal,
-			Namespace:      nsEntry,
+			Namespace:      CurrentView(shard, nsEntry),
 			Key:            key,
 			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
 			VT:             call.TargetVT,
@@ -305,11 +302,6 @@ func finishSignal(
 		"the signal was committed on the active cluster but the passive did not confirm it in time; " +
 			"retry with the same request id (it dedupes and re-runs the confirmation)")
 }
-
-// RequestMetadataKey is the internal gRPC metadata key that marks a history-to-history request as
-// replicated when its public request has no header to carry the option (RequestCancelExternal,
-// SIG-3). Value: the same JSON as the __temporal_replication header payload.
-const RequestMetadataKey = "temporal-internal-replication"
 
 // TagReappliedSignals implements TLA rule tagReapply: a replicated signal (its event header carries
 // the replication option) reapplied from a losing branch onto the active is a replicated signal here

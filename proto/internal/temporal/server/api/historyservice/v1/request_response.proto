@@ -622,6 +622,15 @@ message RequestCancelWorkflowExecutionRequest {
   int64 external_initiated_event_id = 3;
   temporal.api.common.v1.WorkflowExecution external_workflow_execution = 4;
   bool child_workflow_only = 5;
+  // Set by a sync-replicated run's RequestCancelExternal transfer task: the target's cancel request is
+  // itself replicated (the public request has no header to carry it).
+  SyncReplicationOptions sync_replication = 6;
+}
+
+// SyncReplicationOptions are the sync replication options of a history-to-history request.
+message SyncReplicationOptions {
+  temporal.server.api.enums.v1.SyncReplicationOnUnavailable on_unavailable = 1;
+  google.protobuf.Duration timeout = 2;
 }
 
 message RequestCancelWorkflowExecutionResponse {}
