@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/metrics"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/mockapi/workflowservicemock/v1"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -199,11 +200,15 @@ func TestInvokerStartPacing_DeadlineExhaustingStartsAreBackedOff(t *testing.T) {
 	}
 }
 
-// INV-CHAOS3: a transient overload error is retried with backoff and the same request id, bounded by the attempt cap, and the action is
+// INV-CHAOS3: a sync start whose outcome is Unconfirmed (SURF-C-4), or a transient overload error,
+// is retried with backoff and the same request id, bounded by the attempt cap, and the action is
 // recorded once a retry confirms (the server dedupes the request id onto the committed run).
 func TestInvokerStartPacing_TransientAndUnconfirmedRetriedThenConfirmed(t *testing.T) {
 	t.Parallel()
 	for name, mkErr := range map[string]func() error{
+		"unconfirmed": func() error {
+			return serviceerrors.NewSyncReplicationUnconfirmed("the passive did not confirm in time")
+		},
 		"unavailable": func() error { return serviceerror.NewUnavailable("System Persistence Max QPS Reached.") },
 		"resource-exhausted": func() error {
 			return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED, Message: "System Persistence Max QPS Reached."}

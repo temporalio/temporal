@@ -857,7 +857,13 @@ func isRetryableError(err error) bool {
 	return !errors.Is(err, errRetryLimitExceeded) &&
 		(rateLimited ||
 			common.IsServiceTransientError(err) ||
-			common.IsContextDeadlineExceededErr(err))
+			common.IsContextDeadlineExceededErr(err) ||
+			// SURF-C-4: a sync start that committed but was not confirmed in time is retried
+			// like any transient failure (backed off, bounded by InvokerMaxStartAttempts) with
+			// the same request id, so the retry dedupes onto the committed run and re-runs the
+			// barrier. IsServiceTransientError excludes it only to keep the server's internal
+			// RPC retries from re-running the barrier inside one call.
+			common.IsSyncReplicationUnconfirmedError(err))
 }
 
 func newRateLimitedError(delay time.Duration) error {
