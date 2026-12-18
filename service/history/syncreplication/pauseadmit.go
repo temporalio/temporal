@@ -6,12 +6,12 @@ import (
 	"sync"
 	"time"
 
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/service/history/api"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -119,12 +119,11 @@ func AdmitQueueLen(cluster, namespaceID, workflowID string) int {
 }
 
 // NewPauseBusyError is the pre-commit rejection of a replicated signal that was not admitted within its timeout.
+// It is the typed SRV-ERR busy error (ResourceExhausted/BUSY_WORKFLOW + SyncReplicationBusyFailure detail), so
+// IsBusyError recognizes it in-process and across RPCs (INV-SIG4-1: it used to be a bare ResourceExhausted that
+// only a message match recognized).
 func NewPauseBusyError() error {
-	return &serviceerror.ResourceExhausted{
-		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
-		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
-		Message: BusyPrefix + " the run's next workflow task is held waiting for the passive to confirm earlier replicated signals; this replicated signal was not admitted within its timeout and was NOT written, retry",
-	}
+	return serviceerrors.NewSyncReplicationBusy("the run's next workflow task is held waiting for the passive to confirm earlier replicated signals; this replicated signal was not admitted within its timeout and was NOT written, retry")
 }
 
 // PauseAdmit waits, before a replicated signal's transaction, until the signal may be admitted (pauseAdmit +

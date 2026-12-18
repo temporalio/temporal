@@ -1,10 +1,14 @@
 package syncreplication
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	commonsr "go.temporal.io/server/common/syncreplication"
 )
 
 // fifoAdmit: only the head of a workflow's queue is considered; removing the head admits the next in arrival order,
@@ -47,4 +51,19 @@ func TestNotifyAdmitWakesWaiters(t *testing.T) {
 	}
 	NotifyAdmit("B", "ns", "wf-notify") // other cluster: no queue, no panic
 	admitRemove(k, tk)
+}
+
+// INV-SIG4-1: the pauseAdmit rejection is the typed SRV-ERR busy error, recognized by IsBusyError in-process and
+// after a gRPC round trip (it used to be a bare ResourceExhausted that only a message match recognized), and it
+// keeps the public busy-workflow shape (ResourceExhausted, cause BUSY_WORKFLOW, "ReplicationBusy:" prefix).
+func TestPauseBusyErrorIsTypedBusy(t *testing.T) {
+	err := NewPauseBusyError()
+	require.True(t, commonsr.IsBusyError(err))
+	wire := serviceerror.FromStatus(serviceerror.ToStatus(err))
+	require.True(t, commonsr.IsBusyError(wire), "typed across RPCs")
+	var re *serviceerror.ResourceExhausted
+	require.ErrorAs(t, wire, &re)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW, re.Cause)
+	require.True(t, strings.HasPrefix(re.Message, BusyPrefix))
+	require.False(t, commonsr.IsUnconfirmedError(wire), "busy is pre-commit: never reported as unconfirmed")
 }

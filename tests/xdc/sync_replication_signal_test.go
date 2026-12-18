@@ -621,10 +621,15 @@ func (s *SyncReplicationTestSuite) TestSignal_TagReapply() {
 	s.True(taskHasSignal(task, "reapplied"))
 }
 
-// SIG-4 on the CLOSED-winner (reset) path: unconfirmed signal s1 (and another unconfirmed signal) on A;
+// SIG-4 on the CLOSED-winner (reset) path: unconfirmed replicated signal s1 and another signal ("other") on A;
 // forced failover; the client's same-request-id retry of s1 is confirmed on B; B's run closes; A's losing
 // branch is then reapplied through the reset path (the closed winner is reset to accept "other"). s1 must be
 // delivered exactly once in the reset run.
+//
+// "other" is sent ASYNC (INV-SIG4-1): with pauseAdmit (SURF-W-PAUSEADMIT, default on) a second REPLICATED
+// signal cannot be written while s1's consuming workflow task is held by the signal barrier (the passive is
+// down, so the hold cannot lift): it waits uncommitted and is rejected with ReplicationBusy, NOT written. The
+// test asserts exactly that, then puts "other" on A's losing branch as an async signal (no barrier, never paused).
 func (s *SyncReplicationTestSuite) TestSignal_ClosedWinnerResetReapplyDedupesByRequestID() {
 	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
 	defer cancel()
@@ -639,13 +644,20 @@ func (s *SyncReplicationTestSuite) TestSignal_ClosedWinnerResetReapplyDedupesByR
 	r := s.syncSignal(ctx, 0, ns.Name, wfID, reqID, "s1-signal", "fail", 500)
 	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
 	r = s.syncSignal(ctx, 0, ns.Name, wfID, otherID, "other", "fail", 500)
-	s.Require().True(commonsr.IsUnconfirmedError(r.err), "%v", r.err)
+	s.Require().True(commonsr.IsBusyError(r.err), "pauseAdmit: a replicated signal behind a held WFT is ReplicationBusy, got %v", r.err)
+	s.EqualValues(1, s.signalCountOn(ctx, 0, ns.Name, wfID, runID), "pauseAdmit: the busy signal was NOT written")
+	_, err := s.clusters[0].FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID}, SignalName: "other",
+		RequestId: otherID, Identity: "sync-replication-test", // async: no sync header
+	})
+	s.Require().NoError(err)
+	s.EqualValues(2, s.signalCountOn(ctx, 0, ns.Name, wfID, runID), "the async signal is on A's (losing) branch")
 
 	s.failoverToNewActiveCluster(ctx, ns.Name)
 	up()
 	retry := s.syncSignal(ctx, 1, ns.Name, wfID, reqID, "s1-signal", "fail", 5000)
 	s.Require().NoError(retry.err)
-	_, err := s.clusters[1].FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+	_, err = s.clusters[1].FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
 		Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}, Reason: "winner closes",
 	})
 	s.Require().NoError(err)
