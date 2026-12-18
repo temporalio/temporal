@@ -131,6 +131,7 @@ func clientProviderFactory(
 	rpcFactory common.RPCFactory,
 	httpClientTransportInstrumenter telemetry.HTTPClientTransportInstrumenter,
 	failpoints *failpoint.Registry,
+	config *Config,
 ) (ClientProvider, error) {
 	cl, err := rpcFactory.CreateLocalFrontendHTTPClient()
 	if err != nil {
@@ -154,6 +155,7 @@ func clientProviderFactory(
 	return func(ctx context.Context, namespaceID string, entry *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
 		var url string
 		var targetNamespaceID string
+		var encodeUserHeaders bool
 		var httpClient *http.Client
 		switch variant := entry.Endpoint.Spec.Target.Variant.(type) {
 		case *persistencespb.NexusEndpointTarget_External_:
@@ -167,6 +169,7 @@ func clientProviderFactory(
 			url = cl.BaseURL() + "/" + commonnexus.RouteDispatchNexusTaskByEndpoint.Path(entry.Id)
 			httpClient = &cl.Client
 			targetNamespaceID = variant.Worker.GetNamespaceId()
+			encodeUserHeaders = config.EncodeUserHeadersForWorkerTargets()
 		default:
 			return nil, serviceerror.NewInternal("got unexpected endpoint target")
 		}
@@ -199,10 +202,11 @@ func clientProviderFactory(
 		httpCaller = httpFaults.Wrap(namespace.ID(namespaceID), httpCaller)
 
 		return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
-			BaseURL:    url,
-			Service:    service,
-			HTTPCaller: httpCaller,
-			Serializer: commonnexus.PayloadSerializer,
+			BaseURL:           url,
+			Service:           service,
+			HTTPCaller:        httpCaller,
+			Serializer:        commonnexus.PayloadSerializer,
+			EncodeUserHeaders: encodeUserHeaders,
 		})
 	}, nil
 }

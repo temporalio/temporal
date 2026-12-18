@@ -379,7 +379,7 @@ func (s *NexusRequestForwardingSuite) TestCancelOperationForwardedFromStandbyToA
 
 			handle, err := nexusClient.NewOperationHandle("operation", "id")
 			require.NoError(t, err)
-			err = handle.Cancel(ctx, nexus.CancelOperationOptions{Header: tc.header})
+			err = handle.Cancel(ctx, nexus.CancelOperationOptions{Header: tc.header}, nil)
 			tc.assertion(t, err, activeCapture.Snapshot(), passiveCapture.Snapshot())
 		})
 	}

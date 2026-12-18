@@ -183,6 +183,12 @@ StartNexusOperationExecution requests with "nexus_header" keys that start with a
 Rejections are counted via the nexus_header_prefix_usage metric with rejected=true.`,
 )
 
+var EncodeUserHeadersForWorkerTargets = dynamicconfig.NewGlobalBoolSetting(
+	"nexusoperation.encodeUserHeadersForWorkerTargets",
+	false,
+	`Encode user Nexus headers under reserved Temporal HTTP header names for worker targets.`,
+)
+
 // convertHeaderPrefixes lower-cases the configured header prefixes and drops empty ones, which would otherwise match
 // every header key.
 func convertHeaderPrefixes(in any) ([]string, error) {
@@ -311,6 +317,7 @@ type Config struct {
 	DisallowedOperationHeaders                 dynamicconfig.TypedPropertyFn[[]string]
 	TrackedHeaderPrefixes                      dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
 	RejectedHeaderPrefixes                     dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
+	EncodeUserHeadersForWorkerTargets          dynamicconfig.BoolPropertyFn
 	MaxOperationScheduleToCloseTimeout         dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	PayloadSizeLimit                           dynamicconfig.IntPropertyFnWithNamespaceFilter
 	CallbackURLTemplate                        dynamicconfig.TypedPropertyFn[*template.Template]
@@ -349,6 +356,7 @@ func configProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		DisallowedOperationHeaders:                 DisallowedOperationHeaders.Get(dc),
 		TrackedHeaderPrefixes:                      TrackedHeaderPrefixes.Get(dc),
 		RejectedHeaderPrefixes:                     RejectedHeaderPrefixes.Get(dc),
+		EncodeUserHeadersForWorkerTargets:          EncodeUserHeadersForWorkerTargets.Get(dc),
 		MaxOperationScheduleToCloseTimeout:         MaxOperationScheduleToCloseTimeout.Get(dc),
 		PayloadSizeLimit:                           dynamicconfig.BlobSizeLimitError.Get(dc),
 		PayloadSizeLimitWarn:                       dynamicconfig.BlobSizeLimitWarn.Get(dc),

@@ -31,6 +31,8 @@ type HTTPClientOptions struct {
 	// A [FailureConverter] to convert a [Failure] instance to and from an [error]. Defaults to
 	// [DefaultFailureConverter].
 	FailureConverter FailureConverter
+	// EncodeUserHeaders encodes the separately supplied user headers under reserved Temporal wire headers.
+	EncodeUserHeaders bool
 }
 
 // User-Agent header set on HTTP requests.
@@ -145,8 +147,9 @@ func (c *baseHTTPClient) bestEffortHandlerErrorFromResponse(response *http.Respo
 // [Nexus HTTP API]: https://github.com/nexus-rpc/api
 type HTTPClient struct {
 	baseHTTPClient
-	service        string
-	serviceBaseURL *url.URL
+	service           string
+	serviceBaseURL    *url.URL
+	encodeUserHeaders bool
 }
 
 // NewHTTPClient creates a new [HTTPClient] from provided [HTTPClientOptions].
@@ -182,8 +185,9 @@ func NewHTTPClient(options HTTPClientOptions) (*HTTPClient, error) {
 			failureConverter: options.FailureConverter,
 			httpCaller:       options.HTTPCaller,
 		},
-		serviceBaseURL: baseURL,
-		service:        options.Service,
+		serviceBaseURL:    baseURL,
+		service:           options.Service,
+		encodeUserHeaders: options.EncodeUserHeaders,
 	}, nil
 }
 
@@ -218,12 +222,14 @@ type ClientStartOperationResponse[T any] struct {
 //
 //  4. Any other error.
 //
+// User headers are passed separately from protocol headers in options.Header.
 // nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
 func (c *HTTPClient) StartOperation(
 	ctx context.Context,
 	operation string,
 	input any,
 	options nexus.StartOperationOptions,
+	userHeaders nexus.Header,
 ) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
 	var reader *nexus.Reader
 	var contentLength *int64
@@ -281,6 +287,13 @@ func (c *HTTPClient) StartOperation(
 		return nil, fmt.Errorf("failed to serialize links into header: %w", err)
 	}
 	addContextTimeoutToHTTPHeader(ctx, request.Header)
+	if c.encodeUserHeaders {
+		if err := addEncodedUserHeaderToHTTPHeader(userHeaders, request.Header); err != nil {
+			return nil, err
+		}
+	} else {
+		addNexusHeaderToHTTPHeader(userHeaders, request.Header)
+	}
 	addNexusHeaderToHTTPHeader(options.Header, request.Header)
 
 	response, err := c.httpCaller(request)
@@ -476,7 +489,7 @@ func getUnsuccessfulStateFromHeader(response *http.Response, body []byte) (nexus
 // It accepts input of type I and returns a [ClientStartOperationResponse] of type O, removing the need to consume the
 // [LazyValue] returned by the client method.
 func StartOperation[I, O any](ctx context.Context, client *HTTPClient, operation nexus.OperationReference[I, O], input I, request nexus.StartOperationOptions) (*ClientStartOperationResponse[O], error) {
-	result, err := client.StartOperation(ctx, operation.Name(), input, request)
+	result, err := client.StartOperation(ctx, operation.Name(), input, request, nil)
 	if err != nil {
 		return nil, err
 	}

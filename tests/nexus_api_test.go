@@ -555,7 +555,7 @@ func (s *NexusApiTestSuite) TestNexusCancelOperation_Outcomes(useTemporalFailure
 			header[nexus.HeaderRequestTimeout] = tc.timeout.String()
 		}
 
-		err = handle.Cancel(s.Context(), nexus.CancelOperationOptions{Header: header})
+		err = handle.Cancel(s.Context(), nexus.CancelOperationOptions{Header: header}, nil)
 
 		tc.assertion(s, err, headerCapture.lastHeaders)
 		s.NoError(s.Rcv(pollerErrCh))
