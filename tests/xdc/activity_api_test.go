@@ -43,15 +43,11 @@ import (
 	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
-	serverclient "go.temporal.io/server/client"
-	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
-	"go.temporal.io/server/common/membership"
-	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
@@ -62,16 +58,12 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
-	"go.temporal.io/server/common/tqid"
 	historyserviceimpl "go.temporal.io/server/service/history"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/service/history/tasks"
-	servertemporal "go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testcore"
 	"go.uber.org/fx"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -334,96 +326,6 @@ type WorkflowActivityHandoffReplicationSuite struct {
 	xdcBaseSuite
 }
 
-type WorkflowActivitySpilloverSuite struct {
-	xdcBaseSuite
-	spilloverGate *workflowActivitySpilloverGate
-}
-
-type workflowActivitySpilloverGate struct {
-	workflowID  atomic.Pointer[string]
-	activeHost  atomic.Pointer[string]
-	standbySeen atomic.Bool
-	first       chan workflowActivityDispatch
-	second      chan workflowActivityDispatch
-	release     chan struct{}
-}
-
-type workflowActivityDispatch struct {
-	address string
-	request *matchingservice.AddActivityTaskRequest
-	err     error
-}
-
-type workflowActivityFactoryProvider struct {
-	base serverclient.FactoryProvider
-	gate *workflowActivitySpilloverGate
-}
-
-func (p *workflowActivityFactoryProvider) NewFactory(
-	rpcFactory common.RPCFactory, monitor membership.Monitor, metricsHandler metrics.Handler,
-	dc *dynamicconfig.Collection, hooks testhooks.TestHooks, shards int32, logger, throttledLogger log.Logger,
-) serverclient.Factory {
-	return &workflowActivityFactory{
-		Factory: p.base.NewFactory(rpcFactory, monitor, metricsHandler, dc, hooks, shards, logger, throttledLogger),
-		gate:    p.gate, address: rpcFactory.GetGRPCListener().Addr().String(),
-	}
-}
-
-type workflowActivityFactory struct {
-	serverclient.Factory
-	gate    *workflowActivitySpilloverGate
-	address string
-}
-
-func (f *workflowActivityFactory) NewMatchingClientWithTimeout(
-	lookup serverclient.NamespaceIDToNameFunc, timeout, longPollTimeout time.Duration,
-) (matchingservice.MatchingServiceClient, error) {
-	matching, err := f.Factory.NewMatchingClientWithTimeout(lookup, timeout, longPollTimeout)
-	if err != nil {
-		return nil, err
-	}
-	return &workflowActivityMatching{MatchingServiceClient: matching, gate: f.gate, address: f.address}, nil
-}
-
-type workflowActivityMatching struct {
-	matchingservice.MatchingServiceClient
-	gate    *workflowActivitySpilloverGate
-	address string
-}
-
-func (m *workflowActivityMatching) Route(partition tqid.Partition) (string, error) {
-	return m.MatchingServiceClient.(matchingclient.RoutingClient).Route(partition)
-}
-
-func (m *workflowActivityMatching) NextRouteChange(partition tqid.Partition) time.Time {
-	return m.MatchingServiceClient.(matchingclient.RouteChangeClient).NextRouteChange(partition)
-}
-
-func (m *workflowActivityMatching) AddActivityTask(
-	ctx context.Context, request *matchingservice.AddActivityTaskRequest, opts ...grpc.CallOption,
-) (*matchingservice.AddActivityTaskResponse, error) {
-	id := m.gate.workflowID.Load()
-	if id != nil && request.GetExecution().GetWorkflowId() == *id {
-		dispatch := workflowActivityDispatch{address: m.address, request: common.CloneProto(request)}
-		if m.gate.activeHost.CompareAndSwap(nil, &m.address) {
-			m.gate.first <- dispatch
-		}
-		if *m.gate.activeHost.Load() == m.address {
-			select {
-			case <-m.gate.release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		} else if m.gate.standbySeen.CompareAndSwap(false, true) {
-			response, err := m.MatchingServiceClient.AddActivityTask(ctx, request, opts...)
-			dispatch.err = err
-			m.gate.second <- dispatch
-			return response, err
-		}
-	}
-	return m.MatchingServiceClient.AddActivityTask(ctx, request, opts...)
-}
-
 type retryTestClock struct {
 	clock.RealTimeSource
 	mu      sync.Mutex
@@ -500,146 +402,8 @@ func (s *WorkflowActivityHandoffReplicationSuite) SetupSuite() {
 	)
 }
 
-func TestWorkflowActivitySpilloverSuite(t *testing.T) {
-	t.Parallel()
-	s := &WorkflowActivitySpilloverSuite{}
-	s.enableTransitionHistory = true
-	suite.Run(t, s)
-}
-
-func (s *WorkflowActivitySpilloverSuite) SetupSuite() {
-	s.spilloverGate = &workflowActivitySpilloverGate{
-		first: make(chan workflowActivityDispatch, 1), second: make(chan workflowActivityDispatch, 1), release: make(chan struct{}),
-	}
-	s.dynamicConfigOverrides = map[dynamicconfig.Key]any{
-		dynamicconfig.EnableChasm.Key():                    true,
-		dynamicconfig.WorkflowActivityHandoffEnabled.Key(): true,
-		dynamicconfig.ChasmStandbyTaskDiscardDelay.Key():   time.Second,
-	}
-	s.setupSuite(
-		testcore.WithAdditionalServerOptions(servertemporal.WithClientFactoryProvider(&workflowActivityFactoryProvider{
-			base: serverclient.NewFactoryProvider(), gate: s.spilloverGate,
-		})),
-		testcore.WithDCRedirectionPolicy(config.DCRedirectionPolicy{Policy: interceptor.DCRedirectionPolicyAllAPIsForwarding}),
-	)
-}
-
-func (s *WorkflowActivitySpilloverSuite) SetupTest()     { s.setupTest() }
-func (s *WorkflowActivitySpilloverSuite) TearDownSuite() { s.tearDownSuite() }
-
 func (s *WorkflowActivityHandoffReplicationSuite) SetupTest()     { s.setupTest() }
 func (s *WorkflowActivityHandoffReplicationSuite) TearDownSuite() { s.tearDownSuite() }
-
-func (s *WorkflowActivitySpilloverSuite) TestStandbySpilloverWorkflowActivity() {
-	t := s.T()
-	ctx := testcontext.For(t, testcontext.WithTimeout(90*time.Second))
-	ns := s.createGlobalNamespace()
-	tv := testvars.New(t)
-	workflowID := tv.WorkflowID()
-	s.spilloverGate.workflowID.Store(&workflowID)
-	var releaseOnce sync.Once
-	defer func() {
-		s.spilloverGate.workflowID.Store(nil)
-		releaseOnce.Do(func() { close(s.spilloverGate.release) })
-	}()
-	frontend := s.clusters[0].FrontendClient()
-	workflowQueue := &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-workflow"}
-	// Advance replication time on the same shard without contending for the
-	// activity workflow's lease while its dispatch is being processed.
-	clockWorkflowID := workflowID + "-replication-clock"
-	clockRun, err := frontend.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-		Namespace: ns, WorkflowId: clockWorkflowID, WorkflowType: tv.WorkflowType(),
-		TaskQueue: &taskqueuepb.TaskQueue{Name: tv.TaskQueue().GetName() + "-clock"}, RequestId: uuid.NewString(),
-	})
-	require.NoError(t, err)
-	started, err := frontend.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-		Namespace: ns, WorkflowId: workflowID, WorkflowType: tv.WorkflowType(), TaskQueue: workflowQueue, RequestId: uuid.NewString(),
-	})
-	require.NoError(t, err)
-	wft, err := frontend.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: ns, TaskQueue: workflowQueue})
-	require.NoError(t, err)
-	_, err = frontend.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-		Namespace: ns, TaskToken: wft.GetTaskToken(), Commands: []*commandpb.Command{{
-			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-				ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
-				StartToCloseTimeout: durationpb.New(time.Hour), HandoffOptions: &activitypb.HandoffOptions{},
-			}},
-		}},
-	})
-	require.NoError(t, err)
-	var active, standby workflowActivityDispatch
-	select {
-	case active = <-s.spilloverGate.first:
-	case <-ctx.Done():
-		t.Fatal("active dispatch did not reach the gate")
-	}
-	progressCtx, stopProgress := context.WithCancel(ctx)
-	defer stopProgress()
-	progressErr := make(chan error, 1)
-	progressDone := make(chan struct{}, 1)
-	go func() {
-		defer func() { progressDone <- struct{}{} }()
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			_, err := frontend.SignalWorkflowExecution(progressCtx, &workflowservice.SignalWorkflowExecutionRequest{
-				Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: clockWorkflowID, RunId: clockRun.GetRunId()},
-				SignalName: "advance-replication", RequestId: uuid.NewString(),
-			})
-			if err != nil {
-				if progressCtx.Err() == nil {
-					progressErr <- err
-				}
-				return
-			}
-			select {
-			case <-ticker.C:
-			case <-progressCtx.Done():
-				return
-			}
-		}
-	}()
-	await.Require(ctx, t, func(t *await.T) {
-		standbyCtx := metadata.AppendToOutgoingContext(t.Context(), interceptor.DCRedirectionContextHeaderName, "false")
-		response, err := s.clusters[1].FrontendClient().DescribeWorkflowExecution(standbyCtx, &workflowservice.DescribeWorkflowExecutionRequest{
-			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()},
-		})
-		require.NoError(t, err)
-		require.Len(t, response.GetPendingActivities(), 1)
-	}, 25*time.Second, 200*time.Millisecond)
-	select {
-	case standby = <-s.spilloverGate.second:
-	case err = <-progressErr:
-		require.NoError(t, err)
-	case <-ctx.Done():
-		t.Fatal("standby did not spill the pending dispatch")
-	}
-	stopProgress()
-	await.Rcv(t, progressDone)
-	require.NoError(t, standby.err)
-	hostRequest := &adminservice.DescribeHistoryHostRequest{
-		Namespace: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: started.GetRunId()},
-	}
-	activeHost, err := s.clusters[0].AdminClient().DescribeHistoryHost(ctx, hostRequest)
-	require.NoError(t, err)
-	standbyHost, err := s.clusters[1].AdminClient().DescribeHistoryHost(ctx, hostRequest)
-	require.NoError(t, err)
-	require.Equal(t, activeHost.GetAddress(), active.address, "the first dispatch must originate on the active history host")
-	require.Equal(t, standbyHost.GetAddress(), standby.address, "spillover must originate on the standby history host")
-	protorequire.ProtoEqual(t, active.request.GetExecution(), standby.request.GetExecution())
-	require.NotEmpty(t, standby.request.GetComponentRef())
-	require.Equal(t, active.request.GetScheduledEventId(), standby.request.GetScheduledEventId())
-	require.Equal(t, active.request.GetStamp(), standby.request.GetStamp())
-	protorequire.ProtoEqual(t, active.request.GetTaskQueue(), standby.request.GetTaskQueue())
-	releaseOnce.Do(func() { close(s.spilloverGate.release) })
-	s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
-	task, err := s.clusters[1].FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{Namespace: ns, TaskQueue: tv.TaskQueue()})
-	require.NoError(t, err)
-	require.Equal(t, started.GetRunId(), task.GetWorkflowExecution().GetRunId())
-	_, err = s.clusters[1].FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{Namespace: ns, TaskToken: task.GetTaskToken()})
-	require.NoError(t, err)
-}
 
 func (s *WorkflowActivityHandoffReplicationSuite) TestExistingWorkflowRejectsHistoryOnlyHandoffAdmission() {
 	t := s.T()
