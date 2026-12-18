@@ -28,6 +28,11 @@ type NexusOperationProcessorContext struct {
 	// start whose token is longer, after the handler ran, so a processor whose handler would exceed it can reject the
 	// start before it has side effects.
 	MaxOperationTokenLength *int
+	// ForCancellation is set when the input is processed only to route a cancellation of an operation that already
+	// started, rather than to admit a start. Processors should then do no more than needed to route the request:
+	// start-time admission checks, e.g. on settings that may have changed since the operation started, must not
+	// prevent canceling it.
+	ForCancellation bool
 }
 
 // NexusOperationRoutingKey determines which history shard should process a Nexus operation.
