@@ -1,12 +1,16 @@
 package sqlplugin
 
 import (
+	"context"
+	"database/sql/driver"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -53,3 +57,39 @@ func TestDatabaseHandleReconnect(t *testing.T) {
 }
 
 var errTest = errors.New("test")
+
+func TestDatabaseHandleConvertErrorContext(t *testing.T) {
+	connects := 0
+	connect := func() (*sqlx.DB, error) {
+		connects++
+		return nil, errTest
+	}
+	timeSource := clock.NewEventTimeSource().Update(time.Now())
+	handle := NewDatabaseHandle(DbKindUnknown, connect, func(error) bool { return false }, log.NewNoopLogger(), metrics.NoopMetricsHandler, timeSource)
+	require.Equal(t, 1, connects)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("connection error after cancel keeps the pool", func(t *testing.T) {
+		timeSource.Advance(sessionRefreshMinInternal + time.Millisecond)
+		err := handle.ConvertErrorContext(canceled, driver.ErrBadConn)
+		require.ErrorIs(t, err, context.Canceled)
+		var unavailable *serviceerror.Unavailable
+		require.NotErrorAs(t, err, &unavailable)
+		require.Equal(t, 1, connects)
+	})
+
+	t.Run("connection error with live context reconnects", func(t *testing.T) {
+		timeSource.Advance(sessionRefreshMinInternal + time.Millisecond)
+		err := handle.ConvertErrorContext(context.Background(), driver.ErrBadConn)
+		var unavailable *serviceerror.Unavailable
+		require.ErrorAs(t, err, &unavailable)
+		require.Equal(t, 2, connects)
+	})
+
+	t.Run("other errors and nil are unchanged", func(t *testing.T) {
+		require.ErrorIs(t, handle.ConvertErrorContext(canceled, errTest), errTest)
+		require.NoError(t, handle.ConvertErrorContext(canceled, nil))
+	})
+}

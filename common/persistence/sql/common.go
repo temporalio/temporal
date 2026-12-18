@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"go.temporal.io/api/serviceerror"
@@ -76,6 +77,11 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		// When ctx ends mid-transaction, database/sql rolls the transaction back and Commit
+		// returns ErrTxDone. Report the cancellation rather than a persistence failure.
+		if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return convertSQLError(operation, "failed to commit transaction", err)
 	}
 	return nil
