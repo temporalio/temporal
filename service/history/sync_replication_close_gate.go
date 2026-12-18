@@ -8,6 +8,7 @@ import (
 
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/syncreplication"
@@ -47,16 +48,24 @@ func syncReplicationCloseGate(ctx context.Context, shard historyi.ShardContext, 
 	key := definition.NewWorkflowKey(task.GetNamespaceID(), task.GetWorkflowID(), task.GetRunID())
 	nsEntry = ms.GetNamespaceEntry()
 	held := syncreplication.Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now())
+	needsMark := syncreplication.NeedsDurableMark(syncreplication.CurrentView(shard, nsEntry), key.WorkflowID, pending[0].Barrier)
 	release(nil)
-	if len(held) == 0 {
-		return nil
+	if len(held) > 0 {
+		if err := syncreplication.AwaitReleased(ctx, shard, nsEntry, key, "", held); err != nil {
+			return err
+		}
+		// selfCheck: the passive's OK is not enough; re-check this cluster's own state once (the gate's
+		// Unreleased only counts a confirmation whose transition is still on this cluster's lineage).
+		if err := syncReplicationCloseGateRecheck(ctx, shard, cache, task); err != nil {
+			return err
+		}
 	}
-	if err := syncreplication.AwaitReleased(ctx, shard, nsEntry, key, "", held); err != nil {
-		return err
+	// SRV-5-R: the active records the close's durable mark (best effort: a blocked non-active reader
+	// hints for it again) so other members' local readers (close visibility) can release.
+	if needsMark && syncreplication.ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		_, _ = syncreplication.WriteDurableMark(ctx, shard, api.NewWorkflowConsistencyChecker(shard, cache), key, []string{syncreplication.KeyClose})
 	}
-	// selfCheck: the passive's OK is not enough; re-check this cluster's own state once (the gate's
-	// Unreleased only counts a confirmation whose transition is still on this cluster's lineage).
-	return syncReplicationCloseGateRecheck(ctx, shard, cache, task)
+	return nil
 }
 
 func syncReplicationCloseGateRecheck(ctx context.Context, shard historyi.ShardContext, cache wcache.Cache, task tasks.Task) error {

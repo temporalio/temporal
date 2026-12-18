@@ -709,6 +709,14 @@ var (
 		"sync_replication_operator_async_release",
 		WithDescription("Held barriers released durably as async by the operator switch history.syncReplicationReleaseHeldAsAsync."),
 	)
+	SyncReplicationDurableMarkWritten = NewCounterDef(
+		"sync_replication_durable_mark_written",
+		WithDescription("Barriers whose durable per-member confirmation (confirmed_clusters) the active wrote or extended."),
+	)
+	SyncReplicationRemarkHints = NewCounterDef(
+		"sync_replication_remark_hints",
+		WithDescription("Re-mark hints a non-active member sent to the active for local readers blocked on the durable mark."),
+	)
 	SyncReplicationUpdateReapplyDropped = NewCounterDef(
 		"sync_replication_update_reapply_dropped",
 		WithDescription("Unconfirmed replicated updates from a losing branch not reapplied because the winning run is closed (decision UPD-6 C)."),

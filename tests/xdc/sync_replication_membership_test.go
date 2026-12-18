@@ -2,7 +2,12 @@ package xdc
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,12 +17,18 @@ import (
 	"github.com/stretchr/testify/suite"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
 	commonsr "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/syncreplication"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -145,4 +156,158 @@ func (s *SyncReplicationMembershipSuite) TestMember_ReceiverSideNeedsThirdMember
 	cUp()
 	s.NotNil(s.pollATEventually(ctx, 1, ns, tq, 2*time.Minute), "released once C confirmed")
 	s.Equal(1, s.pendingActivities(ctx, 2, ns, wfID, start.GetRunId()), "C has the activity's scheduling")
+}
+
+func (s *SyncReplicationMembershipSuite) closeBarrier(ctx context.Context, clusterIdx int, ns, wfID, runID string) *persistencespb.ReplicationBarrier {
+	resp, err := s.clusters[clusterIdx].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: runID}, ArchetypeId: chasm.WorkflowArchetypeID,
+	})
+	if err != nil {
+		return nil
+	}
+	return resp.GetDatabaseMutableState().GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose]
+}
+
+// TLA L_cmark_reconfig_3c (liveness re-mark): a closed sync run's close was confirmed (durable mark)
+// under {A,B}; C joins; a passive-local reader on B (a long-poll for the close) is blocked because the
+// mark no longer covers B's view. B hints the active (the first hints are DROPPED), the active asks only
+// C, rewrites the mark, and B's reader sees the close within a bounded time. A hint is never answered OK.
+func (s *SyncReplicationMembershipSuite) TestMember_RemarkExtendsCloseMarkAfterMemberJoins() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createNamespace(true, s.clusters[:2]) // {A, B}, active A
+	nsID := s.nsID(ctx, ns)
+	tq := s.newTQ()
+	wfID := "member-remark-" + uuid.NewString()
+
+	r := s.syncStart(ctx, 0, ns, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	wft := s.pollWFTEventually(ctx, 0, ns, tq, 30*time.Second)
+	_, err := s.clusters[0].FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		TaskToken: wft.GetTaskToken(), Identity: "sync-replication-test", Commands: []*commandpb.Command{completeWorkflowCommand()},
+	})
+	s.Require().NoError(err)
+	ab := []string{s.clusters[0].ClusterName(), s.clusters[1].ClusterName()}
+	slices.Sort(ab)
+	var closeVT *persistencespb.VersionedTransition
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		b := s.closeBarrier(ctx, 0, ns, wfID, r.runID)
+		require.NotNil(t, b)
+		require.Equal(t, ab, b.GetConfirmedClusters(), "the active recorded the close's durable mark under {A,B}")
+		closeVT = b.GetVersionedTransition()
+	}, time.Minute, 200*time.Millisecond)
+
+	// Drop the first 3 re-mark hints the active receives.
+	var hints atomic.Int32
+	fp := injectFP(&s.SyncReplicationTestSuite, 0, nsID, syncreplication.PassiveEnsure.Before(), failpointtest.MayNotFire())
+	fp.Call(func(context.Context) error {
+		if hints.Add(1) <= 3 {
+			return serviceerror.NewUnavailable("failpoint: re-mark hint dropped")
+		}
+		return nil
+	})
+
+	s.updateNamespaceClusters(ns, 0, s.clusters) // C joins: {A, B, C}
+	started := time.Now()
+	var closed bool
+	for !closed && time.Since(started) < 2*time.Minute {
+		pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+		resp, err := s.clusters[1].FrontendClient().GetWorkflowExecutionHistory(pctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+			WaitNewEvent: true, HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT,
+		})
+		pcancel()
+		if err == nil && len(resp.GetHistory().GetEvents()) > 0 {
+			closed = true
+		}
+	}
+	s.True(closed, "B's reader sees the close once the active extended the mark")
+	s.Less(time.Since(started), 2*time.Minute)
+	s.GreaterOrEqual(hints.Load(), int32(4), "dropped hints were retried")
+	abc := []string{s.clusters[0].ClusterName(), s.clusters[1].ClusterName(), s.clusters[2].ClusterName()}
+	slices.Sort(abc)
+	s.Equal(abc, s.closeBarrier(ctx, 0, ns, wfID, r.runID).GetConfirmedClusters(), "mark extended with C (members from the active's own view)")
+	exists, _, _ := s.runOnCluster(ctx, 2, nsID, wfID, r.runID)
+	s.True(exists, "C confirmed the close (pulled it) before the mark was extended")
+
+	// A hint is never answered OK.
+	resp, err := s.clusters[0].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
+		NamespaceId: nsID, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID},
+		ArchetypeId: uint32(chasm.WorkflowArchetypeID), VersionedTransition: closeVT,
+		RequesterCluster: s.clusters[1].ClusterName(), Remark: true,
+	})
+	s.Require().NoError(err)
+	s.NotEqual(enumsspb.ENSURE_REPLICATED_RESULT_OK, resp.GetResult())
+	s.Contains(resp.GetMessage(), "remark:")
+}
+
+// TestMember_MacroLatency is the in-process macro benchmark of docs/perf-report.md (opt-in:
+// SYNCREPL_MACRO=1). Closed loop, 16 concurrent clients, sync starts (FAIL, 5s) vs plain starts, on a
+// 2-member and a 3-member namespace. Logs "MACRO <label> n p50 p95 p99 throughput".
+func (s *SyncReplicationMembershipSuite) TestMember_MacroLatency() {
+	if os.Getenv("SYNCREPL_MACRO") == "" {
+		s.T().Skip("opt-in: SYNCREPL_MACRO=1")
+	}
+	ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Minute)
+	defer cancel()
+	const conc, perClient = 16, 25
+	run := func(label, ns, mode string) {
+		tq := s.newTQ()
+		var mu sync.Mutex
+		var lat []time.Duration
+		var failures int
+		start := time.Now()
+		var wg sync.WaitGroup
+		for c := range conc {
+			wg.Go(func() {
+				for i := range perClient {
+					id := fmt.Sprintf("macro-%s-%d-%d-%s", label, c, i, uuid.NewString()[:8])
+					t0 := time.Now()
+					var err error
+					if mode == "none" {
+						_, err = s.clusters[0].FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+							Namespace: ns, WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "macro"}, TaskQueue: tq,
+							RequestId: uuid.NewString(), WorkflowRunTimeout: durationpb.New(time.Hour), Identity: "macro",
+						})
+					} else {
+						r := s.syncStart(ctx, 0, ns, id, uuid.NewString(), tq, mode, 5000)
+						err = r.err
+						if err == nil && r.status != commonsr.StatusConfirmed {
+							err = fmt.Errorf("status %q", r.status)
+						}
+					}
+					d := time.Since(t0)
+					mu.Lock()
+					if err != nil {
+						failures++
+					} else {
+						lat = append(lat, d)
+					}
+					mu.Unlock()
+				}
+			})
+		}
+		wg.Wait()
+		elapsed := time.Since(start)
+		slices.Sort(lat)
+		pct := func(p float64) time.Duration {
+			if len(lat) == 0 {
+				return 0
+			}
+			return lat[min(len(lat)-1, int(float64(len(lat))*p))]
+		}
+		s.T().Logf("MACRO %s n=%d fail=%d p50=%v p95=%v p99=%v thr=%.1f/s", label, len(lat), failures,
+			pct(0.50).Round(100*time.Microsecond), pct(0.95).Round(100*time.Microsecond), pct(0.99).Round(100*time.Microsecond),
+			float64(len(lat))/elapsed.Seconds())
+	}
+	ns2 := s.createNamespace(true, s.clusters[:2])
+	ns3 := s.createGlobalNamespace()
+	run("warmup", ns2, "fail")
+	for range 2 {
+		run("2m-async", ns2, "none")
+		run("2m-sync", ns2, "fail")
+		run("3m-async", ns3, "none")
+		run("3m-sync", ns3, "fail")
+	}
 }

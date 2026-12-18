@@ -222,6 +222,14 @@ func AwaitReleased(
 	if OperatorReleaseEnabled(shard, nsName) {
 		return OperatorRelease(ctx, shard, nsEntry, key, pendingKeys(held))
 	}
+	// A non-active cluster never issues barriers (activeOnlyEnsure). Its held consumers are local
+	// readers waiting for the active's durable mark: hint the active (rate-limited, answer ignored) and
+	// keep holding; the queue task retries (non-counting) for as long as it is blocked.
+	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
+		sendRemarkHints(ctx, shard, CurrentView(shard, nsEntry), key, held)
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
 	// dispatchVersionCheck: never confirm-and-release a transition written at a failover version newer
 	// than this cluster's namespace view (stale view after a forced failover).
 	if v := nsEntry.FailoverVersion(key.WorkflowID); nsEntry.IsGlobalNamespace() && v < maxBarrierVersion(held) {

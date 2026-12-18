@@ -153,16 +153,17 @@ func IsConfirmed(requester string, ns *namespace.Namespace, key definition.Workf
 	if ns == nil {
 		return false
 	}
-	required := RequiredConfirmers(ns, key.WorkflowID, requester, author)
-	if len(required) == 0 {
-		return false
-	}
-	for _, m := range required {
+	required := 0
+	for _, m := range ns.ClusterNames(key.WorkflowID) {
+		if m == requester || m == author {
+			continue
+		}
+		required++
 		if !slices.Contains(durable, m) && !MemberConfirmed(requester, key, vt, m) {
 			return false
 		}
 	}
-	return true
+	return required > 0
 }
 
 // ConfirmedMembers returns the members of required that confirmed vt (in memory), for the durable record.
@@ -301,8 +302,8 @@ func Ensure(
 	// already confirmed it (per-member record) are not asked again, so a member that joined later
 	// (migration / passive migration) is the only one asked.
 	var missing []string
-	for _, m := range RequiredConfirmers(req.Namespace, req.Key.WorkflowID, req.CurrentCluster, req.Author) {
-		if !MemberConfirmed(req.CurrentCluster, req.Key, req.VT, m) {
+	for _, m := range req.Namespace.ClusterNames(req.Key.WorkflowID) {
+		if m != req.CurrentCluster && m != req.Author && !MemberConfirmed(req.CurrentCluster, req.Key, req.VT, m) {
 			missing = append(missing, m)
 		}
 	}

@@ -98,6 +98,10 @@ func HandleEnsureReplicated(
 	deleteRun DeleteFn,
 	logger log.Logger,
 ) (*historyservice.EnsureReplicatedResponse, error) {
+	if req.GetRemark() {
+		// A re-mark HINT from a non-active member (never a barrier request; never answered OK).
+		return HandleRemark(ctx, req, shard, wcc)
+	}
 	nsEntry, err := shard.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
 	if err != nil {
 		return nil, err
