@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/log"
 	p "go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/nosql/nosqlplugin/cassandra/gocql"
@@ -150,7 +149,7 @@ func (m *ClusterMetadataStore) SaveClusterMetadata(
 		return false, gocql.ConvertError("SaveClusterMetadata", err)
 	}
 	if !applied {
-		return false, serviceerror.NewUnavailable("SaveClusterMetadata operation encountered concurrent write.")
+		return false, &p.ConditionFailedError{Msg: "SaveClusterMetadata operation encountered concurrent write"}
 	}
 	return true, nil
 }
