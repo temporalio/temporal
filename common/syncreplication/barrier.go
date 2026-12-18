@@ -19,6 +19,10 @@ import (
 const (
 	// KeyStart holds the first workflow task (and the sync start response) of a run.
 	KeyStart = "start"
+	// KeyClose holds every consumer of a replicated run's close (G20): close transfer tasks (parent
+	// notification, parent close policy), close visibility, outbound callbacks, result long-polls,
+	// retention and archival.
+	KeyClose = "close"
 
 	prefixActDispatch   = "act-dispatch/"
 	prefixActComplete   = "act-complete/"
@@ -89,6 +93,7 @@ func AddBarrier(ms MutableState, key string, spec Spec, now time.Time) *persiste
 		b.FailDispatchAt = timestamppb.New(now.Add(spec.FailDispatchAfter))
 	}
 	info.ReplicationBarriers[key] = b
+	info.SyncReplicated = true
 	return b
 }
 
@@ -100,21 +105,24 @@ func SpecOf(b *persistencespb.ReplicationBarrier, timeout time.Duration, origin 
 // OnActivityClosed moves a replicated activity's dispatch barrier to a completion barrier: the
 // workflow task that reacts to the result is held until the passive has the result.
 // Must be called inside the active transaction that closes the activity. No-op for activities
-// that did not ask for replication.
-func OnActivityClosed(ms MutableState, scheduledEventID int64, timeout time.Duration, now time.Time) {
+// that did not ask for replication. origin is the cluster running that transaction (NOT the
+// dispatch barrier's origin: after a failover the close is written by the new active, and a
+// completion barrier claiming the old origin would be released there receiver-side, unconfirmed).
+func OnActivityClosed(ms MutableState, scheduledEventID int64, timeout time.Duration, now time.Time, origin string) {
 	info := ms.GetExecutionInfo()
 	b, ok := info.GetReplicationBarriers()[ActDispatchKey(scheduledEventID)]
 	if !ok {
 		return
 	}
 	delete(info.ReplicationBarriers, ActDispatchKey(scheduledEventID))
-	AddBarrier(ms, ActCompleteKey(scheduledEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
+	AddBarrier(ms, ActCompleteKey(scheduledEventID), SpecOf(b, timeout, origin), now)
 }
 
 // OnChildClosed moves a replicated child's dispatch barrier to a completion barrier (the parent
 // workflow task reacting to the child's result is held). hold=false just drops it (e.g. the child
-// never started). No-op for children that did not ask for replication.
-func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout time.Duration, now time.Time) {
+// never started). No-op for children that did not ask for replication. origin: the cluster running
+// the closing transaction (see OnActivityClosed).
+func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout time.Duration, now time.Time, origin string) {
 	info := ms.GetExecutionInfo()
 	b, ok := info.GetReplicationBarriers()[ChildDispatchKey(initiatedEventID)]
 	if !ok {
@@ -122,7 +130,7 @@ func OnChildClosed(ms MutableState, initiatedEventID int64, hold bool, timeout t
 	}
 	delete(info.ReplicationBarriers, ChildDispatchKey(initiatedEventID))
 	if hold {
-		AddBarrier(ms, ChildCompleteKey(initiatedEventID), SpecOf(b, timeout, b.GetOriginCluster()), now)
+		AddBarrier(ms, ChildCompleteKey(initiatedEventID), SpecOf(b, timeout, origin), now)
 	}
 }
 
@@ -186,6 +194,22 @@ func LocalRelease(
 	localHistory []*persistencespb.VersionedTransition,
 	now time.Time,
 ) ReleaseReason {
+	return LocalReleaseByAuthor(b, confirmed, currentCluster, b.GetOriginCluster(), localHistory, now)
+}
+
+// LocalReleaseByAuthor is LocalRelease with the barrier's AUTHOR given explicitly. Production callers
+// derive the author from the barrier's own versioned transition (the cluster that owns its namespace
+// failover version: whoever wrote the transition was active at that version), never from a stored
+// origin field, so the receiving-side release (G13/G17) is correct by construction for every barrier
+// kind, including barriers written after a forced failover.
+func LocalReleaseByAuthor(
+	b *persistencespb.ReplicationBarrier,
+	confirmed bool,
+	currentCluster string,
+	author string,
+	localHistory []*persistencespb.VersionedTransition,
+	now time.Time,
+) ReleaseReason {
 	switch {
 	case b.GetAsyncReleased():
 		return ReleasedAsync
@@ -194,7 +218,7 @@ func LocalRelease(
 		return ReleasedDeadline
 	case confirmed || b.GetConfirmed():
 		return ReleasedConfirmed
-	case b.GetOriginCluster() != "" && b.GetOriginCluster() != currentCluster &&
+	case author != "" && author != currentCluster &&
 		HasTransition(localHistory, b.GetVersionedTransition()):
 		return ReleasedReceiverSide
 	default:
@@ -224,6 +248,8 @@ func KeyKind(k string) string {
 		return "act-dispatch"
 	case len(k) > len(prefixActComplete) && k[:len(prefixActComplete)] == prefixActComplete:
 		return "act-complete"
+	case k == KeyClose:
+		return "close"
 	case strings.HasPrefix(k, prefixChildDispatch):
 		return "child-dispatch"
 	case strings.HasPrefix(k, prefixChildComplete):
@@ -248,4 +274,22 @@ func WithStartSpec(ctx context.Context, spec *Spec) context.Context {
 func StartSpecFrom(ctx context.Context) *Spec {
 	spec, _ := ctx.Value(startSpecKey{}).(*Spec)
 	return spec
+}
+
+// CloseBarriers returns the close barrier of a run, if any.
+func CloseBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending {
+	if b, ok := info.GetReplicationBarriers()[KeyClose]; ok {
+		return []Pending{{Key: KeyClose, Barrier: b}}
+	}
+	return nil
+}
+
+// SpecFromRun derives a barrier spec for a run-level barrier (close, next run's start) from the run's
+// start barrier (its OnUnavailable mode), defaulting to FAIL (hold).
+func SpecFromRun(info *persistencespb.WorkflowExecutionInfo, timeout time.Duration, origin string) Spec {
+	mode := enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL
+	if b, ok := info.GetReplicationBarriers()[KeyStart]; ok && b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED {
+		mode = b.GetOnUnavailable()
+	}
+	return Spec{OnUnavailable: mode, Timeout: timeout, OriginCluster: origin}
 }

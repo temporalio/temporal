@@ -74,6 +74,10 @@ func (e *archivalQueueTaskExecutor) Execute(
 	var err error
 	switch task := task.(type) {
 	case *tasks.ArchiveExecutionTask:
+		// Sync replication (G20): no archival of a replicated run before its close is confirmed.
+		if err = syncReplicationCloseGate(ctx, e.shardContext, e.workflowCache, task); err != nil {
+			break
+		}
 		err = e.processArchiveExecutionTask(ctx, task)
 		if err == ErrMutableStateIsNil || err == ErrWorkflowExecutionIsStillRunning {
 			// If either of these errors are returned, it means that we can just drop the task.

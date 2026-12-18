@@ -331,6 +331,18 @@ func (t *transferQueueStandbyTaskExecutor) processCloseExecution(
 			return nil, err
 		}
 
+		// Sync replication: a replicated run's parent close policy must be visible here before the
+		// standby close task is done (otherwise a failover after the old active acted can lose it).
+		if executionInfo.GetSyncReplicated() && executionInfo.GetResetRunId() == "" &&
+			len(mutableState.GetPendingChildExecutionInfos()) > 0 &&
+			t.config.EnableSyncReplication != nil && t.config.EnableSyncReplication(mutableState.GetNamespaceEntry().Name().String()) {
+			// The lock is kept: the check only describes OTHER workflows (no lock on this one needed).
+			children := copyChildWorkflowInfos(mutableState.GetPendingChildExecutionInfos())
+			if pending, err := t.syncReplicationVerifyParentClosePolicy(ctx, children); pending != nil || err != nil {
+				return pending, err
+			}
+		}
+
 		// verify if parent got the completion event
 		verifyCompletionRecorded := !transferTask.SkipParentVerification && mutableState.HasParentExecution() && executionInfo.NewExecutionRunId == ""
 		if verifyCompletionRecorded {

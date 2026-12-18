@@ -348,6 +348,11 @@ message WorkflowExecutionInfo {
   // API responses) are held until the passive confirms it has the transition.
   // Replicated with the rest of the execution info.
   map<string, ReplicationBarrier> replication_barriers = 200;
+
+  // Set once any transition of the run is sync-replicated (sync start or a replicated command). The
+  // run's CLOSE is then tagged and every close consumer is held until the passive confirms it (G20).
+  // Inherited by the next run of a continue-as-new / cron / retry chain.
+  bool sync_replicated = 201;
 }
 
 // ReplicationBarrier is one sync-replication barrier of a workflow execution.

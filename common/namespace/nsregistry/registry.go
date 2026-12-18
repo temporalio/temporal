@@ -197,6 +197,9 @@ func (r *registry) GetRegistrySize() (idToNamespaceSize int64, nameToIDSize int6
 }
 
 func (r *registry) RefreshNamespaceById(id namespace.ID) (*namespace.Namespace, error) {
+	if fp := failpointRegistry(r.currentClusterName); fp != nil && StaleRecord.Trip(fp) {
+		return r.getNamespaceByID(id)
+	}
 	r.readthroughLock.Lock()
 	defer r.readthroughLock.Unlock()
 	ns, err := r.getNamespaceByIDPersistence(id)

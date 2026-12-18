@@ -82,6 +82,10 @@ func (t *timerQueueTaskExecutorBase) executeDeleteHistoryEventTask(
 	ctx context.Context,
 	task *tasks.DeleteHistoryEventTask,
 ) (retError error) {
+	// Sync replication (G20): retention never deletes a replicated run whose close is unconfirmed.
+	if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
+		return gateErr
+	}
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 

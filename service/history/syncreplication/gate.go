@@ -2,23 +2,22 @@ package syncreplication
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
-	failurepb "go.temporal.io/api/failure/v1"
-	"go.temporal.io/server/common"
-	commonsr "go.temporal.io/server/common/syncreplication"
-
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/server/service/history/api"
-
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	commonsr "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 )
@@ -43,19 +42,36 @@ func Unreleased(
 	if planted(current, PlantedGateAlwaysRelease, key.NamespaceID) {
 		return nil // PLANTED BUG (core hold)
 	}
-	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-		return pending // activeOnlyConfirm: a demoted cluster never releases a gate
+	// dispatchVersionCheck (TLA+ NoOrphanEffects): an effect is released only if this cluster's view of
+	// the namespace is at least as new as the run's last write. After a forced failover an old active
+	// whose namespace view is stale still believes it is active; a transition authored by the new
+	// active streams in and would otherwise be released here (receiver-side) and its effect fired,
+	// although the new active never released it. Hold until the view catches up.
+	stale, nsVersion, runVersion := StaleView(nsEntry, key.WorkflowID, info)
+	if stale {
+		for _, p := range pending {
+			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
+				origin: p.Barrier.GetOriginCluster(), result: "stale-view",
+				detail: fmt.Sprintf("namespace failover version %d < run's last write version %d", nsVersion, runVersion)})
+			trackHeld(shard, key, p.Key, true)
+		}
+		return pending
 	}
+	active := ActiveHere(shard, key.NamespaceID, key.WorkflowID)
 	var out []Pending
 	for _, p := range pending {
 		vt := p.Barrier.GetVersionedTransition()
-		reason := LocalRelease(p.Barrier, IsConfirmed(current, key, vt), current, info.GetTransitionHistory(), now)
-		if reason == NotReleased {
+		reason := LocalReleaseByAuthor(p.Barrier, IsConfirmed(current, key, vt), current, BarrierAuthor(shard, key, p.Key, p.Barrier), info.GetTransitionHistory(), now)
+		// activeOnlyConfirm: a cluster that is not active never releases on its own confirmations; it may
+		// still release on the receiving side (the transition was written elsewhere and is present here,
+		// e.g. the passive's own close-visibility task of a run closed on the active).
+		if reason == NotReleased || (!active && reason != ReleasedReceiverSide) {
 			out = append(out, p)
 			continue
 		}
 		logDecision(shard.GetLogger(), decision{event: "gate.released", key: key, vt: vt, purpose: p.Key,
-			origin: p.Barrier.GetOriginCluster(), result: string(reason)})
+			origin: p.Barrier.GetOriginCluster(), result: string(reason),
+			detail: fmt.Sprintf("active=%t nsVersion=%d runVersion=%d", active, nsVersion, runVersion)})
 		trackHeld(shard, key, p.Key, false)
 	}
 	return out
@@ -78,6 +94,14 @@ func AwaitReleased(
 	}
 	nsName := nsEntry.Name().String()
 	handler := shard.GetMetricsHandler()
+	// dispatchVersionCheck: never confirm-and-release a transition written at a failover version newer
+	// than this cluster's namespace view (stale view after a forced failover).
+	if v := nsEntry.FailoverVersion(key.WorkflowID); nsEntry.IsGlobalNamespace() && v < maxBarrierVersion(held) {
+		logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, purpose: held[0].Key, result: "stale-view",
+			detail: fmt.Sprintf("namespace failover version %d < barrier version %d", v, maxBarrierVersion(held))})
+		rescheduler.noteHeld(key.NamespaceID)
+		return consts.ErrTaskRetry
+	}
 	for _, p := range held {
 		start := time.Now()
 		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
@@ -95,6 +119,7 @@ func AwaitReleased(
 			logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, vt: p.Barrier.GetVersionedTransition(), purpose: p.Key,
 				origin: p.Barrier.GetOriginCluster(), latency: time.Since(start), result: result.String()})
 			trackHeld(shard, key, p.Key, true)
+			rescheduler.noteHeld(key.NamespaceID)
 			return consts.ErrTaskRetry
 		}
 		metrics.SyncReplicationGateReleased.With(handler).Record(1, metrics.NamespaceTag(nsName), metrics.StringTag("reason", string(ReleasedConfirmed)))
@@ -106,6 +131,7 @@ func AwaitReleased(
 	if !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
 		logDecision(shard.GetLogger(), decision{event: "gate.held", key: key, purpose: held[0].Key, result: "demoted",
 			detail: "confirmed, but this cluster is no longer active: not released"})
+		rescheduler.noteHeld(key.NamespaceID)
 		return consts.ErrTaskRetry
 	}
 	return nil
@@ -149,6 +175,9 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 		return nil
 	}
 	nsEntry := ms.GetNamespaceEntry()
+	if planted(shard.GetClusterMetadata().GetCurrentClusterName(), WFTForceHeld, key.NamespaceID) {
+		return &HeldError{Namespace: nsEntry, Key: key}
+	}
 	if held := Unreleased(shard, nsEntry, key, info, pending, shard.GetTimeSource().Now()); len(held) != 0 {
 		return &HeldError{Namespace: nsEntry, Key: key, Pending: held}
 	}
@@ -257,4 +286,37 @@ func trackHeld(shard historyi.ShardContext, key definition.WorkflowKey, purpose 
 	heldConsumers.Unlock()
 	metrics.SyncReplicationHeldConsumers.With(shard.GetMetricsHandler()).Record(float64(n))
 	metrics.SyncReplicationConfirmedCacheSize.With(shard.GetMetricsHandler()).Record(float64(cache.size()))
+}
+
+// StaleView reports whether this cluster's namespace view is older than the run's last write: the
+// namespace failover version is below the failover version of the run's last versioned transition.
+func StaleView(nsEntry *namespace.Namespace, workflowID string, info *persistencespb.WorkflowExecutionInfo) (stale bool, nsVersion int64, runVersion int64) {
+	h := info.GetTransitionHistory()
+	if nsEntry == nil || len(h) == 0 || !nsEntry.IsGlobalNamespace() {
+		return false, 0, 0
+	}
+	nsVersion = nsEntry.FailoverVersion(workflowID)
+	runVersion = h[len(h)-1].GetNamespaceFailoverVersion()
+	return nsVersion < runVersion, nsVersion, runVersion
+}
+
+func maxBarrierVersion(held []Pending) int64 {
+	var v int64
+	for _, p := range held {
+		v = max(v, p.Barrier.GetVersionedTransition().GetNamespaceFailoverVersion())
+	}
+	return v
+}
+
+// BarrierAuthor derives the cluster that wrote a barrier's transition from the barrier's own versioned
+// transition (the owner of its namespace failover version). The stored origin is kept for logs only;
+// a mismatch is counted and logged (it was the G20-era completion-barrier origin bug).
+func BarrierAuthor(shard historyi.ShardContext, key definition.WorkflowKey, purpose string, b *persistencespb.ReplicationBarrier) string {
+	author := shard.GetClusterMetadata().ClusterNameForFailoverVersion(true, b.GetVersionedTransition().GetNamespaceFailoverVersion())
+	if stored := b.GetOriginCluster(); stored != "" && stored != author {
+		metrics.SyncReplicationBarrierOriginMismatch.With(shard.GetMetricsHandler()).Record(1, metrics.StringTag("barrier", KeyKind(purpose)))
+		logDecision(shard.GetLogger(), decision{event: "gate.origin-mismatch", key: key, vt: b.GetVersionedTransition(), purpose: purpose,
+			origin: stored, result: "derived=" + author, detail: "stored origin differs from the author of the barrier's transition; using the derived author"})
+	}
+	return author
 }

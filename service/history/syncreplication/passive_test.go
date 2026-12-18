@@ -90,6 +90,9 @@ func (w *passiveWorld) setup(t *testing.T) (historyi.ShardContext, api.WorkflowC
 			if r.zombie {
 				state = enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE
 			}
+			if r.closed {
+				state = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+			}
 			ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{State: state}).AnyTimes()
 			ms.EXPECT().CurrentVersionedTransition().Return(r.history[len(r.history)-1]).AnyTimes()
 			return api.NewWorkflowLease(nil, func(error) {}, ms), nil
@@ -195,7 +198,9 @@ func TestPassiveNeverPullsWhenActiveG5(t *testing.T) {
 
 	w.runs["x"] = &runState{history: []*persistencespb.VersionedTransition{vt(1, 1)}}
 	w.current = "x"
-	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("x", vt(1, 1), "")), "but answers from local state")
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, handle(t, w, ensureReq("x", vt(1, 1), "")),
+		"requesterActiveCheck: an active cluster never confirms on another cluster's behalf, even from local state")
+	require.Empty(t, w.pulled)
 }
 
 func TestPassiveNotFoundNeverDeletesG1(t *testing.T) {
@@ -308,9 +313,35 @@ func TestInjectedNotFoundBetweenPullAndApplyUsesG1Path(t *testing.T) {
 // G19 memberOnlyOK: a cluster that its own view says is not in the replica set never confirms, even
 // when it has the transition locally (checked before the fast path), and never pulls.
 func TestPassiveMemberOnlyOKG19(t *testing.T) {
-	w := &passiveWorld{activeIn: "C", clusters: []string{"A", "C"}, current: "x",
+	w := &passiveWorld{activeIn: "A", clusters: []string{"A", "C"}, current: "x",
 		runs:   map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}},
 		source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}}}
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ERROR, handle(t, w, ensureReq("x", vt(1, 2), "")))
 	require.Empty(t, w.pulled)
+}
+
+func TestPassiveCloseOfSupersededRunIsOK(t *testing.T) {
+	// G20: x was continued-as-new into y. The close of x (its last transition) is confirmed although y
+	// is current; any other transition of x is still never OK (G2).
+	w := &passiveWorld{activeIn: "A", current: "y", runs: map[string]*runState{
+		"x": {history: []*persistencespb.VersionedTransition{vt(1, 4)}, closed: true},
+		"y": {history: []*persistencespb.VersionedTransition{vt(1, 4)}},
+	}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("x", vt(1, 4), "")))
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, handle(t, w, ensureReq("x", vt(1, 2), "")), "an earlier transition of a superseded run")
+}
+
+// requesterActiveCheck (TLA+ SIM_everything_3c): a member passive B serves only the requester that B
+// itself believes is active. A deposed active A (stale view) gets NOT_ACTIVE, before any local answer
+// or pull, even though B has the transition / could pull it.
+func TestPassiveRequesterActiveCheck(t *testing.T) {
+	w := &passiveWorld{activeIn: "C", clusters: []string{"A", "B", "C"}, current: "x",
+		runs:   map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 3)}}},
+		source: map[string]*runState{"x": {history: []*persistencespb.VersionedTransition{vt(1, 5)}}}}
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, handle(t, w, ensureReq("x", vt(1, 2), "")), "has it locally: still refused")
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, handle(t, w, ensureReq("x", vt(1, 5), "")), "behind: refused, no pull")
+	require.Empty(t, w.pulled, "never pulls the stale requester's lineage")
+
+	w.activeIn = "A" // B's view: A is the active owner -> served
+	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, handle(t, w, ensureReq("x", vt(1, 2), "")))
 }

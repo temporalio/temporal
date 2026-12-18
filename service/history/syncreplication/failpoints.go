@@ -39,6 +39,11 @@ var (
 	WFTBetweenPreGateAndRecord = failpoint.NewFaultKey("syncrepl.wft.betweenPreGateAndRecord",
 		"Fires in RecordWorkflowTaskStarted after the barrier confirmed out of lock and before the transaction re-checks it.")
 
+	// WFTForceHeld makes RecordWorkflowTaskStarted treat the workflow task as held (for runs that carry
+	// workflow-task barriers), e.g. to hold a SPECULATIVE workflow task, which no real barrier can.
+	WFTForceHeld = failpoint.NewSwitch("syncrepl.wft.forceHeld",
+		"RecordWorkflowTaskStarted reports the workflow task as held by a sync replication barrier.")
+
 	// Planted bugs (negative controls). Each disables one design rule; an oracle must catch it.
 	PlantedSkipZombieCheck = failpoint.NewSwitch("syncrepl.planted.skipZombieCheck",
 		"PLANTED BUG (G2): the passive answers OK for a run that is a zombie or not current.", failpoint.ExactOnly)
@@ -46,6 +51,8 @@ var (
 		"PLANTED BUG (G1): the passive deletes its copy when the source returns NotFound.", failpoint.ExactOnly)
 	PlantedPullWhenActive = failpoint.NewSwitch("syncrepl.planted.pullWhenActive",
 		"PLANTED BUG (G5): a cluster active for the namespace still pulls from the requester.", failpoint.ExactOnly)
+	PlantedSkipRequesterActiveCheck = failpoint.NewSwitch("syncrepl.planted.skipRequesterActiveCheck",
+		"PLANTED BUG (requesterActiveCheck): the passive serves a barrier for a requester it does not consider active.", failpoint.ExactOnly)
 	PlantedDedupeSkipsBarrier = failpoint.NewSwitch("syncrepl.planted.dedupeSkipsBarrier",
 		"PLANTED BUG (G4): a deduped sync start reports CONFIRMED without re-running the barrier.", failpoint.ExactOnly)
 	PlantedGateAlwaysRelease = failpoint.NewSwitch("syncrepl.planted.gateAlwaysRelease",

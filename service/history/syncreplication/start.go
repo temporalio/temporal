@@ -6,19 +6,22 @@ import (
 	"fmt"
 	"time"
 
-	"google.golang.org/protobuf/types/known/timestamppb"
-
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/transitionhistory"
 	commonsr "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/service/history/api"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // StartPlan is the pre-commit decision for a sync start.
@@ -182,7 +185,7 @@ func finishStart(
 			OriginCluster:       current,
 		}
 	}
-	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, history, shard.GetTimeSource().Now())); done {
+	if status, done := statusOf(LocalReleaseByAuthor(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, BarrierAuthor(shard, key, KeyStart, b), history, shard.GetTimeSource().Now())); done {
 		return status, nil
 	}
 	if deduped && planted(current, PlantedDedupeSkipsBarrier, key.NamespaceID) {
@@ -328,4 +331,88 @@ func statusLogValue(status enumsspb.SyncReplicationStatus, err error) string {
 	default:
 		return status.String()
 	}
+}
+
+// MaskUnconfirmedClose implements G20 for external readers: a replicated run's close is never surfaced
+// before the passive confirms it. If resp shows the run closed and its close barrier is unconfirmed,
+// it runs the barrier (workflow lock released); for long polls (wait) it keeps trying until the
+// caller's deadline. If still unconfirmed, it returns a copy that hides the close (status RUNNING,
+// history bounded before the closing batch), so long polls keep waiting and history reads stop
+// before the close.
+func MaskUnconfirmedClose(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	wcc api.WorkflowConsistencyChecker,
+	resp *historyservice.GetMutableStateResponse,
+	namespaceID string,
+	wait bool,
+) *historyservice.GetMutableStateResponse {
+	if resp == nil || resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING ||
+		resp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+		return resp
+	}
+	key := definition.NewWorkflowKey(namespaceID, resp.GetExecution().GetWorkflowId(), resp.GetExecution().GetRunId())
+	backoff := 50 * time.Millisecond
+	respVT := transitionhistory.LastVersionedTransition(resp.GetTransitionHistory())
+	for {
+		held, nsEntry, curVT, err := closeHeld(ctx, shard, wcc, key)
+		if err != nil {
+			return resp
+		}
+		// The gate decision must be about the same state as resp: the run may have changed between the
+		// read and the check (e.g. an unconfirmed close replaced by the new active's branch, G20). On a
+		// mismatch never surface resp's close; the caller re-reads.
+		if transitionhistory.Compare(curVT, respVT) != 0 {
+			return maskedClose(resp)
+		}
+		if len(held) == 0 {
+			return resp
+		}
+		if !wait {
+			// A plain read never drives the barrier (no remote round trip on the read path): the held
+			// close tasks and the waiters do.
+			return maskedClose(resp)
+		}
+		if AwaitReleased(ctx, shard, nsEntry, key, "", held) == nil {
+			return resp
+		}
+		deadline, ok := ctx.Deadline()
+		if !wait || !ok || time.Until(deadline) < backoff+100*time.Millisecond {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return maskedClose(resp)
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, time.Second)
+	}
+	return maskedClose(resp)
+}
+
+func closeHeld(ctx context.Context, shard historyi.ShardContext, wcc api.WorkflowConsistencyChecker, key definition.WorkflowKey) ([]Pending, *namespace.Namespace, *persistencespb.VersionedTransition, error) {
+	lease, err := wcc.GetWorkflowLease(ctx, nil, key, locks.PriorityLow)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	releaseFn := lease.GetReleaseFn()
+	defer releaseFn(nil)
+	ms := lease.GetMutableState()
+	info := ms.GetExecutionInfo()
+	pending := CloseBarriers(info)
+	curVT := transitionhistory.LastVersionedTransition(info.GetTransitionHistory())
+	if len(pending) == 0 {
+		return nil, nil, curVT, nil
+	}
+	return Unreleased(shard, ms.GetNamespaceEntry(), key, info, pending, shard.GetTimeSource().Now()), ms.GetNamespaceEntry(), curVT, nil
+}
+
+func maskedClose(resp *historyservice.GetMutableStateResponse) *historyservice.GetMutableStateResponse {
+	masked := common.CloneProto(resp)
+	masked.WorkflowStatus = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	masked.WorkflowState = enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING
+	if first := resp.GetLastFirstEventId(); first > 0 && first < resp.GetNextEventId() {
+		masked.NextEventId = first // hide the closing batch
+	}
+	return masked
 }

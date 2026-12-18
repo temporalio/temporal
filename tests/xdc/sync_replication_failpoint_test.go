@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/config"
@@ -97,6 +98,11 @@ func (s *SyncReplicationTestSuite) previousRunScenario(ctx context.Context) (ns 
 
 	// From here on, nothing of this workflow id reaches B through the stream: only barrier pulls.
 	s.blockReplicationForWorkflow(1, wfID)
+	// G20: X's own close barrier would pull X's completion to B right away; refuse barriers for run X
+	// only, so B still has X open when Y arrives (Y's start barrier is not affected).
+	injectFP(s, 1, ns.ID, syncreplication.PassiveEnsure.Before(), failpointtest.MayNotFire()).
+		Return(serviceerror.NewUnavailable("failpoint: X's close unconfirmed"),
+			failpoint.When(func(r *historyservice.EnsureReplicatedRequest) bool { return r.GetExecution().GetRunId() == x }))
 	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: task, Commands: []*commandpb.Command{completeWorkflowCommand()}})
 	_, _, status := s.runOnCluster(ctx, 1, ns.ID, wfID, x)
 	s.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, status, "precondition: B still has X open")
@@ -472,6 +478,9 @@ func (s *SyncReplicationTestSuite) TestPlanted_PullWhenActiveIsCaught() {
 	defer cancel()
 	ns := s.createBufferedEventsNamespace(ctx)
 	injectFP(s, 0, ns.ID, syncreplication.PlantedPullWhenActive).On()
+	// Isolate G5: the requester (cluster 1) is not active in cluster 0's view, so requesterActiveCheck
+	// would refuse first; switch it off too.
+	injectFP(s, 0, ns.ID, syncreplication.PlantedSkipRequesterActiveCheck).On()
 	resp, err := s.clusters[0].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
 		NamespaceId: ns.ID, Execution: &commonpb.WorkflowExecution{WorkflowId: "missing-" + uuid.NewString(), RunId: uuid.NewString()},
 		ArchetypeId:         chasm.WorkflowArchetypeID,
@@ -532,6 +541,11 @@ func (s *SyncReplicationTestSuite) TestPlanted_NarrowPullIsCaught() {
 	x := first.runID
 	task := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
 	s.blockReplicationForWorkflow(1, wfID)
+	// G20 would get X's close confirmed (pulled) on its own; keep X's close unconfirmed on B so the
+	// G15 scenario (B's copy of X still open when Y arrives) stays reachable.
+	xDown := injectFP(s, 1, ns.ID, syncreplication.PassiveEnsure.Before(), failpointtest.MayNotFire())
+	xDown.Return(serviceerror.NewUnavailable("failpoint: X's close unconfirmed"),
+		failpoint.When(func(r *historyservice.EnsureReplicatedRequest) bool { return r.GetExecution().GetRunId() == x }))
 	s.completeWorkflowTask(ctx, workflowTaskCompletion{Task: task, Commands: []*commandpb.Command{completeWorkflowCommand()}})
 	injectFP(s, 1, ns.ID, syncreplication.PlantedNarrowPull).On()
 

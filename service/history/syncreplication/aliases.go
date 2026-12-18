@@ -21,6 +21,7 @@ type (
 
 const (
 	KeyStart             = commonsr.KeyStart
+	KeyClose             = commonsr.KeyClose
 	NotReleased          = commonsr.NotReleased
 	ReleasedConfirmed    = commonsr.ReleasedConfirmed
 	ReleasedAsync        = commonsr.ReleasedAsync
@@ -30,6 +31,8 @@ const (
 
 var (
 	ActDispatchKey       = commonsr.ActDispatchKey
+	CloseBarriers        = commonsr.CloseBarriers
+	SpecFromRun          = commonsr.SpecFromRun
 	ChildDispatchKey     = commonsr.ChildDispatchKey
 	ChildCompleteKey     = commonsr.ChildCompleteKey
 	ChildTaskBarriers    = commonsr.ChildTaskBarriers
@@ -40,6 +43,7 @@ var (
 	WorkflowTaskBarriers = commonsr.WorkflowTaskBarriers
 	ActivityTaskBarriers = commonsr.ActivityTaskBarriers
 	LocalRelease         = commonsr.LocalRelease
+	LocalReleaseByAuthor = commonsr.LocalReleaseByAuthor
 	HasTransition        = commonsr.HasTransition
 	FormatVT             = commonsr.FormatVT
 	KeyKind              = commonsr.KeyKind

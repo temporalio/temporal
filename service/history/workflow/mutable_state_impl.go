@@ -689,6 +689,13 @@ func NewMutableStateInChain(
 	newMutableState.executionInfo.WorkflowExecutionTimerTaskStatus = currentMutableState.GetExecutionInfo().WorkflowExecutionTimerTaskStatus
 	newMutableState.executionInfo.ChildrenInitializedPostResetPoint = currentMutableState.GetExecutionInfo().ChildrenInitializedPostResetPoint
 
+	// Sync replication (G20): the next run of a replicated chain (continue-as-new / cron / retry) is
+	// replicated too. Only the flag is inherited here; its start barrier is recorded by its own first
+	// active transaction (closeTransactionTagReplicatedClose), once its version is final.
+	if currentMutableState.GetExecutionInfo().GetSyncReplicated() {
+		newMutableState.executionInfo.SyncReplicated = true
+	}
+
 	// TODO: Today other information like autoResetPoints, previousRunID, firstRunID, etc.
 	// are carried over in AddWorkflowExecutionStartedEventWithOptions. Ideally all information
 	// should be carried over here since some information is not part of the startedEvent.
@@ -8420,6 +8427,8 @@ func (ms *MutableStateImpl) closeTransaction(
 		return closeTransactionResult{}, err
 	}
 
+	ms.closeTransactionTagReplicatedClose(transactionPolicy)
+
 	if err := ms.closeTransactionMarkChasmWorkflowDirtyOnClose(ctx, transactionPolicy); err != nil {
 		return closeTransactionResult{}, err
 	}
@@ -10954,12 +10963,40 @@ func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64
 		return
 	}
 	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
-		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
 }
 
 // syncReplicationChildClosed moves a replicated child's dispatch barrier to a completion barrier
 // (hold=true) or drops it (hold=false). No-op for children without sync replication.
 func (ms *MutableStateImpl) syncReplicationChildClosed(initiatedEventID int64, hold bool) {
 	commonsyncreplication.OnChildClosed(ms, initiatedEventID, hold,
-		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
+}
+
+// closeTransactionTagReplicatedClose tags the CLOSE transition of a sync-replicated run (G20): if this
+// active transaction closes the run, a close barrier is recorded for it, so every consumer of the
+// close (close transfer/visibility/outbound tasks, result long-polls, retention, archival) is held
+// until the passive confirms the close. Must run before the transition history is updated.
+func (ms *MutableStateImpl) closeTransactionTagReplicatedClose(transactionPolicy historyi.TransactionPolicy) {
+	if transactionPolicy != historyi.TransactionPolicyActive || !ms.executionInfo.GetSyncReplicated() || !ms.transitionHistoryEnabled {
+		return
+	}
+	nsName := ms.GetNamespaceEntry().Name().String()
+	spec := commonsyncreplication.SpecFromRun(ms.executionInfo, ms.config.SyncReplicationDefaultTimeout(nsName),
+		ms.clusterMetadata.GetCurrentClusterName())
+	barriers := ms.executionInfo.GetReplicationBarriers()
+	// The first transaction of the next run of a replicated chain: hold its first workflow task.
+	if ms.stateInDB == enumsspb.WORKFLOW_EXECUTION_STATE_VOID {
+		if _, ok := barriers[commonsyncreplication.KeyStart]; !ok {
+			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyStart, spec, ms.timeSource.Now())
+		}
+	}
+	// The transaction that closes the run: hold every consumer of the close.
+	if !ms.IsWorkflowExecutionRunning() && ms.stateInDB != enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
+		if _, ok := barriers[commonsyncreplication.KeyClose]; !ok {
+			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyClose, spec, ms.timeSource.Now())
+		}
+	}
 }

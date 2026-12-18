@@ -169,6 +169,14 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	}
 
 	var err error
+	switch task.(type) {
+	case *tasks.CloseExecutionTask, *tasks.DeleteExecutionTask:
+		// Sync replication (G20): the close of a replicated run is not acted on before it is confirmed.
+		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
+			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
+		}
+	default:
+	}
 	switch task := task.(type) {
 	case *tasks.ActivityTask:
 		err = t.processActivityTask(ctx, task)
@@ -530,7 +538,8 @@ func (t *transferQueueActiveTaskExecutor) processCloseExecution(
 		if err != nil {
 			return err
 		}
-		replyToParentWorkflow = replyToParentWorkflow && !ndc.IsTerminatedByResetter(completionEvent)
+		replyToParentWorkflow = replyToParentWorkflow && !ndc.IsTerminatedByResetter(completionEvent) &&
+			!syncReplicationUnconfirmedLoser(executionInfo, completionEvent)
 	}
 	parentNamespaceID := executionInfo.ParentNamespaceId
 	parentWorkflowID := executionInfo.ParentWorkflowId
@@ -1261,6 +1270,20 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 			childInfo,
 			parentNamespaceName,
 		)
+	}
+
+	// Sync replication: a replicated child's start is a sync start whose barrier can take up to its
+	// timeout. Never hold the parent's workflow lock across it: pre-start the child with the lock
+	// released (the child's own barrier runs), then re-execute; the second start dedupes and is
+	// confirmed from memory, and the started event is recorded under the lock as usual.
+	if _, isSync, _ := commonsyncreplication.FromHeader(attributes.GetHeader()); isSync && ctx.Value(childPrestartedKey{}) == nil {
+		release(nil)
+		if _, _, preErr := t.startChildWorkflow(ctx, startParams); preErr != nil &&
+			(commonsyncreplication.IsUnconfirmedError(preErr) || commonsyncreplication.IsUnavailableError(preErr) ||
+				common.IsServiceTransientError(preErr) || common.IsContextDeadlineExceededErr(preErr)) {
+			return preErr // retry later; never wait on the child's barrier under the parent lock
+		}
+		return t.processStartChildExecution(context.WithValue(ctx, childPrestartedKey{}, true), task)
 	}
 
 	childRunID, childClock, err := t.startChildWorkflow(ctx, startParams)
@@ -2410,3 +2433,6 @@ func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
 	}
 	return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, currentRunID, held)
 }
+
+// childPrestartedKey marks the second pass of a replicated child start (see processStartChildExecution).
+type childPrestartedKey struct{}

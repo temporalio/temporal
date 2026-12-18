@@ -3,6 +3,7 @@ package syncreplication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/transitionhistory"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
@@ -40,6 +42,7 @@ type DeleteFn func(ctx context.Context, key definition.WorkflowKey) error
 type localRun struct {
 	exists     bool
 	zombie     bool
+	closed     bool // state COMPLETED (closed, not a zombie)
 	history    []*persistencespb.VersionedTransition
 	vt         *persistencespb.VersionedTransition
 	versionHis *historyspb.VersionHistories
@@ -59,6 +62,7 @@ func readRun(ctx context.Context, wcc api.WorkflowConsistencyChecker, key defini
 	return localRun{
 		exists:     true,
 		zombie:     ms.GetExecutionState().GetState() == enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE,
+		closed:     ms.GetExecutionState().GetState() == enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
 		history:    append([]*persistencespb.VersionedTransition(nil), info.GetTransitionHistory()...),
 		vt:         ms.CurrentVersionedTransition(),
 		versionHis: versionhistory.CopyVersionHistories(info.GetVersionHistories()),
@@ -124,6 +128,13 @@ func HandleEnsureReplicated(
 			return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, run, err
 		}
 		if cur != key.RunID {
+			// G20 closeOfSuperseded: the close of a run that was superseded by its own successor (CAN,
+			// cron, retry) is confirmed: the run is closed (not a zombie) and the requested transition is
+			// its last one, i.e. the close itself. Any other transition of a non-current run is ZOMBIE
+			// (G2): e.g. the start of a run that lost a conflict is never confirmed.
+			if run.closed && transitionhistory.Compare(transitionhistory.LastVersionedTransition(run.history), req.GetVersionedTransition()) == 0 {
+				return enumsspb.ENSURE_REPLICATED_RESULT_OK, run, nil
+			}
 			return enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, run, nil
 		}
 		return enumsspb.ENSURE_REPLICATED_RESULT_OK, run, nil
@@ -144,6 +155,22 @@ func HandleEnsureReplicated(
 		return &historyservice.EnsureReplicatedResponse{Result: r, LocalVersionedTransition: run.vt, Message: msg}
 	}
 
+	// requesterActiveCheck (TLA+ SIM_everything_3c): serve a barrier only for the requester this cluster
+	// itself believes is the active owner of the workflow, checked before any local answer or pull.
+	// Order: am-I-active -> requester-is-active (per MY view) -> memberOnlyOK -> local check -> pull.
+	// Trace it prevents: a deposed active A (stale view, still "active") writes at its old version and
+	// asks the current passive B; B pulls/applies A's stale lineage extension and OKs; A dispatches; the
+	// real active C never has it and A's branch later loses -> orphan side effect.
+	viewActive := nsEntry.ActiveClusterName(namespace.RoutingKey{ID: key.WorkflowID})
+	if viewActive == currentCluster && !planted(currentCluster, PlantedPullWhenActive, key.NamespaceID) {
+		return respond(enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, localRun{},
+			"receiver is active for the namespace (G5): never confirms on another cluster's behalf"), nil
+	}
+	if viewActive != req.GetRequesterCluster() && !planted(currentCluster, PlantedSkipRequesterActiveCheck, key.NamespaceID) {
+		return respond(enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, localRun{},
+			fmt.Sprintf("requester %s is not the active cluster in this cluster's view (active: %s)", req.GetRequesterCluster(), viewActive)), nil
+	}
+
 	// G19 memberOnlyOK: confirm only as a member of the confirming set per THIS cluster's current view,
 	// checked BEFORE the local fast path. A cluster removed from the namespace's replica set (e.g. after
 	// a handover elsewhere) must never confirm on a stale requester's behalf, even if it still has the
@@ -159,12 +186,6 @@ func HandleEnsureReplicated(
 	}
 	if result != enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED {
 		return respond(result, run, ""), nil
-	}
-
-	// G5: never pull while active here.
-	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: key.WorkflowID}) == currentCluster &&
-		!planted(currentCluster, PlantedPullWhenActive, key.NamespaceID) {
-		return respond(enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, run, "receiver is active for the namespace"), nil
 	}
 
 	source := req.GetRequesterCluster()

@@ -423,6 +423,12 @@ func (e *historyEngineImpl) Start() {
 		queueProcessor.Start()
 	}
 	e.replicationProcessorMgr.Start()
+	// Sync replication: reschedule held tasks as soon as the passive confirms for their namespace.
+	syncreplication.RegisterTaskRescheduler(e, func(namespaceID string) {
+		for _, queueProcessor := range e.queueProcessors {
+			queueProcessor.FailoverNamespace(namespaceID)
+		}
+	})
 }
 
 // Stop the service.
@@ -438,6 +444,7 @@ func (e *historyEngineImpl) Stop() {
 	e.logger.Info("", tag.LifeCycleStopping)
 	defer e.logger.Info("", tag.LifeCycleStopped)
 
+	syncreplication.UnregisterTaskRescheduler(e)
 	for _, queueProcessor := range e.queueProcessors {
 		queueProcessor.Stop()
 	}
@@ -566,6 +573,11 @@ func (e *historyEngineImpl) PollMutableState(
 		e.workflowConsistencyChecker,
 		e.eventNotifier,
 	)
+	if err == nil {
+		// Sync replication (G20): a long poll never observes an unconfirmed close of a replicated run.
+		response = syncreplication.MaskUnconfirmedClose(ctx, e.shardContext, e.workflowConsistencyChecker, response,
+			request.GetNamespaceId(), request.GetExpectedNextEventId() != 0)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -390,8 +390,12 @@ type WorkflowExecutionInfo struct {
 	// API responses) are held until the passive confirms it has the transition.
 	// Replicated with the rest of the execution info.
 	ReplicationBarriers map[string]*ReplicationBarrier `protobuf:"bytes,200,rep,name=replication_barriers,json=replicationBarriers,proto3" json:"replication_barriers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Set once any transition of the run is sync-replicated (sync start or a replicated command). The
+	// run's CLOSE is then tagged and every close consumer is held until the passive confirms it (G20).
+	// Inherited by the next run of a continue-as-new / cron / retry chain.
+	SyncReplicated bool `protobuf:"varint,201,opt,name=sync_replicated,json=syncReplicated,proto3" json:"sync_replicated,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WorkflowExecutionInfo) Reset() {
@@ -1210,6 +1214,13 @@ func (x *WorkflowExecutionInfo) GetReplicationBarriers() map[string]*Replication
 		return x.ReplicationBarriers
 	}
 	return nil
+}
+
+func (x *WorkflowExecutionInfo) GetSyncReplicated() bool {
+	if x != nil {
+		return x.SyncReplicated
+	}
+	return false
 }
 
 type isWorkflowExecutionInfo_LastWorkflowTaskFailure interface {
@@ -5442,7 +5453,7 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12D\n" +
 	"\x05value\x18\x02 \x01(\v2..temporal.server.api.persistence.v1.QueueStateR\x05value:\x028\x01J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
-	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\x82I\n" +
+	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\xacI\n" +
 	"\x15WorkflowExecutionInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -5561,7 +5572,8 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"&propagated_nexus_serialization_context\x18u \x01(\v25.temporal.api.nexus.v1.PropagatedSerializationContextR#propagatedNexusSerializationContext\x121\n" +
 	"\x14persistence_metadata\x18v \x01(\fR\x13persistenceMetadata\x12U\n" +
 	"\rsession_state\x18x \x01(\v20.temporal.server.api.persistence.v1.SessionStateR\fsessionState\x12\x86\x01\n" +
-	"\x14replication_barriers\x18\xc8\x01 \x03(\v2R.temporal.server.api.persistence.v1.WorkflowExecutionInfo.ReplicationBarriersEntryR\x13replicationBarriers\x1ad\n" +
+	"\x14replication_barriers\x18\xc8\x01 \x03(\v2R.temporal.server.api.persistence.v1.WorkflowExecutionInfo.ReplicationBarriersEntryR\x13replicationBarriers\x12(\n" +
+	"\x0fsync_replicated\x18\xc9\x01 \x01(\bR\x0esyncReplicated\x1ad\n" +
 	"\x15SearchAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x125\n" +
 	"\x05value\x18\x02 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\x05value:\x028\x01\x1aX\n" +

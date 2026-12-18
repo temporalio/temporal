@@ -163,6 +163,7 @@ func Ensure(
 				return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, err
 			}
 			cache.add(k)
+			rescheduler.confirmed(req.Key.NamespaceID)
 		}
 		return result, firstErr
 	})

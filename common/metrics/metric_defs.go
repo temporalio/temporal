@@ -685,6 +685,10 @@ var (
 		"sync_replication_protected_delete_skipped",
 		WithDescription("Background replication NotFound cleanups skipped because the local run carries sync replication barriers."),
 	)
+	SyncReplicationBarrierOriginMismatch = NewCounterDef(
+		"sync_replication_barrier_origin_mismatch",
+		WithDescription("Barriers whose stored origin differs from the author derived from their versioned transition (the derived author is used)."),
+	)
 	SyncReplicationHeldConsumers = NewGaugeDef(
 		"sync_replication_held_tasks",
 		WithDescription("Distinct (run, barrier) consumers currently held by an unconfirmed sync replication barrier on this host."),
