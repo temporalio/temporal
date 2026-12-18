@@ -251,10 +251,15 @@ func finishSignal(
 	}
 	async := call.Options.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
 	deadline := replyDeadline(call.Arrival, call.Timeout)
+	if async {
+		// ASYNC: the reply says "fell back" only once the (merged) signal barrier's own stored deadline
+		// (commit time + timeout <= now + timeout) has passed, so the release is already durable by time.
+		deadline = shard.GetTimeSource().Now().Add(call.Timeout)
+	}
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d.Add(-50 * time.Millisecond) // leave time to reply
 	}
-	result, ctxErr := waitConfirmed(ctx, shard, handler, EnsureRequest{
+	result, shed, ctxErr := waitConfirmedShed(ctx, shard, handler, EnsureRequest{
 		Purpose:        commonsr.KeySignal,
 		Namespace:      CurrentView(shard, nsEntry),
 		Key:            key,
@@ -269,6 +274,14 @@ func finishSignal(
 	}
 	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
 		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
+	}
+	if async && shed {
+		// Shed by the waiter budget before the barrier's stored deadline: the merged signal barrier may also
+		// carry FAIL signals, so no async_released marker can be written for this one; answer Unconfirmed
+		// (PERF-4 requirement 4: never ASYNC_FALLBACK without a durable release).
+		metrics.SyncReplicationUnconfirmed.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, commonsr.NewUnconfirmedError(
+			"sync replication overloaded on this host; the signal was committed but not confirmed: retry with the same request id")
 	}
 	if async {
 		// The barrier's stored deadline releases the delivering workflow task (durable, monotonic).

@@ -141,14 +141,23 @@ func PassiveDegraded(shard historyi.ShardContext, nsEntry *namespace.Namespace, 
 // when that ended the wait.
 func waitConfirmed(ctx context.Context, shard historyi.ShardContext, handler metrics.Handler, req EnsureRequest,
 	deadline time.Time) (result enumsspb.EnsureReplicatedResult, ctxErr error) {
+	result, _, ctxErr = waitConfirmedShed(ctx, shard, handler, req, deadline)
+	return result, ctxErr
+}
+
+// waitConfirmedShed is waitConfirmed that also reports whether the wait was SHED by the waiter budget
+// (no wait at all). A caller that would answer ASYNC_FALLBACK on a shed wait must first write the
+// durable async_released marker; if it cannot, it answers Unconfirmed (PERF-4 requirement 4).
+func waitConfirmedShed(ctx context.Context, shard historyi.ShardContext, handler metrics.Handler, req EnsureRequest,
+	deadline time.Time) (result enumsspb.EnsureReplicatedResult, shed bool, ctxErr error) {
 	releaseWaiter, ok := acquireWaiter()
 	if !ok {
 		metrics.SyncReplicationOverload.With(handler).Record(1, metrics.StringTag("reason", "waiter-budget"))
 		// One look at the in-memory record only; no waiting.
 		if IsConfirmed(req.CurrentCluster, req.Namespace, req.Key, req.VT, nil, req.Author) {
-			return enumsspb.ENSURE_REPLICATED_RESULT_OK, nil
+			return enumsspb.ENSURE_REPLICATED_RESULT_OK, true, nil
 		}
-		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, nil
+		return enumsspb.ENSURE_REPLICATED_RESULT_ERROR, true, nil
 	}
 	defer releaseWaiter()
 	wctx, cancel := context.WithDeadline(ctx, deadline.Add(waitEpsilon))
@@ -159,7 +168,7 @@ func waitConfirmed(ctx context.Context, shard historyi.ShardContext, handler met
 	for attempt := 0; ; attempt++ {
 		remaining := time.Until(deadline)
 		if remaining <= 0 && attempt > 0 {
-			return result, nil
+			return result, false, nil
 		}
 		// Always make at least one attempt (a dedupe retry must re-run the barrier), bounded by the
 		// request's own deadline.
@@ -168,17 +177,17 @@ func waitConfirmed(ctx context.Context, shard historyi.ShardContext, handler met
 		result, _ = Ensure(wctx, shard, handler, shard.GetLogger(), r)
 		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK || result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE ||
 			!ActiveHere(shard, req.Key.NamespaceID, req.Key.WorkflowID) {
-			return result, nil
+			return result, false, nil
 		}
 		sleep := min(backoff, time.Until(deadline))
 		if sleep <= 0 {
-			return result, nil
+			return result, false, nil
 		}
 		select {
 		case <-ctx.Done():
-			return enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED, ctx.Err()
+			return enumsspb.ENSURE_REPLICATED_RESULT_UNSPECIFIED, false, ctx.Err()
 		case <-wctx.Done():
-			return result, nil
+			return result, false, nil
 		case <-time.After(sleep):
 		}
 		backoff = min(backoff*2, 400*time.Millisecond)

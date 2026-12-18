@@ -9,8 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/service/history/consts"
 )
 
 // PERF-BREAKER: an unreachable member is not hammered by every held consumer; a suppressed call is an
@@ -55,4 +57,54 @@ func TestBreakerIgnoresProtocolAnswers(t *testing.T) {
 		_, _ = Ensure(context.Background(), fakeClients{"B": b}, metrics.NoopMetricsHandler, log.NewNoopLogger(), req(ns, "r-nr", int64(i+1)))
 	}
 	require.Equal(t, int32(5), b.calls.Load())
+}
+
+// PERF-4 requirement 1: the breaker half-opens ON ITS OWN. With FAIL-only traffic every new request is
+// rejected before commit (PassiveDegraded), so no request ever probes the member; the background prober
+// must close the breaker within a bound once the member heals.
+func TestBreakerClosesOnItsOwnWithFailOnlyTraffic(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	b := &fakeAdmin{result: func(*adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error) {
+		return 0, errors.New("unreachable")
+	}}
+	b.probeDown.Store(true)
+	shard := newBenchShard(true, b)
+	shard.cfg.SyncReplicationPassiveHealthy = func(string) bool { return true }
+	ns := shard.reg.ns
+	clients := fakeClients{"B": b}
+	for i := range unreachableAfter {
+		// Each attempt waits out the cooldown so the call is really sent.
+		time.Sleep(breakerMaxCooldown / 10)
+		_, _ = Ensure(context.Background(), clients, metrics.NoopMetricsHandler, log.NewNoopLogger(), req(ns, "r-fo", int64(i+1)))
+	}
+	degraded, why := PassiveDegraded(shard, ns, "wf")
+	require.True(t, degraded, "after %d transport failures the member counts as unreachable", unreachableAfter)
+	require.Contains(t, why, "unreachable")
+
+	// FAIL-only traffic: nothing calls Ensure any more. The member heals.
+	b.probeDown.Store(false)
+	require.Eventually(t, func() bool {
+		d, _ := PassiveDegraded(shard, ns, "wf")
+		return !d
+	}, 3*breakerMaxCooldown, 20*time.Millisecond, "the background prober closes the breaker without any client request")
+	require.Positive(t, b.probes.Load())
+}
+
+// PERF-4 requirement 3: a held queue task that finds the member's in-flight budget full fails fast with
+// the non-counting expected retry (ErrTaskRetry), never a release and never a DLQ-counting error.
+func TestHeldTaskFailFastIsExpectedRetry(t *testing.T) {
+	ResetConfirmedCacheForTest()
+	SetOverloadLimitsForTest(0, 1)
+	defer SetOverloadLimitsForTest(0, 0)
+	slow := &fakeAdmin{delay: 300 * time.Millisecond, result: okAdmin().result}
+	shard := newBenchShard(true, slow)
+	_, pending := benchInfo(1)
+	done := make(chan error, 1)
+	go func() {
+		done <- AwaitReleased(context.Background(), shard, shard.reg.ns, definition.NewWorkflowKey("ns-id", "wf-slot1", "run"), "run", pending)
+	}()
+	time.Sleep(50 * time.Millisecond) // the first call holds the only slot
+	err := AwaitReleased(context.Background(), shard, shard.reg.ns, definition.NewWorkflowKey("ns-id", "wf-slot2", "run"), "run", pending)
+	require.ErrorIs(t, err, consts.ErrTaskRetry, "budget full: expected (non-counting) retry, not released")
+	require.NoError(t, <-done)
 }

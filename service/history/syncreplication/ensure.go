@@ -192,6 +192,7 @@ type breakerState struct {
 	failures  int
 	openUntil time.Time
 	probing   bool
+	prober    bool // a background prober runs for this member (PERF-4 requirement 1)
 }
 
 const (
@@ -220,6 +221,52 @@ func (b *memberBreaker) allow(k string, now time.Time) bool {
 	st.probing = true
 	return true
 }
+
+// recordWithProbe is record plus, once the member counts as unreachable, a background prober that
+// half-opens the breaker ON ITS OWN (PERF-4 requirement 1): with FAIL-only traffic every new request is
+// rejected before commit and nothing else would ever probe the member, so the breaker would never
+// close. The prober sends a cheap reachability call every cooldown and closes the breaker on success.
+func (b *memberBreaker) recordWithProbe(k string, transportErr bool, now time.Time, probe func(context.Context) error) {
+	b.record(k, transportErr, now)
+	if !transportErr || probe == nil {
+		return
+	}
+	b.mu.Lock()
+	st := b.state[k]
+	start := st != nil && st.failures >= unreachableAfter && !st.prober
+	if start {
+		st.prober = true
+	}
+	b.mu.Unlock()
+	if start {
+		go b.probeLoop(k, probe)
+	}
+}
+
+func (b *memberBreaker) probeLoop(k string, probe func(context.Context) error) {
+	for {
+		b.mu.Lock()
+		st := b.state[k]
+		if st == nil || st.failures == 0 {
+			b.mu.Unlock()
+			return // closed by any answer meanwhile
+		}
+		wait := time.Until(st.openUntil)
+		b.mu.Unlock()
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), breakerProbeTimeout)
+		err := probe(ctx)
+		cancel()
+		b.record(k, err != nil, time.Now())
+		if err == nil {
+			return
+		}
+	}
+}
+
+const breakerProbeTimeout = 2 * time.Second
 
 func (b *memberBreaker) record(k string, transportErr bool, now time.Time) {
 	b.mu.Lock()
@@ -421,7 +468,14 @@ func ensureOne(ctx context.Context, clients RemoteAdminClients, passive string, 
 	r, err := ensureCall(ctx, clients, passive, req)
 	// Only transport-level failures (no answer) open the breaker; any answer, even NOT_READY or ERROR
 	// for this run, proves the member is reachable.
-	breaker.record(bk, err != nil, time.Now())
+	breaker.recordWithProbe(bk, err != nil, time.Now(), func(ctx context.Context) error {
+		client, err := clients.GetRemoteAdminClient(passive)
+		if err != nil {
+			return err
+		}
+		_, err = client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+		return err
+	})
 	return r, err
 }
 

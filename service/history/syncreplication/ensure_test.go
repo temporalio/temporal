@@ -23,6 +23,8 @@ import (
 
 type fakeAdmin struct {
 	adminservice.AdminServiceClient
+	probeDown atomic.Bool // DescribeCluster (the breaker's reachability probe) fails while set
+	probes   atomic.Int32
 	calls  atomic.Int32
 	delay  time.Duration
 	result func(req *adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error)
@@ -47,6 +49,14 @@ func (f *fakeAdmin) EnsureReplicated(ctx context.Context, req *adminservice.Ensu
 		return nil, err
 	}
 	return &adminservice.EnsureReplicatedResponse{Result: r}, nil
+}
+
+func (f *fakeAdmin) DescribeCluster(context.Context, *adminservice.DescribeClusterRequest, ...grpc.CallOption) (*adminservice.DescribeClusterResponse, error) {
+	f.probes.Add(1)
+	if f.probeDown.Load() {
+		return nil, errors.New("unreachable")
+	}
+	return &adminservice.DescribeClusterResponse{}, nil
 }
 
 type fakeClients map[string]*fakeAdmin
