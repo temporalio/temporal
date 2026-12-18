@@ -11,18 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	commonsr "go.temporal.io/server/common/syncreplication"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	commonsr "go.temporal.io/server/common/syncreplication"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeAdmin struct {
 	adminservice.AdminServiceClient
+	probeDown atomic.Bool // DescribeCluster (the breaker's reachability probe) fails while set
+	probes   atomic.Int32
 	calls  atomic.Int32
 	delay  time.Duration
 	result func(req *adminservice.EnsureReplicatedRequest) (enumsspb.EnsureReplicatedResult, error)
@@ -47,6 +49,14 @@ func (f *fakeAdmin) EnsureReplicated(ctx context.Context, req *adminservice.Ensu
 		return nil, err
 	}
 	return &adminservice.EnsureReplicatedResponse{Result: r}, nil
+}
+
+func (f *fakeAdmin) DescribeCluster(context.Context, *adminservice.DescribeClusterRequest, ...grpc.CallOption) (*adminservice.DescribeClusterResponse, error) {
+	f.probes.Add(1)
+	if f.probeDown.Load() {
+		return nil, errors.New("unreachable")
+	}
+	return &adminservice.DescribeClusterResponse{}, nil
 }
 
 type fakeClients map[string]*fakeAdmin
@@ -90,11 +100,11 @@ func TestEnsureOKIsCachedAndSingleflighted(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int32(1), b.calls.Load(), "concurrent barriers for one transition share one round trip")
-	require.True(t, IsConfirmed("A", definition.NewWorkflowKey("ns-id", "wf", "r1"), req(ns, "r1", 1).VT))
+	require.True(t, IsConfirmed("A", ns, definition.NewWorkflowKey("ns-id", "wf", "r1"), req(ns, "r1", 1).VT, nil, ""))
 
 	_, _ = Ensure(context.Background(), fakeClients{"B": b}, metrics.NoopMetricsHandler, log.NewNoopLogger(), req(ns, "r1", 1))
 	require.Equal(t, int32(1), b.calls.Load(), "confirmed transitions are answered from memory")
-	require.False(t, IsConfirmed("B", definition.NewWorkflowKey("ns-id", "wf", "r1"), req(ns, "r1", 1).VT), "cache is per cluster")
+	require.False(t, IsConfirmed("B", ns, definition.NewWorkflowKey("ns-id", "wf", "r1"), req(ns, "r1", 1).VT, nil, ""), "cache is per cluster")
 }
 
 func TestEnsureFailureIsNotCached(t *testing.T) {
@@ -107,7 +117,7 @@ func TestEnsureFailureIsNotCached(t *testing.T) {
 	ns := twoClusterNamespace("A", "B")
 	r, _ := Ensure(context.Background(), fakeClients{"B": b}, metrics.NoopMetricsHandler, log.NewNoopLogger(), req(ns, "r2", 1))
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, r)
-	require.False(t, IsConfirmed("A", definition.NewWorkflowKey("ns-id", "wf", "r2"), req(ns, "r2", 1).VT))
+	require.False(t, IsConfirmed("A", ns, definition.NewWorkflowKey("ns-id", "wf", "r2"), req(ns, "r2", 1).VT, nil, ""))
 	result.Store(enumsspb.ENSURE_REPLICATED_RESULT_OK)
 	r, _ = Ensure(context.Background(), fakeClients{"B": b}, metrics.NoopMetricsHandler, log.NewNoopLogger(), req(ns, "r2", 1))
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_OK, r)
@@ -214,5 +224,5 @@ func TestEnsureOnlyIssuedByTheActive(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, enumsspb.ENSURE_REPLICATED_RESULT_NOT_ACTIVE, got)
 	require.Equal(t, int32(0), a.calls.Load(), "a passive never sends EnsureReplicated")
-	require.False(t, IsConfirmed("B", r.Key, r.VT))
+	require.False(t, IsConfirmed("B", r.Namespace, r.Key, r.VT, nil, ""))
 }

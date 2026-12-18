@@ -374,6 +374,12 @@ message ReplicationBarrier {
   // still unconfirmed, the activity is failed with ReplicationUnavailable (never dispatched). Unset
   // (default): the dispatch stays held until confirmation or the activity's own timeouts.
   google.protobuf.Timestamp fail_dispatch_at = 7;
+  // Clusters that confirmed versioned_transition (sync replication, keyed per member). A confirmation
+  // counts toward a release only while its cluster is still in the namespace's CURRENT replica set and
+  // only together with every other current member: a confirmation collected while the set was {B}
+  // never satisfies the barrier after C joins (migration / passive migration). The legacy `confirmed`
+  // bool is kept for history only and never releases a barrier.
+  repeated string confirmed_clusters = 8;
 }
 
 // Note: This is experimental and could change in the near future.

@@ -601,7 +601,21 @@ func (s *SyncReplicationTestSuite) TestSignal_TagReapply() {
 		require.Equal(t, 1, countSignalsWithRequestID(s.getWorkflowHistory(ctx, t.AssertionT(), 1, ns.Name, exec), reqID),
 			"the losing branch's signal is reapplied onto the new active")
 	}, await.Options(await.Timeout(time.Minute), await.PollFixed(time.Second)))
-	s.Nil(s.pollWFT(ctx, 1, ns.Name, tq, 8*time.Second), "tagReapply: the WFT consuming the reapplied, unconfirmed signal must be held")
+	// Two legitimate paths (it depends on whether B wrote at its own version before A's events arrived):
+	// - A's branch DIVERGED and lost: the signal was REAPPLIED by B (new event at B's version) -> tagReapply:
+	//   the consuming WFT is held until A confirms;
+	// - B adopted A's branch directly (no divergence): the signal is A's own transition, present on B ->
+	//   receiver-side release (author A), the consuming WFT may be dispatched.
+	reapplied := false
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, exec) {
+		if a := e.GetWorkflowExecutionSignaledEventAttributes(); a != nil && a.GetRequestId() == reqID {
+			reapplied = e.GetVersion() != s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, exec)[0].GetVersion()
+		}
+	}
+	s.T().Logf("tagReapply path: reapplied=%t", reapplied)
+	if reapplied {
+		s.Nil(s.pollWFT(ctx, 1, ns.Name, tq, 8*time.Second), "tagReapply: the WFT consuming the reapplied, unconfirmed signal must be held")
+	}
 	upA()
 	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
 	s.True(taskHasSignal(task, "reapplied"))

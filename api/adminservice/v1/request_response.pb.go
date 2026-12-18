@@ -2991,13 +2991,15 @@ func (*RemoveRemoteClusterResponse) Descriptor() ([]byte, []int) {
 type ListClusterMembersRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "within" is used to indicate a time range. --)
+	//
+	//	aip.dev/not-precedent: "within" is used to indicate a time range. --)
 	LastHeartbeatWithin *durationpb.Duration  `protobuf:"bytes,1,opt,name=last_heartbeat_within,json=lastHeartbeatWithin,proto3" json:"last_heartbeat_within,omitempty"`
 	RpcAddress          string                `protobuf:"bytes,2,opt,name=rpc_address,json=rpcAddress,proto3" json:"rpc_address,omitempty"`
 	HostId              string                `protobuf:"bytes,3,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	Role                v14.ClusterMemberRole `protobuf:"varint,4,opt,name=role,proto3,enum=temporal.server.api.enums.v1.ClusterMemberRole" json:"role,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "after" is used to indicate a time range. --)
+	//
+	//	aip.dev/not-precedent: "after" is used to indicate a time range. --)
 	SessionStartedAfterTime *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=session_started_after_time,json=sessionStartedAfterTime,proto3" json:"session_started_after_time,omitempty"`
 	PageSize                int32                  `protobuf:"varint,6,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	NextPageToken           []byte                 `protobuf:"bytes,7,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
@@ -6574,7 +6576,8 @@ type ListExecutionsRequest struct {
 	// and you cannot filter on any custom search attribute. If set, you can filter
 	// on the namespace's custom search attributes.
 	// (-- api-linter: core::0203::required=disabled
-	//     aip.dev/not-precedent: Not following Google API format --)
+	//
+	//	aip.dev/not-precedent: Not following Google API format --)
 	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Query string.
 	Query string `protobuf:"bytes,2,opt,name=query,proto3" json:"query,omitempty"`
@@ -6704,7 +6707,8 @@ type CountExecutionsRequest struct {
 	// and you cannot filter on any custom search attribute. If set, you can filter
 	// on the namespace's custom search attributes.
 	// (-- api-linter: core::0203::required=disabled
-	//     aip.dev/not-precedent: Not following Google API format --)
+	//
+	//	aip.dev/not-precedent: Not following Google API format --)
 	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Query string.
 	Query         string `protobuf:"bytes,2,opt,name=query,proto3" json:"query,omitempty"`
@@ -6980,8 +6984,14 @@ type EnsureReplicatedRequest struct {
 	VersionedTransition   *v12.VersionedTransition `protobuf:"bytes,4,opt,name=versioned_transition,json=versionedTransition,proto3" json:"versioned_transition,omitempty"`
 	RequesterCluster      string                   `protobuf:"bytes,5,opt,name=requester_cluster,json=requesterCluster,proto3" json:"requester_cluster,omitempty"`
 	RequesterCurrentRunId string                   `protobuf:"bytes,6,opt,name=requester_current_run_id,json=requesterCurrentRunId,proto3" json:"requester_current_run_id,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Liveness re-mark (TLA L_cmark_reconfig_3c): sent by a NON-active member whose local readers are
+	// blocked because the transition's durable confirmed_clusters no longer covers the current replica
+	// set (a member was added). The receiver, only if it is the active, runs its own full release verdict
+	// for the transition against the members still missing and rewrites confirmed_clusters. It never
+	// pulls and never changes anything else (G5 is unaffected).
+	Remark        bool `protobuf:"varint,7,opt,name=remark,proto3" json:"remark,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnsureReplicatedRequest) Reset() {
@@ -7054,6 +7064,13 @@ func (x *EnsureReplicatedRequest) GetRequesterCurrentRunId() string {
 		return x.RequesterCurrentRunId
 	}
 	return ""
+}
+
+func (x *EnsureReplicatedRequest) GetRemark() bool {
+	if x != nil {
+		return x.Remark
+	}
+	return false
 }
 
 type EnsureReplicatedResponse struct {
@@ -7803,14 +7820,15 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\n" +
 	"restore_id\x18\x02 \x01(\tR\trestoreId\x12B\n" +
 	"\x05state\x18\x03 \x01(\x0e2,.temporal.api.enums.v1.NamespaceRestoreStateR\x05state\"\x1f\n" +
-	"\x1dCloseNamespaceRestoreResponse\"\xfa\x02\n" +
+	"\x1dCloseNamespaceRestoreResponse\"\x92\x03\n" +
 	"\x17EnsureReplicatedRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution\x12!\n" +
 	"\farchetype_id\x18\x03 \x01(\rR\varchetypeId\x12j\n" +
 	"\x14versioned_transition\x18\x04 \x01(\v27.temporal.server.api.persistence.v1.VersionedTransitionR\x13versionedTransition\x12+\n" +
 	"\x11requester_cluster\x18\x05 \x01(\tR\x10requesterCluster\x127\n" +
-	"\x18requester_current_run_id\x18\x06 \x01(\tR\x15requesterCurrentRunId\"\xf9\x01\n" +
+	"\x18requester_current_run_id\x18\x06 \x01(\tR\x15requesterCurrentRunId\x12\x16\n" +
+	"\x06remark\x18\a \x01(\bR\x06remark\"\xf9\x01\n" +
 	"\x18EnsureReplicatedResponse\x12L\n" +
 	"\x06result\x18\x01 \x01(\x0e24.temporal.server.api.enums.v1.EnsureReplicatedResultR\x06result\x12u\n" +
 	"\x1alocal_versioned_transition\x18\x02 \x01(\v27.temporal.server.api.persistence.v1.VersionedTransitionR\x18localVersionedTransition\x12\x18\n" +

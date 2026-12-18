@@ -53,6 +53,7 @@ type UpdatePlan struct {
 	AsyncDegraded bool
 	Options       commonsr.Options
 	Timeout       time.Duration
+	Arrival       time.Time // the client's timeout is measured from here (PERF-4)
 }
 
 // PlanUpdate decides, before admission, how an update is replicated. Update-ID dedupe runs BEFORE
@@ -80,8 +81,8 @@ func PlanUpdate(
 		return UpdatePlan{}, RejectNotEnabled(shard, nsEntry, opts, "update")
 	}
 	nsName := nsEntry.Name().String()
-	plan := UpdatePlan{Enabled: true, Options: opts, Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName))}
-	if shard.GetConfig().SyncReplicationPassiveHealthy(nsName) {
+	plan := UpdatePlan{Enabled: true, Options: opts, Timeout: opts.Timeout(shard.GetConfig().SyncReplicationDefaultTimeout(nsName)), Arrival: time.Now()}
+	if degraded, _ := PassiveDegraded(shard, nsEntry, key.WorkflowID); !degraded {
 		return plan, nil
 	}
 	known, err := updateKnown(ctx, wcc, key, updateID)
@@ -262,7 +263,9 @@ func finishUpdate(
 	if purpose == "" {
 		purpose = "update-reply/" + resp.UpdateID
 	}
-	if status, done := statusOf(LocalRelease(b, IsConfirmed(current, key, b.GetVersionedTransition()), current, t.history, shard.GetTimeSource().Now())); done {
+	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: purpose, Barrier: b,
+		History: t.history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
+	if status, done := statusOf(verdict.Reason); done {
 		return status, nil
 	}
 	if OperatorReleaseEnabled(shard, nsName) {
@@ -279,44 +282,26 @@ func finishUpdate(
 
 	deadline := b.GetDeadline().AsTime()
 	if b.GetOnUnavailable() != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-		deadline = shard.GetTimeSource().Now().Add(plan.Timeout)
+		deadline = replyDeadline(plan.Arrival, plan.Timeout)
 	}
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d.Add(-50 * time.Millisecond)
 	}
-	backoff := 25 * time.Millisecond
-	for attempt := 0; ; attempt++ {
-		remaining := time.Until(deadline)
-		if remaining <= 0 && attempt > 0 {
-			break
-		}
-		rpcTimeout := min(max(remaining, 100*time.Millisecond), shard.GetConfig().SyncReplicationEnsureRPCTimeout(nsName))
-		result, _ := Ensure(ctx, shard, handler, shard.GetLogger(), EnsureRequest{
-			Purpose:        purpose,
-			Namespace:      nsEntry,
-			Key:            key,
-			ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
-			VT:             b.GetVersionedTransition(),
-			CurrentRunID:   key.RunID,
-			CurrentCluster: current,
-			Timeout:        rpcTimeout,
-		})
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
-			return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
-		}
-		if result == enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE || !ActiveHere(shard, key.NamespaceID, key.WorkflowID) {
-			break
-		}
-		sleep := min(backoff, time.Until(deadline))
-		if sleep <= 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctx.Err()
-		case <-time.After(sleep):
-		}
-		backoff = min(backoff*2, 400*time.Millisecond)
+	result, ctxErr := waitConfirmed(ctx, shard, handler, EnsureRequest{
+		Purpose:        purpose,
+		Namespace:      CurrentView(shard, nsEntry),
+		Key:            key,
+		ArchetypeID:    uint32(chasm.WorkflowArchetypeID),
+		VT:             b.GetVersionedTransition(),
+		CurrentRunID:   key.RunID,
+		CurrentCluster: current,
+		Author:         verdict.NeedsMembersExcept,
+	}, deadline)
+	if ctxErr != nil {
+		return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, ctxErr
+	}
+	if result == enumsspb.ENSURE_REPLICATED_RESULT_OK {
+		return enumsspb.SYNC_REPLICATION_STATUS_CONFIRMED, nil
 	}
 
 	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {

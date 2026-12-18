@@ -2500,6 +2500,7 @@ func (adh *AdminHandler) EnsureReplicated(ctx context.Context, request *adminser
 		VersionedTransition:   request.GetVersionedTransition(),
 		RequesterCluster:      request.GetRequesterCluster(),
 		RequesterCurrentRunId: request.GetRequesterCurrentRunId(),
+		Remark:                request.GetRemark(),
 	})
 	if err != nil {
 		return nil, err

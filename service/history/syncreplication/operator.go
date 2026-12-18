@@ -56,6 +56,9 @@ func MarkBarriersAsyncReleased(ms historyi.MutableState, barrierKeys []string) [
 		b.AsyncReleased = true
 		changed = append(changed, k)
 	}
+	if len(changed) > 0 {
+		ms.MarkSyncReplicationStateUpdated() // a real transition: replicates, receivers see the marker
+	}
 	return changed
 }
 

@@ -484,10 +484,11 @@ type Config struct {
 	SyncReplicationPassiveHealthy            dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationDefaultTimeout            dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	SyncReplicationEnsureRPCTimeout          dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	SyncReplicationPassiveReleaseFromMark    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationReleaseHeldAsAsync        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationUpdateReapplyOntoClosed   dynamicconfig.StringPropertyFnWithNamespaceFilter
 	SyncReplicationChildInheritsParent       dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	SyncReplicationPCPWaitsForClose          dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationServerCompletesBarrier    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationClientOps           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
@@ -954,10 +955,11 @@ func NewConfig(
 		SyncReplicationPassiveHealthy:            dynamicconfig.SyncReplicationPassiveHealthy.Get(dc),
 		SyncReplicationDefaultTimeout:            dynamicconfig.SyncReplicationDefaultTimeout.Get(dc),
 		SyncReplicationEnsureRPCTimeout:          dynamicconfig.SyncReplicationEnsureRPCTimeout.Get(dc),
+		SyncReplicationPassiveReleaseFromMark:    dynamicconfig.SyncReplicationPassiveReleaseFromMark.Get(dc),
 		SyncReplicationReleaseHeldAsAsync:        dynamicconfig.SyncReplicationReleaseHeldAsAsync.Get(dc),
 		SyncReplicationUpdateReapplyOntoClosed:   dynamicconfig.SyncReplicationUpdateReapplyOntoClosed.Get(dc),
 		SyncReplicationChildInheritsParent:       dynamicconfig.SyncReplicationChildInheritsParent.Get(dc),
-		SyncReplicationPCPWaitsForClose:          dynamicconfig.SyncReplicationParentClosePolicyWaitsForClose.Get(dc),
+		SyncReplicationServerCompletesBarrier:    dynamicconfig.SyncReplicationServerCompletesBarrier.Get(dc),
 		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
 		EnableSyncReplicationClientOps:           dynamicconfig.EnableSyncReplicationClientOps.Get(dc),
 		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),

@@ -137,6 +137,10 @@ var emptyTasks = []tasks.Task{}
 
 type (
 	MutableStateImpl struct {
+		// syncReplicationChainMode: in-memory only, set on the next run of a replicated chain while it is
+		// created (NewMutableStateInChain / SetSyncReplicationChainMode); the mode of its start barrier.
+		syncReplicationChainMode enumsspb.SyncReplicationOnUnavailable
+
 		pendingActivityTimerHeartbeats map[int64]time.Time                    // Scheduled Event ID -> LastHeartbeatTimeoutVisibilityInSeconds.
 		pendingActivityInfoIDs         map[int64]*persistencespb.ActivityInfo // Scheduled Event ID -> Activity Info.
 		pendingActivityIDToEventID     map[string]int64                       // Activity ID -> Scheduled Event ID of the activity.
@@ -239,6 +243,8 @@ type (
 
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
+		// syncReplicationStateUpdated: an in-place sync replication bookkeeping change (barrier markers).
+		syncReplicationStateUpdated bool
 
 		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
 		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
@@ -694,6 +700,11 @@ func NewMutableStateInChain(
 	// active transaction (closeTransactionTagReplicatedClose), once its version is final.
 	if currentMutableState.GetExecutionInfo().GetSyncReplicated() {
 		newMutableState.executionInfo.SyncReplicated = true
+		// The successor's start barrier keeps the chain's mode (an ASYNC-started chain stays ASYNC after
+		// continue-as-new / cron / retry; before this the successor always fell back to FAIL).
+		if b, ok := currentMutableState.GetExecutionInfo().GetReplicationBarriers()[commonsyncreplication.KeyStart]; ok {
+			newMutableState.syncReplicationChainMode = b.GetOnUnavailable()
+		}
 	}
 
 	// TODO: Today other information like autoResetPoints, previousRunID, firstRunID, etc.
@@ -8136,7 +8147,12 @@ func (ms *MutableStateImpl) isNonChasmStateDirty() bool {
 		ms.workflowTaskUpdated ||
 		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
 		ms.isResetStateUpdated ||
-		ms.timeSkippingInfoUpdated
+		ms.timeSkippingInfoUpdated ||
+		ms.syncReplicationStateUpdated
+}
+
+func (ms *MutableStateImpl) MarkSyncReplicationStateUpdated() {
+	ms.syncReplicationStateUpdated = true
 }
 
 func (ms *MutableStateImpl) IsTransitionHistoryEnabled() bool {
@@ -9273,6 +9289,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.syncReplicationStateUpdated = false
 	ms.verifyCleanTransaction = false
 	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})
@@ -11008,7 +11025,11 @@ func (ms *MutableStateImpl) closeTransactionTagReplicatedClose(transactionPolicy
 	// The first transaction of the next run of a replicated chain: hold its first workflow task.
 	if ms.stateInDB == enumsspb.WORKFLOW_EXECUTION_STATE_VOID {
 		if _, ok := barriers[commonsyncreplication.KeyStart]; !ok {
-			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyStart, spec, ms.timeSource.Now())
+			startSpec := spec
+			if ms.syncReplicationChainMode != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED {
+				startSpec.OnUnavailable = ms.syncReplicationChainMode
+			}
+			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyStart, startSpec, ms.timeSource.Now())
 		}
 	}
 	// The transaction that closes the run: hold every consumer of the close.
@@ -11044,4 +11065,14 @@ func (ms *MutableStateImpl) syncReplicationUpdateAccepted(updateID string, accep
 		ms.config.SyncReplicationUpdateHoldsWorkflowTask(nsName),
 		ms.config.SyncReplicationDefaultTimeout(nsName),
 		ms.clusterMetadata.GetCurrentClusterName(), ms.timeSource.Now())
+}
+
+// SetSyncReplicationChainMode (SURF-W-CAN) sets the replication mode of the start barrier recorded by the first
+// transaction of the next run of a replicated chain (continue-as-new with a replication header). The successor
+// must be a brand-new run created in the current transaction; other mutable states are left alone.
+func SetSyncReplicationChainMode(newRun historyi.MutableState, mode enumsspb.SyncReplicationOnUnavailable) {
+	if impl, ok := newRun.(*MutableStateImpl); ok && impl != nil {
+		impl.executionInfo.SyncReplicated = true
+		impl.syncReplicationChainMode = mode
+	}
 }

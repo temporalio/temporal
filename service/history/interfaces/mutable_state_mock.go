@@ -3479,6 +3479,18 @@ func (mr *MockMutableStateMockRecorder) LoadHistoryEvent(ctx, token any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LoadHistoryEvent", reflect.TypeOf((*MockMutableState)(nil).LoadHistoryEvent), ctx, token)
 }
 
+// MarkSyncReplicationStateUpdated mocks base method.
+func (m *MockMutableState) MarkSyncReplicationStateUpdated() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MarkSyncReplicationStateUpdated")
+}
+
+// MarkSyncReplicationStateUpdated indicates an expected call of MarkSyncReplicationStateUpdated.
+func (mr *MockMutableStateMockRecorder) MarkSyncReplicationStateUpdated() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkSyncReplicationStateUpdated", reflect.TypeOf((*MockMutableState)(nil).MarkSyncReplicationStateUpdated))
+}
+
 // NextTransitionCount mocks base method.
 func (m *MockMutableState) NextTransitionCount() int64 {
 	m.ctrl.T.Helper()

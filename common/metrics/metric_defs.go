@@ -693,6 +693,10 @@ var (
 		"sync_replication_held_tasks",
 		WithDescription("Distinct (run, barrier) consumers currently held by an unconfirmed sync replication barrier on this host."),
 	)
+	SyncReplicationHeldSwept = NewCounterDef(
+		"sync_replication_held_swept",
+		WithDescription("Held-consumer entries removed by the TTL sweep because their task left the queue without being untracked (should stay 0; non-zero means a missed untrack path)."),
+	)
 	SyncReplicationConfirmedCacheSize = NewGaugeDef(
 		"sync_replication_confirmed_cache_size",
 		WithDescription("Entries in the in-memory sync replication confirmation cache on this host."),
@@ -708,6 +712,18 @@ var (
 	SyncReplicationOperatorAsyncRelease = NewCounterDef(
 		"sync_replication_operator_async_release",
 		WithDescription("Held barriers released durably as async by the operator switch history.syncReplicationReleaseHeldAsAsync."),
+	)
+	SyncReplicationDurableMarkWritten = NewCounterDef(
+		"sync_replication_durable_mark_written",
+		WithDescription("Barriers whose durable per-member confirmation (confirmed_clusters) the active wrote or extended."),
+	)
+	SyncReplicationRemarkHints = NewCounterDef(
+		"sync_replication_remark_hints",
+		WithDescription("Re-mark hints a non-active member sent to the active for local readers blocked on the durable mark."),
+	)
+	SyncReplicationOverload = NewCounterDef(
+		"sync_replication_overload",
+		WithDescription("Sync replication overload protection decisions (reason: waiter-budget, member-unreachable)."),
 	)
 	SyncReplicationUpdateReapplyDropped = NewCounterDef(
 		"sync_replication_update_reapply_dropped",

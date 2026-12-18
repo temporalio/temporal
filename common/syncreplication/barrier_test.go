@@ -87,7 +87,7 @@ func TestLocalReleaseRules(t *testing.T) {
 
 	require.Equal(t, NotReleased, LocalRelease(base(nil), false, "A", history, now), "origin, unconfirmed, FAIL: held")
 	require.Equal(t, ReleasedConfirmed, LocalRelease(base(nil), true, "A", history, now))
-	require.Equal(t, ReleasedConfirmed, LocalRelease(base(func(b *persistencespb.ReplicationBarrier) { b.Confirmed = true }), false, "A", history, now), "durable confirmation")
+	require.Equal(t, NotReleased, LocalRelease(base(func(b *persistencespb.ReplicationBarrier) { b.Confirmed = true }), false, "A", history, now), "the legacy durable bool records no members: never releases on its own (SRV-MEMBER)")
 	require.Equal(t, ReleasedAsync, LocalRelease(base(func(b *persistencespb.ReplicationBarrier) { b.AsyncReleased = true }), false, "A", history, now))
 
 	// FAIL never releases by time.

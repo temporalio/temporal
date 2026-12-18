@@ -41,9 +41,13 @@ func FromStatus(st *status.Status) error {
 		switch errDetails.(type) {
 		case *errordetailsspb.StickyWorkerUnavailableFailure:
 			return newStickyWorkerUnavailable(st)
+		case *errordetailsspb.SyncReplicationUnconfirmedFailure:
+			return newSyncReplicationUnconfirmed(st)
 		}
 	case codes.FailedPrecondition:
 		switch errDetails.(type) {
+		case *errordetailsspb.SyncReplicationUnavailableFailure:
+			return newSyncReplicationUnavailable(st)
 		case *errordetailsspb.ObsoleteDispatchBuildIdFailure:
 			return newObsoleteDispatchBuildId(st)
 		case *errordetailsspb.ObsoleteMatchingTaskFailure:

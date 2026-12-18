@@ -3,12 +3,9 @@ package history
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"fmt"
 	"sync"
-
-	"google.golang.org/grpc/metadata"
 
 	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 
@@ -177,11 +174,8 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	case *tasks.CloseExecutionTask, *tasks.DeleteExecutionTask:
 		// Sync replication (G20): the close of a replicated run is not acted on before it is confirmed.
 		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
-			// Decision PC-2: with history.syncReplicationParentClosePolicyWaitsForClose=false the parent
-			// close policy is applied while the rest of the close stays held (default: it waits too).
-			if closeTask, ok := task.(*tasks.CloseExecutionTask); ok {
-				t.syncReplicationEarlyParentClosePolicy(ctx, closeTask)
-			}
+			// Decision PC-2 (settled by TLA-PC2-1): the parent close policy is part of the held close task;
+			// it is applied only after the parent's close is confirmed (no "immediate" mode).
 			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
 		}
 	default:
@@ -211,6 +205,7 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	default:
 		err = errUnknownTransferTask
 	}
+	syncReplicationUntrackOnExit(t.shardContext, task, err, false)
 
 	return queues.ExecuteResponse{
 		ExecutionMetricTags: metricsTags,
@@ -349,6 +344,8 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	syncPending := syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID)
 	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
 		syncPending, t.shardContext.GetTimeSource().Now())
+	serverBarrier := syncreplication.ServerCompletesBarrier(t.shardContext, syncNamespace.Name().String(),
+		ai.GetActivityType().GetName(), len(syncPending) > 0)
 
 	// NOTE: do not access anything related mutable state after this lock release
 	// release the context lock since we no longer need mutable state and
@@ -370,6 +367,12 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), task.NamespaceID, syncKey); err != nil {
 			return err
 		}
+	}
+	if serverBarrier {
+		// SDK-5: the AwaitReplicated barrier is completed by the server once confirmed (no worker round trip,
+		// no activity poller needed).
+		return syncreplication.CompleteBarrierActivity(ctx, t.shardContext,
+			api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
 	}
 
 	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
@@ -684,14 +687,17 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		}
 		return t.processCancelExecution(ctx, task)
 	}
+	// The target's cancel request is replicated too: the options travel in the internal request
+	// (SRV-XPORT; previously gRPC metadata).
+	var syncReplication *historyservice.SyncReplicationOptions
 	if cancelReplicated {
-		start := mutableState.GetExecutionInfo().GetReplicationBarriers()[commonsyncreplication.KeyStart]
-		opts := commonsyncreplication.Options{OnUnavailable: "fail"}
-		if start.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-			opts.OnUnavailable = "async"
+		// The target's cancel request uses the dispatch barrier's own mode (SURF-W-CANCEL: the run may be
+		// replicated without a start barrier).
+		dispatch := commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)
+		syncReplication = &historyservice.SyncReplicationOptions{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL}
+		if len(dispatch) > 0 && dispatch[0].Barrier.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+			syncReplication.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
 		}
-		ctx = metadata.AppendToOutgoingContext(ctx, syncreplication.RequestMetadataKey,
-			string(commonsyncreplication.NewHeaderPayload(opts).GetData()))
 	}
 
 	var targetNamespaceName namespace.Name
@@ -741,6 +747,7 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		targetNamespaceID,
 		requestCancelInfo,
 		attributes,
+		syncReplication,
 	); err != nil {
 		t.logger.Debug("Failed to cancel external workflow execution", tag.Error(err))
 		if isSyncReplicationRetry(err) {
@@ -2023,9 +2030,11 @@ func (t *transferQueueActiveTaskExecutor) requestCancelExternalExecution(
 	targetNamespaceID namespace.ID,
 	requestCancelInfo *persistencespb.RequestCancelInfo,
 	attributes *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes,
+	syncReplication *historyservice.SyncReplicationOptions,
 ) error {
 	request := &historyservice.RequestCancelWorkflowExecutionRequest{
-		NamespaceId: targetNamespaceID.String(),
+		SyncReplication: syncReplication,
+		NamespaceId:     targetNamespaceID.String(),
 		CancelRequest: &workflowservice.RequestCancelWorkflowExecutionRequest{
 			Namespace:         targetNamespace.String(),
 			WorkflowExecution: attributes.GetWorkflowExecution(),
@@ -2481,6 +2490,10 @@ func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
 	if len(held) == 0 {
 		return nil
 	}
+	if syncreplication.MembersUnreachable(t.shardContext, nsEntry, key.WorkflowID) {
+		// Nothing can confirm now: no current-run lookup (a persistence read) per held-task retry.
+		return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, "", held)
+	}
 	currentRunID, err := api.NewWorkflowConsistencyChecker(t.shardContext, t.cache).GetCurrentWorkflowRunID(
 		ctx, key.NamespaceID, key.WorkflowID, locks.PriorityLow)
 	if err != nil {
@@ -2512,9 +2525,6 @@ func (t *transferQueueActiveTaskExecutor) syncHeldExternal(
 // isSyncReplicationRetry reports errors of a replicated request that must be retried (never recorded
 // as a failure of the external request): unconfirmed, degraded (FAIL), or busy (in-flight policy reject).
 func isSyncReplicationRetry(err error) bool {
-	if commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) {
-		return true
-	}
-	var re *serviceerror.ResourceExhausted
-	return errors.As(err, &re) && strings.HasPrefix(re.Message, syncreplication.BusyPrefix)
+	return commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) ||
+		commonsyncreplication.IsBusyError(err)
 }

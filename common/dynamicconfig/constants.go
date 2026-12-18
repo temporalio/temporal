@@ -3668,20 +3668,31 @@ never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets t
 		2*time.Second,
 		`SyncReplicationEnsureRPCTimeout bounds one EnsureReplicated call from a task executor gate.`,
 	)
+	SyncReplicationServerCompletesBarrier = NewNamespaceBoolSetting(
+		"history.syncReplicationServerCompletesBarrier",
+		true,
+		`SyncReplicationServerCompletesBarrier (SDK-5): the server completes the AwaitReplicated barrier activity
+("__temporal_replication_barrier") itself once its scheduling is confirmed, instead of dispatching a no-op to a
+worker. No activity poller is needed and no worker round trip is paid; the reacting workflow task is not held a
+second time (everything before the barrier is already confirmed).`,
+	)
+	SyncReplicationPassiveReleaseFromMark = NewNamespaceBoolSetting(
+		"history.syncReplicationPassiveReleaseFromMark",
+		true,
+		`SyncReplicationPassiveReleaseFromMark lets a NON-active member release its local readers (close visibility,
+long-poll masking) from the active's durable per-member mark (ReplicationBarrier.confirmed_clusters), and send re-mark
+hints when the mark does not cover its view. Default true (the P_mark_f trace was the SRV-7 precondition, not the mark).
+Safe only under SRV-7: every history host of EVERY member cluster has applied a membership change before catch-up,
+failover eligibility, or teardown. Set false to make non-active members never release from the mark (with three or
+more members their local readers then stay held; with two, the receiving-side rule applies). The active's own gates
+and replies are unaffected.`,
+	)
 	SyncReplicationChildInheritsParent = NewNamespaceBoolSetting(
 		"history.syncReplicationChildInheritsParent",
 		true,
 		`SyncReplicationChildInheritsParent (decision PC-1): a StartChildWorkflow command of a sync-replicated
 parent that does not mention replication in its header is replicated with the parent's mode (the child's
 start is a sync start, its close is held, the parent's reaction is held). A header with mode "async" opts out.`,
-	)
-	SyncReplicationParentClosePolicyWaitsForClose = NewNamespaceBoolSetting(
-		"history.syncReplicationParentClosePolicyWaitsForClose",
-		true,
-		`SyncReplicationParentClosePolicyWaitsForClose (decision PC-2): when true, a replicated parent's
-parent-close-policy actions (terminate / request-cancel children) are held until the passive confirms
-the parent's close (G20). When false they are applied as soon as the parent closes, even if the close is
-not yet confirmed; the parent notification and the other close consumers stay held.`,
 	)
 	EnableSyncReplicationSignals = NewNamespaceBoolSetting(
 		"history.enableSyncReplicationSignals",

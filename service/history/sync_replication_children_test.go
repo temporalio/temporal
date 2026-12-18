@@ -65,6 +65,10 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessStartChildExecution_Sy
 	}
 	persistenceMutableState := s.createPersistenceMutableState(mutableState, event.GetEventId(), event.GetVersion())
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
+	// On the merged branch the gate's own dispatchVersionCheck (StaleView) already holds the task; holding
+	// it looks up the current run for the barrier request.
+	s.mockExecutionMgr.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).Return(
+		&persistence.GetCurrentExecutionResponse{RunID: execution.GetRunId()}, nil).AnyTimes()
 	s.mockHistoryClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).Times(0)
 	s.mockHistoryClient.EXPECT().ScheduleWorkflowTask(gomock.Any(), gomock.Any()).Times(0)
 

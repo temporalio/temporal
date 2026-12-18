@@ -11,6 +11,7 @@ package xdc
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -166,7 +167,10 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleaseHeldAsAsync() 
 	s.Require().True(commonsr.IsUnconfirmedError(r.err), "passive lost: %v", r.err)
 	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 8*time.Second), "first WFT held")
 
-	off := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true)
+	restore := s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true)
+	var once sync.Once
+	off := func() { once.Do(restore) }
+	s.T().Cleanup(off) // never leak the switch into later tests if this one fails early
 	r = s.syncStart(ctx, 0, ns.Name, wfID, reqID, tq, "fail", 1500)
 	s.Require().NoError(r.err)
 	s.Equal(commonsr.StatusAsyncFallback, r.status, "operator release: the retry reports async_fallback")
@@ -203,6 +207,9 @@ func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleaseHeldAsAsync() 
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, ms.GetExecutionState().GetStatus())
 		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(), "marker replicated")
 	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	msA := s.dbMutableState(ctx, 0, ns.Name, wfID, r.runID)
+	msB := s.dbMutableState(ctx, 1, ns.Name, wfID, r.runID)
+	s.Equal(msA.GetExecutionInfo().GetTransitionHistory(), msB.GetExecutionInfo().GetTransitionHistory(), "B converged on A's transitions")
 }
 
 // UPD-6 (C), default "drop": an update accepted+completed on A whose confirmation never happened (passive
@@ -279,4 +286,161 @@ func (s *SyncReplicationTestSuite) upd6(policy string) {
 	// And the client's retry of the same update id on the winner: final "workflow completed".
 	rb := s.syncUpdate(ctx, 1, ns.Name, wfID, "u-lost", "fail", 2000)
 	s.True(errors.As(rb.err, &nf), "retry on the closed winner: final answer, got %v", rb.err)
+}
+
+// TLA L_passiveloss_fail_opRel: the passive is permanently lost; a replicated CHILD completes while its
+// close is held (parent not notified, child still RUNNING in visibility). Only then does the operator
+// flip history.syncReplicationReleaseHeldAsAsync: the held close of the ALREADY CLOSED run is released
+// (durable async_released written on the closed run's mutable state, no new event), the parent records
+// the child's completion and visibility shows it closed.
+func (s *SyncReplicationTestSuite) TestIntegration_OperatorReleasesCloseOfRunClosedWhileHeld() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parent, child, childTQ := s.parentWithReplicatedChild(ctx, ns, "int-oprel")
+
+	s.blockReplicationForWorkflow(1, child.GetWorkflowId()) // never drained: B is lost for this child
+	up := s.passiveDown(1, ns.ID, false)
+	defer up()
+	s.respondWFT(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, childTQ, time.Minute), completeWithResult("child-done"))
+	_, _, st := s.runOnCluster(ctx, 0, ns.ID, child.GetWorkflowId(), child.GetRunId())
+	s.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, st, "child closed on A")
+	time.Sleep(10 * time.Second) //nolint:forbidigo // held while the passive is lost
+	s.Empty(childCompletions(s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, parent)), "parent not notified while held")
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, s.visStatus(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId()))
+
+	s.T().Cleanup(s.clusters[0].OverrideDynamicConfig(s.T(), dynamicconfig.SyncReplicationReleaseHeldAsAsync, true))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, []string{"child-done"}, childCompletions(s.getWorkflowHistory(ctx, t.AssertionT(), 0, ns.Name, parent)),
+			"parent notified after the operator release")
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.visStatus(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId()))
+		ms := s.dbMutableState(ctx, 0, ns.Name, child.GetWorkflowId(), child.GetRunId())
+		require.True(t, ms.GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose].GetAsyncReleased(),
+			"durable marker on the closed run")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+}
+
+// Updates model (kept behaviours): (1) a demoted ex-active fails a waiting replicated update fast with
+// a retryable error (ReplicationUnconfirmed), never leaving the client hanging until its timeout; (2) the
+// client's retry on the new active with the SAME update id attaches to the reapplied update
+// (registry / UpdateInfos dedupe): exactly one final outcome on the final branch.
+func (s *SyncReplicationTestSuite) TestIntegration_UpdateDemotedFailsFastAndRetryAttaches() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 6*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, runID := s.startIdleWorkflow(ctx, ns, tq, "int-upd-demote-")
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u1", "fail", 60_000) // long timeout: must not be waited out
+	s.completeUpdateTask(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second), "u1", "result-A")
+	time.Sleep(2 * time.Second) //nolint:forbidigo // the update is completed on A and its reply is held
+
+	demoted := time.Now()
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	ra := s.awaitUpdate(ch, 30*time.Second)
+	s.True(commonsr.IsUnconfirmedError(ra.err), "demoted ex-active: retryable unconfirmed, got %v", ra.err)
+	s.Less(time.Since(demoted), 30*time.Second, "fails fast on demotion (timeout was 60s)")
+
+	up()
+	// The winner writes at its own version first, so A's branch (with u1) DIVERGES and loses: u1 is
+	// reapplied onto B as UPDATE_ADMITTED (otherwise B would simply adopt A's events as its own).
+	s.signalWorkflowOn(ctx, 1, ns.Name, wfID, "winner-writes")
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Len(t, s.dbMutableState(ctx, 1, ns.Name, wfID, runID).GetExecutionInfo().GetVersionHistories().GetHistories(), 2,
+			"A's losing branch (with u1) backfilled on B")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	// Retry on the new active with the same update id (no header: B cannot confirm against the old
+	// active's losing branch; what matters is the id). It attaches to the reapplied update.
+	ch = s.asyncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for task == nil || func() bool { m, _ := updateRequestMsg(task, "u1"); return m == nil }() {
+		if task != nil {
+			s.respondEmpty(ctx, 1, task)
+		}
+		task = s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	}
+	s.completeUpdateTask(ctx, 1, task, "u1", "result-B")
+	rb := s.awaitUpdate(ch, time.Minute)
+	s.Require().NoError(rb.err)
+	s.Equal("result-B", rb.outcome)
+	time.Sleep(5 * time.Second) //nolint:forbidigo // let any (wrong) second application happen
+	_, outcomes := s.updateEvents(ctx, 1, ns.Name, wfID, runID, "u1")
+	s.Equal([]string{"result-B"}, outcomes, "exactly one final outcome for u1 on the final branch")
+	rc := s.syncUpdate(ctx, 1, ns.Name, wfID, "u1", "", 0)
+	s.Require().NoError(rc.err)
+	s.Equal("result-B", rc.outcome, "a further retry attaches to the same outcome")
+}
+
+// Updates model (barrierStageVT + holdNextWFT, negative controls X_noStageVT_sig / X_noHoldNextWFT_sig_nr):
+// a replicated update sent while signals stream into the same workflow confirms within a bound. Its
+// reply barriers the VT of the transition that reached the reported stage (not the run's current VT,
+// which keeps moving and is often behind a buffering in-flight WFT = NOT_READY), and the run's next WFT
+// (which would consume the streamed signals) is held until the update is confirmed.
+func (s *SyncReplicationTestSuite) TestIntegration_UpdateConfirmsUnderSignalStream() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 4*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID, _ := s.startIdleWorkflow(ctx, ns, tq, "int-upd-sigstream-")
+
+	stop := make(chan struct{})
+	var sent sync.WaitGroup
+	sent.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			_, _ = s.clusters[0].FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace: ns.Name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: wfID},
+				SignalName: "stream", RequestId: uuid.NewString(), Identity: "sync-replication-test",
+			})
+		}
+	})
+	defer func() { close(stop); sent.Wait() }()
+
+	// Keep the worker busy with the signal WFTs for a moment so signals are buffered behind in-flight tasks.
+	for range 3 {
+		if t := s.pollWFT(ctx, 0, ns.Name, tq, 5*time.Second); t != nil {
+			time.Sleep(300 * time.Millisecond) //nolint:forbidigo // an in-flight WFT buffers the streamed signals
+			s.respondEmpty(ctx, 0, t)
+		}
+	}
+	sentAt := time.Now()
+	ch := s.asyncUpdate(ctx, 0, ns.Name, wfID, "u-stream", "fail", 10_000)
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for task == nil || func() bool { m, _ := updateRequestMsg(task, "u-stream"); return m == nil }() {
+		if task != nil {
+			s.respondEmpty(ctx, 0, task)
+		}
+		task = s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+	}
+	s.completeUpdateTask(ctx, 0, task, "u-stream", "done")
+	completedAt := time.Now()
+
+	// holdNextWFT: the next task (streamed signals) is not dispatched before the update is confirmed.
+	next := make(chan time.Time, 1)
+	go func() {
+		if t := s.pollWFTEventually(ctx, 0, ns.Name, tq, time.Minute); t != nil {
+			next <- time.Now()
+			s.respondEmpty(ctx, 0, t)
+		}
+	}()
+	r := s.awaitUpdate(ch, 30*time.Second)
+	repliedAt := time.Now()
+	s.Require().NoError(r.err)
+	s.Equal(commonsr.StatusConfirmed, r.status)
+	s.Equal("done", r.outcome)
+	s.Less(repliedAt.Sub(completedAt), 10*time.Second, "confirmed within a bound despite the signal stream")
+	select {
+	case at := <-next:
+		s.False(at.Before(repliedAt.Add(-time.Second)), "the next WFT is held until the update is confirmed")
+	case <-time.After(30 * time.Second):
+		s.Fail("the next WFT never arrived after confirmation")
+	}
+	s.T().Logf("update reply %.2fs after send, %.2fs after completion", repliedAt.Sub(sentAt).Seconds(), repliedAt.Sub(completedAt).Seconds())
 }

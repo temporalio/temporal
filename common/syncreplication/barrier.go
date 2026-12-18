@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -147,6 +146,9 @@ func ChildTaskBarriers(info *persistencespb.WorkflowExecutionInfo, initiatedEven
 type Pending struct {
 	Key     string
 	Barrier *persistencespb.ReplicationBarrier
+	// Author is set by the gate for a receiving-side barrier that still needs the members other than
+	// the author and this cluster (G17 with three or more members): the barrier round trip skips it.
+	Author string
 }
 
 // WorkflowTaskBarriers returns the barriers that hold the next workflow task: the run's start
@@ -155,8 +157,7 @@ type Pending struct {
 func WorkflowTaskBarriers(info *persistencespb.WorkflowExecutionInfo) []Pending {
 	var out []Pending
 	for _, k := range slices.Sorted(maps.Keys(info.GetReplicationBarriers())) {
-		if k == KeyStart || strings.HasPrefix(k, prefixActComplete) || strings.HasPrefix(k, prefixChildComplete) ||
-			isSignalWorkflowTaskKey(k) || strings.HasPrefix(k, prefixUpdateHold) {
+		if ParseKey(k).Kind.HoldsWorkflowTask() {
 			out = append(out, Pending{Key: k, Barrier: info.GetReplicationBarriers()[k]})
 		}
 	}
@@ -186,7 +187,8 @@ const (
 // LocalRelease evaluates every release rule that needs no remote call:
 //   - durable ASYNC fallback (async_released),
 //   - ASYNC deadline passed (time only moves forward, so this is monotonic),
-//   - confirmed (the caller-provided in-memory confirmation),
+//   - confirmed (the caller's answer to "every CURRENT member except me confirmed", from memory or
+//     the barrier's durable per-member record),
 //   - receiving side (G13): the barrier was written by another cluster and the transition is
 //     present locally, so it exists on the origin and here.
 func LocalRelease(
@@ -218,7 +220,9 @@ func LocalReleaseByAuthor(
 	case b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC &&
 		b.GetDeadline() != nil && !now.Before(b.GetDeadline().AsTime()):
 		return ReleasedDeadline
-	case confirmed || b.GetConfirmed():
+	case confirmed:
+		// Only the caller's per-member answer counts (SRV-MEMBER): the legacy durable `confirmed` bool
+		// records no members, so it cannot say whether a member that joined later has the transition.
 		return ReleasedConfirmed
 	case author != "" && author != currentCluster &&
 		HasTransition(localHistory, b.GetVersionedTransition()):
@@ -241,37 +245,8 @@ func FormatVT(vt *persistencespb.VersionedTransition) string {
 	return fmt.Sprintf("%d:%d", vt.GetNamespaceFailoverVersion(), vt.GetTransitionCount())
 }
 
-// KeyKind is the metric tag of a barrier key: start, act-dispatch, act-complete or other.
-func KeyKind(k string) string {
-	switch {
-	case k == KeyStart:
-		return "start"
-	case len(k) > len(prefixActDispatch) && k[:len(prefixActDispatch)] == prefixActDispatch:
-		return "act-dispatch"
-	case len(k) > len(prefixActComplete) && k[:len(prefixActComplete)] == prefixActComplete:
-		return "act-complete"
-	case k == KeyClose:
-		return "close"
-	case strings.HasPrefix(k, prefixChildDispatch):
-		return "child-dispatch"
-	case strings.HasPrefix(k, prefixChildComplete):
-		return "child-complete"
-	case k == KeySignal:
-		return "signal"
-	case strings.HasPrefix(k, prefixSignalDispatch):
-		return "signal-dispatch"
-	case strings.HasPrefix(k, prefixSignalComplete):
-		return "signal-complete"
-	case strings.HasPrefix(k, prefixCancelDispatch):
-		return "cancel-dispatch"
-	case strings.HasPrefix(k, prefixCancelComplete):
-		return "cancel-complete"
-	case IsUpdateKey(k):
-		return "update"
-	default:
-		return "other"
-	}
-}
+// KeyKind is the metric tag of a barrier key (see Kind.MetricTag).
+func KeyKind(k string) string { return ParseKey(k).Kind.MetricTag() }
 
 type startSpecKey struct{}
 
