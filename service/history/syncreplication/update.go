@@ -260,11 +260,25 @@ func finishUpdate(
 	if purpose == "" {
 		purpose = "update-reply/" + resp.UpdateID
 	}
-	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: purpose, Barrier: b,
-		History: t.history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
-	if status, done := statusOf(verdict.Reason); done {
-		return status, nil
+	// RT-4: the reply follows the REQUEST's mode (decideReply). PollWorkflowExecutionUpdate carries no
+	// header (RequireTagged): its mode is the update's own stored barrier mode.
+	requestMode := plan.Options.OnUnavailableEnum()
+	if resp.RequireTagged {
+		requestMode = b.GetOnUnavailable()
 	}
+	dec := decideReply(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: purpose, Barrier: b,
+		History: t.history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()},
+		requestMode, plan.Timeout)
+	if dec.Done {
+		if dec.Status == enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK {
+			metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		}
+		return dec.Status, nil
+	}
+	verdict := dec.Verdict
+	mayMarkAsync := t.barrierKey != "" && dec.MayMarkAsync
+	storedDeadline := b.GetDeadline().AsTime()
+	b = dec.Barrier
 	if OperatorReleaseEnabled(shard, nsName) {
 		// Operator escape hatch: release the update's barrier durably as async.
 		if t.barrierKey != "" {
@@ -302,7 +316,7 @@ func finishUpdate(
 	}
 
 	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
-		if t.barrierKey != "" && shard.GetTimeSource().Now().Before(b.GetDeadline().AsTime()) {
+		if mayMarkAsync && shard.GetTimeSource().Now().Before(storedDeadline) { // RT-4: only an ASYNC stored barrier
 			// Monotonic release: the reply says async_fallback, so the barrier must never hold again.
 			if err := markAsyncReleased(ctx, shard, wcc, key, t.barrierKey); err != nil {
 				return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err

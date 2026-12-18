@@ -346,7 +346,9 @@ func detachedAppliesInFlight(shardID int32) int {
 // apply applies a pulled artifact (see RT-1 above). The caller waits for the apply or for its own
 // context, whichever comes first; a detached apply keeps running after the caller gives up.
 func (p pullCtx) apply(ctx context.Context, key definition.WorkflowKey, art *replicationspb.VersionedTransitionArtifact) error {
-	flightKey := fmt.Sprintf("%s|%s|%s|%s", p.cluster, key.NamespaceID, key.WorkflowID, key.RunID)
+	// Keyed by requester too: pulls from different requesters are never coalesced (TLA: never coalesce
+	// across requesters).
+	flightKey := fmt.Sprintf("%s|%s|%s|%s|%s", p.cluster, p.source, key.NamespaceID, key.WorkflowID, key.RunID)
 	ch := applyFlight.DoChan(flightKey, func() (any, error) {
 		actx := ctx
 		if acquireDetached(p.shardID) {
@@ -359,6 +361,12 @@ func (p pullCtx) apply(ctx context.Context, key definition.WorkflowKey, art *rep
 	})
 	select {
 	case r := <-ch:
+		if r.Shared {
+			// Joined an apply of an artifact pulled by an earlier handler: apply this handler's own (possibly
+			// newer) artifact too, bound to its own context, instead of answering "still missing" and making
+			// the requester retry. Re-applying an already-applied state is ErrDuplicate (ignored by the caller).
+			return p.replicate(ctx, p.archetypeID, art, p.source)
+		}
 		return r.Err
 	case <-ctx.Done():
 		return ctx.Err()

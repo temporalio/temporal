@@ -209,11 +209,20 @@ func finishStart(
 		}
 	}
 	*confirmedVT = b.GetVersionedTransition()
-	verdict := ReleaseVerdict(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: KeyStart, Barrier: b,
-		History: history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()})
-	if status, done := statusOf(verdict.Reason); done {
-		return status, nil
+	// RT-4: the reply follows THIS request's mode (see decideReply), whoever wrote/released the barrier.
+	dec := decideReply(ReleaseInput{Shard: shard, View: CurrentView(shard, nsEntry), Key: key, Purpose: KeyStart, Barrier: b,
+		History: history, Active: ActiveHere(shard, key.NamespaceID, key.WorkflowID), Now: shard.GetTimeSource().Now()},
+		plan.Options.OnUnavailableEnum(), plan.Timeout)
+	if dec.Done {
+		if dec.Status == enumsspb.SYNC_REPLICATION_STATUS_ASYNC_FALLBACK {
+			metrics.SyncReplicationAsyncFallback.With(handler).Record(1, metrics.NamespaceTag(nsName))
+		}
+		return dec.Status, nil
 	}
+	verdict := dec.Verdict
+	mayMarkAsync := recorded && dec.MayMarkAsync
+	storedDeadline := b.GetDeadline().AsTime()
+	b = dec.Barrier
 	if OperatorReleaseEnabled(shard, nsName) {
 		// Operator escape hatch: the passive is declared lost; release durably as async and say so.
 		if recorded {
@@ -262,8 +271,9 @@ func finishStart(
 
 	if b.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
 		// The deadline-based release is durable; if we reply before the barrier's own deadline
-		// (client deadline shorter), record the fallback durably first (monotonic release).
-		if shard.GetTimeSource().Now().Before(b.GetDeadline().AsTime()) {
+		// (client deadline shorter), record the fallback durably first (monotonic release). Only an ASYNC
+		// STORED barrier is marked: a FAIL barrier written by another request keeps holding (RT-4).
+		if mayMarkAsync && shard.GetTimeSource().Now().Before(storedDeadline) {
 			if err := markAsyncReleased(ctx, shard, wcc, key, KeyStart); err != nil {
 				return enumsspb.SYNC_REPLICATION_STATUS_UNSPECIFIED, err
 			}
