@@ -1228,9 +1228,16 @@ func reapplyEvents(
 			if isDuplicate(event) {
 				continue
 			}
+			nextEventID := mutableState.GetNextEventID()
 			err := reapplyChildEvents(mutableState, event)
 			if err != nil {
 				return nil, err
+			}
+			if mutableState.GetNextEventID() != nextEventID {
+				// A child event was added: report it, so a caller that schedules a workflow task for
+				// reapplied events (EventsReapplierImpl) does so (INV-CHAOS4: a reapplied
+				// ChildWorkflowExecutionStarted with no workflow task left the parent stuck forever).
+				reappliedEvents = append(reappliedEvents, event)
 			}
 		default:
 			// Nexus operations (and other state-machine-backed components) can be backed by either the HSM tree or the

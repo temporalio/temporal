@@ -3,11 +3,13 @@
 package ndc
 
 import (
+	"bytes"
 	"context"
 	"slices"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
@@ -286,7 +288,7 @@ func (r *transactionMgrImpl) backfillWorkflowEventsReapply(
 	if isCurrentWorkflow && isActiveCluster {
 		var totalEvents []*historypb.HistoryEvent
 		for _, events := range targetWorkflowEventsSlice {
-			totalEvents = append(totalEvents, events.Events...)
+			totalEvents = append(totalEvents, dropChildEventsOfOtherInitiations(targetWorkflow.GetMutableState(), events, r.logger)...)
 		}
 
 		// case 1.a
@@ -534,4 +536,74 @@ func (r *transactionMgrImpl) isWorkflowCurrent(
 	}
 
 	return currentRunID == runID, nil
+}
+
+// dropChildEventsOfOtherInitiations (INV-CHAOS4) returns the events of a backfilled (losing) branch to
+// reapply onto the current run, without the child events (StartChildWorkflowExecutionFailed,
+// ChildWorkflowExecutionStarted/Completed/Failed/Canceled/TimedOut/Terminated) whose initiation is not
+// in the common prefix of the two branches. Such an event belongs to the LOSER's own
+// StartChildWorkflowExecutionInitiated, which shares only an event ID with the winner's pending
+// child: reapplying it (reapplyChildEvents) bound the winner's child to the loser's child run, whose
+// completion is then never accepted (its initiated version is not on the current branch), and the
+// winner's own start of the child never ran. Child events of an initiation both branches share (the
+// case of #7770: the loser recorded the shared child's completion) are still reapplied.
+func dropChildEventsOfOtherInitiations(
+	ms historyi.MutableState,
+	events *persistence.WorkflowEvents,
+	logger log.Logger,
+) []*historypb.HistoryEvent {
+	if !slices.ContainsFunc(events.Events, func(e *historypb.HistoryEvent) bool {
+		_, ok := childEventInitiatedID(e)
+		return ok
+	}) {
+		return events.Events
+	}
+	// lastSharedEventID: the last event both branches have (LCA). Unknown: no child event is reapplied.
+	lastSharedEventID := common.EmptyEventID
+	histories := ms.GetExecutionInfo().GetVersionHistories()
+	if current, err := versionhistory.GetCurrentVersionHistory(histories); err == nil {
+		for _, h := range histories.GetHistories() {
+			if !bytes.Equal(h.GetBranchToken(), events.BranchToken) {
+				continue
+			}
+			if lca, err := versionhistory.FindLCAVersionHistoryItem(current, h); err == nil {
+				lastSharedEventID = lca.GetEventId()
+			}
+			break
+		}
+	}
+	out := make([]*historypb.HistoryEvent, 0, len(events.Events))
+	for _, e := range events.Events {
+		if initiatedID, ok := childEventInitiatedID(e); ok && initiatedID > lastSharedEventID {
+			logger.Info("Not reapplying a losing branch's child event: its initiation is not on the current branch",
+				tag.WorkflowNamespaceID(events.NamespaceID), tag.WorkflowID(events.WorkflowID), tag.WorkflowRunID(events.RunID),
+				tag.WorkflowEventID(e.GetEventId()), tag.NewStringerTag("wf-history-event-type", e.GetEventType()),
+				tag.WorkflowInitiatedID(initiatedID), tag.NewInt64("last-shared-event-id", lastSharedEventID))
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// childEventInitiatedID returns the initiated event ID a child event (other than the initiation
+// itself) refers to.
+func childEventInitiatedID(e *historypb.HistoryEvent) (int64, bool) {
+	switch e.GetEventType() { // nolint:exhaustive
+	case enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED:
+		return e.GetStartChildWorkflowExecutionFailedEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED:
+		return e.GetChildWorkflowExecutionStartedEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED:
+		return e.GetChildWorkflowExecutionCompletedEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_FAILED:
+		return e.GetChildWorkflowExecutionFailedEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_CANCELED:
+		return e.GetChildWorkflowExecutionCanceledEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TIMED_OUT:
+		return e.GetChildWorkflowExecutionTimedOutEventAttributes().GetInitiatedEventId(), true
+	case enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_TERMINATED:
+		return e.GetChildWorkflowExecutionTerminatedEventAttributes().GetInitiatedEventId(), true
+	}
+	return 0, false
 }
