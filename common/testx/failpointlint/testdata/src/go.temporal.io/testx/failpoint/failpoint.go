@@ -15,13 +15,30 @@ type FaultKey struct{}
 
 func NewFaultKey(string, string) FaultKey { return FaultKey{} }
 
+type ValueKey[T any] struct{}
+
+func NewValueKey[T any](string, string) ValueKey[T] { return ValueKey[T]{} }
+
 func DeclareError(string, error) error { return nil }
 
 func (FaultKey) Fail(context.Context, *Registry) error { return nil }
 
 func (FaultKey) FailWith(context.Context, *Registry, any) error { return nil }
 
-type ScopeValue struct{}
+type Dimension struct {
+	name string
+}
+
+func NewDimension(name string) Dimension { return Dimension{name: name} }
+
+func (d Dimension) Is[V ~string](value V) ScopeValue {
+	return ScopeValue{dimension: d, value: string(value)}
+}
+
+type ScopeValue struct {
+	dimension Dimension
+	value     string
+}
 
 type Wrapper struct{}
 
