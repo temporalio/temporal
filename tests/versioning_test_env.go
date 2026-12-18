@@ -66,8 +66,6 @@ const (
 	versioning3DeploymentWorkflowVersion = workerdeployment.VersionDataRevisionNumber
 )
 
-var _ = matching.MatchingIgnoreRoutingConfigRevisionCheck
-
 type VersioningTestEnv struct {
 	*testcore.TestEnv
 }

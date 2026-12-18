@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -1602,6 +1603,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Batching()
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), worker_versioning.UnversionedVersionId, env.Tv().DeploymentVersionString(), 50)
 	}
+	s.requireDeploymentSyncBatches(env, 50, taskQueues)
 
 	// verify if the worker-deployment has the right ramping version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1671,6 +1673,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Unversione
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), env.Tv().DeploymentVersionString(), worker_versioning.UnversionedVersionId, 75)
 	}
+	s.requireDeploymentSyncBatches(env, 75, taskQueues)
 
 	// verify if the worker-deployment has the right ramping version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1856,6 +1859,7 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Batching() {
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), env.Tv().DeploymentVersionString(), "", 0)
 	}
+	s.requireDeploymentSyncBatches(env, 0, taskQueues)
 
 	// verify if the worker-deployment has the right current version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1894,6 +1898,36 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Batching() {
 		},
 	})
 
+}
+
+func (s *WorkerDeploymentSuite) requireDeploymentSyncBatches(env *VersioningTestEnv, rampPercentage float32, taskQueues int) {
+	s.T().Helper()
+
+	tv := env.Tv()
+	workflowID := workerdeployment.GenerateVersionWorkflowID(tv.DeploymentSeries(), tv.BuildID())
+	history := env.SdkClient().GetWorkflowHistory(s.Context(), workflowID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var batchSizes []int
+	for history.HasNext() {
+		event, err := history.Next()
+		s.NoError(err)
+		activity := event.GetActivityTaskScheduledEventAttributes()
+		if activity.GetActivityType().GetName() != "SyncDeploymentVersionUserData" {
+			continue
+		}
+
+		var request deploymentspb.SyncDeploymentVersionUserDataRequest
+		s.NoError(sdk.PreferProtoDataConverter.FromPayloads(activity.GetInput(), &request))
+		routing := request.GetUpdateRoutingConfig()
+		// Initial queue registration uses revision zero.
+		if routing.GetRevisionNumber() > 0 && routing.GetRampingVersionPercentage() == rampPercentage {
+			batchSizes = append(batchSizes, len(request.GetSync()))
+		}
+	}
+
+	s.Len(batchSizes, taskQueues, "sync activity count for the routing update")
+	for _, size := range batchSizes {
+		s.Equal(1, size, "task queues per sync activity")
+	}
 }
 
 func (s *WorkerDeploymentSuite) TestSetManagerIdentity_RW() {
