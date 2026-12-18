@@ -59,6 +59,9 @@ func WriteDurableMark(ctx context.Context, shard historyi.ShardContext, wcc api.
 		if len(changed) == 0 {
 			return &api.UpdateWorkflowAction{Noop: true}, nil
 		}
+		// An in-place barrier change must be a real transition, or it never replicates (008d419036).
+		// The transition is untagged (a closed run's transaction tags nothing) and never gated.
+		ms.MarkSyncReplicationStateUpdated()
 		return &api.UpdateWorkflowAction{}, nil
 	}, nil, shard, wcc)
 	if len(changed) > 0 {

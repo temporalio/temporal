@@ -43,6 +43,7 @@ type localRun struct {
 	exists     bool
 	zombie     bool
 	closed     bool // state COMPLETED (closed, not a zombie)
+	closeVT    *persistencespb.VersionedTransition // this copy's close barrier transition (G20), if any
 	history    []*persistencespb.VersionedTransition
 	vt         *persistencespb.VersionedTransition
 	versionHis *historyspb.VersionHistories
@@ -66,6 +67,7 @@ func readRun(ctx context.Context, wcc api.WorkflowConsistencyChecker, key defini
 		history:    append([]*persistencespb.VersionedTransition(nil), info.GetTransitionHistory()...),
 		vt:         ms.CurrentVersionedTransition(),
 		versionHis: versionhistory.CopyVersionHistories(info.GetVersionHistories()),
+		closeVT:    info.GetReplicationBarriers()[KeyClose].GetVersionedTransition(),
 	}, nil
 }
 
@@ -136,7 +138,10 @@ func HandleEnsureReplicated(
 			// cron, retry) is confirmed: the run is closed (not a zombie) and the requested transition is
 			// its last one, i.e. the close itself. Any other transition of a non-current run is ZOMBIE
 			// (G2): e.g. the start of a run that lost a conflict is never confirmed.
-			if run.closed && transitionhistory.Compare(transitionhistory.LastVersionedTransition(run.history), req.GetVersionedTransition()) == 0 {
+			// A closed run's later transitions are only bookkeeping (durable marks, SRV-11), so the close is
+			// either its last transition or the transition its own close barrier names.
+			if run.closed && (transitionhistory.Compare(transitionhistory.LastVersionedTransition(run.history), req.GetVersionedTransition()) == 0 ||
+				(run.closeVT != nil && transitionhistory.Compare(run.closeVT, req.GetVersionedTransition()) == 0 && HasTransition(run.history, run.closeVT))) {
 				return enumsspb.ENSURE_REPLICATED_RESULT_OK, run, nil
 			}
 			return enumsspb.ENSURE_REPLICATED_RESULT_ZOMBIE, run, nil

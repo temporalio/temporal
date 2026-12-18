@@ -325,7 +325,9 @@ func OnWorkflowTaskStarted(shard historyi.ShardContext, ms historyi.MutableState
 			// Kept (with its durable per-member confirmations): the start barrier marks a sync-started
 			// run; an update barrier tells later Poll/dedupe calls that the update was replicated (UPD-2).
 			if !p.Barrier.GetAsyncReleased() {
-				RecordDurableConfirmation(shard, view, key, p.Key, p.Barrier, info.GetTransitionHistory())
+				if RecordDurableConfirmation(shard, view, key, p.Key, p.Barrier, info.GetTransitionHistory()) {
+					ms.MarkSyncReplicationStateUpdated() // in-place barrier change: a real, replicated transition
+				}
 			}
 			continue
 		}

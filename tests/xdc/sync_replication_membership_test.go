@@ -203,7 +203,7 @@ func (s *SyncReplicationMembershipSuite) TestMember_RemarkExtendsCloseMarkAfterM
 	fp := injectFP(&s.SyncReplicationTestSuite, 0, nsID, syncreplication.PassiveEnsure.Before(), failpointtest.MayNotFire())
 	fp.Call(func(context.Context) error {
 		if hints.Add(1) <= 3 {
-			return serviceerror.NewUnavailable("failpoint: re-mark hint dropped")
+			return serviceerror.NewFailedPrecondition("failpoint: re-mark hint dropped (not retried by the RPC client)")
 		}
 		return nil
 	})
@@ -245,6 +245,11 @@ func (s *SyncReplicationMembershipSuite) TestMember_RemarkExtendsCloseMarkAfterM
 	s.Equal(abc, s.closeBarrier(ctx, 0, ns, wfID, r.runID).GetConfirmedClusters(), "mark extended with C (members from the active's own view)")
 	exists, _, _ := s.runOnCluster(ctx, 2, nsID, wfID, r.runID)
 	s.True(exists, "C confirmed the close (pulled it) before the mark was extended")
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		for i := 1; i < 3; i++ {
+			require.Equal(t, abc, s.closeBarrier(ctx, i, ns, wfID, r.runID).GetConfirmedClusters(), "cluster %d", i)
+		}
+	}, time.Minute, 200*time.Millisecond, "the passives' confirmed_clusters converge to the active's (the mark is a replicated transition)")
 
 	// A hint is never answered OK.
 	resp, err := s.clusters[0].AdminClient().EnsureReplicated(ctx, &adminservice.EnsureReplicatedRequest{
