@@ -47,6 +47,10 @@ func (llt *localLimiterTx) hint() *taskqueuespb.LimiterHint {
 func (llt *localLimiterTx) applyHint(*taskqueuespb.LimiterHint) {
 }
 
+func (llt *localLimiterTx) limiterStateBase() *limiterStateBase {
+	return llt.lls.base()
+}
+
 func (llt *localLimiterTx) ref() *taskqueuespb.LimiterRef {
 	return nil
 }

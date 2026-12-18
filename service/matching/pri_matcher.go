@@ -273,6 +273,10 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 	hints, err := tm.fwdr.ForwardTask(ctx, task)
 	// apply hints before rollback, so we don't return a check token on top of fresh state
 	task.fcTx.ApplyHints(hints)
+	if err == nil {
+		// The parent dispatched it, so this partition's flow control delay ends here.
+		tm.data.fcManager.recordDispatched(task)
+	}
 	task.finishForward(nil, err)
 
 	return false, err
@@ -905,6 +909,7 @@ func (tm *priTaskMatcher) recordPollSuccess(task *internalTask) {
 		metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
 	}
 	metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
+	tm.data.fcManager.recordDispatched(task)
 }
 
 func (tm *priTaskMatcher) HasWaitingPoller() bool {
