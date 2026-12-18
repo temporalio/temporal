@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -25,7 +26,8 @@ type (
 		//
 		// The parameter manual is propagated to the returned BufferedStarts. When the limit
 		// is set to a non-nil pointer, it will be decremented for each buffered start, and
-		// the function will return early should limit reach 0.
+		// manual batches stop at zero or after a lookup needs multiple slices.
+		// Automated batches count remaining actions as dropped once full.
 		//
 		// If backfillID is set, it will be used to generate request IDs.
 		ProcessTimeRange(
@@ -135,7 +137,13 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 	// callers pass a positive limit and break to retry the remainder, never drop.
 	limitReached := limit != nil && !manual && *limit <= 0
 	computeLimitWarning := false
-	for next, err = s.NextTime(scheduler, start); err == nil && (!next.Next.IsZero() && !next.Next.After(end)); next, err = s.NextTime(scheduler, next.Next) {
+	for cursor := start; ; {
+		var yielded bool
+		next, yielded, err = s.nextTime(scheduler, cursor)
+		if err != nil || next.Next.IsZero() || next.Next.After(end) {
+			break
+		}
+		cursor = next.Next
 		computeLimitWarning = computeLimitWarning || next.ComputeLimitWarning
 		lastAction = next.Next
 
@@ -187,12 +195,14 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 		})
 
 		if limit != nil {
-			if (*limit)--; *limit <= 0 {
-				// For manual (backfill) actions, break immediately so the caller
-				// can retry later. For automated actions, continue to count dropped.
-				if manual {
-					break
-				}
+			(*limit)--
+			// A backfill can release the transaction after an expensive match.
+			// The next task resumes after lastAction, even on a different pod.
+			// Automated runs must still account for the whole range.
+			if manual && (*limit <= 0 || yielded) {
+				break
+			}
+			if *limit <= 0 {
 				limitReached = true
 			}
 		}
@@ -254,11 +264,19 @@ func catchupWindow(s *Scheduler, tweakables Tweakables) time.Duration {
 
 // NextTime returns the next time result, or an error if the schedule cannot be compiled.
 func (s *SpecProcessorImpl) NextTime(scheduler *Scheduler, after time.Time) (legacyscheduler.GetNextTimeResult, error) {
+	next, _, err := s.nextTime(scheduler, after)
+	return next, err
+}
+
+func (s *SpecProcessorImpl) nextTime(
+	scheduler *Scheduler,
+	after time.Time,
+) (legacyscheduler.GetNextTimeResult, bool, error) {
 	spec, err := scheduler.getCompiledSpec(s.specBuilder)
 	if err != nil {
 		s.logger.Error("Invalid schedule", tag.Error(err))
-		return legacyscheduler.GetNextTimeResult{}, err
+		return legacyscheduler.GetNextTimeResult{}, false, err
 	}
 
-	return spec.GetNextTime(scheduler.jitterSeed(), after)
+	return spec.GetNextTimeContext(context.Background(), scheduler.jitterSeed(), after)
 }

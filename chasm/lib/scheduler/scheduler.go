@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -500,15 +501,14 @@ func (s *Scheduler) useScheduledAction(decrement bool) bool {
 func (s *Scheduler) getCompiledSpec(specBuilder *scheduler.SpecBuilder) (*scheduler.CompiledSpec, error) {
 	s.validateCachedState()
 
-	// Cache compiled spec.
-	if s.compiledSpec == nil {
-		cspec, err := specBuilder.NewCompiledSpec(s.Schedule.Spec)
-		if err != nil {
-			return nil, err
-		}
+	// A local config change can replace the plan without changing the conflict token.
+	cspec, err := specBuilder.ReuseOrCompile(s.Schedule.Spec, s.compiledSpec)
+	if err != nil {
+		return nil, err
+	}
+	if cspec != s.compiledSpec {
 		s.compiledSpec = cspec
 	}
-
 	return s.compiledSpec, nil
 }
 
@@ -784,7 +784,7 @@ func (s *Scheduler) Describe(
 // ListMatchingTimes returns the upcoming times that the schedule will trigger
 // within the given time range.
 func (s *Scheduler) ListMatchingTimes(
-	ctx chasm.Context,
+	ctx context.Context,
 	req *schedulerpb.ListScheduleMatchingTimesRequest,
 	specBuilder *scheduler.SpecBuilder,
 ) (*schedulerpb.ListScheduleMatchingTimesResponse, error) {
@@ -808,8 +808,11 @@ func (s *Scheduler) ListMatchingTimes(
 	var out []*timestamppb.Timestamp
 	t1 := timestamp.TimeValue(frontendReq.StartTime)
 	for range maxListMatchingTimesCount {
-		res, err := cspec.GetNextTime(s.jitterSeed(), t1)
+		res, _, err := cspec.GetNextTimeContext(ctx, s.jitterSeed(), t1)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// An over-excluded spec won't resolve until it's edited, so return a
 			// non-retryable code: retrying would just re-burn the compute bound each call.
 			return nil, scheduler.ErrScheduleSpecLimitHit

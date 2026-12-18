@@ -200,6 +200,8 @@ type (
 		// VersionCeilingSet distinguishes a captured zero ceiling from history written before this
 		// flag was introduced.
 		VersionCeilingSet bool
+		// Histories without this field use the legacy calculator.
+		UseOptimizedSpec bool
 		// EnableCHASMMigration captures history.enableCHASMSchedulerMigration and
 		// history.chasmSchedulerMigrationRolloutPercent to enable automatic CHASM migration.
 		EnableCHASMMigration bool
@@ -520,7 +522,7 @@ func (s *scheduler) compileSpec() {
 	s.nextTimeCacheV1 = nil
 	s.nextTimeCacheV2 = nil
 
-	cspec, err := s.specBuilder.NewCompiledSpec(s.Schedule.Spec)
+	cspec, err := s.specBuilder.compile(s.Schedule.Spec, s.tweakables.UseOptimizedSpec)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Error("Invalid schedule", "error", err)
@@ -1455,6 +1457,7 @@ func (s *scheduler) updateTweakables() {
 	// Use MutableSideEffect so that we can change the defaults without breaking determinism.
 	get := func(ctx workflow.Context) any {
 		p := CurrentTweakablePolicies
+		p.UseOptimizedSpec = s.specBuilder.optimizedEnabled()
 		p.Version, p.VersionCeiling = s.determineVersion(p.Version)
 		p.VersionCeilingSet = true
 		// Only set migration config at/after the TriggerImmediatelyTimestamp version.
@@ -1464,9 +1467,15 @@ func (s *scheduler) updateTweakables() {
 		}
 		return p
 	}
+	previousMode := s.tweakables.UseOptimizedSpec
 	eq := func(a, b any) bool { return a.(TweakablePolicies) == b.(TweakablePolicies) }
 	if err := workflow.MutableSideEffect(s.ctx, "tweakables", get, eq).Get(&s.tweakables); err != nil {
 		panic("can't decode TweakablePolicies:" + err.Error())
+	}
+	if s.cspec != nil && previousMode != s.tweakables.UseOptimizedSpec {
+		// Preserve the next-time caches. Flushing them would change the sequence
+		// of SideEffect markers when replaying on a binary without this switch.
+		s.cspec = s.specBuilder.compileCanonical(s.cspec.spec, s.cspec.tz, s.tweakables.UseOptimizedSpec, s.cspec.DuplicatesRemoved())
 	}
 }
 
@@ -1983,6 +1992,7 @@ func GetListInfoFromStartArgs(args *schedulespb.StartScheduleArgs, now time.Time
 	// Create a scheduler outside of workflow context with just the fields we need to call
 	// getListInfo. Note that this does not take into account InitialPatch.
 	tweakables := CurrentTweakablePolicies
+	tweakables.UseOptimizedSpec = specBuilder.optimizedEnabled()
 	tweakables.Version = resolveVersion(tweakables.Version, selection.Ceiling, selection.Override)
 	s := &scheduler{
 		StartScheduleArgs: args,
