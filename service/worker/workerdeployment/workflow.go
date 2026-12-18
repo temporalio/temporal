@@ -177,8 +177,14 @@ func (d *WorkflowRunner) listenToSignals(ctx workflow.Context) {
 		d.setStateChanged()
 	})
 
-	// Keep waiting for signals, when it's time to CaN the main goroutine will exit.
+	// A blocked Select can take a signal before HasPending can see it.
+	waitForPendingSignal := workflow.GetVersion(ctx, "wait-for-pending-signal", workflow.DefaultVersion, 0) != workflow.DefaultVersion
 	for {
+		if waitForPendingSignal {
+			if err := workflow.Await(ctx, d.signalHandler.signalSelector.HasPending); err != nil {
+				return
+			}
+		}
 		d.signalHandler.signalSelector.Select(ctx)
 	}
 }
