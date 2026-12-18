@@ -6732,6 +6732,15 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionSignaled(
 		)
 	}
 	requestID := signalEventAttrs.WorkflowExecutionSignaledEventAttributes.GetRequestId()
+	if requestID != "" && !ms.ChasmSignalBacklinksEnabled() {
+		// INV-CHAOS1: record the request id here too, not only in the signal API. Mutable state that is
+		// built by replaying history (a reset run, a conflict-resolution rebuild, event-based passive
+		// apply) otherwise has no request ids for the signals already in its history, and request-id
+		// dedupe (a client retry, SIG-4 reapply dedupe) cannot recognize them.
+		if _, ok := ms.pendingSignalRequestedIDs[requestID]; !ok {
+			ms.AddSignalRequested(requestID)
+		}
+	}
 	if requestID != "" && ms.ChasmSignalBacklinksEnabled() {
 		wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
 		if err != nil {

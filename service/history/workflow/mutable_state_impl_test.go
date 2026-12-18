@@ -12767,3 +12767,37 @@ func (s *mutableStateSuite) TestStickyScheduleToStartTimeoutForBoundWorkflow() {
 		})
 	}
 }
+
+// INV-CHAOS1: replaying a signal event (rebuild, reset, event-based passive apply) records its request
+// id, so request-id dedupe recognizes signals that are already in the history; replaying it again (or
+// after the signal API recorded it) does not double-count it.
+func (s *mutableStateSuite) TestApplyWorkflowExecutionSignaled_RecordsRequestID() {
+	requestID := uuid.NewString()
+	event := &historypb.HistoryEvent{
+		EventId:   5,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+			WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+				SignalName: "s",
+				RequestId:  requestID,
+			},
+		},
+	}
+	s.False(s.mutableState.IsSignalRequested(requestID))
+	s.NoError(s.mutableState.ApplyWorkflowExecutionSignaled(event))
+	s.True(s.mutableState.IsSignalRequested(requestID))
+	size := s.mutableState.approximateSize
+	s.NoError(s.mutableState.ApplyWorkflowExecutionSignaled(event))
+	s.Equal(size, s.mutableState.approximateSize, "an already-recorded request id is not counted twice")
+	s.Equal(int64(2), s.mutableState.GetExecutionInfo().GetSignalCount())
+
+	noID := &historypb.HistoryEvent{
+		EventId:   6,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+			WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: "s"},
+		},
+	}
+	s.NoError(s.mutableState.ApplyWorkflowExecutionSignaled(noID))
+	s.False(s.mutableState.IsSignalRequested(""))
+}
