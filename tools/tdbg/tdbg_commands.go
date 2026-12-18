@@ -494,7 +494,7 @@ OUTPUT FORMAT
   need a stable order. Each object is the full analysis result -- identity, audit window, every input used, and the
   classification -- so a verdict can be inspected or replayed offline. Fields:
     namespace, schedule_id, workflow_type
-    window {start, end}            the audited time range
+    window {start, end}            the audited time range; for a closed schedule it ends at its close time
     as_of                         stable observation time used for trailing-edge maturity
     audit_status                   complete or inconclusive_schedule_changed
     delay_threshold                effective late threshold (defaults to 1m when the flag is unset)
@@ -507,10 +507,16 @@ OUTPUT FORMAT
     catchup_window                 the schedule's configured catchupWindow (Go duration string, e.g. "1m0s")
     paused                         whether the schedule is currently paused (only audited with --include-paused)
     create_time, update_time       schedule create/update times (null if unknown)
+    closed                         true for a closed schedule (--closed); the columns below are set only then
+    run_id                         the closed schedule's run ID
+    close_time                     when the schedule closed
+    closed_by                      how it closed, from its event log: idle, migration (V2 -> V1), sentinel, or other
+    armed_late                     the idle deadline was before a buffered start's fire time -- the race's signature
+    idle_close_time                the idle task's deadline
     expected, actual, matched      scheduled times; unique workflows observed; scheduled times matched to a workflow
     missed                         total unmatched scheduled times
     counts {on_time, late, delayed_overlap, real_miss, skip_overlap, pending, awaiting_start,
-            inconclusive_overlap, paused}
+            inconclusive_overlap, paused, idle_dropped, dropped_on_close, unverified_on_close}
     misses [{nominal, category}]   every unmatched scheduled time and why:
                                      real_miss                      no workflow and the policy doesn't justify a skip
                                                                     (a delays/concurrent policy, or a drops policy with
@@ -525,6 +531,14 @@ OUTPUT FORMAT
 					                                                 or historical BufferOne occupancy is unknown
                                      paused                         schedule was paused before the window; benign
                                                                     (only with --include-paused)
+                                     idle_dropped                   (closed) left buffered when the idle timer closed
+                                                                    the schedule, and no workflow for it is in
+                                                                    visibility (see CLOSED SCHEDULES)
+                                     dropped_on_close               (closed) left buffered when the schedule closed
+                                                                    some other way (e.g. deleted), and no workflow for
+                                                                    it is in visibility
+                                     unverified_on_close            (closed) left buffered at close, but nominally
+                                                                    before the visibility query, so not checked
     scheduled_times [{nominal, jittered}]  every reconstructed fire in the window
     observed [{workflow_id, run_id, nominal, start, close, status}]  every workflow seen in visibility
     delays [{workflow_id, category, nominal, actual, desired, start, ...}]  per started action, how late it was:
@@ -540,6 +554,22 @@ OUTPUT FORMAT
                                      dispatch_delay S - D -- system was slow to start it once eligible
                                      e2e_delay      S - A (total delay from the intended fire time)
                                    (durations are Go duration strings, e.g. "5m0s")
+
+CLOSED SCHEDULES (--closed)
+  --closed also lists each namespace's V2 (CHASM) schedules that closed in the window and audits them like open
+  ones, with the window ending at each schedule's close time. The spec, policies, and create/update times are read
+  from the schedule's CHASM state with the admin DescribeMutableState API, paced by --rps; the workflows come from the
+  same batched visibility query as open schedules. Migration sentinels are skipped. A --schedule-id or streamed
+  schedule target that DescribeSchedule can't find is audited as a closed schedule. Closed V1 (workflow-backed)
+  schedules aren't audited.
+
+  Starts still buffered when a schedule closed, with no workflow in visibility, are reported as idle_dropped when
+  the idle timer closed the schedule and dropped_on_close otherwise. The CHASM generator enqueues a schedule's final
+  buffered start and, in the same transaction, arms the idle task at lastEventTime + IdleTime. lastEventTime only
+  counts create, update, and recorded actions -- not the start that was just enqueued -- so when the final action
+  fires more than IdleTime after the previous event, the idle task is armed already expired and races the start. The
+  idle task does not check for buffered starts, so if it runs first the schedule closes without starting the
+  workflow; armed_late marks that signature.
 
 CAVEATS AND LIMITATIONS
   Retention: when --lookback-start is older than the namespace's retention boundary (now - retention), the window start is
@@ -609,7 +639,12 @@ EXAMPLES
       --start-time 2026-05-19T18:00:00Z --end-time 2026-05-19T22:00:00Z
 
   Pipe stdout through jq (e.g. only schedules with real misses):
-    tdbg schedule audit -f ./targets.jsonl --lookback-start 1d | jq 'select(.counts.real_miss > 0)'`,
+    tdbg schedule audit -f ./targets.jsonl --lookback-start 1d | jq 'select(.counts.real_miss > 0)'
+
+  Include closed schedules, then find starts the idle timer dropped with DuckDB:
+    tdbg schedule audit --namespace my-ns --lookback-start 30d --closed > audit.jsonl
+    duckdb -c "select namespace, schedule_id, closed_by, armed_late, counts.idle_dropped
+               from read_json('audit.jsonl') where closed and counts.idle_dropped > 0"`,
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:    FlagNamespace,
@@ -674,6 +709,10 @@ EXAMPLES
 					Name: FlagIncludePaused,
 					Usage: "Audit currently-paused schedules too (excluded by default). Their unmatched times are " +
 						"classified 'paused' rather than real_miss, or the audit is inconclusive_schedule_changed if paused mid-window.",
+				},
+				&cli.BoolFlag{
+					Name:  FlagClosed,
+					Usage: "Also audit V2 schedules that closed in the window, up to their close time (see CLOSED SCHEDULES).",
 				},
 				&cli.BoolFlag{
 					Name:  FlagQuiet,
