@@ -222,6 +222,21 @@ func (s *SyncReplicationMembershipSuite) TestMember_RemarkExtendsCloseMarkAfterM
 			closed = true
 		}
 	}
+	if !closed {
+		for i := range 3 {
+			b := s.closeBarrier(ctx, i, ns, wfID, r.runID)
+			s.T().Logf("DEBUG cluster %d close barrier: %v", i, b)
+			resp, err := s.clusters[i].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+				Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID}, ArchetypeId: chasm.WorkflowArchetypeID,
+			})
+			if err == nil {
+				s.T().Logf("DEBUG cluster %d db transitions %v cache transitions %v", i,
+					resp.GetDatabaseMutableState().GetExecutionInfo().GetTransitionHistory(),
+					resp.GetCacheMutableState().GetExecutionInfo().GetTransitionHistory())
+				s.T().Logf("DEBUG cluster %d cache barrier %v", i, resp.GetCacheMutableState().GetExecutionInfo().GetReplicationBarriers()[commonsr.KeyClose])
+			}
+		}
+	}
 	s.True(closed, "B's reader sees the close once the active extended the mark")
 	s.Less(time.Since(started), 2*time.Minute)
 	s.GreaterOrEqual(hints.Load(), int32(4), "dropped hints were retried")
