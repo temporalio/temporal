@@ -34,6 +34,9 @@ func StreamServerInterceptor(
 		return nil
 	}
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if isControlService(info.FullMethod) {
+			return handler(srv, stream)
+		}
 		return handler(srv, &faultStream{
 			ServerStream: stream,
 			ctx:          stream.Context(),
