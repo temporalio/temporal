@@ -419,6 +419,9 @@ func (s *Starter) prepareNewWorkflow(ctx context.Context, workflowID string) (*c
 
 	if s.syncReplication != nil {
 		syncreplication.AddBarrier(mutableState, syncreplication.KeyStart, *s.syncReplication, s.shardContext.GetTimeSource().Now())
+	} else if spec := syncreplication.StartSpecFrom(ctx); spec != nil {
+		// Update-with-Start: the multi-operation builds its Starter internally; the spec rides on ctx.
+		syncreplication.AddBarrier(mutableState, syncreplication.KeyStart, *spec, s.shardContext.GetTimeSource().Now())
 	}
 
 	workflowTaskInfo := mutableState.GetStartedWorkflowTask()

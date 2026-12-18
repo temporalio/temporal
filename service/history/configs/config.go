@@ -488,6 +488,8 @@ type Config struct {
 	SyncReplicationPCPWaitsForClose          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
+	EnableSyncReplicationUpdates             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationUpdateHoldsWorkflowTask   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	BusinessIDReuseRate                      dynamicconfig.IntPropertyFnWithNamespaceFilter
 	BusinessIDReuseBurstRatio                dynamicconfig.FloatPropertyFnWithNamespaceFilter
 	BusinessIDReuseLimiterCacheSize          dynamicconfig.IntPropertyFn
@@ -953,6 +955,8 @@ func NewConfig(
 		SyncReplicationPCPWaitsForClose:          dynamicconfig.SyncReplicationParentClosePolicyWaitsForClose.Get(dc),
 		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
 		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),
+		EnableSyncReplicationUpdates:             dynamicconfig.EnableSyncReplicationUpdates.Get(dc),
+		SyncReplicationUpdateHoldsWorkflowTask:   dynamicconfig.SyncReplicationUpdateHoldsWorkflowTask.Get(dc),
 		BusinessIDReuseRate:                      dynamicconfig.BusinessIDReuseRate.Get(dc),
 		BusinessIDReuseBurstRatio:                dynamicconfig.BusinessIDReuseBurstRatio.Get(dc),
 		BusinessIDReuseLimiterCacheSize:          dynamicconfig.BusinessIDReuseLimiterCacheSize.Get(dc),

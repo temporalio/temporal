@@ -258,6 +258,9 @@ message ExecuteMultiOperationRequest {
 
 message ExecuteMultiOperationResponse {
   repeated Response responses = 1;
+  // Set for a sync-replication Update-with-Start (header on either operation): CONFIRMED when the
+  // run's state at reply time (start + the update's reported stage) is on every replica, else ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 
   message Response {
     oneof response {
@@ -1082,6 +1085,9 @@ message UpdateWorkflowExecutionRequest {
 
 message UpdateWorkflowExecutionResponse {
   temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse response = 1;
+  // Set for a sync-replication update (replication header in the update input): CONFIRMED when the
+  // reported stage (and the run state it depends on) is on every replica, else ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message StreamWorkflowReplicationMessagesRequest {
@@ -1107,6 +1113,8 @@ message PollWorkflowExecutionUpdateRequest {
 
 message PollWorkflowExecutionUpdateResponse {
   temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse response = 1;
+  // Set when the polled update was a sync-replication update (see UpdateWorkflowExecutionResponse).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message GetWorkflowExecutionHistoryRequest {

@@ -50,6 +50,7 @@ func TestSyncReplicationTestSuite(t *testing.T) {
 	s.enableTransitionHistory = true
 	s.dynamicConfigOverrides = map[dynamicconfig.Key]any{
 		dynamicconfig.EnableSyncReplication.Key():           true,
+		dynamicconfig.EnableSyncReplicationUpdates.Key():    true,
 		dynamicconfig.SyncReplicationEnsureRPCTimeout.Key(): 2 * time.Second,
 	}
 	suite.Run(t, s)

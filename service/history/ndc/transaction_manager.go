@@ -306,6 +306,9 @@ func (r *transactionMgrImpl) backfillWorkflowEventsReapply(
 		// case 1.b
 		// need to reset target workflow (which is also the current workflow)
 		// to accept events to be reapplied
+		// Updates the closed target already has are never reapplied (UPD-5): drop them before deciding
+		// to reset, or the closed run would be reopened for nothing.
+		totalEvents = DropUpdateEventsAlreadyPresent(targetWorkflow.GetMutableState(), totalEvents)
 		if !slices.ContainsFunc(totalEvents, func(event *historypb.HistoryEvent) bool {
 			return CanReapplyOnReset(r.shardContext.StateMachineRegistry(), event)
 		}) {

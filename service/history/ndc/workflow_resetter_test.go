@@ -1514,6 +1514,8 @@ func (s *workflowResetterSuite) TestReapplyEvents() {
 	}
 
 	ms := historyi.NewMockMutableState(s.controller)
+	// Reapply dedupes Update IDs against the target's UpdateInfos (UPD-5); none are present here.
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
 
 	for _, tc := range testcases {
 		s.Run(tc.name, func() {

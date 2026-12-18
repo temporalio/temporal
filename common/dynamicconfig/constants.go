@@ -3632,6 +3632,20 @@ asynchronous replication (OnUnavailable=ASYNC). Request-id dedupe still happens 
 		2*time.Second,
 		`SyncReplicationDefaultTimeout is the barrier deadline used when a sync replication request does not set one.`,
 	)
+	EnableSyncReplicationUpdates = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationUpdates",
+		false,
+		`EnableSyncReplicationUpdates makes UpdateWorkflowExecution / PollWorkflowExecutionUpdate /
+UpdateWithStart honor the __temporal_replication header in the update's input: the update's acceptance
+and completion are tagged, and the response is held until the passive confirms the stage it reports.
+Requires history.enableSyncReplication.`,
+	)
+	SyncReplicationUpdateHoldsWorkflowTask = NewNamespaceBoolSetting(
+		"history.syncReplicationUpdateHoldsWorkflowTask",
+		true,
+		`SyncReplicationUpdateHoldsWorkflowTask: when true, the next workflow task of a run is held until the
+latest accept/complete transition of each replicated update is confirmed (like activity completions).`,
+	)
 	SyncReplicationEnsureRPCTimeout = NewNamespaceDurationSetting(
 		"history.syncReplicationEnsureRPCTimeout",
 		2*time.Second,

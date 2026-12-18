@@ -74,6 +74,10 @@ func Invoke(
 
 				toReapplyEvents = append(toReapplyEvents, event)
 			}
+			// An Update whose ID the target already has is never reapplied (decision UPD-5): drop it
+			// BEFORE deciding to reset a closed target, or a losing branch's duplicate of an Update that
+			// already ran here would reopen (reset) the closed run for nothing.
+			toReapplyEvents = ndc.DropUpdateEventsAlreadyPresent(mutableState, toReapplyEvents)
 			if len(toReapplyEvents) == 0 {
 				return &api.UpdateWorkflowAction{
 					Noop:               true,
