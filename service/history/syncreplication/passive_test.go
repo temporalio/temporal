@@ -416,7 +416,7 @@ func TestPassiveDetachedApplySingleflightPerRun(t *testing.T) {
 		}()
 	}
 	wg.Wait() // every requester gave up (50ms) while the single apply is still blocked
-	require.Equal(t, int32(1), calls.Load(), "one detached apply per run")
+	require.Equal(t, int32(1), calls.Load(), "one detached apply per (requester, run)")
 	require.Equal(t, 1, detachedAppliesInFlight(1))
 	close(release)
 	require.Eventually(t, func() bool { return detachedAppliesInFlight(1) == 0 }, 2*time.Second, 5*time.Millisecond)
