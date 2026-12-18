@@ -654,3 +654,45 @@ func (s *SyncReplicationTestSuite) TestPC_LosingChildRunNeverDeliveredToParent()
 	task := s.pollWFTEventually(ctx, 1, ns.Name, childTQ, 2*time.Minute)
 	s.Equal(y, task.GetWorkflowExecution().GetRunId(), "Y is not orphaned: it gets its first workflow task")
 }
+
+// Live finding (harness pc-partition-force-failover seed 6): the parent closed on A and the close
+// replicated to B; A applied the TERMINATE policy to the child locally, but that termination never
+// reached B (partition) before a forced failover. B had already finished its standby close task
+// (standby verified only the parent notification), so nobody applied the policy and the child ran
+// forever. Now B's standby close task stays pending until the policy's effect is visible on B, and
+// after the failover it runs as active and terminates the child.
+func (s *SyncReplicationTestSuite) TestPC_ParentClosePolicyNotLostAcrossFailover() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 7*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	parentTQ, childTQ := s.newTQ(), s.newTQ()
+	parentID, parentShard := pcIDOnShard(ns.ID, "pc-lost-policy-parent", 0)
+	childID, _ := pcIDOnShard(ns.ID, "pc-lost-policy-child", parentShard)
+	parentRun, first := s.pcStartParent(ctx, ns, parentID, parentTQ)
+	s.pcRespond(ctx, 0, first, pcStartChild(childID, childTQ, enumspb.PARENT_CLOSE_POLICY_TERMINATE, syncHeader("fail", 60_000)))
+	childRun := s.pcAwaitChild(ctx, 0, ns.Name, childID, time.Minute)
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, childTQ, time.Minute))
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute))
+	s.pcAwaitSynced(ctx, ns.Name, parentID, parentRun)
+	s.pcAwaitSynced(ctx, ns.Name, childID, childRun)
+
+	// The child's termination on A will not reach B.
+	s.blockReplicationForWorkflow(1, childID)
+	s.signalWorkflow(ctx, workflowSignal{Namespace: ns.Name, Execution: &commonpb.WorkflowExecution{WorkflowId: parentID}, SignalName: "close"})
+	s.pcRespond(ctx, 0, s.pollWFTEventually(ctx, 0, ns.Name, parentTQ, time.Minute), pcComplete("parent"))
+	await.Require(ctx, s.T(), func(t *await.T) {
+		_, _, st := s.runOnCluster(ctx, 0, ns.ID, childID, childRun)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "A applied the policy locally")
+		_, _, pst := s.runOnCluster(ctx, 1, ns.ID, parentID, parentRun)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, pst, "B has the parent's close")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(time.Second)))
+	_, _, st := s.runOnCluster(ctx, 1, ns.ID, childID, childRun)
+	s.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, st, "B never saw A's termination")
+	time.Sleep(10 * time.Second) //nolint:forbidigo // give B's standby close task time to run (it must stay pending)
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		_, _, st := s.runOnCluster(ctx, 1, ns.ID, childID, childRun)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, st, "the new active applies the parent close policy")
+	}, await.Options(await.Timeout(3*time.Minute), await.PollFixed(2*time.Second)))
+}

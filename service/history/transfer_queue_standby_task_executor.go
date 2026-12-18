@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -329,6 +330,18 @@ func (t *transferQueueStandbyTaskExecutor) processCloseExecution(
 		err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), closeVersion, transferTask.Version, transferTask)
 		if err != nil {
 			return nil, err
+		}
+
+		// Sync replication: a replicated run's parent close policy must be visible here before the
+		// standby close task is done (otherwise a failover after the old active acted can lose it).
+		if commonsyncreplication.IsReplicatedRun(executionInfo) && executionInfo.GetResetRunId() == "" &&
+			len(mutableState.GetPendingChildExecutionInfos()) > 0 &&
+			t.config.EnableSyncReplication(mutableState.GetNamespaceEntry().Name().String()) {
+			// The lock is kept: the check only describes OTHER workflows (no lock on this one needed).
+			children := copyChildWorkflowInfos(mutableState.GetPendingChildExecutionInfos())
+			if pending, err := t.syncReplicationVerifyParentClosePolicy(ctx, children); pending != nil || err != nil {
+				return pending, err
+			}
 		}
 
 		// verify if parent got the completion event
