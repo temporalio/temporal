@@ -3,8 +3,12 @@ package history
 import (
 	"context"
 	"errors"
+	"strings"
+
 	"fmt"
 	"sync"
+
+	"google.golang.org/grpc/metadata"
 
 	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 
@@ -655,6 +659,27 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 	}
 	attributes := initiatedEvent.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes()
 
+	// Sync replication (SIG-3): a replicated cancel request is not sent until the passive has the
+	// initiation; the target's cancel request is itself replicated (internal metadata).
+	cancelReplicated := len(commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)) > 0
+	if syncHeld := t.syncHeldExternal(mutableState, task.NamespaceID, task.WorkflowID, task.RunID, false, task.InitiatedEventID); len(syncHeld) > 0 {
+		release(nil)
+		if err := t.awaitSyncReplication(ctx, mutableState.GetNamespaceEntry(),
+			definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID), syncHeld); err != nil {
+			return err
+		}
+		return t.processCancelExecution(ctx, task)
+	}
+	if cancelReplicated {
+		start := mutableState.GetExecutionInfo().GetReplicationBarriers()[commonsyncreplication.KeyStart]
+		opts := commonsyncreplication.Options{OnUnavailable: "fail"}
+		if start.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+			opts.OnUnavailable = "async"
+		}
+		ctx = metadata.AppendToOutgoingContext(ctx, syncreplication.RequestMetadataKey,
+			string(commonsyncreplication.NewHeaderPayload(opts).GetData()))
+	}
+
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
 	targetNamespaceEntry, err := t.targetNamespaceEntryHelper(
@@ -704,6 +729,9 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		attributes,
 	); err != nil {
 		t.logger.Debug("Failed to cancel external workflow execution", tag.Error(err))
+		if isSyncReplicationRetry(err) {
+			return err
+		}
 
 		// Check to see if the error is non-transient, in which case add RequestCancelFailed
 		// event and complete transfer task by returning nil error.
@@ -790,6 +818,17 @@ func (t *transferQueueActiveTaskExecutor) processSignalExecution(
 	}
 	attributes := initiatedEvent.GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
 
+	// Sync replication: a replicated external signal is not sent until the passive has the initiation.
+	// The barrier's pull takes this workflow's lock, so run it with the lock released, then re-execute.
+	if syncHeld := t.syncHeldExternal(mutableState, task.NamespaceID, task.WorkflowID, task.RunID, true, task.InitiatedEventID); len(syncHeld) > 0 {
+		release(nil)
+		if err := t.awaitSyncReplication(ctx, mutableState.GetNamespaceEntry(),
+			definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID), syncHeld); err != nil {
+			return err
+		}
+		return t.processSignalExecution(ctx, task)
+	}
+
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
 	targetNamespaceEntry, err := t.targetNamespaceEntryHelper(
@@ -852,6 +891,11 @@ func (t *transferQueueActiveTaskExecutor) processSignalExecution(
 		attributes,
 	); err != nil {
 		t.logger.Debug("Failed to signal external workflow execution", tag.Error(err))
+		if isSyncReplicationRetry(err) {
+			// Replicated signal not confirmed on the target yet / target degraded / busy: keep retrying;
+			// the same request id dedupes on the target and re-runs its barrier.
+			return err
+		}
 
 		// Check to see if the error is non-transient, in which case add SignalFailed
 		// event and complete transfer task by returning nil error.
@@ -2409,4 +2453,31 @@ func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
 		currentRunID = ""
 	}
 	return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, currentRunID, held)
+}
+
+// syncHeldExternal returns the still-held dispatch barrier of a replicated external signal
+// (signal=true) or cancel request.
+func (t *transferQueueActiveTaskExecutor) syncHeldExternal(
+	mutableState historyi.MutableState,
+	namespaceID, workflowID, runID string,
+	signal bool,
+	initiatedEventID int64,
+) []syncreplication.Pending {
+	info := mutableState.GetExecutionInfo()
+	pending := commonsyncreplication.ExternalRequestBarriers(info, signal, initiatedEventID)
+	if len(pending) == 0 {
+		return nil
+	}
+	return syncreplication.Unreleased(t.shardContext, mutableState.GetNamespaceEntry(),
+		definition.NewWorkflowKey(namespaceID, workflowID, runID), info, pending, t.shardContext.GetTimeSource().Now())
+}
+
+// isSyncReplicationRetry reports errors of a replicated request that must be retried (never recorded
+// as a failure of the external request): unconfirmed, degraded (FAIL), or busy (in-flight policy reject).
+func isSyncReplicationRetry(err error) bool {
+	if commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) {
+		return true
+	}
+	var re *serviceerror.ResourceExhausted
+	return errors.As(err, &re) && strings.HasPrefix(re.Message, syncreplication.BusyPrefix)
 }

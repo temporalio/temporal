@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/syncreplication"
 )
 
 func Invoke(
@@ -28,6 +29,7 @@ func Invoke(
 	request := req.SignalRequest
 	externalWorkflowExecution := req.ExternalWorkflowExecution
 	childWorkflowOnly := req.GetChildWorkflowOnly()
+	syncCall := syncreplication.SignalCallFrom(ctx) // replicated signal (nil: plain)
 
 	// Capture the currently-running workflow's runID from mutableState via our closure,
 	// in case the caller didn't pin the signal to a specific runID.
@@ -44,6 +46,7 @@ func Invoke(
 			mutableState := workflowLease.GetMutableState()
 			runID = mutableState.GetExecutionState().GetRunId()
 			if request.GetRequestId() != "" && mutableState.IsSignalRequested(request.GetRequestId()) {
+				syncCall.OnDedupe(mutableState)
 				if len(request.GetLinks()) > 0 {
 					shard.GetThrottledLogger().Info("Signal deduplicated by request ID, links on this request not attached.",
 						tag.WorkflowNamespace(request.GetNamespace()),
@@ -94,6 +97,10 @@ func Invoke(
 				}
 			}
 
+			if err := syncCall.Admit(mutableState); err != nil {
+				releaseFn(nil)
+				return nil, err
+			}
 			if request.GetRequestId() != "" {
 				mutableState.AddSignalRequested(request.GetRequestId())
 			}
@@ -109,6 +116,7 @@ func Invoke(
 			if err != nil {
 				return nil, err
 			}
+			syncCall.Tag(mutableState, shard.GetTimeSource().Now())
 
 			return &api.UpdateWorkflowAction{
 				Noop:               false,

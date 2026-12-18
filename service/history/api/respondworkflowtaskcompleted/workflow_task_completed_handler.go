@@ -1161,6 +1161,17 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelExternalW
 	event, _, err := handler.mutableState.AddRequestCancelExternalWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, cancelRequestID, attr, targetNamespaceID,
 	)
+	// Sync replication (SIG-3): the command has no header; a cancel request issued by a sync-started run is
+	// replicated. Its dispatch is held until the passive has the initiation.
+	if err == nil && syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		commonsyncreplication.IsSyncStarted(executionInfo) {
+		start := executionInfo.GetReplicationBarriers()[commonsyncreplication.KeyStart]
+		syncreplication.AddBarrier(handler.mutableState, commonsyncreplication.CancelDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: start.GetOnUnavailable(),
+			Timeout:       handler.config.SyncReplicationDefaultTimeout(handler.mutableState.GetNamespaceEntry().Name().String()),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
 
 	return event, err
 }
@@ -1477,10 +1488,25 @@ func (handler *workflowTaskCompletedHandler) handleCommandSignalExternalWorkflow
 		return nil, handler.terminateWorkflow(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, err)
 	}
 
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, syncErr)
+	}
+
 	signalRequestID := uuid.NewString() // for deduplicate
 	event, _, err := handler.mutableState.AddSignalExternalWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, signalRequestID, attr, targetNamespaceID,
 	)
+	if err == nil && syncRequested && syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// Replicated external signal: the dispatch is held until the passive has the initiation; the
+		// target's signal is itself replicated (the header travels with it); the reaction to the
+		// result is held (signal-complete).
+		syncreplication.AddBarrier(handler.mutableState, commonsyncreplication.SignalDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(handler.mutableState.GetNamespaceEntry().Name().String())),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
 	return event, err
 }
 
