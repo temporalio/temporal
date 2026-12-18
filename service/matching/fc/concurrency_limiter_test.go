@@ -56,9 +56,9 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 		batches = append(batches, req)
 		if len(req.ReserveSlots) > 0 {
-			return &fcpb.ConcurrencyServiceBatchResponse{Generation: generation, ReserveSuccess: []bool{allow}}, nil
+			return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: generation, ReserveSuccess: []bool{allow}}, nil
 		}
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: generation, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}, nil
+		return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: generation, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}, nil
 	}}
 	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
@@ -92,7 +92,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	refs := tx.LimiterRefs()
 	require.Len(t, refs, 1)
 	protorequire.ProtoEqual(t, &taskqueuespb.LimiterRef{
-		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: testConKey, SlotId: slotID,
+		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: testConKey, SlotId: slotID, RunId: "run-1",
 	}, refs[0])
 	require.NoError(t, tx.Commit(t.Context()))
 	require.Len(t, batches, 2)
@@ -108,7 +108,7 @@ func TestConcurrencyBatchedReserveAppliesHintOnce(t *testing.T) {
 		requests := make(chan *fcpb.ConcurrencyServiceBatchRequest, 2)
 		client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 			requests <- req
-			res := &fcpb.ConcurrencyServiceBatchResponse{Generation: 2}
+			res := &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 2}
 			for _, slot := range req.GetReserveSlots() {
 				res.ReserveSuccess = append(res.ReserveSuccess, slot == allowedSlot)
 			}
@@ -164,7 +164,7 @@ func TestConcurrencyRollbackPreservesReplacementTokens(t *testing.T) {
 	r, tx := checkedConcurrencyTx(t)
 	lim := r.getConcurrencyLimiter(testNsID, testConKey)
 	defer lim.unpin()
-	lim.reportSlotsHint(1, 3, notifySync)
+	lim.reportSlotsHint(1, 3, "run-1", notifySync)
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 3, getTokens(r))
 }
@@ -174,7 +174,7 @@ func TestConcurrencyIgnoresOlderGenerationHint(t *testing.T) {
 	r, tx := checkedConcurrencyTx(t)
 	lim := r.getConcurrencyLimiter(testNsID, testConKey)
 	defer lim.unpin()
-	lim.reportSlotsHint(0, 3, notifySync)
+	lim.reportSlotsHint(0, 3, "run-1", notifySync)
 	require.Zero(t, getTokens(r))
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 1, getTokens(r))
@@ -206,11 +206,11 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 		client := &testClient{batch: func(ctx context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 			if len(req.ReserveSlots) == 1 {
 				reservedSlot = req.ReserveSlots[0]
-				return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, ReserveSuccess: []bool{true}}, nil
+				return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 1, ReserveSuccess: []bool{true}}, nil
 			}
 			deadline, ok := ctx.Deadline()
 			cancels <- cancelCall{req: req, contextErr: ctx.Err(), deadline: deadline, hasDeadline: ok}
-			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, AvailableSlotsHint: 1}, nil
+			return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 1, AvailableSlotsHint: 1}, nil
 		}}
 		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
 		cfg.cancelReservationTimeout = func() time.Duration { return timeout }
@@ -237,7 +237,7 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 
 		call := await.Rcv(t, cancels)
 		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceBatchRequest{
-			NamespaceId: testNsID.String(), Key: testConKey, CancelReservationSlots: []string{reservedSlot},
+			NamespaceId: testNsID.String(), Key: testConKey, RunId: "run-1", CancelReservationSlots: []string{reservedSlot},
 		}, call.req)
 		require.NoError(t, call.contextErr)
 		require.True(t, call.hasDeadline)
@@ -271,7 +271,7 @@ func newConcurrencyTestTask() *testTask {
 func setTokens(r *Readiness, gen int64, tokens int32) {
 	cs := r.getConcurrencyLimiter(testNsID, testConKey)
 	defer cs.unpin()
-	cs.reportWaitResponse(gen, tokens, notifySync)
+	cs.reportWaitResponse(gen, tokens, "", notifySync)
 }
 
 func getTokens(r *Readiness) int32 {
@@ -279,4 +279,34 @@ func getTokens(r *Readiness) int32 {
 	rs.lock.Lock()
 	defer rs.lock.Unlock()
 	return rs.concurrencyLimiters[testNsID.String()+testConKey].tokens
+}
+
+func TestConcurrencyRunIDCaching(t *testing.T) {
+	t.Parallel()
+	var gotRunIDs []string
+	client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+		gotRunIDs = append(gotRunIDs, req.RunId)
+		res := &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", AvailableSlotsHint: 10}
+		if len(req.ReserveSlots) > 0 {
+			res.ReserveSuccess = []bool{true}
+		}
+		if len(req.CommitSlots) > 0 {
+			res.CommitSuccess = []bool{true}
+		}
+		return res, nil
+	}}
+	r := newHintTestReadiness(t, client)
+	task := &testTask{limiters: []Limiter{{
+		Type: enumsspb.LIMITER_TYPE_CONCURRENCY, Source: LimiterSourceConfig, Key: "key",
+	}}}
+	tx := r.NewTx(namespace.ID("ns"), task, &testCallback{})
+	require.NoError(t, tx.Check())
+	require.NoError(t, tx.Reserve(context.Background()))
+	// learned the run id from the reserve response: pass it to history and on later calls
+	refs := tx.LimiterRefs()
+	require.Len(t, refs, 1)
+	require.Equal(t, "run-1", refs[0].RunId)
+	require.NoError(t, tx.Commit(context.Background()))
+	tx.Close()
+	require.Equal(t, []string{"", "run-1"}, gotRunIDs)
 }

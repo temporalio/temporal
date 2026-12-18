@@ -80,7 +80,7 @@ func (ct *concurrencyTx) applyHint(hint *taskqueuespb.LimiterHint) {
 		// invalid: negative tokens would never block in check
 		return
 	}
-	ct.cs.reportSlotsHint(hint.GetGeneration(), hint.GetAvailableSlotsHint(), notifyAsync)
+	ct.cs.reportForwardedSlotsHint(hint.GetGeneration(), hint.GetAvailableSlotsHint(), hint.GetRunId(), notifyAsync)
 }
 
 func (ct *concurrencyTx) ref() *taskqueuespb.LimiterRef {
@@ -88,5 +88,6 @@ func (ct *concurrencyTx) ref() *taskqueuespb.LimiterRef {
 		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
 		Key:         ct.cs.limiterKey(),
 		SlotId:      ct.getSlotID(),
+		RunId:       ct.cs.getRunID(),
 	}
 }

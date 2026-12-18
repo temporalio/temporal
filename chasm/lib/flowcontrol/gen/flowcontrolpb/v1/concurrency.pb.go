@@ -134,6 +134,10 @@ type ConcurrencyServiceBatchRequest struct {
 	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	// Key to identify the limiter within the namespace.
 	Key string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	// Run id of the limiter execution, if known (from a previous response). Addressing the
+	// execution by run id avoids a current-run lookup on every call. If the run is gone or
+	// closed, the server falls back to the current run (or creates one, for reserves).
+	RunId string `protobuf:"bytes,12,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Reserve reserves a slot for a limited time. Succeeds if the slot is newly reserved or
 	// already reserved _or already committed_ for the task, i.e. idempotent. May not be durable:
 	// a successful Reserve followed by a Commit may not succeed even within the timeout. Callers
@@ -205,6 +209,13 @@ func (x *ConcurrencyServiceBatchRequest) GetKey() string {
 	return ""
 }
 
+func (x *ConcurrencyServiceBatchRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 func (x *ConcurrencyServiceBatchRequest) GetReserveSlots() []string {
 	if x != nil {
 		return x.ReserveSlots
@@ -258,6 +269,10 @@ type ConcurrencyServiceBatchResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Generation of limiter state.
 	Generation int64 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Run id of the limiter execution that processed this batch. Empty if the limiter doesn't
+	// exist (only reserves create it): then commits fail, releases and cancels do nothing, and
+	// generation and available_slots_hint carry no limiter state.
+	RunId string `protobuf:"bytes,6,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Hint for how many more slots are available after processing a batch of updates.
 	// Callers may use this to decide whether to optimistically call Reserve or call Wait first.
 	// Zero means no more slots are available.
@@ -311,6 +326,13 @@ func (x *ConcurrencyServiceBatchResponse) GetGeneration() int64 {
 	return 0
 }
 
+func (x *ConcurrencyServiceBatchResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 func (x *ConcurrencyServiceBatchResponse) GetAvailableSlotsHint() int32 {
 	if x != nil {
 		return x.AvailableSlotsHint
@@ -338,6 +360,8 @@ type ConcurrencyServiceWaitRequest struct {
 	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	// Key to identify the limiter within the namespace.
 	Key string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	// See ConcurrencyServiceBatchRequest.run_id.
+	RunId string `protobuf:"bytes,8,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Generation is used to ensure monotonicity of waits. The caller should pass its last known
 	// generation. If it's out of date, the server may retry internally with the current
 	// generation, and return a newer one. Before context timeout, the server should return
@@ -398,6 +422,13 @@ func (x *ConcurrencyServiceWaitRequest) GetKey() string {
 	return ""
 }
 
+func (x *ConcurrencyServiceWaitRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 func (x *ConcurrencyServiceWaitRequest) GetGeneration() int64 {
 	if x != nil {
 		return x.Generation
@@ -423,6 +454,8 @@ type ConcurrencyServiceWaitResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Generation of limiter state.
 	Generation int64 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Run id of the limiter execution, if the response came from one.
+	RunId string `protobuf:"bytes,4,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	// Number of slots that the client should consider available. This may be zero when the call
 	// timed out without slots available. It may be less than requested_tokens if there aren't
 	// enough available. It may also be less than the number of slots available, if the limiter
@@ -467,6 +500,13 @@ func (x *ConcurrencyServiceWaitResponse) GetGeneration() int64 {
 		return x.Generation
 	}
 	return 0
+}
+
+func (x *ConcurrencyServiceWaitResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
 }
 
 func (x *ConcurrencyServiceWaitResponse) GetWakeTokens() int32 {
@@ -571,36 +611,40 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"\aslot_id\x18\x01 \x01(\tR\x06slotId\x12\x1c\n" +
 	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x124\n" +
 	"\aexpires\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aexpires\x12A\n" +
-	"\x05owner\x18\x04 \x01(\v2+.temporal.server.api.taskqueue.v1.SlotOwnerR\x05owner\"\xdf\x03\n" +
+	"\x05owner\x18\x04 \x01(\v2+.temporal.server.api.taskqueue.v1.SlotOwnerR\x05owner\"\xf6\x03\n" +
 	"\x1eConcurrencyServiceBatchRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\x12#\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\x12\x15\n" +
+	"\x06run_id\x18\f \x01(\tR\x05runId\x12#\n" +
 	"\rreserve_slots\x18\x03 \x03(\tR\freserveSlots\x128\n" +
 	"\x18cancel_reservation_slots\x18\x04 \x03(\tR\x16cancelReservationSlots\x12!\n" +
 	"\fcommit_slots\x18\x05 \x03(\tR\vcommitSlots\x12#\n" +
 	"\rrelease_slots\x18\x06 \x03(\tR\freleaseSlots\x12P\n" +
 	"\rconfig_update\x18\a \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\fconfigUpdate\x122\n" +
 	"\x15config_update_version\x18\b \x01(\x03R\x13configUpdateVersion\x12[\n" +
-	"\x13reserve_slot_owners\x18\t \x03(\v2+.temporal.server.api.taskqueue.v1.SlotOwnerR\x11reserveSlotOwners\"\xc3\x01\n" +
+	"\x13reserve_slot_owners\x18\t \x03(\v2+.temporal.server.api.taskqueue.v1.SlotOwnerR\x11reserveSlotOwners\"\xda\x01\n" +
 	"\x1fConcurrencyServiceBatchResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x120\n" +
+	"generation\x12\x15\n" +
+	"\x06run_id\x18\x06 \x01(\tR\x05runId\x120\n" +
 	"\x14available_slots_hint\x18\x02 \x01(\x05R\x12availableSlotsHint\x12'\n" +
 	"\x0freserve_success\x18\x03 \x03(\bR\x0ereserveSuccess\x12%\n" +
-	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\"\xcd\x01\n" +
+	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\"\xe4\x01\n" +
 	"\x1dConcurrencyServiceWaitRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\x12\x1e\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\x12\x15\n" +
+	"\x06run_id\x18\b \x01(\tR\x05runId\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x03 \x01(\x03R\n" +
 	"generation\x12#\n" +
 	"\rwake_priority\x18\x04 \x01(\x03R\fwakePriority\x122\n" +
-	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\"a\n" +
+	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\"x\n" +
 	"\x1eConcurrencyServiceWaitResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x12\x1f\n" +
+	"generation\x12\x15\n" +
+	"\x06run_id\x18\x04 \x01(\tR\x05runId\x12\x1f\n" +
 	"\vwake_tokens\x18\x02 \x01(\x05R\n" +
 	"wakeTokens2\x89\x03\n" +
 	"\x12ConcurrencyService\x12\xb9\x01\n" +

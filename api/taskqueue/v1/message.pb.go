@@ -1117,7 +1117,9 @@ type LimiterRef struct {
 	// Identifier of the limiter within the namespace.
 	Key string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	// Identifier for the reserved or committed slot. Empty for limiters that don't allocate slots.
-	SlotId        string `protobuf:"bytes,3,opt,name=slot_id,json=slotId,proto3" json:"slot_id,omitempty"`
+	SlotId string `protobuf:"bytes,3,opt,name=slot_id,json=slotId,proto3" json:"slot_id,omitempty"`
+	// Run id of the limiter execution, if known, so the release can address it directly.
+	RunId         string `protobuf:"bytes,4,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1173,6 +1175,13 @@ func (x *LimiterRef) GetSlotId() string {
 	return ""
 }
 
+func (x *LimiterRef) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 // LimiterHint carries a matching node's latest knowledge of a flow control limiter's state, so
 // that it can be shared with other partitions along a forwarding chain.
 type LimiterHint struct {
@@ -1181,8 +1190,11 @@ type LimiterHint struct {
 	Key                string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	Generation         int64                  `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
 	AvailableSlotsHint int32                  `protobuf:"varint,4,opt,name=available_slots_hint,json=availableSlotsHint,proto3" json:"available_slots_hint,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Run id of the limiter execution the state came from. Generations of different runs aren't
+	// comparable, so receivers ignore hints from a run other than the one they know about.
+	RunId         string `protobuf:"bytes,5,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LimiterHint) Reset() {
@@ -1241,6 +1253,13 @@ func (x *LimiterHint) GetAvailableSlotsHint() int32 {
 		return x.AvailableSlotsHint
 	}
 	return 0
+}
+
+func (x *LimiterHint) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
 }
 
 // LimiterHints is passed back from a parent partition to a child partition in a grpc trailer
@@ -1643,19 +1662,21 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12#\n" +
 	"\rbacklog_count\x18\x03 \x01(\fR\fbacklogCount\x12\x1f\n" +
 	"\vbacklog_cap\x18\x04 \x01(\x05R\n" +
-	"backlogCap\"\x85\x01\n" +
+	"backlogCap\"\x9c\x01\n" +
 	"\n" +
 	"LimiterRef\x12L\n" +
 	"\flimiter_type\x18\x01 \x01(\x0e2).temporal.server.api.enums.v1.LimiterTypeR\vlimiterType\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x17\n" +
-	"\aslot_id\x18\x03 \x01(\tR\x06slotId\"\xbf\x01\n" +
+	"\aslot_id\x18\x03 \x01(\tR\x06slotId\x12\x15\n" +
+	"\x06run_id\x18\x04 \x01(\tR\x05runId\"\xd6\x01\n" +
 	"\vLimiterHint\x12L\n" +
 	"\flimiter_type\x18\x01 \x01(\x0e2).temporal.server.api.enums.v1.LimiterTypeR\vlimiterType\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x03 \x01(\x03R\n" +
 	"generation\x120\n" +
-	"\x14available_slots_hint\x18\x04 \x01(\x05R\x12availableSlotsHint\"S\n" +
+	"\x14available_slots_hint\x18\x04 \x01(\x05R\x12availableSlotsHint\x12\x15\n" +
+	"\x06run_id\x18\x05 \x01(\tR\x05runId\"S\n" +
 	"\fLimiterHints\x12C\n" +
 	"\x05hints\x18\x01 \x03(\v2-.temporal.server.api.taskqueue.v1.LimiterHintR\x05hints\"\xa0\x02\n" +
 	"\tSlotOwner\x12g\n" +

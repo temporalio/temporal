@@ -258,6 +258,7 @@ func TestLimiterHintsTrailer_RoundTrip(t *testing.T) {
 		Key:                "key",
 		Generation:         3,
 		AvailableSlotsHint: 7,
+		RunId:              "run-1",
 	}}
 	require.NoError(t, setLimiterHintsTrailer(ctx, hints))
 

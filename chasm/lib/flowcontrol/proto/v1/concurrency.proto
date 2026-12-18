@@ -49,6 +49,10 @@ message ConcurrencyServiceBatchRequest {
   string namespace_id = 1;
   // Key to identify the limiter within the namespace.
   string key = 2;
+  // Run id of the limiter execution, if known (from a previous response). Addressing the
+  // execution by run id avoids a current-run lookup on every call. If the run is gone or
+  // closed, the server falls back to the current run (or creates one, for reserves).
+  string run_id = 12;
 
   // Reserve reserves a slot for a limited time. Succeeds if the slot is newly reserved or
   // already reserved _or already committed_ for the task, i.e. idempotent. May not be durable:
@@ -81,6 +85,11 @@ message ConcurrencyServiceBatchResponse {
   // Generation of limiter state.
   int64 generation = 1;
 
+  // Run id of the limiter execution that processed this batch. Empty if the limiter doesn't
+  // exist (only reserves create it): then commits fail, releases and cancels do nothing, and
+  // generation and available_slots_hint carry no limiter state.
+  string run_id = 6;
+
   // Hint for how many more slots are available after processing a batch of updates.
   // Callers may use this to decide whether to optimistically call Reserve or call Wait first.
   // Zero means no more slots are available.
@@ -102,6 +111,8 @@ message ConcurrencyServiceWaitRequest {
   string namespace_id = 1;
   // Key to identify the limiter within the namespace.
   string key = 2;
+  // See ConcurrencyServiceBatchRequest.run_id.
+  string run_id = 8;
 
   // Generation is used to ensure monotonicity of waits. The caller should pass its last known
   // generation. If it's out of date, the server may retry internally with the current
@@ -120,6 +131,9 @@ message ConcurrencyServiceWaitRequest {
 message ConcurrencyServiceWaitResponse {
   // Generation of limiter state.
   int64 generation = 1;
+  // Run id of the limiter execution, if the response came from one.
+  string run_id = 4;
+
   // Number of slots that the client should consider available. This may be zero when the call
   // timed out without slots available. It may be less than requested_tokens if there aren't
   // enough available. It may also be less than the number of slots available, if the limiter
