@@ -803,13 +803,13 @@ func AdminBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory,
 		return err
 	}
 
-	// Count workflows matching the query to confirm with user
-	countResp, err := workflowClient.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+	// Count executions with the same visibility API the batch uses.
+	countResp, err := adminClient.CountExecutions(ctx, &adminservice.CountExecutionsRequest{
 		Namespace: nsName,
 		Query:     query,
 	})
 	if err != nil {
-		return fmt.Errorf("unable to count workflow executions: %w", err)
+		return fmt.Errorf("unable to count executions: %w", err)
 	}
 
 	msg := fmt.Sprintf("This cluster is %s for namespace %q. A batch workflow will be started in %q to refresh tasks for %d execution(s) matching query %q. Continue?",

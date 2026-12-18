@@ -84,19 +84,23 @@ func (a *activities) adjustQueryAdminBatchType(
 	return adminReq.GetVisibilityQuery()
 }
 
-// fetchAllNamespacesPage fetches the next page of an admin batch across all namespaces.
-func fetchAllNamespacesPage(
+// fetchAdminRefreshPage fetches the next page of an admin refresh batch in one namespace or all namespaces.
+func fetchAdminRefreshPage(
 	ctx context.Context,
 	adminClient adminservice.AdminServiceClient,
 	config batchProcessorConfig,
 	pageToken []byte,
 	pageNumber int,
 ) (*page, error) {
-	resp, err := adminClient.ListExecutions(ctx, &adminservice.ListExecutionsRequest{
+	request := &adminservice.ListExecutionsRequest{
 		Query:         config.adjustedQuery,
 		PageSize:      int32(pageSize),
 		NextPageToken: pageToken,
-	})
+	}
+	if !config.allNamespaces {
+		request.Namespace = config.targetNamespace
+	}
+	resp, err := adminClient.ListExecutions(ctx, request)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
 			return nil, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidArgument", err)

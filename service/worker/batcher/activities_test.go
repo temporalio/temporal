@@ -2531,9 +2531,9 @@ func (s *activitiesSuite) processSingleTaskForTest(batchOperation *batchspb.Batc
 	return a.processSingleTask(context.Background(), batchOperation, "ns", t, limiter, s.mockFrontendClient, log.NewTestLogger())
 }
 
-func (s *activitiesSuite) TestFetchAllNamespacesPage() {
+func (s *activitiesSuite) TestFetchAdminRefreshPage() {
 	ctx := context.Background()
-	config := batchProcessorConfig{adjustedQuery: "WorkflowType='MyWorkflow'"}
+	config := batchProcessorConfig{adjustedQuery: "WorkflowType='MyWorkflow'", allNamespaces: true}
 	listRequest := func(pageToken []byte) *adminservice.ListExecutionsRequest {
 		return &adminservice.ListExecutionsRequest{Query: config.adjustedQuery, PageSize: pageSize, NextPageToken: pageToken}
 	}
@@ -2547,11 +2547,22 @@ func (s *activitiesSuite) TestFetchAllNamespacesPage() {
 		mockAdminClient.EXPECT().ListExecutions(gomock.Any(), listRequest([]byte("page-2"))).Return(
 			&adminservice.ListExecutionsResponse{Executions: executions, NextPageToken: []byte("page-3")}, nil)
 
-		p, err := fetchAllNamespacesPage(ctx, mockAdminClient, config, []byte("page-2"), 1)
+		p, err := fetchAdminRefreshPage(ctx, mockAdminClient, config, []byte("page-2"), 1)
 		s.Require().NoError(err)
 		s.Equal(executions, p.crossNamespaceExecutionInfos)
 		s.Equal([]byte("page-3"), p.nextPageToken)
 		s.Equal(1, p.pageNumber)
+	})
+
+	s.Run("lists executions in the target namespace", func() {
+		mockAdminClient := adminservicemock.NewMockAdminServiceClient(s.controller)
+		config := batchProcessorConfig{targetNamespace: "target-ns", adjustedQuery: "WorkflowType='MyWorkflow'"}
+		mockAdminClient.EXPECT().ListExecutions(gomock.Any(), &adminservice.ListExecutionsRequest{
+			Namespace: "target-ns", Query: config.adjustedQuery, PageSize: pageSize,
+		}).Return(&adminservice.ListExecutionsResponse{}, nil)
+
+		_, err := fetchAdminRefreshPage(ctx, mockAdminClient, config, nil, 0)
+		s.Require().NoError(err)
 	})
 
 	s.Run("invalid query is not retryable", func() {
@@ -2559,7 +2570,7 @@ func (s *activitiesSuite) TestFetchAllNamespacesPage() {
 		mockAdminClient.EXPECT().ListExecutions(gomock.Any(), listRequest(nil)).Return(
 			nil, serviceerror.NewInvalidArgument("invalid search attribute: CustomerId"))
 
-		_, err := fetchAllNamespacesPage(ctx, mockAdminClient, config, nil, 0)
+		_, err := fetchAdminRefreshPage(ctx, mockAdminClient, config, nil, 0)
 		var appErr *temporal.ApplicationError
 		s.Require().ErrorAs(err, &appErr)
 		s.True(appErr.NonRetryable())
@@ -2606,6 +2617,7 @@ func TestProcessWorkflowsWithProactiveFetchingAllNamespaces(t *testing.T) {
 	a := &activities{activityDeps: activityDeps{AdminClient: adminClient, HistoryClient: historyClient}}
 	config := batchProcessorConfig{
 		allNamespaces:    true,
+		adminRefresh:     true,
 		adjustedQuery:    "WorkflowType='MyWorkflow'",
 		concurrency:      1,
 		heartbeatTimeout: 40 * time.Millisecond,
