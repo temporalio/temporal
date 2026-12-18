@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -45,8 +46,8 @@ func TestRulesSuite(t *testing.T) {
 }
 
 // newRulesRegistry returns a registry with the rules set.
-func (s *rulesSuite) newRulesRegistry(seed uint64, rules ...failpoint.Rule) *failpoint.Registry {
-	registry := failpoint.NewRegistry()
+func (s *rulesSuite) newRulesRegistry(t testing.TB, seed uint64, rules ...failpoint.Rule) *failpoint.Registry {
+	registry := failpointtest.NewRegistry(t)
 	s.NoError(registry.SetRules(failpoint.RuleSet{Seed: seed, Rules: rules}))
 	return registry
 }
@@ -61,7 +62,7 @@ func (s *rulesSuite) TestClearRules() {
 	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{always}}
 
 	s.Run("clears the rules that it is given", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, always)
+		registry := s.newRulesRegistry(s.T(), 1, always)
 		s.True(testSwitch.Trip(s.Context(), registry))
 		s.True(registry.ClearRules(set))
 		s.False(testSwitch.Trip(s.Context(), registry))
@@ -69,7 +70,7 @@ func (s *rulesSuite) TestClearRules() {
 	})
 
 	s.Run("leaves rules that replaced them", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, always)
+		registry := s.newRulesRegistry(s.T(), 1, always)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{always}}))
 		s.False(registry.ClearRules(set), "the seed differs")
 		s.True(testSwitch.Trip(s.Context(), registry))
@@ -631,7 +632,7 @@ func (s *rulesSuite) TestDraws() {
 		}
 		names := []string{"seq.a", "seq.b", "seq.c"}
 		run := func(seed uint64) map[string]string {
-			registry := s.newRulesRegistry(seed, rule)
+			registry := s.newRulesRegistry(s.T(), seed, rule)
 			got := map[string]string{}
 			for _, name := range names {
 				got[name] = sequence(registry, failpoint.UndeclaredSwitch(name), 32)
@@ -659,12 +660,12 @@ func (s *rulesSuite) TestDraws() {
 			FireProbability:       1 - 0x1p-53,
 			Faults:                []failpoint.Fault{fault(0)},
 		}
-		registry := s.newRulesRegistry(18062595791057884922, rule)
+		registry := s.newRulesRegistry(s.T(), 18062595791057884922, rule)
 		s.False(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("activation is decided once per key and rule", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(7, failpoint.Rule{
+		registry := s.newRulesRegistry(s.T(), 7, failpoint.Rule{
 			Key:                   "act.*",
 			ActivationProbability: 0.5,
 			FireProbability:       1,
@@ -709,7 +710,7 @@ func (s *rulesSuite) TestWeightedErrorDraws() {
 		},
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
-			registry := s.newRulesRegistry(3, tc.rule)
+			registry := s.newRulesRegistry(s.T(), 3, tc.rule)
 			first := s.faultSequence(registry, 8)
 			equal := tc.rule
 			equal.Faults = slices.Clone(equal.Faults)
@@ -726,7 +727,7 @@ func (s *rulesSuite) TestWeightedErrorDraws() {
 			reordered.Faults = slices.Clone(tc.rule.Faults)
 			slices.Reverse(reordered.Faults)
 			s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 3, Rules: []failpoint.Rule{other, reordered}}))
-			fresh := s.newRulesRegistry(3, reordered)
+			fresh := s.newRulesRegistry(s.T(), 3, reordered)
 			s.Equal(s.faultSequence(fresh, 32), s.faultSequence(registry, 32))
 		})
 	}
@@ -909,7 +910,7 @@ func (s *rulesSuite) TestFaultDraws() {
 				Faults:                tc.faults,
 			}
 			s.Equal(tc.wantDraw, failpoint.Draw(tc.seed^tc.drawSalt, errorRuleKey.Name(), 1))
-			registry := s.newRulesRegistry(tc.seed, rule)
+			registry := s.newRulesRegistry(s.T(), tc.seed, rule)
 			got := errorRuleKey.Fail(s.Context(), registry)
 			if tc.want == nil {
 				s.NoError(got)
@@ -931,10 +932,10 @@ func (s *rulesSuite) TestFaultDistributions() {
 			},
 		}
 		const executions = 3000
-		sequence := s.faultSequence(s.newRulesRegistry(7, rule), executions)
+		sequence := s.faultSequence(s.newRulesRegistry(s.T(), 7, rule), executions)
 
-		s.Equal(sequence, s.faultSequence(s.newRulesRegistry(7, rule), executions), "the same seed picks the same errors")
-		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(8, rule), executions), "another seed picks other errors")
+		s.Equal(sequence, s.faultSequence(s.newRulesRegistry(s.T(), 7, rule), executions), "the same seed picks the same errors")
+		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(s.T(), 8, rule), executions), "another seed picks other errors")
 		for _, letter := range "BGZ" {
 			// One third each, within a wide margin of the 1000 that equal odds give.
 			s.InDelta(executions/3, strings.Count(sequence, string(letter)), 150, "errors with equal odds: %c", letter)
@@ -943,7 +944,7 @@ func (s *rulesSuite) TestFaultDistributions() {
 
 		reordered := rule
 		reordered.Faults = []failpoint.Fault{fault(0, errBang, errBoom, errGoldenZap)}
-		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(7, reordered), executions), "the order of the errors is part of the rule")
+		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(s.T(), 7, reordered), executions), "the order of the errors is part of the rule")
 	})
 
 	const executions = 5000
@@ -986,7 +987,7 @@ func (s *rulesSuite) TestFaultDistributions() {
 					fault(tc.weights[1], errBang),
 				},
 			}
-			sequence := s.faultSequence(s.newRulesRegistry(4, rule), executions)
+			sequence := s.faultSequence(s.newRulesRegistry(s.T(), 4, rule), executions)
 			s.Equal(tc.want, counts{
 				boom:   strings.Count(sequence, "B"),
 				bang:   strings.Count(sequence, "G"),
@@ -1007,7 +1008,7 @@ func (s *rulesSuite) TestIndependentFaultDraws() {
 			fault(1, errBang),
 		},
 	}
-	before := s.faultSequence(s.newRulesRegistry(seed, rule), executions)
+	before := s.faultSequence(s.newRulesRegistry(s.T(), seed, rule), executions)
 	s.Contains(before, "B")
 	s.Contains(before, "G")
 
@@ -1063,7 +1064,7 @@ func (s *rulesSuite) TestIndependentFaultDraws() {
 			changed := rule
 			changed.FireProbability = tc.fireProbability
 			changed.Faults = tc.faults
-			tc.check(s, s.faultSequence(s.newRulesRegistry(seed, changed), executions))
+			tc.check(s, s.faultSequence(s.newRulesRegistry(s.T(), seed, changed), executions))
 		})
 	}
 }
@@ -1091,7 +1092,7 @@ func (s *rulesSuite) faultSequence(registry *failpoint.Registry, executions int)
 }
 
 func (s *rulesSuite) TestSwitchRegistrationOverridesRules() {
-	registry := s.newRulesRegistry(1, failpoint.Rule{
+	registry := s.newRulesRegistry(s.T(), 1, failpoint.Rule{
 		Key:                   "test.switch",
 		ActivationProbability: 1,
 		FireProbability:       1,
@@ -1199,7 +1200,7 @@ func (s *rulesSuite) TestRuleKindFilteringAndRegistrationPrecedence() {
 		},
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
-			registry := s.newRulesRegistry(1, tc.rules...)
+			registry := s.newRulesRegistry(s.T(), 1, tc.rules...)
 			if tc.register {
 				switchFP, faultFP := failpoint.New(testSwitch), failpoint.New(errorRuleKey)
 				if tc.enabled {
@@ -1233,8 +1234,8 @@ func (s *rulesSuite) TestScope() {
 	key := scopeSwitch
 
 	s.Run("the executions of all scopes continue one sequence", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(5, rule)
-		want := sequence(s.newRulesRegistry(5, rule), key, 24)
+		registry := s.newRulesRegistry(s.T(), 5, rule)
+		want := sequence(s.newRulesRegistry(s.T(), 5, rule), key, 24)
 		got := sequence(registry, key, 8, tenant.Is("acme")) +
 			sequence(registry, key, 8, tenant.Is("globex")) +
 			sequence(registry, key, 8)
@@ -1244,14 +1245,14 @@ func (s *rulesSuite) TestScope() {
 	s.Run("a scope matcher limits the rule", func(s *rulesSuite) {
 		scoped := rule
 		scoped.Scope = tenant.Matches("acme")
-		registry := s.newRulesRegistry(5, scoped)
+		registry := s.newRulesRegistry(s.T(), 5, scoped)
 		s.Contains(sequence(registry, key, 24, tenant.Is("acme")), "1")
 		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24, tenant.Is("globex")))
 		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24))
 	})
 
 	s.Run("the first matching rule decides, even if it did not activate the key", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(5,
+		registry := s.newRulesRegistry(s.T(), 5,
 			failpoint.Rule{
 				Key:                   "scope.a",
 				ActivationProbability: 0,
@@ -1270,7 +1271,7 @@ func (s *rulesSuite) TestScope() {
 	})
 
 	s.Run("a rule for another scope does not decide", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(5,
+		registry := s.newRulesRegistry(s.T(), 5,
 			failpoint.Rule{
 				Key:                   "scope.*",
 				Scope:                 tenant.Matches("acme"),
@@ -1304,10 +1305,10 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		Faults:                []failpoint.Fault{{}},
 	}
 	key := failpoint.UndeclaredSwitch("keep.a")
-	whole := sequence(s.newRulesRegistry(9, rule), key, 24)
+	whole := sequence(s.newRulesRegistry(s.T(), 9, rule), key, 24)
 
 	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, failpoint.Rule{
+		registry := s.newRulesRegistry(s.T(), 1, failpoint.Rule{
 			Key:                   "test.switch",
 			ActivationProbability: 1,
 			FireProbability:       1,
@@ -1325,26 +1326,26 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 	})
 
 	s.Run("a list with the rule unchanged continues the sequence", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(9, rule)
+		registry := s.newRulesRegistry(s.T(), 9, rule)
 		first := sequence(registry, key, 10)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{other, rule}}))
 		s.Equal(whole, first+sequence(registry, key, 14))
 	})
 
 	s.Run("a changed rule starts over", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(9, rule)
+		registry := s.newRulesRegistry(s.T(), 9, rule)
 		sequence(registry, key, 10)
 		changed := rule
 		changed.FireProbability = 0.75
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{changed}}))
-		s.Equal(sequence(s.newRulesRegistry(9, changed), key, 14), sequence(registry, key, 14))
+		s.Equal(sequence(s.newRulesRegistry(s.T(), 9, changed), key, 14), sequence(registry, key, 14))
 	})
 
 	s.Run("changing a matcher moves the rule to the new scope", func(s *rulesSuite) {
 		scoped := rule
 		scoped.FireProbability = 1
 		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
-		registry := s.newRulesRegistry(9, scoped)
+		registry := s.newRulesRegistry(s.T(), 9, scoped)
 		s.True(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
 		s.False(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("us")))
 
@@ -1358,8 +1359,8 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		scoped := rule
 		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
 		scope := failpoint.Scope{tenant.Is("acme"), region.Is("eu")}
-		want := sequence(s.newRulesRegistry(9, scoped), key, 24, scope...)
-		registry := s.newRulesRegistry(9, scoped)
+		want := sequence(s.newRulesRegistry(s.T(), 9, scoped), key, 24, scope...)
+		registry := s.newRulesRegistry(s.T(), 9, scoped)
 		first := sequence(registry, key, 10, scope...)
 
 		scoped.Scope = region.Matches("eu").And(tenant.Matches("acme"))
@@ -1368,10 +1369,10 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 	})
 
 	s.Run("a new seed starts over", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(9, rule)
+		registry := s.newRulesRegistry(s.T(), 9, rule)
 		sequence(registry, key, 10)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 10, Rules: []failpoint.Rule{rule}}))
-		s.Equal(sequence(s.newRulesRegistry(10, rule), key, 14), sequence(registry, key, 14))
+		s.Equal(sequence(s.newRulesRegistry(s.T(), 10, rule), key, 14), sequence(registry, key, 14))
 	})
 
 	s.Run("reloading an equal rule keeps the counters", func(s *rulesSuite) {
@@ -1384,15 +1385,15 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		equal := rule
 		equal.Faults = slices.Clone(rule.Faults)
 
-		registry := s.newRulesRegistry(2, rule)
+		registry := s.newRulesRegistry(s.T(), 2, rule)
 		first := sequence(registry, testSwitch, 100)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{equal}}))
-		want := sequence(s.newRulesRegistry(2, rule), testSwitch, 200)
+		want := sequence(s.newRulesRegistry(s.T(), 2, rule), testSwitch, 200)
 		s.Equal(want, first+sequence(registry, testSwitch, 100), "the reload continued the execution counter instead of restarting it")
 	})
 
 	s.Run("setting the same list again changes nothing, and no rules clears the list", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(9, rule)
+		registry := s.newRulesRegistry(s.T(), 9, rule)
 		first := sequence(registry, key, 10)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{rule}}))
 		s.Equal(whole, first+sequence(registry, key, 14))
@@ -1412,7 +1413,7 @@ func (s *rulesSuite) TestSetRulesCopiesFaults() {
 			FireProbability:       1,
 			Faults:                []failpoint.Fault{fault(0, errBoom)},
 		}
-		registry := s.newRulesRegistry(1, rule)
+		registry := s.newRulesRegistry(s.T(), 1, rule)
 		rule.Faults[0] = failpoint.Fault{Errors: []error{errBang}}
 		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
 
@@ -1426,7 +1427,7 @@ func (s *rulesSuite) TestSetRulesCopiesFaults() {
 			FireProbability:       1,
 			Faults:                []failpoint.Fault{fault(0, errBoom)},
 		}
-		registry := s.newRulesRegistry(1, rule)
+		registry := s.newRulesRegistry(s.T(), 1, rule)
 		rule.Faults[0].Errors[0] = errBang
 		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
 
@@ -1451,9 +1452,9 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 		Faults:                []failpoint.Fault{{}},
 	}
 	key := failpoint.UndeclaredSwitch("conc.a")
-	want := strings.Count(sequence(s.newRulesRegistry(3, rule), key, total), "1")
+	want := strings.Count(sequence(s.newRulesRegistry(s.T(), 3, rule), key, total), "1")
 
-	registry := s.newRulesRegistry(3, rule)
+	registry := s.newRulesRegistry(s.T(), 3, rule)
 	var fired atomic.Int64
 	var wg sync.WaitGroup
 	for range goroutines {
@@ -1544,8 +1545,8 @@ func (s *rulesSuite) TestSwitchFireDrawsIgnoreFaultWeights() {
 			Faults:                faults,
 		}
 	}
-	multiple := sequence(s.newRulesRegistry(7, rule(fault(2), fault(3))), testSwitch, 200)
-	single := sequence(s.newRulesRegistry(7, rule(fault(0))), testSwitch, 200)
+	multiple := sequence(s.newRulesRegistry(s.T(), 7, rule(fault(2), fault(3))), testSwitch, 200)
+	single := sequence(s.newRulesRegistry(s.T(), 7, rule(fault(0))), testSwitch, 200)
 	s.Equal(single, multiple)
 }
 
@@ -1578,25 +1579,25 @@ func (s *rulesSuite) TestDelayDraws() {
 			}
 			return results
 		}
-		registry := s.newRulesRegistry(42, rule)
+		registry := s.newRulesRegistry(s.T(), 42, rule)
 		want := run(registry, errorRuleKey, 64)
 		for _, d := range []time.Duration{0, 1, 2, 3} {
 			s.Contains(want, d)
 		}
 		// A scope continues the sequence of the rule instead of starting its own.
-		continued := s.newRulesRegistry(42, rule)
+		continued := s.newRulesRegistry(s.T(), 42, rule)
 		s.Equal(want, append(run(continued, errorRuleKey, 32), run(continued, errorRuleKey, 32, tenant.Is("acme"))...))
 		s.NotEqual(want, run(registry, testFault, 64))
-		s.NotEqual(want, run(s.newRulesRegistry(43, rule), errorRuleKey, 64))
+		s.NotEqual(want, run(s.newRulesRegistry(s.T(), 43, rule), errorRuleKey, 64))
 
-		registry = s.newRulesRegistry(42, rule)
+		registry = s.newRulesRegistry(s.T(), 42, rule)
 		got := run(registry, errorRuleKey, 16)
 		rule.Faults = []failpoint.Fault{{Delay: rule.Faults[0].Delay}}
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 42, Rules: []failpoint.Rule{rule}}))
 		s.Equal(want, append(got, run(registry, errorRuleKey, 48)...))
 
 		rule.ActivationProbability = 0
-		s.Equal(make([]time.Duration, 16), run(s.newRulesRegistry(42, rule), errorRuleKey, 16))
+		s.Equal(make([]time.Duration, 16), run(s.newRulesRegistry(s.T(), 42, rule), errorRuleKey, 16))
 	})
 }
 
@@ -1612,7 +1613,7 @@ func (s *rulesSuite) TestDelayFaultHoldsThenReturnsItsError() {
 				Errors: []error{errBoom},
 			}},
 		}
-		registry := s.newRulesRegistry(1, rule)
+		registry := s.newRulesRegistry(s.T(), 1, rule)
 
 		start := time.Now()
 		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
@@ -1689,7 +1690,7 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
 			s.Synctest(func(s *rulesSuite) {
-				registry := s.newRulesRegistry(set.Seed, set.Rules...)
+				registry := s.newRulesRegistry(s.T(), set.Seed, set.Rules...)
 				ctx, cancel := context.WithCancel(s.Context())
 				defer cancel()
 				done := make(chan error, 1)
@@ -1750,7 +1751,7 @@ func (s *rulesSuite) TestDelayRuleKindAndPrecedence() {
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
 			s.Synctest(func(s *rulesSuite) {
-				registry := s.newRulesRegistry(1, tc.rules...)
+				registry := s.newRulesRegistry(s.T(), 1, tc.rules...)
 				if tc.register {
 					registry.Set(failpoint.New(errorRuleKey), tenant.Matches("acme"))
 				}

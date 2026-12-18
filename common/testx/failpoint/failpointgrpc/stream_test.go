@@ -111,7 +111,7 @@ func (s *streamSuite) TestFailpointInstalledAfterStreamOpens() {
 }
 
 func (s *streamSuite) TestSendAfterFailpointInstalledDuringSend() {
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	// An unrelated failpoint makes the registry configured when the send starts.
 	failpointtest.Inject(s.T(), registry, failpointgrpc.StreamRecv.Before(), failpointtest.MayNotFire())
 	injected := errors.New("injected")

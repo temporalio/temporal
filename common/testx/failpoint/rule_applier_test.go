@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -24,13 +25,13 @@ func applierValue(seed any, key string, fireProbability any) map[string]any {
 	return value
 }
 
-func newApplier() (*failpoint.RuleSetApplier, *failpoint.Registry) {
-	registry := failpoint.NewRegistry()
+func newApplier(t testing.TB) (*failpoint.RuleSetApplier, *failpoint.Registry) {
+	registry := failpointtest.NewRegistry(t)
 	return failpoint.NewRuleSetApplier(registry, map[string]failpoint.Dimension{"tenant": tenant}), registry
 }
 
 func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
-	applier, registry := newApplier()
+	applier, registry := newApplier(s.T())
 	s.False(testSwitch.Trip(s.Context(), registry))
 
 	result, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
@@ -50,7 +51,7 @@ func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
 
 func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 	s.Run("removes the rules of the applier", func(s *applierSuite) {
-		applier, registry := newApplier()
+		applier, registry := newApplier(s.T())
 		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
 		s.NoError(err)
 
@@ -61,7 +62,7 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 	})
 
 	s.Run("leaves the rules of someone else", func(s *applierSuite) {
-		applier, registry := newApplier()
+		applier, registry := newApplier(s.T())
 		spec, err := failpoint.DecodeRules(applierValue(1, testSwitch.Name(), 1))
 		s.NoError(err)
 		own, err := spec.Resolve(nil, 0)
@@ -78,7 +79,7 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 }
 
 func (s *applierSuite) TestSeed() {
-	applier, _ := newApplier()
+	applier, _ := newApplier(s.T())
 
 	first, err := applier.Apply(applierValue(nil, testSwitch.Name(), 1))
 	s.NoError(err)
@@ -96,7 +97,7 @@ func (s *applierSuite) TestSeed() {
 }
 
 func (s *applierSuite) TestInvalidValueKeepsThePreviousRules() {
-	applier, registry := newApplier()
+	applier, registry := newApplier(s.T())
 	_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
 	s.NoError(err)
 
@@ -109,7 +110,7 @@ func (s *applierSuite) TestInvalidValueKeepsThePreviousRules() {
 
 func (s *applierSuite) TestRelease() {
 	s.Run("removes the rules of the applier", func(s *applierSuite) {
-		applier, registry := newApplier()
+		applier, registry := newApplier(s.T())
 		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
 		s.NoError(err)
 
@@ -119,7 +120,7 @@ func (s *applierSuite) TestRelease() {
 	})
 
 	s.Run("leaves rules that replaced the rules of the applier", func(s *applierSuite) {
-		applier, registry := newApplier()
+		applier, registry := newApplier(s.T())
 		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
 		s.NoError(err)
 		spec, err := failpoint.DecodeRules(applierValue(2, testSwitch.Name(), 1))

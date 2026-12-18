@@ -70,7 +70,7 @@ func (s *eventSuite) TestRegisteredFailpointEvents() {
 }
 
 func (s *eventSuite) TestRegisteredCallbackEvents() {
-	registry, fp := registryWithFailpoint(testFault)
+	registry, fp := registryWithFailpoint(s.T(), testFault)
 	rec := &recorder{}
 	registry.OnEvent(rec.record)
 	fp.Call(func(context.Context) error { return errBoom })
@@ -83,7 +83,7 @@ func (s *eventSuite) TestRegisteredCallbackEvents() {
 }
 
 func (s *eventSuite) TestRegisteredPanicEvent() {
-	registry, fp := registryWithFailpoint(testFault)
+	registry, fp := registryWithFailpoint(s.T(), testFault)
 	rec := &recorder{}
 	registry.OnEvent(func(ctx context.Context, event failpoint.Event) {
 		rec.record(s.Context(), event)

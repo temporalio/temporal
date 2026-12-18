@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -127,7 +128,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("an error on the before key skips the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.Before())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.Before())
 		fp.Return(errWrapperFault)
 		var runs int
 		value, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 7, nil))
@@ -135,7 +136,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("an error on the after key replaces the result of the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		var runs int
 		value, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 7, nil))
@@ -143,7 +144,7 @@ func (s *wrapperSuite) TestWrap() {
 	})
 
 	s.Run("the after key fires when the call failed", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		var runs int
 		_, err := testWrapper.Wrap(s.Context(), registry, "request", counted(&runs, 0, errWrapperCall))
@@ -214,14 +215,14 @@ func (s *wrapperSuite) TestAfterKeyUsesRegistryAtCompletion() {
 	} {
 		s.Run(tc.name, func(s *wrapperSuite) {
 			s.Run("registered during the call", func(s *wrapperSuite) {
-				registry := failpoint.NewRegistry()
+				registry := failpointtest.NewRegistry(s.T())
 				fp := failpoint.New(tc.after)
 				fp.Return(errWrapperFault)
 				s.ErrorIs(tc.wrap(s.Context(), registry, func() { registry.Set(fp, failpoint.AnyScope) }), errWrapperFault)
 			})
 
 			s.Run("replaced during the call", func(s *wrapperSuite) {
-				registry, original := registryWithFailpoint(tc.after)
+				registry, original := registryWithFailpoint(s.T(), tc.after)
 				original.Return(errWrapperCall)
 				replacement := failpoint.New(tc.after)
 				replacement.Return(errWrapperFault)
@@ -230,14 +231,14 @@ func (s *wrapperSuite) TestAfterKeyUsesRegistryAtCompletion() {
 			})
 
 			s.Run("removed during the call", func(s *wrapperSuite) {
-				registry, fp := registryWithFailpoint(tc.after)
+				registry, fp := registryWithFailpoint(s.T(), tc.after)
 				fp.Return(errWrapperFault)
 				s.NoError(tc.wrap(s.Context(), registry, func() { registry.Delete(tc.after, failpoint.AnyScope) }))
 				s.Zero(fp.TotalFires())
 			})
 
 			s.Run("rule installed during the call", func(s *wrapperSuite) {
-				registry := failpoint.NewRegistry()
+				registry := failpointtest.NewRegistry(s.T())
 				s.ErrorIs(tc.wrap(s.Context(), registry, func() {
 					s.NoError(registry.SetRules(wrapperRules(tc.after.Name())))
 				}), errWrapperDecl)
@@ -249,7 +250,7 @@ func (s *wrapperSuite) TestAfterKeyUsesRegistryAtCompletion() {
 func (s *wrapperSuite) TestExactOnlyWrapperRegistered() {
 	for _, key := range []failpoint.FaultKey{exactOnlyWrapper.Before(), exactOnlyWrapper.After()} {
 		s.Run("registered "+key.Name(), func(s *wrapperSuite) {
-			registry, fp := registryWithFailpoint(key)
+			registry, fp := registryWithFailpoint(s.T(), key)
 			fp.Return(errWrapperFault)
 			_, err := exactOnlyWrapper.Wrap(s.Context(), registry, nil, func() (int, error) { return 7, nil })
 			s.ErrorIs(err, errWrapperFault)
@@ -275,14 +276,14 @@ func (s *wrapperSuite) TestDo() {
 	})
 
 	s.Run("an error on the before key skips the call", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.Before())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.Before())
 		fp.Return(errWrapperFault)
 		runs, err := run(s.Context(), registry, nil)
 		s.Equal([2]any{errWrapperFault, 0}, [2]any{err, runs})
 	})
 
 	s.Run("the after key fires when the call failed and replaces its error", func(s *wrapperSuite) {
-		registry, fp := registryWithFailpoint(testWrapper.After())
+		registry, fp := registryWithFailpoint(s.T(), testWrapper.After())
 		fp.Return(errWrapperFault)
 		runs, err := run(s.Context(), registry, errWrapperCall)
 		s.Equal([2]any{errWrapperFault, 1}, [2]any{err, runs})
