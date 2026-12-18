@@ -10293,10 +10293,12 @@ func (*UnpauseWorkflowExecutionResponse) Descriptor() ([]byte, []int) {
 }
 
 type StartNexusOperationRequest struct {
-	state         protoimpl.MessageState      `protogen:"open.v1"`
-	NamespaceId   string                      `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	ShardId       int32                       `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	Request       *v114.StartOperationRequest `protobuf:"bytes,3,opt,name=request,proto3" json:"request,omitempty"`
+	state       protoimpl.MessageState      `protogen:"open.v1"`
+	NamespaceId string                      `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	ShardId     int32                       `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Request     *v114.StartOperationRequest `protobuf:"bytes,3,opt,name=request,proto3" json:"request,omitempty"`
+	// Business ID of the execution that shard_id was derived from. Empty when shard_id was chosen at random.
+	BusinessId    string `protobuf:"bytes,4,opt,name=business_id,json=businessId,proto3" json:"business_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10352,6 +10354,13 @@ func (x *StartNexusOperationRequest) GetRequest() *v114.StartOperationRequest {
 	return nil
 }
 
+func (x *StartNexusOperationRequest) GetBusinessId() string {
+	if x != nil {
+		return x.BusinessId
+	}
+	return ""
+}
+
 type StartNexusOperationResponse struct {
 	state         protoimpl.MessageState       `protogen:"open.v1"`
 	Response      *v114.StartOperationResponse `protobuf:"bytes,1,opt,name=response,proto3" json:"response,omitempty"`
@@ -10397,10 +10406,12 @@ func (x *StartNexusOperationResponse) GetResponse() *v114.StartOperationResponse
 }
 
 type CancelNexusOperationRequest struct {
-	state         protoimpl.MessageState       `protogen:"open.v1"`
-	NamespaceId   string                       `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	ShardId       int32                        `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	Request       *v114.CancelOperationRequest `protobuf:"bytes,3,opt,name=request,proto3" json:"request,omitempty"`
+	state       protoimpl.MessageState       `protogen:"open.v1"`
+	NamespaceId string                       `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	ShardId     int32                        `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Request     *v114.CancelOperationRequest `protobuf:"bytes,3,opt,name=request,proto3" json:"request,omitempty"`
+	// Business ID of the execution that shard_id was derived from. Empty when shard_id was chosen at random.
+	BusinessId    string `protobuf:"bytes,4,opt,name=business_id,json=businessId,proto3" json:"business_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10454,6 +10465,13 @@ func (x *CancelNexusOperationRequest) GetRequest() *v114.CancelOperationRequest 
 		return x.Request
 	}
 	return nil
+}
+
+func (x *CancelNexusOperationRequest) GetBusinessId() string {
+	if x != nil {
+		return x.BusinessId
+	}
+	return ""
 }
 
 type CancelNexusOperationResponse struct {
@@ -11721,18 +11739,22 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x1fUnpauseWorkflowExecutionRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12i\n" +
 	"\x0funpause_request\x18\x02 \x01(\v2@.temporal.api.workflowservice.v1.UnpauseWorkflowExecutionRequestR\x0eunpauseRequest:!\x92\xc4\x03\x1d*\x1bunpause_request.workflow_id\"\"\n" +
-	" UnpauseWorkflowExecutionResponse\"\xb2\x01\n" +
+	" UnpauseWorkflowExecutionResponse\"\xd3\x01\n" +
 	"\x1aStartNexusOperationRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x19\n" +
 	"\bshard_id\x18\x02 \x01(\x05R\ashardId\x12F\n" +
-	"\arequest\x18\x03 \x01(\v2,.temporal.api.nexus.v1.StartOperationRequestR\arequest:\x0e\x92\xc4\x03\n" +
+	"\arequest\x18\x03 \x01(\v2,.temporal.api.nexus.v1.StartOperationRequestR\arequest\x12\x1f\n" +
+	"\vbusiness_id\x18\x04 \x01(\tR\n" +
+	"businessId:\x0e\x92\xc4\x03\n" +
 	"\x1a\bshard_id\"h\n" +
 	"\x1bStartNexusOperationResponse\x12I\n" +
-	"\bresponse\x18\x01 \x01(\v2-.temporal.api.nexus.v1.StartOperationResponseR\bresponse\"\xb4\x01\n" +
+	"\bresponse\x18\x01 \x01(\v2-.temporal.api.nexus.v1.StartOperationResponseR\bresponse\"\xd5\x01\n" +
 	"\x1bCancelNexusOperationRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x19\n" +
 	"\bshard_id\x18\x02 \x01(\x05R\ashardId\x12G\n" +
-	"\arequest\x18\x03 \x01(\v2-.temporal.api.nexus.v1.CancelOperationRequestR\arequest:\x0e\x92\xc4\x03\n" +
+	"\arequest\x18\x03 \x01(\v2-.temporal.api.nexus.v1.CancelOperationRequestR\arequest\x12\x1f\n" +
+	"\vbusiness_id\x18\x04 \x01(\tR\n" +
+	"businessId:\x0e\x92\xc4\x03\n" +
 	"\x1a\bshard_id\"j\n" +
 	"\x1cCancelNexusOperationResponse\x12J\n" +
 	"\bresponse\x18\x01 \x01(\v2..temporal.api.nexus.v1.CancelOperationResponseR\bresponse\"\xe0\x01\n" +
