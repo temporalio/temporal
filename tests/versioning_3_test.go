@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -39,7 +40,6 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/common/worker_versioning"
@@ -1251,9 +1251,10 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 	env := s.setupEnv(
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
+		testcore.WithDynamicConfig(dynamicconfig.MetricsBreakdownByPartition, true),
 	)
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
+	env.InjectFailpoint(matchingclient.MatchingLBForceWritePartition).Return(1)
+	env.InjectFailpoint(matchingclient.MatchingLBForceReadPartition).Return(1)
 
 	tv := env.Tv()
 	env.updateTaskQueueDeploymentDataWithRoutingConfig(s, tv, &deploymentpb.RoutingConfig{
@@ -1264,6 +1265,7 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 		Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 	}}, []string{}, tqTypeWf, tqTypeAct)
 	env.startWorkflow(s, tv, nil)
+	capture := env.StartNamespaceMetricCapture()
 
 	poller, response := env.pollWftAndHandle(s, tv, false, nil,
 		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -1274,6 +1276,7 @@ func (s *Versioning3Suite) TestEagerActivityWithMatchingGrant() {
 		})
 
 	s.Len(response.GetActivityTasks(), 1)
+	requireEagerDispatchGrantPartition(s.T(), capture, "1")
 	eagerActivity := response.GetActivityTasks()[0]
 	s.Equal("eager", eagerActivity.GetActivityId())
 

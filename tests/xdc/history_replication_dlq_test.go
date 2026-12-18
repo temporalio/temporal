@@ -31,7 +31,6 @@ import (
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tools/tdbg"
@@ -149,13 +148,15 @@ func (s *historyReplicationDLQSuite) SetupSuite() {
 	s.setupSuite()
 
 	for _, cluster := range s.clusters {
-		cluster.InjectHook(s.T(), testhooks.NewHook(
-			testhooks.HistoryReplicationTaskInterceptor,
+		cluster.InjectHook(s.T(), testonlyfailpoint.NewValueHook(
+			replication.HistoryReplicationTaskInterceptor,
 			s.interceptHistoryReplicationTask,
+			testonlyfailpoint.GlobalMatcher,
 		), testonlyfailpoint.GlobalScope)
-		cluster.InjectHook(s.T(), testhooks.NewHook(
-			testhooks.HistoryReplicationDLQWriteInterceptor,
+		cluster.InjectHook(s.T(), testonlyfailpoint.NewValueHook(
+			replication.HistoryReplicationDLQWriteInterceptor,
 			s.interceptHistoryReplicationDLQWrite,
+			testonlyfailpoint.GlobalMatcher,
 		), testonlyfailpoint.GlobalScope)
 		cluster.InjectHook(s.T(), testonlyfailpoint.NewValueHook(
 			nsreplication.NamespaceReplicationTaskInterceptor,

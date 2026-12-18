@@ -22,13 +22,17 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1573,7 +1577,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_NoCurrent_
 
 func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Batching() {
 	env := s.newTestEnv()
-	env.InjectHook(testhooks.NewHook(testhooks.TaskQueuesInDeploymentSyncBatchSize, 1))
+	env.InjectHook(testonlyfailpoint.NewValueHook(workerdeployment.TaskQueuesInDeploymentSyncBatchSize, 1, testonlyfailpoint.GlobalMatcher))
 
 	// registering 5 task-queues in the version which would result in the creation of 5 batches, each with 1 task-queue, during the SyncState call.
 	versionCreateTime := timestamppb.Now()
@@ -1599,6 +1603,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Batching()
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), worker_versioning.UnversionedVersionId, env.Tv().DeploymentVersionString(), 50)
 	}
+	s.requireDeploymentSyncBatches(env, 50, taskQueues)
 
 	// verify if the worker-deployment has the right ramping version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1643,7 +1648,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Batching()
 // when ramping unversioned.
 func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_UnversionedRamp_Batching() {
 	env := s.newTestEnv()
-	env.InjectHook(testhooks.NewHook(testhooks.TaskQueuesInDeploymentSyncBatchSize, 1))
+	env.InjectHook(testonlyfailpoint.NewValueHook(workerdeployment.TaskQueuesInDeploymentSyncBatchSize, 1, testonlyfailpoint.GlobalMatcher))
 
 	// registering 5 task-queues in the version which would result in the creation of 5 batches, each with 1 task-queue, during the SyncState call.
 	versionCreateTime := timestamppb.Now()
@@ -1668,6 +1673,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_Unversione
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), env.Tv().DeploymentVersionString(), worker_versioning.UnversionedVersionId, 75)
 	}
+	s.requireDeploymentSyncBatches(env, 75, taskQueues)
 
 	// verify if the worker-deployment has the right ramping version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1827,7 +1833,7 @@ func (s *WorkerDeploymentSuite) TestDescribeWorkerDeployment_SetCurrentVersion()
 
 func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Batching() {
 	env := s.newTestEnv()
-	env.InjectHook(testhooks.NewHook(testhooks.TaskQueuesInDeploymentSyncBatchSize, 1))
+	env.InjectHook(testonlyfailpoint.NewValueHook(workerdeployment.TaskQueuesInDeploymentSyncBatchSize, 1, testonlyfailpoint.GlobalMatcher))
 
 	// registering 5 task-queues in the version which would result in the creation of 5 batches, each with 1 task-queue, during the SyncState call.
 	versionCreateTime := timestamppb.Now()
@@ -1853,6 +1859,7 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Batching() {
 	for i := range taskQueues {
 		env.waitForTaskQueueVersioningInfo(s, env.Tv().WithTaskQueueNumber(i).TaskQueue(), env.Tv().DeploymentVersionString(), "", 0)
 	}
+	s.requireDeploymentSyncBatches(env, 0, taskQueues)
 
 	// verify if the worker-deployment has the right current version set
 	resp, err := env.FrontendClient().DescribeWorkerDeployment(s.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
@@ -1891,6 +1898,36 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Batching() {
 		},
 	})
 
+}
+
+func (s *WorkerDeploymentSuite) requireDeploymentSyncBatches(env *VersioningTestEnv, rampPercentage float32, taskQueues int) {
+	s.T().Helper()
+
+	tv := env.Tv()
+	workflowID := workerdeployment.GenerateVersionWorkflowID(tv.DeploymentSeries(), tv.BuildID())
+	history := env.SdkClient().GetWorkflowHistory(s.Context(), workflowID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var batchSizes []int
+	for history.HasNext() {
+		event, err := history.Next()
+		s.NoError(err)
+		activity := event.GetActivityTaskScheduledEventAttributes()
+		if activity.GetActivityType().GetName() != "SyncDeploymentVersionUserData" {
+			continue
+		}
+
+		var request deploymentspb.SyncDeploymentVersionUserDataRequest
+		s.NoError(sdk.PreferProtoDataConverter.FromPayloads(activity.GetInput(), &request))
+		routing := request.GetUpdateRoutingConfig()
+		// Initial queue registration uses revision zero.
+		if routing.GetRevisionNumber() > 0 && routing.GetRampingVersionPercentage() == rampPercentage {
+			batchSizes = append(batchSizes, len(request.GetSync()))
+		}
+	}
+
+	s.Len(batchSizes, taskQueues, "sync activity count for the routing update")
+	for _, size := range batchSizes {
+		s.Equal(1, size, "task queues per sync activity")
+	}
 }
 
 func (s *WorkerDeploymentSuite) TestSetManagerIdentity_RW() {
@@ -2369,8 +2406,8 @@ func (s *WorkerDeploymentSuite) TestConcurrentPollers_ManyTaskQueues_RapidRoutin
 		// Need to increase max pending activities because it is set only to 10 for functional tests. it's 2000 by default.
 		testcore.WithDynamicConfig(dynamicconfig.NumPendingActivitiesLimitError, numOperations),
 	)
-	env.InjectHook(testhooks.NewHook(testhooks.TaskQueuesInDeploymentSyncBatchSize, syncBatchSize))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingDeploymentRegisterErrorBackoff, time.Millisecond*500))
+	env.InjectHook(testonlyfailpoint.NewValueHook(workerdeployment.TaskQueuesInDeploymentSyncBatchSize, syncBatchSize, testonlyfailpoint.GlobalMatcher))
+	env.InjectHook(testonlyfailpoint.NewValueHook(matching.MatchingDeploymentRegisterErrorBackoff, time.Millisecond*500, failpointscope.NamespaceID.Matches[namespace.ID]))
 
 	dn := env.Tv().DeploymentVersion().GetDeploymentName()
 	start := time.Now()

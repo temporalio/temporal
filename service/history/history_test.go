@@ -32,7 +32,6 @@ import (
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
-	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -91,7 +90,7 @@ func (s *historyAPISuite) SetupTest() {
 		s.shardContext.GetConfig(),
 		s.logger,
 		metrics.NoopMetricsHandler,
-		(*failpoint.Registry)(nil),
+		nil,
 	)
 
 	s.chasmRegistry = chasm.NewRegistry(s.logger)

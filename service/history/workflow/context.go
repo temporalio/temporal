@@ -29,13 +29,15 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/softassert"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -121,7 +123,7 @@ var ErrTaskCompletionBufferSizeExceeded = errors.New("workflow task completion b
 // per-namespace pagination buffer limits; it is only needed for cached contexts
 // that buffer paginated RespondWorkflowTaskCompleted requests, so transient contexts
 // (replication, reset, new-run creation) pass nil, which disables the limit.
-func NewContext[R testhooks.RegistryInput](
+func NewContext(
 	config *configs.Config,
 	workflowKey definition.WorkflowKey,
 	archetypeID chasm.ArchetypeID,
@@ -129,12 +131,8 @@ func NewContext[R testhooks.RegistryInput](
 	throttledLogger log.ThrottledLogger,
 	metricsHandler metrics.Handler,
 	paginationLimiter *limiter.KeyedBytesLimiter,
-	registryInput R,
+	failpointRegistry *failpoint.Registry,
 ) *ContextImpl {
-	var failpointRegistry *failpoint.Registry
-	if testhooks.Enabled {
-		failpointRegistry = testhooks.RegistryOf(registryInput)
-	}
 	tags := func() []tag.Tag {
 		return []tag.Tag{
 			tag.WorkflowNamespaceID(workflowKey.NamespaceID),
@@ -885,11 +883,11 @@ func (c *ContextImpl) UpdateWorkflowExecutionWithNew(
 	updateWorkflowTransactionPolicy historyi.TransactionPolicy,
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 ) error {
-	if testhooks.Enabled {
-		hook, ok := testhooks.Get(
-			testhooks.NewTestHooksOn(c.failpointRegistry),
-			testhooks.HistoryPassiveReplicationTest,
-			namespace.ID(c.workflowKey.NamespaceID),
+	if testonlyfailpoint.Enabled {
+		hook, ok := queues.HistoryPassiveReplicationTest.Execute(
+			ctx,
+			c.failpointRegistry,
+			failpointscope.NamespaceID.Is(namespace.ID(c.workflowKey.NamespaceID)),
 		)
 		if ok {
 			metrics.HistoryPassiveReplicationTestHookCounter.With(c.metricsHandler).Record(

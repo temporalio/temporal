@@ -30,8 +30,8 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protoutils"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/tests/testcore"
 	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -168,7 +168,7 @@ func (t *hrsuTest) newHrsuTestCluster(ns string, cluster *testcore.TestCluster) 
 	// Buffer history replication tasks so tests can inspect and release them in a controlled order.
 	cluster.InjectHook(
 		t.s.T(),
-		testhooks.NewHook(testhooks.HistoryReplicationTaskInterceptor, func(task *replicationspb.ReplicationTask, execute func() error) error {
+		testonlyfailpoint.NewValueHook(replication.HistoryReplicationTaskInterceptor, func(task *replicationspb.ReplicationTask, execute func() error) error {
 			historyTask := &hrsuTestExecutableTask{
 				replicationTask: task,
 				execute:         execute,
@@ -176,7 +176,7 @@ func (t *hrsuTest) newHrsuTestCluster(ns string, cluster *testcore.TestCluster) 
 			}
 			c.inboundHistoryReplicationTasks <- historyTask
 			return <-historyTask.result
-		}),
+		}, testonlyfailpoint.GlobalMatcher),
 		testonlyfailpoint.GlobalScope,
 	)
 	return c

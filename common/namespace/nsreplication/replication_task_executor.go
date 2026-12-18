@@ -19,7 +19,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/testx/failpoint"
 	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
@@ -108,19 +107,15 @@ const (
 )
 
 // NewTaskExecutor creates a new instance of namespace replicator
-func NewTaskExecutor[R testhooks.RegistryInput](
+func NewTaskExecutor(
 	currentCluster string,
 	metadataManagerV2 persistence.MetadataManager,
 	dataMerger NamespaceDataMerger,
 	admitter NamespaceReplicationAdmitter,
 	logger log.Logger,
-	registryInput R,
+	failpointRegistry *failpoint.Registry,
 	options ...TaskExecutorOption,
 ) TaskExecutor {
-	var failpointRegistry *failpoint.Registry
-	if testhooks.Enabled {
-		failpointRegistry = testhooks.RegistryOf(registryInput)
-	}
 	return newTaskExecutor(
 		currentCluster,
 		metadataManagerV2,
