@@ -425,3 +425,74 @@ func (s *SyncReplicationTestSuite) TestSurfaceWF_ServerCompletesBarrierOffDispat
 	at := s.pollATEventually(ctx, 0, ns.Name, tq, time.Minute)
 	s.Equal("__temporal_replication_barrier", at.GetActivityType().GetName())
 }
+
+// SURF-W-LA x forced failover: the completion recording a replicated LA result (marker + an activity WITHOUT its own
+// replication option) is committed on A but never reaches B. A never dispatches the activity. After a forced
+// failover B re-dispatches the workflow task from BEFORE the result (worker-crash semantics: the LA would run
+// again), and the lost branch's activity is never dispatched anywhere.
+func (s *SyncReplicationTestSuite) TestSurfaceWF_LocalActivityForcedFailoverLooksLikeWorkerCrash() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "surfw-la-fo-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	s.respondWFT(ctx, 0, first, replicatedMarker("fail"), plainActivityCommand("lost-branch", tq))
+	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 6*time.Second), "held on A")
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	// B: the workflow task is re-run from before the LA result (its history has no marker).
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	s.Equal(r.runID, task.GetWorkflowExecution().GetRunId())
+	s.False(hasEventType(task.GetHistory().GetEvents(), enumspb.EVENT_TYPE_MARKER_RECORDED), "B never had the unconfirmed LA result")
+	s.Nil(s.pollAT(ctx, 1, ns.Name, tq, 3*time.Second), "the lost branch's activity is not on B")
+	s.Nil(s.pollAT(ctx, 0, ns.Name, tq, 3*time.Second), "and the demoted A never dispatches it")
+	s.respondWFT(ctx, 1, task, completeWithResult("done-on-B"))
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		evs := s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID})
+		require.True(t, hasEventType(evs, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED), "A converges on B's branch")
+		require.False(t, hasEventType(evs, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED), "the lost activity never started")
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(2*time.Second)))
+}
+
+// SURF-W-CAN x forced failover: a continue-as-new (header-replicated, run not sync-started) committed on A but not on
+// B. The successor never runs on A; after the forced failover B still has the old run open and re-runs its workflow
+// task; the old active converges on B's branch (the successor A created never ran anywhere).
+func (s *SyncReplicationTestSuite) TestSurfaceWF_ContinueAsNewForcedFailoverSuccessorNeverRan() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Minute)
+	defer cancel()
+	ns := s.createBufferedEventsNamespace(ctx)
+	tq := s.newTQ()
+	wfID := "surfw-can-fo-" + uuid.NewString()
+	r := s.syncStart(ctx, 0, ns.Name, wfID, uuid.NewString(), tq, "fail", 5000)
+	s.Require().NoError(r.err)
+	first := s.pollWFTEventually(ctx, 0, ns.Name, tq, 30*time.Second)
+	blocked := s.blockReplicationForWorkflow(1, wfID)
+	up := s.passiveDown(1, ns.ID, false)
+	s.respondWFT(ctx, 0, first, continueAsNewCommand(tq, syncHeader("fail", 2000)))
+	successor := s.currentRun(ctx, 0, ns.Name, wfID)
+	s.Require().NotEqual(r.runID, successor)
+	s.Nil(s.pollWFT(ctx, 0, ns.Name, tq, 6*time.Second), "successor held on A")
+
+	s.failoverToNewActiveCluster(ctx, ns.Name)
+	up()
+	task := s.pollWFTEventually(ctx, 1, ns.Name, tq, 2*time.Minute)
+	s.Equal(r.runID, task.GetWorkflowExecution().GetRunId(), "B re-runs the OLD run's task (the CAN never reached it)")
+	s.respondWFT(ctx, 1, task, completeWithResult("done-on-B"))
+	drainBlocked(blocked)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, r.runID, s.currentRun(ctx, 0, ns.Name, wfID), "A converges on B: the old run is current")
+		evs := s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: r.runID})
+		require.True(t, hasEventType(evs, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED))
+	}, await.Options(await.Timeout(2*time.Minute), await.PollFixed(2*time.Second)))
+	for _, e := range s.getWorkflowHistory(ctx, s.T(), 0, ns.Name, &commonpb.WorkflowExecution{WorkflowId: wfID, RunId: successor}) {
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, e.GetEventType(), "the successor A created never ran")
+	}
+}
