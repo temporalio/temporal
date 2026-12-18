@@ -360,6 +360,7 @@ func (r *workflowResetterImpl) prepareResetWorkflow(
 	}
 
 	if err := r.failInflightActivity(
+		ctx,
 		resetMutableState.GetExecutionState().StartTime.AsTime(),
 		resetMutableState,
 		resetReason,
@@ -647,6 +648,7 @@ func (r *workflowResetterImpl) failWorkflowTask(
 }
 
 func (r *workflowResetterImpl) failInflightActivity(
+	ctx context.Context,
 	now time.Time,
 	mutableState historyi.MutableState,
 	terminateReason string,
@@ -664,6 +666,13 @@ func (r *workflowResetterImpl) failInflightActivity(
 			}); err != nil {
 				return err
 			}
+			chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+			if err != nil {
+				return err
+			}
+			if chasmWorkflow != nil {
+				chasmWorkflow.RescheduleOnWorkflowReset(chasmContext, ai.GetScheduledEventId(), now)
+			}
 
 		case common.TransientEventID:
 			// activity is started (with retry policy)
@@ -680,6 +689,13 @@ func (r *workflowResetterImpl) failInflightActivity(
 				nil,
 			); err != nil {
 				return err
+			}
+			chasmWorkflow, _, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+			if err != nil {
+				return err
+			}
+			if chasmWorkflow != nil {
+				chasmWorkflow.RemoveClosedActivity(ai.GetScheduledEventId())
 			}
 		}
 	}

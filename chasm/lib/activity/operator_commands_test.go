@@ -792,7 +792,7 @@ func TestHandoffTimeoutUpdates(t *testing.T) {
 
 			a.HandoffOptions.HeartbeatTimeout = durationpb.New(20 * time.Second)
 			a.HeartbeatTimeout = durationpb.New(30 * time.Second)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if testCase.handedOff {
 				a.HandoffTime = timestamppb.New(defaultTime.Add(20 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(40 * time.Second) }
@@ -925,7 +925,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			setup: func(a *Activity, ctx *chasm.MockMutableContext) {
 				a.HandoffOptions = nil
 				a.LastAttempt.Get(ctx).HandoffState = nil
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(10 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(60 * time.Second) }
 			},
@@ -937,7 +937,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				// The current pickup differs from both the first pickup and accepted handoff.
 				a.LastAttempt.Get(ctx).StartedTime = timestamppb.New(defaultTime.Add(5 * time.Second))
 				a.HeartbeatTimeout = durationpb.New(20 * time.Second)
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(7 * time.Second))
 			},
 		},
@@ -975,7 +975,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			options: &apiactivitypb.ActivityOptions{},
 			setup: func(a *Activity, _ *chasm.MockMutableContext) {
 				a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(time.Second))
 			},
 		},
@@ -1073,7 +1073,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				}
 			}
 
-			require.Equal(t, testCase.expectedCompletion, a.GetAwaitingCompletion())
+			require.Equal(t, testCase.expectedCompletion, a.GetHandedOff())
 			protorequire.ProtoEqual(t, beforeState.GetHandoffTime(), a.GetHandoffTime())
 			protorequire.ProtoEqual(t, beforeState.GetOriginalOptions(), a.GetOriginalOptions())
 
@@ -1373,6 +1373,8 @@ func TestHandoffRetryOptionsUpdate(t *testing.T) {
 func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 	t.Parallel()
 
+	t.Run("WorkflowOwner", testWorkflowHandoffOptionsAdmissionUsesOwner)
+
 	for _, testCase := range []struct {
 		name                                 string
 		update, enabled, waiting, keepPaused bool
@@ -1480,4 +1482,62 @@ func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 		protorequire.ProtoEqual(t, beforeAttempt, a.LastAttempt.Get(ctx))
 		require.Empty(t, ctx.Tasks)
 	})
+}
+
+type workflowHandoffAdmissionTestStore struct {
+	*Activity
+	enabled bool
+}
+
+func (s *workflowHandoffAdmissionTestStore) HandoffEnabled(chasm.Context) bool {
+	return s.enabled
+}
+
+func testWorkflowHandoffOptionsAdmissionUsesOwner(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name              string
+		standaloneEnabled bool
+		workflowEnabled   bool
+		reset             bool
+	}{
+		{name: "update rejects workflow when both are disabled"},
+		{name: "update allows workflow when standalone is disabled", workflowEnabled: true},
+		{name: "update rejects workflow when standalone is enabled", standaloneEnabled: true},
+		{name: "update allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true},
+		{name: "reset rejects workflow when both are disabled", reset: true},
+		{name: "reset allows workflow when standalone is disabled", workflowEnabled: true, reset: true},
+		{name: "reset rejects workflow when standalone is enabled", standaloneEnabled: true, reset: true},
+		{name: "reset allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, ctx := newHandoffRetryTestActivity(t)
+			a.OriginalOptions = &apiactivitypb.ActivityOptions{
+				TaskQueue:              common.CloneProto(a.GetTaskQueue()),
+				ScheduleToCloseTimeout: common.CloneProto(a.GetScheduleToCloseTimeout()),
+				StartToCloseTimeout:    common.CloneProto(a.GetStartToCloseTimeout()),
+				RetryPolicy:            common.CloneProto(a.GetRetryPolicy()),
+				HandoffOptions:         common.CloneProto(a.GetHandoffOptions()),
+			}
+			a.HandoffOptions = nil
+			a.LastAttempt.Get(ctx).HandoffState = nil
+			a.Store = chasm.NewMockParentPtr[ActivityStore](&workflowHandoffAdmissionTestStore{Activity: a, enabled: tc.workflowEnabled})
+			activityContextFromChasm(ctx).config.StandaloneHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+			before := common.CloneProto(a.ActivityState)
+			var err error
+			if tc.reset {
+				_, err = a.Reset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true}})
+			} else {
+				_, err = a.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{ActivityId: "activity", RestoreOriginal: true}})
+			}
+			if tc.workflowEnabled {
+				require.NoError(t, err)
+			} else {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				protorequire.ProtoEqual(t, before, a.ActivityState)
+			}
+		})
+	}
 }

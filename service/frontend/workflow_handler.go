@@ -1508,8 +1508,8 @@ func (wh *WorkflowHandler) RecordActivityTaskHeartbeat(ctx context.Context, requ
 	}
 	namespaceName := namespaceEntry.Name().String()
 
-	if len(taskToken.GetComponentRef()) > 0 && !wh.IsStandaloneActivityEnabled(namespaceName) {
-		return nil, activity.ErrStandaloneActivityDisabled
+	if err := wh.validateStandaloneActivityEnabled(taskToken.GetComponentRef(), namespaceName); err != nil {
+		return nil, err
 	}
 
 	sizeLimitError := wh.config.BlobSizeLimitError(namespaceEntry.Name().String())
@@ -1704,8 +1704,8 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 	}
 	namespaceName := namespaceEntry.Name().String()
 
-	if len(taskToken.GetComponentRef()) > 0 && !wh.IsStandaloneActivityEnabled(namespaceName) {
-		return nil, activity.ErrStandaloneActivityDisabled
+	if err := wh.validateStandaloneActivityEnabled(taskToken.GetComponentRef(), namespaceName); err != nil {
+		return nil, err
 	}
 
 	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
@@ -1910,8 +1910,8 @@ func (wh *WorkflowHandler) RespondActivityTaskFailed(
 	}
 	namespaceName := namespaceEntry.Name().String()
 
-	if len(taskToken.GetComponentRef()) > 0 && !wh.IsStandaloneActivityEnabled(namespaceName) {
-		return nil, activity.ErrStandaloneActivityDisabled
+	if err := wh.validateStandaloneActivityEnabled(taskToken.GetComponentRef(), namespaceName); err != nil {
+		return nil, err
 	}
 
 	if request.GetFailure() != nil && request.GetFailure().GetApplicationFailureInfo() == nil {
@@ -2137,8 +2137,8 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceled(ctx context.Context, requ
 	}
 	namespaceName := namespaceEntry.Name().String()
 
-	if len(taskToken.GetComponentRef()) > 0 && !wh.IsStandaloneActivityEnabled(namespaceName) {
-		return nil, activity.ErrStandaloneActivityDisabled
+	if err := wh.validateStandaloneActivityEnabled(taskToken.GetComponentRef(), namespaceName); err != nil {
+		return nil, err
 	}
 
 	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
@@ -7703,12 +7703,6 @@ func (wh *WorkflowHandler) UpdateActivityOptions(
 		return nil, errActivityIDOrTypeNotSet
 	}
 
-	// Workflow activity updates do not yet persist handoff options, regardless of the feature flag.
-	if request.GetUpdateMask() != nil &&
-		util.FieldMaskHasPathOrSubPath(util.ParseFieldMask(request.GetUpdateMask()), "handoffOptions") {
-		return nil, serviceerror.NewInvalidArgument("handoff options are not supported for workflow activities")
-	}
-
 	if err := priorities.Validate(request.GetActivityOptions().GetPriority()); err != nil {
 		return nil, err
 	}
@@ -8346,5 +8340,25 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		return serviceerror.NewInvalidArgument(
 			"session worker's sticky queue must be named after its instance key (multi-session) or stable identity (single-session)")
 	}
+
+	return nil
+}
+
+// validateStandaloneActivityEnabled applies the standalone gate only to activity-root tokens.
+// Workflow activity tokens can also contain CHASM references and must not be gated on standalone support.
+func (wh *WorkflowHandler) validateStandaloneActivityEnabled(componentRef []byte, namespaceName string) error {
+	if len(componentRef) == 0 || wh.IsStandaloneActivityEnabled(namespaceName) {
+		return nil
+	}
+
+	ref, err := wh.tokenSerializer.DeserializeChasmComponentRef(componentRef)
+	if err != nil {
+		return errDeserializingToken
+	}
+
+	if ref.GetArchetypeId() == activity.ArchetypeID {
+		return activity.ErrStandaloneActivityDisabled
+	}
+
 	return nil
 }

@@ -143,8 +143,8 @@ func (s *workflowSuite) Test_NormalFlowShouldRescheduleActivity_UsesOriginalStar
 
 	originalStartedTime := s.activityInfo.GetStartedTime().AsTime()
 	s.currentMutableState.EXPECT().RecordLastActivityCompleteTime(gomock.Any())
-	s.currentMutableState.EXPECT().RetryActivity(s.activityInfo, gomock.Any()).DoAndReturn(
-		func(ai *persistencespb.ActivityInfo, _ *failurepb.Failure) (enumspb.RetryState, error) {
+	s.currentMutableState.EXPECT().RetryActivity(gomock.Eq(ctx), s.activityInfo, gomock.Any()).DoAndReturn(
+		func(_ context.Context, ai *persistencespb.ActivityInfo, _ *failurepb.Failure) (enumspb.RetryState, error) {
 			ai.StartedTime = nil
 			return enumspb.RETRY_STATE_IN_PROGRESS, nil
 		},
@@ -632,6 +632,7 @@ func (s *workflowSuite) setupNamespaceRegistry(uc UsecaseConfig) *namespace.Mock
 
 func (s *workflowSuite) setupMutableState(uc UsecaseConfig, ai *persistencespb.ActivityInfo) *historyi.MockMutableState {
 	currentMutableState := historyi.NewMockMutableState(s.controller)
+	currentMutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), gomock.Any()).Return(nil, nil, nil).AnyTimes()
 	currentMutableState.EXPECT().GetNamespaceEntry().Return(tests.GlobalNamespaceEntry).AnyTimes()
 	currentMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 		WorkflowId: tests.WorkflowID,
@@ -655,7 +656,7 @@ func (s *workflowSuite) setupMutableState(uc UsecaseConfig, ai *persistencespb.A
 	if uc.expectRetryActivity {
 		if !uc.customRetryActivity {
 			currentMutableState.EXPECT().RecordLastActivityCompleteTime(gomock.Any())
-			currentMutableState.EXPECT().RetryActivity(ai, gomock.Any()).Return(uc.retryActivityState, uc.retryActivityError)
+			currentMutableState.EXPECT().RetryActivity(gomock.Any(), ai, gomock.Any()).Return(uc.retryActivityState, uc.retryActivityError)
 		}
 		currentMutableState.EXPECT().HasPendingWorkflowTask().Return(false).AnyTimes()
 	}

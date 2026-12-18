@@ -1637,7 +1637,7 @@ func TestValidateAndNormalizeHandoffOptions(t *testing.T) {
 					require.Equal(t, time.Minute, options.GetScheduleToCloseTimeout().AsDuration())
 					require.Equal(t, time.Minute, options.GetScheduleToStartTimeout().AsDuration())
 				} else {
-					require.Equal(t, 30*time.Second, options.GetStartToCloseTimeout().AsDuration())
+					require.Nil(t, options.GetStartToCloseTimeout())
 					require.Equal(t, 30*time.Second, options.GetScheduleToCloseTimeout().AsDuration())
 					require.Equal(t, 30*time.Second, options.GetScheduleToStartTimeout().AsDuration())
 				}

@@ -70,11 +70,12 @@ func (mr *MockTimerSequenceMockRecorder) CreateNextUserTimer() *gomock.Call {
 }
 
 // LoadAndSortActivityTimers mocks base method.
-func (m *MockTimerSequence) LoadAndSortActivityTimers() []TimerSequenceID {
+func (m *MockTimerSequence) LoadAndSortActivityTimers() ([]TimerSequenceID, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "LoadAndSortActivityTimers")
 	ret0, _ := ret[0].([]TimerSequenceID)
-	return ret0
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // LoadAndSortActivityTimers indicates an expected call of LoadAndSortActivityTimers.

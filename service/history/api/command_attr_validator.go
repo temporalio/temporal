@@ -53,6 +53,11 @@ func NewCommandAttrValidator(
 	}
 }
 
+// ValidateActivityTaskQueue validates an updated workflow activity task queue.
+func (v *CommandAttrValidator) ValidateActivityTaskQueue(taskQueue *taskqueuepb.TaskQueue, workflowTaskQueue string) error {
+	return tqid.NormalizeAndValidateUserDefined(taskQueue, "", workflowTaskQueue, v.maxIDLengthLimit)
+}
+
 func (v *CommandAttrValidator) ValidateProtocolMessageAttributes(
 	namespaceID namespace.ID,
 	attributes *commandpb.ProtocolMessageCommandAttributes,
@@ -84,9 +89,6 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	if attributes == nil {
 		return failedCause, serviceerror.NewInvalidArgument("ScheduleActivityTaskCommandAttributes is not set on ScheduleActivityTaskCommand.")
 	}
-	if attributes.GetHandoffOptions() != nil {
-		return failedCause, serviceerror.NewInvalidArgument("handoff options are not supported for workflow activities")
-	}
 
 	// The typescript SDK requires that the ScheduleToStart and/or the ScheduleToClose timeouts are non-nil.
 	// Since we override those using the potentially-nil run timeout we need to make sure it is always non-nil
@@ -109,6 +111,16 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		return failedCause, err
 	}
 
+	if attributes.GetHandoffOptions() != nil &&
+		!v.config.WorkflowActivityHandoffEnabled(namespaceEntry.Name().String()) {
+		return failedCause, serviceerror.NewInvalidArgument("workflow activity async handoff is not enabled for this namespace")
+	}
+
+	// TODO(F5): Support workflow-session routing for CHASM-backed activities.
+	if attributes.GetHandoffOptions() != nil && attributes.GetSessionOptions().GetWorkflowSession() != nil {
+		return failedCause, serviceerror.NewInvalidArgument("workflow-session activities do not support handoff options")
+	}
+
 	opts := &activitypb.ActivityOptions{
 		TaskQueue:              attributes.TaskQueue,
 		ScheduleToCloseTimeout: attributes.GetScheduleToCloseTimeout(),
@@ -116,6 +128,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		StartToCloseTimeout:    attributes.GetStartToCloseTimeout(),
 		HeartbeatTimeout:       attributes.GetHeartbeatTimeout(),
 		RetryPolicy:            attributes.RetryPolicy,
+		HandoffOptions:         attributes.GetHandoffOptions(),
 	}
 
 	err = activity.ValidateAndNormalizeEmbeddedActivity(
@@ -150,6 +163,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	attributes.StartToCloseTimeout = opts.StartToCloseTimeout
 	attributes.HeartbeatTimeout = opts.HeartbeatTimeout
 	attributes.RetryPolicy = opts.RetryPolicy
+	attributes.HandoffOptions = opts.HandoffOptions
 
 	return enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, nil
 }

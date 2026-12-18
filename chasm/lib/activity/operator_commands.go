@@ -232,6 +232,15 @@ func (a *Activity) mergeActivityOptions(
 func (a *Activity) RequestCancel(ctx chasm.MutableContext, request *activitypb.RequestCancelActivityExecutionRequest) (
 	*activitypb.RequestCancelActivityExecutionResponse, error,
 ) {
+	return a.RequestCancelWithOwner(ctx, request, nil)
+}
+
+// RequestCancelWithOwner lets the workflow supply the owner before CHASM initializes the parent pointer.
+func (a *Activity) RequestCancelWithOwner(
+	ctx chasm.MutableContext,
+	request *activitypb.RequestCancelActivityExecutionRequest,
+	owner ActivityStore,
+) (*activitypb.RequestCancelActivityExecutionResponse, error) {
 	req := request.GetFrontendRequest()
 	newReqID := req.GetRequestId()
 	existingReqID := a.GetCancelState().GetRequestId()
@@ -261,12 +270,21 @@ func (a *Activity) RequestCancel(ctx chasm.MutableContext, request *activitypb.R
 		return nil, err
 	}
 
+	if owner == nil {
+		owner = a.StoreOrSelf(ctx)
+	}
+
 	// Transition to Canceled if no attempt in progress; otherwise wait for worker response.
 	if !isInStartedState {
-		metricsHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCanceledScope)
+		enrichedHandler := a.enrichedMetricsHandlerWithOwner(
+			ctx,
+			metrics.HistoryRespondActivityTaskCanceledScope,
+			owner,
+		)
 		err := TransitionCanceled.Apply(a, ctx, cancelEvent{
+			owner:          owner,
 			identity:       req.GetIdentity(),
-			metricsHandler: metricsHandler,
+			metricsHandler: withUnversionedWorkerDeploymentMetricTags(enrichedHandler),
 			fromStatus:     originalStatus,
 			details: &commonpb.Payloads{
 				Payloads: []*commonpb.Payload{
@@ -278,12 +296,7 @@ func (a *Activity) RequestCancel(ctx chasm.MutableContext, request *activitypb.R
 			return nil, err
 		}
 	} else {
-		actCtx := activityContextFromChasm(ctx)
-		if actCtx.config.EnableCancelActivityWorkerCommand(ctx.NamespaceEntry().Name().String()) {
-			a.addWorkerCommandDispatchTask(ctx, &activitypb.WorkerCommandDispatchTask{
-				Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
-			})
-		}
+		owner.OnActivityCancelRequested(ctx, a)
 	}
 
 	return &activitypb.RequestCancelActivityExecutionResponse{}, nil
@@ -456,7 +469,7 @@ func (a *Activity) Reset(
 		}
 
 		if a.GetHandoffOptions() == nil && a.GetOriginalOptions().GetHandoffOptions() != nil &&
-			!activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+			!a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 			return nil, serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 		}
 	}
@@ -666,7 +679,7 @@ func (a *Activity) applyActivityOptionsUpdate(
 
 	// Check new opt-in admission before changing execution state.
 	willHaveHandoffOptions := options.GetHandoffOptions() != nil
-	if !hadHandoffOptions && willHaveHandoffOptions && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+	if !hadHandoffOptions && willHaveHandoffOptions && !a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 		return serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 	}
 
@@ -768,7 +781,7 @@ func (a *Activity) handoffStateForOptionsUpdate(ctx chasm.Context, willHaveHando
 	taskStartedAt := timestamp.TimeValue(attempt.GetStartedTime())
 	startToCloseStartedAt := timestamp.TimeValue(state.GetStartToCloseStartedTime())
 
-	if a.GetAwaitingCompletion() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
+	if a.GetHandedOff() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
 		return 0, time.Time{}, serviceerror.NewInternal("activity completion phase has no active delivery or handoff time")
 	}
 

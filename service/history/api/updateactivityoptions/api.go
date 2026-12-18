@@ -68,13 +68,15 @@ func Invoke(
 			var updatedActivities []*persistencespb.ActivityInfo
 			var err error
 			if updateRequest.RestoreOriginal {
-				response, updatedActivities, err = restoreOriginalOptions(ctx, mutableState, updateRequest)
+				response, updatedActivities, err = restoreOriginalOptions(ctx, mutableState, updateRequest, request.GetRequestId())
 			} else {
 				response, updatedActivities, err = processActivityOptionsRequest(
+					ctx,
 					validator,
 					mutableState,
 					updateRequest,
 					request.GetNamespaceId(),
+					request.GetRequestId(),
 				)
 			}
 
@@ -82,7 +84,13 @@ func Invoke(
 				return nil, err
 			}
 			for _, activityInfo := range updatedActivities {
-				activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
+				chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, activityInfo.GetScheduledEventId())
+				if err != nil {
+					return nil, err
+				}
+				if !chasmOwned {
+					activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
+				}
 			}
 			return &api.UpdateWorkflowAction{
 				Noop:               false,
@@ -127,10 +135,11 @@ func Invoke(
 }
 
 func processActivityOptionsRequest(
+	ctx context.Context,
 	validator *api.CommandAttrValidator,
 	mutableState historyi.MutableState,
 	updateRequest *workflowservice.UpdateActivityOptionsRequest,
-	namespaceID string,
+	namespaceID, requestID string,
 ) (*historyservice.UpdateActivityOptionsResponse, []*persistencespb.ActivityInfo, error) {
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return nil, nil, consts.ErrWorkflowCompleted
@@ -155,12 +164,43 @@ func processActivityOptionsRequest(
 
 	var adjustedOptions *activitypb.ActivityOptions
 	updatedActivities := make([]*persistencespb.ActivityInfo, 0, len(activityIDs))
-	var err error
 	for _, activityId := range activityIDs {
 		ai, activityFound := mutableState.GetActivityByActivityID(activityId)
 
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
+		}
+		chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+		if err != nil {
+			return nil, nil, err
+		}
+		if chasmWorkflow != nil {
+			if _, updateTaskQueue := updateFields["taskQueue.name"]; updateTaskQueue {
+				if mergeFrom.GetTaskQueue() == nil {
+					return nil, nil, serviceerror.NewInvalidArgument("TaskQueue is not provided")
+				}
+				taskQueue := &taskqueuepb.TaskQueue{Name: mergeFrom.GetTaskQueue().GetName()}
+				if err := validator.ValidateActivityTaskQueue(taskQueue, mutableState.GetExecutionInfo().GetTaskQueue()); err != nil {
+					return nil, nil, err
+				}
+			}
+			adjustedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+				Namespace:       updateRequest.GetNamespace(),
+				ActivityId:      activityId,
+				Identity:        updateRequest.GetIdentity(),
+				RequestId:       requestID,
+				ActivityOptions: mergeFrom,
+				UpdateMask:      mask,
+				RestoreOriginal: updateRequest.GetRestoreOriginal(),
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			updatedActivities = append(updatedActivities, ai)
+			continue
+		}
+		if util.FieldMaskHasPathOrSubPath(updateFields, "handoffOptions") && mergeFrom.GetHandoffOptions() != nil {
+			return nil, nil, serviceerror.NewInvalidArgument("cannot add handoff options to a legacy activity")
 		}
 
 		if adjustedOptions, err = processActivityOptionsUpdate(validator, mutableState, namespaceID, ai, mergeFrom, updateFields); err != nil {
@@ -340,6 +380,7 @@ func restoreOriginalOptions(
 	ctx context.Context,
 	ms historyi.MutableState,
 	updateRequest *workflowservice.UpdateActivityOptionsRequest,
+	requestID string,
 ) (*historyservice.UpdateActivityOptionsResponse, []*persistencespb.ActivityInfo, error) {
 
 	activityIDs := getActivityIDs(updateRequest, ms)
@@ -357,6 +398,24 @@ func restoreOriginalOptions(
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
 		}
+		chasmWorkflow, chasmContext, err := ms.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+		if err != nil {
+			return nil, nil, err
+		}
+		if chasmWorkflow != nil {
+			updatedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+				Namespace:       updateRequest.GetNamespace(),
+				ActivityId:      activityId,
+				Identity:        updateRequest.GetIdentity(),
+				RequestId:       requestID,
+				RestoreOriginal: true,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			updatedActivities = append(updatedActivities, ai)
+			continue
+		}
 
 		event, err := ms.GetActivityScheduledEvent(ctx, ai.ScheduledEventId)
 		if err != nil {
@@ -371,6 +430,9 @@ func restoreOriginalOptions(
 		}
 
 		originalOptions := attrs.ActivityTaskScheduledEventAttributes
+		if originalOptions.GetHandoffOptions() != nil {
+			return nil, nil, serviceerror.NewInvalidArgument("cannot restore handoff options for a legacy activity")
+		}
 
 		activityOptions := &activitypb.ActivityOptions{
 			TaskQueue: &taskqueuepb.TaskQueue{

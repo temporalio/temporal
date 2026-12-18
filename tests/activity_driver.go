@@ -103,7 +103,7 @@ func (c activityConfig) startToClose() time.Duration {
 // forTrace replaces missing values in the config with appropriate values for the given trace.
 func (c activityConfig) forTrace(trace []model.Event) activityConfig {
 	c.HandoffOptions = common.CloneProto(c.HandoffOptions)
-	awaitingCompletion := false
+	handedOff := false
 	for _, e := range trace {
 		switch e.Type {
 		case model.ScheduleToStartElapsesType:
@@ -113,7 +113,7 @@ func (c activityConfig) forTrace(trace []model.Event) activityConfig {
 		case model.StartToCloseElapsesType:
 			c.StartToClose = cmp.Or(c.StartToClose, activityShortTimeout)
 		case model.HeartbeatElapsesType:
-			usePreHandoffHeartbeat := c.HandoffOptions != nil && !awaitingCompletion
+			usePreHandoffHeartbeat := c.HandoffOptions != nil && !handedOff
 			if usePreHandoffHeartbeat {
 				if c.HandoffOptions.GetHeartbeatTimeout().AsDuration() == 0 {
 					c.HandoffOptions.HeartbeatTimeout = durationpb.New(activityShortTimeout)
@@ -130,9 +130,9 @@ func (c activityConfig) forTrace(trace []model.Event) activityConfig {
 				c.HandoffOptions.HandoffToCloseTimeout = durationpb.New(activityShortTimeout)
 			}
 		case model.HandoffType:
-			awaitingCompletion = true
+			handedOff = true
 		case model.PollType:
-			awaitingCompletion = false
+			handedOff = false
 		case model.StartDelayElapsesType:
 			c.StartDelay = cmp.Or(c.StartDelay, activityShortDispatchDelay)
 		default: // an event that arms no window of its own
@@ -142,7 +142,7 @@ func (c activityConfig) forTrace(trace []model.Event) activityConfig {
 }
 
 // timerDuration is how long the timer behind a timer event takes to elapse.
-func (c activityConfig) timerDuration(e model.Event, awaitingCompletion bool) time.Duration {
+func (c activityConfig) timerDuration(e model.Event, handedOff bool) time.Duration {
 	switch e.Type {
 	case model.StartDelayElapsesType:
 		return c.StartDelay
@@ -157,7 +157,7 @@ func (c activityConfig) timerDuration(e model.Event, awaitingCompletion bool) ti
 	case model.ScheduleToStartElapsesType:
 		return c.ScheduleToStart
 	case model.HeartbeatElapsesType:
-		usePreHandoffHeartbeat := c.HandoffOptions != nil && !awaitingCompletion
+		usePreHandoffHeartbeat := c.HandoffOptions != nil && !handedOff
 		if usePreHandoffHeartbeat {
 			return c.HandoffOptions.GetHeartbeatTimeout().AsDuration()
 		}
@@ -189,7 +189,7 @@ type activityInfo struct {
 type activityHandoffInfo struct {
 	handoffTime            *timestamppb.Timestamp
 	options                *activitypb.HandoffOptions
-	awaitingCompletion     bool
+	handedOff              bool
 	startToCloseTimeout    time.Duration
 	scheduleToCloseTimeout time.Duration
 }
@@ -455,7 +455,20 @@ type drivenActivity interface {
 // halves of the contract: the answer it gives the call, and the state it is left in.
 func driveActivityEvent(t testing.TB, a drivenActivity, e model.Event, m *activityModel) {
 	from := m.state.Status
-	awaitingCompletion := m.state.AwaitingCompletion
+	handedOff := m.state.HandedOff
+	terminalTimeout := timeoutType(e)
+	if isTimerEvent(e.Type) && !isDispatchDelayEvent(e.Type) {
+		// Expect ScheduleToClose when an otherwise eligible timeout retry cannot fit before its deadline.
+		withoutRetryDeadline := m.cfg
+		withoutRetryDeadline.RetryOutlivesScheduleToClose = false
+		withoutRetryDeadline.HandoffRetryOutlivesScheduleToClose = false
+		actual := model.Transition(m.cfg, m.state, e)
+		wouldRetry := model.Transition(withoutRetryDeadline, m.state, e)
+		if actual.Next.Status == model.TimedOut && !wouldRetry.Next.Status.Terminal() {
+			terminalTimeout = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
+		}
+	}
+
 	wantReject := m.advance(t, e)
 	state := a.driverState()
 	switch {
@@ -472,10 +485,21 @@ func driveActivityEvent(t testing.TB, a drivenActivity, e model.Event, m *activi
 	case isDispatchDelayEvent(e.Type):
 		a.awaitDispatchDelay(t, e)
 	case isTimerEvent(e.Type):
-		awaitActivityTimeout(t, a, e, time.Now().Add(state.cfg.timerDuration(e, awaitingCompletion)+activityDriverTimerMargin), from == model.ResetRequested)
+		awaitActivityTimeout(
+			t,
+			a,
+			e,
+			time.Now().Add(state.cfg.timerDuration(
+				e,
+				handedOff,
+			)+activityDriverTimerMargin),
+			terminalTimeout,
+			from == model.ResetRequested,
+		)
 	default:
 		requireErrorMatches(t, e, from, wantReject, a.rpc(t, e))
 	}
+
 	requireStateMatches(t, a, e, from, m.state)
 }
 
@@ -483,11 +507,11 @@ func driveActivityEvent(t testing.TB, a drivenActivity, e model.Event, m *activi
 // state, attempt counters and handoff phase while the activity is open, and closedness once it is
 // not. A terminal status itself is reported differently by each, so terminalOutcome checks that.
 type activityState struct {
-	closed             bool
-	runState           enumspb.PendingActivityState
-	attempt            int32
-	handoffAttempt     int32
-	awaitingCompletion bool
+	closed         bool
+	runState       enumspb.PendingActivityState
+	attempt        int32
+	handoffAttempt int32
+	handedOff      bool
 }
 
 // requireStateMatches compares the state the server reports with the state model.Transition says the
@@ -498,7 +522,7 @@ func requireStateMatches(t testing.TB, a drivenActivity, e model.Event, from mod
 	want := activityState{closed: s.Status.Terminal()}
 	if !want.closed {
 		want.runState, want.attempt = expectedRunState(s), s.AttemptCount
-		want.handoffAttempt, want.awaitingCompletion = s.HandoffAttempt, s.AwaitingCompletion
+		want.handoffAttempt, want.handedOff = s.HandoffAttempt, s.HandedOff
 	}
 	await.Require(a.testContext(), t, func(t *await.T) {
 		t.Require().Equal(want, a.observedState(t),
@@ -513,7 +537,7 @@ func expectedRunState(s model.AbstractState) enumspb.PendingActivityState {
 	case model.Scheduled:
 		return enumspb.PENDING_ACTIVITY_STATE_SCHEDULED
 	case model.Started:
-		if s.AwaitingCompletion {
+		if s.HandedOff {
 			return enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF
 		}
 		return enumspb.PENDING_ACTIVITY_STATE_STARTED
@@ -529,7 +553,7 @@ func expectedRunState(s model.AbstractState) enumspb.PendingActivityState {
 		if s.ResetKeepPaused {
 			return enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED
 		}
-		if s.AwaitingCompletion {
+		if s.HandedOff {
 			return enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF
 		}
 		return enumspb.PENDING_ACTIVITY_STATE_STARTED
@@ -570,7 +594,7 @@ func activityRejectKind(err error) model.ErrorKind {
 
 // awaitActivityTimeout blocks until the activity reports the timeout for e, and fails if it does not
 // within (window + margin).
-func awaitActivityTimeout(t testing.TB, a drivenActivity, e model.Event, deadline time.Time, resetPending bool) {
+func awaitActivityTimeout(t testing.TB, a drivenActivity, e model.Event, deadline time.Time, terminalTimeout enumspb.TimeoutType, resetPending bool) {
 	state := a.driverState()
 	want := timeoutType(e)
 	var got activityTimeoutInfo
@@ -584,7 +608,8 @@ func awaitActivityTimeout(t testing.TB, a drivenActivity, e model.Event, deadlin
 			resetApplied = runState == enumspb.PENDING_ACTIVITY_STATE_SCHEDULED || runState == enumspb.PENDING_ACTIVITY_STATE_PAUSED
 		}
 
-		fired := got.timeout == want && (got.terminal || retried || resetApplied)
+		fired := (got.timeout == want && (got.terminal || retried || resetApplied)) ||
+			(got.terminal && got.outcomeTimeout == terminalTimeout)
 		t.Require().Truef(fired,
 			"%s: activity reports timeout %s at attempt %d/handoff %d (terminal=%v), want %s after attempt %d/handoff %d",
 			e, got.timeout, got.attempt, got.handoffAttempt, got.terminal, want, state.startedAttempt, state.startedHandoffAttempt)
