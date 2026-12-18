@@ -1545,6 +1545,27 @@ func TestSQLiteQueueV2(t *testing.T) {
 	RunQueueV2TestSuiteForSQL(t, factory)
 }
 
+func TestSQLiteQueueV2ListQueuesAfterUpdate(t *testing.T) {
+	t.Parallel()
+	cfg := NewSQLiteFileConfig()
+	SetupSQLiteDatabase(t, cfg)
+	factory := sql.NewFactory(
+		*cfg,
+		resolver.NewNoopResolver(),
+		testSQLiteClusterName,
+		log.NewNoopLogger(),
+		metrics.NoopMetricsHandler,
+		serialization.NewSerializer(),
+	)
+	t.Cleanup(func() {
+		factory.Close()
+		require.NoError(t, os.Remove(cfg.DatabaseName))
+	})
+	queue, err := factory.NewQueueV2()
+	require.NoError(t, err)
+	RunListQueuesAfterUpdateTest(t, queue, nil)
+}
+
 func TestSQLiteNexusEndpointPersistence(t *testing.T) {
 	t.Parallel()
 	cfg := NewSQLiteFileConfig()
