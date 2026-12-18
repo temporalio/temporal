@@ -23,7 +23,7 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 		" != nil`, so its arguments are not built when failpoints are off"
 	if lazyMethods[c.calledFunc(call).Name()] {
 		msg = "failpoint call must be guarded by `" + types.ExprString(reg) + " != nil`, or its arguments " +
-			"must be identifiers, fields, getters, constants or function literals, so they cost nothing when failpoints are off"
+			"must be plain expressions or function literals, so they cost nothing when failpoints are off"
 	}
 	if !stable(reg) {
 		msg = "failpoint registry `" + types.ExprString(reg) + "` cannot be matched to a guard: " +
@@ -32,8 +32,8 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 	c.pass.Report(analysis.Diagnostic{Pos: pos, End: call.End(), Message: msg})
 }
 
-// registryArg returns the registry argument of a checked failpoint method, matched by the
-// *failpoint.Registry parameter so key type names do not matter.
+// registryArg returns the registry argument of a checked core failpoint method, matched by the
+// *failpoint.Registry parameter so key type names do not matter. The facade uses the Enabled guard.
 func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	sel, ok := callTarget(call.Fun).(*ast.SelectorExpr)
 	if !ok {
@@ -58,8 +58,8 @@ func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 
 var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true, "Wrap": true, "Do": true}
 
-// lazyMethods are the calls that do nothing for a nil registry, so an unguarded call costs only the
-// work of building its arguments. They need no guard if every argument is cheap.
+// lazyMethods run only the wrapped call for a nil registry. They need no guard if every argument
+// is cheap.
 var lazyMethods = map[string]bool{"Wrap": true, "Do": true}
 
 // cheapArgs reports whether the arguments of call cost nothing to build: plain expressions, and
@@ -78,7 +78,7 @@ func isRegistryPointer(t types.Type) bool {
 	if !ok {
 		return false
 	}
-	named, ok := ptr.Elem().(*types.Named)
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 	return ok && named.Obj().Name() == "Registry" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == failpointPath
 }
 
