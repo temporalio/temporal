@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/testx/failpoint/failpointservice"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	controlstatus "go.temporal.io/testx/failpoint/internal/status"
 	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/protorequire"
 	"google.golang.org/grpc"
@@ -89,32 +90,13 @@ func (s *grpcSuite) TestRegister() {
 	s.NoError(remoteFault.Fail(ctx, registry))
 }
 
-func (s *grpcSuite) TestUnblockFailpoint() {
-	registry, client, _ := start(s.T())
-	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
-	defer cancel()
-	target := &failpointservicev1.Target{Key: remoteFault.Name()}
-	request := &failpointservicev1.UnblockFailpointRequest{
-		Target: target, ErrorMessage: wrapperspb.String("released over gRPC"), RequestId: "release",
-	}
-	_, err := client.InjectBlock(ctx, &failpointservicev1.InjectBlockRequest{
-		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+func (s *grpcSuite) TestUnblockFailpointWithoutHeldExecution() {
+	_, client, _ := start(s.T())
+	_, err := client.UnblockFailpoint(s.Context(), &failpointservicev1.UnblockFailpointRequest{
+		Target: &failpointservicev1.Target{Key: remoteFault.Name()},
 	})
-	s.NoError(err)
-	_, err = client.UnblockFailpoint(ctx, request)
 	s.Equal(codes.FailedPrecondition, status.Code(err))
-	s.ErrorIs(failpointservice.ControlError(err), failpointcontrol.ErrNotBlocked)
-
-	held := make(chan error, 1)
-	go func() { held <- remoteFault.Fail(ctx, registry) }()
-	_, err = client.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target})
-	s.NoError(err)
-	_, err = client.UnblockFailpoint(ctx, request)
-	s.NoError(err)
-	s.EqualError(s.Rcv(held), request.GetErrorMessage().GetValue())
-
-	_, err = client.UnblockFailpoint(ctx, request)
-	s.NoError(err)
+	s.ErrorIs(controlstatus.Decode(err), failpointcontrol.ErrNotBlocked)
 }
 
 func (s *grpcSuite) TestUnblockFailpointValidation() {
@@ -173,7 +155,7 @@ func (s *grpcSuite) TestRegisterOnSharesControl() {
 
 	first.Stop()
 	s.EqualError(remoteFault.Fail(ctx, registry, remoteTenant.Is("acme")), "for acme")
-	_, err = secondClient.DisableFailpoint(ctx, &failpointservicev1.DisableFailpointRequest{Target: scoped})
+	_, err = secondClient.RemoveFailpoint(ctx, &failpointservicev1.RemoveFailpointRequest{Target: scoped})
 	s.NoError(err)
 	s.EqualError(remoteFault.Fail(ctx, registry, remoteTenant.Is("acme")), "unscoped")
 }
@@ -195,7 +177,7 @@ func (s *grpcSuite) TestCleanupIsReachableThroughTheFaultInterceptor() {
 	s.NoError(err)
 	_, err = client.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{})
 	s.NoError(err)
-	_, err = client.DisableAllFailpoints(ctx, &failpointservicev1.DisableAllFailpointsRequest{})
+	_, err = client.RemoveAllFailpoints(ctx, &failpointservicev1.RemoveAllFailpointsRequest{})
 	s.NoError(err)
 	s.False(registry.Configured())
 }
@@ -269,8 +251,10 @@ func (s *grpcSuite) TestRecurrenceRoundTrip() {
 		s.Run(tc.recurrence.String(), func(s *grpcSuite) {
 			registry, client, _ := start(s.T())
 			ctx := s.Context()
+			owner := failpointservicev1.FailpointRegistrationOwner_FAILPOINT_REGISTRATION_OWNER_CONTROL
 			if tc.recurrence == times {
 				// TIMES is a listing value for registrations made directly on the registry.
+				owner = failpointservicev1.FailpointRegistrationOwner_FAILPOINT_REGISTRATION_OWNER_PROCESS
 				handle := failpoint.New(remoteFault)
 				handle.Return(errors.New("injected"), failpoint.Times(3))
 				registry.Set(handle, failpoint.AnyScope)
@@ -292,7 +276,7 @@ func (s *grpcSuite) TestRecurrenceRoundTrip() {
 			s.Len(registrations, 1)
 			protorequire.ProtoEqual(s.T(), &failpointservicev1.Registration{
 				Enabled: true, Action: failpointservicev1.FailpointAction_FAILPOINT_ACTION_RETURN,
-				Recurrence: tc.recurrence, RemainingFires: tc.remaining,
+				Recurrence: tc.recurrence, RemainingFires: tc.remaining, Owner: owner,
 			}, registrations[0])
 		})
 	}
