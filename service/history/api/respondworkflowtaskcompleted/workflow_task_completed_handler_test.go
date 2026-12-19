@@ -1257,7 +1257,6 @@ func TestHandleCommandRequestCancelActivity_WorkerCommands(t *testing.T) {
 
 		for _, id := range []int64{5, 6, 7} {
 			_, err := handler.handleCommandRequestCancelActivity(
-				context.Background(),
 				&commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: id},
 			)
 			require.NoError(t, err)
@@ -1291,7 +1290,6 @@ func TestHandleCommandRequestCancelActivity_WorkerCommands(t *testing.T) {
 		}
 
 		event, err := handler.handleCommandRequestCancelActivity(
-			context.Background(),
 			&commandpb.RequestCancelActivityTaskCommandAttributes{
 				ScheduledEventId: scheduledEventID,
 			},

@@ -1684,18 +1684,18 @@ func (mr *MockMutableStateMockRecorder) ApplyWorkflowTaskScheduledEvent(arg0, ar
 }
 
 // ApplyWorkflowTaskStartedEvent mocks base method.
-func (m *MockMutableState) ApplyWorkflowTaskStartedEvent(arg0 *WorkflowTaskInfo, arg1, arg2, arg3 int64, arg4 string, arg5 time.Time, arg6 bool, arg7 int64, arg8 *common.WorkerVersionStamp, arg9 int64, arg10 []enums.SuggestContinueAsNewReason) (*WorkflowTaskInfo, error) {
+func (m *MockMutableState) ApplyWorkflowTaskStartedEvent(arg0 *WorkflowTaskInfo, arg1, arg2, arg3 int64, arg4 string, arg5 time.Time, arg6 bool, arg7 int64, arg8 *common.WorkerVersionStamp, arg9 int64, arg10 []enums.SuggestContinueAsNewReason, arg11 bool) (*WorkflowTaskInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ApplyWorkflowTaskStartedEvent", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
+	ret := m.ctrl.Call(m, "ApplyWorkflowTaskStartedEvent", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11)
 	ret0, _ := ret[0].(*WorkflowTaskInfo)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // ApplyWorkflowTaskStartedEvent indicates an expected call of ApplyWorkflowTaskStartedEvent.
-func (mr *MockMutableStateMockRecorder) ApplyWorkflowTaskStartedEvent(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10 any) *gomock.Call {
+func (mr *MockMutableStateMockRecorder) ApplyWorkflowTaskStartedEvent(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyWorkflowTaskStartedEvent", reflect.TypeOf((*MockMutableState)(nil).ApplyWorkflowTaskStartedEvent), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyWorkflowTaskStartedEvent", reflect.TypeOf((*MockMutableState)(nil).ApplyWorkflowTaskStartedEvent), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11)
 }
 
 // ApplyWorkflowTaskTimedOutEvent mocks base method.
@@ -2059,6 +2059,20 @@ func (m *MockMutableState) GenerateActivityCancelCommandsForClose() error {
 func (mr *MockMutableStateMockRecorder) GenerateActivityCancelCommandsForClose() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateActivityCancelCommandsForClose", reflect.TypeOf((*MockMutableState)(nil).GenerateActivityCancelCommandsForClose))
+}
+
+// GenerateActivityRetryTasks mocks base method.
+func (m *MockMutableState) GenerateActivityRetryTasks(ai *persistence.ActivityInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GenerateActivityRetryTasks", ai)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GenerateActivityRetryTasks indicates an expected call of GenerateActivityRetryTasks.
+func (mr *MockMutableStateMockRecorder) GenerateActivityRetryTasks(ai any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateActivityRetryTasks", reflect.TypeOf((*MockMutableState)(nil).GenerateActivityRetryTasks), ai)
 }
 
 // GenerateActivityTask mocks base method.
@@ -3640,6 +3654,21 @@ func (mr *MockMutableStateMockRecorder) RetryActivity(ai, arg1 any) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), ai, arg1)
 }
 
+// RetryLocalExecutionActivity mocks base method.
+func (m *MockMutableState) RetryLocalExecutionActivity(ai *persistence.ActivityInfo, arg1 *failure.Failure, failureTime time.Time) (enums.RetryState, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RetryLocalExecutionActivity", ai, arg1, failureTime)
+	ret0, _ := ret[0].(enums.RetryState)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RetryLocalExecutionActivity indicates an expected call of RetryLocalExecutionActivity.
+func (mr *MockMutableStateMockRecorder) RetryLocalExecutionActivity(ai, arg1, failureTime any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryLocalExecutionActivity", reflect.TypeOf((*MockMutableState)(nil).RetryLocalExecutionActivity), ai, arg1, failureTime)
+}
+
 // SessionInfo mocks base method.
 func (m *MockMutableState) SessionInfo() *session.SessionInfo {
 	m.ctrl.T.Helper()
@@ -4162,4 +4191,18 @@ func (m *MockMutableState) VisitUpdates(visitor func(string, *persistence.Update
 func (mr *MockMutableStateMockRecorder) VisitUpdates(visitor any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VisitUpdates", reflect.TypeOf((*MockMutableState)(nil).VisitUpdates), visitor)
+}
+
+// WithLocalExecutionHistoryEvents mocks base method.
+func (m *MockMutableState) WithLocalExecutionHistoryEvents(eventTime time.Time, record func() error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WithLocalExecutionHistoryEvents", eventTime, record)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WithLocalExecutionHistoryEvents indicates an expected call of WithLocalExecutionHistoryEvents.
+func (mr *MockMutableStateMockRecorder) WithLocalExecutionHistoryEvents(eventTime, record any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WithLocalExecutionHistoryEvents", reflect.TypeOf((*MockMutableState)(nil).WithLocalExecutionHistoryEvents), eventTime, record)
 }

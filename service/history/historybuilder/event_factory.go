@@ -136,6 +136,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
 	targetWorkerDeploymentVersionChanged bool,
 	sessionInfo *sessionpb.SessionInfo,
+	localTimersAndActivities bool,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, startTime)
 	event.Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
@@ -151,6 +152,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 
 			TargetWorkerDeploymentVersionChanged: targetWorkerDeploymentVersionChanged,
 			SessionInfo:                          sessionInfo,
+			LocalTimersAndActivities:             localTimersAndActivities,
 		},
 	}
 	return event
