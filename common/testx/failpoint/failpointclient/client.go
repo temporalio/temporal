@@ -205,6 +205,9 @@ func (c *Client) ApplyRules(ctx context.Context, set failpointcontrol.RuleSetSpe
 	if err != nil {
 		return err
 	}
+	if err := set.ValidateExplicitNulls(); err != nil {
+		return invalidArgument{err}
+	}
 	data, err := json.Marshal(set)
 	if err != nil {
 		return fmt.Errorf("%w: encoding failpoint rules: %v", failpointcontrol.ErrInvalidArgument, err)
