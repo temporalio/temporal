@@ -20,6 +20,7 @@ import (
 
 // HTTPCaller is a method that can be used to invoke HTTP requests.
 type HTTPCaller func(*http.Request) (*http.Response, error)
+
 type HTTPCallerProvider func(queuescommon.NamespaceIDAndDestination) HTTPCaller
 
 func RegisterExecutor(

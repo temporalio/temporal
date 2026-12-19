@@ -2,6 +2,7 @@ package updateworkflow
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -106,9 +107,7 @@ func (u *Updater) Invoke(
 		nil,
 		wfKey,
 		func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
-			ms := lease.GetMutableState()
-			updateReg := lease.GetContext().UpdateRegistry(ctx)
-			return u.ApplyRequest(ctx, updateReg, ms)
+			return u.ApplyRequestWithLease(ctx, lease)
 		},
 		nil,
 		u.shardCtx,
@@ -166,6 +165,23 @@ func (u *Updater) prepareWorkflowHeartbeatNotification(ms historyi.MutableState)
 		return
 	}
 	u.whnSnapshot = notification
+}
+
+// ApplyRequestWithLease applies an Update to an existing workflow and may
+// release the lease early when an in-flight limit rejects admission.
+func (u *Updater) ApplyRequestWithLease(
+	ctx context.Context,
+	lease api.WorkflowLease,
+) (*api.UpdateWorkflowAction, error) {
+	action, err := u.ApplyRequest(ctx, lease.GetContext().UpdateRegistry(ctx), lease.GetMutableState())
+	if limitErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err); ok &&
+		limitErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT &&
+		!lease.GetContext().IsDirty() {
+		// Releasing with the admission error would clear the registry and abort
+		// pending Updates.
+		lease.GetReleaseFn()(nil)
+	}
+	return action, err
 }
 
 func (u *Updater) ApplyRequest(

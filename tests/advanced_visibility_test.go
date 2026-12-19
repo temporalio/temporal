@@ -2569,7 +2569,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_VersionedWorke
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), startOptions, workflowType)
 	s.NoError(err)
 
-	<-startedCh
+	s.Rcv(startedCh)
 	w1.Stop()
 
 	// Verify first WFT was processed by our v1 worker
@@ -2610,7 +2610,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_VersionedWorke
 	var canError *workflow.ContinueAsNewError
 	s.ErrorAs(err, &canError)
 
-	secondRunId := <-startedCh
+	secondRunID := s.Rcv(startedCh)
 
 	// Verify both workers appear in the search attribute for first run in chain
 	buildIDs := s.getBuildIds(env, &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()})
@@ -2624,7 +2624,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_VersionedWorke
 	err = env.SdkClient().SignalWorkflow(s.Context(), id, "", "continue", nil)
 	s.NoError(err)
 
-	run = env.SdkClient().GetWorkflow(s.Context(), id, secondRunId)
+	run = env.SdkClient().GetWorkflow(s.Context(), id, secondRunID)
 	err = run.GetWithOptions(s.Context(), nil, sdkclient.WorkflowRunGetOptions{DisableFollowingRuns: true})
 	s.ErrorAs(err, &canError)
 
@@ -2710,7 +2710,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnReset() {
 	s.ErrorAs(err, &canError)
 
 	// Confirm first WFT is complete before resetting
-	<-startedCh
+	s.Rcv(startedCh)
 
 	resetResult, err := env.SdkClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
 		Namespace:                 env.Namespace().String(),

@@ -1433,15 +1433,15 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 			},
 		})
 	}
-	<-activityStartedSignal // wait for the activity to start
+	s.Rcv(activityStartedSignal) // wait for the activity to start
 
 	// Verify that the worker identity is empty.
 	descRespBeforeHeartbeat, err := describeWorkflowExecution()
 	s.NoError(err)
 	s.Empty(descRespBeforeHeartbeat.PendingActivities[0].LastWorkerIdentity)
 
-	heartbeatSignalChan <- true // ask the activity to send a heartbeat.
-	<-heartbeatSignalChan       // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
+	s.Snd(heartbeatSignalChan, true) // ask the activity to send a heartbeat.
+	s.Rcv(heartbeatSignalChan)       // wait for the heartbeat to be sent (to prevent the test from racing to describe the workflow before the heartbeat is sent)
 
 	// Verify that the worker identity is set now.
 	descRespAfterHeartbeat, err := describeWorkflowExecution()
@@ -1449,7 +1449,7 @@ func (s *ActivityTestSuite) TestActivityHeartBeat_RecordIdentity() {
 	s.Equal(workerIdentity, descRespAfterHeartbeat.PendingActivities[0].LastWorkerIdentity)
 
 	// unblock the activity task
-	endActivityTask <- true
+	s.Snd(endActivityTask, true)
 
 	// ensure that the workflow is complete.
 	_, err = poller.PollAndProcessWorkflowTask(testcore.WithDumpHistory)
@@ -1471,7 +1471,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteForceCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)
@@ -1503,7 +1503,7 @@ func (s *ActivityTestSuite) TestActivityTaskCompleteRejectCompletion() {
 	}
 	run, err := env.SdkClient().ExecuteWorkflow(s.Context(), workflowOptions, wf)
 	s.NoError(err)
-	ai := <-activityInfo
+	ai := s.Rcv(activityInfo)
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
 		require.NoError(t, err)
