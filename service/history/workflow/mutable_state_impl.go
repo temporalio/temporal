@@ -126,7 +126,7 @@ var (
 	ErrPinnedWorkflowCannotTransition = serviceerror.NewInternal("unable to start transition on pinned workflows")
 
 	errUpdateNotFound    = serviceerror.NewNotFound("update not found")
-	errUpdateNotComplete = serviceerror.NewInternal("update has not completed")
+	errUpdateNotComplete = update.ErrUpdateNotCompleted
 
 	timeZeroUTC = time.Unix(0, 0).UTC()
 )

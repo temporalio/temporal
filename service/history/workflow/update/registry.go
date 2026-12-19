@@ -209,42 +209,75 @@ func NewRegistry(
 	}
 
 	r.store.VisitUpdates(func(updID string, updInfo *persistencespb.UpdateInfo) {
-		if updInfo.GetAdmission() != nil {
-			// An Update entry in the Registry may have a request payload: we use this to write the payload to an
-			// UpdateAccepted event, in the event that the Update is accepted. However, when populating the registry
-			// from mutable state, we do not have access to Update request payloads. In this situation it is correct
-			// to create a registry entry in state Admitted with a nil payload for the following reason: the fact
-			// that we have encountered an UpdateInfo in stateAdmitted in mutable state implies that there is an
-			// UpdateAdmitted event in history; and when there is an UpdateAdmitted event in history, we will not
-			// attempt to write the request payload to the UpdateAccepted event, since the request payload is
-			// already present in the UpdateAdmitted event.
-			r.updates[updID] = newAdmitted(
-				updID,
-				nil,
-				r.remover(updID),
-				withInstrumentation(&r.instrumentation),
-				withNexusSerializationContext(updInfo.GetNexusSerializationContext()),
-			)
-		} else if acc := updInfo.GetAcceptance(); acc != nil {
-			u := newAccepted(
-				updID,
-				acc.EventId,
-				r.remover(updID),
-				withInstrumentation(&r.instrumentation),
-				withNexusSerializationContext(updInfo.GetNexusSerializationContext()),
-			)
-			if !r.store.IsWorkflowExecutionRunning() {
-				// If the Workflow is completed, accepted Update will never be completed
-				// and therefore must be aborted.
-				// The corresponding error or failure will be returned as an Update result.
-				u.abort(AbortReasonWorkflowCompleted, effect.Immediate(context.Background()))
-			}
-			r.updates[updID] = u
+		if upd := r.fromStore(updID, updInfo); upd != nil {
+			r.updates[updID] = upd
 		} else if updInfo.GetCompletion() != nil {
 			r.completedCount++
 		}
 	})
 	return r
+}
+
+// fromStore builds the in-memory entry for an Update that the store has in stateAdmitted or
+// stateAccepted. It returns nil for a completed Update (which has no in-memory entry).
+func (r *registry) fromStore(updID string, updInfo *persistencespb.UpdateInfo) *Update {
+	if updInfo.GetAdmission() != nil {
+		// An Update entry in the Registry may have a request payload: we use this to write the payload to an
+		// UpdateAccepted event, in the event that the Update is accepted. However, when populating the registry
+		// from mutable state, we do not have access to Update request payloads. In this situation it is correct
+		// to create a registry entry in state Admitted with a nil payload for the following reason: the fact
+		// that we have encountered an UpdateInfo in stateAdmitted in mutable state implies that there is an
+		// UpdateAdmitted event in history; and when there is an UpdateAdmitted event in history, we will not
+		// attempt to write the request payload to the UpdateAccepted event, since the request payload is
+		// already present in the UpdateAdmitted event.
+		return newAdmitted(
+			updID,
+			nil,
+			r.remover(updID),
+			withInstrumentation(&r.instrumentation),
+			withNexusSerializationContext(updInfo.GetNexusSerializationContext()),
+		)
+	}
+	if acc := updInfo.GetAcceptance(); acc != nil {
+		u := newAccepted(
+			updID,
+			acc.EventId,
+			r.remover(updID),
+			withInstrumentation(&r.instrumentation),
+			withNexusSerializationContext(updInfo.GetNexusSerializationContext()),
+		)
+		if !r.store.IsWorkflowExecutionRunning() {
+			// If the Workflow is completed, accepted Update will never be completed
+			// and therefore must be aborted.
+			// The corresponding error or failure will be returned as an Update result.
+			u.abort(AbortReasonWorkflowCompleted, effect.Immediate(context.Background()))
+		}
+		return u
+	}
+	return nil
+}
+
+// loadFromStore adds the in-memory entry for an Update that the store has but the registry does not.
+// That happens when an UpdateInfo is written to the store without going through the registry after
+// the registry was built: an UpdateAdmitted event reapplied during conflict resolution (the NDC
+// transaction manager builds the registry, then the events reapplier writes to mutable state) is the
+// known case. Without this the Update would be unreachable through the registry until the workflow
+// context is reloaded, and Find would report it as completed with the store's ErrUpdateNotCompleted.
+func (r *registry) loadFromStore(id string) *Update {
+	var upd *Update
+	r.store.VisitUpdates(func(updID string, updInfo *persistencespb.UpdateInfo) {
+		if updID == id && upd == nil {
+			upd = r.fromStore(updID, updInfo)
+		}
+	})
+	if upd == nil {
+		return nil
+	}
+	if r.updates == nil {
+		r.updates = make(map[string]*Update)
+	}
+	r.updates[id] = upd
+	return upd
 }
 
 func (r *registry) FindOrCreate(ctx context.Context, id string) (*Update, bool, error) {
@@ -501,6 +534,17 @@ func (r *registry) Find(ctx context.Context, id string) *Update {
 	// Swallow NotFound error because it means that Update doesn't exist.
 	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 		return nil
+	}
+
+	// The store has the Update in stateAdmitted or stateAccepted, but this registry does not: it was
+	// built before the store learned about the Update. Load it rather than reporting a completed
+	// Update with an Internal error.
+	if errors.Is(err, ErrUpdateNotCompleted) {
+		if upd := r.loadFromStore(id); upd != nil {
+			return upd
+		}
+		// Not expected (the store just said the Update exists): report it as in progress, retryable.
+		err = errUpdateNotLoaded
 	}
 
 	// Other errors go to the future of completed Update,
