@@ -3,6 +3,7 @@ package failpointclient
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -112,4 +113,34 @@ func (r *recordRPC) RemoveAllFailpoints(_ context.Context, req *failpointservice
 func (r *recordRPC) ApplyRules(_ context.Context, req *failpointservicev1.ApplyRulesRequest, _ ...grpc.CallOption) (*failpointservicev1.ApplyRulesResponse, error) {
 	r.ids = append(r.ids, req.GetRequestId())
 	return &failpointservicev1.ApplyRulesResponse{}, nil
+}
+
+func (s *listSuite) TestListRejectsRepeatedToken() {
+	client := &Client{rpc: &listRPC{pages: map[string]*failpointservicev1.ListFailpointsResponse{
+		"":       {NextPageToken: "first"},
+		"first":  {NextPageToken: "second"},
+		"second": {NextPageToken: "first"},
+	}}}
+	keys, err := client.List(s.Context())
+	s.ErrorIs(err, failpointcontrol.ErrInvalidArgument)
+	s.Nil(keys)
+}
+
+func (s *listSuite) TestListLimitsPages() {
+	rpc := &unendingListRPC{}
+	client := &Client{rpc: rpc}
+	keys, err := client.List(s.Context())
+	s.ErrorIs(err, failpointcontrol.ErrLimit)
+	s.Nil(keys)
+	s.Equal(10_000, rpc.calls)
+}
+
+type unendingListRPC struct {
+	failpointservicev1.FailpointServiceClient
+	calls int
+}
+
+func (r *unendingListRPC) ListFailpoints(context.Context, *failpointservicev1.ListFailpointsRequest, ...grpc.CallOption) (*failpointservicev1.ListFailpointsResponse, error) {
+	r.calls++
+	return &failpointservicev1.ListFailpointsResponse{NextPageToken: strconv.Itoa(r.calls)}, nil
 }
