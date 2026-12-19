@@ -35,6 +35,6 @@ func ClaimAfter[T any](f *Failpoint[T], arg any, between func()) (done bool) {
 	options, revision := f.predicates()
 	matches := options.matches(arg)
 	between()
-	_, _, _, done = f.claim(context.Background(), revision, matches)
+	_, _, _, done, _ = f.claim(context.Background(), revision, matches)
 	return done
 }

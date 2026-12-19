@@ -749,16 +749,16 @@ func (s *failpointSuite) TestGate() {
 		})
 	})
 
-	s.Run("does not show an execution whose context ended before it arrived", func(s *failpointSuite) {
+	s.Run("an execution whose context ended before arrival leaves a once block armed", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
-			gate := fp.Block()
+			gate := fp.Block(failpoint.Once)
 			defer fp.Disable()
 
 			ended, cancel := context.WithCancel(s.Context())
 			cancel()
 			s.ErrorIs(testFault.Fail(ended, registry), context.Canceled)
-			s.EqualValues(1, fp.TotalFires())
+			s.Zero(fp.TotalFires())
 
 			// Nothing is held, so neither a wait nor a release finds the execution.
 			s.ErrorIs(gate.WaitBlocked(ended), context.Canceled)
@@ -769,6 +769,31 @@ func (s *failpointSuite) TestGate() {
 			default:
 			}
 			gate.UnblockOne(errBoom)
+
+			done := make(chan error, 1)
+			ctx := s.Context()
+			go func() { done <- testFault.Fail(ctx, registry) }()
+			s.NoError(gate.WaitBlocked(ctx))
+			gate.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(done), errBoom)
+			s.EqualValues(1, fp.TotalFires())
+		})
+	})
+
+	s.Run("cancellation while held counts and retires a once block", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(testFault)
+			gate := fp.Block(failpoint.Once)
+			ctx, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- testFault.Fail(ctx, registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+
+			cancel()
+			s.ErrorIs(s.Rcv(done), context.Canceled)
+			s.EqualValues(1, fp.TotalFires())
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
 		})
 	})
 

@@ -136,7 +136,7 @@ func (f *Failpoint[T]) CallWith[A any](fn func(context.Context, A) T, opts ...Op
 // Block holds executions so that a test can step them through: it waits until executions are held with
 // [Gate.WaitBlocked] or [Gate.Blocked], and releases them one at a time or all at once, with an error
 // or none. An execution stays held until it is released, the failpoint is disabled or reconfigured, or its
-// context ends.
+// context ends. An execution whose context has already ended when it arrives does not fire.
 func (f *Failpoint[T]) Block(opts ...Option) *Gate {
 	gate := &Gate{}
 	f.configure(actionConfig[T]{action: ActionBlock, gate: gate}, opts...)
@@ -192,7 +192,10 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
 // another registration.
 func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
-	config, waiter, applies := f.begin(ctx, arg)
+	config, waiter, applies, err := f.begin(ctx, arg)
+	if err != nil {
+		return value, applies, err
+	}
 	if config.action == ActionNone {
 		return value, applies, nil
 	}
@@ -238,12 +241,12 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	}
 }
 
-func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *gateWaiter, bool) {
+func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *gateWaiter, bool, error) {
 	for {
 		options, revision := f.predicates()
 		matches := options.matches(arg)
-		if config, waiter, applies, done := f.claim(ctx, revision, matches); done {
-			return config, waiter, applies
+		if config, waiter, applies, done, err := f.claim(ctx, revision, matches); done {
+			return config, waiter, applies, err
 		}
 	}
 }
@@ -261,24 +264,27 @@ func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
 // claim returns the configuration for an execution and claims one of its fires. It reports false if the
 // configuration changed since predicates returned it, even one that had no predicates, so that the
 // caller evaluates the predicates of the new configuration.
-func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool) (config actionConfig[T], waiter *gateWaiter, applies, done bool) {
+func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool) (config actionConfig[T], waiter *gateWaiter, applies, done bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if revision != f.revision {
-		return config, nil, false, false
+		return config, nil, false, false, nil
 	}
 	if !matches {
-		return config, nil, false, true
+		return config, nil, false, true, nil
 	}
 	config = f.config
 	if config.action == ActionNone {
 		applies = !f.spent.Load()
-		return config, nil, applies, true
+		return config, nil, applies, true, nil
+	}
+	if config.gate != nil {
+		waiter, err = config.gate.arrive(ctx)
+		if err != nil {
+			return config, nil, true, true, err
+		}
 	}
 	f.totalFires.Add(1)
-	if config.gate != nil {
-		waiter = config.gate.arrive(ctx)
-	}
 	if f.remaining != 1 {
 		config.onLastFire = nil
 	}
@@ -293,8 +299,7 @@ func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool)
 			}
 		}
 	}
-	return config, waiter, true, true
-
+	return config, waiter, true, true, nil
 }
 
 // errorOf returns v as an error, or nil if it is not one.

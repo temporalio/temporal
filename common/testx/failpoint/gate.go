@@ -109,21 +109,20 @@ func (g *Gate) endedLocked() bool {
 	return g.closed || (g.exhausted && len(g.pending) == 0)
 }
 
-func (g *Gate) arrive(ctx context.Context) *gateWaiter {
+func (g *Gate) arrive(ctx context.Context) (*gateWaiter, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		// The execution is over before it is held, so it is never visible to the test.
+		return nil, err
+	}
 	w := &gateWaiter{
 		ctx:    ctx,
 		result: make(chan gateResult, 1),
 	}
-	if err := ctx.Err(); err != nil {
-		// The execution is over before it is held, so it is never visible to the test.
-		w.result <- gateResult{err: err}
-		return w
-	}
 	g.pending = append(g.pending, w)
 	g.notify()
-	return w
+	return w, nil
 }
 
 // wait holds the execution of w. injected reports that a release gave the execution an error, which is then

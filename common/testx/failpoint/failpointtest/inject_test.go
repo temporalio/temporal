@@ -1,6 +1,7 @@
 package failpointtest_test
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"slices"
@@ -125,6 +126,18 @@ func (s *injectSuite) TestInject() {
 		fp := failpointtest.Inject(rec, registry, faultKey)
 		fp.Return(nil, failpoint.When(func(arg string) bool { return arg == "match" }))
 		s.NoError(faultKey.FailWith(s.Context(), registry, "miss"))
+
+		rec.finish()
+		s.True(rec.failed)
+	})
+
+	s.Run("fails the test if a block only sees an already canceled context", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		failpointtest.Inject(rec, registry, faultKey).Block(failpoint.Once)
+		ctx, cancel := context.WithCancel(s.Context())
+		cancel()
+		s.ErrorIs(faultKey.Fail(ctx, registry), context.Canceled)
 
 		rec.finish()
 		s.True(rec.failed)
