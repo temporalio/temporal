@@ -1,7 +1,9 @@
 package failpointrules
 
 import (
+	"errors"
 	"testing"
+	"testing/synctest"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -14,7 +16,8 @@ import (
 )
 
 var (
-	testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
+	testKey      = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
+	testDelayKey = failpoint.NewFaultKey("failpointrules.delay", "A key for holding calls during shutdown.")
 )
 
 func rulesValue(seed any, key string, fireProbability any) map[string]any {
@@ -117,6 +120,7 @@ func (s *applierSuite) TestApplier() {
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 1))
 		s.NoError(a.watcher.Update())
 		s.False(testKey.Trip(s.Context(), registry))
+		s.NoError(a.stop(s.Context()))
 	})
 }
 
@@ -132,6 +136,7 @@ func (s *applierSuite) TestModuleWithoutRegistry() {
 			fx.Annotate(log.NewNoopLogger(), fx.As(new(log.Logger))),
 		),
 		Module,
+		StopBeforeDrain,
 	)
 	// Without failpoints the setting is not even read, so an invalid value is ignored.
 	app.RequireStart()
@@ -159,4 +164,55 @@ func (s *applierSuite) TestModuleAppliesTheRulesWhenTheServerStarts() {
 	s.True(testKey.Trip(s.Context(), registry))
 	app.RequireStop()
 	s.False(testKey.Trip(s.Context(), registry))
+}
+
+func (s *applierSuite) TestModuleStopsBeforeServiceDrain() {
+	s.Synctest(func(s *applierSuite) {
+		client := dynamicconfig.NewMemoryClient()
+		client.OverrideSetting(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
+			Rules: []failpoint.RuleSpec{{
+				Key:                   testDelayKey.Name(),
+				ActivationProbability: new(1.0),
+				FireProbability:       new(1.0),
+				Delay:                 &failpoint.DelaySpec{Min: new("1h"), Max: new("1h")},
+			}},
+		})
+		registry := failpointtest.NewRegistry(s.T())
+		done := make(chan error, 1)
+		ctx := s.Context()
+		app := fxtest.New(s.T(),
+			fx.Supply(
+				registry,
+				fx.Annotate(client, fx.As(new(dynamicconfig.Client))),
+				fx.Annotate(log.NewNoopLogger(), fx.As(new(log.Logger))),
+			),
+			Module,
+			fx.Invoke(func(lc fx.Lifecycle) {
+				lc.Append(fx.StopHook(func() error {
+					synctest.Wait()
+					select {
+					case err := <-done:
+						if err != nil {
+							return err
+						}
+					default:
+						return errors.New("configured delay still holds a call at service drain")
+					}
+					client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 1))
+					synctest.Wait()
+					if registry.Configured() {
+						return errors.New("a config update installed rules during service drain")
+					}
+					return nil
+				}))
+			}),
+			StopBeforeDrain,
+		)
+		app.RequireStart()
+		go func() { done <- testDelayKey.Fail(ctx, registry) }()
+		synctest.Wait()
+		s.Empty(done, "the configured delay should hold the call before shutdown")
+		app.RequireStop()
+		s.False(registry.Configured())
+	})
 }
