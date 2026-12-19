@@ -84,6 +84,17 @@ func contextScope(ctx context.Context) Scope {
 func scopeWithContext(ctx context.Context, explicit Scope) Scope {
 	ambient := contextScope(ctx)
 	if len(ambient) == 0 {
+		if len(explicit) <= 1 {
+			return explicit
+		}
+		// The common case with distinct dimensions needs no copy.
+		for i, value := range explicit {
+			if slices.ContainsFunc(explicit[:i], func(prior ScopeValue) bool {
+				return prior.dimension == value.dimension
+			}) {
+				return mergeScope(nil, explicit)
+			}
+		}
 		return explicit
 	}
 	if len(explicit) == 0 {
