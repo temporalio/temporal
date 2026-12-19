@@ -23,7 +23,8 @@ enum FailpointKeyKind {
 
 enum FailpointKeyClass {
   FAILPOINT_KEY_CLASS_UNSPECIFIED = 0;
-  FAILPOINT_KEY_CLASS_CHAOS = 1;
+  // The key is eligible for wildcard rules.
+  FAILPOINT_KEY_CLASS_WILDCARD = 1;
   FAILPOINT_KEY_CLASS_EXACT_ONLY = 2;
 }
 
@@ -35,6 +36,14 @@ enum FailpointAction {
   FAILPOINT_ACTION_PANIC = 4;
   FAILPOINT_ACTION_PAUSE = 5;
   FAILPOINT_ACTION_CALL = 6;
+}
+
+enum FailpointRegistrationOwner {
+  FAILPOINT_REGISTRATION_OWNER_UNSPECIFIED = 0;
+  // The process installed the registration in a test or in startup code. Control cannot remove it.
+  FAILPOINT_REGISTRATION_OWNER_PROCESS = 1;
+  // The registration was installed through this service.
+  FAILPOINT_REGISTRATION_OWNER_CONTROL = 2;
 }
 
 // Target selects a declared key and an exact registration scope.
@@ -58,6 +67,11 @@ message Registration {
   FailpointRecurrence recurrence = 4;
   // Fires left of a finite action, for TIMES and ONCE. Zero for an unlimited or a disabled action.
   int32 remaining_fires = 5;
+  // Whether the action has used up its fires. Disabled registrations still match.
+  // A spent registration no longer matches, so a broader registration can apply.
+  bool spent = 6;
+  // Who installed the registration.
+  FailpointRegistrationOwner owner = 7;
 }
 
 // FailpointInfo describes a declared key and all registrations for it.
@@ -82,7 +96,8 @@ message InjectReturnRequest {
   // A name from the declared error catalog. Set exactly one of error_name and error_message.
   google.protobuf.StringValue error_name = 3;
   // A free-form error message. Set exactly one of error_name and error_message.
-  google.protobuf.StringValue error_message = 4; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  google.protobuf.StringValue error_message = 4;
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 5;
 }
@@ -93,7 +108,8 @@ message InjectBlockRequest {
   // The key and scope of the registration.
   Target target = 1;
   // Set to ONCE or ALWAYS.
-  FailpointRecurrence recurrence = 2; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  FailpointRecurrence recurrence = 2;
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 3;
 }
@@ -128,7 +144,8 @@ message InjectPanicRequest {
   // Set to ONCE or ALWAYS.
   FailpointRecurrence recurrence = 2;
   // The message of the injected panic error.
-  string message = 3; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  string message = 3;
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 4;
 }
@@ -141,7 +158,8 @@ message InjectPauseRequest {
   // Set to ONCE or ALWAYS.
   FailpointRecurrence recurrence = 2;
   // The positive length of the pause.
-  google.protobuf.Duration duration = 3; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  google.protobuf.Duration duration = 3;
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 4;
 }
@@ -152,23 +170,31 @@ message EnableSwitchRequest {
   // The key and scope of the registration.
   Target target = 1;
   // Set to ONCE or ALWAYS.
-  FailpointRecurrence recurrence = 2; // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
+  FailpointRecurrence recurrence = 2;
+  // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 3;
 }
 
 message EnableSwitchResponse {}
 
-message DisableFailpointRequest {
+message RemoveFailpointRequest {
   // The key and scope of the registration.
   Target target = 1;
+  // Makes a retry of the request safe. The service ignores a request whose ID it already handled
+  // and rejects reuse of an ID for a different request. Empty turns this off.
+  string request_id = 2;
 }
 
-message DisableFailpointResponse {}
+message RemoveFailpointResponse {}
 
-message DisableAllFailpointsRequest {}
+message RemoveAllFailpointsRequest {
+  // Makes a retry of the request safe. The service ignores a request whose ID it already handled
+  // and rejects reuse of an ID for a different request. Empty turns this off.
+  string request_id = 1;
+}
 
-message DisableAllFailpointsResponse {}
+message RemoveAllFailpointsResponse {}
 
 message ListFailpointsRequest {
   // Maximum keys to return. The default is 50 and the maximum is 100.
@@ -187,6 +213,9 @@ message ListFailpointsResponse {
 message ApplyRulesRequest {
   // The data form of a failpoint rule set as a JSON object. Empty input or an empty rule set clears the rules.
   string rules_json = 1;
+  // Makes a retry of the request safe. The service ignores a request whose ID it already handled
+  // and rejects reuse of an ID for a different request. Empty turns this off.
+  string request_id = 2;
 }
 
 message ApplyRulesResponse {}
@@ -194,6 +223,7 @@ message ApplyRulesResponse {}
 // FailpointService controls the failpoint registry of the process that receives the request.
 // It is for test environments only: whoever can reach it can change failpoints, hold or release
 // executions, or panic the process.
+// The service rejects unsupported combinations with INVALID_ARGUMENT.
 service FailpointService {
   // Configures a fault key to return an error.
   rpc InjectReturn(InjectReturnRequest) returns (InjectReturnResponse);
@@ -202,10 +232,12 @@ service FailpointService {
   rpc InjectBlock(InjectBlockRequest) returns (InjectBlockResponse);
 
   // Waits for the specified block to be reached.
+  // Equivalent to Control.WaitBlocked and Gate.WaitBlocked.
   rpc AwaitBlock(AwaitBlockRequest) returns (AwaitBlockResponse);
 
   // Releases the longest-waiting execution held by the block registration at the exact target scope.
   // The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+  // Equivalent to Control.UnblockOne and Gate.UnblockOne.
   rpc UnblockFailpoint(UnblockFailpointRequest) returns (UnblockFailpointResponse);
 
   // Configures a fault key to panic with the given message.
@@ -217,11 +249,11 @@ service FailpointService {
   // Turns on a switch key.
   rpc EnableSwitch(EnableSwitchRequest) returns (EnableSwitchResponse);
 
-  // Removes the remote registration for the specified key and scope.
-  rpc DisableFailpoint(DisableFailpointRequest) returns (DisableFailpointResponse);
+  // Removes the control-owned registration for the specified key and scope using Registry.Delete.
+  rpc RemoveFailpoint(RemoveFailpointRequest) returns (RemoveFailpointResponse);
 
-  // Removes all remote registrations from this process.
-  rpc DisableAllFailpoints(DisableAllFailpointsRequest) returns (DisableAllFailpointsResponse);
+  // Removes all control-owned registrations from this process using Registry.Delete.
+  rpc RemoveAllFailpoints(RemoveAllFailpointsRequest) returns (RemoveAllFailpointsResponse);
 
   // Lists a page of declared keys and their matching registry entries.
   rpc ListFailpoints(ListFailpointsRequest) returns (ListFailpointsResponse);
