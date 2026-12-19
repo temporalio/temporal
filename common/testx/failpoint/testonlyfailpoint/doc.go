@@ -9,6 +9,7 @@
 // Without test_dep, the key constructors return zero values. [DeclareError] returns
 // the original error in both builds. These functions declare in the core failpoint catalog only
 // with test_dep.
+// [New] requires the test_dep build tag and panics without it.
 // The failpoint package provides [failpoint.Keys], [failpoint.LookupKey], and
 // [failpoint.Registry.KeyRegistrations] outside this guarded API.
 // Whole-call instrumentation uses [failpoint.Wrapper] and [failpoint.Wrapper2] from the core
