@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"slices"
 	"sync"
 
@@ -30,13 +31,16 @@ func (r *registrations) options(target target, handle failpoint.Handle, once boo
 	if !once {
 		return nil
 	}
-	return []failpoint.Option{failpoint.Once, failpoint.OnLastFire(func() { r.disable(target, handle) })}
+	return []failpoint.Option{failpoint.Once, failpoint.OnLastFire(func() { _ = r.disable(context.Background(), target, handle) })}
 }
 
-func (r *registrations) set(target target, handle failpoint.Handle, gate *failpoint.Gate) error {
+func (r *registrations) set(ctx context.Context, target target, handle failpoint.Handle, gate *failpoint.Gate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.closed {
 		return failpointcontrol.ErrClosed
 	}
@@ -94,14 +98,17 @@ func (r *registrations) trySet(target target, handle failpoint.Handle, entries [
 	return r.registry.CompareAndSet(handle, target.matcher, expected)
 }
 
-func (r *registrations) disable(target target, expected failpoint.Handle) {
+func (r *registrations) disable(ctx context.Context, target target, expected failpoint.Handle) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	entries := r.owned[target.key.Name]
 	i := indexOf(entries, target.matcher)
 	if i < 0 || (expected != nil && entries[i].handle != expected) {
-		return
+		return nil
 	}
 	entries[i].remove()
 	if len(entries) == 1 {
@@ -110,11 +117,15 @@ func (r *registrations) disable(target target, expected failpoint.Handle) {
 		r.owned[target.key.Name] = slices.Delete(entries, i, i+1)
 	}
 	r.count--
+	return nil
 }
 
-func (r *registrations) disableAll(closeController bool) {
+func (r *registrations) disableAll(ctx context.Context, closeController bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	r.closed = r.closed || closeController
 	for _, entries := range r.owned {
@@ -124,14 +135,32 @@ func (r *registrations) disableAll(closeController bool) {
 	}
 	clear(r.owned)
 	r.count = 0
+	return nil
 }
 
 func (r *registrations) blockGate(target target) *failpoint.Gate {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.blockGateLocked(target)
+}
+
+func (r *registrations) unblockOne(ctx context.Context, target target, injected error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gate := r.blockGateLocked(target)
+	if gate == nil || !gate.UnblockOne(injected) {
+		return failpointcontrol.ErrNotBlocked
+	}
+	return nil
+}
+
+func (r *registrations) blockGateLocked(target target) *failpoint.Gate {
 	entries := r.owned[target.key.Name]
 	i := indexOf(entries, target.matcher)
-	if i >= 0 && entries[i].gate != nil && r.registry.Get(target.key.Fault, target.matcher) == entries[i].handle {
+	if i >= 0 && entries[i].gate != nil && r.isCurrent(target.key, entries[i]) {
 		return entries[i].gate
 	}
 	return nil

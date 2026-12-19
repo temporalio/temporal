@@ -9,7 +9,13 @@ import (
 )
 
 // List returns the declared keys and current registration state in key name order.
-func (c *Controller) List(context.Context) ([]failpointcontrol.KeyState, error) {
+func (c *Controller) List(ctx context.Context, opts ...failpointcontrol.Option) ([]failpointcontrol.KeyState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := operationOptions("List", 0, opts); err != nil {
+		return nil, err
+	}
 	return c.ListKeys(failpoint.Keys()), nil
 }
 

@@ -13,7 +13,7 @@ var (
 	ErrProcessOwned    = errors.New("failpoint is registered by the process")
 	ErrLimit           = errors.New("failpoint control limit reached")
 	ErrClosed          = errors.New("failpoint control is shutting down")
-	ErrConflict        = errors.New("request_id was used for a different injection")
+	ErrConflict        = errors.New("request_id was used for a different operation")
 	ErrNotBlocked      = failpoint.ErrNotBlocked
 	ErrRulesOwned      = failpoint.ErrRulesOwned
 	ErrRulesClosed     = failpoint.ErrRulesClosed

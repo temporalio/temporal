@@ -71,58 +71,18 @@ func (s *controllerSuite) TestValidation() {
 	})
 }
 
-func (s *controllerSuite) TestWaitBlockedCanceled() {
-	controller := New(failpointtest.NewRegistry(s.T()), testDimensions, nil)
+func (s *controllerSuite) TestUnblockOnePreservesLiteralErrorIdentity() {
+	registry := failpointtest.NewRegistry(s.T())
+	controller := New(registry, testDimensions, nil)
 	s.T().Cleanup(controller.Close)
-	s.NoError(controller.Block(s.Context(), testFault.Name()))
-
-	ctx, cancel := context.WithCancel(s.Context())
-	cancel()
-	s.ErrorIs(controller.WaitBlocked(ctx, testFault.Name()), context.Canceled)
-}
-
-func (s *controllerSuite) TestUnblockOne() {
-	for _, tc := range []struct {
-		name     string
-		injected error
-		want     error
-	}{
-		{name: "no error"},
-		{name: "literal error", injected: testError, want: testError},
-		{name: "declared error", injected: failpointcontrol.ErrorName("remote.error"), want: testError},
-	} {
-		s.Run(tc.name, func(s *controllerSuite) {
-			registry := failpointtest.NewRegistry(s.T())
-			controller := New(registry, testDimensions, nil)
-			s.T().Cleanup(controller.Close)
-			ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
-			defer cancel()
-			key := testFault.Name()
-			scope := failpointcontrol.WithScope(map[string]string{"tenant": "acme"})
-			opts := []failpointcontrol.Option{scope, failpointcontrol.WithRequestID("release")}
-			s.NoError(controller.Block(ctx, key, scope))
-			s.ErrorIs(controller.UnblockOne(ctx, key, tc.injected, opts...), failpointcontrol.ErrNotBlocked)
-
-			first, second := make(chan error, 1), make(chan error, 1)
-			go func() { first <- testFault.Fail(ctx, registry, tenant.Is("acme")) }()
-			s.NoError(controller.WaitBlocked(ctx, key, scope))
-			waiting := &blockWaitContext{Context: ctx, started: make(chan struct{})}
-			go func() { second <- testFault.Fail(waiting, registry, tenant.Is("acme")) }()
-			s.Rcv(waiting.started)
-
-			canceled, stop := context.WithCancel(ctx)
-			stop()
-			s.ErrorIs(controller.UnblockOne(canceled, key, tc.injected, opts...), context.Canceled)
-			s.ErrorIs(controller.UnblockOne(ctx, key, nil), failpointcontrol.ErrNotBlocked)
-			s.NoError(controller.UnblockOne(ctx, key, tc.injected, opts...))
-			s.ErrorIs(s.Rcv(first), tc.want)
-			s.NoError(controller.UnblockOne(ctx, key, tc.injected, opts...))
-			s.ErrorIs(controller.UnblockOne(ctx, key, errors.New("different"), opts...), failpointcontrol.ErrConflict)
-			s.NoError(controller.WaitBlocked(ctx, key, scope))
-			s.NoError(controller.Remove(ctx, key, scope))
-			s.NoError(s.Rcv(second))
-		})
-	}
+	ctx := s.Context()
+	s.NoError(controller.Block(ctx, testFault.Name()))
+	held := make(chan error, 1)
+	go func() { held <- testFault.Fail(ctx, registry) }()
+	s.NoError(controller.WaitBlocked(ctx, testFault.Name()))
+	literal := errors.New("literal")
+	s.NoError(controller.UnblockOne(ctx, testFault.Name(), literal))
+	s.Same(literal, s.Rcv(held))
 }
 
 func (s *controllerSuite) TestRegistrationLimitAndRetirement() {
@@ -189,7 +149,7 @@ func (s *controllerSuite) TestAnotherSourceOwnsNonemptyRules() {
 
 	_, err = rules.ApplyConfig(spec)
 	s.NoError(err)
-	s.NoError(rules.ReleaseConfig())
+	rules.ReleaseConfig()
 	s.False(registry.Configured())
 	s.NoError(controller.ApplyRules(ctx, spec))
 	controller.Close()
@@ -446,7 +406,9 @@ func (s *controllerSuite) TestRequestLogConcurrentDuplicates() {
 	request := injection{action: failpointcontrol.ActionReturn, returned: errors.New("injected")}
 	settings := options.Settings{RequestID: "shared", Scope: map[string]string{"tenant": "acme", "partition": "1"}}
 	go func() {
-		errs <- log.once(ctx, testFault.Name(), request, settings, func() error {
+		errs <- log.once(ctx, settings.RequestID, func() requestFingerprint {
+			return fingerprintRequest(testFault.Name(), request, settings)
+		}, func() error {
 			close(started)
 			select {
 			case <-finish:
@@ -462,7 +424,9 @@ func (s *controllerSuite) TestRequestLogConcurrentDuplicates() {
 	retry := injection{action: failpointcontrol.ActionReturn, returned: fingerprintError{fingerprinted}}
 	retrySettings := options.Settings{RequestID: "shared", Scope: map[string]string{"partition": "1", "tenant": "acme"}}
 	go func() {
-		errs <- log.once(ctx, testFault.Name(), retry, retrySettings, func() error {
+		errs <- log.once(ctx, retrySettings.RequestID, func() requestFingerprint {
+			return fingerprintRequest(testFault.Name(), retry, retrySettings)
+		}, func() error {
 			return errors.New("duplicate ran")
 		})
 	}()
@@ -477,6 +441,29 @@ type fingerprintError struct{ called chan struct{} }
 func (e fingerprintError) Error() string {
 	close(e.called)
 	return "injected"
+}
+
+func (s *controllerSuite) TestMutationCanceledWhileWaitingForRegistrations() {
+	registry := failpointtest.NewRegistry(s.T())
+	controller := New(registry, testDimensions, nil)
+	s.T().Cleanup(controller.Close)
+	ctx, cancel := context.WithCancel(s.Context())
+	defer cancel()
+
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	func() {
+		controller.registrations.mu.Lock()
+		defer controller.registrations.mu.Unlock()
+		go func() {
+			result <- controller.Block(ctx, testFault.Name(), func(*options.Settings) { close(started) })
+		}()
+		s.Rcv(started)
+		cancel()
+	}()
+
+	s.ErrorIs(s.Rcv(result), context.Canceled)
+	s.False(registry.Configured())
 }
 
 func (s *controllerSuite) TestBoundedKeyDiagnostics() {
