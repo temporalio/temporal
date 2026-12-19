@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
-	"strings"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	controlstatus "go.temporal.io/testx/failpoint/internal/status"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -56,6 +57,11 @@ func (s *handlerSuite) TestWireValidation() {
 				Target: tc.target, Recurrence: tc.recurrence, ErrorName: tc.errorName, ErrorMessage: tc.errorMessage,
 			})
 			s.Equal(tc.code, status.Code(err))
+			cause := failpointcontrol.ErrInvalidArgument
+			if tc.code == codes.NotFound {
+				cause = failpointcontrol.ErrNotFound
+			}
+			s.ErrorIs(controlstatus.Decode(err), cause)
 			s.ErrorContains(err, tc.message)
 			s.False(registry.Configured())
 		})
@@ -77,6 +83,17 @@ func (s *handlerSuite) TestWireValidation() {
 			s.Equal(codes.InvalidArgument, status.Code(err))
 		})
 	}
+
+	s.Run("maximum duration", func(s *handlerSuite) {
+		maximum := time.Duration(math.MaxInt64)
+		duration, err := parseDuration(durationpb.New(maximum))
+		s.NoError(err)
+		s.Equal(maximum, duration)
+		_, err = New(failpointtest.NewRegistry(s.T())).InjectPause(s.Context(), &failpointservicev1.InjectPauseRequest{
+			Target: fault, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, Duration: durationpb.New(maximum),
+		})
+		s.NoError(err)
+	})
 }
 
 func (s *handlerSuite) TestRulesSeedPrecision() {
@@ -90,7 +107,8 @@ func (s *handlerSuite) TestMessageSizeLimits() {
 	controller := New(registry)
 	ctx := s.Context()
 	target := &failpointservicev1.Target{Key: testFault.Name()}
-	long := strings.Repeat("a", maxMessageBytes+1)
+	exact := strings.Repeat("é", maxMessageBytes/2)
+	long := exact + "a"
 
 	_, err := controller.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
 		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, ErrorMessage: wrapperspb.String(long),
@@ -105,6 +123,18 @@ func (s *handlerSuite) TestMessageSizeLimits() {
 
 	_, err = controller.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: `{"rules":[]}` + strings.Repeat(" ", maxRulesBytes)})
 	s.Equal(codes.InvalidArgument, status.Code(err))
+
+	_, err = controller.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
+		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, ErrorMessage: wrapperspb.String(exact),
+	})
+	s.NoError(err)
+	s.EqualError(testFault.Fail(ctx, registry), exact)
+	_, err = controller.InjectPanic(ctx, &failpointservicev1.InjectPanicRequest{
+		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, Message: exact,
+	})
+	s.NoError(err)
+	s.PanicsWithError(exact, func() { _ = testFault.Fail(ctx, registry) })
+
 }
 
 func (s *handlerSuite) TestAwaitBlockIsBounded() {
@@ -118,28 +148,53 @@ func (s *handlerSuite) TestAwaitBlockIsBounded() {
 
 	ctx, cancel := context.WithCancel(s.Context())
 	defer cancel()
+	firstCtx, cancelFirst := context.WithCancel(ctx)
+	defer cancelFirst()
 	var waiting sync.WaitGroup
-	errs := make(chan error, maxAwaiting)
-	for range maxAwaiting {
+	admitted := make(chan struct{}, maxAwaiting)
+	wait := func(ctx context.Context, result chan<- error) {
+		ctx = &admissionContext{Context: ctx, admitted: admitted}
 		waiting.Go(func() {
 			_, err := controller.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target})
-			errs <- err
+			result <- err
 		})
 	}
-	s.AwaitTrue(func() bool { return len(controller.awaiting) == maxAwaiting })
+	first := make(chan error, 1)
+	errs := make(chan error, maxAwaiting)
+	wait(firstCtx, first)
+	for range maxAwaiting - 1 {
+		wait(ctx, errs)
+	}
+	for range maxAwaiting {
+		s.Rcv(admitted)
+	}
 	_, err = controller.AwaitBlock(s.Context(), &failpointservicev1.AwaitBlockRequest{Target: target})
-	s.Equal(codes.ResourceExhausted, status.Code(err))
+	s.ErrorIs(controlstatus.Decode(err), failpointcontrol.ErrLimit)
 	_, err = controller.AwaitBlock(s.Context(), &failpointservicev1.AwaitBlockRequest{
 		Target: &failpointservicev1.Target{Key: "unknown"},
 	})
 	s.Equal(codes.NotFound, status.Code(err))
 
+	cancelFirst()
+	s.Equal(codes.Canceled, status.Code(s.Rcv(first)))
+	wait(ctx, errs)
+	s.Rcv(admitted)
 	cancel()
 	s.Join(&waiting)
 	for range maxAwaiting {
 		s.Equal(codes.Canceled, status.Code(s.Rcv(errs)))
 	}
-	s.AwaitTrue(func() bool { return len(controller.awaiting) == 0 })
+}
+
+type admissionContext struct {
+	context.Context
+	admitted chan<- struct{}
+	once     sync.Once
+}
+
+func (c *admissionContext) Done() <-chan struct{} {
+	c.once.Do(func() { c.admitted <- struct{}{} })
+	return c.Context.Done()
 }
 
 func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
@@ -167,7 +222,7 @@ func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	retry.Target = &failpointservicev1.Target{Key: "different-key"}
 	_, err = controller.InjectReturn(ctx, retry)
 	s.Equal(codes.InvalidArgument, status.Code(err))
-	s.ErrorContains(err, "different injection")
+	s.ErrorContains(err, "different operation")
 
 	retry.Target = request.GetTarget()
 	retry.ErrorMessage = wrapperspb.String("different error")
@@ -233,6 +288,7 @@ func (s *handlerSuite) TestControlStatus() {
 		{"limit", failpointcontrol.ErrLimit, codes.ResourceExhausted},
 		{"closing", failpointcontrol.ErrClosed, codes.Unavailable},
 		{"no block", failpointcontrol.ErrNotBlocked, codes.FailedPrecondition},
+		{"process owned", failpointcontrol.ErrProcessOwned, codes.FailedPrecondition},
 		{"owned", failpointcontrol.ErrRulesOwned, codes.FailedPrecondition},
 		{"closed", failpointcontrol.ErrRulesClosed, codes.Unavailable},
 		{"conflict", failpointcontrol.ErrConflict, codes.InvalidArgument},
@@ -242,13 +298,16 @@ func (s *handlerSuite) TestControlStatus() {
 		{"unknown", errors.New("disk full"), codes.Internal},
 	} {
 		s.Run(tc.name, func(s *handlerSuite) {
-			err := controlStatus(tc.err)
+			err := controlstatus.Encode(tc.err)
 			s.Equal(tc.code, status.Code(err))
 			message := tc.err.Error()
 			if original, ok := status.FromError(tc.err); ok {
 				message = original.Message()
 			}
 			s.Equal(message, status.Convert(err).Message())
+			if tc.code != codes.Internal {
+				s.ErrorIs(controlstatus.Decode(err), tc.err)
+			}
 		})
 	}
 }
@@ -280,7 +339,7 @@ func (s *handlerSuite) TestSharedRuleController() {
 	service.Close()
 	service.Close()
 	s.True(configuredSwitch.Trip(ctx, registry), "closing the service leaves configured rules in place")
-	s.NoError(rules.ReleaseConfig())
+	rules.ReleaseConfig()
 	_, err = service.ApplyRules(ctx, request)
 	s.Equal(codes.Unavailable, status.Code(err))
 }
@@ -292,4 +351,11 @@ func (s *handlerSuite) TestRuleControllerMustUseSameRegistry() {
 	s.PanicsWithValue("failpoint control: rule controller and control must use the same registry", func() {
 		New(registry, WithRuleController(rules))
 	})
+}
+
+func (s *handlerSuite) TestUnmarkedStatusesStayUnwrapped() {
+	for _, code := range []codes.Code{codes.NotFound, codes.InvalidArgument, codes.ResourceExhausted, codes.FailedPrecondition, codes.Canceled} {
+		err := status.Error(code, "upstream")
+		s.Same(err, controlstatus.Decode(err))
+	}
 }

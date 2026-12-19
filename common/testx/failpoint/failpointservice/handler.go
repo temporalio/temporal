@@ -16,9 +16,8 @@ import (
 	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/failpoint/internal/control"
+	controlstatus "go.temporal.io/testx/failpoint/internal/status"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
@@ -113,8 +112,8 @@ func (h *Service) Control() failpointcontrol.Control {
 }
 
 // Close removes the registrations and rules that control installed and releases its holds.
-// Listing and removal remain available. Fresh injections return ErrClosed, valid
-// rule writes return ErrRulesClosed, and AwaitBlock and fresh UnblockFailpoint calls report ErrNotBlocked.
+// Listing and removal remain available. Fresh injections return ErrClosed, fresh valid rule
+// writes return ErrRulesClosed, and AwaitBlock and fresh UnblockFailpoint calls report ErrNotBlocked.
 func (h *Service) Close() {
 	if h == nil {
 		return
@@ -133,7 +132,7 @@ func (h *Service) InjectReturn(ctx context.Context, request *failpointservicev1.
 		return nil, h.injectionError(target, failpoint.KeyKindFault, err)
 	}
 	if err := h.controller.Return(ctx, target.GetKey(), injected, opts...); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.InjectReturnResponse{}, nil
 }
@@ -145,24 +144,27 @@ func (h *Service) InjectBlock(ctx context.Context, request *failpointservicev1.I
 		return nil, err
 	}
 	if err := h.controller.Block(ctx, target.GetKey(), opts...); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.InjectBlockResponse{}, nil
 }
 
 func (h *Service) AwaitBlock(ctx context.Context, request *failpointservicev1.AwaitBlockRequest) (*failpointservicev1.AwaitBlockResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, controlstatus.Encode(err)
+	}
 	target := request.GetTarget()
 	select {
 	case h.awaiting <- struct{}{}:
 		defer func() { <-h.awaiting }()
 	default:
 		if err := h.controller.ValidateTarget(target.GetKey(), target.GetScope(), failpoint.KeyKindFault); err != nil {
-			return nil, controlStatus(err)
+			return nil, controlstatus.Encode(err)
 		}
-		return nil, status.Errorf(codes.ResourceExhausted, "%d AwaitBlock calls are waiting; wait for one to return", maxAwaiting)
+		return nil, controlstatus.Limit(fmt.Sprintf("%d AwaitBlock calls are waiting; wait for one to return", maxAwaiting))
 	}
 	if err := h.controller.WaitBlocked(ctx, target.GetKey(), failpointcontrol.WithScope(target.GetScope())); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.AwaitBlockResponse{}, nil
 }
@@ -174,7 +176,7 @@ func (h *Service) UnblockFailpoint(ctx context.Context, request *failpointservic
 		return nil, h.injectionError(target, failpoint.KeyKindFault, err)
 	}
 	if err := h.controller.UnblockOne(ctx, target.GetKey(), injected, failpointcontrol.WithScope(target.GetScope()), failpointcontrol.WithRequestID(request.GetRequestId())); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.UnblockFailpointResponse{}, nil
 }
@@ -186,10 +188,10 @@ func (h *Service) InjectPanic(ctx context.Context, request *failpointservicev1.I
 		return nil, err
 	}
 	if len(request.GetMessage()) > maxMessageBytes {
-		return nil, h.injectionError(target, failpoint.KeyKindFault, status.Errorf(codes.InvalidArgument, "a panic message exceeds %d bytes", maxMessageBytes))
+		return nil, h.injectionError(target, failpoint.KeyKindFault, controlstatus.InvalidArgument(fmt.Sprintf("a panic message exceeds %d bytes", maxMessageBytes)))
 	}
 	if err := h.controller.Panic(ctx, target.GetKey(), request.GetMessage(), opts...); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.InjectPanicResponse{}, nil
 }
@@ -205,7 +207,7 @@ func (h *Service) InjectPause(ctx context.Context, request *failpointservicev1.I
 		return nil, h.injectionError(target, failpoint.KeyKindFault, err)
 	}
 	if err := h.controller.Pause(ctx, target.GetKey(), duration, opts...); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.InjectPauseResponse{}, nil
 }
@@ -217,30 +219,35 @@ func (h *Service) EnableSwitch(ctx context.Context, request *failpointservicev1.
 		return nil, err
 	}
 	if err := h.controller.EnableSwitch(ctx, target.GetKey(), opts...); err != nil {
-		return nil, controlStatus(err)
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.EnableSwitchResponse{}, nil
 }
 
-func (h *Service) DisableFailpoint(ctx context.Context, request *failpointservicev1.DisableFailpointRequest) (*failpointservicev1.DisableFailpointResponse, error) {
+func (h *Service) RemoveFailpoint(ctx context.Context, request *failpointservicev1.RemoveFailpointRequest) (*failpointservicev1.RemoveFailpointResponse, error) {
 	target := request.GetTarget()
-	if err := h.controller.Remove(ctx, target.GetKey(), failpointcontrol.WithScope(target.GetScope())); err != nil {
-		return nil, controlStatus(err)
+	if err := h.controller.Remove(ctx, target.GetKey(), failpointcontrol.WithScope(target.GetScope()), failpointcontrol.WithRequestID(request.GetRequestId())); err != nil {
+		return nil, controlstatus.Encode(err)
 	}
-	return &failpointservicev1.DisableFailpointResponse{}, nil
+	return &failpointservicev1.RemoveFailpointResponse{}, nil
 }
 
-func (h *Service) DisableAllFailpoints(ctx context.Context, _ *failpointservicev1.DisableAllFailpointsRequest) (*failpointservicev1.DisableAllFailpointsResponse, error) {
-	if err := h.controller.RemoveAll(ctx); err != nil {
-		return nil, controlStatus(err)
+func (h *Service) RemoveAllFailpoints(ctx context.Context, request *failpointservicev1.RemoveAllFailpointsRequest) (*failpointservicev1.RemoveAllFailpointsResponse, error) {
+	if err := h.controller.RemoveAll(ctx, failpointcontrol.WithRequestID(request.GetRequestId())); err != nil {
+		return nil, controlstatus.Encode(err)
 	}
-	return &failpointservicev1.DisableAllFailpointsResponse{}, nil
+	return &failpointservicev1.RemoveAllFailpointsResponse{}, nil
 }
 
-func (h *Service) ListFailpoints(_ context.Context, request *failpointservicev1.ListFailpointsRequest) (*failpointservicev1.ListFailpointsResponse, error) {
+// ListFailpoints returns a page of up to 1 MiB of serialized data. A key and its registrations
+// stay together. If they cannot fit in a page, the RPC returns a listing-limit error.
+func (h *Service) ListFailpoints(ctx context.Context, request *failpointservicev1.ListFailpointsRequest) (*failpointservicev1.ListFailpointsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, controlstatus.Encode(err)
+	}
 	size := cmp.Or(request.GetPageSize(), 50)
 	if size < 0 {
-		return nil, status.Error(codes.InvalidArgument, "page_size must be nonnegative")
+		return nil, controlstatus.InvalidArgument("page_size must be nonnegative")
 	}
 
 	keys := failpoint.Keys()
@@ -250,7 +257,7 @@ func (h *Service) ListFailpoints(_ context.Context, request *failpointservicev1.
 			return strings.Compare(key.Name, name)
 		})
 		if !ok {
-			return nil, status.Error(codes.InvalidArgument, "invalid page_token")
+			return nil, controlstatus.InvalidArgument("invalid page_token")
 		}
 		start = index + 1
 	}
@@ -270,8 +277,8 @@ func (h *Service) ApplyRules(ctx context.Context, request *failpointservicev1.Ap
 	if err != nil {
 		return nil, err
 	}
-	if err := h.controller.ApplyRules(ctx, spec); err != nil {
-		return nil, controlStatus(err)
+	if err := h.controller.ApplyRules(ctx, spec, failpointcontrol.WithRequestID(request.GetRequestId())); err != nil {
+		return nil, controlstatus.Encode(err)
 	}
 	return &failpointservicev1.ApplyRulesResponse{}, nil
 }
