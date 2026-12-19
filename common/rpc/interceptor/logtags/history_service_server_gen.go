@@ -367,6 +367,10 @@ func (wt *WorkflowTags) extractFromHistoryServiceServerMessage(message any) []ta
 		return wt.fromTaskToken(r.GetCompleteRequest().GetTaskToken())
 	case *historyservice.RespondActivityTaskCompletedResponse:
 		return nil
+	case *historyservice.RespondActivityTaskCompletedWithStartRequest:
+		return wt.fromTaskToken(r.GetCompleteRequest().GetTaskToken())
+	case *historyservice.RespondActivityTaskCompletedWithStartResponse:
+		return nil
 	case *historyservice.RespondActivityTaskFailedRequest:
 		return wt.fromTaskToken(r.GetFailedRequest().GetTaskToken())
 	case *historyservice.RespondActivityTaskFailedResponse:

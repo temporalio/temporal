@@ -1339,6 +1339,7 @@ func (d *namespaceHandler) createResponse(
 			PollerAutoscaling:                             true,
 			PollerAutoscalingAutoEnroll:                   d.config.PollerAutoscalingAutoEnroll(info.Name),
 			WorkflowTaskCompletionPagination:              d.config.EnableWorkflowTaskCompletionPagination(info.Name),
+			ActivityCompletionWithStart:                   d.config.EnableActivityCompletionWithStart(info.Name),
 		},
 		Limits: &namespacepb.NamespaceInfo_Limits{
 			BlobSizeLimitError:                   int64(d.config.BlobSizeLimitError(info.Name)),

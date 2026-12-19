@@ -831,6 +831,21 @@ func (mr *MockEngineMockRecorder) RespondActivityTaskCompleted(ctx, request any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompleted", reflect.TypeOf((*MockEngine)(nil).RespondActivityTaskCompleted), ctx, request)
 }
 
+// RespondActivityTaskCompletedWithStart mocks base method.
+func (m *MockEngine) RespondActivityTaskCompletedWithStart(ctx context.Context, request *historyservice.RespondActivityTaskCompletedWithStartRequest) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RespondActivityTaskCompletedWithStart", ctx, request)
+	ret0, _ := ret[0].(*historyservice.RespondActivityTaskCompletedWithStartResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RespondActivityTaskCompletedWithStart indicates an expected call of RespondActivityTaskCompletedWithStart.
+func (mr *MockEngineMockRecorder) RespondActivityTaskCompletedWithStart(ctx, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompletedWithStart", reflect.TypeOf((*MockEngine)(nil).RespondActivityTaskCompletedWithStart), ctx, request)
+}
+
 // RespondActivityTaskFailed mocks base method.
 func (m *MockEngine) RespondActivityTaskFailed(ctx context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error) {
 	m.ctrl.T.Helper()

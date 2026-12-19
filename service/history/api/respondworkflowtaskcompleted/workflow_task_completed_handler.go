@@ -818,10 +818,11 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 	}
 
 	activityTask := &workflowservice.PollActivityTaskQueueResponse{
-		ActivityId:   attr.ActivityId,
-		ActivityType: attr.ActivityType,
-		Header:       attr.Header,
-		Input:        attr.Input,
+		ActivityId:       attr.ActivityId,
+		ActivityType:     attr.ActivityType,
+		ScheduledEventId: ai.GetScheduledEventId(),
+		Header:           attr.Header,
+		Input:            attr.Input,
 		WorkflowExecution: &commonpb.WorkflowExecution{
 			WorkflowId: executionInfo.WorkflowId,
 			RunId:      runID,

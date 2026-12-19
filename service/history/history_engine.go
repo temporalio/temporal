@@ -653,7 +653,11 @@ func (e *historyEngineImpl) RespondWorkflowTaskCompleted(
 	ctx context.Context,
 	req *historyservice.RespondWorkflowTaskCompletedRequest,
 ) (*historyservice.RespondWorkflowTaskCompletedResponse, error) {
-	h := respondworkflowtaskcompleted.NewWorkflowTaskCompletedHandler(
+	return e.workflowTaskCompletedHandler().Invoke(ctx, req)
+}
+
+func (e *historyEngineImpl) workflowTaskCompletedHandler() *respondworkflowtaskcompleted.WorkflowTaskCompletedHandler {
+	return respondworkflowtaskcompleted.NewWorkflowTaskCompletedHandler(
 		e.shardContext,
 		e.tokenSerializer,
 		e.eventNotifier,
@@ -665,7 +669,6 @@ func (e *historyEngineImpl) RespondWorkflowTaskCompleted(
 		e.matchingClient,
 		e.versionCache,
 	)
-	return h.Invoke(ctx, req)
 }
 
 // RespondWorkflowTaskFailed fails a workflow task
@@ -682,6 +685,13 @@ func (e *historyEngineImpl) RespondActivityTaskCompleted(
 	req *historyservice.RespondActivityTaskCompletedRequest,
 ) (*historyservice.RespondActivityTaskCompletedResponse, error) {
 	return respondactivitytaskcompleted.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
+}
+
+func (e *historyEngineImpl) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	req *historyservice.RespondActivityTaskCompletedWithStartRequest,
+) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	return e.workflowTaskCompletedHandler().InvokeActivityContinuation(ctx, req)
 }
 
 // RespondActivityTaskFailed completes an activity task failure.

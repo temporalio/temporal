@@ -418,7 +418,7 @@ func TestLocalExecutionPaginatesCommandsOverFourMiB(t *testing.T) {
 
 	var resultIDs []int64
 	var activationIDs []int64
-	for _, event := range env.GetHistory(env.Namespace().String(), execution) {
+	for _, event := range localExecutionHistory(t, env, execution) {
 		switch event.GetEventType() {
 		case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
 			resultIDs = append(resultIDs, event.GetEventId())
@@ -636,11 +636,19 @@ func startLocalExecutionWorkflow(t *testing.T, options ...testcore.TestOption) (
 
 func localExecutionHistory(t *testing.T, env *testcore.TestEnv, execution *commonpb.WorkflowExecution) []*historypb.HistoryEvent {
 	t.Helper()
-	history, err := env.FrontendClient().GetWorkflowExecutionHistory(env.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+	request := &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: env.Namespace().String(), Execution: execution,
-	})
-	require.NoError(t, err)
-	return history.GetHistory().GetEvents()
+	}
+	var events []*historypb.HistoryEvent
+	for {
+		history, err := env.FrontendClient().GetWorkflowExecutionHistory(env.Context(), request)
+		require.NoError(t, err)
+		events = append(events, history.GetHistory().GetEvents()...)
+		request.NextPageToken = history.GetNextPageToken()
+		if len(request.NextPageToken) == 0 {
+			return events
+		}
+	}
 }
 
 func localExecutionEventTypes(events []*historypb.HistoryEvent) []enumspb.EventType {

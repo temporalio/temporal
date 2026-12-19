@@ -279,6 +279,7 @@ type Config struct {
 	StandaloneNexusOperationsEnabled             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	StandaloneNexusOperationEnabledCallbackKinds dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]callbacks.Kind]
 	EnableWorkflowTaskCompletionPagination       dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableActivityCompletionWithStart            dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	WorkflowTaskCompletionBufferSizeLimit        dynamicconfig.IntPropertyFnWithNamespaceFilter
 
 	HTTPAllowedHosts   dynamicconfig.TypedPropertyFn[*regexp.Regexp]
@@ -489,6 +490,7 @@ func NewConfig(
 		StandaloneNexusOperationsEnabled:             chasmnexus.Enabled.Get(dc),
 		StandaloneNexusOperationEnabledCallbackKinds: chasmnexus.EnabledCallbackKinds.Get(dc),
 		EnableWorkflowTaskCompletionPagination:       dynamicconfig.EnableWorkflowTaskCompletionPagination.Get(dc),
+		EnableActivityCompletionWithStart:            dynamicconfig.EnableActivityCompletionWithStart.Get(dc),
 		WorkflowTaskCompletionBufferSizeLimit:        dynamicconfig.WorkflowTaskCompletionBufferSizeLimit.Get(dc),
 
 		HTTPAllowedHosts:   dynamicconfig.FrontendHTTPAllowedHosts.Get(dc),

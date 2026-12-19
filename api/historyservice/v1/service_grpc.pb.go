@@ -32,6 +32,7 @@ const (
 	HistoryService_IsWorkflowTaskValid_FullMethodName                    = "/temporal.server.api.historyservice.v1.HistoryService/IsWorkflowTaskValid"
 	HistoryService_RecordActivityTaskHeartbeat_FullMethodName            = "/temporal.server.api.historyservice.v1.HistoryService/RecordActivityTaskHeartbeat"
 	HistoryService_RespondActivityTaskCompleted_FullMethodName           = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskCompleted"
+	HistoryService_RespondActivityTaskCompletedWithStart_FullMethodName  = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskCompletedWithStart"
 	HistoryService_RespondActivityTaskFailed_FullMethodName              = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskFailed"
 	HistoryService_RespondActivityTaskCanceled_FullMethodName            = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskCanceled"
 	HistoryService_IsActivityTaskValid_FullMethodName                    = "/temporal.server.api.historyservice.v1.HistoryService/IsActivityTaskValid"
@@ -158,6 +159,8 @@ type HistoryServiceClient interface {
 	// PollActivityTaskQueue API call for completion. It fails with 'EntityNotExistsError' if the taskToken is not valid
 	// anymore due to activity timeout.
 	RespondActivityTaskCompleted(ctx context.Context, in *RespondActivityTaskCompletedRequest, opts ...grpc.CallOption) (*RespondActivityTaskCompletedResponse, error)
+	// RespondActivityTaskCompletedWithStart commits the Activity and its Workflow continuation together.
+	RespondActivityTaskCompletedWithStart(ctx context.Context, in *RespondActivityTaskCompletedWithStartRequest, opts ...grpc.CallOption) (*RespondActivityTaskCompletedWithStartResponse, error)
 	// RespondActivityTaskFailed is called by application worker when it is done processing an ActivityTask.  It will
 	// result in a new 'ActivityTaskFailed' event being written to the workflow history and a new WorkflowTask
 	// created for the workflow instance so new commands could be made.  Use the 'taskToken' provided as response of
@@ -500,6 +503,15 @@ func (c *historyServiceClient) RecordActivityTaskHeartbeat(ctx context.Context, 
 func (c *historyServiceClient) RespondActivityTaskCompleted(ctx context.Context, in *RespondActivityTaskCompletedRequest, opts ...grpc.CallOption) (*RespondActivityTaskCompletedResponse, error) {
 	out := new(RespondActivityTaskCompletedResponse)
 	err := c.cc.Invoke(ctx, HistoryService_RespondActivityTaskCompleted_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *historyServiceClient) RespondActivityTaskCompletedWithStart(ctx context.Context, in *RespondActivityTaskCompletedWithStartRequest, opts ...grpc.CallOption) (*RespondActivityTaskCompletedWithStartResponse, error) {
+	out := new(RespondActivityTaskCompletedWithStartResponse)
+	err := c.cc.Invoke(ctx, HistoryService_RespondActivityTaskCompletedWithStart_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1188,6 +1200,8 @@ type HistoryServiceServer interface {
 	// PollActivityTaskQueue API call for completion. It fails with 'EntityNotExistsError' if the taskToken is not valid
 	// anymore due to activity timeout.
 	RespondActivityTaskCompleted(context.Context, *RespondActivityTaskCompletedRequest) (*RespondActivityTaskCompletedResponse, error)
+	// RespondActivityTaskCompletedWithStart commits the Activity and its Workflow continuation together.
+	RespondActivityTaskCompletedWithStart(context.Context, *RespondActivityTaskCompletedWithStartRequest) (*RespondActivityTaskCompletedWithStartResponse, error)
 	// RespondActivityTaskFailed is called by application worker when it is done processing an ActivityTask.  It will
 	// result in a new 'ActivityTaskFailed' event being written to the workflow history and a new WorkflowTask
 	// created for the workflow instance so new commands could be made.  Use the 'taskToken' provided as response of
@@ -1460,6 +1474,9 @@ func (UnimplementedHistoryServiceServer) RecordActivityTaskHeartbeat(context.Con
 }
 func (UnimplementedHistoryServiceServer) RespondActivityTaskCompleted(context.Context, *RespondActivityTaskCompletedRequest) (*RespondActivityTaskCompletedResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RespondActivityTaskCompleted not implemented")
+}
+func (UnimplementedHistoryServiceServer) RespondActivityTaskCompletedWithStart(context.Context, *RespondActivityTaskCompletedWithStartRequest) (*RespondActivityTaskCompletedWithStartResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RespondActivityTaskCompletedWithStart not implemented")
 }
 func (UnimplementedHistoryServiceServer) RespondActivityTaskFailed(context.Context, *RespondActivityTaskFailedRequest) (*RespondActivityTaskFailedResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RespondActivityTaskFailed not implemented")
@@ -1887,6 +1904,24 @@ func _HistoryService_RespondActivityTaskCompleted_Handler(srv interface{}, ctx c
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(HistoryServiceServer).RespondActivityTaskCompleted(ctx, req.(*RespondActivityTaskCompletedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HistoryService_RespondActivityTaskCompletedWithStart_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RespondActivityTaskCompletedWithStartRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).RespondActivityTaskCompletedWithStart(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HistoryService_RespondActivityTaskCompletedWithStart_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).RespondActivityTaskCompletedWithStart(ctx, req.(*RespondActivityTaskCompletedWithStartRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3159,6 +3194,10 @@ var HistoryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RespondActivityTaskCompleted",
 			Handler:    _HistoryService_RespondActivityTaskCompleted_Handler,
+		},
+		{
+			MethodName: "RespondActivityTaskCompletedWithStart",
+			Handler:    _HistoryService_RespondActivityTaskCompletedWithStart_Handler,
 		},
 		{
 			MethodName: "RespondActivityTaskFailed",

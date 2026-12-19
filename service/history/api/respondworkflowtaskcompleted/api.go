@@ -14,6 +14,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -35,6 +36,7 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/history/api/recordactivitytaskstarted"
 	"go.temporal.io/server/service/history/api/recordworkflowtaskstarted"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -104,16 +106,32 @@ func NewWorkflowTaskCompletedHandler(
 	}
 }
 
-//nolint:revive // cyclomatic complexity
 func (handler *WorkflowTaskCompletedHandler) Invoke(
 	ctx context.Context,
 	req *historyservice.RespondWorkflowTaskCompletedRequest,
+) (*historyservice.RespondWorkflowTaskCompletedResponse, error) {
+	return handler.invoke(ctx, req, nil)
+}
+
+//nolint:revive // cyclomatic complexity
+func (handler *WorkflowTaskCompletedHandler) invoke(
+	ctx context.Context,
+	req *historyservice.RespondWorkflowTaskCompletedRequest,
+	continuation *workflowservice.RespondActivityTaskCompletedWithStartRequest,
 ) (_ *historyservice.RespondWorkflowTaskCompletedResponse, retError error) {
 	// By default, retError is passed to workflow lease release method in deferred function.
 	// If error is passed, then workflow context and mutable state are cleared.
 	// If no changes to mutable state are made or changes already persisted (in memory version corresponds to the database),
 	// then the lease is released without an error, i.e. workflow context and mutable state are NOT cleared.
 	releaseLeaseWithError := true
+	var offer *recordactivitytaskstarted.ContinuationOffer
+	var offeredActivity *workflowservice.PollActivityTaskQueueResponse
+	// The history snapshot is optional. Do not hold the Workflow lease while reading it.
+	defer func() {
+		if retError == nil && offeredActivity != nil {
+			offeredActivity.WorkflowContinuation = offer.Load(ctx, handler.shardContext)
+		}
+	}()
 
 	request := req.CompleteRequest
 	token, err0 := handler.tokenSerializer.Deserialize(request.TaskToken)
@@ -130,6 +148,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		ctx,
 		token.Clock,
 		func(mutableState historyi.MutableState) bool {
+			if continuation != nil {
+				return mutableState.GetNextEventID() >= continuation.GetExpectedNextEventId()
+			}
 			workflowTask := mutableState.GetWorkflowTaskByID(token.GetScheduledEventId())
 			if workflowTask == nil && token.GetScheduledEventId() >= mutableState.GetNextEventID() {
 				metrics.StaleMutableStateCounter.With(handler.metricsHandler).Record(
@@ -171,7 +192,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// Otherwise, leave it nil here to avoid clearing the workflow context (but still return error to the caller).
 			errForRelease = retError
 		}
-		if retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() &&
+		if continuation == nil && retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() &&
 			ms.SessionWorkerQueue() == "" {
 			// If, while completing WFT, error is occurred and returned to the worker then worker will clear its cache.
 			// New WFT will also be created on sticky task queue and sent to worker.
@@ -205,7 +226,18 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		workflowLease.GetReleaseFn()(errForRelease)
 	}()
 
-	if !ms.IsWorkflowExecutionRunning() ||
+	var continuedActivity *persistencespb.ActivityInfo
+	if continuation != nil {
+		continuedActivity, err = handler.checkContinuation(ctx, workflowLease, token, continuation)
+		if err != nil {
+			releaseLeaseWithError = false
+			return nil, err
+		}
+		currentWorkflowTask, err = handler.startContinuation(ms, continuedActivity, continuation)
+		if err != nil {
+			return nil, err
+		}
+	} else if !ms.IsWorkflowExecutionRunning() ||
 		currentWorkflowTask == nil ||
 		currentWorkflowTask.StartedEventID == common.EmptyEventID ||
 		(token.StartedEventId != common.EmptyEventID && token.StartedEventId != currentWorkflowTask.StartedEventID) ||
@@ -379,7 +411,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	// NOTE: completedEvent might be nil if WT was speculative and request has only `update.Rejection` messages.
 	// See workflowTaskStateMachine.skipWorkflowTaskCompletedEvent for more details.
 
-	if request.StickyAttributes == nil || request.StickyAttributes.WorkerTaskQueue == nil {
+	if continuation != nil {
+		// The Activity worker is continuing on the existing sticky queue, not changing it.
+	} else if request.StickyAttributes == nil || request.StickyAttributes.WorkerTaskQueue == nil {
 		metrics.CompleteWorkflowTaskWithStickyDisabledCounter.With(handler.metricsHandler).Record(
 			1,
 			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope))
@@ -547,6 +581,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 	wtFailedShouldCreateNewTask := false
 	if wtFailedCause != nil {
+		if continuation != nil {
+			return nil, serviceerror.NewFailedPrecondition("Workflow continuation commands were rejected")
+		}
 		effects.Cancel(ctx)
 
 		// Abort all Updates with explicit reason, to prevent them to be aborted with generic
@@ -754,6 +791,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 	if updateErr != nil {
 		effects.Cancel(ctx)
+		if continuation != nil {
+			return nil, updateErr
+		}
 		if persistence.IsConflictErr(updateErr) {
 			metrics.ConcurrencyUpdateFailureCounter.With(handler.metricsHandler).Record(
 				1,
@@ -797,6 +837,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	// If mutable state was persisted successfully (or persistence was skipped),
 	// then effects needs to be applied immediately to keep registry and mutable state in sync.
 	effects.Apply(ctx)
+
+	if continuedActivity != nil {
+		handler.recordContinuationMetrics(ms, continuedActivity, ms.GetWorkflowType().GetName())
+	}
 
 	if !ms.IsWorkflowExecutionRunning() {
 		// NOTE: It is important to call this *after* applying effects to be sure there are no
@@ -912,6 +956,14 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	for _, mutation := range responseMutations {
 		if err := mutation(resp); err != nil {
 			return nil, err
+		}
+	}
+
+	if request.GetCapabilities().GetActivityCompletionWithStart() && len(resp.ActivityTasks) == 1 &&
+		recordactivitytaskstarted.ContinuationEligible(handler.shardContext, ms, updateRegistry) {
+		if ai, ok := ms.GetActivityInfo(resp.ActivityTasks[0].GetScheduledEventId()); ok {
+			offer = recordactivitytaskstarted.NewContinuationOffer(ms, ai)
+			offeredActivity = resp.ActivityTasks[0]
 		}
 	}
 

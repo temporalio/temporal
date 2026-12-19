@@ -531,6 +531,7 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication()
 		nil,
 		0,
 		nil,
+		false,
 	)
 	s.NoError(err)
 	s.NotNil(s.mutableState.GetStartedWorkflowTask())

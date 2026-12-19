@@ -48,6 +48,7 @@ func Invoke(
 	var err error
 	response := &historyservice.RecordActivityTaskStartedResponse{}
 	var rejectCode rejectCode
+	var continuation *ContinuationOffer
 
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -68,6 +69,15 @@ func Invoke(
 			)
 			if err != nil {
 				return nil, err
+			}
+
+			if sticky := request.GetPollRequest().GetWorkflowContinuationTaskQueue(); rejectCode == rejectCodeAccepted &&
+				sticky != "" && sticky == mutableState.GetExecutionInfo().GetStickyTaskQueue() &&
+				ContinuationEligible(shardContext, mutableState, workflowLease.GetContext().UpdateRegistry(ctx)) {
+				if ai, ok := mutableState.GetActivityInfo(request.GetScheduledEventId()); ok && ai.GetStartedEventId() == common.TransientEventID {
+					// A transient start doesn't change the committed history size.
+					continuation = NewContinuationOffer(mutableState, ai)
+				}
 			}
 
 			return &api.UpdateWorkflowAction{
@@ -100,7 +110,8 @@ func Invoke(
 		return nil, serviceerror.NewNotFound(errorMessage)
 	}
 
-	return response, err
+	response.WorkflowContinuation = continuation.Load(ctx, shardContext)
+	return response, nil
 }
 
 func recordActivityTaskStarted(

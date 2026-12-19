@@ -2132,6 +2132,11 @@ See DynamicRateLimitingParams comments for more details.`,
 		`EnableWorkflowTaskCompletionPagination enables the pagination of RespondWorkflowTaskCompleted requests.
 		When false, paginated requests (the ones with intermediate_page set to true) are rejected.`,
 	)
+	EnableActivityCompletionWithStart = NewNamespaceBoolSetting(
+		"history.enableActivityCompletionWithStart",
+		false,
+		`Enable workers to commit an Activity result and its Workflow continuation atomically.`,
+	)
 	EnableLocalTimersAndActivities = NewNamespaceBoolSetting(
 		"history.enableLocalTimersAndActivities",
 		false,

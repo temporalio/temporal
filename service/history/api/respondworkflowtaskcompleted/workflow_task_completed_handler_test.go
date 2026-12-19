@@ -1181,7 +1181,7 @@ func TestHandleCommandScheduleActivityCollectsEagerCandidate(t *testing.T) {
 		config:         config,
 	}
 
-	actualEvent, response, err := handler.handleCommandScheduleActivity(context.Background(), attr)
+	actualEvent, response, err := handler.handleCommandScheduleActivity(context.Background(), attr, false)
 	require.NoError(t, err)
 	require.Same(t, event, actualEvent)
 	require.NotNil(t, response)
@@ -1327,7 +1327,7 @@ func TestSessionActivityRequiresStickyPlacement(t *testing.T) {
 		TaskQueue:           &taskqueuepb.TaskQueue{Name: "normal-queue"},
 		StartToCloseTimeout: durationpb.New(time.Second),
 		SessionOptions:      &sessionpb.ActivitySessionOptions{Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}}},
-	})
+	}, false)
 	require.NoError(t, err)
 	require.Nil(t, event)
 	require.Nil(t, response)
@@ -1354,7 +1354,7 @@ func TestSingleSessionActivityRequiresSessionPlacement(t *testing.T) {
 		ActivityId: "activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
 		TaskQueue:           &taskqueuepb.TaskQueue{Name: "normal-queue"},
 		StartToCloseTimeout: durationpb.New(time.Second),
-	})
+	}, false)
 	require.NoError(t, err)
 	require.Nil(t, event)
 	require.Nil(t, response)

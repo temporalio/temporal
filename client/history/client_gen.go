@@ -1147,6 +1147,44 @@ func (c *clientImpl) RespondActivityTaskCompleted(
 	return response, nil
 }
 
+func (c *clientImpl) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *historyservice.RespondActivityTaskCompletedWithStartRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	taskToken, err := c.tokenSerializer.Deserialize(request.GetCompleteRequest().GetTaskToken())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument("error deserializing task token")
+	}
+	var namespaceID string
+	var businessID string
+	if len(taskToken.GetComponentRef()) > 0 {
+		ref, err := c.tokenSerializer.DeserializeChasmComponentRef(taskToken.GetComponentRef())
+		if err != nil {
+			return nil, err
+		}
+		namespaceID = ref.GetNamespaceId()
+		businessID = ref.GetBusinessId()
+	} else {
+		namespaceID = request.GetNamespaceId()
+		businessID = taskToken.GetWorkflowId()
+	}
+	shardID := c.shardIDFromWorkflowID(namespaceID, businessID)
+
+	var response *historyservice.RespondActivityTaskCompletedWithStartResponse
+	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
+		var err error
+		ctx, cancel := c.createContext(ctx)
+		defer cancel()
+		response, err = client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
+		return err
+	}
+	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
 func (c *clientImpl) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *historyservice.RespondActivityTaskFailedRequest,

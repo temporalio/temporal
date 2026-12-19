@@ -63,6 +63,7 @@ type Config struct {
 	ThrottledLogRPS                                dynamicconfig.IntPropertyFn
 	EnableStickyQuery                              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableWorkflowTaskCompletionPagination         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableActivityCompletionWithStart              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableLocalTimersAndActivities                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	AlignMembershipChange                          dynamicconfig.DurationPropertyFn
 	WorkflowTaskCompletionBufferTotalSizeLimit     dynamicconfig.IntPropertyFn
@@ -974,6 +975,7 @@ func NewConfig(
 
 		// Workflow task completion pagination
 		EnableWorkflowTaskCompletionPagination:         dynamicconfig.EnableWorkflowTaskCompletionPagination.Get(dc),
+		EnableActivityCompletionWithStart:              dynamicconfig.EnableActivityCompletionWithStart.Get(dc),
 		EnableLocalTimersAndActivities:                 dynamicconfig.EnableLocalTimersAndActivities.Get(dc),
 		WorkflowTaskCompletionBufferTotalSizeLimit:     dynamicconfig.WorkflowTaskCompletionBufferTotalSizeLimit.Get(dc),
 		WorkflowTaskCompletionBufferSizeLimit:          dynamicconfig.WorkflowTaskCompletionBufferSizeLimit.Get(dc),

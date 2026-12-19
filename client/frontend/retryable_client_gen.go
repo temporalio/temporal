@@ -1256,6 +1256,21 @@ func (c *retryableClient) RespondActivityTaskCompletedById(
 	return resp, err
 }
 
+func (c *retryableClient) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *workflowservice.RespondActivityTaskCompletedWithStartRequest,
+	opts ...grpc.CallOption,
+) (*workflowservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	var resp *workflowservice.RespondActivityTaskCompletedWithStartResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *workflowservice.RespondActivityTaskFailedRequest,
