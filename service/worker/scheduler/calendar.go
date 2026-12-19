@@ -113,17 +113,41 @@ func (cc *compiledCalendar) matches(ts time.Time) bool {
 // Returns the earliest time that matches this calendar spec that is after the given time.
 // All times are considered to have 1 second resolution.
 func (cc *compiledCalendar) next(ts time.Time) time.Time {
-	// set time zone
-	ts = ts.In(cc.tz)
+	const maxUTCOffset = 24 * time.Hour
+	earliest := cc.nextAtOffset(ts.Add(-maxUTCOffset), 0)
+	if earliest.IsZero() {
+		return time.Time{}
+	}
+	if lower := earliest.Add(-maxUTCOffset); lower.After(ts) {
+		ts = lower
+	}
+	for period := ts.In(cc.tz); period.Year() <= maxCalendarYear; {
+		_, offset := period.Zone()
+		next := cc.nextAtOffset(ts, time.Duration(offset)*time.Second)
+		_, end := period.ZoneBounds()
+		if end.IsZero() {
+			return next
+		}
+		if !end.After(period) {
+			// ZoneBounds can return an end before t on the last day of a leap year.
+			// https://github.com/golang/go/issues/81583, fixed in Go 1.27.5.
+			end = period.Truncate(24 * time.Hour).Add(24 * time.Hour)
+		}
+		if !next.IsZero() && next.Before(end) {
+			return next
+		}
+		ts, period = end.Add(-time.Second), end.In(cc.tz)
+	}
+	return time.Time{}
+}
+
+//revive:disable-next-line:cognitive-complexity
+func (cc *compiledCalendar) nextAtOffset(ts time.Time, offset time.Duration) time.Time {
+	ts = ts.UTC().Add(offset)
 
 	// get ymdhms from ts
 	y, mo, d := ts.Date()
 	h, m, s := ts.Clock()
-	dstoffset := 0 * time.Hour
-	if ts.Add(-time.Hour).Hour() == h {
-		// we're in the second copy of a dst repeated hour
-		dstoffset = 1 * time.Hour
-	}
 
 	// looking for first matching time after ts, so add 1 second
 	s++
@@ -135,17 +159,7 @@ Outer:
 			m, s = m+1, 0
 		}
 		if m >= 60 {
-			prev := time.Date(y, mo, d, h, 0, 0, 0, cc.tz)
 			h, m = h+1, 0
-			next := time.Date(y, mo, d, h, 0, 0, 0, cc.tz)
-			// if we moved to the next hour but it's two hours later, then we skipped over
-			// a dst repeated hour. try it again with an offset.
-			if dstoffset == 0 && next.Sub(prev) > time.Hour {
-				h = h - 1
-				dstoffset = 1 * time.Hour
-			} else {
-				dstoffset = 0
-			}
 		}
 		if h >= 24 {
 			d, h = d+1, 0
@@ -162,26 +176,22 @@ Outer:
 		// try to match year, month, etc. from outside in
 		if !cc.year(y) {
 			y, mo, d, h, m, s = y+1, time.January, 1, 0, 0, 0
-			dstoffset = 0
 			continue Outer
 		}
 		for !cc.month(int(mo)) {
 			mo, d, h, m, s = mo+1, 1, 0, 0, 0
-			dstoffset = 0
 			if mo > time.December {
 				continue Outer
 			}
 		}
-		for !cc.dayOfMonth(d) || !cc.dayOfWeek(int(time.Date(y, mo, d, h, m, s, 0, cc.tz).Weekday())) {
+		for !cc.dayOfMonth(d) || !cc.dayOfWeek(int(time.Date(y, mo, d, 0, 0, 0, 0, time.UTC).Weekday())) {
 			d, h, m, s = d+1, 0, 0, 0
-			dstoffset = 0
 			if d > daysInMonth(mo, y) {
 				continue Outer
 			}
 		}
 		for !cc.hour(h) {
 			h, m, s = h+1, 0, 0
-			dstoffset = 0
 			if h >= 24 {
 				continue Outer
 			}
@@ -199,14 +209,7 @@ Outer:
 			}
 		}
 		// everything matches
-		nextTs := time.Date(y, mo, d, h, m, s, 0, cc.tz)
-		// we might have reached a nonexistent time that got jumped over by a dst transition.
-		// we can tell if the hour is different from what we think it should be.
-		if nextTs.Hour() != h {
-			h, m, s = h+1, 0, 0
-			continue Outer
-		}
-		return nextTs.Add(dstoffset)
+		return time.Date(y, mo, d, h, m, s, 0, time.UTC).Add(-offset).In(cc.tz)
 	}
 
 	// no more matching times (up to max we checked)
