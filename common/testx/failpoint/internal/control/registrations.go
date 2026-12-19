@@ -75,10 +75,7 @@ func (r *registrations) prune() {
 	for name, entries := range r.owned {
 		key, _ := failpoint.LookupKey(name)
 		kept := slices.DeleteFunc(entries, func(entry registration) bool {
-			if key.Kind == failpoint.KeyKindSwitch {
-				return r.registry.Get(key.Switch, entry.matcher) != entry.handle
-			}
-			return r.registry.Get(key.Fault, entry.matcher) != entry.handle
+			return !r.isCurrent(key, entry)
 		})
 		r.count -= len(entries) - len(kept)
 		if len(kept) == 0 {
@@ -138,6 +135,13 @@ func (r *registrations) blockGate(target target) *failpoint.Gate {
 		return entries[i].gate
 	}
 	return nil
+}
+
+func (r *registrations) isCurrent(key failpoint.KeyInfo, entry registration) bool {
+	if key.Kind == failpoint.KeyKindSwitch {
+		return r.registry.Get(key.Switch, entry.matcher) == entry.handle
+	}
+	return r.registry.Get(key.Fault, entry.matcher) == entry.handle
 }
 
 func indexOf(entries []registration, matcher failpoint.Matcher) int {

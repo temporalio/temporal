@@ -241,6 +241,7 @@ func (s *controllerSuite) TestListReportsTheRecurrenceOfLocalRegistrations() {
 			s.GreaterOrEqual(index, 0)
 			s.Equal([]failpointcontrol.RegistrationState{{
 				Enabled: true, Action: failpointcontrol.ActionReturn, Recurrence: tc.recurrence, RemainingFires: tc.remaining,
+				Owner: failpointcontrol.OwnerProcess,
 			}}, keys[index].Registrations)
 		})
 	}
