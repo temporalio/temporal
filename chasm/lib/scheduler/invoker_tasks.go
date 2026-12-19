@@ -244,7 +244,15 @@ func (h *InvokerExecuteTaskHandler) Execute(
 	// Invoker will never have work pending for more than one of these calls (terminate,
 	// cancel, start) at a time, so it isn't sensible to run them in parallel. The
 	// structure below is simply for code simplicity.
-	ictx := h.newInvokerTaskHandlerContext(ctx, scheduler)
+	//
+	// The calls run on a context that ends StateAccessBuffer before the task's deadline, so the
+	// write below always has time to record their outcome. Otherwise calls that run into the
+	// deadline (an overloaded frontend) leave the write to fail on the expired context, the queue
+	// re-runs the task with nothing recorded, and the start is re-sent with no backoff and no
+	// attempt cap.
+	callCtx, cancelCalls := h.newCallContext(ctx, scheduler.Namespace)
+	defer cancelCalls()
+	ictx := h.newInvokerTaskHandlerContext(callCtx, scheduler)
 	result = result.Append(h.terminateWorkflows(ictx, logger, metricsHandler, scheduler, invoker.GetTerminateWorkflows()))
 	result = result.Append(h.cancelWorkflows(ictx, logger, metricsHandler, scheduler, invoker.GetCancelWorkflows()))
 	result = result.Append(h.startWorkflows(
@@ -875,6 +883,22 @@ func (h *InvokerExecuteTaskHandler) newInvokerTaskHandlerContext(
 		actionsTaken: 0,
 		maxActions:   maxActions,
 	}
+}
+
+// newCallContext returns the context for the task's service calls: the task context, ending
+// StateAccessBuffer before its deadline (if it has one). The task context keeps the remainder for
+// recording the results. When no time is left for the calls, they fail at once with
+// DeadlineExceeded, which is retryable: the attempt is recorded and backed off.
+func (h *InvokerExecuteTaskHandler) newCallContext(ctx context.Context, namespace string) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	buffer := DefaultStateAccessBuffer
+	if h.config.StateAccessBuffer != nil {
+		buffer = h.config.StateAccessBuffer(namespace)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-buffer))
 }
 
 func (i invokerTaskHandlerContext) Clone() invokerTaskHandlerContext {
