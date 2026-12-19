@@ -222,7 +222,17 @@ func (c *Controller) RemoveAll(ctx context.Context) error {
 	return nil
 }
 
-const maxScopeBytes = 1024
+const (
+	maxScopeBytes = 1024
+	maxKeyBytes   = 128
+)
+
+func validateKeyLength(key string) error {
+	if len(key) > maxKeyBytes {
+		return errorf(failpointcontrol.ErrInvalidArgument, "failpoint key %q exceeds %d bytes", DiagnosticKey(key), maxKeyBytes)
+	}
+	return nil
+}
 
 type target struct {
 	key     failpoint.KeyInfo
@@ -239,17 +249,20 @@ func (c *Controller) parseTarget(name string, scope map[string]string, kind fail
 	if name == "" {
 		return target{}, errorf(failpointcontrol.ErrInvalidArgument, "a failpoint key is required")
 	}
+	if err := validateKeyLength(name); err != nil {
+		return target{}, err
+	}
 	key, ok := failpoint.LookupKey(name)
 	if !ok {
 		keys := failpoint.Keys()
 		names := make([]string, 0, len(keys))
 		for _, known := range keys {
-			names = append(names, known.Name)
+			names = append(names, DiagnosticKey(known.Name))
 		}
-		return target{}, errorf(failpointcontrol.ErrNotFound, "unknown failpoint %q; known keys: %s", name, strings.Join(names, ", "))
+		return target{}, errorf(failpointcontrol.ErrNotFound, "unknown failpoint %q; known keys: %s", DiagnosticKey(name), strings.Join(names, ", "))
 	}
 	if kind != 0 && key.Kind != kind {
-		return target{}, errorf(failpointcontrol.ErrInvalidArgument, "operation requires a %s key; %q is a %s key", kind, name, key.Kind)
+		return target{}, errorf(failpointcontrol.ErrInvalidArgument, "operation requires a %s key; %q is a %s key", kind, DiagnosticKey(name), key.Kind)
 	}
 	size := 0
 	for dimension, value := range scope {

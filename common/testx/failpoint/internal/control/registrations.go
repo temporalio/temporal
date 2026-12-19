@@ -53,7 +53,7 @@ func (r *registrations) set(target target, handle failpoint.Handle, gate *failpo
 	// registration of the process itself. Only a registration of this controller can be replaced.
 	remove, ok := r.trySet(target, handle, entries, i)
 	if !ok {
-		return errorf(failpointcontrol.ErrProcessOwned, "failpoint %q is registered by the process for this scope", target.key.Name)
+		return errorf(failpointcontrol.ErrProcessOwned, "failpoint %q is registered by the process for this scope", DiagnosticKey(target.key.Name))
 	}
 	entry := registration{
 		matcher: target.matcher,

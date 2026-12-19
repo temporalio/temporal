@@ -477,3 +477,11 @@ func (e fingerprintError) Error() string {
 	close(e.called)
 	return "injected"
 }
+
+func (s *controllerSuite) TestBoundedKeyDiagnostics() {
+	controller := New(failpointtest.NewRegistry(s.T()), nil, nil)
+	key := strings.Repeat("a", maxKeyBytes+1)
+	err := controller.Block(s.Context(), key)
+	s.ErrorContains(err, strings.Repeat("a", 128)+"…")
+	s.NotContains(err.Error(), key)
+}
