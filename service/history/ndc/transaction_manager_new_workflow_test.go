@@ -2,6 +2,7 @@ package ndc
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"testing"
 
@@ -55,6 +56,12 @@ func (s *transactionMgrForNewWorkflowSuite) SetupTest() {
 
 func (s *transactionMgrForNewWorkflowSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+// expectTargetRunExists: the bypass-current / zombie create path checks whether the target run is
+// already persisted before it reapplies anything.
+func (s *transactionMgrForNewWorkflowSuite) expectTargetRunExists(namespaceID namespace.ID, workflowID, runID string, exists bool) {
+	s.mockTransactionMgr.EXPECT().CheckWorkflowExists(gomock.Any(), namespaceID, workflowID, runID, chasm.WorkflowArchetypeID).Return(exists, nil)
 }
 
 func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_Dup() {
@@ -217,6 +224,9 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_NoCurrent
 					return persistence.ValidateCreateWorkflowModeState(createMode, *workflowSnapshot)
 				})
 
+				if expectedMode == persistence.CreateWorkflowModeBypassCurrent {
+					s.expectTargetRunExists(namespaceID, workflowID, runID, false)
+				}
 				err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 				s.Require().NoError(err)
 				s.Equal(stateCase.state, executionState.State)
@@ -322,6 +332,7 @@ func (s *transactionMgrForNewWorkflowSuite) testDispatchForNewWorkflowNoCurrentR
 		return persistence.ValidateCreateWorkflowModeState(createMode, *workflowSnapshot)
 	})
 
+	s.expectTargetRunExists(namespaceID, workflowID, runID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 	s.Equal(executionStateValue, executionState.State)
@@ -398,6 +409,7 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_NoCurrent
 		return persistence.ValidateCreateWorkflowModeState(createMode, *workflowSnapshot)
 	})
 
+	s.expectTargetRunExists(namespaceID, workflowID, runID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.Require().NoError(err)
 	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE, executionState.State)
@@ -480,6 +492,7 @@ func (s *transactionMgrForNewWorkflowSuite) testDispatchForNewWorkflowNoCurrentR
 		historyi.TransactionPolicyPassive,
 	).Return(nil)
 
+	s.expectTargetRunExists(namespaceID, workflowID, runID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, executionState.State)
@@ -546,6 +559,7 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_CreateAsZ
 		historyi.TransactionPolicyPassive,
 	).Return(nil)
 
+	s.expectTargetRunExists(namespaceID, workflowID, targetRunID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 }
@@ -717,6 +731,7 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_CreateAsZ
 	).Return(nil)
 	targetContext.EXPECT().ReapplyEvents(gomock.Any(), s.mockShard, targetWorkflowEventsSeq).Return(nil)
 
+	s.expectTargetRunExists(namespaceID, workflowID, targetRunID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 	s.True(targetReleaseCalled)
@@ -797,6 +812,7 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_CreateAsZ
 	).Return(nil)
 	targetContext.EXPECT().ReapplyEvents(gomock.Any(), s.mockShard, eventsToApply).Return(nil)
 
+	s.expectTargetRunExists(namespaceID, workflowID, targetRunID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 	s.True(targetReleaseCalled)
@@ -868,6 +884,7 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_CreateAsZ
 	).Return(&persistence.WorkflowConditionFailedError{})
 	targetContext.EXPECT().ReapplyEvents(gomock.Any(), s.mockShard, targetWorkflowEventsSeq).Return(nil)
 
+	s.expectTargetRunExists(namespaceID, workflowID, targetRunID, false)
 	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
 	s.NoError(err)
 	s.True(targetReleaseCalled)
@@ -932,4 +949,83 @@ func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_SuppressC
 	s.NoError(err)
 	s.True(targetReleaseCalled)
 	s.True(currentReleaseCalled)
+}
+
+// A replication task rebuilds a run that this cluster already has as a non-current run (e.g. a
+// redelivered first SyncVersionedTransition task: the rebuilt mutable state lists every event from
+// event 1 as a reapply candidate). The current run shares the prefix (a reset of the run), so
+// reapplying would deliver the prefix's signals a second time. The create must report a duplicate
+// without reapplying or persisting anything.
+func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_CreateAsZombie_TargetRunAlreadyExists_NoReapply() {
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+	targetRunID := "some random run ID"
+	currentRunID := "other random runID"
+	ctx := s.newReplicationContext(namespaceID, cluster.TestAlternativeClusterName) // sent by a standby: would reapply
+
+	targetReleaseErr := errors.New("not released")
+	currentReleaseCalled := false
+	targetWorkflow := NewMockWorkflow(s.controller)
+	targetContext := historyi.NewMockWorkflowContext(s.controller)
+	targetMutableState := historyi.NewMockMutableState(s.controller)
+	var targetReleaseFn historyi.ReleaseWorkflowContextFunc = func(err error) { targetReleaseErr = err }
+	targetWorkflow.EXPECT().GetContext().Return(targetContext).AnyTimes()
+	targetWorkflow.EXPECT().GetMutableState().Return(targetMutableState).AnyTimes()
+	targetWorkflow.EXPECT().GetReleaseFn().Return(targetReleaseFn).AnyTimes()
+	currentWorkflow := NewMockWorkflow(s.controller)
+	var currentReleaseFn historyi.ReleaseWorkflowContextFunc = func(error) { currentReleaseCalled = true }
+	currentWorkflow.EXPECT().GetReleaseFn().Return(currentReleaseFn).AnyTimes()
+
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: targetRunID,
+	}).AnyTimes()
+	// The rebuilt run's reapply candidates (its signals from event 1) are never read, the transaction is
+	// never closed, nothing is reapplied and nothing is persisted (gomock fails on any of those calls).
+
+	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(currentRunID, nil)
+	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
+	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(false, nil)
+	targetWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
+	s.expectTargetRunExists(namespaceID, workflowID, targetRunID, true)
+
+	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
+	s.ErrorIs(err, consts.ErrDuplicate)
+	s.ErrorIs(targetReleaseErr, consts.ErrDuplicate, "the in-memory rebuilt run is discarded")
+	s.True(currentReleaseCalled)
+}
+
+// No current record: the bypass-current create of a run that already exists also reports
+// a duplicate without reapplying.
+func (s *transactionMgrForNewWorkflowSuite) TestDispatchForNewWorkflow_NoCurrentRecord_TargetRunAlreadyExists_NoReapply() {
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+	runID := "some random run ID"
+	ctx := s.newReplicationContext(namespaceID, cluster.TestAlternativeClusterName)
+
+	targetWorkflow := NewMockWorkflow(s.controller)
+	weContext := historyi.NewMockWorkflowContext(s.controller)
+	mutableState := historyi.NewMockMutableState(s.controller)
+	var releaseFn historyi.ReleaseWorkflowContextFunc = func(error) {}
+	targetWorkflow.EXPECT().GetContext().Return(weContext).AnyTimes()
+	targetWorkflow.EXPECT().GetMutableState().Return(mutableState).AnyTimes()
+	targetWorkflow.EXPECT().GetReleaseFn().Return(releaseFn).AnyTimes()
+	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId:       namespaceID.String(),
+		WorkflowId:        workflowID,
+		NewExecutionRunId: "successor run ID",
+	}).AnyTimes()
+	mutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: runID,
+		State: enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+	}).AnyTimes()
+
+	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return("", nil)
+	s.expectTargetRunExists(namespaceID, workflowID, runID, true)
+
+	err := s.createMgr.dispatchForNewWorkflow(ctx, chasm.WorkflowArchetypeID, targetWorkflow)
+	s.ErrorIs(err, consts.ErrDuplicate)
 }
