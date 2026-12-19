@@ -14,7 +14,7 @@
 //
 // # Registry nil checks
 //
-// This rule checks methods named Trip, Fail, FailWith, Wrap, or Do declared in
+// This rule checks methods named Trip, Fail, FailWith, Execute, ExecuteWith, Wrap, or Do declared in
 // go.temporal.io/testx/failpoint with a *failpoint.Registry parameter, regardless of the
 // receiver type. The check skips _test.go files, the core failpoint package, and its subpackages.
 //
@@ -54,9 +54,12 @@
 // The check skips _test.go files.
 //
 // Without test_dep, the compiler removes the checked calls, but evaluating a receiver or argument
-// can still do work. Plain expressions include constants, variables, fields, conversions and unary
-// operations on plain expressions (except channel receives), and Dimension.Is calls with a plain
-// receiver and value. Arguments can also use context.Background().
+// can still do work or panic. Plain expressions include constants, variables, fields read without
+// pointer indirection, unary operations that neither dereference a pointer nor receive from a
+// channel, and conversions that require no length check. Their operands must also be plain.
+// Dimension.Is calls with a plain receiver and value are allowed, as is context.Background()
+// as an argument. Pointer dereferences, indexing, slicing, and slice-to-array conversions that check
+// the length require a guard, as do other calls.
 // Use `if testonlyfailpoint.Enabled { ... }` or `testonlyfailpoint.Enabled && ...` to guard work
 // needed by the call. The server's testhooks.Enabled also counts as a guard.
 //
