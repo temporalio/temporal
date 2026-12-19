@@ -31,8 +31,12 @@ type RuleController struct {
 }
 
 // NewRuleController returns a controller of the rules of registry. dimensions maps the names that the
-// scope of a rule of the configuration may use to their dimensions.
+// scope of a rule of the configuration may use to their dimensions. It panics for nil or FromCtx.
 func NewRuleController(registry *Registry, dimensions map[string]Dimension) *RuleController {
+	if registry == nil || registry.ctxSource {
+		//nolint:forbidigo // a rule controller needs a registry that can hold rules
+		panic("failpoint: a rule controller needs a concrete registry")
+	}
 	return &RuleController{registry: registry, config: NewRuleSetApplier(registry, dimensions)}
 }
 

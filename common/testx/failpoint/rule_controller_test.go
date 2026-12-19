@@ -17,6 +17,22 @@ func TestRuleControllerSuite(t *testing.T) {
 	parallelsuite.Run(t, &ruleControllerSuite{})
 }
 
+func (s *ruleControllerSuite) TestRequiresConcreteRegistry() {
+	for _, tc := range []struct {
+		name     string
+		registry *failpoint.Registry
+	}{
+		{name: "nil"},
+		{name: "FromCtx", registry: failpoint.FromCtx},
+	} {
+		s.Run(tc.name, func(s *ruleControllerSuite) {
+			s.PanicsWithValue("failpoint: a rule controller needs a concrete registry", func() {
+				failpoint.NewRuleController(tc.registry, nil)
+			})
+		})
+	}
+}
+
 func (s *ruleControllerSuite) setOf(probability float64) failpoint.RuleSet {
 	return failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
 		Key:                   failpoint.KeyPattern(testSwitch.Name()),
