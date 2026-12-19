@@ -52,8 +52,8 @@ func (s *listSuite) TestRequestIDs() {
 	s.NotEmpty(rpc.ids[0])
 	s.NotEqual(rpc.ids[0], rpc.ids[1], "each call gets a new ID")
 
-	s.NoError(client.Block(ctx, "key", WithRequestID("retry-1")))
-	s.NoError(client.Block(ctx, "key", WithRequestID("retry-1")))
+	s.NoError(client.Block(ctx, "key", failpointcontrol.WithRequestID("retry-1")))
+	s.NoError(client.Block(ctx, "key", failpointcontrol.WithRequestID("retry-1")))
 	s.Equal("retry-1", rpc.ids[2])
 	s.Equal(rpc.ids[2], rpc.ids[3])
 
@@ -61,6 +61,9 @@ func (s *listSuite) TestRequestIDs() {
 	s.NoError(client.Panic(ctx, "key", "boom"))
 	s.NoError(client.Pause(ctx, "key", time.Second))
 	s.NoError(client.EnableSwitch(ctx, "key"))
+	s.NoError(client.Remove(ctx, "key"))
+	s.NoError(client.RemoveAll(ctx))
+	s.NoError(client.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}))
 	for _, id := range rpc.ids[4:] {
 		s.NotEmpty(id)
 	}
@@ -94,4 +97,19 @@ func (r *recordRPC) InjectPause(_ context.Context, req *failpointservicev1.Injec
 func (r *recordRPC) EnableSwitch(_ context.Context, req *failpointservicev1.EnableSwitchRequest, _ ...grpc.CallOption) (*failpointservicev1.EnableSwitchResponse, error) {
 	r.ids = append(r.ids, req.GetRequestId())
 	return &failpointservicev1.EnableSwitchResponse{}, nil
+}
+
+func (r *recordRPC) RemoveFailpoint(_ context.Context, req *failpointservicev1.RemoveFailpointRequest, _ ...grpc.CallOption) (*failpointservicev1.RemoveFailpointResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.RemoveFailpointResponse{}, nil
+}
+
+func (r *recordRPC) RemoveAllFailpoints(_ context.Context, req *failpointservicev1.RemoveAllFailpointsRequest, _ ...grpc.CallOption) (*failpointservicev1.RemoveAllFailpointsResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.RemoveAllFailpointsResponse{}, nil
+}
+
+func (r *recordRPC) ApplyRules(_ context.Context, req *failpointservicev1.ApplyRulesRequest, _ ...grpc.CallOption) (*failpointservicev1.ApplyRulesResponse, error) {
+	r.ids = append(r.ids, req.GetRequestId())
+	return &failpointservicev1.ApplyRulesResponse{}, nil
 }

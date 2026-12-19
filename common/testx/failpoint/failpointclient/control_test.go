@@ -2,9 +2,12 @@ package failpointclient_test
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"go.temporal.io/testx/failpoint/failpointcontrol"
 	"go.temporal.io/testx/failpoint/failpointservice"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	"go.temporal.io/testx/failpoint/internal/options"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -21,7 +25,7 @@ import (
 
 var (
 	remoteFault  = failpoint.NewFaultKey("remotetest.fault", "A fault key of the remote tests.")
-	remoteSwitch = failpoint.NewSwitch("remotetest.switch", "A switch of the remote tests.")
+	remoteSwitch = failpoint.NewSwitch("remotetest.switch", "A switch of the remote tests.", failpoint.ExactOnly)
 	remoteTenant = failpoint.NewDimension("tenant")
 	remoteError  = failpoint.DeclareError("remotetest.error", errors.New("a declared error"))
 )
@@ -58,13 +62,13 @@ func (s *controlSuite) runCases(makeControl func(*controlSuite, *failpointservic
 			Key: remoteFault.Name(), Kind: failpoint.KeyKindFault, Description: "A fault key of the remote tests.",
 			Registrations: []failpointcontrol.RegistrationState{{
 				Scope: map[string]string{"tenant": "acme"}, Enabled: true, Action: failpointcontrol.ActionReturn,
-				Recurrence: failpointcontrol.RecurrenceOnce, RemainingFires: 1,
+				Recurrence: failpointcontrol.RecurrenceOnce, RemainingFires: 1, Owner: failpointcontrol.OwnerControl,
 			}},
 		})
 		s.Contains(keys, failpointcontrol.KeyState{
-			Key: remoteSwitch.Name(), Kind: failpoint.KeyKindSwitch, Description: "A switch of the remote tests.",
+			Key: remoteSwitch.Name(), Kind: failpoint.KeyKindSwitch, Class: failpointcontrol.KeyClassExactOnly, Description: "A switch of the remote tests.",
 			Registrations: []failpointcontrol.RegistrationState{{
-				Enabled: true, Action: failpointcontrol.ActionSwitchOn, Recurrence: failpointcontrol.RecurrenceAlways,
+				Enabled: true, Action: failpointcontrol.ActionSwitchOn, Recurrence: failpointcontrol.RecurrenceAlways, Owner: failpointcontrol.OwnerControl,
 			}},
 		})
 		s.NoError(remoteFault.Fail(ctx, registry, remoteTenant.Is("other")))
@@ -155,6 +159,196 @@ func (s *controlSuite) runCases(makeControl func(*controlSuite, *failpointservic
 		s.NoError(control.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}))
 		s.False(remoteSwitch.Trip(ctx, registry, remoteTenant.Is("acme")))
 	})
+	s.Run("delayed mutation retries", func(s *controlSuite) {
+		control, registry := s.newControl(makeControl)
+		ctx := s.Context()
+		key := remoteSwitch.Name()
+		for _, tc := range []struct {
+			name   string
+			remove func(...failpointcontrol.Option) error
+		}{
+			{"remove", func(opts ...failpointcontrol.Option) error { return control.Remove(ctx, key, opts...) }},
+			{"remove all", func(opts ...failpointcontrol.Option) error { return control.RemoveAll(ctx, opts...) }},
+		} {
+			id := failpointcontrol.WithRequestID(tc.name)
+			s.NoError(control.EnableSwitch(ctx, key))
+			s.NoError(tc.remove(id))
+			s.False(remoteSwitch.Trip(ctx, registry))
+			s.NoError(control.EnableSwitch(ctx, key))
+			s.NoError(tc.remove(id))
+			s.True(remoteSwitch.Trip(ctx, registry))
+			s.ErrorIs(control.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}, id), failpointcontrol.ErrConflict)
+		}
+		scope := failpointcontrol.WithScope(map[string]string{"tenant": "other"})
+		removeID := failpointcontrol.WithRequestID("remove")
+		s.ErrorIs(control.Remove(ctx, key, removeID, scope), failpointcontrol.ErrConflict)
+		s.ErrorIs(control.RemoveAll(ctx, removeID), failpointcontrol.ErrConflict)
+
+		id := failpointcontrol.WithRequestID("rules")
+		original := failpointcontrol.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+			Key: remoteFault.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0),
+			Errors: map[string]*float64{"remotetest.error": new(1.0)},
+		}}}
+		s.NoError(control.ApplyRules(ctx, original, id))
+		s.ErrorIs(remoteFault.Fail(ctx, registry), remoteError)
+		s.NoError(control.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}))
+		equivalent := original
+		equivalent.Rules = slices.Clone(original.Rules)
+		equivalent.Seed = new(uint64)
+		equivalent.Rules[0].Errors = nil
+		equivalent.Rules[0].Faults = []failpoint.FaultSpec{{Error: failpoint.ErrorNames{"remotetest.error"}}}
+		s.NoError(control.ApplyRules(ctx, equivalent, id))
+		s.NoError(remoteFault.Fail(ctx, registry))
+		equivalent.Rules[0].FireProbability = new(0.5)
+		s.ErrorIs(control.ApplyRules(ctx, equivalent, id), failpointcontrol.ErrConflict)
+	})
+	s.Run("listing ownership and spent state", func(s *controlSuite) {
+		control, registry := s.newControl(makeControl)
+		ctx := s.Context()
+		key := remoteFault.Name()
+		spent := failpoint.New(remoteFault)
+		spent.Return(remoteError, failpoint.Once)
+		registry.Set(spent, remoteTenant.Matches("spent"))
+		s.ErrorIs(remoteFault.Fail(ctx, registry, remoteTenant.Is("spent")), remoteError)
+		registry.Set(failpoint.New(remoteFault), remoteTenant.Matches("disabled"))
+		s.NoError(control.Return(ctx, key, failpointcontrol.ErrorName("remotetest.error")))
+		s.ErrorIs(remoteFault.Fail(ctx, registry, remoteTenant.Is("spent")), remoteError)
+		s.NoError(remoteFault.Fail(ctx, registry, remoteTenant.Is("disabled")))
+
+		keys, err := control.List(ctx)
+		s.NoError(err)
+		i := slices.IndexFunc(keys, func(state failpointcontrol.KeyState) bool { return state.Key == key })
+		s.GreaterOrEqual(i, 0)
+		s.ElementsMatch([]failpointcontrol.RegistrationState{
+			{Scope: map[string]string{"tenant": "spent"}, Spent: true, Owner: failpointcontrol.OwnerProcess},
+			{Scope: map[string]string{"tenant": "disabled"}, Owner: failpointcontrol.OwnerProcess},
+			{Enabled: true, Action: failpointcontrol.ActionReturn, Recurrence: failpointcontrol.RecurrenceAlways, Owner: failpointcontrol.OwnerControl},
+		}, keys[i].Registrations)
+		s.NoError(control.Remove(ctx, key, failpointcontrol.WithScope(map[string]string{"tenant": "disabled"})))
+		s.NoError(control.RemoveAll(ctx))
+		keys, err = control.List(ctx)
+		s.NoError(err)
+		s.Len(keys[i].Registrations, 2)
+	})
+	s.Run("pre-canceled reads", func(s *controlSuite) {
+		control, registry := s.newControl(makeControl)
+		ctx := s.Context()
+		key := remoteFault.Name()
+		s.NoError(control.Block(ctx, key))
+		held := make(chan error, 1)
+		go func() { held <- remoteFault.Fail(ctx, registry) }()
+		s.NoError(control.WaitBlocked(ctx, key))
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		s.ErrorIs(control.WaitBlocked(canceled, key), context.Canceled)
+		_, err := control.List(canceled)
+		s.ErrorIs(err, context.Canceled)
+		s.NoError(control.Remove(ctx, key))
+		s.NoError(s.Rcv(held))
+	})
+	s.Run("held process registration with two fires", func(s *controlSuite) {
+		control, registry := s.newControl(makeControl)
+		ctx := s.Context()
+		key := remoteFault.Name()
+		fp := failpoint.New(remoteFault)
+		gate := fp.Block(failpoint.Times(2))
+		remove := registry.Set(fp, failpoint.AnyScope)
+		defer remove()
+		firstCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		first := make(chan error, 1)
+		go func() { first <- remoteFault.Fail(firstCtx, registry) }()
+		s.NoError(gate.WaitBlocked(ctx))
+		cancel()
+		s.ErrorIs(s.Rcv(first), context.Canceled)
+
+		second := make(chan error, 1)
+		go func() { second <- remoteFault.Fail(ctx, registry) }()
+		s.NoError(gate.WaitBlocked(ctx))
+		s.NoError(control.Remove(ctx, key))
+		s.NoError(control.RemoveAll(ctx))
+		s.NoError(gate.WaitBlocked(ctx))
+		remove()
+		s.NoError(s.Rcv(second))
+	})
+	s.Run("scope size in bytes", func(s *controlSuite) {
+		control, registry := s.newControl(makeControl)
+		ctx := s.Context()
+		value := strings.Repeat("é", (1024-len("tenant"))/2)
+		scope := failpointcontrol.WithScope(map[string]string{"tenant": value})
+		s.NoError(control.EnableSwitch(ctx, remoteSwitch.Name(), scope))
+		s.True(remoteSwitch.Trip(ctx, registry, remoteTenant.Is(value)))
+		oversize := failpointcontrol.WithScope(map[string]string{"tenant": value + "x"})
+		s.ErrorIs(control.EnableSwitch(ctx, remoteSwitch.Name(), oversize), failpointcontrol.ErrInvalidArgument)
+	})
+	s.Run("operation options", func(s *controlSuite) {
+		for _, tc := range []struct {
+			name    string
+			allowed options.Kind
+			run     func(failpointcontrol.Control, context.Context, failpointcontrol.Option) error
+		}{
+			{"Return", options.Injection, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.Return(ctx, remoteFault.Name(), remoteError, o)
+			}},
+			{"Block", options.Injection, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.Block(ctx, remoteFault.Name(), o)
+			}},
+			{"Panic", options.Injection, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.Panic(ctx, remoteFault.Name(), "panic", o)
+			}},
+			{"Pause", options.Injection, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.Pause(ctx, remoteFault.Name(), time.Second, o)
+			}},
+			{"EnableSwitch", options.Injection, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.EnableSwitch(ctx, remoteSwitch.Name(), o)
+			}},
+			{"UnblockOne", options.ScopedMutation, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.UnblockOne(ctx, remoteFault.Name(), nil, o)
+			}},
+			{"Remove", options.ScopedMutation, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.Remove(ctx, remoteFault.Name(), o)
+			}},
+			{"RemoveAll", options.RequestID, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.RemoveAll(ctx, o)
+			}},
+			{"ApplyRules", options.RequestID, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}, o)
+			}},
+			{"WaitBlocked", options.Scope, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				return c.WaitBlocked(ctx, remoteFault.Name(), o)
+			}},
+			{"List", 0, func(c failpointcontrol.Control, ctx context.Context, o failpointcontrol.Option) error {
+				_, err := c.List(ctx, o)
+				return err
+			}},
+		} {
+			for _, opt := range []struct {
+				name  string
+				kind  options.Kind
+				value failpointcontrol.Option
+			}{
+				{"WithScope", options.Scope, failpointcontrol.WithScope(nil)},
+				{"Once", options.Once, failpointcontrol.Once()},
+				{"WithRequestID", options.RequestID, failpointcontrol.WithRequestID("")},
+			} {
+				s.Run(tc.name+"/"+opt.name, func(s *controlSuite) {
+					control, _ := s.newControl(makeControl)
+					err := tc.run(control, s.Context(), opt.value)
+					if tc.allowed&opt.kind != 0 {
+						if tc.name == "WaitBlocked" || tc.name == "UnblockOne" {
+							s.ErrorIs(err, failpointcontrol.ErrNotBlocked)
+						} else {
+							s.NoError(err)
+						}
+						return
+					}
+					s.ErrorIs(err, failpointcontrol.ErrInvalidArgument)
+					s.ErrorContains(err, fmt.Sprintf("option %s is not valid for %s", opt.name, tc.name))
+				})
+			}
+		}
+	})
+
 }
 
 func (s *controlSuite) newControl(makeControl func(*controlSuite, *failpointservice.Service) failpointcontrol.Control) (failpointcontrol.Control, *failpoint.Registry) {
