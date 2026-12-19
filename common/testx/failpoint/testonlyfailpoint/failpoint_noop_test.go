@@ -1,6 +1,6 @@
 //go:build !test_dep
 
-package testonlyfailpoint_test
+package testonlyfailpoint
 
 import (
 	"context"
@@ -9,14 +9,11 @@ import (
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
-	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.temporal.io/testx/parallelsuite"
 )
 
 var (
-	faultKey  = testonlyfailpoint.NewFaultKey("testonly.fault", "Inject a test error.", testonlyfailpoint.ExactOnly)
-	valueKey  = testonlyfailpoint.NewValueKey[int]("testonly.value", "Inject a test value.")
-	switchKey = testonlyfailpoint.NewSwitch("testonly.switch", "Enable a test branch.")
+	faultKey = NewFaultKey("testonly.fault", "Inject a test error.", ExactOnly)
 
 	configuredFault  = failpoint.NewFaultKey("testonly.configured.fault", "Inject a configured error.")
 	configuredValue  = failpoint.NewValueKey[int]("testonly.configured.value", "Inject a configured value.")
@@ -25,10 +22,10 @@ var (
 
 // configured is a registry with a configured fault, value and switch, which a build without test_dep must ignore.
 type configured struct {
-	registry *testonlyfailpoint.Registry
-	fault    *testonlyfailpoint.FaultFailpoint
-	value    *testonlyfailpoint.Failpoint[int]
-	sw       *testonlyfailpoint.SwitchFailpoint
+	registry *Registry
+	fault    *FaultFailpoint
+	value    *Failpoint[int]
+	sw       *SwitchFailpoint
 }
 
 func newConfigured(t testing.TB) configured {
@@ -41,9 +38,9 @@ func newConfigured(t testing.TB) configured {
 	}
 	c.fault.Return(errors.New("configured fault"))
 	c.value.Return(42)
-	c.registry.Set(c.fault, testonlyfailpoint.AnyScope)
-	c.registry.Set(c.value, testonlyfailpoint.AnyScope)
-	c.registry.Set(c.sw, testonlyfailpoint.AnyScope)
+	c.registry.Set(c.fault, AnyScope)
+	c.registry.Set(c.value, AnyScope)
+	c.registry.Set(c.sw, AnyScope)
 	return c
 }
 
@@ -58,11 +55,11 @@ func TestFailpointSuite(t *testing.T) {
 //nolint:failpointlint // Take a catalog snapshot before invoking the constructors.
 func (s *failpointSuite) TestDeclarationsDisabled() {
 	before := failpoint.Keys()
-	fault := testonlyfailpoint.NewFaultKey("testonly.disabled.fault", "Inject an error.")
-	value := testonlyfailpoint.NewValueKey[int]("testonly.disabled.value", "Inject a value.")
-	sw := testonlyfailpoint.NewSwitch("testonly.disabled.switch", "Enable a branch.")
+	fault := NewFaultKey("testonly.disabled.fault", "Inject an error.")
+	value := NewValueKey[int]("testonly.disabled.value", "Inject a value.")
+	sw := NewSwitch("testonly.disabled.switch", "Enable a branch.")
 	disabledErr := errors.New("disabled error")
-	declared := testonlyfailpoint.DeclareError("testonly.disabled.error", disabledErr)
+	declared := DeclareError("testonly.disabled.error", disabledErr)
 
 	s.Equal(before, failpoint.Keys())
 	s.Zero(fault)
@@ -73,20 +70,27 @@ func (s *failpointSuite) TestDeclarationsDisabled() {
 	s.Error(err)
 }
 
+func (s *failpointSuite) TestNewRequiresTestDep() {
+	s.PanicsWithValue(
+		"testonlyfailpoint: failpoints exist only with the test_dep build tag; build and run these tests with -tags test_dep",
+		func() { New(faultKey) },
+	)
+}
+
 func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 	for _, mode := range []struct {
 		name     string
-		registry func(configured) *testonlyfailpoint.Registry
+		registry func(configured) *Registry
 		ctx      func(context.Context, configured) context.Context
 	}{
 		{
 			name:     "explicit registry",
-			registry: func(c configured) *testonlyfailpoint.Registry { return c.registry },
+			registry: func(c configured) *Registry { return c.registry },
 			ctx:      func(ctx context.Context, _ configured) context.Context { return ctx },
 		},
 		{
 			name:     "registry from the context",
-			registry: func(configured) *testonlyfailpoint.Registry { return testonlyfailpoint.FromCtx },
+			registry: func(configured) *Registry { return FromCtx },
 			ctx: func(ctx context.Context, c configured) context.Context {
 				return failpoint.WithRegistry(ctx, c.registry)
 			},
@@ -96,6 +100,7 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 			s.Run("fault key", func(s *failpointSuite) {
 				c := newConfigured(s.T())
 				ctx, registry := mode.ctx(s.Context(), c), mode.registry(c)
+				faultKey := FaultKey{configuredFault}
 				s.NoError(faultKey.Fail(ctx, registry))
 				s.NoError(faultKey.FailWith(ctx, registry, "argument"))
 				err, injected := faultKey.Execute(ctx, registry)
@@ -109,6 +114,7 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 
 			s.Run("value key", func(s *failpointSuite) {
 				c := newConfigured(s.T())
+				valueKey := ValueKey[int]{configuredValue}
 				got, injected := valueKey.Execute(mode.ctx(s.Context(), c), mode.registry(c))
 				s.Zero(got)
 				s.False(injected)
@@ -117,6 +123,7 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 
 			s.Run("switch", func(s *failpointSuite) {
 				c := newConfigured(s.T())
+				switchKey := Switch{configuredSwitch}
 				s.False(switchKey.Trip(mode.ctx(s.Context(), c), mode.registry(c)))
 				s.Zero(c.sw.TotalFires())
 			})
@@ -126,8 +133,8 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 	s.Run("WithRegistry attaches nothing", func(s *failpointSuite) {
 		c := newConfigured(s.T())
 		ctx := s.Context()
-		guarded := testonlyfailpoint.WithRegistry(ctx, c.registry)
+		guarded := WithRegistry(ctx, c.registry)
 		s.Same(ctx, guarded)
-		s.Empty(testonlyfailpoint.Registries(guarded))
+		s.Empty(Registries(guarded))
 	})
 }

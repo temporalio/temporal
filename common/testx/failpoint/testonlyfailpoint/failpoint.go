@@ -61,7 +61,12 @@ func DeclareError(name string, err error) error {
 }
 
 // New creates a disabled failpoint for key. Register it with [Registry.Set].
+// It panics without the test_dep build tag.
 func New[F Handle](key KeyOf[F]) F {
+	if !Enabled {
+		//nolint:forbidigo // Creating a test-only failpoint without test_dep is a test configuration error.
+		panic("testonlyfailpoint: failpoints exist only with the test_dep build tag; build and run these tests with -tags test_dep")
+	}
 	return failpoint.New(key)
 }
 
