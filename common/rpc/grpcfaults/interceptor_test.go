@@ -226,7 +226,7 @@ func (s *interceptorSuite) watch(registry *failpoint.Registry) healthpb.Health_W
 	)
 	s.NoError(err)
 	s.T().Cleanup(func() { s.NoError(conn.Close()) })
-	stream, err := healthpb.NewHealthClient(conn).Watch(context.Background(), &healthpb.HealthCheckRequest{})
+	stream, err := healthpb.NewHealthClient(conn).Watch(s.Context(), &healthpb.HealthCheckRequest{})
 	s.NoError(err)
 	return stream
 }
