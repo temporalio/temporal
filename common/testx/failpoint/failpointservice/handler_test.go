@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -365,4 +366,79 @@ func (s *handlerSuite) TestNewRejectsFromCtx() {
 	s.PanicsWithValue("failpointservice: a service needs a concrete registry, not FromCtx", func() {
 		New(failpoint.FromCtx)
 	})
+}
+
+func (s *handlerSuite) TestPaginationTokens() {
+	service := New(failpointtest.NewRegistry(s.T()))
+	ctx := s.Context()
+	keys := failpoint.Keys()
+	s.GreaterOrEqual(len(keys), 2)
+	first, err := service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageSize: 1})
+	s.NoError(err)
+	s.Len(first.GetFailpoints(), 1)
+	s.Equal(keys[0].Name, first.GetNextPageToken())
+	next, err := service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageToken: first.GetNextPageToken()})
+	s.NoError(err)
+	s.Equal(keys[1].Name, next.GetFailpoints()[0].GetKey())
+	last, err := service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageToken: keys[len(keys)-1].Name})
+	s.NoError(err)
+	s.Empty(last.GetFailpoints())
+	s.Empty(last.GetNextPageToken())
+	_, err = service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageToken: "invalid token"})
+	s.ErrorIs(controlstatus.Decode(err), failpointcontrol.ErrInvalidArgument)
+}
+
+var (
+	listingFault     = failpoint.NewFaultKey("remote."+strings.Repeat("z", 140), "A fault for checking the listing limit.")
+	nextListingFault = failpoint.NewFaultKey(listingFault.Name()+".next", "A second fault for checking the listing limit.")
+)
+
+func (s *handlerSuite) TestListingSizeLimit() {
+	registry := failpointtest.NewRegistry(s.T())
+	service := New(registry)
+	keys := failpoint.Keys()
+	i := slices.IndexFunc(keys, func(key failpoint.KeyInfo) bool { return key.Name == listingFault.Name() })
+	s.Positive(i)
+	ctx := s.Context()
+	dimension := failpoint.NewDimension("label")
+	request := &failpointservicev1.ListFailpointsRequest{PageToken: keys[i-1].Name, PageSize: 1}
+	small := failpoint.New(listingFault)
+	registry.Set(small, dimension.Matches(strings.Repeat("é", maxListPageBytes/4)))
+	page, err := service.ListFailpoints(ctx, request)
+	s.NoError(err)
+	s.LessOrEqual(proto.Size(page), maxListPageBytes)
+	s.Len(page.GetFailpoints(), 1)
+
+	large := failpoint.New(listingFault)
+	registry.Set(large, dimension.Matches(strings.Repeat("é", maxListPageBytes/4)+"x"))
+	_, err = service.ListFailpoints(ctx, request)
+	s.ErrorIs(controlstatus.Decode(err), failpointcontrol.ErrLimit)
+	s.ErrorContains(err, listingFault.Name()[:128]+"…")
+	s.NotContains(err.Error(), listingFault.Name())
+	s.Contains(status.Convert(err).Details()[0].(*wrapperspb.StringValue).GetValue(), "/LISTING_LIMIT")
+}
+
+func (s *handlerSuite) TestListingPageSplitsAtSizeLimit() {
+	registry := failpointtest.NewRegistry(s.T())
+	service := New(registry)
+	ctx := s.Context()
+	dimension := failpoint.NewDimension("label")
+	scope := dimension.Matches(strings.Repeat("x", maxListPageBytes*3/4))
+	registry.Set(failpoint.New(listingFault), scope)
+	registry.Set(failpoint.New(nextListingFault), scope)
+	keys := failpoint.Keys()
+	i := slices.IndexFunc(keys, func(key failpoint.KeyInfo) bool { return key.Name == listingFault.Name() })
+	s.Positive(i)
+
+	first, err := service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageToken: keys[i-1].Name, PageSize: 2})
+	s.NoError(err)
+	s.LessOrEqual(proto.Size(first), maxListPageBytes)
+	s.Len(first.GetFailpoints(), 1)
+	s.Equal(listingFault.Name(), first.GetNextPageToken())
+
+	second, err := service.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{PageToken: first.GetNextPageToken(), PageSize: 1})
+	s.NoError(err)
+	s.LessOrEqual(proto.Size(second), maxListPageBytes)
+	s.Len(second.GetFailpoints(), 1)
+	s.Equal(nextListingFault.Name(), second.GetFailpoints()[0].GetKey())
 }

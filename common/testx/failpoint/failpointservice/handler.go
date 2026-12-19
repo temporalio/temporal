@@ -18,6 +18,8 @@ import (
 	"go.temporal.io/testx/failpoint/internal/control"
 	controlstatus "go.temporal.io/testx/failpoint/internal/status"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -25,6 +27,8 @@ const (
 	maxMessageBytes = 4 << 10
 	// maxRulesBytes bounds the JSON of a rule set, which also bounds the work to validate it.
 	maxRulesBytes = 256 << 10
+	// maxListPageBytes bounds the entire serialized ListFailpoints response.
+	maxListPageBytes = 1 << 20
 	// maxAwaiting bounds the AwaitBlock calls that wait at the same time.
 	maxAwaiting = 64
 )
@@ -267,11 +271,28 @@ func (h *Service) ListFailpoints(ctx context.Context, request *failpointservicev
 	}
 	end := min(start+int(min(size, 100)), len(keys))
 	response := &failpointservicev1.ListFailpointsResponse{Failpoints: make([]*failpointservicev1.FailpointInfo, 0, end-start)}
-	for _, key := range h.controller.ListKeys(keys[start:end]) {
-		response.Failpoints = append(response.Failpoints, describeKey(key))
-	}
-	if end < len(keys) {
-		response.NextPageToken = keys[end-1].Name
+	pageBytes := 0
+	for i := start; i < end; i++ {
+		info := describeKey(h.controller.ListKeys(keys[i : i+1])[0])
+		entryBytes := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(info))
+		var token string
+		tokenBytes := 0
+		if i+1 < len(keys) {
+			token = info.GetKey()
+			tokenBytes = protowire.SizeTag(2) + protowire.SizeBytes(len(token))
+		}
+		if entryBytes+tokenBytes > maxListPageBytes {
+			if i > start {
+				break
+			}
+			return nil, controlstatus.ListingLimit(fmt.Sprintf("listing for failpoint %q exceeds %d bytes", control.DiagnosticKey(info.GetKey()), maxListPageBytes))
+		}
+		if pageBytes+entryBytes+tokenBytes > maxListPageBytes {
+			break
+		}
+		response.Failpoints = append(response.Failpoints, info)
+		response.NextPageToken = token
+		pageBytes += entryBytes
 	}
 	return response, nil
 }
