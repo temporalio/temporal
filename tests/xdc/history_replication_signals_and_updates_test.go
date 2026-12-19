@@ -16,6 +16,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
@@ -1144,4 +1145,128 @@ func (s *hrsuTestSuite) TestConflictResolutionGetResult() {
 	event := <-workflowResultCh
 	s.NotNil(event)
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, event.GetEventType())
+}
+
+// TestConflictResolutionDoesNotReapplyChildEventsOfLosingBranchInitiation creates a split-brain scenario in which
+// both clusters initiate a child workflow with the same ID at the same event ID. In cluster1 (the losing branch, lower
+// failover version) the child completes; in cluster2 (the winning branch) it is still running. When cluster1's branch
+// reaches cluster2, its ChildWorkflowExecutionCompleted refers to cluster1's own initiation, not to cluster2's child,
+// so it must not be reapplied onto cluster2's pending child.
+func (s *hrsuTestSuite) TestConflictResolutionDoesNotReapplyChildEventsOfLosingBranchInitiation() {
+	t, ctx, cancel := s.startHrsuTest()
+	defer cancel()
+	t.cluster1.startWorkflow(ctx, func(workflow.Context) error { return nil })
+
+	t.enterSplitBrainState(ctx)
+
+	childWorkflowID := t.tv.WorkflowID() + "-child"
+	childTaskQueue := &taskqueuepb.TaskQueue{Name: t.tv.TaskQueue().GetName() + "-child", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	// Both clusters believe they are active: each one starts the child from the parent's first workflow task.
+	t.cluster1.completeWorkflowTaskWithStartChild(ctx, childWorkflowID, childTaskQueue)
+	t.cluster2.completeWorkflowTaskWithStartChild(ctx, childWorkflowID, childTaskQueue)
+	t.cluster1.waitForParentEvent(ctx, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED)
+	cluster2ChildStarted := t.cluster2.waitForParentEvent(ctx, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED)
+
+	// The child completes in cluster1 only.
+	t.cluster1.completeChildWorkflow(ctx, childTaskQueue, "cluster1-child-result")
+	t.cluster1.waitForParentEvent(ctx, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED)
+	s.EqualHistoryEvents(`
+	1 v1 WorkflowExecutionStarted
+	2 v1 WorkflowTaskScheduled
+	3 v1 WorkflowTaskStarted
+	4 v1 WorkflowTaskCompleted
+	5 v1 StartChildWorkflowExecutionInitiated
+	6 v1 ChildWorkflowExecutionStarted
+	7 v1 WorkflowTaskScheduled
+	8 v1 ChildWorkflowExecutionCompleted
+	`, t.cluster1.getHistory(ctx))
+
+	// cluster1's branch reaches cluster2, which has the higher failover version and resolves the conflict by
+	// reapplying cluster1's events. The child events of cluster1's branch belong to cluster1's initiation (event 5 at
+	// version 1), not to cluster2's: they must not be reapplied onto cluster2's child.
+	t.cluster2.executeHistoryReplicationTasksUntil(enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED)
+	s.EqualHistoryEvents(`
+	1 v1 WorkflowExecutionStarted
+	2 v1 WorkflowTaskScheduled
+	3 v2 WorkflowTaskStarted
+	4 v2 WorkflowTaskCompleted
+	5 v2 StartChildWorkflowExecutionInitiated
+	6 v2 ChildWorkflowExecutionStarted
+	7 v2 WorkflowTaskScheduled
+	`, t.cluster2.getHistory(ctx))
+
+	// cluster2's own child completes, and the parent sees that completion.
+	t.cluster2.completeChildWorkflow(ctx, childTaskQueue, "cluster2-child-result")
+	completed := t.cluster2.waitForParentEvent(ctx, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED)
+	attrs := completed.GetChildWorkflowExecutionCompletedEventAttributes()
+	s.Equal(int64(5), attrs.GetInitiatedEventId())
+	s.Equal(cluster2ChildStarted.GetChildWorkflowExecutionStartedEventAttributes().GetWorkflowExecution().GetRunId(), attrs.GetWorkflowExecution().GetRunId())
+	s.Equal(`"cluster2-child-result"`, string(attrs.GetResult().GetPayloads()[0].GetData()))
+}
+
+func (c *hrsuTestCluster) completeWorkflowTaskWithStartChild(ctx context.Context, childWorkflowID string, childTaskQueue *taskqueuepb.TaskQueue) {
+	task, err := c.testCluster.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: c.t.tv.NamespaceName().String(),
+		TaskQueue: c.t.tv.TaskQueue(),
+		Identity:  c.t.tv.WorkerIdentity(),
+	})
+	c.t.s.Require().NoError(err)
+	c.t.s.Require().NotEmpty(task.GetTaskToken())
+	_, err = c.testCluster.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: c.t.tv.NamespaceName().String(),
+		TaskToken: task.GetTaskToken(),
+		Identity:  c.t.tv.WorkerIdentity(),
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
+				StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
+					Namespace:    c.t.tv.NamespaceName().String(),
+					WorkflowId:   childWorkflowID,
+					WorkflowType: &commonpb.WorkflowType{Name: "child-workflow-type"},
+					TaskQueue:    childTaskQueue,
+				},
+			},
+		}},
+	})
+	c.t.s.Require().NoError(err)
+}
+
+func (c *hrsuTestCluster) completeChildWorkflow(ctx context.Context, childTaskQueue *taskqueuepb.TaskQueue, result string) {
+	task, err := c.testCluster.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: c.t.tv.NamespaceName().String(),
+		TaskQueue: childTaskQueue,
+		Identity:  c.t.tv.WorkerIdentity(),
+	})
+	c.t.s.Require().NoError(err)
+	c.t.s.Require().NotEmpty(task.GetTaskToken())
+	_, err = c.testCluster.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: c.t.tv.NamespaceName().String(),
+		TaskToken: task.GetTaskToken(),
+		Identity:  c.t.tv.WorkerIdentity(),
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+					Result: payloads.EncodeString(result),
+				},
+			},
+		}},
+	})
+	c.t.s.Require().NoError(err)
+}
+
+// waitForParentEvent waits until the parent's history in this cluster has an event of the given type and returns it.
+func (c *hrsuTestCluster) waitForParentEvent(ctx context.Context, eventType enumspb.EventType) *historypb.HistoryEvent {
+	var found *historypb.HistoryEvent
+	c.t.s.EventuallyWithT(func(collect *assert.CollectT) {
+		found = nil
+		for _, event := range c.getHistory(ctx) {
+			if event.GetEventType() == eventType {
+				found = event
+			}
+		}
+		require.NotNil(collect, found, "waiting for %v", eventType)
+	}, 30*time.Second, 200*time.Millisecond)
+	return found
 }
