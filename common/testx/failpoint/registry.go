@@ -164,13 +164,13 @@ func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
 
 // lookup returns the most specific unspent match that is not in skip, breaking ties by registration
 // order, even if it is off.
-func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registration {
+func (r *Registry) lookup(key registryKey, scope Scope, skip []*registration) *registration {
 	regs := r.snapshot().registrations[key]
 	var best *registration
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
-			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
+			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg) {
 			best, bestSpecificity = reg, specificity
 		}
 	}
@@ -181,6 +181,10 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registrat
 		}
 	}
 	return best
+}
+
+func (r *Registry) isCurrent(key registryKey, reg *registration) bool {
+	return slices.Contains(r.snapshot().registrations[key], reg)
 }
 
 // Set registers fp for its key and matcher, replacing the failpoint registered for the same key

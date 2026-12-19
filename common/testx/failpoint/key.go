@@ -1,9 +1,6 @@
 package failpoint
 
-import (
-	"context"
-	"slices"
-)
+import "context"
 
 // keyBase is what the keys of every kind have in common. A hook key is undeclared, so its
 // description is empty.
@@ -219,7 +216,7 @@ func (k FaultKey) executeWithScope(ctx context.Context, registry *Registry, arg 
 
 func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, Action, error) {
 	var zero T
-	var skip []entry
+	var skip []*registration
 	for {
 		reg := registry.lookup(key, scope, skip)
 		if reg == nil {
@@ -229,17 +226,16 @@ func executeRegistered[T any](ctx context.Context, registry *Registry, key regis
 		if !ok {
 			return zero, false, ActionNone, nil
 		}
-		value, applies, action, err := fp.execute(ctx, &registry.handlers, arg)
+		value, applies, action, err := fp.execute(ctx, registry, reg, arg)
 		if applies {
-			// A replacement disables the old failpoint after publishing the new registration.
-			if action == ActionNone && !slices.Contains(registry.snapshot().registrations[key], reg) {
-				continue
-			}
 			return value, true, action, err
+		}
+		if !registry.isCurrent(key, reg) {
+			continue
 		}
 		// Another execution spent the action after lookup selected it, or a When predicate rejected
 		// this execution: look for a less specific registration.
-		skip = append(skip, reg.entry)
+		skip = append(skip, reg)
 	}
 }
 

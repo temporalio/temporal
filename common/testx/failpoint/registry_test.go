@@ -226,8 +226,10 @@ func (s *registrySuite) TestLookupRetriesAfterReplacement() {
 	replacement := failpoint.New(testFault)
 	replacement.Return(errBoom)
 	registry.Set(replacement, failpoint.AnyScope)
+	old.Return(errBang, failpoint.Once)
 	release()
 	s.ErrorIs(s.Rcv(result), errBoom)
+	s.Zero(old.TotalFires())
 }
 
 func (s *registrySuite) TestConfiguredDuringHandoff() {
