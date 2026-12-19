@@ -31,3 +31,13 @@ func (s *callNoopSuite) TestArmedCallback() {
 	s.Zero(calls)
 	s.Zero(fp.TotalFires())
 }
+
+func (s *callNoopSuite) TestNilCallback() {
+	registry := failpointtest.NewRegistry(s.T())
+	fp := failpoint.New(configuredCall)
+	fp.Return(nil)
+	registry.Set(fp, AnyScope)
+
+	Call(s.Context(), ValueKey[func()]{configuredCall}, registry)
+	s.Zero(fp.TotalFires())
+}
