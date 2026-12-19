@@ -11,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 )
@@ -1638,10 +1637,8 @@ func (s *failpointSuite) TestRecordMisses() {
 	})
 }
 
-// Not in failpointSuite because testing.AllocsPerRun cannot run in parallel with other tests.
-//
-//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
-func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
+// AllocsPerRun requires a sequential test.
+func (s *failpointSuite) TestTripWithoutMatchDoesNotAllocate(parallelsuite.Sequential) {
 	other := failpoint.New(failpoint.UndeclaredSwitch("test.other"))
 	other.On()
 	populated := failpoint.NewRegistry()
@@ -1664,12 +1661,12 @@ func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
 			registry: populated,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
+		s.RunSequential(tc.name, func(s *failpointSuite) {
+			ctx := s.Context()
 			allocs := testing.AllocsPerRun(100, func() {
 				_ = testSwitch.Trip(ctx, tc.registry, tenant.Is("acme"), region.Is("eu"))
 			})
-			require.Zero(t, allocs)
+			s.Zero(allocs)
 		})
 	}
 }

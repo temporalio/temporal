@@ -13,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 )
@@ -1492,12 +1491,10 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 	return b.String()
 }
 
-// Not in rulesSuite because testing.AllocsPerRun cannot run in parallel with other tests.
-//
-//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
-func TestRuleExecutionDoesNotAllocate(t *testing.T) {
+// AllocsPerRun requires a sequential test.
+func (s *rulesSuite) TestRuleExecutionDoesNotAllocate(parallelsuite.Sequential) {
 	registry := failpoint.NewRegistry()
-	require.NoError(t, registry.SetRules(failpoint.RuleSet{
+	s.NoError(registry.SetRules(failpoint.RuleSet{
 		Seed: 1,
 		Rules: []failpoint.Rule{
 			{
@@ -1511,13 +1508,13 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
 	for _, key := range []failpoint.Switch{hit, miss} {
-		t.Run(key.Name(), func(t *testing.T) {
-			ctx := t.Context()
+		s.RunSequential(key.Name(), func(s *rulesSuite) {
+			ctx := s.Context()
 			_ = key.Trip(ctx, registry, tenant.Is("acme"), region.Is("eu")) // Creates the state.
 			allocs := testing.AllocsPerRun(100, func() {
 				_ = key.Trip(ctx, registry, tenant.Is("acme"), region.Is("eu"))
 			})
-			require.Zero(t, allocs)
+			s.Zero(allocs)
 		})
 	}
 }
