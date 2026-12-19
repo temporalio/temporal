@@ -969,9 +969,10 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 			Usage: "Describe information related to a task queue partition",
 			Flags: []cli.Flag{
 				&cli.StringFlag{
-					Name:  FlagNamespaceID,
-					Usage: "NamespaceId",
-					Value: "default",
+					Name:        FlagNamespace,
+					Aliases:     FlagNamespaceAlias,
+					Usage:       "Namespace name",
+					DefaultText: `"default"`,
 				},
 				&cli.StringFlag{
 					Name:     FlagTaskQueue,
@@ -1018,9 +1019,10 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 			Usage: "Forcefully unload a task queue partition",
 			Flags: []cli.Flag{
 				&cli.StringFlag{
-					Name:  FlagNamespaceID,
-					Usage: "NamespaceId",
-					Value: "default",
+					Name:        FlagNamespace,
+					Aliases:     FlagNamespaceAlias,
+					Usage:       "Namespace name",
+					DefaultText: `"default"`,
 				},
 				&cli.StringFlag{
 					Name:     FlagTaskQueue,
