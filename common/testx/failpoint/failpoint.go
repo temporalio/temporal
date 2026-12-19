@@ -152,7 +152,7 @@ func (f *Failpoint[T]) UnblockOne(err error) {
 }
 
 // WaitBlocked waits until the failpoint holds an execution at its gate, like [Gate.WaitBlocked]. It returns
-// ErrNotBlocked if the failpoint has no gate: it was never configured with Gate, or has been disabled or
+// ErrNotBlocked if the failpoint has no gate: it was never configured with Block, or has been disabled or
 // reconfigured since.
 func (f *Failpoint[T]) WaitBlocked(ctx context.Context) error {
 	gate := f.currentGate()

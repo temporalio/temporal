@@ -873,19 +873,11 @@ func (s *failpointSuite) TestRelease() {
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
 				},
 				{
-					name:      "gate",
-					configure: func(fp *failpoint.Failpoint[error]) { fp.Block() },
-				},
-				{
 					name:      "pause",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Pause(time.Hour) },
 				},
 				{
 					name:      "block once",
-					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
-				},
-				{
-					name:      "gate once",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
 				},
 				{
@@ -899,7 +891,7 @@ func (s *failpointSuite) TestRelease() {
 						action.configure(fp)
 						defer fp.Disable()
 
-						// An execution is held by the block, gate, or pause.
+						// An execution is held by the block or pause.
 						ctx := s.Context()
 						done := make(chan error, 1)
 						go func() { done <- testFault.Fail(ctx, registry) }()
