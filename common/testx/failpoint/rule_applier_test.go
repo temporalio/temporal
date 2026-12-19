@@ -31,6 +31,25 @@ func newApplier(t testing.TB) (*RuleSetApplier, *Registry) {
 	return NewRuleSetApplier(registry, nil), registry
 }
 
+func (s *applierSuite) TestClonesDimensions() {
+	registry := NewRegistry()
+	tenant := NewDimension("tenant")
+	dimensions := map[string]Dimension{"tenant": tenant}
+	applier := NewRuleSetApplier(registry, dimensions)
+	dimensions["tenant"] = NewDimension("other")
+	value := map[string]any{
+		"seed": 1,
+		"rules": []any{map[string]any{
+			"key": applierSwitch.Name(), "activationProbability": 1, "fireProbability": 1,
+			"scope": map[string]any{"tenant": "acme"},
+		}},
+	}
+
+	_, err := applier.Apply(value)
+	s.NoError(err)
+	s.True(applierSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
+}
+
 func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
 	applier, registry := newApplier(s.T())
 	s.False(applierSwitch.Trip(s.Context(), registry))
