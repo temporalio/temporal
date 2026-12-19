@@ -6,10 +6,10 @@ import (
 	"slices"
 )
 
-// RuleSetApplier installs the rules that one configuration source gives it on a registry. A new
+// ruleSetApplier installs the rules that one configuration source gives it on a registry. A new
 // value replaces the installed rules. An empty value removes only the applier's installation.
 // It is not safe for concurrent use: the caller serializes Apply and Release.
-type RuleSetApplier struct {
+type ruleSetApplier struct {
 	registry   *Registry
 	dimensions map[string]Dimension
 
@@ -21,10 +21,10 @@ type RuleSetApplier struct {
 	generated *uint64
 }
 
-// NewRuleSetApplier returns an applier of rules to registry. dimensions maps the names that the scope
+// newRuleSetApplier returns an applier of rules to registry. dimensions maps the names that the scope
 // of a rule may use to their dimensions.
-func NewRuleSetApplier(registry *Registry, dimensions map[string]Dimension) *RuleSetApplier {
-	return &RuleSetApplier{registry: registry, dimensions: maps.Clone(dimensions)}
+func newRuleSetApplier(registry *Registry, dimensions map[string]Dimension) *ruleSetApplier {
+	return &ruleSetApplier{registry: registry, dimensions: maps.Clone(dimensions)}
 }
 
 // ApplyResult describes what an Apply did to the registry.
@@ -45,7 +45,7 @@ type ApplyResult struct {
 //
 // A value without rules leaves the registry alone unless the applier installed rules before, because
 // a caller can hand the applier a registry that already has rules.
-func (a *RuleSetApplier) Apply(raw any) (ApplyResult, error) {
+func (a *ruleSetApplier) Apply(raw any) (ApplyResult, error) {
 	spec, err := DecodeRules(raw)
 	if err != nil {
 		return ApplyResult{}, err
@@ -78,17 +78,16 @@ func (a *RuleSetApplier) Apply(raw any) (ApplyResult, error) {
 }
 
 // Release removes the rules that the applier installed and leaves rules that someone else set.
-func (a *RuleSetApplier) Release() error {
+func (a *ruleSetApplier) Release() {
 	if a.remove != nil {
 		a.remove()
 		a.installed, a.remove = RuleSet{}, nil
 	}
-	return nil
 }
 
 // seedOf returns the seed of spec. Without one, it returns the seed that the applier picks the first
 // time that rules need one.
-func (a *RuleSetApplier) seedOf(spec RuleSetSpec, needed bool) uint64 {
+func (a *ruleSetApplier) seedOf(spec RuleSetSpec, needed bool) uint64 {
 	if spec.Seed != nil {
 		return *spec.Seed
 	}
