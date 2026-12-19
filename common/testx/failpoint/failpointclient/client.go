@@ -10,9 +10,9 @@ import (
 	"github.com/google/uuid"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointcontrol"
-	"go.temporal.io/testx/failpoint/failpointservice"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.temporal.io/testx/failpoint/internal/options"
+	controlstatus "go.temporal.io/testx/failpoint/internal/status"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -38,71 +38,85 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// ErrorName selects an error from the process's declared-error catalog when passed to Return or UnblockOne.
-type ErrorName = failpointcontrol.ErrorName
-
-// RuleSet is the data form of a failpoint rule set.
-type RuleSet = failpointcontrol.RuleSetSpec
-
-// Option configures a by-name operation.
-type Option = failpointcontrol.Option
-
-var (
-	WithScope     = failpointcontrol.WithScope
-	Once          = failpointcontrol.Once
-	WithRequestID = failpointcontrol.WithRequestID
-)
-
 var _ failpointcontrol.Control = (*Client)(nil)
 
-func target(key string, opts []Option) (t *failpointservicev1.Target, recurrence failpointservicev1.FailpointRecurrence, requestID string) {
-	s := options.Resolve(opts...)
-	recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS
+func operationOptions(ctx context.Context, operation string, allowed options.Kind, opts []failpointcontrol.Option) (options.Settings, error) {
+	if err := ctx.Err(); err != nil {
+		return options.Settings{}, err
+	}
+	settings := options.Resolve(opts...)
+	if err := settings.Validate(operation, allowed); err != nil {
+		return settings, invalidArgument{err}
+	}
+	if allowed&options.RequestID != 0 && settings.RequestID == "" {
+		settings.RequestID = uuid.NewString()
+	}
+	return settings, nil
+}
+
+type invalidArgument struct{ error }
+
+func (invalidArgument) Unwrap() error { return failpointcontrol.ErrInvalidArgument }
+
+func target(key string, s options.Settings) *failpointservicev1.Target {
+	return &failpointservicev1.Target{Key: key, Scope: s.Scope}
+}
+
+func recurrence(s options.Settings) failpointservicev1.FailpointRecurrence {
 	if s.Once {
-		recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE
+		return failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE
 	}
-	if s.RequestID == "" {
-		s.RequestID = uuid.NewString()
-	}
-	return &failpointservicev1.Target{Key: key, Scope: s.Scope}, recurrence, s.RequestID
+	return failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS
 }
 
 // Return injects an error by message or, with ErrorName, by declared name.
-func (c *Client) Return(ctx context.Context, key string, err error, opts ...Option) error {
-	t, recurrence, requestID := target(key, opts)
+func (c *Client) Return(ctx context.Context, key string, err error, opts ...failpointcontrol.Option) error {
+	settings, optionErr := operationOptions(ctx, "Return", options.Injection, opts)
+	if optionErr != nil {
+		return optionErr
+	}
 	name, message := wireError(err)
 	_, rpcErr := c.rpc.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target: t, Recurrence: recurrence, RequestId: requestID, ErrorName: name, ErrorMessage: message,
+		Target: target(key, settings), Recurrence: recurrence(settings), RequestId: settings.RequestID, ErrorName: name, ErrorMessage: message,
 	})
-	return failpointservice.ControlError(rpcErr)
+	return controlstatus.Decode(rpcErr)
 }
 
 // Block holds executions until released or their context ends.
-func (c *Client) Block(ctx context.Context, key string, opts ...Option) error {
-	t, recurrence, requestID := target(key, opts)
-	_, err := c.rpc.InjectBlock(ctx, &failpointservicev1.InjectBlockRequest{Target: t, Recurrence: recurrence, RequestId: requestID})
-	return failpointservice.ControlError(err)
+func (c *Client) Block(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "Block", options.Injection, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.InjectBlock(ctx, &failpointservicev1.InjectBlockRequest{Target: target(key, settings), Recurrence: recurrence(settings), RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
 // WaitBlocked waits for an execution to reach the block registered at the exact scope.
-func (c *Client) WaitBlocked(ctx context.Context, key string, opts ...Option) error {
-	t, _, _ := target(key, opts)
-	_, err := c.rpc.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: t})
-	return failpointservice.ControlError(err)
+func (c *Client) WaitBlocked(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "WaitBlocked", options.Scope, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.AwaitBlock(ctx, &failpointservicev1.AwaitBlockRequest{Target: target(key, settings)})
+	return controlstatus.Decode(err)
 }
 
 // UnblockOne releases exactly one execution from the block at the exact key and scope.
-func (c *Client) UnblockOne(ctx context.Context, key string, err error, opts ...Option) error {
-	t, _, requestID := target(key, opts)
+func (c *Client) UnblockOne(ctx context.Context, key string, err error, opts ...failpointcontrol.Option) error {
+	settings, optionErr := operationOptions(ctx, "UnblockOne", options.ScopedMutation, opts)
+	if optionErr != nil {
+		return optionErr
+	}
 	name, message := wireError(err)
 	_, rpcErr := c.rpc.UnblockFailpoint(ctx, &failpointservicev1.UnblockFailpointRequest{
-		Target: t, RequestId: requestID, ErrorName: name, ErrorMessage: message,
+		Target: target(key, settings), RequestId: settings.RequestID, ErrorName: name, ErrorMessage: message,
 	})
-	return failpointservice.ControlError(rpcErr)
+	return controlstatus.Decode(rpcErr)
 }
 
 func wireError(err error) (name, message *wrapperspb.StringValue) {
-	if name, ok := err.(ErrorName); ok {
+	if name, ok := err.(failpointcontrol.ErrorName); ok {
 		return wrapperspb.String(string(name)), nil
 	}
 	if err != nil {
@@ -112,66 +126,91 @@ func wireError(err error) (name, message *wrapperspb.StringValue) {
 }
 
 // Panic makes the fault key panic with an error containing message.
-func (c *Client) Panic(ctx context.Context, key, message string, opts ...Option) error {
-	t, recurrence, requestID := target(key, opts)
-	_, err := c.rpc.InjectPanic(ctx, &failpointservicev1.InjectPanicRequest{Target: t, Recurrence: recurrence, Message: message, RequestId: requestID})
-	return failpointservice.ControlError(err)
+func (c *Client) Panic(ctx context.Context, key, message string, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "Panic", options.Injection, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.InjectPanic(ctx, &failpointservicev1.InjectPanicRequest{Target: target(key, settings), Recurrence: recurrence(settings), Message: message, RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
 // Pause delays executions until the duration elapses, the registration is released, or their context ends.
-func (c *Client) Pause(ctx context.Context, key string, duration time.Duration, opts ...Option) error {
-	t, recurrence, requestID := target(key, opts)
-	_, err := c.rpc.InjectPause(ctx, &failpointservicev1.InjectPauseRequest{Target: t, Recurrence: recurrence, Duration: durationpb.New(duration), RequestId: requestID})
-	return failpointservice.ControlError(err)
+func (c *Client) Pause(ctx context.Context, key string, duration time.Duration, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "Pause", options.Injection, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.InjectPause(ctx, &failpointservicev1.InjectPauseRequest{Target: target(key, settings), Recurrence: recurrence(settings), Duration: durationpb.New(duration), RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
 // EnableSwitch makes matching executions take the alternate branch.
-func (c *Client) EnableSwitch(ctx context.Context, key string, opts ...Option) error {
-	t, recurrence, requestID := target(key, opts)
-	_, err := c.rpc.EnableSwitch(ctx, &failpointservicev1.EnableSwitchRequest{Target: t, Recurrence: recurrence, RequestId: requestID})
-	return failpointservice.ControlError(err)
+func (c *Client) EnableSwitch(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "EnableSwitch", options.Injection, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.EnableSwitch(ctx, &failpointservicev1.EnableSwitchRequest{Target: target(key, settings), Recurrence: recurrence(settings), RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
-// Remove removes the remote registration for the key and exact scope.
-func (c *Client) Remove(ctx context.Context, key string, opts ...Option) error {
-	t, _, _ := target(key, opts)
-	_, err := c.rpc.DisableFailpoint(ctx, &failpointservicev1.DisableFailpointRequest{Target: t})
-	return failpointservice.ControlError(err)
+// Remove removes the control-owned registration for the key and exact scope.
+func (c *Client) Remove(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "Remove", options.ScopedMutation, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.RemoveFailpoint(ctx, &failpointservicev1.RemoveFailpointRequest{Target: target(key, settings), RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
-// RemoveAll removes all remote registrations and releases the executions they hold.
-func (c *Client) RemoveAll(ctx context.Context) error {
-	_, err := c.rpc.DisableAllFailpoints(ctx, &failpointservicev1.DisableAllFailpointsRequest{})
-	return failpointservice.ControlError(err)
+// RemoveAll removes all control-owned registrations and releases the executions they hold.
+func (c *Client) RemoveAll(ctx context.Context, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "RemoveAll", options.RequestID, opts)
+	if err != nil {
+		return err
+	}
+	_, err = c.rpc.RemoveAllFailpoints(ctx, &failpointservicev1.RemoveAllFailpointsRequest{RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
 // List returns the declared keys and current registration state.
-func (c *Client) List(ctx context.Context) ([]failpointcontrol.KeyState, error) {
+func (c *Client) List(ctx context.Context, opts ...failpointcontrol.Option) ([]failpointcontrol.KeyState, error) {
+	_, err := operationOptions(ctx, "List", 0, opts)
+	if err != nil {
+		return nil, err
+	}
 	request := &failpointservicev1.ListFailpointsRequest{}
 	var keys []failpointcontrol.KeyState
 	for {
 		response, err := c.rpc.ListFailpoints(ctx, request)
 		if err != nil {
-			return nil, failpointservice.ControlError(err)
+			return nil, controlstatus.Decode(err)
 		}
 		for _, info := range response.GetFailpoints() {
 			keys = append(keys, keyState(info))
 		}
 		request.PageToken = response.GetNextPageToken()
-		if request.GetPageToken() == "" {
+		token := request.GetPageToken()
+		if token == "" {
 			return keys, nil
 		}
 	}
 }
 
 // ApplyRules replaces the entire rule set when no configured rules are in force. A zero RuleSet clears it.
-func (c *Client) ApplyRules(ctx context.Context, set RuleSet) error {
+func (c *Client) ApplyRules(ctx context.Context, set failpointcontrol.RuleSetSpec, opts ...failpointcontrol.Option) error {
+	settings, err := operationOptions(ctx, "ApplyRules", options.RequestID, opts)
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(set)
 	if err != nil {
 		return fmt.Errorf("%w: encoding failpoint rules: %v", failpointcontrol.ErrInvalidArgument, err)
 	}
-	_, err = c.rpc.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: string(data)})
-	return failpointservice.ControlError(err)
+	_, err = c.rpc.ApplyRules(ctx, &failpointservicev1.ApplyRulesRequest{RulesJson: string(data), RequestId: settings.RequestID})
+	return controlstatus.Decode(err)
 }
 
 var actions = map[failpointservicev1.FailpointAction]failpointcontrol.Action{
@@ -190,6 +229,11 @@ var recurrences = map[failpointservicev1.FailpointRecurrence]failpointcontrol.Re
 	failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_TIMES:  failpointcontrol.RecurrenceTimes,
 }
 
+var owners = map[failpointservicev1.FailpointRegistrationOwner]failpointcontrol.Owner{
+	failpointservicev1.FailpointRegistrationOwner_FAILPOINT_REGISTRATION_OWNER_PROCESS: failpointcontrol.OwnerProcess,
+	failpointservicev1.FailpointRegistrationOwner_FAILPOINT_REGISTRATION_OWNER_CONTROL: failpointcontrol.OwnerControl,
+}
+
 func keyState(info *failpointservicev1.FailpointInfo) failpointcontrol.KeyState {
 	key := failpointcontrol.KeyState{Key: info.GetKey(), Description: info.GetDescription()}
 	switch info.GetKind() {
@@ -199,12 +243,17 @@ func keyState(info *failpointservicev1.FailpointInfo) failpointcontrol.KeyState 
 		key.Kind = failpoint.KeyKindSwitch
 	default:
 	}
-	if info.GetKeyClass() == failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_EXACT_ONLY {
-		key.Class = failpoint.KeyClassExactOnly
+	switch info.GetKeyClass() {
+	case failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_WILDCARD:
+		key.Class = failpointcontrol.KeyClassWildcard
+	case failpointservicev1.FailpointKeyClass_FAILPOINT_KEY_CLASS_EXACT_ONLY:
+		key.Class = failpointcontrol.KeyClassExactOnly
+	default:
 	}
 	for _, reg := range info.GetRegistrations() {
 		key.Registrations = append(key.Registrations, failpointcontrol.RegistrationState{
 			Scope: reg.GetScope(), Enabled: reg.GetEnabled(), Action: actions[reg.GetAction()],
+			Spent: reg.GetSpent(), Owner: owners[reg.GetOwner()],
 			Recurrence: recurrences[reg.GetRecurrence()], RemainingFires: reg.GetRemainingFires(),
 		})
 	}
