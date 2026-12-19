@@ -25,8 +25,10 @@ func AttachRegistryUnary(registry *failpoint.Registry) grpc.UnaryServerIntercept
 
 // UnaryServerInterceptor fires failpoints around a unary handler and passes the call scope to the
 // handler when the registry is configured. Use AttachRegistryUnary to attach a registry to the
-// handler context. It returns nil for a nil registry or failpoint.FromCtx.
-// failpointlint reports FromCtx passed as the registry argument.
+// handler context.
+//
+// A nil registry or failpoint.FromCtx yields a nil interceptor. failpointlint reports FromCtx
+// passed as the registry argument.
 func UnaryServerInterceptor(
 	registry *failpoint.Registry,
 	scope func(method string, request any) failpoint.Scope,
