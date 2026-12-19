@@ -45,8 +45,8 @@ func (s *interceptorSuite) TestControlServiceBypassesUnaryFaults() {
 
 	ctx := s.Context()
 	intercept := grpcfaults.UnaryServerInterceptor(registry, nil)
-	info := &grpc.UnaryServerInfo{FullMethod: failpointservicev1.FailpointService_DisableAllFailpoints_FullMethodName}
-	resp, err := intercept(ctx, &failpointservicev1.DisableAllFailpointsRequest{}, info,
+	info := &grpc.UnaryServerInfo{FullMethod: failpointservicev1.FailpointService_RemoveAllFailpoints_FullMethodName}
+	resp, err := intercept(ctx, &failpointservicev1.RemoveAllFailpointsRequest{}, info,
 		func(handlerCtx context.Context, _ any) (any, error) {
 			s.Same(ctx, handlerCtx)
 			return "response", nil
