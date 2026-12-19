@@ -166,6 +166,69 @@ func TestFind(t *testing.T) {
 		require.NotNil(t, upd)
 	})
 
+	// An UpdateInfo written to the store after the registry was built, without going
+	// through the registry (conflict-resolution reapply adds UpdateAdmitted straight to mutable state),
+	// must be found as the admitted/accepted Update, not as a completed Update failing with the store's
+	// Internal "update has not completed".
+	for _, tc := range []struct {
+		name  string
+		info  *persistencespb.UpdateInfo
+		stage enumspb.UpdateWorkflowExecutionLifecycleStage
+	}{
+		{"admitted", &persistencespb.UpdateInfo{Value: &persistencespb.UpdateInfo_Admission{Admission: &persistencespb.UpdateAdmissionInfo{}}},
+			enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+		{"accepted", &persistencespb.UpdateInfo{Value: &persistencespb.UpdateInfo_Acceptance{Acceptance: &persistencespb.UpdateAcceptanceInfo{EventId: testAcceptedEventID}}},
+			enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+	} {
+		t.Run("load update written to store after registry was built: "+tc.name, func(t *testing.T) {
+			stored := map[string]*persistencespb.UpdateInfo{}
+			reg := update.NewRegistry(&mockUpdateStore{
+				VisitUpdatesFunc: func(visitor func(updID string, updInfo *persistencespb.UpdateInfo)) {
+					for id, info := range stored {
+						visitor(id, info)
+					}
+				},
+				GetCompletedUpdateFunc: func(_ context.Context, id string) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error) {
+					if _, ok := stored[id]; ok {
+						return nil, update.ErrUpdateNotCompleted
+					}
+					return nil, serviceerror.NewNotFound("not found")
+				},
+			})
+			require.Nil(t, reg.Find(context.Background(), tv.UpdateID()))
+
+			stored[tv.UpdateID()] = tc.info // e.g. reapplied by conflict resolution
+
+			upd := reg.Find(context.Background(), tv.UpdateID())
+			require.NotNil(t, upd)
+			require.Equal(t, 1, reg.Len(), "loaded into the registry")
+			s, err := upd.WaitLifecycleStage(context.Background(), 0, 100*time.Millisecond)
+			require.NoError(t, err)
+			require.Equal(t, tc.stage, s.Stage)
+			require.Same(t, upd, reg.Find(context.Background(), tv.UpdateID()), "same entry on the next lookup")
+
+			evStore := mockEventStore{Controller: effect.Immediate(context.Background())}
+			if tc.stage == enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED {
+				mustAccept(t, evStore, upd)
+			}
+			assertCompleteUpdateInRegistry(t, reg, evStore, upd)
+		})
+	}
+
+	t.Run("store says not completed but has no entry: retryable, not Internal", func(t *testing.T) {
+		reg := update.NewRegistry(&mockUpdateStore{
+			GetCompletedUpdateFunc: func(context.Context, string) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error) {
+				return nil, update.ErrUpdateNotCompleted
+			},
+		})
+		upd := reg.Find(context.Background(), tv.UpdateID())
+		require.NotNil(t, upd)
+		_, err := upd.WaitLifecycleStage(
+			context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, 1*time.Second)
+		var unavailable *serviceerror.Unavailable
+		require.ErrorAs(t, err, &unavailable)
+	})
+
 	t.Run("return nil when not found", func(t *testing.T) {
 		reg := update.NewRegistry(emptyUpdateStore)
 		upd := reg.Find(context.Background(), tv.UpdateID())

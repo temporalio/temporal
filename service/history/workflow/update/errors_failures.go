@@ -12,6 +12,12 @@ var (
 	AbortedByServerErr          = serviceerror.NewUnavailable("workflow update was aborted")
 	AbortedByWorkflowClosingErr = serviceerror.NewNotFound("workflow update was aborted by closing workflow")
 	workflowTaskFailErr         = serviceerror.NewWorkflowNotReady("Unable to perform workflow execution update due to unexpected workflow task failure.")
+	// ErrUpdateNotCompleted is returned by UpdateStore.GetCompletedUpdate when the store has the Update
+	// but it is not completed (it is admitted or accepted).
+	ErrUpdateNotCompleted = serviceerror.NewInternal("update has not completed")
+	// errUpdateNotLoaded is returned when the store reports an Update as not completed but the registry
+	// cannot load it. The Update is in progress from the caller's point of view, so the call can be retried.
+	errUpdateNotLoaded = serviceerror.NewUnavailable("workflow update is in progress but could not be loaded")
 )
 
 var (
