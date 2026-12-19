@@ -73,10 +73,14 @@ type Service struct {
 
 // New returns the service of registry, or nil without one. Close it when the process stops.
 // The service creates and owns its rule controller by default. New panics if a supplied
-// rule controller uses a different registry.
+// rule controller uses a different registry or if registry is FromCtx.
 func New(registry *failpoint.Registry, opts ...Option) *Service {
 	if registry == nil {
 		return nil
+	}
+	if registry == failpoint.FromCtx {
+		//nolint:forbidigo // FromCtx is a programming error for a service.
+		panic("failpointservice: a service needs a concrete registry, not FromCtx")
 	}
 	var options serviceOptions
 	for _, opt := range opts {

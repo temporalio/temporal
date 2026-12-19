@@ -359,3 +359,10 @@ func (s *handlerSuite) TestUnmarkedStatusesStayUnwrapped() {
 		s.Same(err, controlstatus.Decode(err))
 	}
 }
+
+func (s *handlerSuite) TestNewRejectsFromCtx() {
+	s.Nil(New(nil))
+	s.PanicsWithValue("failpointservice: a service needs a concrete registry, not FromCtx", func() {
+		New(failpoint.FromCtx)
+	})
+}
