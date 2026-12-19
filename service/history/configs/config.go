@@ -480,6 +480,22 @@ type Config struct {
 	WorkflowIdReuseMinimalInterval           dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	EnableWorkflowIdReuseStartTimeValidation dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCrossRunRequestIDDedup             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSyncReplication                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationPassiveHealthy            dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationDefaultTimeout            dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	SyncReplicationEnsureRPCTimeout          dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	SyncReplicationPassiveReleaseFromMark    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationReleaseHeldAsAsync        dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationUpdateReapplyOntoClosed   dynamicconfig.StringPropertyFnWithNamespaceFilter
+	SyncReplicationChildInheritsParent       dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationServerCompletesBarrier    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSyncReplicationSignals             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSyncReplicationClientOps           dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationSignalInFlightPolicy      dynamicconfig.StringPropertyFnWithNamespaceFilter
+	SyncReplicationSignalPauseAdmit          dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationSignalPauseFastReschedule dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSyncReplicationUpdates             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SyncReplicationUpdateHoldsWorkflowTask   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	BusinessIDReuseRate                      dynamicconfig.IntPropertyFnWithNamespaceFilter
 	BusinessIDReuseBurstRatio                dynamicconfig.FloatPropertyFnWithNamespaceFilter
 	BusinessIDReuseLimiterCacheSize          dynamicconfig.IntPropertyFn
@@ -937,6 +953,22 @@ func NewConfig(
 		WorkflowIdReuseMinimalInterval:           dynamicconfig.WorkflowIdReuseMinimalInterval.Get(dc),
 		EnableWorkflowIdReuseStartTimeValidation: dynamicconfig.EnableWorkflowIdReuseStartTimeValidation.Get(dc),
 		EnableCrossRunRequestIDDedup:             dynamicconfig.EnableCrossRunRequestIDDedup.Get(dc),
+		EnableSyncReplication:                    dynamicconfig.EnableSyncReplication.Get(dc),
+		SyncReplicationPassiveHealthy:            dynamicconfig.SyncReplicationPassiveHealthy.Get(dc),
+		SyncReplicationDefaultTimeout:            dynamicconfig.SyncReplicationDefaultTimeout.Get(dc),
+		SyncReplicationEnsureRPCTimeout:          dynamicconfig.SyncReplicationEnsureRPCTimeout.Get(dc),
+		SyncReplicationPassiveReleaseFromMark:    dynamicconfig.SyncReplicationPassiveReleaseFromMark.Get(dc),
+		SyncReplicationReleaseHeldAsAsync:        dynamicconfig.SyncReplicationReleaseHeldAsAsync.Get(dc),
+		SyncReplicationUpdateReapplyOntoClosed:   dynamicconfig.SyncReplicationUpdateReapplyOntoClosed.Get(dc),
+		SyncReplicationChildInheritsParent:       dynamicconfig.SyncReplicationChildInheritsParent.Get(dc),
+		SyncReplicationServerCompletesBarrier:    dynamicconfig.SyncReplicationServerCompletesBarrier.Get(dc),
+		EnableSyncReplicationSignals:             dynamicconfig.EnableSyncReplicationSignals.Get(dc),
+		EnableSyncReplicationClientOps:           dynamicconfig.EnableSyncReplicationClientOps.Get(dc),
+		SyncReplicationSignalInFlightPolicy:      dynamicconfig.SyncReplicationSignalInFlightPolicy.Get(dc),
+		SyncReplicationSignalPauseAdmit:          dynamicconfig.SyncReplicationSignalPauseAdmit.Get(dc),
+		SyncReplicationSignalPauseFastReschedule: dynamicconfig.SyncReplicationSignalPauseFastReschedule.Get(dc),
+		EnableSyncReplicationUpdates:             dynamicconfig.EnableSyncReplicationUpdates.Get(dc),
+		SyncReplicationUpdateHoldsWorkflowTask:   dynamicconfig.SyncReplicationUpdateHoldsWorkflowTask.Get(dc),
 		BusinessIDReuseRate:                      dynamicconfig.BusinessIDReuseRate.Get(dc),
 		BusinessIDReuseBurstRatio:                dynamicconfig.BusinessIDReuseBurstRatio.Get(dc),
 		BusinessIDReuseLimiterCacheSize:          dynamicconfig.BusinessIDReuseLimiterCacheSize.Get(dc),

@@ -884,6 +884,30 @@ func (s *executableSuite) TestExecute_DontSendToDLQAfterMaxAttemptsExpectedError
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
+// A task held by a sync replication barrier returns consts.ErrTaskRetry on every attempt while the
+// passive is unreachable. It must stay an EXPECTED retry no matter how many attempts accumulate:
+// never terminal, never DLQ'd (hold-by-default must survive arbitrarily long passive outages).
+func (s *executableSuite) TestExecute_SyncReplicationHeldTaskNeverDLQd() {
+	queueWriter := &queuestest.FakeQueueWriter{}
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+		p.dlqEnabled = func() bool { return true }
+		p.maxUnexpectedErrorAttempts = func() int { return 1 }
+	})
+	const attempts = 100
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionErr: consts.ErrTaskRetry,
+	}).Times(attempts)
+	for range attempts {
+		err := executable.Execute()
+		handled := executable.HandleErr(err)
+		s.ErrorIs(handled, consts.ErrTaskRetry)
+		s.NotErrorIs(handled, queues.ErrTerminalTaskFailure)
+	}
+	s.Empty(queueWriter.EnqueueTaskRequests, "a held task is never sent to the DLQ")
+	s.Equal(attempts+1, executable.Attempt(), "attempts only drive backoff")
+}
+
 func (s *executableSuite) TestExecute_SendToDLQAfterMaxAttemptsThenDisableDropCorruption() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	dlqEnabled := true
@@ -2105,4 +2129,33 @@ func (s *executableSuite) TestNack_ParksInTheClassItFailedUnder() {
 		parked,
 		"the task must be parked on the budget that refused it, not ungoverned",
 	)
+}
+
+// PERF-Q4a: a sync replication held task that returns consts.TaskRetryAfterError is handled exactly like
+// ErrTaskRetry (expected, non-counting, never DLQ'd), but its next reschedule happens no later than After.
+func (s *executableSuite) TestExecute_TaskRetryAfterCapsBackoff() {
+	queueWriter := &queuestest.FakeQueueWriter{}
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+		p.dlqEnabled = func() bool { return true }
+		p.maxUnexpectedErrorAttempts = func() int { return 1 }
+	})
+	const attempts = 20
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionErr: &consts.TaskRetryAfterError{After: 300 * time.Millisecond},
+	}).Times(attempts)
+	for range attempts {
+		err := executable.Execute()
+		s.ErrorIs(err, consts.ErrTaskRetry)
+		handled := executable.HandleErr(err)
+		s.ErrorIs(handled, consts.ErrTaskRetry)
+		s.NotErrorIs(handled, queues.ErrTerminalTaskFailure)
+	}
+	s.Empty(queueWriter.EnqueueTaskRequests, "never DLQ'd")
+
+	// After 20 attempts the ErrTaskRetry policy would back off for minutes; the cap wins.
+	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, at time.Time, _ queues.ThrottleKey) {
+		s.LessOrEqual(time.Until(at), 300*time.Millisecond+50*time.Millisecond)
+	}).Times(1)
+	executable.Nack(consts.ErrTaskRetry)
 }

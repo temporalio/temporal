@@ -123,6 +123,7 @@ func (t *transferQueueStandbyTaskExecutor) Execute(
 		err = errUnknownTransferTask
 	}
 	emitStandbyTaskError(t.shardContext, executable, taskType, eventDetails, err)
+	syncReplicationUntrackOnExit(t.shardContext, task, err, true) // RT-2: nothing is held on standby
 
 	return queues.ExecuteResponse{
 		ExecutionMetricTags: metricsTags,
@@ -329,6 +330,18 @@ func (t *transferQueueStandbyTaskExecutor) processCloseExecution(
 		err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), closeVersion, transferTask.Version, transferTask)
 		if err != nil {
 			return nil, err
+		}
+
+		// Sync replication: a replicated run's parent close policy must be visible here before the
+		// standby close task is done (otherwise a failover after the old active acted can lose it).
+		if executionInfo.GetSyncReplicated() && executionInfo.GetResetRunId() == "" &&
+			len(mutableState.GetPendingChildExecutionInfos()) > 0 &&
+			t.config.EnableSyncReplication != nil && t.config.EnableSyncReplication(mutableState.GetNamespaceEntry().Name().String()) {
+			// The lock is kept: the check only describes OTHER workflows (no lock on this one needed).
+			children := copyChildWorkflowInfos(mutableState.GetPendingChildExecutionInfos())
+			if pending, err := t.syncReplicationVerifyParentClosePolicy(ctx, children); pending != nil || err != nil {
+				return pending, err
+			}
 		}
 
 		// verify if parent got the completion event

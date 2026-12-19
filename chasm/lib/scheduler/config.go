@@ -31,6 +31,9 @@ type (
 		ServiceCallTimeout              dynamicconfig.DurationPropertyFn
 		RetryPolicy                     func() backoff.RetryPolicy
 		EncodeInternalTokenWithEnvelope dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		// StateAccessBuffer is the part of an invoker task's deadline reserved for recording the
+		// outcome of its service calls. Nil means DefaultStateAccessBuffer.
+		StateAccessBuffer dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	}
 )
 
@@ -82,6 +85,19 @@ var (
 		`The upper bound on how long a service call can take before being timed out.`,
 	)
 
+	// DefaultStateAccessBuffer is StateAccessBuffer's default.
+	DefaultStateAccessBuffer = time.Second
+
+	StateAccessBuffer = dynamicconfig.NewNamespaceDurationSetting(
+		"scheduler.invoker.stateAccessBuffer",
+		DefaultStateAccessBuffer,
+		`Time reserved at the end of an invoker execute task for recording the outcome of its start, cancel and
+terminate calls. The task executor bounds each task with a deadline that covers loading the scheduler, the calls,
+and saving their results; the calls get the time left until that deadline minus this buffer. Without it, calls
+that run into the deadline leave no time to record the attempt and its backoff, and the task is re-run with
+the attempt unchanged.`,
+	)
+
 	// SentinelIdleTime is how long a CHASM sentinel reserves the schedule ID
 	// before auto-closing via the idle task mechanism. Matches the dummy
 	// workflow's duration.
@@ -108,6 +124,7 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		Tweakables:                      CurrentTweakables.Get(dc),
 		ServiceCallTimeout:              ServiceCallTimeout.Get(dc),
 		EncodeInternalTokenWithEnvelope: callback.EncodeInternalTokenWithEnvelope.Get(dc),
+		StateAccessBuffer:               StateAccessBuffer.Get(dc),
 		RetryPolicy: func() backoff.RetryPolicy {
 			return backoff.NewExponentialRetryPolicy(
 				RetryPolicyInitialInterval.Get(dc)(),

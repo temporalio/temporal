@@ -285,6 +285,7 @@ var (
 		"/temporal.server.api.adminservice.v1.AdminService/GetWorkflowExecutionRawHistoryV2": {},
 		"/temporal.server.api.adminservice.v1.AdminService/ReapplyEvents":                    {},
 		"/temporal.server.api.adminservice.v1.AdminService/SyncWorkflowState":                {},
+		"/temporal.server.api.adminservice.v1.AdminService/EnsureReplicated":                 {},
 	}
 )
 

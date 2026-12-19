@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/syncreplication"
 )
 
 // appendTransientEvents queries mutable state for transient/speculative events and appends them to the response.
@@ -196,6 +197,12 @@ func Invoke(
 		if err != nil {
 			return nil, "", 0, 0, false, nil, nil, nil, err
 		}
+		// Sync replication (G20): never surface an unconfirmed close of a replicated run.
+		// Only a long-poll (or a close-event read, which is how result waiters poll) may wait for the close to be
+		// confirmed. A plain page read returns the masked history at once instead of blocking until its deadline
+		// (INV-PC-1 follow-up: expectedNextEventID is never 0 here, so it cannot be the wait signal).
+		response = syncreplication.MaskUnconfirmedClose(ctx, shardContext, workflowConsistencyChecker, response,
+			namespaceUUID.String(), request.Request.GetWaitNewEvent() || isCloseEventOnly)
 		propagatedNexusSerializationContext = response.GetNexusSerializationContext()
 
 		isWorkflowRunning := response.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING

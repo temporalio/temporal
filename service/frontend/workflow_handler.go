@@ -12,6 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+
 	"github.com/google/uuid"
 	"github.com/temporalio/sqlparser"
 	batchpb "go.temporal.io/api/batch/v1"
@@ -33,6 +37,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	batchspb "go.temporal.io/server/api/batch/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
@@ -581,6 +586,10 @@ func (wh *WorkflowHandler) StartWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		// Best effort: a client that doesn't read response headers just doesn't learn the status.
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	return wh.convertToStartWorkflowExecutionResponse(resp, namespaceName)
 }
 
@@ -836,6 +845,9 @@ func (wh *WorkflowHandler) ExecuteMultiOperation(
 		return nil, err
 	}
 
+	if v := commonsyncreplication.StatusHeaderValue(historyResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	response, err := wh.convertToMultiOperationResponse(historyResp, namespaceName)
 	if err != nil {
 		return nil, err
@@ -1738,10 +1750,14 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 			return nil, err
 		}
 	} else {
-		_, err = wh.historyClient.RespondActivityTaskCompleted(ctx, &historyservice.RespondActivityTaskCompletedRequest{
+		var hResp *historyservice.RespondActivityTaskCompletedResponse
+		hResp, err = wh.historyClient.RespondActivityTaskCompleted(ctx, &historyservice.RespondActivityTaskCompletedRequest{
 			NamespaceId:     namespaceId.String(),
 			CompleteRequest: request,
 		})
+		if err == nil {
+			setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1858,10 +1874,14 @@ func (wh *WorkflowHandler) RespondActivityTaskCompletedById(ctx context.Context,
 			Identity:  request.Identity,
 		}
 
-		_, err = wh.historyClient.RespondActivityTaskCompleted(ctx, &historyservice.RespondActivityTaskCompletedRequest{
+		var hResp *historyservice.RespondActivityTaskCompletedResponse
+		hResp, err = wh.historyClient.RespondActivityTaskCompleted(ctx, &historyservice.RespondActivityTaskCompletedRequest{
 			NamespaceId:     namespaceID.String(),
 			CompleteRequest: req,
 		})
+		if err == nil {
+			setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1966,10 +1986,14 @@ func (wh *WorkflowHandler) RespondActivityTaskFailed(
 		response.Failures = append(response.Failures, serverFailure)
 	}
 
-	_, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
+	var hResp *historyservice.RespondActivityTaskFailedResponse
+	hResp, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
 		NamespaceId:   namespaceID.String(),
 		FailedRequest: request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2102,10 +2126,14 @@ func (wh *WorkflowHandler) RespondActivityTaskFailedById(ctx context.Context, re
 		LastHeartbeatDetails: request.GetLastHeartbeatDetails(),
 	}
 
-	_, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
+	var hResp *historyservice.RespondActivityTaskFailedResponse
+	hResp, err = wh.historyClient.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
 		NamespaceId:   namespaceID.String(),
 		FailedRequest: req,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2171,10 +2199,14 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceled(ctx context.Context, requ
 			return nil, err
 		}
 	} else {
-		_, err = wh.historyClient.RespondActivityTaskCanceled(ctx, &historyservice.RespondActivityTaskCanceledRequest{
+		var hResp *historyservice.RespondActivityTaskCanceledResponse
+		hResp, err = wh.historyClient.RespondActivityTaskCanceled(ctx, &historyservice.RespondActivityTaskCanceledRequest{
 			NamespaceId:   taskToken.GetNamespaceId(),
 			CancelRequest: request,
 		})
+		if err == nil {
+			setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2290,10 +2322,14 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceledById(ctx context.Context, 
 			Identity:  request.Identity,
 		}
 
-		_, err = wh.historyClient.RespondActivityTaskCanceled(ctx, &historyservice.RespondActivityTaskCanceledRequest{
+		var hResp *historyservice.RespondActivityTaskCanceledResponse
+		hResp, err = wh.historyClient.RespondActivityTaskCanceled(ctx, &historyservice.RespondActivityTaskCanceledRequest{
 			NamespaceId:   namespaceID.String(),
 			CancelRequest: req,
 		})
+		if err == nil {
+			setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2326,10 +2362,14 @@ func (wh *WorkflowHandler) RequestCancelWorkflowExecution(ctx context.Context, r
 		return nil, err
 	}
 
-	_, err = wh.historyClient.RequestCancelWorkflowExecution(ctx, &historyservice.RequestCancelWorkflowExecutionRequest{
+	var hResp *historyservice.RequestCancelWorkflowExecutionResponse
+	hResp, err = wh.historyClient.RequestCancelWorkflowExecution(ctx, &historyservice.RequestCancelWorkflowExecutionRequest{
 		NamespaceId:   namespaceID.String(),
 		CancelRequest: request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2394,6 +2434,9 @@ func (wh *WorkflowHandler) SignalWorkflowExecution(ctx context.Context, request 
 	if err != nil {
 		return nil, err
 	}
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 
 	return &workflowservice.SignalWorkflowExecutionResponse{
 		Link: resp.GetLink(),
@@ -2440,6 +2483,9 @@ func (wh *WorkflowHandler) SignalWithStartWorkflowExecution(ctx context.Context,
 		return nil, err
 	}
 
+	if v := commonsyncreplication.StatusHeaderValue(resp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	return &workflowservice.SignalWithStartWorkflowExecutionResponse{
 		RunId:               resp.GetRunId(),
 		FirstExecutionRunId: resp.GetFirstExecutionRunId(),
@@ -2492,6 +2538,9 @@ func (wh *WorkflowHandler) ResetWorkflowExecution(ctx context.Context, request *
 		NamespaceId:  namespaceID.String(),
 		ResetRequest: request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, resp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2529,10 +2578,14 @@ func (wh *WorkflowHandler) TerminateWorkflowExecution(ctx context.Context, reque
 		request.Identity = defaultUserTerminateIdentity
 	}
 
-	_, err = wh.historyClient.TerminateWorkflowExecution(ctx, &historyservice.TerminateWorkflowExecutionRequest{
+	var hResp *historyservice.TerminateWorkflowExecutionResponse
+	hResp, err = wh.historyClient.TerminateWorkflowExecution(ctx, &historyservice.TerminateWorkflowExecutionRequest{
 		NamespaceId:      namespaceID.String(),
 		TerminateRequest: request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3430,6 +3483,9 @@ func (wh *WorkflowHandler) DescribeWorkflowExecution(ctx context.Context, reques
 		NamespaceId: namespaceID.String(),
 		Request:     request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, response.GetReplicationStatus())
+	}
 
 	if err != nil {
 		return nil, err
@@ -3595,6 +3651,10 @@ func (wh *WorkflowHandler) GetSystemInfo(ctx context.Context, request *workflows
 	if request == nil {
 		return nil, errRequestNotSet
 	}
+	// Sync replication capability (SURF-C-SDK1, prototype transport for the proposed
+	// GetSystemInfoResponse.Capabilities.sync_replication): this server understands replication options
+	// and fails CLOSED on a FAIL-mode request it cannot honor. An SDK refuses FAIL mode without it.
+	_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.CapabilityHeader, "true"))
 
 	return &workflowservice.GetSystemInfoResponse{
 		ServerVersion: headers.ServerVersion,
@@ -5234,7 +5294,8 @@ func (wh *WorkflowHandler) deleteScheduleWorkflow(ctx context.Context, request *
 		return nil, err
 	}
 
-	_, err = wh.historyClient.TerminateWorkflowExecution(ctx, &historyservice.TerminateWorkflowExecutionRequest{
+	var hResp *historyservice.TerminateWorkflowExecutionResponse
+	hResp, err = wh.historyClient.TerminateWorkflowExecution(ctx, &historyservice.TerminateWorkflowExecutionRequest{
 		NamespaceId: namespaceID.String(),
 		TerminateRequest: &workflowservice.TerminateWorkflowExecutionRequest{
 			Namespace:         request.Namespace,
@@ -5243,6 +5304,9 @@ func (wh *WorkflowHandler) deleteScheduleWorkflow(ctx context.Context, request *
 			Identity:          request.Identity,
 		},
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, hResp.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -5596,6 +5660,9 @@ func (wh *WorkflowHandler) UpdateWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
+	if v := commonsyncreplication.StatusHeaderValue(histResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 	return histResp.GetResponse(), nil
 }
 
@@ -5715,6 +5782,9 @@ func (wh *WorkflowHandler) PollWorkflowExecutionUpdate(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if v := commonsyncreplication.StatusHeaderValue(histResp.GetReplicationStatus()); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
 	}
 	return histResp.GetResponse(), nil
 }
@@ -7676,6 +7746,9 @@ func (wh *WorkflowHandler) UpdateWorkflowExecutionOptions(
 		NamespaceId:   namespaceID.String(),
 		UpdateRequest: request,
 	})
+	if err == nil {
+		setReplicationStatusHeader(ctx, response.GetReplicationStatus())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -8338,4 +8411,12 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 			"session worker's sticky queue must be named after its instance key (multi-session) or stable identity (single-session)")
 	}
 	return nil
+}
+
+// setReplicationStatusHeader reports the sync replication outcome of a replicated client write
+// (surface-client) in the temporal-replication-status response header, as for a sync start.
+func setReplicationStatusHeader(ctx context.Context, s enumsspb.SyncReplicationStatus) {
+	if v := commonsyncreplication.StatusHeaderValue(s); v != "" {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(commonsyncreplication.ResponseStatusHeader, v))
+	}
 }

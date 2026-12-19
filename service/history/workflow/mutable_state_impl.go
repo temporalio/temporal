@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commandpb "go.temporal.io/api/command/v1"
@@ -126,7 +128,7 @@ var (
 	ErrPinnedWorkflowCannotTransition = serviceerror.NewInternal("unable to start transition on pinned workflows")
 
 	errUpdateNotFound    = serviceerror.NewNotFound("update not found")
-	errUpdateNotComplete = serviceerror.NewInternal("update has not completed")
+	errUpdateNotComplete = update.ErrUpdateNotCompleted
 
 	timeZeroUTC = time.Unix(0, 0).UTC()
 )
@@ -135,6 +137,10 @@ var emptyTasks = []tasks.Task{}
 
 type (
 	MutableStateImpl struct {
+		// syncReplicationChainMode: in-memory only, set on the next run of a replicated chain while it is
+		// created (NewMutableStateInChain / SetSyncReplicationChainMode); the mode of its start barrier.
+		syncReplicationChainMode enumsspb.SyncReplicationOnUnavailable
+
 		pendingActivityTimerHeartbeats map[int64]time.Time                    // Scheduled Event ID -> LastHeartbeatTimeoutVisibilityInSeconds.
 		pendingActivityInfoIDs         map[int64]*persistencespb.ActivityInfo // Scheduled Event ID -> Activity Info.
 		pendingActivityIDToEventID     map[string]int64                       // Activity ID -> Scheduled Event ID of the activity.
@@ -237,6 +243,8 @@ type (
 
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
+		// syncReplicationStateUpdated: an in-place sync replication bookkeeping change (barrier markers).
+		syncReplicationStateUpdated bool
 
 		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
 		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
@@ -686,6 +694,18 @@ func NewMutableStateInChain(
 	// carry over necessary fields from current mutable state
 	newMutableState.executionInfo.WorkflowExecutionTimerTaskStatus = currentMutableState.GetExecutionInfo().WorkflowExecutionTimerTaskStatus
 	newMutableState.executionInfo.ChildrenInitializedPostResetPoint = currentMutableState.GetExecutionInfo().ChildrenInitializedPostResetPoint
+
+	// Sync replication (G20): the next run of a replicated chain (continue-as-new / cron / retry) is
+	// replicated too. Only the flag is inherited here; its start barrier is recorded by its own first
+	// active transaction (closeTransactionTagReplicatedClose), once its version is final.
+	if currentMutableState.GetExecutionInfo().GetSyncReplicated() {
+		newMutableState.executionInfo.SyncReplicated = true
+		// The successor's start barrier keeps the chain's mode (an ASYNC-started chain stays ASYNC after
+		// continue-as-new / cron / retry; before this the successor always fell back to FAIL).
+		if b, ok := currentMutableState.GetExecutionInfo().GetReplicationBarriers()[commonsyncreplication.KeyStart]; ok {
+			newMutableState.syncReplicationChainMode = b.GetOnUnavailable()
+		}
+	}
 
 	// TODO: Today other information like autoResetPoints, previousRunID, firstRunID, etc.
 	// are carried over in AddWorkflowExecutionStartedEventWithOptions. Ideally all information
@@ -1842,6 +1862,11 @@ func (ms *MutableStateImpl) getUpdateOutcomeEvent(
 	completion := ui.GetCompletion()
 	if completion == nil {
 		return nil, errUpdateNotComplete
+	}
+	if completion.EventId == common.BufferedEventID {
+		// UpdateCompleted is never buffered, so this pointer is not expected. If it ever happens the
+		// outcome is not readable until the buffer is flushed: report "in progress", not Internal.
+		return nil, update.ErrUpdateOutcomeNotDurable
 	}
 
 	currentBranchToken, version, err := ms.getCurrentBranchTokenAndEventVersion(completion.EventId)
@@ -5030,6 +5055,7 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 	if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -5079,6 +5105,9 @@ func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 	if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
 		return nil, err
 	}
+	// A replicated activity failed for ReplicationUnavailable never ran: nothing to hold.
+	ms.syncReplicationActivityClosed(scheduledEventID,
+		failure.GetApplicationFailureInfo().GetType() != commonsyncreplication.ActivityUnavailableFailureType)
 	return event, nil
 }
 
@@ -5130,6 +5159,7 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 	if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -5341,6 +5371,7 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 	if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationActivityClosed(scheduledEventID, true)
 	return event, nil
 }
 
@@ -5653,6 +5684,7 @@ func (ms *MutableStateImpl) AddExternalWorkflowExecutionCancelRequested(
 	if err := ms.ApplyExternalWorkflowExecutionCancelRequested(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(false, initiatedID, true)
 	return event, nil
 }
 
@@ -5698,6 +5730,7 @@ func (ms *MutableStateImpl) AddRequestCancelExternalWorkflowExecutionFailedEvent
 	if err := ms.ApplyRequestCancelExternalWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(false, initiatedID, false)
 	return event, nil
 }
 
@@ -5848,6 +5881,7 @@ func (ms *MutableStateImpl) AddExternalWorkflowExecutionSignaled(
 	if err := ms.ApplyExternalWorkflowExecutionSignaled(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(true, initiatedID, true)
 	return event, nil
 }
 
@@ -5895,6 +5929,7 @@ func (ms *MutableStateImpl) AddSignalExternalWorkflowExecutionFailedEvent(
 	if err := ms.ApplySignalExternalWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationExternalClosed(true, initiatedID, false)
 	return event, nil
 }
 
@@ -6183,6 +6218,7 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateAcceptedEvent(
 	if err := ms.ApplyWorkflowExecutionUpdateAcceptedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationUpdateAccepted(updateID, acceptedRequest)
 	return event, nil
 }
 
@@ -6257,6 +6293,11 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateCompletedEvent(
 	event, batchID := ms.hBuilder.AddWorkflowExecutionUpdateCompletedEvent(acceptedEventID, updResp)
 	if err := ms.ApplyWorkflowExecutionUpdateCompletedEvent(event, batchID); err != nil {
 		return nil, err
+	}
+	if ms.syncReplicationUpdatesEnabled() {
+		commonsyncreplication.OnUpdateCompleted(ms, updResp.GetMeta().GetUpdateId(),
+			ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+			ms.clusterMetadata.GetCurrentClusterName())
 	}
 	return event, nil
 }
@@ -6691,6 +6732,15 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionSignaled(
 		)
 	}
 	requestID := signalEventAttrs.WorkflowExecutionSignaledEventAttributes.GetRequestId()
+	if requestID != "" && !ms.ChasmSignalBacklinksEnabled() {
+		// INV-CHAOS1: record the request id here too, not only in the signal API. Mutable state that is
+		// built by replaying history (a reset run, a conflict-resolution rebuild, event-based passive
+		// apply) otherwise has no request ids for the signals already in its history, and request-id
+		// dedupe (a client retry, SIG-4 reapply dedupe) cannot recognize them.
+		if _, ok := ms.pendingSignalRequestedIDs[requestID]; !ok {
+			ms.AddSignalRequested(requestID)
+		}
+	}
 	if requestID != "" && ms.ChasmSignalBacklinksEnabled() {
 		wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
 		if err != nil {
@@ -7025,6 +7075,8 @@ func (ms *MutableStateImpl) AddStartChildWorkflowExecutionFailedEvent(
 	if err := ms.ApplyStartChildWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	// The child never started: nothing ran, so the reaction is not held.
+	ms.syncReplicationChildClosed(initiatedID, false)
 	return event, nil
 }
 
@@ -7073,6 +7125,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionCompletedEvent(
 	if err := ms.ApplyChildWorkflowExecutionCompletedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7122,6 +7175,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionFailedEvent(
 	if err := ms.ApplyChildWorkflowExecutionFailedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7170,6 +7224,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionCanceledEvent(
 	if err := ms.ApplyChildWorkflowExecutionCanceledEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7216,6 +7271,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionTerminatedEvent(
 	if err := ms.ApplyChildWorkflowExecutionTerminatedEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -7264,6 +7320,7 @@ func (ms *MutableStateImpl) AddChildWorkflowExecutionTimedOutEvent(
 	if err := ms.ApplyChildWorkflowExecutionTimedOutEvent(event); err != nil {
 		return nil, err
 	}
+	ms.syncReplicationChildClosed(initiatedID, true)
 	return event, nil
 }
 
@@ -8104,7 +8161,12 @@ func (ms *MutableStateImpl) isNonChasmStateDirty() bool {
 		ms.workflowTaskUpdated ||
 		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
 		ms.isResetStateUpdated ||
-		ms.timeSkippingInfoUpdated
+		ms.timeSkippingInfoUpdated ||
+		ms.syncReplicationStateUpdated
+}
+
+func (ms *MutableStateImpl) MarkSyncReplicationStateUpdated() {
+	ms.syncReplicationStateUpdated = true
 }
 
 func (ms *MutableStateImpl) IsTransitionHistoryEnabled() bool {
@@ -8404,6 +8466,8 @@ func (ms *MutableStateImpl) closeTransaction(
 	); err != nil {
 		return closeTransactionResult{}, err
 	}
+
+	ms.closeTransactionTagReplicatedClose(transactionPolicy)
 
 	if err := ms.closeTransactionMarkChasmWorkflowDirtyOnClose(ctx, transactionPolicy); err != nil {
 		return closeTransactionResult{}, err
@@ -9239,6 +9303,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.syncReplicationStateUpdated = false
 	ms.verifyCleanTransaction = false
 	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})
@@ -10926,4 +10991,102 @@ func (ms *MutableStateImpl) ToPhysicalTimeWithCurrentTimeSkippingOffset(logicalT
 
 func (ms *MutableStateImpl) ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime time.Time) time.Time {
 	return NewTimeSkippingInfoUtil(ms.GetExecutionInfo().GetTimeSkippingInfo()).ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime)
+}
+
+// syncReplicationActivityClosed moves a replicated activity's dispatch barrier to a completion
+// barrier (hold=true), or drops it (hold=false). No-op for activities without sync replication.
+func (ms *MutableStateImpl) syncReplicationActivityClosed(scheduledEventID int64, hold bool) {
+	if _, ok := ms.executionInfo.GetReplicationBarriers()[commonsyncreplication.ActDispatchKey(scheduledEventID)]; !ok {
+		return
+	}
+	if !hold {
+		delete(ms.executionInfo.ReplicationBarriers, commonsyncreplication.ActDispatchKey(scheduledEventID))
+		return
+	}
+	commonsyncreplication.OnActivityClosed(ms, scheduledEventID,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
+}
+
+// syncReplicationExternalClosed moves a replicated external signal / cancel request's dispatch
+// barrier to a completion barrier (hold=true) or drops it (hold=false: the request failed, nothing
+// reached the target). No-op for requests without sync replication.
+func (ms *MutableStateImpl) syncReplicationExternalClosed(signal bool, initiatedEventID int64, hold bool) {
+	commonsyncreplication.OnExternalRequestClosed(ms, signal, initiatedEventID, hold,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now())
+}
+
+// syncReplicationChildClosed moves a replicated child's dispatch barrier to a completion barrier
+// (hold=true) or drops it (hold=false). No-op for children without sync replication.
+func (ms *MutableStateImpl) syncReplicationChildClosed(initiatedEventID int64, hold bool) {
+	commonsyncreplication.OnChildClosed(ms, initiatedEventID, hold,
+		ms.config.SyncReplicationDefaultTimeout(ms.GetNamespaceEntry().Name().String()), ms.timeSource.Now(),
+		ms.clusterMetadata.GetCurrentClusterName())
+}
+
+// closeTransactionTagReplicatedClose tags the CLOSE transition of a sync-replicated run (G20): if this
+// active transaction closes the run, a close barrier is recorded for it, so every consumer of the
+// close (close transfer/visibility/outbound tasks, result long-polls, retention, archival) is held
+// until the passive confirms the close. Must run before the transition history is updated.
+func (ms *MutableStateImpl) closeTransactionTagReplicatedClose(transactionPolicy historyi.TransactionPolicy) {
+	if transactionPolicy != historyi.TransactionPolicyActive || !ms.executionInfo.GetSyncReplicated() || !ms.transitionHistoryEnabled {
+		return
+	}
+	nsName := ms.GetNamespaceEntry().Name().String()
+	spec := commonsyncreplication.SpecFromRun(ms.executionInfo, ms.config.SyncReplicationDefaultTimeout(nsName),
+		ms.clusterMetadata.GetCurrentClusterName())
+	barriers := ms.executionInfo.GetReplicationBarriers()
+	// The first transaction of the next run of a replicated chain: hold its first workflow task.
+	if ms.stateInDB == enumsspb.WORKFLOW_EXECUTION_STATE_VOID {
+		if _, ok := barriers[commonsyncreplication.KeyStart]; !ok {
+			startSpec := spec
+			if ms.syncReplicationChainMode != enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED {
+				startSpec.OnUnavailable = ms.syncReplicationChainMode
+			}
+			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyStart, startSpec, ms.timeSource.Now())
+		}
+	}
+	// The transaction that closes the run: hold every consumer of the close.
+	if !ms.IsWorkflowExecutionRunning() && ms.stateInDB != enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
+		if _, ok := barriers[commonsyncreplication.KeyClose]; !ok {
+			commonsyncreplication.AddBarrier(ms, commonsyncreplication.KeyClose, spec, ms.timeSource.Now())
+		}
+	}
+}
+
+// syncReplicationUpdatesEnabled reports whether replicated updates apply to this run's namespace
+// (history.enableSyncReplication + history.enableSyncReplicationUpdates + transition history + a
+// replicated namespace).
+func (ms *MutableStateImpl) syncReplicationUpdatesEnabled() bool {
+	nsEntry := ms.GetNamespaceEntry()
+	if nsEntry == nil || ms.config == nil {
+		return false
+	}
+	nsName := nsEntry.Name().String()
+	return ms.config.EnableSyncReplication(nsName) && ms.config.EnableSyncReplicationUpdates(nsName) &&
+		ms.config.EnableTransitionHistory(nsName) && nsEntry.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster
+}
+
+// syncReplicationUpdateAccepted tags the transition that accepts a replicated update (the request's
+// Input.Header carries the replication options). Active side only: passives apply events/state, they
+// never call the Add* path.
+func (ms *MutableStateImpl) syncReplicationUpdateAccepted(updateID string, acceptedRequest *updatepb.Request) {
+	if acceptedRequest == nil || !ms.syncReplicationUpdatesEnabled() {
+		return
+	}
+	nsName := ms.GetNamespaceEntry().Name().String()
+	commonsyncreplication.OnUpdateAccepted(ms, updateID, acceptedRequest,
+		ms.config.SyncReplicationUpdateHoldsWorkflowTask(nsName),
+		ms.config.SyncReplicationDefaultTimeout(nsName),
+		ms.clusterMetadata.GetCurrentClusterName(), ms.timeSource.Now())
+}
+
+// SetSyncReplicationChainMode (SURF-W-CAN) sets the replication mode of the start barrier recorded by the first
+// transaction of the next run of a replicated chain (continue-as-new with a replication header). The successor
+// must be a brand-new run created in the current transaction; other mutable states are left alone.
+func SetSyncReplicationChainMode(newRun historyi.MutableState, mode enumsspb.SyncReplicationOnUnavailable) {
+	if impl, ok := newRun.(*MutableStateImpl); ok && impl != nil {
+		impl.executionInfo.SyncReplicated = true
+		impl.syncReplicationChainMode = mode
+	}
 }

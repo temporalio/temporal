@@ -1258,6 +1258,7 @@ func (s *workflowResetterSuite) TestReapplyEvents_WithPendingChildren() {
 	}
 	for _, tcReset := range resetcases {
 		mutableState := historyi.NewMockMutableState(s.controller)
+		mutableState.EXPECT().GetNextEventID().Return(int64(100)).AnyTimes()
 		mutableState.EXPECT().GetChildExecutionInfo(testInitiatedEventID).
 			Times(len(testcases)). // GetChildExecutionInfo should be called exactly once for each test case.
 			Return(&persistencespb.ChildExecutionInfo{Clock: testChildClock}, true)
@@ -1356,6 +1357,7 @@ func (s *workflowResetterSuite) TestReapplyEvents_WithNoPendingChildren() {
 	}
 	for _, tcReset := range resetcases {
 		mutableState := historyi.NewMockMutableState(s.controller)
+		mutableState.EXPECT().GetNextEventID().Return(int64(100)).AnyTimes()
 		// GetChildExecutionInfo should be called exactly once for each test case and none of the Add event methods must be called.
 		mutableState.EXPECT().GetChildExecutionInfo(testInitiatedEventID).
 			Times(len(testCases)).
@@ -1514,6 +1516,8 @@ func (s *workflowResetterSuite) TestReapplyEvents() {
 	}
 
 	ms := historyi.NewMockMutableState(s.controller)
+	// Reapply dedupes Update IDs against the target's UpdateInfos (UPD-5); none are present here.
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
 
 	for _, tc := range testcases {
 		s.Run(tc.name, func() {

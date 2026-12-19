@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/syncreplication"
+
 	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -21,6 +24,7 @@ import (
 	sessionpb "go.temporal.io/api/session/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -44,6 +48,7 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/configs"
+	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
@@ -75,6 +80,10 @@ type (
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
 		eagerActivityCandidates             []eagerActivityCandidate
+		// syncReplicatedTask (SURF-W-LA): this workflow task completion records a replicated marker (a
+		// replicated local activity's result). Every dispatching command of the completion is replicated
+		// with these options, and the next workflow task is held (marker/<eventId> barrier).
+		syncReplicatedTask *commonsyncreplication.Options
 
 		// validation
 		attrValidator                  *api.CommandAttrValidator
@@ -185,6 +194,8 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 	); err != nil {
 		return nil, err
 	}
+
+	handler.syncReplicatedTask = handler.replicatedMarkerOptions(commands)
 
 	var mutations []workflowTaskResponseMutation
 	for _, command := range commands {
@@ -552,6 +563,32 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
+	// Sync replication: the activity task is held until the passive confirms the scheduling transition,
+	// so it cannot be dispatched eagerly.
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, syncErr)
+	}
+	if !syncRequested && handler.syncReplicatedTask != nil {
+		if _, explicit := attr.GetHeader().GetFields()[commonsyncreplication.HeaderKey]; !explicit {
+			// SURF-W-LA: an activity scheduled by a completion that records a replicated local activity
+			// result is held like a replicated activity (no explicit opt-out on the command).
+			syncOpts, syncRequested = *handler.syncReplicatedTask, true
+		}
+	}
+	syncActivity := syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry())
+	if syncActivity {
+		eagerStartActivity = false
+	}
+	// Fail closed (SURF-C-SDK1): a FAIL-mode replicated activity (incl. the AwaitReplicated barrier) on a
+	// namespace where sync replication does not apply is never dispatched; it fails at once with the
+	// non-retryable ReplicationUnavailable failure (in history, so the workflow reacts deterministically).
+	failNotEnabled := syncRequested && !syncActivity &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL
+	if failNotEnabled {
+		eagerStartActivity = false
+	}
+
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
 	bypassActivityTaskGeneration := eagerStartActivity
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
@@ -562,10 +599,36 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	event, _, err := handler.mutableState.AddActivityTaskScheduledEvent(
 		handler.workflowTaskCompletedID,
 		attr,
-		bypassActivityTaskGeneration,
+		bypassActivityTaskGeneration || failNotEnabled,
 	)
 	if err != nil {
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
+	}
+	if failNotEnabled {
+		f := &failurepb.Failure{
+			Message: commonsyncreplication.NewNotEnabledError("activity").Error(),
+			Source:  "Server",
+			FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+				Type:         commonsyncreplication.ActivityUnavailableFailureType,
+				NonRetryable: true,
+			}},
+		}
+		if _, err := handler.mutableState.AddActivityTaskFailedEvent(event.GetEventId(), common.EmptyEventID, f,
+			enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, consts.IdentityHistoryService, nil); err != nil {
+			return nil, nil, err
+		}
+		// Resolved without starting: the workflow needs a new workflow task to see the failure.
+		handler.activityNotStartedCancelled = true
+		return event, &handleCommandResponse{}, nil
+	}
+
+	if syncActivity {
+		syncreplication.AddBarrier(handler.mutableState, syncreplication.ActDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable:     syncOpts.OnUnavailableEnum(),
+			Timeout:           syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(namespaceName)),
+			OriginCluster:     handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+			FailDispatchAfter: syncOpts.FailDispatchAfter(),
+		}, handler.shard.GetTimeSource().Now())
 	}
 
 	if !eagerStartActivity {
@@ -1138,6 +1201,19 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelExternalW
 	event, _, err := handler.mutableState.AddRequestCancelExternalWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, cancelRequestID, attr, targetNamespaceID,
 	)
+	// Sync replication (SIG-3, SURF-W-CANCEL): the command has no header; a cancel request issued by a
+	// REPLICATED run (sync-started, or any replicated command so far, G20 run flag) is replicated. Its
+	// dispatch is held until the passive has the initiation. Mode: the run's start-barrier mode (FAIL default).
+	if err == nil && syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		commonsyncreplication.IsReplicatedRun(executionInfo) {
+		nsName := handler.mutableState.GetNamespaceEntry().Name().String()
+		spec := commonsyncreplication.SpecFromRun(executionInfo, handler.config.SyncReplicationDefaultTimeout(nsName),
+			handler.shard.GetClusterMetadata().GetCurrentClusterName())
+		if handler.syncReplicatedTask != nil && !commonsyncreplication.IsSyncStarted(executionInfo) {
+			spec.OnUnavailable = handler.syncReplicatedTask.OnUnavailableEnum()
+		}
+		syncreplication.AddBarrier(handler.mutableState, commonsyncreplication.CancelDispatchKey(event.GetEventId()), spec, handler.shard.GetTimeSource().Now())
+	}
 
 	return event, err
 }
@@ -1164,7 +1240,44 @@ func (handler *workflowTaskCompletedHandler) handleCommandRecordMarker(
 		return nil, handler.terminateWorkflow(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES, err)
 	}
 
-	return handler.mutableState.AddRecordMarkerEvent(handler.workflowTaskCompletedID, attr)
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_RECORD_MARKER_ATTRIBUTES, syncErr)
+	}
+	event, err := handler.mutableState.AddRecordMarkerEvent(handler.workflowTaskCompletedID, attr)
+	if err == nil && syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// SURF-W-LA: a replicated marker (local activity result). Hold the next workflow task until the
+		// passive has this completion; the completion's dispatches are held by their own barriers.
+		syncreplication.AddBarrier(handler.mutableState, commonsyncreplication.MarkerKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(handler.mutableState.GetNamespaceEntry().Name().String())),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
+	return event, err
+}
+
+// replicatedMarkerOptions (SURF-W-LA) returns the replication options of the first RecordMarker command
+// carrying a valid sync replication header, if sync replication is enabled for the namespace. When
+// set, the run is marked replicated up front (so commands of this completion that precede the marker
+// are covered too: children inherit (PC-1), cancel requests are implicit, the close is held (G20)).
+func (handler *workflowTaskCompletedHandler) replicatedMarkerOptions(commands []*commandpb.Command) *commonsyncreplication.Options {
+	if !syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		return nil
+	}
+	for _, c := range commands {
+		if c.GetCommandType() != enumspb.COMMAND_TYPE_RECORD_MARKER {
+			continue
+		}
+		opts, ok, err := commonsyncreplication.FromHeader(c.GetRecordMarkerCommandAttributes().GetHeader())
+		if err != nil || !ok {
+			continue // a malformed header fails the task in handleCommandRecordMarker
+		}
+		handler.mutableState.GetExecutionInfo().SyncReplicated = true
+		opts.FailDispatchAfterMs = 0
+		return &opts
+	}
+	return nil
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
@@ -1270,6 +1383,20 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 		}
 	}
 
+	// Sync replication (SURF-W-CAN): a replication header on the continue-as-new makes this run replicated
+	// (its close, the continue-as-new, is held until confirmed, G20) and the next run of the chain
+	// replicated too (its first workflow task is held by its start barrier, in the header's mode).
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, syncErr)
+	}
+	syncCAN := syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry())
+	if syncCAN {
+		handler.mutableState.GetExecutionInfo().SyncReplicated = true
+	} else if _, explicit := attr.GetHeader().GetFields()[commonsyncreplication.HeaderKey]; !explicit && handler.syncReplicatedTask != nil {
+		syncCAN, syncOpts = true, *handler.syncReplicatedTask
+	}
+
 	event, newMutableState, err := handler.mutableState.AddContinueAsNewEvent(
 		ctx,
 		handler.workflowTaskCompletedID,
@@ -1279,6 +1406,9 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if syncCAN {
+		workflow.SetSyncReplicationChainMode(newMutableState, syncOpts.OnUnavailableEnum())
 	}
 
 	handler.newMutableState = newMutableState
@@ -1390,9 +1520,48 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartChildWorkflow(
 
 	enums.SetDefaultWorkflowIdReusePolicy(&attr.WorkflowIdReusePolicy)
 
+	// Decision PC-1: a child of a replicated parent is replicated by default (unless its header opts out).
+	// The inherited header is written into the initiated event, so it replicates and is deterministic.
+	if syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		handler.config.SyncReplicationChildInheritsParent(parentNamespace.String()) {
+		if inherited, ok := commonsyncreplication.InheritChildHeader(handler.mutableState.GetExecutionInfo(), attr.GetHeader()); ok {
+			newAttr := common.CloneProto(attr)
+			newAttr.Header = inherited
+			attr = newAttr
+		}
+	}
+	if handler.syncReplicatedTask != nil && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// SURF-W-LA: a child started by a completion recording a replicated local activity result is a
+		// replicated child (written into the initiated event, so it replicates and is deterministic).
+		if injected, ok := commonsyncreplication.WithHeaderOptions(attr.GetHeader(), *handler.syncReplicatedTask); ok {
+			newAttr := common.CloneProto(attr)
+			newAttr.Header = injected
+			attr = newAttr
+		}
+	}
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, syncErr)
+	}
+	if syncRequested && !syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		// Fail closed (SURF-C-SDK1): there is no StartChildWorkflowExecutionFailed cause for this (PC-3), so
+		// the command is refused: the workflow task fails with this message and nothing is started.
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES,
+			commonsyncreplication.NewNotEnabledError("child workflow start"))
+	}
 	event, _, err := handler.mutableState.AddStartChildWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, attr, targetNamespaceID,
 	)
+	if err == nil && syncRequested && syncreplication.Enabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// The child start (a sync start of its own, via the header) is held until the passive has the
+		// parent's initiation; the parent's reaction to the child's result is held too.
+		syncreplication.AddBarrier(handler.mutableState, syncreplication.ChildDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(parentNamespace.String())),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
 	if err == nil {
 		// Keep track of all child initiated commands in this workflow task to validate request cancel commands
 		handler.initiatedChildExecutionsInBatch[attr.GetWorkflowId()] = struct{}{}
@@ -1441,10 +1610,41 @@ func (handler *workflowTaskCompletedHandler) handleCommandSignalExternalWorkflow
 		return nil, handler.terminateWorkflow(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, err)
 	}
 
+	if handler.syncReplicatedTask != nil && syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// SURF-W-LA: an external signal sent by a completion recording a replicated local activity result
+		// is a replicated external signal (header written into the initiated event and sent to the target).
+		if injected, ok := commonsyncreplication.WithHeaderOptions(attr.GetHeader(), *handler.syncReplicatedTask); ok {
+			newAttr := common.CloneProto(attr)
+			newAttr.Header = injected
+			attr = newAttr
+		}
+	}
+	syncOpts, syncRequested, syncErr := commonsyncreplication.FromHeader(attr.GetHeader())
+	if syncErr != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES, syncErr)
+	}
+
+	if syncRequested && !syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) &&
+		syncOpts.OnUnavailableEnum() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL {
+		// Fail closed (SURF-C-SDK1): the command is refused (workflow task failed), nothing is sent.
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SIGNAL_WORKFLOW_EXECUTION_ATTRIBUTES,
+			commonsyncreplication.NewNotEnabledError("external signal"))
+	}
+
 	signalRequestID := uuid.NewString() // for deduplicate
 	event, _, err := handler.mutableState.AddSignalExternalWorkflowExecutionInitiatedEvent(
 		handler.workflowTaskCompletedID, signalRequestID, attr, targetNamespaceID,
 	)
+	if err == nil && syncRequested && syncreplication.SignalsEnabled(handler.shard, handler.mutableState.GetNamespaceEntry()) {
+		// Replicated external signal: the dispatch is held until the passive has the initiation; the
+		// target's signal is itself replicated (the header travels with it); the reaction to the
+		// result is held (signal-complete).
+		syncreplication.AddBarrier(handler.mutableState, commonsyncreplication.SignalDispatchKey(event.GetEventId()), syncreplication.Spec{
+			OnUnavailable: syncOpts.OnUnavailableEnum(),
+			Timeout:       syncOpts.Timeout(handler.config.SyncReplicationDefaultTimeout(handler.mutableState.GetNamespaceEntry().Name().String())),
+			OriginCluster: handler.shard.GetClusterMetadata().GetCurrentClusterName(),
+		}, handler.shard.GetTimeSource().Now())
+	}
 	return event, err
 }
 

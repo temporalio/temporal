@@ -209,7 +209,7 @@ func newTestContext(t *resourcetest.Test, eventsCache events.Cache, config Conte
 	ctx.taskKeyManager.setRangeID(config.ShardInfo.RangeId)
 	ctx.handoverTracker = NewDefaultHandoverTrackerFactory()(HandoverTrackerParams{
 		ClusterMetadata:         clusterMetadata,
-		GetMaxReplicationTaskID: ctx.getMaxReplicationTaskID,
+		GetMaxReplicationTaskID: ctx.getMaxAssignedReplicationTaskID,
 		ErrorByStateFn:          ctx.errorByState,
 		NotifyReplicationFn:     ctx.notifyReplicationQueueProcessor,
 		NamespaceRegistry:       registry,

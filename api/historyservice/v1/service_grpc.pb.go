@@ -90,6 +90,7 @@ const (
 	HistoryService_InvokeStateMachineMethod_FullMethodName               = "/temporal.server.api.historyservice.v1.HistoryService/InvokeStateMachineMethod"
 	HistoryService_DeepHealthCheck_FullMethodName                        = "/temporal.server.api.historyservice.v1.HistoryService/DeepHealthCheck"
 	HistoryService_SyncWorkflowState_FullMethodName                      = "/temporal.server.api.historyservice.v1.HistoryService/SyncWorkflowState"
+	HistoryService_EnsureReplicated_FullMethodName                       = "/temporal.server.api.historyservice.v1.HistoryService/EnsureReplicated"
 	HistoryService_UpdateActivityOptions_FullMethodName                  = "/temporal.server.api.historyservice.v1.HistoryService/UpdateActivityOptions"
 	HistoryService_PauseActivity_FullMethodName                          = "/temporal.server.api.historyservice.v1.HistoryService/PauseActivity"
 	HistoryService_UnpauseActivity_FullMethodName                        = "/temporal.server.api.historyservice.v1.HistoryService/UnpauseActivity"
@@ -321,6 +322,9 @@ type HistoryServiceClient interface {
 	// Deep health check history service dependencies health status
 	DeepHealthCheck(ctx context.Context, in *DeepHealthCheckRequest, opts ...grpc.CallOption) (*DeepHealthCheckResponse, error)
 	SyncWorkflowState(ctx context.Context, in *SyncWorkflowStateRequest, opts ...grpc.CallOption) (*SyncWorkflowStateResponse, error)
+	// EnsureReplicated is the sync-replication barrier: the passive confirms that it has a workflow's
+	// versioned transition, pulling it from the requester when behind.
+	EnsureReplicated(ctx context.Context, in *EnsureReplicatedRequest, opts ...grpc.CallOption) (*EnsureReplicatedResponse, error)
 	// UpdateActivityOptions is called by the client to update the options of an activity
 	// (-- api-linter: core::0134::method-signature=disabled
 	// (-- api-linter: core::0134::response-message-name=disabled
@@ -1050,6 +1054,15 @@ func (c *historyServiceClient) SyncWorkflowState(ctx context.Context, in *SyncWo
 	return out, nil
 }
 
+func (c *historyServiceClient) EnsureReplicated(ctx context.Context, in *EnsureReplicatedRequest, opts ...grpc.CallOption) (*EnsureReplicatedResponse, error) {
+	out := new(EnsureReplicatedResponse)
+	err := c.cc.Invoke(ctx, HistoryService_EnsureReplicated_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *historyServiceClient) UpdateActivityOptions(ctx context.Context, in *UpdateActivityOptionsRequest, opts ...grpc.CallOption) (*UpdateActivityOptionsResponse, error) {
 	out := new(UpdateActivityOptionsResponse)
 	err := c.cc.Invoke(ctx, HistoryService_UpdateActivityOptions_FullMethodName, in, out, opts...)
@@ -1351,6 +1364,9 @@ type HistoryServiceServer interface {
 	// Deep health check history service dependencies health status
 	DeepHealthCheck(context.Context, *DeepHealthCheckRequest) (*DeepHealthCheckResponse, error)
 	SyncWorkflowState(context.Context, *SyncWorkflowStateRequest) (*SyncWorkflowStateResponse, error)
+	// EnsureReplicated is the sync-replication barrier: the passive confirms that it has a workflow's
+	// versioned transition, pulling it from the requester when behind.
+	EnsureReplicated(context.Context, *EnsureReplicatedRequest) (*EnsureReplicatedResponse, error)
 	// UpdateActivityOptions is called by the client to update the options of an activity
 	// (-- api-linter: core::0134::method-signature=disabled
 	// (-- api-linter: core::0134::response-message-name=disabled
@@ -1634,6 +1650,9 @@ func (UnimplementedHistoryServiceServer) DeepHealthCheck(context.Context, *DeepH
 }
 func (UnimplementedHistoryServiceServer) SyncWorkflowState(context.Context, *SyncWorkflowStateRequest) (*SyncWorkflowStateResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SyncWorkflowState not implemented")
+}
+func (UnimplementedHistoryServiceServer) EnsureReplicated(context.Context, *EnsureReplicatedRequest) (*EnsureReplicatedResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EnsureReplicated not implemented")
 }
 func (UnimplementedHistoryServiceServer) UpdateActivityOptions(context.Context, *UpdateActivityOptionsRequest) (*UpdateActivityOptionsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method UpdateActivityOptions not implemented")
@@ -2943,6 +2962,24 @@ func _HistoryService_SyncWorkflowState_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _HistoryService_EnsureReplicated_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnsureReplicatedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).EnsureReplicated(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HistoryService_EnsureReplicated_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).EnsureReplicated(ctx, req.(*EnsureReplicatedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _HistoryService_UpdateActivityOptions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(UpdateActivityOptionsRequest)
 	if err := dec(in); err != nil {
@@ -3387,6 +3424,10 @@ var HistoryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SyncWorkflowState",
 			Handler:    _HistoryService_SyncWorkflowState_Handler,
+		},
+		{
+			MethodName: "EnsureReplicated",
+			Handler:    _HistoryService_EnsureReplicated_Handler,
 		},
 		{
 			MethodName: "UpdateActivityOptions",

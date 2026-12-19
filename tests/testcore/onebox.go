@@ -320,6 +320,23 @@ func (c *temporalImpl) Stop() error {
 	return multierr.Combine(errs...)
 }
 
+// StopServer stops every service of the cluster in-process (a simulated crash: all in-memory state is
+// lost) and keeps persistence and the test's clients. Pair with StartServer, which starts a new server
+// on the same ports.
+func (c *temporalImpl) StopServer() error {
+	if c.server == nil {
+		return nil
+	}
+	err := c.server.Stop()
+	c.server = nil
+	return err
+}
+
+// StartServer starts a new server on the same ports and persistence after StopServer.
+func (c *temporalImpl) StartServer() error {
+	return c.Start()
+}
+
 // Use this to get an address for a remote cluster to connect to.
 func (c *temporalImpl) RemoteFrontendGRPCAddress() string {
 	return c.hostsByProtocolByService[grpcProtocol][primitives.FrontendService].All[0]

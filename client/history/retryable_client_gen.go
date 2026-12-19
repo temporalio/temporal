@@ -206,6 +206,21 @@ func (c *retryableClient) DescribeWorkflowExecution(
 	return resp, err
 }
 
+func (c *retryableClient) EnsureReplicated(
+	ctx context.Context,
+	request *historyservice.EnsureReplicatedRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.EnsureReplicatedResponse, error) {
+	var resp *historyservice.EnsureReplicatedResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.EnsureReplicated(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) ExecuteMultiOperation(
 	ctx context.Context,
 	request *historyservice.ExecuteMultiOperationRequest,
