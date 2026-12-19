@@ -19,7 +19,7 @@ func (s *server) helper() *failpoint.Registry { return s.reg }
 
 func scope() string { return "" }
 
-func callCallback(s *server, key testonlyfailpoint.ValueKey[func()], tenant testonlyfailpoint.Dimension, name string) {
+func callCallback(s server, key testonlyfailpoint.ValueKey[func()], tenant testonlyfailpoint.Dimension, name string) {
 	testonlyfailpoint.Call(context.Background(), key, s.reg)
 	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(name))
 	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(scope())) // want `argument of Call runs even without the test_dep build tag`
