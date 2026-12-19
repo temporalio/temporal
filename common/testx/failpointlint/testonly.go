@@ -45,13 +45,16 @@ func (c *checker) checkTestOnlyArgs(call *ast.CallExpr) {
 	if !checked || c.inEnabledGuard() {
 		return
 	}
+	var selection *types.Selection
 	if sel, ok := callTarget(call.Fun).(*ast.SelectorExpr); ok {
-		if selection := c.pass.TypesInfo.Selections[sel]; selection != nil && selection.Kind() == types.MethodVal && !c.plain(sel.X) {
+		selection = c.pass.TypesInfo.Selections[sel]
+		if selection != nil && selection.Kind() == types.MethodVal && (selection.Indirect() || !c.plain(sel.X)) {
 			c.pass.ReportRangef(sel.X, "receiver of %s runs even without the test_dep build tag. Guard the call with Enabled", fn.Name())
 		}
 	}
-	for _, arg := range call.Args {
-		if c.plain(arg) {
+	for i, arg := range call.Args {
+		indirectReceiver := i == 0 && selection != nil && selection.Kind() == types.MethodExpr && selection.Indirect()
+		if !indirectReceiver && c.plain(arg) {
 			continue
 		}
 		if argCall, ok := ast.Unparen(arg).(*ast.CallExpr); ok {
@@ -93,8 +96,8 @@ func callTarget(expr ast.Expr) ast.Expr {
 }
 
 // plain reports whether evaluating e does no work that the compiler could not remove: a constant,
-// a variable, a field, a scope value constructed from plain expressions, a conversion of one
-// of these, or the address or negation of one.
+// a variable, a field read without pointer indirection, a scope value constructed from plain
+// expressions, a conversion without a length check, or the address or negation of a plain expression.
 func (c *checker) plain(e ast.Expr) bool {
 	if tv, ok := c.pass.TypesInfo.Types[e]; ok && tv.Value != nil {
 		return true
@@ -103,21 +106,65 @@ func (c *checker) plain(e ast.Expr) bool {
 	case *ast.Ident, *ast.BasicLit:
 		return true
 	case *ast.SelectorExpr:
-		if sel := c.pass.TypesInfo.Selections[e]; sel != nil && sel.Kind() != types.FieldVal {
+		if sel := c.pass.TypesInfo.Selections[e]; sel != nil && (sel.Kind() != types.FieldVal || sel.Indirect()) {
 			return false
 		}
-		return c.plain(e.X)
-	case *ast.StarExpr:
 		return c.plain(e.X)
 	case *ast.UnaryExpr:
 		return e.Op != token.ARROW && c.plain(e.X)
 	case *ast.CallExpr:
 		if tv, ok := c.pass.TypesInfo.Types[e.Fun]; ok && tv.IsType() {
-			return len(e.Args) == 1 && c.plain(e.Args[0])
+			return len(e.Args) == 1 && c.plain(e.Args[0]) &&
+				!conversionChecksLength(c.pass.TypesInfo.TypeOf(e.Args[0]), tv.Type)
 		}
 		return c.plainScopeValue(e)
 	default:
 		return false
+	}
+}
+
+// conversionChecksLength reports whether a slice may be converted to a nonempty array or
+// a pointer to one.
+func conversionChecksLength(src, dst types.Type) bool {
+	return mayHaveUnderlyingType(src, func(t types.Type) bool {
+		_, ok := t.(*types.Slice)
+		return ok
+	}) && mayHaveUnderlyingType(dst, func(t types.Type) bool {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem().Underlying()
+		}
+		arr, ok := t.(*types.Array)
+		return ok && arr.Len() > 0
+	})
+}
+
+// mayHaveUnderlyingType checks concrete types directly and uses the constraint for type parameters.
+func mayHaveUnderlyingType(t types.Type, matches func(types.Type) bool) bool {
+	if p, ok := types.Unalias(t).(*types.TypeParam); ok {
+		return constraintAllowsUnderlyingType(p.Constraint(), matches)
+	}
+	return matches(t.Underlying())
+}
+
+func constraintAllowsUnderlyingType(t types.Type, matches func(types.Type) bool) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		// Every embedded constraint must allow the type.
+		for embedded := range u.EmbeddedTypes() {
+			if !constraintAllowsUnderlyingType(embedded, matches) {
+				return false
+			}
+		}
+		return true
+	case *types.Union:
+		for term := range u.Terms() {
+			if constraintAllowsUnderlyingType(term.Type(), matches) {
+				return true
+			}
+		}
+		return false
+	default:
+		return matches(u)
 	}
 }
 
@@ -128,7 +175,7 @@ func (c *checker) plainScopeValue(call *ast.CallExpr) bool {
 		return false
 	}
 	s := c.pass.TypesInfo.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal {
+	if s == nil || s.Kind() != types.MethodVal || s.Indirect() {
 		return false
 	}
 	recv, ok := types.Unalias(s.Obj().Type().(*types.Signature).Recv().Type()).(*types.Named)

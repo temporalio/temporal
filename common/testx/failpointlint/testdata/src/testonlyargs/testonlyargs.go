@@ -33,12 +33,12 @@ var (
 
 const constScope scope = "constant"
 
-func plain(h *hooks.Registry, s scope, i *impl) {
+func plain(h *hooks.Registry, s scope, i impl, embedded struct{ impl }) {
 	legacy.Get(h, key, s)
 	legacy.Get(h, key, constScope)
 	legacy.Get(h, key, "literal")
 	legacy.Get(h, key, scope(i.id))
-	legacy.Get(h, key, scope(i.sub.id))
+	legacy.Get(h, key, scope(embedded.id))
 	legacy.Call(h, fkey, s)
 }
 
@@ -79,7 +79,7 @@ var (
 
 func selectKey() hooks.FaultKey { return faultKey }
 
-func keyWork(ctx context.Context, r *hooks.Registry, i *impl) {
+func keyWork(ctx context.Context, r *hooks.Registry, i impl) {
 	faultKey.Fail(ctx, hooks.FromCtx, tenant.Is(i.id))
 	selectKey().Fail(ctx, r)                           // want `receiver of Fail runs even without the test_dep build tag`
 	faultKey.Fail(ctx, r, tenant.Is(i.RefreshID()))    // want `argument of Fail runs even without the test_dep build tag`
@@ -88,6 +88,45 @@ func keyWork(ctx context.Context, r *hooks.Registry, i *impl) {
 	faultKey.ExecuteWith(ctx, r, i.Lookup("a"))        // want `argument of ExecuteWith runs even without the test_dep build tag`
 	valueKey.Execute(ctx, r, tenant.Is(i.Lookup("a"))) // want `argument of Execute runs even without the test_dep build tag`
 	switchKey.Trip(ctx, r, tenant.Is(i.Lookup("a")))   // want `argument of Trip runs even without the test_dep build tag`
+}
+
+func unsafeExpressions(
+	ctx context.Context, r *hooks.Registry, p *string, i impl, items []string,
+	k *hooks.FaultKey, dim *hooks.Dimension, embedded struct{ *impl },
+) {
+	faultKey.Fail(ctx, r, tenant.Is(*p))           // want `argument of Fail runs even without the test_dep build tag`
+	faultKey.Fail(ctx, r, tenant.Is(i.sub.id))     // want `argument of Fail runs even without the test_dep build tag`
+	faultKey.Fail(ctx, r, tenant.Is(embedded.id))  // want `argument of Fail runs even without the test_dep build tag`
+	faultKey.Fail(ctx, r, tenant.Is(items[0]))     // want `argument of Fail runs even without the test_dep build tag`
+	faultKey.FailWith(ctx, r, items[:1])           // want `argument of FailWith runs even without the test_dep build tag`
+	faultKey.FailWith(ctx, r, [1]string(items))    // want `argument of FailWith runs even without the test_dep build tag`
+	faultKey.FailWith(ctx, r, (*[1]string)(items)) // want `argument of FailWith runs even without the test_dep build tag`
+	faultKey.Fail(ctx, r, dim.Is(i.id))            // want `argument of Fail runs even without the test_dep build tag`
+	k.Fail(ctx, r)                                 // want `receiver of Fail runs even without the test_dep build tag`
+	(*hooks.FaultKey).Fail(k, ctx, r)              // want `argument of Fail runs even without the test_dep build tag`
+
+	if hooks.Enabled {
+		faultKey.Fail(ctx, r, tenant.Is(*p))
+		faultKey.Fail(ctx, r, tenant.Is(i.sub.id))
+		faultKey.Fail(ctx, r, tenant.Is(embedded.id))
+		faultKey.Fail(ctx, r, tenant.Is(items[0]))
+		faultKey.FailWith(ctx, r, items[:1])
+		faultKey.FailWith(ctx, r, [1]string(items))
+		faultKey.FailWith(ctx, r, (*[1]string)(items))
+		faultKey.Fail(ctx, r, dim.Is(i.id))
+		k.Fail(ctx, r)
+		(*hooks.FaultKey).Fail(k, ctx, r)
+	}
+}
+
+func plainConversions[S ~string, A ~[0]string | ~*[0]string](ctx context.Context, r *hooks.Registry, s S, items []string) {
+	faultKey.Fail(ctx, r, tenant.Is(string(s)))
+	faultKey.FailWith(ctx, r, any(items))
+	faultKey.FailWith(ctx, r, A(items))
+}
+
+func checkedConversions[S ~[]string, A ~[1]string | ~*[2]string](ctx context.Context, r *hooks.Registry, items S) {
+	faultKey.FailWith(ctx, r, A(items)) // want `argument of FailWith runs even without the test_dep build tag`
 }
 
 func guardedKeys(ctx context.Context, r *hooks.Registry, i *impl) {
