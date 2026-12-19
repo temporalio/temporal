@@ -12,7 +12,9 @@
 // To select registries per call, attach them to the context with [WithRegistry] and pass [FromCtx]
 // as the registry to [FaultKey.Fail], [FaultKey.Execute], [ValueKey.Execute], or [Switch.Trip].
 // Execution checks configured registries in attachment order and stops at the first injected
-// outcome or an error from an interrupted wait. With no attached registries, execution injects nothing.
+// outcome or an error from an interrupted wait. A switch stops at the first registry where a
+// failpoint applies or a rule matches, even when the switch stays off. With no attached registries,
+// execution injects nothing.
 //
 // # Injecting an error
 //

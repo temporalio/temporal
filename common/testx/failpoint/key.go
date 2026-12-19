@@ -63,6 +63,8 @@ func (k Switch) newHandle() *SwitchFailpoint {
 // the most specific unspent match applies; one without a matcher applies when no other
 // matches. A failpoint that applies decides, even when it is off. Otherwise the first rule that
 // matches the key and the scope decides; see Registry.SetRules.
+// With FromCtx, the first registry in attachment order where a failpoint applies or a rule matches
+// decides, even when the switch stays off.
 //
 // A nil Registry has no failpoints and no rules.
 func (k Switch) Trip(ctx context.Context, registry *Registry, scope ...ScopeValue) bool {
@@ -92,8 +94,8 @@ func (k Switch) tripWithScope(ctx context.Context, registry *Registry, scope Sco
 	if on, applies, _, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
 		return on, true
 	}
-	fired := registry.fireRule(ctx, key, scope).fired
-	return fired, fired
+	result := registry.fireRule(ctx, key, scope)
+	return result.fired, result.matched
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.

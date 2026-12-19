@@ -175,6 +175,34 @@ func (s *failpointSuite) TestContextRegistryValueAndSwitch() {
 	s.EqualValues(1, switchFallback.TotalFires())
 }
 
+func (s *failpointSuite) TestContextSwitchRuleDecidesWhenItDoesNotFire() {
+	for _, tc := range []struct {
+		name       string
+		activation float64
+		fire       float64
+	}{
+		{name: "inactive rule", activation: 0, fire: 1},
+		{name: "active rule with no fires", activation: 1, fire: 0},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			first := failpoint.NewRegistry()
+			s.NoError(first.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testSwitch.Name()),
+				ActivationProbability: tc.activation,
+				FireProbability:       tc.fire,
+				Faults:                []failpoint.Fault{{}},
+			}}}))
+			last := failpoint.NewRegistry()
+			fallback := failpoint.New(testSwitch).On()
+			last.Set(fallback, failpoint.AnyScope)
+			ctx := failpoint.WithRegistry(failpoint.WithRegistry(s.Context(), first), last)
+
+			s.False(testSwitch.Trip(ctx, failpoint.FromCtx))
+			s.Zero(fallback.TotalFires())
+		})
+	}
+}
+
 func (s *failpointSuite) TestCanceledContextRegistryHold() {
 	s.Synctest(func(s *failpointSuite) {
 		first, held := registryWithFailpoint(testFault)
