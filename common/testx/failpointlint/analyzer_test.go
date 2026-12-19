@@ -20,6 +20,7 @@ func TestAnalyzer(t *testing.T) {
 func (s *analyzerSuite) TestFixtures() {
 	for _, pkg := range []string{
 		"a",
+		"executeguards",
 		"testonlyargs",
 		// The failpoint package itself is exempt.
 		"go.temporal.io/testx/failpoint",

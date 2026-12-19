@@ -25,6 +25,24 @@ func (FaultKey) Fail(context.Context, *Registry) error { return nil }
 
 func (FaultKey) FailWith(context.Context, *Registry, any) error { return nil }
 
+func (FaultKey) Execute(context.Context, *Registry, ...ScopeValue) (error, bool) {
+	return nil, false
+}
+
+func (FaultKey) ExecuteWith(context.Context, *Registry, any, ...ScopeValue) (error, bool) {
+	return nil, false
+}
+
+func (ValueKey[T]) Execute(context.Context, *Registry, ...ScopeValue) (T, bool) {
+	var zero T
+	return zero, false
+}
+
+func (ValueKey[T]) ExecuteWith(context.Context, *Registry, any, ...ScopeValue) (T, bool) {
+	var zero T
+	return zero, false
+}
+
 type Dimension struct {
 	name string
 }

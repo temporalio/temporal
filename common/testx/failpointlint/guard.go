@@ -56,7 +56,11 @@ func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	return nil
 }
 
-var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true, "Wrap": true, "Do": true}
+var checkedMethods = map[string]bool{
+	"Trip": true, "Fail": true, "FailWith": true,
+	"Execute": true, "ExecuteWith": true,
+	"Wrap": true, "Do": true,
+}
 
 // lazyMethods run only the wrapped call for a nil registry. They need no guard if every argument
 // is cheap.
