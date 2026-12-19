@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"maps"
 	"math/rand/v2"
 	"slices"
 )
@@ -23,7 +24,7 @@ type RuleSetApplier struct {
 // NewRuleSetApplier returns an applier of rules to registry. dimensions maps the names that the scope
 // of a rule may use to their dimensions.
 func NewRuleSetApplier(registry *Registry, dimensions map[string]Dimension) *RuleSetApplier {
-	return &RuleSetApplier{registry: registry, dimensions: dimensions}
+	return &RuleSetApplier{registry: registry, dimensions: maps.Clone(dimensions)}
 }
 
 // ApplyResult describes what an Apply did to the registry.
