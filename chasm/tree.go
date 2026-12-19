@@ -3812,18 +3812,18 @@ func (n *Node) applyUpdates(
 		) != 0 {
 			localComponentAttr := node.serializedNode.GetMetadata().GetComponentAttributes()
 			updatedComponentAttr := updatedNode.GetMetadata().GetComponentAttributes()
-			if localComponentAttr != nil && updatedComponentAttr != nil {
-				n.carryOverTaskStatus(
-					localComponentAttr.SideEffectTasks,
-					updatedComponentAttr.SideEffectTasks,
-					compareSideEffectTasks,
-				)
-				n.carryOverTaskStatus(
-					localComponentAttr.PureTasks,
-					updatedComponentAttr.PureTasks,
-					comparePureTasks,
-				)
-			}
+			// Task statuses are cluster local, so incoming statuses are never kept. A node
+			// without local tasks (e.g. a placeholder) gets every incoming status reset.
+			n.carryOverTaskStatus(
+				localComponentAttr.GetSideEffectTasks(),
+				updatedComponentAttr.GetSideEffectTasks(),
+				compareSideEffectTasks,
+			)
+			n.carryOverTaskStatus(
+				localComponentAttr.GetPureTasks(),
+				updatedComponentAttr.GetPureTasks(),
+				comparePureTasks,
+			)
 
 			if isSystemUpdates {
 				n.systemMutation.UpdatedNodes[encodedPath] = updatedNode
@@ -4896,6 +4896,9 @@ func (n *Node) ComponentByPath(
 		return nil, err
 	}
 
+	if node.value == nil {
+		return nil, errComponentNotFound
+	}
 	componentValue, ok := node.value.(Component)
 	if !ok {
 		return nil, softassert.UnexpectedInternalErr(
