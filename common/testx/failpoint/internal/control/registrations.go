@@ -90,12 +90,11 @@ func (r *registrations) prune() {
 }
 
 func (r *registrations) trySet(target target, handle failpoint.Handle, entries []registration, i int) (func(), bool) {
-	canReplace := func(failpoint.Handle) bool { return false }
+	var expected failpoint.Handle
 	if i >= 0 {
-		owned := entries[i].handle
-		canReplace = func(existing failpoint.Handle) bool { return existing == owned }
+		expected = entries[i].handle
 	}
-	return r.registry.SetIf(handle, target.matcher, canReplace)
+	return r.registry.CompareAndSet(handle, target.matcher, expected)
 }
 
 func (r *registrations) disable(target target, expected failpoint.Handle) {

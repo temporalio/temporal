@@ -125,18 +125,16 @@ func (s *registrySuite) TestSetGetDelete() {
 	})
 }
 
-func (s *registrySuite) TestSetIf() {
+func (s *registrySuite) TestCompareAndSet() {
 	matcher := tenant.Matches("acme")
-	s.Run("replaces an accepted registration", func(s *registrySuite) {
+	s.Run("fills an empty slot and replaces a matching handle", func(s *registrySuite) {
 		registry := failpoint.NewRegistry()
 		original := failpoint.New(testSwitch).On()
-		_, ok := registry.SetIf(original, matcher, nil)
+		_, ok := registry.CompareAndSet(original, matcher, nil)
 		s.True(ok)
 
 		replacement := failpoint.New(testSwitch).On()
-		remove, ok := registry.SetIf(replacement, matcher, func(existing failpoint.Handle) bool {
-			return existing == original
-		})
+		remove, ok := registry.CompareAndSet(replacement, matcher, original)
 		s.True(ok)
 		s.Same(replacement, registry.Get(testSwitch, matcher))
 		s.False(original.IsOn())
@@ -147,18 +145,18 @@ func (s *registrySuite) TestSetIf() {
 	})
 
 	for _, tc := range []struct {
-		name       string
-		canReplace func(failpoint.Handle) bool
+		name     string
+		expected failpoint.Handle
 	}{
-		{name: "rejects a refused replacement", canReplace: func(failpoint.Handle) bool { return false }},
-		{name: "rejects replacement with a nil predicate"},
+		{name: "rejects a mismatching handle", expected: failpoint.New(testSwitch)},
+		{name: "rejects a nil expectation for an occupied slot"},
 	} {
 		s.Run(tc.name, func(s *registrySuite) {
 			registry := failpoint.NewRegistry()
 			original := failpoint.New(testSwitch).On()
 			removeOriginal := registry.Set(original, matcher)
 
-			remove, ok := registry.SetIf(failpoint.New(testSwitch).On(), matcher, tc.canReplace)
+			remove, ok := registry.CompareAndSet(failpoint.New(testSwitch).On(), matcher, tc.expected)
 			s.False(ok)
 			s.Nil(remove)
 			s.Same(original, registry.Get(testSwitch, matcher))
@@ -168,10 +166,19 @@ func (s *registrySuite) TestSetIf() {
 		})
 	}
 
+	s.Run("rejects a nonnil expectation for an empty slot", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch)
+		remove, ok := registry.CompareAndSet(fp, matcher, fp)
+		s.False(ok)
+		s.Nil(remove)
+		s.Nil(registry.Get(testSwitch, matcher))
+	})
+
 	s.Run("panics on FromCtx", func(s *registrySuite) {
 		fp := failpoint.New(testSwitch)
 		s.PanicsWithValue("failpoint: cannot register a failpoint on FromCtx", func() {
-			failpoint.FromCtx.SetIf(fp, matcher, nil)
+			failpoint.FromCtx.CompareAndSet(fp, matcher, nil)
 		})
 	})
 }

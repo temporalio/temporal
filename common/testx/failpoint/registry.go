@@ -193,24 +193,20 @@ func (r *Registry) isCurrent(key registryKey, reg *registration) bool {
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
-// Set panics if r is FromCtx.
-// Set panics if fp is already registered in r for a different matcher.
+// Set panics if r is FromCtx or fp is already registered in r for a different matcher.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
-	remove, _ = r.set(fp, matcher, func(Handle) bool { return true })
+	remove, _ = r.set(fp, matcher, nil, false)
 	return remove
 }
 
-// SetIf is Set that replaces a failpoint registered for the same key and matcher only if canReplace
-// accepts it. It reports false and registers nothing otherwise, and the check and the registration are one
-// step, so no other writer slips in between. A nil canReplace accepts none.
-func (r *Registry) SetIf[F Handle](fp F, matcher Matcher, canReplace func(existing Handle) bool) (remove func(), ok bool) {
-	if canReplace == nil {
-		canReplace = func(Handle) bool { return false }
-	}
-	return r.set(fp, matcher, canReplace)
+// CompareAndSet is Set conditional on the current handle for the same key and matcher being expected.
+// A nil expected requires an empty slot. The check and registration are atomic.
+// It reports false and registers nothing if the check fails.
+func (r *Registry) CompareAndSet[F Handle](fp F, matcher Matcher, expected Handle) (remove func(), ok bool) {
+	return r.set(fp, matcher, expected, true)
 }
 
-func (r *Registry) set[F Handle](fp F, matcher Matcher, canReplace func(existing Handle) bool) (remove func(), ok bool) {
+func (r *Registry) set[F Handle](fp F, matcher Matcher, expected Handle, compare bool) (remove func(), ok bool) {
 	if r.ctxSource {
 		//nolint:forbidigo // configuring the marker instead of a registry is a programming error
 		panic("failpoint: cannot register a failpoint on FromCtx")
@@ -230,12 +226,18 @@ func (r *Registry) set[F Handle](fp F, matcher Matcher, canReplace func(existing
 	next := r.snapshot()
 	regs := next.registrations[key]
 	i := indexByMatcher(regs, matcher)
+	if compare {
+		var existing Handle
+		if i >= 0 {
+			existing = regs[i].handle
+		}
+		if existing != expected {
+			return nil, false
+		}
+	}
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }, true
-	}
-	if i >= 0 && !canReplace(regs[i].handle) {
-		return nil, false
 	}
 	for _, reg := range regs {
 		if reg.entry == e {
