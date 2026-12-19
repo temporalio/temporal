@@ -70,6 +70,65 @@ func TestConvertCompletionToOtherFramework(t *testing.T) {
 	require.Equal(t, convTestRequestID, toHSM.GetRequestId())
 }
 
+func TestIsClosedWorkflowExecution(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		token    func(*testing.T) *tokenspb.NexusOperationCompletion
+		response *historyservice.GetMutableStateResponse
+		err      error
+		want     bool
+	}{
+		{
+			name:     "HSM terminal run",
+			token:    func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
+			response: &historyservice.GetMutableStateResponse{WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED},
+			want:     true,
+		},
+		{
+			name:     "HSM running run",
+			token:    func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
+			response: &historyservice.GetMutableStateResponse{WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+			want:     false,
+		},
+		{
+			name:  "run not found",
+			token: func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
+			err:   serviceerror.NewNotFound("run deleted"),
+			want:  false,
+		},
+		{
+			name:     "CHASM terminal run",
+			token:    chasmCompletionToken,
+			response: &historyservice.GetMutableStateResponse{WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED},
+			want:     true,
+		},
+		{
+			name:  "token without workflow ID",
+			token: func(*testing.T) *tokenspb.NexusOperationCompletion { return &tokenspb.NexusOperationCompletion{} },
+			want:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+			if tc.token(t).GetWorkflowId() != "" || len(tc.token(t).GetComponentRef()) > 0 {
+				client.EXPECT().GetMutableState(gomock.Any(), &historyservice.GetMutableStateRequest{
+					NamespaceId: "namespace-id",
+					Execution:   &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"},
+				}).Return(tc.response, tc.err)
+			}
+
+			got := isClosedWorkflowExecution(context.Background(), client, "namespace-id", tc.token(t))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestCompleteOperation_FrameworkFallback(t *testing.T) {
 	t.Parallel()
 
