@@ -22,6 +22,12 @@ type (
 	// the error so the in-memory copy will be thrown away.
 	ReleaseWorkflowContextFunc func(err error)
 
+	// WorkflowTaskCompletionPayload contains the fields that can be split across pages.
+	WorkflowTaskCompletionPayload struct {
+		Commands         []*commandpb.Command
+		ActivityHandoffs []*workflowservice.LocalExecutionActivityHandoff
+	}
+
 	WorkflowContext interface {
 		GetWorkflowKey() definition.WorkflowKey
 		GetArchetypeID() chasm.ArchetypeID
@@ -123,13 +129,12 @@ type (
 		// TODO (alex-update): move this from workflow context.
 		UpdateRegistry(ctx context.Context) update.Registry
 
-		// AppendTaskCompletionPage buffers an intermediate page's commands, keyed by
+		// AppendTaskCompletionPage buffers an intermediate page's payload, keyed by
 		// page number. The buffer lives on the cached context and is reclaimed by
 		// Clear().
 		AppendTaskCompletionPage(schedID int64, attempt int32, request *workflowservice.RespondWorkflowTaskCompletedRequest) error
-		// GetMergedTaskCompletionPages concatenates the buffered intermediate pages
-		// (0..finalPageNumber-1) in order, clears the buffer, and returns the merged
-		// commands to be prepended to the final page's own commands.
-		GetMergedTaskCompletionPages(schedID int64, attempt int32, request *workflowservice.RespondWorkflowTaskCompletedRequest) ([]*commandpb.Command, error)
+		// GetMergedTaskCompletionPages combines buffered pages with the final page,
+		// preserving command order, then clears the buffer.
+		GetMergedTaskCompletionPages(schedID int64, attempt int32, request *workflowservice.RespondWorkflowTaskCompletedRequest) (*WorkflowTaskCompletionPayload, error)
 	}
 )

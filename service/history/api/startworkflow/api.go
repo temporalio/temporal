@@ -845,6 +845,7 @@ func (s *Starter) generateResponse(
 			WorkflowExecutionTaskQueue: workflowTaskInfo.TaskQueue,
 			ScheduledTime:              timestamppb.New(workflowTaskInfo.ScheduledTime),
 			StartedTime:                timestamppb.New(workflowTaskInfo.StartedTime),
+			LocalTimersAndActivities:   workflowTaskInfo.LocalTimersAndActivities,
 		},
 	}, nil
 }

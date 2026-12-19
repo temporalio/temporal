@@ -132,6 +132,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 	buildIdRedirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
 	targetWorkerDeploymentVersionChanged bool,
+	localTimersAndActivities bool,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, startTime)
 	event.Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
@@ -146,6 +147,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 			BuildIdRedirectCounter:      buildIdRedirectCounter,
 
 			TargetWorkerDeploymentVersionChanged: targetWorkerDeploymentVersionChanged,
+			LocalTimersAndActivities:             localTimersAndActivities,
 		},
 	}
 	return event

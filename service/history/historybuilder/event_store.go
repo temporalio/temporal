@@ -2,6 +2,7 @@ package historybuilder
 
 import (
 	"slices"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -10,6 +11,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type EventStore struct {
@@ -19,6 +21,8 @@ type EventStore struct {
 
 	version     int64
 	nextEventID int64
+
+	localExecutionEventTime time.Time
 
 	// workflow finished
 	workflowFinished bool
@@ -93,16 +97,32 @@ func (b *EventStore) add(
 		b.workflowFinished = true
 	}
 
+	localExecution := !b.localExecutionEventTime.IsZero()
+	if localExecution {
+		event.EventTime = timestamppb.New(b.localExecutionEventTime)
+	}
 	batchID := common.EmptyEventID
-	if b.bufferEvent(event.GetEventType()) {
+	if !localExecution && b.bufferEvent(event.GetEventType()) {
 		event.EventId = common.BufferedEventID
 		b.memBufferBatch = append(b.memBufferBatch, event)
 	} else {
 		event.EventId = b.AllocateEventID()
+		if localExecution {
+			b.wireEventIDs([]*historypb.HistoryEvent{event})
+		}
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
 	}
 	return event, batchID
+}
+
+// WithLocalExecutionHistoryEvents puts worker-observed outcomes in command order without flushing
+// unrelated events buffered while the Workflow Task was running.
+func (b *EventStore) WithLocalExecutionHistoryEvents(eventTime time.Time, record func() error) error {
+	previous := b.localExecutionEventTime
+	b.localExecutionEventTime = eventTime
+	defer func() { b.localExecutionEventTime = previous }()
+	return record()
 }
 
 // LatestEventBatchID returns the first event ID of the batch currently being built, or

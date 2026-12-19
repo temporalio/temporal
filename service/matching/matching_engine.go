@@ -3309,6 +3309,7 @@ func (e *matchingEngineImpl) createPollWorkflowTaskQueueResponse(
 
 	if task.query != nil {
 		response.Query = task.query.request.QueryRequest.Query
+		response.LocalTimersAndActivities = false
 	}
 	if task.backlogCountHint != nil {
 		response.BacklogCountHint = task.backlogCountHint()
@@ -3364,6 +3365,7 @@ func (e *matchingEngineImpl) convertPollWorkflowTaskQueueResponse(
 		History:                    history,
 		NextPageToken:              resp.NextPageToken,
 		PollerScalingDecision:      resp.PollerScalingDecision,
+		LocalTimersAndActivities:   resp.GetLocalTimersAndActivities(),
 	}
 	return newResp, nil
 }

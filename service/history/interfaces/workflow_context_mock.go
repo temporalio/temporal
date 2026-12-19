@@ -13,7 +13,6 @@ import (
 	context "context"
 	reflect "reflect"
 
-	command "go.temporal.io/api/command/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	chasm "go.temporal.io/server/chasm"
@@ -117,10 +116,10 @@ func (mr *MockWorkflowContextMockRecorder) GetArchetypeID() *gomock.Call {
 }
 
 // GetMergedTaskCompletionPages mocks base method.
-func (m *MockWorkflowContext) GetMergedTaskCompletionPages(schedID int64, attempt int32, request *workflowservice.RespondWorkflowTaskCompletedRequest) ([]*command.Command, error) {
+func (m *MockWorkflowContext) GetMergedTaskCompletionPages(schedID int64, attempt int32, request *workflowservice.RespondWorkflowTaskCompletedRequest) (*WorkflowTaskCompletionPayload, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetMergedTaskCompletionPages", schedID, attempt, request)
-	ret0, _ := ret[0].([]*command.Command)
+	ret0, _ := ret[0].(*WorkflowTaskCompletionPayload)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

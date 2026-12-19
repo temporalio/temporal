@@ -51,6 +51,9 @@ type WorkflowTaskInfo struct {
 	SuggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason
 	HistorySizeBytes            int64
 
+	// The offer stays fixed for the started attempt even if namespace configuration changes.
+	LocalTimersAndActivities bool
+
 	// BuildIdRedirectCounter tracks the started build ID redirect counter for transient/speculative WFT. This
 	// info is to make sure the right redirect counter is used in the WFT started event created later
 	// for a transient/speculative WFT.

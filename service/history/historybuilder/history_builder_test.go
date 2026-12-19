@@ -664,6 +664,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 		int64(0),
 		nil,
 		true,
+		true,
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -682,6 +683,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 				HistorySizeBytes:            123678,
 
 				TargetWorkerDeploymentVersionChanged: true,
+				LocalTimersAndActivities:             true,
 			},
 		},
 	}, event)
@@ -2319,12 +2321,17 @@ func (s *historyBuilderSuite) TestBufferEvent() {
 	commandsWithEventsCount := 0
 	for ct := range enumspb.CommandType_name {
 		commandType := enumspb.CommandType(ct)
-		// Unspecified is not counted.
-		// ProtocolMessage command doesn't have corresponding event.
-		if commandType == enumspb.COMMAND_TYPE_UNSPECIFIED || commandType == enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE {
+		switch commandType {
+		case enumspb.COMMAND_TYPE_UNSPECIFIED, enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
+			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED,
+			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED,
+			enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
+			// Local execution reports reuse ordinary Activity and timer events. Only the
+			// command-driven instance of the event bypasses buffering.
 			continue
+		default:
+			commandsWithEventsCount++
 		}
-		commandsWithEventsCount++
 	}
 	s.Equal(
 		commandsWithEventsCount,

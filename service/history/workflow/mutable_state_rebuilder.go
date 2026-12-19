@@ -244,6 +244,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				attributes.GetWorkerVersion(),
 				attributes.GetBuildIdRedirectCounter(),
 				attributes.GetSuggestContinueAsNewReasons(),
+				attributes.GetLocalTimersAndActivities(),
 			)
 			if err != nil {
 				return nil, err
