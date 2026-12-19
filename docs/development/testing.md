@@ -213,6 +213,10 @@ at startup and reloaded when the dynamic config client sends a change notificati
 that cannot notify, changes take effect at the next restart. Invalid updates preserve the previous
 rules. Remote `ApplyRules` returns `FailedPrecondition` while dynamic config owns a nonempty set.
 
+The failpoint control service on internode listeners is unauthenticated. Its internal claim mapper
+grants admin claims to every caller. The service is available in both standard and `test_dep` builds
+when a failpoint registry is present. Use it only on isolated test clusters.
+
 ### RPC fault injection
 
 The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
