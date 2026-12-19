@@ -159,6 +159,8 @@ var (
 		// The failpoint rules start before the services.
 		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
+		// Release the configured failpoint rules before the services drain.
+		failpointrules.StopBeforeDrain,
 		failpointservice.ProcessModule,
 	)
 )

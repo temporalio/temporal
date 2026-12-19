@@ -31,6 +31,14 @@ var Module = fx.Options(
 	}),
 )
 
+// StopBeforeDrain stops the config watcher and releases its rules before services drain.
+// Install it after the server's lifecycle hook because Fx stops hooks in reverse order.
+var StopBeforeDrain = fx.Invoke(func(lc fx.Lifecycle, a *applier) {
+	if a != nil {
+		lc.Append(fx.StopHook(a.stop))
+	}
+})
+
 // newRuleController returns the controller of the process's registry, whose rules the dynamic config
 // and the failpoint control service write. It is nil without a registry.
 func newRuleController(registry *failpoint.Registry) *failpoint.RuleController {
