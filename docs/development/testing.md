@@ -231,15 +231,17 @@ env.InjectFailpoint(
 `grpcfaults.UnaryCall.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
 model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
 the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
-when a failpoint can match several request types. These keys apply to unary RPCs.
+when a failpoint can match several request types. These keys apply to unary RPCs. The server's
+unary interceptors recover a `Panic` action on a `grpc.unary.*` key and return gRPC `Internal`.
 
 `grpcfaults.StreamSend` and `grpcfaults.StreamRecv` select `grpc.stream.send.before`,
 `grpc.stream.send.after`, `grpc.stream.recv.before`, and `grpc.stream.recv.after`. The send
 keys use the outgoing message's scope. The before-receive key has only the method scope, and
 the after-receive key runs only after a successful receive and uses the received message's scope.
 Each message checks whether the registry is configured when the send or receive starts. Rules
-and registrations added after a stream opens can affect subsequent messages. A panic injected
-by a stream key returns gRPC `Internal`.
+and registrations added after a stream opens can affect subsequent messages. The server's stream
+interceptors have no panic recovery, so a `Panic` action on a stream key terminates the server
+process, like any panic in a stream handler. Use `Return` or a delay action on stream keys.
 
 #### HTTP fault injection
 
