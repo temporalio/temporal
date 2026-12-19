@@ -4,6 +4,7 @@ package worker
 
 import (
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 )
 
@@ -22,6 +23,9 @@ var (
 type WorkerGroup struct {
 	chasm.UnimplementedComponent
 	*workerstatepb.WorkerGroupState
+
+	// ActivitySets stores each worker's activity task tokens by worker instance key.
+	ActivitySets chasm.Map[string, set.Set[string]]
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -71,8 +75,39 @@ func (g *WorkerGroup) recordHeartbeat(
 	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
 	// Use the minimum allowed timeout for now.
 	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	// TODO: Track workers and their activity bindings from req.GetFrontendRequest().GetWorkerHeartbeat().
+	// TODO: Apply the activity bindings when the server accepts versioned heartbeat reports.
 	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
 	})
+}
+
+// taskTokenKey preserves the raw bytes of an activity attempt's token as its set key.
+var taskTokenKey set.KeyFunc[[]byte, string] = func(token []byte) string { return string(token) }
+
+// applyActivityBindings applies mutations by worker instance key. Empty mutations leave the
+// worker's nodes untouched.
+func (g *WorkerGroup) applyActivityBindings(
+	ctx chasm.MutableContext,
+	byWorker map[string]set.Mutation[string],
+) error {
+	for workerKey, mutation := range byWorker {
+		if mutation.IsEmpty() {
+			continue
+		}
+		field, ok := g.ActivitySets[workerKey]
+		if !ok {
+			if len(mutation.Add) == 0 {
+				continue
+			}
+			if g.ActivitySets == nil {
+				g.ActivitySets = make(chasm.Map[string, set.Set[string]])
+			}
+			field = chasm.NewComponentField(ctx, set.NewStringSet())
+			g.ActivitySets[workerKey] = field
+		}
+		if err := field.Get(ctx).Update(ctx, mutation); err != nil {
+			return err
+		}
+	}
+	return nil
 }
