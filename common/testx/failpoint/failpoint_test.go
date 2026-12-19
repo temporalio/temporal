@@ -1218,13 +1218,13 @@ func (s *failpointSuite) TestGate() {
 				s.FailNow("Blocked was closed by an execution that was never held")
 			default:
 			}
-			gate.UnblockOne(errBoom)
+			s.False(gate.UnblockOne(errBoom))
 
 			done := make(chan error, 1)
 			ctx := s.Context()
 			go func() { done <- testFault.Fail(ctx, registry) }()
 			s.NoError(gate.WaitBlocked(ctx))
-			gate.UnblockOne(errBoom)
+			s.True(gate.UnblockOne(errBoom))
 			s.ErrorIs(s.Rcv(done), errBoom)
 			s.EqualValues(1, fp.TotalFires())
 		})
