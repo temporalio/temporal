@@ -25,17 +25,17 @@ func applierValue(seed any, key string, fireProbability any) map[string]any {
 
 var applierSwitch = NewSwitch("applier.switch", "A switch for configuration tests.")
 
-func newApplier(t testing.TB) (*RuleSetApplier, *Registry) {
+func newApplier(t testing.TB) (*ruleSetApplier, *Registry) {
 	registry := NewRegistry()
 	t.Cleanup(registry.DisableAll)
-	return NewRuleSetApplier(registry, nil), registry
+	return newRuleSetApplier(registry, nil), registry
 }
 
 func (s *applierSuite) TestClonesDimensions() {
 	registry := NewRegistry()
 	tenant := NewDimension("tenant")
 	dimensions := map[string]Dimension{"tenant": tenant}
-	applier := NewRuleSetApplier(registry, dimensions)
+	applier := newRuleSetApplier(registry, dimensions)
 	dimensions["tenant"] = NewDimension("other")
 	value := map[string]any{
 		"seed": 1,
@@ -93,7 +93,7 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 		s.NoError(err)
 		s.Equal(ApplyResult{}, result)
 		s.True(applierSwitch.Trip(s.Context(), registry))
-		s.NoError(applier.Release())
+		applier.Release()
 		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }
@@ -134,9 +134,9 @@ func (s *applierSuite) TestRelease() {
 		_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
 
-		s.NoError(applier.Release())
+		applier.Release()
 		s.False(applierSwitch.Trip(s.Context(), registry))
-		s.NoError(applier.Release())
+		applier.Release()
 	})
 
 	s.Run("leaves rules that replaced the rules of the applier", func(s *applierSuite) {
@@ -149,7 +149,7 @@ func (s *applierSuite) TestRelease() {
 		s.NoError(err)
 		s.NoError(registry.SetRules(other))
 
-		s.NoError(applier.Release())
+		applier.Release()
 		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }

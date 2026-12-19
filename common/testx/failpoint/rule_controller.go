@@ -21,7 +21,7 @@ var (
 // serializes the writes of both.
 type RuleController struct {
 	registry *Registry
-	config   *RuleSetApplier
+	config   *ruleSetApplier
 
 	mu sync.Mutex
 	// configRules is the number of rules that the configuration installed.
@@ -37,7 +37,7 @@ func NewRuleController(registry *Registry, dimensions map[string]Dimension) *Rul
 		//nolint:forbidigo // a rule controller needs a registry that can hold rules
 		panic("failpoint: a rule controller needs a concrete registry")
 	}
-	return &RuleController{registry: registry, config: NewRuleSetApplier(registry, dimensions)}
+	return &RuleController{registry: registry, config: newRuleSetApplier(registry, dimensions)}
 }
 
 // Registry returns the registry whose rules the controller manages.
@@ -63,12 +63,12 @@ func (c *RuleController) ApplyConfig(raw any) (ApplyResult, error) {
 }
 
 // ReleaseConfig removes the rules that the configuration installed.
-func (c *RuleController) ReleaseConfig() error {
+func (c *RuleController) ReleaseConfig() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.configRules = 0
-	return c.config.Release()
+	c.config.Release()
 }
 
 // ApplyControl installs set on behalf of control, in place of the rules that control

@@ -93,7 +93,8 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	return a.controller.ReleaseConfig()
+	a.controller.ReleaseConfig()
+	return nil
 }
 
 func (a *applier) applyValue(raw any) error {
