@@ -19,17 +19,17 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	FailpointService_InjectReturn_FullMethodName         = "/testx.failpointservice.v1.FailpointService/InjectReturn"
-	FailpointService_InjectBlock_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectBlock"
-	FailpointService_AwaitBlock_FullMethodName           = "/testx.failpointservice.v1.FailpointService/AwaitBlock"
-	FailpointService_UnblockFailpoint_FullMethodName     = "/testx.failpointservice.v1.FailpointService/UnblockFailpoint"
-	FailpointService_InjectPanic_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectPanic"
-	FailpointService_InjectPause_FullMethodName          = "/testx.failpointservice.v1.FailpointService/InjectPause"
-	FailpointService_EnableSwitch_FullMethodName         = "/testx.failpointservice.v1.FailpointService/EnableSwitch"
-	FailpointService_DisableFailpoint_FullMethodName     = "/testx.failpointservice.v1.FailpointService/DisableFailpoint"
-	FailpointService_DisableAllFailpoints_FullMethodName = "/testx.failpointservice.v1.FailpointService/DisableAllFailpoints"
-	FailpointService_ListFailpoints_FullMethodName       = "/testx.failpointservice.v1.FailpointService/ListFailpoints"
-	FailpointService_ApplyRules_FullMethodName           = "/testx.failpointservice.v1.FailpointService/ApplyRules"
+	FailpointService_InjectReturn_FullMethodName        = "/testx.failpointservice.v1.FailpointService/InjectReturn"
+	FailpointService_InjectBlock_FullMethodName         = "/testx.failpointservice.v1.FailpointService/InjectBlock"
+	FailpointService_AwaitBlock_FullMethodName          = "/testx.failpointservice.v1.FailpointService/AwaitBlock"
+	FailpointService_UnblockFailpoint_FullMethodName    = "/testx.failpointservice.v1.FailpointService/UnblockFailpoint"
+	FailpointService_InjectPanic_FullMethodName         = "/testx.failpointservice.v1.FailpointService/InjectPanic"
+	FailpointService_InjectPause_FullMethodName         = "/testx.failpointservice.v1.FailpointService/InjectPause"
+	FailpointService_EnableSwitch_FullMethodName        = "/testx.failpointservice.v1.FailpointService/EnableSwitch"
+	FailpointService_RemoveFailpoint_FullMethodName     = "/testx.failpointservice.v1.FailpointService/RemoveFailpoint"
+	FailpointService_RemoveAllFailpoints_FullMethodName = "/testx.failpointservice.v1.FailpointService/RemoveAllFailpoints"
+	FailpointService_ListFailpoints_FullMethodName      = "/testx.failpointservice.v1.FailpointService/ListFailpoints"
+	FailpointService_ApplyRules_FullMethodName          = "/testx.failpointservice.v1.FailpointService/ApplyRules"
 )
 
 // FailpointServiceClient is the client API for FailpointService service.
@@ -41,9 +41,11 @@ type FailpointServiceClient interface {
 	// Holds executions at a fault key until release or context cancellation.
 	InjectBlock(ctx context.Context, in *InjectBlockRequest, opts ...grpc.CallOption) (*InjectBlockResponse, error)
 	// Waits for the specified block to be reached.
+	// Equivalent to Control.WaitBlocked and Gate.WaitBlocked.
 	AwaitBlock(ctx context.Context, in *AwaitBlockRequest, opts ...grpc.CallOption) (*AwaitBlockResponse, error)
 	// Releases the longest-waiting execution held by the block registration at the exact target scope.
 	// The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+	// Equivalent to Control.UnblockOne and Gate.UnblockOne.
 	UnblockFailpoint(ctx context.Context, in *UnblockFailpointRequest, opts ...grpc.CallOption) (*UnblockFailpointResponse, error)
 	// Configures a fault key to panic with the given message.
 	InjectPanic(ctx context.Context, in *InjectPanicRequest, opts ...grpc.CallOption) (*InjectPanicResponse, error)
@@ -51,10 +53,10 @@ type FailpointServiceClient interface {
 	InjectPause(ctx context.Context, in *InjectPauseRequest, opts ...grpc.CallOption) (*InjectPauseResponse, error)
 	// Turns on a switch key.
 	EnableSwitch(ctx context.Context, in *EnableSwitchRequest, opts ...grpc.CallOption) (*EnableSwitchResponse, error)
-	// Removes the remote registration for the specified key and scope.
-	DisableFailpoint(ctx context.Context, in *DisableFailpointRequest, opts ...grpc.CallOption) (*DisableFailpointResponse, error)
-	// Removes all remote registrations from this process.
-	DisableAllFailpoints(ctx context.Context, in *DisableAllFailpointsRequest, opts ...grpc.CallOption) (*DisableAllFailpointsResponse, error)
+	// Removes the control-owned registration for the specified key and scope using Registry.Delete.
+	RemoveFailpoint(ctx context.Context, in *RemoveFailpointRequest, opts ...grpc.CallOption) (*RemoveFailpointResponse, error)
+	// Removes all control-owned registrations from this process using Registry.Delete.
+	RemoveAllFailpoints(ctx context.Context, in *RemoveAllFailpointsRequest, opts ...grpc.CallOption) (*RemoveAllFailpointsResponse, error)
 	// Lists a page of declared keys and their matching registry entries.
 	ListFailpoints(ctx context.Context, in *ListFailpointsRequest, opts ...grpc.CallOption) (*ListFailpointsResponse, error)
 	// Replaces the rule set of this process unless another source owns the rules.
@@ -132,18 +134,18 @@ func (c *failpointServiceClient) EnableSwitch(ctx context.Context, in *EnableSwi
 	return out, nil
 }
 
-func (c *failpointServiceClient) DisableFailpoint(ctx context.Context, in *DisableFailpointRequest, opts ...grpc.CallOption) (*DisableFailpointResponse, error) {
-	out := new(DisableFailpointResponse)
-	err := c.cc.Invoke(ctx, FailpointService_DisableFailpoint_FullMethodName, in, out, opts...)
+func (c *failpointServiceClient) RemoveFailpoint(ctx context.Context, in *RemoveFailpointRequest, opts ...grpc.CallOption) (*RemoveFailpointResponse, error) {
+	out := new(RemoveFailpointResponse)
+	err := c.cc.Invoke(ctx, FailpointService_RemoveFailpoint_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *failpointServiceClient) DisableAllFailpoints(ctx context.Context, in *DisableAllFailpointsRequest, opts ...grpc.CallOption) (*DisableAllFailpointsResponse, error) {
-	out := new(DisableAllFailpointsResponse)
-	err := c.cc.Invoke(ctx, FailpointService_DisableAllFailpoints_FullMethodName, in, out, opts...)
+func (c *failpointServiceClient) RemoveAllFailpoints(ctx context.Context, in *RemoveAllFailpointsRequest, opts ...grpc.CallOption) (*RemoveAllFailpointsResponse, error) {
+	out := new(RemoveAllFailpointsResponse)
+	err := c.cc.Invoke(ctx, FailpointService_RemoveAllFailpoints_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -177,9 +179,11 @@ type FailpointServiceServer interface {
 	// Holds executions at a fault key until release or context cancellation.
 	InjectBlock(context.Context, *InjectBlockRequest) (*InjectBlockResponse, error)
 	// Waits for the specified block to be reached.
+	// Equivalent to Control.WaitBlocked and Gate.WaitBlocked.
 	AwaitBlock(context.Context, *AwaitBlockRequest) (*AwaitBlockResponse, error)
 	// Releases the longest-waiting execution held by the block registration at the exact target scope.
 	// The execution proceeds with the specified error, if any. The RPC fails if no execution is held.
+	// Equivalent to Control.UnblockOne and Gate.UnblockOne.
 	UnblockFailpoint(context.Context, *UnblockFailpointRequest) (*UnblockFailpointResponse, error)
 	// Configures a fault key to panic with the given message.
 	InjectPanic(context.Context, *InjectPanicRequest) (*InjectPanicResponse, error)
@@ -187,10 +191,10 @@ type FailpointServiceServer interface {
 	InjectPause(context.Context, *InjectPauseRequest) (*InjectPauseResponse, error)
 	// Turns on a switch key.
 	EnableSwitch(context.Context, *EnableSwitchRequest) (*EnableSwitchResponse, error)
-	// Removes the remote registration for the specified key and scope.
-	DisableFailpoint(context.Context, *DisableFailpointRequest) (*DisableFailpointResponse, error)
-	// Removes all remote registrations from this process.
-	DisableAllFailpoints(context.Context, *DisableAllFailpointsRequest) (*DisableAllFailpointsResponse, error)
+	// Removes the control-owned registration for the specified key and scope using Registry.Delete.
+	RemoveFailpoint(context.Context, *RemoveFailpointRequest) (*RemoveFailpointResponse, error)
+	// Removes all control-owned registrations from this process using Registry.Delete.
+	RemoveAllFailpoints(context.Context, *RemoveAllFailpointsRequest) (*RemoveAllFailpointsResponse, error)
 	// Lists a page of declared keys and their matching registry entries.
 	ListFailpoints(context.Context, *ListFailpointsRequest) (*ListFailpointsResponse, error)
 	// Replaces the rule set of this process unless another source owns the rules.
@@ -223,11 +227,11 @@ func (UnimplementedFailpointServiceServer) InjectPause(context.Context, *InjectP
 func (UnimplementedFailpointServiceServer) EnableSwitch(context.Context, *EnableSwitchRequest) (*EnableSwitchResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method EnableSwitch not implemented")
 }
-func (UnimplementedFailpointServiceServer) DisableFailpoint(context.Context, *DisableFailpointRequest) (*DisableFailpointResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method DisableFailpoint not implemented")
+func (UnimplementedFailpointServiceServer) RemoveFailpoint(context.Context, *RemoveFailpointRequest) (*RemoveFailpointResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RemoveFailpoint not implemented")
 }
-func (UnimplementedFailpointServiceServer) DisableAllFailpoints(context.Context, *DisableAllFailpointsRequest) (*DisableAllFailpointsResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method DisableAllFailpoints not implemented")
+func (UnimplementedFailpointServiceServer) RemoveAllFailpoints(context.Context, *RemoveAllFailpointsRequest) (*RemoveAllFailpointsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RemoveAllFailpoints not implemented")
 }
 func (UnimplementedFailpointServiceServer) ListFailpoints(context.Context, *ListFailpointsRequest) (*ListFailpointsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListFailpoints not implemented")
@@ -374,38 +378,38 @@ func _FailpointService_EnableSwitch_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
-func _FailpointService_DisableFailpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(DisableFailpointRequest)
+func _FailpointService_RemoveFailpoint_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveFailpointRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(FailpointServiceServer).DisableFailpoint(ctx, in)
+		return srv.(FailpointServiceServer).RemoveFailpoint(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: FailpointService_DisableFailpoint_FullMethodName,
+		FullMethod: FailpointService_RemoveFailpoint_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(FailpointServiceServer).DisableFailpoint(ctx, req.(*DisableFailpointRequest))
+		return srv.(FailpointServiceServer).RemoveFailpoint(ctx, req.(*RemoveFailpointRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _FailpointService_DisableAllFailpoints_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(DisableAllFailpointsRequest)
+func _FailpointService_RemoveAllFailpoints_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveAllFailpointsRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(FailpointServiceServer).DisableAllFailpoints(ctx, in)
+		return srv.(FailpointServiceServer).RemoveAllFailpoints(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: FailpointService_DisableAllFailpoints_FullMethodName,
+		FullMethod: FailpointService_RemoveAllFailpoints_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(FailpointServiceServer).DisableAllFailpoints(ctx, req.(*DisableAllFailpointsRequest))
+		return srv.(FailpointServiceServer).RemoveAllFailpoints(ctx, req.(*RemoveAllFailpointsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -482,12 +486,12 @@ var FailpointService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _FailpointService_EnableSwitch_Handler,
 		},
 		{
-			MethodName: "DisableFailpoint",
-			Handler:    _FailpointService_DisableFailpoint_Handler,
+			MethodName: "RemoveFailpoint",
+			Handler:    _FailpointService_RemoveFailpoint_Handler,
 		},
 		{
-			MethodName: "DisableAllFailpoints",
-			Handler:    _FailpointService_DisableAllFailpoints_Handler,
+			MethodName: "RemoveAllFailpoints",
+			Handler:    _FailpointService_RemoveAllFailpoints_Handler,
 		},
 		{
 			MethodName: "ListFailpoints",
