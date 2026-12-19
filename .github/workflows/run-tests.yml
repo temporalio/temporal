@@ -257,8 +257,21 @@ jobs:
 
       - run: make clean-bins ci-build-misc
 
-      - name: Build WASI server
-        run: make temporal-server-wasi
+  build-wasi-server:
+    name: Build WASI server
+    needs: [pre-build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.COMMIT }}
+
+      - name: Prepare Go
+        uses: ./.github/actions/prepare-go
+
+      - run: make temporal-server-wasi
 
   unit-test:
     name: Unit test
@@ -495,6 +508,7 @@ jobs:
     if: always()
     name: Test Status
     needs:
+      - build-wasi-server
       - misc-checks
       - unit-test
       - integration-test
