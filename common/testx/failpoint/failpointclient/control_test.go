@@ -281,6 +281,22 @@ func (s *controlSuite) runCases(makeControl func(*controlSuite, *failpointservic
 		oversize := failpointcontrol.WithScope(map[string]string{"tenant": value + "x"})
 		s.ErrorIs(control.EnableSwitch(ctx, remoteSwitch.Name(), oversize), failpointcontrol.ErrInvalidArgument)
 	})
+	for _, tc := range []struct{ name, fields, message string }{
+		{"faults", `"faults":null`, "faults must not be null"},
+		{"errors", `"errors":null`, "errors must not be null"},
+		{"delay", `"delay":null`, "delay must not be null"},
+		{"fault delay", `"faults":[{"delay":null}]`, "fault 0: delay must not be null"},
+	} {
+		s.Run("explicit null "+tc.name, func(s *controlSuite) {
+			control, registry := s.newControl(makeControl)
+			spec, err := failpoint.DecodeRules(jsontext.Value(`{"rules":[{"key":"remotetest.switch","activationProbability":1,"fireProbability":1,` + tc.fields + `}]}`))
+			s.NoError(err)
+			err = control.ApplyRules(s.Context(), spec)
+			s.ErrorIs(err, failpointcontrol.ErrInvalidArgument)
+			s.EqualError(err, fmt.Sprintf("invalid failpoint rule 0 (%q): %s", remoteSwitch.Name(), tc.message))
+			s.False(registry.Configured())
+		})
+	}
 	s.Run("operation options", func(s *controlSuite) {
 		for _, tc := range []struct {
 			name    string
