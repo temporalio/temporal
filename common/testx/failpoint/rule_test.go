@@ -52,45 +52,37 @@ func (s *rulesSuite) newRulesRegistry(t testing.TB, seed uint64, rules ...failpo
 	return registry
 }
 
-func (s *rulesSuite) TestClearRules() {
-	always := failpoint.Rule{
+func (s *rulesSuite) TestInstallRules() {
+	registry := failpoint.NewRegistry()
+	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
 		Key:                   "test.switch",
 		ActivationProbability: 1,
 		FireProbability:       1,
 		Faults:                []failpoint.Fault{{}},
-	}
-	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{always}}
-
-	s.Run("clears the rules that it is given", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(s.T(), 1, always)
-		s.True(testSwitch.Trip(s.Context(), registry))
-		s.True(registry.ClearRules(set))
-		s.False(testSwitch.Trip(s.Context(), registry))
-		s.False(registry.ClearRules(set), "nothing is left to clear")
+	}}}
+	var fires []uint64
+	registry.OnEvent(func(_ context.Context, event failpoint.Event) {
+		if fire, ok := event.(failpoint.Fire); ok {
+			fires = append(fires, fire.ExecutionNumber)
+		}
 	})
 
-	s.Run("leaves rules that replaced them", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(s.T(), 1, always)
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{always}}))
-		s.False(registry.ClearRules(set), "the seed differs")
-		s.True(testSwitch.Trip(s.Context(), registry))
+	removeFirst, err := registry.InstallRules(set)
+	s.NoError(err)
+	s.True(testSwitch.Trip(s.Context(), registry))
 
-		s.NoError(registry.SetRules(failpoint.RuleSet{
-			Seed: 1,
-			Rules: []failpoint.Rule{{
-				Key:                   "*",
-				ActivationProbability: 1,
-				FireProbability:       1,
-				Faults:                []failpoint.Fault{{}},
-			}},
-		}))
-		s.False(registry.ClearRules(set), "the rules differ")
-		s.True(testSwitch.Trip(s.Context(), registry))
-	})
+	removeSecond, err := registry.InstallRules(set)
+	s.NoError(err)
+	removeFirst()
+	s.True(testSwitch.Trip(s.Context(), registry))
+	s.Equal([]uint64{1, 2}, fires)
 
-	s.Run("does nothing for a registry without rules", func(s *rulesSuite) {
-		s.False(failpoint.NewRegistry().ClearRules(set))
-	})
+	removeSecond()
+	s.False(registry.Configured())
+
+	s.NoError(registry.SetRules(set))
+	removeSecond()
+	s.True(testSwitch.Trip(s.Context(), registry))
 }
 
 func fault(weight float64, errs ...error) failpoint.Fault {
@@ -1634,24 +1626,24 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 	}
 	for _, tc := range []struct {
 		name       string
-		update     func(*rulesSuite, *failpoint.Registry)
+		update     func(*rulesSuite, *failpoint.Registry, func())
 		keepsDelay bool
 	}{
 		{
 			name: "set empty rules",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
+			update: func(s *rulesSuite, registry *failpoint.Registry, _ func()) {
 				s.NoError(registry.SetRules(failpoint.RuleSet{}))
 			},
 		},
 		{
-			name: "clear rules",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
-				s.True(registry.ClearRules(set))
+			name: "remove installed rules",
+			update: func(_ *rulesSuite, _ *failpoint.Registry, remove func()) {
+				remove()
 			},
 		},
 		{
 			name: "replace the rule",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
+			update: func(s *rulesSuite, registry *failpoint.Registry, _ func()) {
 				replacement := rule
 				replacement.FireProbability = 0.5
 				s.NoError(registry.SetRules(failpoint.RuleSet{
@@ -1662,7 +1654,7 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 		},
 		{
 			name: "change the seed",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
+			update: func(s *rulesSuite, registry *failpoint.Registry, _ func()) {
 				s.NoError(registry.SetRules(failpoint.RuleSet{
 					Seed:  set.Seed + 1,
 					Rules: []failpoint.Rule{rule},
@@ -1671,14 +1663,14 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 		},
 		{
 			name: "reapply equal rules",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
+			update: func(s *rulesSuite, registry *failpoint.Registry, _ func()) {
 				s.NoError(registry.SetRules(set))
 			},
 			keepsDelay: true,
 		},
 		{
 			name: "keep the rule in a different set",
-			update: func(s *rulesSuite, registry *failpoint.Registry) {
+			update: func(s *rulesSuite, registry *failpoint.Registry, _ func()) {
 				other := delayRule(failpoint.KeyPattern(exactOnlyFault.Name()), rule.Faults[0].Delay)
 				s.NoError(registry.SetRules(failpoint.RuleSet{
 					Seed:  set.Seed,
@@ -1690,7 +1682,9 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
 			s.Synctest(func(s *rulesSuite) {
-				registry := s.newRulesRegistry(s.T(), set.Seed, set.Rules...)
+				registry := failpointtest.NewRegistry(s.T())
+				remove, err := registry.InstallRules(set)
+				s.NoError(err)
 				ctx, cancel := context.WithCancel(s.Context())
 				defer cancel()
 				done := make(chan error, 1)
@@ -1698,7 +1692,7 @@ func (s *rulesSuite) TestRuleDelayRelease() {
 				synctest.Wait()
 				s.Empty(done)
 
-				tc.update(s, registry)
+				tc.update(s, registry, remove)
 				synctest.Wait()
 				var wantErr error
 				if tc.keepsDelay {

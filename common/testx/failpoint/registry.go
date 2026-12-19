@@ -24,7 +24,7 @@ type registration struct {
 type registrySnapshot struct {
 	// registrations holds the registrations of each key. A key has few registrations, so lookup walks them.
 	registrations map[registryKey][]*registration
-	// rules holds the rules that SetRules set, nil when there are none.
+	// rules holds the installed rules, nil when there are none.
 	rules *ruleList
 }
 
@@ -36,6 +36,8 @@ type Registry struct {
 	ctxSource bool
 
 	writeMu sync.Mutex
+	// rulesVersion identifies the current rules installation and is guarded by writeMu.
+	rulesVersion uint64
 	// state is nil when empty. Executions read it without a lock.
 	state atomic.Pointer[registrySnapshot]
 
@@ -332,42 +334,47 @@ func indexByMatcher(regs []*registration, matcher Matcher) int {
 // Replacing or removing a rule state releases its in-flight delays.
 // SetRules returns an error if r is FromCtx.
 func (r *Registry) SetRules(set RuleSet) error {
+	_, err := r.InstallRules(set)
+	return err
+}
+
+// InstallRules sets rules as SetRules does and returns a function that removes only this installation.
+// Installing identical rules transfers ownership and preserves the rules' state.
+func (r *Registry) InstallRules(set RuleSet) (remove func(), err error) {
 	if r.ctxSource {
-		return errors.New("failpoint: cannot set rules on FromCtx")
+		return nil, errors.New("failpoint: cannot set rules on FromCtx")
 	}
 	// The registry keeps the rules, so it keeps its own copy: the caller may edit its slices afterwards.
 	set = set.clone()
 	if err := set.validate(); err != nil {
-		return err
+		return nil, err
 	}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	snapshot := r.snapshot()
-	switch {
-	case len(set.Rules) == 0:
-		r.replaceRules(snapshot, nil)
-	case !snapshot.rules.sameAs(set):
-		r.replaceRules(snapshot, newRuleList(set, snapshot.rules, r.handlers.snapshot))
-	default:
+	next := snapshot.rules
+	if len(set.Rules) == 0 {
+		next = nil
+	} else if !next.sameAs(set) {
+		next = newRuleList(set, next, r.handlers.snapshot)
 	}
-	return nil
+	r.replaceRules(snapshot, next)
+	version := r.rulesVersion
+	return func() { r.removeRules(version) }, nil
 }
 
-// ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
-// of rules uses it to remove its own, and leaves the rules that someone replaced them with.
-func (r *Registry) ClearRules(set RuleSet) bool {
+// removeRules removes the rules if the installation is still current.
+func (r *Registry) removeRules(version uint64) {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
-	snapshot := r.snapshot()
-	if !snapshot.rules.sameAs(set) {
-		return false
+	if r.rulesVersion == version {
+		r.replaceRules(r.snapshot(), nil)
 	}
-	r.replaceRules(snapshot, nil)
-	return true
 }
 
 // replaceRules publishes next and releases retired rules while the caller holds writeMu.
 func (r *Registry) replaceRules(snapshot registrySnapshot, next *ruleList) {
+	r.rulesVersion++
 	prev := snapshot.rules
 	snapshot.rules = next
 	r.publish(snapshot)

@@ -106,12 +106,13 @@ func (s *registrySuite) TestSetGetDelete() {
 		// A failpoint alone, or a rule set alone, is enough: each keeps it configured after the other is gone.
 		remove := registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
 		s.True(registry.Configured())
-		s.NoError(registry.SetRules(set))
+		removeRules, err := registry.InstallRules(set)
+		s.NoError(err)
 		remove()
 		s.True(registry.Configured())
 
 		// Only removing the last one, here the rule set that its owner clears, ends it.
-		s.True(registry.ClearRules(set))
+		removeRules()
 		s.False(registry.Configured())
 
 		// The same in the other order: an empty rule set removes the rules, and then the failpoint is the last one.
@@ -254,10 +255,11 @@ func (s *registrySuite) TestConfiguredDuringHandoff() {
 	}()
 	s.Rcv(started)
 	for range 1000 {
-		s.NoError(registry.SetRules(set))
+		removeRules, err := registry.InstallRules(set)
+		s.NoError(err)
 		remove()
 		remove = registry.Set(fp, failpoint.AnyScope)
-		s.True(registry.ClearRules(set))
+		removeRules()
 	}
 	cancel()
 	s.True(s.Rcv(result), "the registry always had rules, a registration, or both")
