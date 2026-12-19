@@ -766,7 +766,8 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 		),
 	)
 	if errors.Is(err, consts.ErrDuplicate) {
-		// CreateWorkflow returns ErrDuplicate when the run is already current, before it persists anything.
+		// CreateWorkflow returns ErrDuplicate when the run already exists here (current or non-current),
+		// before it persists or reapplies anything. Continue with the existing-run path.
 		// The existing run references the branch of an earlier attempt. The branch created above has a new
 		// branch ID, so no execution references it.
 		r.deleteDuplicateFirstSyncBranch(ctx, executionInfo, executionState, newBranchToken)
