@@ -42,41 +42,70 @@ func New(registry *failpoint.Registry, dimensions map[string]failpoint.Dimension
 // Close removes the registrations and rules that control installed and releases its holds.
 func (c *Controller) Close() {
 	c.rules.CloseControl()
-	c.registrations.disableAll(true)
+	_ = c.registrations.disableAll(context.Background(), true)
 }
 
 // ApplyRules replaces the entire rule set when no configured rules are in force. A zero spec clears it.
-func (c *Controller) ApplyRules(ctx context.Context, spec failpointcontrol.RuleSetSpec) error {
+func (c *Controller) ApplyRules(ctx context.Context, spec failpointcontrol.RuleSetSpec, opts ...failpointcontrol.Option) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	settings, err := operationOptions("ApplyRules", options.RequestID, opts)
+	if err != nil {
 		return err
 	}
 	if len(spec.Rules) > maxRules {
 		return errorf(failpointcontrol.ErrInvalidArgument, "a rule set has at most %d rules", maxRules)
 	}
+	for _, rule := range spec.Rules {
+		if err := validateKeyLength(rule.Key); err != nil {
+			return err
+		}
+	}
+	if err := spec.ValidateExplicitNulls(); err != nil {
+		return controlError{cause: failpointcontrol.ErrInvalidArgument, message: err.Error()}
+	}
 	set, err := spec.Resolve(c.dimensions, 0)
 	if err != nil {
 		return controlError{cause: failpointcontrol.ErrInvalidArgument, message: err.Error()}
 	}
-	err = c.rules.ApplyControl(set)
-	if errors.Is(err, failpoint.ErrInvalidRules) {
-		return controlError{cause: failpointcontrol.ErrInvalidArgument, message: err.Error()}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return err
+	return c.requests.once(ctx, settings.RequestID, func() requestFingerprint {
+		return fingerprintRules(set, spec, c.dimensions)
+	}, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := c.rules.ApplyControl(set)
+		if errors.Is(err, failpoint.ErrInvalidRules) {
+			return controlError{cause: failpointcontrol.ErrInvalidArgument, message: err.Error()}
+		}
+		return err
+	})
 }
 
 // Return injects an error or, with ErrorName, an error selected by declared name.
 func (c *Controller) Return(ctx context.Context, key string, injected error, opts ...failpointcontrol.Option) error {
-	return c.inject(ctx, key, injection{action: failpointcontrol.ActionReturn, returned: injected}, opts)
+	return c.inject(ctx, "Return", key, injection{action: failpointcontrol.ActionReturn, returned: injected}, opts)
 }
 
 // Block holds executions until released or their context ends.
 func (c *Controller) Block(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
-	return c.inject(ctx, key, injection{action: failpointcontrol.ActionBlock}, opts)
+	return c.inject(ctx, "Block", key, injection{action: failpointcontrol.ActionBlock}, opts)
 }
 
 // WaitBlocked waits for an execution to reach the block registered at the exact scope.
 func (c *Controller) WaitBlocked(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
-	target, err := c.parseTarget(key, options.Resolve(opts...).Scope, failpoint.KeyKindFault)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	settings, err := operationOptions("WaitBlocked", options.Scope, opts)
+	if err != nil {
+		return err
+	}
+	target, err := c.parseTarget(key, settings.Scope, failpoint.KeyKindFault)
 	if err != nil {
 		return err
 	}
@@ -92,9 +121,13 @@ func (c *Controller) UnblockOne(ctx context.Context, key string, injected error,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	settings := options.Resolve(opts...)
-	settings.Once = false
-	return c.requests.once(ctx, key, injection{action: actionUnblockOne, returned: injected}, settings, func() error {
+	settings, err := operationOptions("UnblockOne", options.ScopedMutation, opts)
+	if err != nil {
+		return err
+	}
+	return c.requests.once(ctx, settings.RequestID, func() requestFingerprint {
+		return fingerprintRequest(key, injection{action: actionUnblockOne, returned: injected}, settings)
+	}, func() error {
 		target, err := c.parseTarget(key, settings.Scope, failpoint.KeyKindFault)
 		if err != nil {
 			return err
@@ -103,34 +136,33 @@ func (c *Controller) UnblockOne(ctx context.Context, key string, injected error,
 		if err != nil {
 			return err
 		}
-		gate := c.registrations.blockGate(target)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if gate == nil || !gate.UnblockOne(resolved) {
-			return failpointcontrol.ErrNotBlocked
-		}
-		return nil
+		return c.registrations.unblockOne(ctx, target, resolved)
 	})
 }
 
 // Panic makes the fault key panic with an error containing message.
 func (c *Controller) Panic(ctx context.Context, key, message string, opts ...failpointcontrol.Option) error {
-	return c.inject(ctx, key, injection{action: failpointcontrol.ActionPanic, message: message}, opts)
+	return c.inject(ctx, "Panic", key, injection{action: failpointcontrol.ActionPanic, message: message}, opts)
 }
 
 // Pause delays executions until the duration elapses, the registration is released, or their context ends.
 func (c *Controller) Pause(ctx context.Context, key string, duration time.Duration, opts ...failpointcontrol.Option) error {
-	return c.inject(ctx, key, injection{action: failpointcontrol.ActionPause, duration: duration}, opts)
+	return c.inject(ctx, "Pause", key, injection{action: failpointcontrol.ActionPause, duration: duration}, opts)
 }
 
 // EnableSwitch makes matching executions take the alternate branch.
 func (c *Controller) EnableSwitch(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
-	return c.inject(ctx, key, injection{action: failpointcontrol.ActionSwitchOn}, opts)
+	return c.inject(ctx, "EnableSwitch", key, injection{action: failpointcontrol.ActionSwitchOn}, opts)
 }
 
 // actionUnblockOne identifies a release in the request log. It is never a registration action.
 const actionUnblockOne failpointcontrol.Action = -1
+
+const (
+	actionRemove     failpointcontrol.Action = -2
+	actionRemoveAll  failpointcontrol.Action = -3
+	actionApplyRules failpointcontrol.Action = -4
+)
 
 type injection struct {
 	action   failpointcontrol.Action
@@ -139,12 +171,17 @@ type injection struct {
 	duration time.Duration
 }
 
-func (c *Controller) inject(ctx context.Context, key string, in injection, opts []failpointcontrol.Option) error {
+func (c *Controller) inject(ctx context.Context, operation, key string, in injection, opts []failpointcontrol.Option) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	settings := options.Resolve(opts...)
-	return c.requests.once(ctx, key, in, settings, func() error {
+	settings, err := operationOptions(operation, options.Injection, opts)
+	if err != nil {
+		return err
+	}
+	return c.requests.once(ctx, settings.RequestID, func() requestFingerprint {
+		return fingerprintRequest(key, in, settings)
+	}, func() error {
 		kind := failpoint.KeyKindFault
 		if in.action == failpointcontrol.ActionSwitchOn {
 			kind = failpoint.KeyKindSwitch
@@ -156,7 +193,7 @@ func (c *Controller) inject(ctx context.Context, key string, in injection, opts 
 		if kind == failpoint.KeyKindSwitch {
 			handle := failpoint.New(target.key.Switch)
 			handle.On(c.registrations.options(target, handle, settings.Once)...)
-			return c.registrations.set(target, handle, nil)
+			return c.registrations.set(ctx, target, handle, nil)
 		}
 
 		handle := failpoint.New(target.key.Fault)
@@ -184,7 +221,7 @@ func (c *Controller) inject(ctx context.Context, key string, in injection, opts 
 		default:
 			return errorf(failpointcontrol.ErrInvalidArgument, "unsupported failpoint action %d", in.action)
 		}
-		return c.registrations.set(target, handle, gate)
+		return c.registrations.set(ctx, target, handle, gate)
 	})
 }
 
@@ -200,26 +237,48 @@ func resolveError(injected error) (resolved, err error) {
 	return resolved, nil
 }
 
-// Remove removes the remote registration for the key and exact scope.
+// Remove removes the control-owned registration for the key and exact scope.
 func (c *Controller) Remove(ctx context.Context, key string, opts ...failpointcontrol.Option) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := c.parseTarget(key, options.Resolve(opts...).Scope, 0)
+	settings, err := operationOptions("Remove", options.ScopedMutation, opts)
 	if err != nil {
 		return err
 	}
-	c.registrations.disable(target, nil)
-	return nil
+	return c.requests.once(ctx, settings.RequestID, func() requestFingerprint {
+		return fingerprintRequest(key, injection{action: actionRemove}, settings)
+	}, func() error {
+		target, err := c.parseTarget(key, settings.Scope, 0)
+		if err != nil {
+			return err
+		}
+		return c.registrations.disable(ctx, target, nil)
+	})
 }
 
-// RemoveAll removes all remote registrations and releases the executions they hold.
-func (c *Controller) RemoveAll(ctx context.Context) error {
+// RemoveAll removes all control-owned registrations and releases the executions they hold.
+func (c *Controller) RemoveAll(ctx context.Context, opts ...failpointcontrol.Option) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.registrations.disableAll(false)
-	return nil
+	settings, err := operationOptions("RemoveAll", options.RequestID, opts)
+	if err != nil {
+		return err
+	}
+	return c.requests.once(ctx, settings.RequestID, func() requestFingerprint {
+		return fingerprintRequest("", injection{action: actionRemoveAll}, options.Settings{})
+	}, func() error {
+		return c.registrations.disableAll(ctx, false)
+	})
+}
+
+func operationOptions(operation string, allowed options.Kind, opts []failpointcontrol.Option) (options.Settings, error) {
+	settings := options.Resolve(opts...)
+	if err := settings.Validate(operation, allowed); err != nil {
+		return settings, controlError{cause: failpointcontrol.ErrInvalidArgument, message: err.Error()}
+	}
+	return settings, nil
 }
 
 const (

@@ -14,7 +14,7 @@ import (
 //
 // After the underlying control closes, List, Remove, and RemoveAll remain available.
 // Fresh injections return ErrClosed, WaitBlocked and fresh UnblockOne calls return ErrNotBlocked,
-// and valid rule writes return ErrRulesClosed.
+// and fresh valid rule writes return ErrRulesClosed.
 type Control interface {
 	Return(ctx context.Context, key string, err error, opts ...Option) error
 	Block(ctx context.Context, key string, opts ...Option) error
@@ -26,12 +26,12 @@ type Control interface {
 	Panic(ctx context.Context, key, message string, opts ...Option) error
 	Pause(ctx context.Context, key string, duration time.Duration, opts ...Option) error
 	EnableSwitch(ctx context.Context, key string, opts ...Option) error
-	// Remove removes the registration at the exact key and scope and releases all executions it holds.
+	// Remove removes the control-owned registration at the exact key and scope and releases all executions it holds.
 	Remove(ctx context.Context, key string, opts ...Option) error
 	// RemoveAll removes all registrations installed through Control and releases all executions they hold.
-	RemoveAll(ctx context.Context) error
-	List(ctx context.Context) ([]KeyState, error)
-	ApplyRules(ctx context.Context, set RuleSetSpec) error
+	RemoveAll(ctx context.Context, opts ...Option) error
+	List(ctx context.Context, opts ...Option) ([]KeyState, error)
+	ApplyRules(ctx context.Context, set RuleSetSpec, opts ...Option) error
 }
 
 // ErrorName selects an error from the process's declared-error catalog when passed to Return or UnblockOne.
@@ -50,21 +50,31 @@ type Option = options.Option
 // WaitBlocked, and UnblockOne.
 func WithScope(scope map[string]string) Option {
 	snapshot := maps.Clone(scope)
-	return func(s *options.Settings) { s.Scope = snapshot }
+	return func(s *options.Settings) {
+		s.Scope = snapshot
+		s.Set |= options.Scope
+	}
 }
 
 // Once makes an injection fire on the first matching execution. Return, Block, Panic,
 // Pause, and EnableSwitch accept it.
 func Once() Option {
-	return func(s *options.Settings) { s.Once = true }
+	return func(s *options.Settings) {
+		s.Once = true
+		s.Set |= options.Once
+	}
 }
 
-// WithRequestID gives Return, Block, UnblockOne, Panic, Pause, and EnableSwitch an ID of up to
-// 128 bytes. The controller remembers the last 1024 successful IDs across local and
-// gRPC calls. An identical retry succeeds without re-arming the injection or releasing another
-// execution. Reusing a remembered ID for a different operation returns ErrConflict. Pass the same ID to
-// retry a call whose outcome you did not see. With an empty ID, local calls always run
-// and the gRPC client generates a new ID for each call to cover transport retries.
+// WithRequestID gives Return, Block, UnblockOne, Panic, Pause, EnableSwitch, Remove,
+// RemoveAll, and ApplyRules an ID of up to 128 bytes. The controller remembers the last 1024
+// successful IDs across local and gRPC calls. An identical retry succeeds without re-arming the
+// injection, releasing another execution, or undoing a newer write. Reusing a remembered ID for a
+// different operation returns ErrConflict. Pass the same ID to retry a call whose outcome you did
+// not see. With an empty ID, local calls always run and the gRPC client generates a new ID for each
+// mutation to cover transport retries.
 func WithRequestID(id string) Option {
-	return func(s *options.Settings) { s.RequestID = id }
+	return func(s *options.Settings) {
+		s.RequestID = id
+		s.Set |= options.RequestID
+	}
 }
