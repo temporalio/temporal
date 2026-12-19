@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointclient"
+	"go.temporal.io/testx/failpoint/failpointcontrol"
 	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
@@ -40,7 +41,7 @@ func TestRemoteRegistration(t *testing.T) {
 			_, err := client.List(ctx)
 			require.Equal(t, codes.PermissionDenied, status.Code(err))
 			key := grpcfaults.UnaryCall.Before()
-			require.NoError(t, client.ApplyRules(ctx, failpointclient.RuleSet{
+			require.NoError(t, client.ApplyRules(ctx, failpointcontrol.RuleSetSpec{
 				Rules: []failpoint.RuleSpec{
 					{
 						Key:                   key.Name(),
@@ -51,7 +52,7 @@ func TestRemoteRegistration(t *testing.T) {
 				},
 			}))
 			require.ErrorIs(t, key.Fail(ctx, registry), testError)
-			require.NoError(t, client.ApplyRules(ctx, failpointclient.RuleSet{}))
+			require.NoError(t, client.ApplyRules(ctx, failpointcontrol.RuleSetSpec{}))
 			require.NoError(t, key.Fail(ctx, registry))
 		})
 	}
@@ -72,12 +73,12 @@ func (s *controllerSuite) TestScopesAreTheDimensionsOfTheServer() {
 	registry, client, _ := startService(s.T(), primitives.InternalFrontendService, authorization.NewDefaultAuthorizer())
 	ctx := s.Context()
 
-	scope := failpointclient.WithScope(map[string]string{"namespaceID": "n1", "shardID": "7"})
+	scope := failpointcontrol.WithScope(map[string]string{"namespaceID": "n1", "shardID": "7"})
 	s.NoError(client.Return(ctx, testFault.Name(), errors.New("scoped"), scope))
 	s.EqualError(testFault.Fail(ctx, registry, failpointscope.NamespaceID.Is("n1"), failpointscope.ShardID.Is("7")), "scoped")
 	s.NoError(testFault.Fail(ctx, registry, failpointscope.NamespaceID.Is("n2"), failpointscope.ShardID.Is("7")))
 
-	err := client.Return(ctx, testFault.Name(), errors.New("x"), failpointclient.WithScope(map[string]string{"cluster": "a"}))
+	err := client.Return(ctx, testFault.Name(), errors.New("x"), failpointcontrol.WithScope(map[string]string{"cluster": "a"}))
 	s.Equal(codes.InvalidArgument, status.Code(err))
 	s.ErrorContains(err, "known dimensions: endpoint, namespaceID, shardID")
 }
@@ -101,13 +102,13 @@ func (s *controllerSuite) TestDynamicConfigOwnsNonemptyRules() {
 	remote, _ := startListener(s.T(), newRegistrationTestServer(s.T(), primitives.HistoryService, registry, controlService, authorization.NewDefaultAuthorizer()))
 	ctx := s.Context()
 
-	err := remote.ApplyRules(ctx, failpointclient.RuleSet{})
+	err := remote.ApplyRules(ctx, failpointcontrol.RuleSetSpec{})
 	s.Equal(codes.FailedPrecondition, status.Code(err))
 	s.True(testSwitch.Trip(s.Context(), registry))
 
 	remove()
 	s.AwaitTrue(func() bool { return !registry.Configured() })
-	s.NoError(remote.ApplyRules(ctx, failpointclient.RuleSet{Rules: []failpoint.RuleSpec{
+	s.NoError(remote.ApplyRules(ctx, failpointcontrol.RuleSetSpec{Rules: []failpoint.RuleSpec{
 		{Key: testSwitch.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)},
 	}}))
 	s.True(testSwitch.Trip(s.Context(), registry))
@@ -146,7 +147,7 @@ func (s *controllerSuite) TestSharedListenersAndShutdown() {
 	s.NoError(matching.Remove(ctx, key))
 	s.NoError(s.Rcv(done))
 
-	s.NoError(history.ApplyRules(ctx, failpointclient.RuleSet{Rules: []failpoint.RuleSpec{
+	s.NoError(history.ApplyRules(ctx, failpointcontrol.RuleSetSpec{Rules: []failpoint.RuleSpec{
 		{Key: testSwitch.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)},
 	}}))
 	s.NoError(matching.Block(ctx, key))
@@ -155,7 +156,7 @@ func (s *controllerSuite) TestSharedListenersAndShutdown() {
 	app.RequireStop()
 	s.NoError(s.Rcv(done))
 	s.Equal(codes.Unavailable, status.Code(history.Block(ctx, key)))
-	s.Equal(codes.Unavailable, status.Code(history.ApplyRules(ctx, failpointclient.RuleSet{})))
+	s.Equal(codes.Unavailable, status.Code(history.ApplyRules(ctx, failpointcontrol.RuleSetSpec{})))
 }
 
 func startService(
