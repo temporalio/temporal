@@ -83,16 +83,14 @@ func (s *registrySuite) TestSetGetDelete() {
 		s.Nil(registry.Get(testSwitch, matcher))
 	})
 
-	s.Run("removes only its matcher for a shared failpoint", func(s *registrySuite) {
+	s.Run("registering a handle twice panics", func(s *registrySuite) {
 		registry := failpoint.NewRegistry()
 		fp := failpoint.New(testSwitch)
-		removeScoped := registry.Set(fp, matcher)
-		removeUnscoped := registry.Set(fp, failpoint.AnyScope)
-
-		removeScoped()
-		s.Nil(registry.Get(testSwitch, matcher))
-		s.Same(fp, registry.Get(testSwitch, failpoint.AnyScope))
-		removeUnscoped()
+		registry.Set(fp, matcher)
+		s.PanicsWithValue("failpoint: a handle can only be registered for one matcher", func() {
+			registry.Set(fp, failpoint.AnyScope)
+		})
+		s.Same(fp, registry.Get(testSwitch, matcher))
 		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
 	})
 
