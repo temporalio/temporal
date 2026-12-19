@@ -1,10 +1,8 @@
-package failpoint_test
+package failpoint
 
 import (
 	"testing"
 
-	"go.temporal.io/testx/failpoint"
-	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -25,45 +23,48 @@ func applierValue(seed any, key string, fireProbability any) map[string]any {
 	return value
 }
 
-func newApplier(t testing.TB) (*failpoint.RuleSetApplier, *failpoint.Registry) {
-	registry := failpointtest.NewRegistry(t)
-	return failpoint.NewRuleSetApplier(registry, map[string]failpoint.Dimension{"tenant": tenant}), registry
+var applierSwitch = NewSwitch("applier.switch", "A switch for configuration tests.")
+
+func newApplier(t testing.TB) (*RuleSetApplier, *Registry) {
+	registry := NewRegistry()
+	t.Cleanup(registry.DisableAll)
+	return NewRuleSetApplier(registry, nil), registry
 }
 
 func (s *applierSuite) TestApplyInstallsAndReplacesRules() {
 	applier, registry := newApplier(s.T())
-	s.False(testSwitch.Trip(s.Context(), registry))
+	s.False(applierSwitch.Trip(s.Context(), registry))
 
-	result, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	result, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 	s.NoError(err)
-	s.Equal(failpoint.ApplyResult{Installed: true, Seed: 1, Rules: 1}, result)
-	s.True(testSwitch.Trip(s.Context(), registry))
+	s.Equal(ApplyResult{Installed: true, Seed: 1, Rules: 1}, result)
+	s.True(applierSwitch.Trip(s.Context(), registry))
 
 	// The same value changes nothing, and a different one replaces the rules.
-	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	result, err = applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 	s.NoError(err)
-	s.Equal(failpoint.ApplyResult{Seed: 1, Rules: 1}, result)
-	result, err = applier.Apply(applierValue(1, testSwitch.Name(), 0))
+	s.Equal(ApplyResult{Seed: 1, Rules: 1}, result)
+	result, err = applier.Apply(applierValue(1, applierSwitch.Name(), 0))
 	s.NoError(err)
 	s.True(result.Installed)
-	s.False(testSwitch.Trip(s.Context(), registry))
+	s.False(applierSwitch.Trip(s.Context(), registry))
 }
 
 func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 	s.Run("removes the rules of the applier", func(s *applierSuite) {
 		applier, registry := newApplier(s.T())
-		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
 
 		result, err := applier.Apply(nil)
 		s.NoError(err)
-		s.Equal(failpoint.ApplyResult{Removed: true, SeedGenerated: true}, result)
-		s.False(testSwitch.Trip(s.Context(), registry))
+		s.Equal(ApplyResult{Removed: true, SeedGenerated: true}, result)
+		s.False(applierSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("leaves the rules of someone else", func(s *applierSuite) {
 		applier, registry := newApplier(s.T())
-		spec, err := failpoint.DecodeRules(applierValue(1, testSwitch.Name(), 1))
+		spec, err := DecodeRules(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
 		own, err := spec.Resolve(nil, 0)
 		s.NoError(err)
@@ -71,65 +72,65 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 
 		result, err := applier.Apply(nil)
 		s.NoError(err)
-		s.Equal(failpoint.ApplyResult{}, result)
-		s.True(testSwitch.Trip(s.Context(), registry))
-		s.NoError(applier.Release())
-		s.True(testSwitch.Trip(s.Context(), registry))
+		s.Equal(ApplyResult{}, result)
+		s.True(applierSwitch.Trip(s.Context(), registry))
+		applier.Release()
+		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }
 
 func (s *applierSuite) TestSeed() {
 	applier, _ := newApplier(s.T())
 
-	first, err := applier.Apply(applierValue(nil, testSwitch.Name(), 1))
+	first, err := applier.Apply(applierValue(nil, applierSwitch.Name(), 1))
 	s.NoError(err)
 	s.True(first.SeedGenerated)
 
 	// The seed is picked once, so a change of the rules keeps the draws of the rules that stay.
-	second, err := applier.Apply(applierValue(nil, testSwitch.Name(), 0.5))
+	second, err := applier.Apply(applierValue(nil, applierSwitch.Name(), 0.5))
 	s.NoError(err)
 	s.True(second.SeedGenerated)
 	s.Equal(first.Seed, second.Seed)
 
-	explicit, err := applier.Apply(applierValue(7, testSwitch.Name(), 0.5))
+	explicit, err := applier.Apply(applierValue(7, applierSwitch.Name(), 0.5))
 	s.NoError(err)
-	s.Equal(failpoint.ApplyResult{Installed: true, Seed: 7, Rules: 1}, explicit)
+	s.Equal(ApplyResult{Installed: true, Seed: 7, Rules: 1}, explicit)
 }
 
 func (s *applierSuite) TestInvalidValueKeepsThePreviousRules() {
 	applier, registry := newApplier(s.T())
-	_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+	_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 	s.NoError(err)
 
 	_, err = applier.Apply(map[string]any{"rules": []any{map[string]any{"key": "no.such.key"}}})
 	s.Error(err)
 	_, err = applier.Apply("not rules")
 	s.Error(err)
-	s.True(testSwitch.Trip(s.Context(), registry))
+	s.True(applierSwitch.Trip(s.Context(), registry))
 }
 
 func (s *applierSuite) TestRelease() {
 	s.Run("removes the rules of the applier", func(s *applierSuite) {
 		applier, registry := newApplier(s.T())
-		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
 
-		s.NoError(applier.Release())
-		s.False(testSwitch.Trip(s.Context(), registry))
-		s.NoError(applier.Release())
+		applier.Release()
+		s.False(applierSwitch.Trip(s.Context(), registry))
+		applier.Release()
 	})
 
 	s.Run("leaves rules that replaced the rules of the applier", func(s *applierSuite) {
 		applier, registry := newApplier(s.T())
-		_, err := applier.Apply(applierValue(1, testSwitch.Name(), 1))
+		_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
-		spec, err := failpoint.DecodeRules(applierValue(2, testSwitch.Name(), 1))
+		spec, err := DecodeRules(applierValue(2, applierSwitch.Name(), 1))
 		s.NoError(err)
 		other, err := spec.Resolve(nil, 0)
 		s.NoError(err)
 		s.NoError(registry.SetRules(other))
 
-		s.NoError(applier.Release())
-		s.True(testSwitch.Trip(s.Context(), registry))
+		applier.Release()
+		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }

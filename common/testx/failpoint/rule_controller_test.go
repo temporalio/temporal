@@ -59,7 +59,7 @@ func (s *ruleControllerSuite) TestCloseReleasesTheDelaysOfRulesThatTheCallerEdit
 			Faults:                []failpoint.Fault{{Delay: failpoint.Delay{Min: time.Hour, Max: time.Hour}}},
 		}}}
 		s.NoError(controller.ApplyControl(set))
-		// The registry and the controller keep their own copies, so editing the set changes neither.
+		// The registry keeps its own copy, so editing the set leaves the installed rules intact.
 		set.Rules[0].Faults[0].Delay = failpoint.Delay{}
 
 		done := make(chan error, 1)
@@ -73,13 +73,30 @@ func (s *ruleControllerSuite) TestCloseReleasesTheDelaysOfRulesThatTheCallerEdit
 	})
 }
 
+func (s *ruleControllerSuite) TestCloseLeavesEqualRulesReinstalledByAnotherWriter() {
+	registry := failpoint.NewRegistry()
+	controller := failpoint.NewRuleController(registry, nil)
+	original := s.setOf(1)
+	s.NoError(controller.ApplyControl(original))
+	s.NoError(registry.SetRules(s.setOf(0)))
+	s.NoError(registry.SetRules(original))
+
+	controller.CloseControl()
+	s.True(testSwitch.Trip(s.Context(), registry))
+}
+
 func (s *ruleControllerSuite) TestConfigurationOwnsTheRules() {
 	registry := failpoint.NewRegistry()
 	controller := failpoint.NewRuleController(registry, nil)
 	s.NoError(controller.ApplyControl(s.setOf(1)))
 
 	// Rules of the configuration displace those of control, and refuse its writes.
-	_, err := controller.ApplyConfig(applierValue(7, testSwitch.Name(), 0))
+	_, err := controller.ApplyConfig(map[string]any{
+		"seed": 7,
+		"rules": []any{map[string]any{
+			"key": testSwitch.Name(), "activationProbability": 1, "fireProbability": 0,
+		}},
+	})
 	s.NoError(err)
 	s.False(testSwitch.Trip(s.Context(), registry))
 	s.ErrorIs(controller.ApplyControl(s.setOf(1)), failpoint.ErrRulesOwned)
@@ -90,6 +107,23 @@ func (s *ruleControllerSuite) TestConfigurationOwnsTheRules() {
 	s.NoError(controller.ApplyControl(s.setOf(1)))
 	s.True(testSwitch.Trip(s.Context(), registry))
 
-	s.NoError(controller.ReleaseConfig())
+	controller.ReleaseConfig()
 	s.True(testSwitch.Trip(s.Context(), registry), "releasing the configuration leaves the rules of control")
+}
+
+func (s *ruleControllerSuite) TestReleaseConfigLeavesEqualRulesReinstalledByAnotherWriter() {
+	registry := failpoint.NewRegistry()
+	controller := failpoint.NewRuleController(registry, nil)
+	_, err := controller.ApplyConfig(map[string]any{
+		"seed": 1,
+		"rules": []any{map[string]any{
+			"key": testSwitch.Name(), "activationProbability": 1, "fireProbability": 1,
+		}},
+	})
+	s.NoError(err)
+	s.NoError(registry.SetRules(s.setOf(0)))
+	s.NoError(registry.SetRules(s.setOf(1)))
+
+	controller.ReleaseConfig()
+	s.True(testSwitch.Trip(s.Context(), registry))
 }

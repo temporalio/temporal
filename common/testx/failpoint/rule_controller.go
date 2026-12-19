@@ -26,7 +26,7 @@ type RuleController struct {
 	mu sync.Mutex
 	// configRules is the number of rules that the configuration installed.
 	configRules   int
-	controlSet    RuleSet
+	removeControl func()
 	controlClosed bool
 }
 
@@ -41,8 +41,8 @@ func (c *RuleController) Registry() *Registry {
 	return c.registry
 }
 
-// ApplyConfig installs the rules of the configuration value raw, as RuleSetApplier.Apply does, and
-// displaces the rules of control if raw has rules.
+// ApplyConfig installs the rules of the configuration value raw, as DecodeRules takes it, and
+// displaces the rules of control if raw has rules. An invalid value leaves the previous rules in place.
 func (c *RuleController) ApplyConfig(raw any) (ApplyResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -53,7 +53,7 @@ func (c *RuleController) ApplyConfig(raw any) (ApplyResult, error) {
 	}
 	c.configRules = result.Rules
 	if result.Rules > 0 {
-		c.controlSet = RuleSet{}
+		c.removeControl = nil
 	}
 	return result, nil
 }
@@ -80,12 +80,11 @@ func (c *RuleController) ApplyControl(set RuleSet) error {
 	if c.configRules > 0 {
 		return ErrRulesOwned
 	}
-	// The controller keeps its own copy to find the rules again at close, so the caller can edit its set.
-	set = set.clone()
-	if err := c.registry.SetRules(set); err != nil {
+	remove, err := c.registry.InstallRules(set)
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRules, err)
 	}
-	c.controlSet = set
+	c.removeControl = remove
 	return nil
 }
 
@@ -96,8 +95,8 @@ func (c *RuleController) CloseControl() {
 	defer c.mu.Unlock()
 
 	c.controlClosed = true
-	if len(c.controlSet.Rules) > 0 {
-		c.registry.ClearRules(c.controlSet)
-		c.controlSet = RuleSet{}
+	if c.removeControl != nil {
+		c.removeControl()
+		c.removeControl = nil
 	}
 }
