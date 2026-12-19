@@ -26,11 +26,13 @@ var (
 // StreamServerInterceptor fires the failpoints of the messages that a handler sends and receives on a
 // server stream. scope returns the scope of one message of the method, or nil. It is nil-safe: a nil
 // registry has no failpoints, so the interceptor is nil and the stream is untouched.
+// failpoint.FromCtx also returns a nil interceptor. Wrappers need a concrete registry, and
+// failpointlint reports FromCtx.
 func StreamServerInterceptor(
 	registry *failpoint.Registry,
 	scope func(method string, message any) failpoint.Scope,
 ) grpc.StreamServerInterceptor {
-	if registry == nil {
+	if registry == nil || registry == failpoint.FromCtx {
 		return nil
 	}
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {

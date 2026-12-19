@@ -46,6 +46,30 @@ type noncomparableBody struct {
 	_ []byte
 }
 
+func (s *wrapSuite) TestFromCtxPassesRequestAndResultThrough() {
+	registry := failpoint.NewRegistry()
+	fault := failpointtest.Inject(s.T(), registry, failpointhttp.Call.Before(), failpointtest.MayNotFire())
+	fault.Return(errors.New("injected"))
+	req := s.request()
+	req = req.WithContext(failpoint.WithRegistry(req.Context(), registry))
+	wantResponse := &http.Response{StatusCode: http.StatusOK}
+	wantErr := errors.New("transport error")
+	marker := failpoint.FromCtx
+	wrapper := failpointhttp.NewWrapper(marker, nil)
+	s.Nil(wrapper.Wrap(nil))
+	var runs int
+	wrapped := wrapper.Wrap(func(got *http.Request) (*http.Response, error) {
+		runs++
+		s.Same(req, got)
+		return wantResponse, wantErr
+	})
+
+	resp, err := wrapped(req)
+	s.Same(wantResponse, resp)
+	s.ErrorIs(err, wantErr)
+	s.Equal(1, runs)
+}
+
 func (s *wrapSuite) TestNilRegistryPassesRequestAndResultThrough() {
 	req := s.request()
 	wantResponse := &http.Response{StatusCode: http.StatusOK}

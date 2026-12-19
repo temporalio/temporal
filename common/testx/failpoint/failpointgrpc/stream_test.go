@@ -65,6 +65,11 @@ func (s *streamSuite) TestNilRegistry() {
 	s.Nil(failpointgrpc.StreamServerInterceptor(nil, nil))
 }
 
+func (s *streamSuite) TestFromCtxReturnsNilInterceptor() {
+	marker := failpoint.FromCtx
+	s.Nil(failpointgrpc.StreamServerInterceptor(marker, nil))
+}
+
 func (s *streamSuite) TestNoFailpointPassesMessagesAndErrorsThrough() {
 	sendErr, recvErr := errors.New("send"), errors.New("recv")
 	stream := &fakeStream{ctx: s.Context(), sendErr: sendErr, recvErr: recvErr}

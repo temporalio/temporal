@@ -44,6 +44,7 @@ type Registry struct {
 
 // FromCtx is a marker value passed where a registry is expected, not a function.
 // Pass it to a FaultKey, ValueKey, or Switch execution to use the registries attached to its context.
+// FromCtx has no effect on wrappers. They need a concrete registry, and failpointlint reports FromCtx.
 var FromCtx = &Registry{ctxSource: true}
 
 type registryContextKey struct{}

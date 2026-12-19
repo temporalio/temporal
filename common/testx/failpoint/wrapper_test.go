@@ -286,6 +286,32 @@ func (s *wrapperSuite) TestWrappersWithoutRegistryDoNotAllocate(parallelsuite.Se
 	s.Zero(allocs, "a wrapper allocated for a nil registry")
 }
 
+func (s *wrapperSuite) TestWrappersIgnoreFromCtx() {
+	registry := failpoint.NewRegistry()
+	for _, key := range []failpoint.FaultKey{testWrapper.Before(), testWrapper.After(), twoWrapper.Before(), twoWrapper.After()} {
+		fp := failpoint.New(key)
+		fp.Return(errWrapperFault)
+		registry.Set(fp, failpoint.AnyScope)
+	}
+	ctx := failpoint.WithRegistry(s.Context(), registry)
+	marker := failpoint.FromCtx
+	var runs int
+	call := counted(&runs, wrapperCallValue, errWrapperCall)
+	do := func() error {
+		_, err := call()
+		return err
+	}
+
+	value, err := testWrapper.Wrap(ctx, marker, nil, call)
+	s.Equal([3]any{wrapperCallValue, errWrapperCall, 1}, [3]any{value, err, runs})
+	err = testWrapper.Do(ctx, marker, nil, do)
+	s.Equal([2]any{errWrapperCall, 2}, [2]any{err, runs})
+	value, err = twoWrapper.Wrap(ctx, marker, "acme", "a", call)
+	s.Equal([3]any{wrapperCallValue, errWrapperCall, 3}, [3]any{value, err, runs})
+	err = twoWrapper.Do(ctx, marker, "acme", "a", do)
+	s.Equal([2]any{errWrapperCall, 4}, [2]any{err, runs})
+}
+
 func (s *wrapperSuite) TestWrapperContextScope() {
 	ctx := failpoint.WithScope(s.Context(), tenant.Is("globex"), region.Is("eu"))
 	matcher := tenant.Matches("acme").And(region.Matches("eu"))
