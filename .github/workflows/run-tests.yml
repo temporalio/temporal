@@ -257,6 +257,9 @@ jobs:
 
       - run: make clean-bins ci-build-misc
 
+      - name: Build WASI server
+        run: make temporal-server-wasi
+
   unit-test:
     name: Unit test
     needs: [pre-build]
