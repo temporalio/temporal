@@ -793,6 +793,20 @@ func (c *metricClient) RespondActivityTaskCompleted(
 	return c.client.RespondActivityTaskCompleted(ctx, request, opts...)
 }
 
+func (c *metricClient) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *historyservice.RespondActivityTaskCompletedWithStartRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.RespondActivityTaskCompletedWithStartResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientRespondActivityTaskCompletedWithStart")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
+}
+
 func (c *metricClient) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *historyservice.RespondActivityTaskFailedRequest,

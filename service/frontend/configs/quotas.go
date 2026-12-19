@@ -98,13 +98,14 @@ var (
 
 		// P1: Progress APIs for reporting heartbeats and task completions.
 		// Rejecting them could result in more load to retry the workflow/activity/nexus tasks.
-		"/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat":      1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById":  1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted":     1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById": 1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted":     1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted":        1,
-		"/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted":        1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat":           1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById":       1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted":          1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedWithStart": 1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById":      1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted":          1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted":             1,
+		"/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted":             1,
 		CompleteNexusOperation: 1,
 
 		// P2: Change State APIs

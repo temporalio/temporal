@@ -1183,6 +1183,26 @@ func (mr *MockHistoryServiceClientMockRecorder) RespondActivityTaskCompleted(ctx
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompleted", reflect.TypeOf((*MockHistoryServiceClient)(nil).RespondActivityTaskCompleted), varargs...)
 }
 
+// RespondActivityTaskCompletedWithStart mocks base method.
+func (m *MockHistoryServiceClient) RespondActivityTaskCompletedWithStart(ctx context.Context, in *historyservice.RespondActivityTaskCompletedWithStartRequest, opts ...grpc.CallOption) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "RespondActivityTaskCompletedWithStart", varargs...)
+	ret0, _ := ret[0].(*historyservice.RespondActivityTaskCompletedWithStartResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RespondActivityTaskCompletedWithStart indicates an expected call of RespondActivityTaskCompletedWithStart.
+func (mr *MockHistoryServiceClientMockRecorder) RespondActivityTaskCompletedWithStart(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompletedWithStart", reflect.TypeOf((*MockHistoryServiceClient)(nil).RespondActivityTaskCompletedWithStart), varargs...)
+}
+
 // RespondActivityTaskFailed mocks base method.
 func (m *MockHistoryServiceClient) RespondActivityTaskFailed(ctx context.Context, in *historyservice.RespondActivityTaskFailedRequest, opts ...grpc.CallOption) (*historyservice.RespondActivityTaskFailedResponse, error) {
 	m.ctrl.T.Helper()
@@ -2598,6 +2618,21 @@ func (m *MockHistoryServiceServer) RespondActivityTaskCompleted(arg0 context.Con
 func (mr *MockHistoryServiceServerMockRecorder) RespondActivityTaskCompleted(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompleted", reflect.TypeOf((*MockHistoryServiceServer)(nil).RespondActivityTaskCompleted), arg0, arg1)
+}
+
+// RespondActivityTaskCompletedWithStart mocks base method.
+func (m *MockHistoryServiceServer) RespondActivityTaskCompletedWithStart(arg0 context.Context, arg1 *historyservice.RespondActivityTaskCompletedWithStartRequest) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RespondActivityTaskCompletedWithStart", arg0, arg1)
+	ret0, _ := ret[0].(*historyservice.RespondActivityTaskCompletedWithStartResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RespondActivityTaskCompletedWithStart indicates an expected call of RespondActivityTaskCompletedWithStart.
+func (mr *MockHistoryServiceServerMockRecorder) RespondActivityTaskCompletedWithStart(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RespondActivityTaskCompletedWithStart", reflect.TypeOf((*MockHistoryServiceServer)(nil).RespondActivityTaskCompletedWithStart), arg0, arg1)
 }
 
 // RespondActivityTaskFailed mocks base method.

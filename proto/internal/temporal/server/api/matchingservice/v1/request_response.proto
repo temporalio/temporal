@@ -152,6 +152,10 @@ message PollActivityTaskQueueResponse {
   temporal.api.common.v1.RetryPolicy retry_policy = 19;
   // ID of the activity run (applicable for standalone activities only)
   string activity_run_id = 20;
+  // ID of the ActivityTaskScheduled event for a Workflow Activity.
+  int64 scheduled_event_id = 21;
+  // Optional continuation supplied by History after normal dispatch.
+  temporal.api.workflowservice.v1.ActivityWorkflowContinuation workflow_continuation = 22;
 }
 
 message AddWorkflowTaskRequest {

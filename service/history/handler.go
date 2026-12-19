@@ -444,6 +444,33 @@ func (h *Handler) RespondActivityTaskCompleted(ctx context.Context, request *his
 	return resp, nil
 }
 
+func (h *Handler) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *historyservice.RespondActivityTaskCompletedWithStartRequest,
+) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	taskToken, err := h.tokenSerializer.Deserialize(request.GetCompleteRequest().GetTaskToken())
+	if err != nil {
+		return nil, consts.ErrDeserializingToken
+	}
+	if err := validateTaskToken(taskToken); err != nil {
+		return nil, h.convertError(err)
+	}
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	if namespaceID == "" {
+		return nil, h.convertError(errNamespaceNotSet)
+	}
+	shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespaceID, taskToken.GetWorkflowId())
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	resp, err := engine.RespondActivityTaskCompletedWithStart(ctx, request)
+	return resp, h.convertError(err)
+}
+
 // RespondActivityTaskFailed - records failure of an activity task
 func (h *Handler) RespondActivityTaskFailed(ctx context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error) {
 	taskToken, err := h.tokenSerializer.Deserialize(request.FailedRequest.GetTaskToken())

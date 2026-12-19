@@ -829,6 +829,16 @@ func (c *clientImpl) RespondActivityTaskCompletedById(
 	return c.client.RespondActivityTaskCompletedById(ctx, request, opts...)
 }
 
+func (c *clientImpl) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *workflowservice.RespondActivityTaskCompletedWithStartRequest,
+	opts ...grpc.CallOption,
+) (*workflowservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
+}
+
 func (c *clientImpl) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *workflowservice.RespondActivityTaskFailedRequest,

@@ -436,6 +436,10 @@ func (wt *WorkflowTags) extractFromWorkflowServiceServerMessage(message any) []t
 		}
 	case *workflowservice.RespondActivityTaskCompletedByIdResponse:
 		return nil
+	case *workflowservice.RespondActivityTaskCompletedWithStartRequest:
+		return wt.fromTaskToken(r.GetTaskToken())
+	case *workflowservice.RespondActivityTaskCompletedWithStartResponse:
+		return nil
 	case *workflowservice.RespondActivityTaskFailedRequest:
 		return wt.fromTaskToken(r.GetTaskToken())
 	case *workflowservice.RespondActivityTaskFailedResponse:

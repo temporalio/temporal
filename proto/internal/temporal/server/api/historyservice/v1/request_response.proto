@@ -395,6 +395,8 @@ message RecordActivityTaskStartedResponse {
   int64 start_version = 12;
   // ID of the activity run (applicable for standalone activities only)
   string activity_run_id = 13;
+  // Optional continuation for the Worker that owns the Workflow's sticky queue.
+  temporal.api.workflowservice.v1.ActivityWorkflowContinuation workflow_continuation = 14;
 }
 
 message RespondWorkflowTaskCompletedRequest {
@@ -457,6 +459,17 @@ message RespondActivityTaskCompletedRequest {
 }
 
 message RespondActivityTaskCompletedResponse {}
+
+message RespondActivityTaskCompletedWithStartRequest {
+  option (routing).task_token = "complete_request.task_token";
+
+  string namespace_id = 1;
+  temporal.api.workflowservice.v1.RespondActivityTaskCompletedWithStartRequest complete_request = 2;
+}
+
+message RespondActivityTaskCompletedWithStartResponse {
+  temporal.api.workflowservice.v1.RespondActivityTaskCompletedWithStartResponse response = 1;
+}
 
 message RespondActivityTaskFailedRequest {
   option (routing).task_token = "failed_request.task_token";

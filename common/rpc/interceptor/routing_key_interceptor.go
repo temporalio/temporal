@@ -57,12 +57,13 @@ var methodToPattern = map[string]RoutingKeyPattern{
 	"RespondActivityTaskFailedById":    PatternWorkflowID,
 
 	// Pattern: TaskToken deserialization
-	"RecordActivityTaskHeartbeat":  PatternTaskToken,
-	"RespondActivityTaskCompleted": PatternTaskToken,
-	"RespondActivityTaskCanceled":  PatternTaskToken,
-	"RespondActivityTaskFailed":    PatternTaskToken,
-	"RespondWorkflowTaskCompleted": PatternTaskToken,
-	"RespondWorkflowTaskFailed":    PatternTaskToken,
+	"RecordActivityTaskHeartbeat":           PatternTaskToken,
+	"RespondActivityTaskCompleted":          PatternTaskToken,
+	"RespondActivityTaskCompletedWithStart": PatternTaskToken,
+	"RespondActivityTaskCanceled":           PatternTaskToken,
+	"RespondActivityTaskFailed":             PatternTaskToken,
+	"RespondWorkflowTaskCompleted":          PatternTaskToken,
+	"RespondWorkflowTaskFailed":             PatternTaskToken,
 
 	// Pattern: ExecuteMultiOperation special handling
 	"ExecuteMultiOperation": PatternMultiOperation,

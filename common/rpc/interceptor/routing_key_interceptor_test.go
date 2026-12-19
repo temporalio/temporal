@@ -660,12 +660,13 @@ func TestMethodToPatternMapping(t *testing.T) {
 		"RespondActivityTaskFailedById":    PatternWorkflowID,
 
 		// PatternTaskToken
-		"RecordActivityTaskHeartbeat":  PatternTaskToken,
-		"RespondActivityTaskCompleted": PatternTaskToken,
-		"RespondActivityTaskCanceled":  PatternTaskToken,
-		"RespondActivityTaskFailed":    PatternTaskToken,
-		"RespondWorkflowTaskCompleted": PatternTaskToken,
-		"RespondWorkflowTaskFailed":    PatternTaskToken,
+		"RecordActivityTaskHeartbeat":           PatternTaskToken,
+		"RespondActivityTaskCompleted":          PatternTaskToken,
+		"RespondActivityTaskCompletedWithStart": PatternTaskToken,
+		"RespondActivityTaskCanceled":           PatternTaskToken,
+		"RespondActivityTaskFailed":             PatternTaskToken,
+		"RespondWorkflowTaskCompleted":          PatternTaskToken,
+		"RespondWorkflowTaskFailed":             PatternTaskToken,
 
 		// PatternMultiOperation
 		"ExecuteMultiOperation": PatternMultiOperation,

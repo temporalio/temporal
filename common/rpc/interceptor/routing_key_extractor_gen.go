@@ -96,6 +96,8 @@ func workflowServiceRequestRoutingKey(req any) namespace.RoutingKey {
 		return namespace.RoutingKey{ID: routingIDFromResourceID(r.GetResourceId())}
 	case *workflowservice.RespondActivityTaskCompletedRequest:
 		return namespace.RoutingKey{ID: routingIDFromResourceID(r.GetResourceId())}
+	case *workflowservice.RespondActivityTaskCompletedWithStartRequest:
+		return namespace.RoutingKey{ID: routingIDFromResourceID(r.GetResourceId())}
 	case *workflowservice.RespondActivityTaskFailedByIdRequest:
 		return namespace.RoutingKey{ID: routingIDFromResourceID(r.GetResourceId())}
 	case *workflowservice.RespondActivityTaskFailedRequest:

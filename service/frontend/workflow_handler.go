@@ -1420,6 +1420,8 @@ func (wh *WorkflowHandler) PollActivityTaskQueue(ctx context.Context, request *w
 		PollerScalingDecision:       matchingResponse.PollerScalingDecision,
 		Priority:                    matchingResponse.Priority,
 		RetryPolicy:                 matchingResponse.RetryPolicy,
+		ScheduledEventId:            matchingResponse.GetScheduledEventId(),
+		WorkflowContinuation:        matchingResponse.GetWorkflowContinuation(),
 	}, nil
 }
 
@@ -1689,6 +1691,51 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 	}
 
 	return &workflowservice.RespondActivityTaskCompletedResponse{}, nil
+}
+
+func (wh *WorkflowHandler) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *workflowservice.RespondActivityTaskCompletedWithStartRequest,
+) (_ *workflowservice.RespondActivityTaskCompletedWithStartResponse, retError error) {
+	defer log.CapturePanic(wh.logger, &retError)
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	token, err := wh.tokenSerializer.Deserialize(request.GetTaskToken())
+	if err != nil {
+		return nil, errDeserializingToken
+	}
+	entry, err := wh.namespaceRegistry.GetNamespaceByID(namespace.ID(token.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	ns := entry.Name().String()
+	if ns != request.GetNamespace() {
+		return nil, serviceerror.NewInvalidArgument("Activity task token belongs to a different namespace")
+	}
+	if !wh.config.EnableActivityCompletionWithStart(ns) || len(token.GetComponentRef()) != 0 {
+		return nil, serviceerror.NewFailedPrecondition("Activity continuation is not available")
+	}
+	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
+		return nil, errIdentityTooLong
+	}
+	if err := common.CheckEventBlobSizeLimit(
+		request.GetResult().Size(), wh.config.BlobSizeLimitWarn(ns), wh.config.BlobSizeLimitError(ns),
+		token.GetNamespaceId(), token.GetWorkflowId(), token.GetRunId(),
+		wh.metricsScope(ctx).WithTags(metrics.CommandTypeTag(enumspb.COMMAND_TYPE_UNSPECIFIED.String())),
+		wh.throttledLogger, "RespondActivityTaskCompletedWithStart",
+	); err != nil {
+		// Only ordinary completion can turn an oversized result into an Activity failure.
+		return nil, serviceerror.NewFailedPrecondition("Activity result exceeds the size limit")
+	}
+	response, err := wh.historyClient.RespondActivityTaskCompletedWithStart(ctx, &historyservice.RespondActivityTaskCompletedWithStartRequest{
+		NamespaceId:     token.GetNamespaceId(),
+		CompleteRequest: request,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return response.GetResponse(), nil
 }
 
 // RespondActivityTaskCompletedById is called by application worker when it is done processing an ActivityTask.

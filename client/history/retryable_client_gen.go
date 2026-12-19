@@ -866,6 +866,21 @@ func (c *retryableClient) RespondActivityTaskCompleted(
 	return resp, err
 }
 
+func (c *retryableClient) RespondActivityTaskCompletedWithStart(
+	ctx context.Context,
+	request *historyservice.RespondActivityTaskCompletedWithStartRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	var resp *historyservice.RespondActivityTaskCompletedWithStartResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *historyservice.RespondActivityTaskFailedRequest,

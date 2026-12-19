@@ -108,14 +108,15 @@ type (
 	}
 
 	pollMetadata struct {
-		taskQueueMetadata         *taskqueuepb.TaskQueueMetadata
-		workerVersionCapabilities *commonpb.WorkerVersionCapabilities
-		deploymentOptions         *deploymentpb.WorkerDeploymentOptions
-		conditions                *matchingservice.PollConditions
-		forwardedFrom             string
-		localPollStartTime        time.Time
-		workerInstanceKey         string
-		workerControlTaskQueue    string
+		taskQueueMetadata             *taskqueuepb.TaskQueueMetadata
+		workerVersionCapabilities     *commonpb.WorkerVersionCapabilities
+		deploymentOptions             *deploymentpb.WorkerDeploymentOptions
+		conditions                    *matchingservice.PollConditions
+		forwardedFrom                 string
+		localPollStartTime            time.Time
+		workerInstanceKey             string
+		workerControlTaskQueue        string
+		workflowContinuationTaskQueue string
 	}
 
 	userDataUpdate struct {
@@ -979,13 +980,14 @@ pollLoop:
 		pollerCtx := context.WithValue(ctx, pollerIDKey, pollerID)
 		pollerCtx = context.WithValue(pollerCtx, identityKey, request.GetIdentity())
 		pollMetadata := &pollMetadata{
-			taskQueueMetadata:         request.TaskQueueMetadata,
-			workerVersionCapabilities: request.WorkerVersionCapabilities,
-			deploymentOptions:         request.DeploymentOptions,
-			forwardedFrom:             req.ForwardedSource,
-			conditions:                req.Conditions,
-			workerInstanceKey:         request.WorkerInstanceKey,
-			workerControlTaskQueue:    request.WorkerControlTaskQueue,
+			taskQueueMetadata:             request.TaskQueueMetadata,
+			workerVersionCapabilities:     request.WorkerVersionCapabilities,
+			deploymentOptions:             request.DeploymentOptions,
+			forwardedFrom:                 req.ForwardedSource,
+			conditions:                    req.Conditions,
+			workerInstanceKey:             request.WorkerInstanceKey,
+			workerControlTaskQueue:        request.WorkerControlTaskQueue,
+			workflowContinuationTaskQueue: request.GetWorkflowContinuationTaskQueue(),
 		}
 		task, versionSetUsed, err := e.pollTask(pollerCtx, partition, pollMetadata)
 		if err != nil {
@@ -3391,8 +3393,10 @@ func (e *matchingEngineImpl) createPollActivityTaskQueueResponse(
 
 	componentRef := task.event.GetData().GetComponentRef()
 	activityAttemptStamp := int32(0)
+	scheduledEventID := task.event.Data.GetScheduledEventId()
 	if len(componentRef) > 0 {
 		activityAttemptStamp = task.event.Data.GetStamp()
+		scheduledEventID = 0
 	}
 
 	taskToken := tasktoken.NewActivityTaskToken(
@@ -3439,6 +3443,8 @@ func (e *matchingEngineImpl) createPollActivityTaskQueueResponse(
 		PollerScalingDecision:       task.pollerScalingDecision,
 		Priority:                    historyResponse.Priority,
 		RetryPolicy:                 historyResponse.RetryPolicy,
+		ScheduledEventId:            scheduledEventID,
+		WorkflowContinuation:        historyResponse.GetWorkflowContinuation(),
 	}
 }
 
