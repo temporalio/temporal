@@ -31,7 +31,7 @@ func (c *checker) checkDeclaration(call *ast.CallExpr, file *ast.File) {
 	if fn == nil || fn.Pkg() == nil || !declarationFuncs[fn.Pkg().Path()][fn.Name()] || fn.Type().(*types.Signature).Recv() != nil {
 		return
 	}
-	if c.inPackageInitializer() || c.declarationSuppressed(file) {
+	if c.inPackageInitializer() || c.suppressed(file) {
 		return
 	}
 	c.pass.ReportRangef(call, "declare failpoint keys at package level: a declaration inside a function panics when it runs twice and is invisible to rules until it runs")
@@ -51,11 +51,11 @@ func (c *checker) inPackageInitializer() bool {
 	return c.stack[3] != spec.Type && !slices.ContainsFunc(c.stack[3:], isFunc)
 }
 
-func (c *checker) declarationSuppressed(file *ast.File) bool {
+func (c *checker) suppressed(file *ast.File, nodes ...ast.Node) bool {
 	if c.comments == nil {
 		c.comments = ast.NewCommentMap(c.pass.Fset, file, file.Comments)
 	}
-	for _, node := range c.stack[1:] {
+	for _, node := range slices.Concat(c.stack[1:], nodes) {
 		for _, group := range c.comments[node] {
 			for _, comment := range group.List {
 				rest, ok := strings.CutPrefix(comment.Text, "//nolint:failpointlint")

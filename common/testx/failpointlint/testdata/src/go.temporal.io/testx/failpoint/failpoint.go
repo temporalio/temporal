@@ -5,6 +5,10 @@ import "context"
 
 type Registry struct{}
 
+var FromCtx = &Registry{}
+
+func NewRegistry() *Registry { return &Registry{} }
+
 type Switch struct{}
 
 func NewSwitch(string, string) Switch { return Switch{} }
@@ -76,6 +80,11 @@ func NewWrapper2[A, B any](string, string, func(A) []ScopeValue, func(B) []Scope
 }
 
 func (Wrapper2[A, B]) Do(context.Context, *Registry, A, B, func() error) error { return nil }
+
+func (Wrapper2[A, B]) Wrap[T any](context.Context, *Registry, A, B, func() (T, error)) (T, error) {
+	var zero T
+	return zero, nil
+}
 
 // Other has methods with the same names but no registry parameter.
 type Other struct{}

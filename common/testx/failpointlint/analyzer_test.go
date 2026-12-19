@@ -22,7 +22,8 @@ func (s *analyzerSuite) TestFixtures() {
 		"a",
 		"executeguards",
 		"testonlyargs",
-		// The failpoint package itself is exempt.
+		"wrapperregistries",
+		// The core failpoint package only checks wrapper registries.
 		"go.temporal.io/testx/failpoint",
 		"go.temporal.io/testx/failpoint/inner",
 	} {

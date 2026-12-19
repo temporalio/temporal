@@ -15,7 +15,7 @@ type ScopeValue = failpoint.ScopeValue
 type KeyOption interface{}
 
 var (
-	FromCtx      = &Registry{}
+	FromCtx      = failpoint.FromCtx
 	NewDimension = failpoint.NewDimension
 )
 
