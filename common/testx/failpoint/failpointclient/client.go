@@ -183,7 +183,9 @@ func (c *Client) List(ctx context.Context, opts ...failpointcontrol.Option) ([]f
 	}
 	request := &failpointservicev1.ListFailpointsRequest{}
 	var keys []failpointcontrol.KeyState
-	for {
+	const maxPages = 10_000
+	seen := make(map[string]struct{})
+	for range maxPages {
 		response, err := c.rpc.ListFailpoints(ctx, request)
 		if err != nil {
 			return nil, controlstatus.Decode(err)
@@ -196,7 +198,12 @@ func (c *Client) List(ctx context.Context, opts ...failpointcontrol.Option) ([]f
 		if token == "" {
 			return keys, nil
 		}
+		if _, ok := seen[token]; ok {
+			return nil, fmt.Errorf("%w: repeated failpoint list page token", failpointcontrol.ErrInvalidArgument)
+		}
+		seen[token] = struct{}{}
 	}
+	return nil, fmt.Errorf("%w: failpoint listing exceeds %d pages", failpointcontrol.ErrLimit, maxPages)
 }
 
 // ApplyRules replaces the entire rule set when no configured rules are in force. A zero RuleSet clears it.
