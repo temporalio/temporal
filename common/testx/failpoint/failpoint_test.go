@@ -435,7 +435,7 @@ func (s *failpointSuite) TestWhenOfActionConfiguredDuringExecution() {
 	fp.Return(errBoom, failpoint.Once)
 
 	// An execution that saw an action without predicates cannot claim a replacement that has them.
-	s.False(failpoint.ClaimAfter(fp, 1, func() {
+	s.False(failpoint.ClaimAfter(registry, fp, 1, func() {
 		fp.Return(errBoom, failpoint.When(func(n int) bool { return n == 42 }), failpoint.Once)
 	}))
 	s.NoError(testFault.FailWith(s.Context(), registry, 1))

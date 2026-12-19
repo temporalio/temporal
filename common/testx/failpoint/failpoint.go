@@ -191,13 +191,10 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 // execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
 // another registration. action is the action that ran, and ActionNone for a registration that applies but does nothing, such as an off switch.
-func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, action Action, err error) {
-	config, waiter, applies, err := f.begin(ctx, arg)
-	if err != nil {
+func (f *Failpoint[T]) execute(ctx context.Context, registry *Registry, reg *registration, arg any) (value T, applies bool, action Action, err error) {
+	config, waiter, applies, err := f.begin(ctx, registry, reg, arg)
+	if err != nil || config.action == ActionNone {
 		return value, applies, config.action, err
-	}
-	if config.action == ActionNone {
-		return value, applies, ActionNone, nil
 	}
 	if config.onLastFire != nil {
 		defer config.onLastFire()
@@ -206,7 +203,7 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 		// Whatever ends the execution, the gate does not keep it, so that a stale entry cannot take a release.
 		defer config.gate.leave(waiter)
 	}
-	if list := handlers.snapshot(); list != nil {
+	if list := registry.handlers.snapshot(); list != nil {
 		fire := Fire{
 			KeyName: f.key.name,
 			Action:  config.action,
@@ -245,11 +242,11 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 	}
 }
 
-func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *gateWaiter, bool, error) {
+func (f *Failpoint[T]) begin(ctx context.Context, registry *Registry, reg *registration, arg any) (actionConfig[T], *gateWaiter, bool, error) {
 	for {
 		options, revision := f.predicates()
 		matches := options.matches(arg)
-		if config, waiter, applies, done, err := f.claim(ctx, revision, matches); done {
+		if config, waiter, applies, done, err := f.claim(ctx, registry, reg, revision, matches); done {
 			return config, waiter, applies, err
 		}
 	}
@@ -267,10 +264,14 @@ func (f *Failpoint[T]) predicates() (actionOptions, uint64) {
 
 // claim returns the configuration for an execution and claims one of its fires. It reports false if the
 // configuration changed since predicates returned it, even one that had no predicates, so that the
-// caller evaluates the predicates of the new configuration.
-func (f *Failpoint[T]) claim(ctx context.Context, revision uint64, matches bool) (config actionConfig[T], waiter *gateWaiter, applies, done bool, err error) {
+// caller evaluates the predicates of the new configuration. A detached registration no longer applies.
+func (f *Failpoint[T]) claim(ctx context.Context, registry *Registry, reg *registration, revision uint64, matches bool) (config actionConfig[T], waiter *gateWaiter, applies, done bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The atomic snapshot read avoids taking the registry writer lock while holding f.mu.
+	if !registry.isCurrent(f.key, reg) {
+		return config, nil, false, true, nil
+	}
 	if revision != f.revision {
 		return config, nil, false, false, nil
 	}
