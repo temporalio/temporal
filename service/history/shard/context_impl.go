@@ -1993,8 +1993,17 @@ func (s *ContextImpl) updateHandoverNamespacePendingTaskID() {
 	s.notifyReplicationQueueProcessor(maxReplicationTaskID)
 }
 
+// getMaxReplicationTaskID returns the last replication task ID assigned on this shard, including
+// tasks of writes that are still in flight (keys assigned under the shard lock, not yet persisted).
+//
+// The handover watermark must cover such writes. A write that passed the handover check before
+// the namespace entered handover may persist after the watermark is recorded. If the watermark
+// stopped below that write's task (as the exclusive reader high watermark does), the remote
+// cluster could ack the watermark, and the failover could complete, before it received the write.
+// The remote ack can't pass an in-flight task ID, because the reader high watermark stays below
+// it until the write finishes.
 func (s *ContextImpl) getMaxReplicationTaskID() int64 {
-	return s.taskKeyManager.getExclusiveReaderHighWatermark(tasks.CategoryReplication).TaskID - 1
+	return s.taskKeyManager.peekTaskKey(tasks.CategoryReplication).TaskID - 1
 }
 
 func (s *ContextImpl) notifyReplicationQueueProcessor(taskID int64) {
