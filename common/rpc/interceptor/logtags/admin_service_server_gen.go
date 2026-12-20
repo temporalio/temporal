@@ -25,9 +25,17 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.ApplyNamespaceMutationResponse:
 		return nil
+	case *adminservice.ApplyRemoteClusterNamespaceRepairRequest:
+		return nil
+	case *adminservice.ApplyRemoteClusterNamespaceRepairResponse:
+		return nil
 	case *adminservice.CancelDLQJobRequest:
 		return nil
 	case *adminservice.CancelDLQJobResponse:
+		return nil
+	case *adminservice.CloseNamespaceRestoreRequest:
+		return nil
+	case *adminservice.CloseNamespaceRestoreResponse:
 		return nil
 	case *adminservice.CloseShardRequest:
 		return nil
@@ -104,6 +112,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 	case *adminservice.GetNamespaceReplicationMessagesRequest:
 		return nil
 	case *adminservice.GetNamespaceReplicationMessagesResponse:
+		return nil
+	case *adminservice.GetRemoteClusterNamespaceRequest:
+		return nil
+	case *adminservice.GetRemoteClusterNamespaceResponse:
 		return nil
 	case *adminservice.GetReplicationMessagesRequest:
 		return nil

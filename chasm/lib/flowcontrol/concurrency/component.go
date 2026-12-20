@@ -5,10 +5,15 @@ import (
 	"time"
 
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// If a limiter is created without an initial config, use an effectively "unlimited" limit.
+const initialLimit = int32(1_000_000)
 
 type Component struct {
 	chasm.UnimplementedComponent
@@ -67,7 +72,9 @@ func (c *Component) effectiveAvailableSlots(now time.Time) int32 {
 func (c *Component) incrementGeneration() {
 	// this causes all polls to block until WakeUpTo or WakeAll advances
 	c.Generation++
+	c.WakeUpTo = 0
 	c.WakeAll = false
+	c.WakeStage = 0
 }
 
 func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version int64) {
@@ -77,7 +84,8 @@ func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version i
 	}
 }
 
-func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration) bool {
+// reserve reserves slotID, recording owner (which may be nil) if the slot is newly reserved.
+func (c *Component) reserve(slotID string, owner *taskqueuespb.SlotOwner, now time.Time, timeout time.Duration) bool {
 	if c.find(slotID) >= 0 {
 		return true // already reserved or committed, accept
 	}
@@ -89,6 +97,7 @@ func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration)
 		Committed: false,
 		// Truncate is okay because expire adds a second anyway.
 		Expires: timestamppb.New(now.Add(timeout).Truncate(time.Second)),
+		Owner:   common.CloneProto(owner), // don't alias the request
 	})
 	return true
 }
@@ -118,14 +127,14 @@ func (c *Component) release(slotID string) {
 }
 
 // poll is called from PollComponent and should not modify the state.
-func (c *Component) poll(now time.Time, reqGeneration int64, reqTokens int32) (int64, int32, bool) {
+func (c *Component) poll(now time.Time, reqGeneration int64, reqWakePriority int64, reqTokens int32) (int64, int32, bool) {
 	if reqGeneration < c.Generation {
 		return c.Generation, 0, true // old generation, try again with current
 	} else if reqGeneration > c.Generation {
 		return 0, 0, false // shouldn't happen, but wait to keep things monotonic
 	}
 
-	wake := c.WakeAll
+	wake := c.WakeAll || reqWakePriority <= c.WakeUpTo
 	storedAvailable := c.availableSlots()
 	effectiveAvailable := min(c.effectiveAvailableSlots(now), reqTokens)
 	freedByExpiration := storedAvailable == 0 && effectiveAvailable > 0

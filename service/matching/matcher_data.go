@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 	"unsafe"
@@ -20,7 +21,7 @@ const (
 	pollForwarderPriority   = 1000000 // lower than any other priority. must be > maxPriorityLevels*effectivePriorityFactor.
 )
 
-type pollForwarderType int32
+type pollForwarderType int8
 
 const (
 	notPollForwarder pollForwarderType = iota
@@ -42,14 +43,17 @@ const (
 	syncMatchNoPoller
 	// A poller was available but rate limiting blocked the match.
 	syncMatchRateLimited
+	// A poller was available but all tasks were blocked by concurrency limits.
+	syncMatchConcurrencyLimited
 )
 
 type taskForwarderType int32
 
 const (
-	notTaskForwarder       taskForwarderType = iota
-	parentTaskForwarder                      // forwards tasks to parent partition
-	validatorTaskForwarder                   // validates local backlog tasks
+	notTaskForwarder                     taskForwarderType = iota
+	parentTaskForwarder                                    // forwards tasks to parent partition
+	sessionWorkerQueueDrainTaskForwarder                   // moves a dead multi-session worker's backlog to the normal queue
+	validatorTaskForwarder                                 // validates local backlog tasks
 )
 
 // maxTokens is the maximum number of tokens we might consume at a time for simpleLimiter. This
@@ -62,7 +66,7 @@ const maxTokens = 1
 
 // pollerList is an intrusive doubly-linked list of waiting pollers. Pollers are matched
 // by walking from the head, so the list is kept in the order we want to match them:
-// local pollers, parent forwarders, then validators. Within each type, earlier
+// local pollers, parent forwarders, the session worker queue drainer, then validators. Within each type, earlier
 // poll start times come first; ties retain insertion order.
 //
 // It's intrusive (next/prev live in waitingPoller) so there's no per-poller allocation
@@ -216,17 +220,16 @@ func (b *taskBTree) ForEachTask(pred func(*internalTask) bool, post func(*intern
 }
 
 type matcherData struct {
-	config           *taskQueueConfig
-	logger           log.Logger
-	timeSource       clock.TimeSource
-	canForward       bool
-	rateLimitManager *rateLimitManager
-	// onRateLimited is called when a dispatch is blocked by the rate limiter.
-	onRateLimited func()
+	config     *taskQueueConfig
+	logger     log.Logger
+	timeSource clock.TimeSource
+	canForward bool
+	fcManager  *fcManager
+	// onBlocked is called when a dispatch is blocked by flow control
+	onBlocked func(syncMatchOutcome)
 
 	lock sync.Mutex // covers everything below, and all fields in any waitableMatchResult
 
-	rateLimitTimer         resettableTimer
 	reconsiderForwardTimer resettableTimer
 
 	// waiting pollers and tasks
@@ -239,18 +242,25 @@ type matcherData struct {
 	stopped bool // if true, reject new tasks
 }
 
-// newMatcherData creates a new matcherData. onRateLimited is called each time a dispatch
-// is blocked by the rate limiter (whole-queue or per-key).
-func newMatcherData(config *taskQueueConfig, logger log.Logger, timeSource clock.TimeSource, canForward bool, rateLimitManager *rateLimitManager, onRateLimited func()) matcherData {
+// newMatcherData creates a new matcherData. onBlocked is called when a dispatch
+// is blocked by a rate or concurrency limit.
+func newMatcherData(
+	config *taskQueueConfig,
+	logger log.Logger,
+	timeSource clock.TimeSource,
+	canForward bool,
+	fcManager *fcManager,
+	onBlocked func(syncMatchOutcome),
+) matcherData {
 	return matcherData{
-		config:           config,
-		logger:           logger,
-		timeSource:       timeSource,
-		canForward:       canForward,
-		rateLimitManager: rateLimitManager,
-		onRateLimited:    onRateLimited,
-		pollers:          pollerList{logger: logger},
-		tasks:            newTaskBTree(),
+		config:     config,
+		logger:     logger,
+		timeSource: timeSource,
+		canForward: canForward,
+		fcManager:  fcManager,
+		onBlocked:  onBlocked,
+		pollers:    pollerList{logger: logger},
+		tasks:      newTaskBTree(),
 	}
 }
 
@@ -258,6 +268,9 @@ func (d *matcherData) Stop() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
+	d.fcManager.CancelAllCallbacks(d)
+	// CancelAllCallbacks isn't synchronous, so we may get a callback after it returns. But
+	// OnReady checks d.stopped, so the callback will be a safe no-op.
 	d.stopped = true
 }
 
@@ -270,6 +283,7 @@ func (d *matcherData) EnqueueTaskNoWait(task *internalTask) error {
 	}
 
 	task.initMatch(d)
+	_ = task.updateLimitersFromConfig(d.fcManager)
 	d.tasks.Add(task)
 	d.findAndWakeMatches()
 	return nil
@@ -288,8 +302,13 @@ func (d *matcherData) EnqueueTaskAndWait(ctxs []context.Context, task *internalT
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
+	if d.stopped {
+		return &matchResult{ctxErr: errMatcherStopped, ctxErrIdx: -1}
+	}
+
 	// add and look for match
 	task.initMatch(d)
+	_ = task.updateLimitersFromConfig(d.fcManager)
 	d.tasks.Add(task)
 	d.findAndWakeMatches()
 
@@ -319,6 +338,10 @@ func (d *matcherData) ReenqueuePollerIfNotMatched(poller *waitingPoller) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
+	if d.stopped {
+		return
+	}
+
 	if poller.matchResult == nil {
 		d.pollers.Add(poller)
 		d.findAndWakeMatches()
@@ -328,6 +351,10 @@ func (d *matcherData) ReenqueuePollerIfNotMatched(poller *waitingPoller) {
 func (d *matcherData) EnqueuePollerAndWait(ctxs []context.Context, poller *waitingPoller) *matchResult {
 	d.lock.Lock()
 	defer d.lock.Unlock()
+
+	if d.stopped {
+		return &matchResult{ctxErr: errMatcherStopped, ctxErrIdx: -1}
+	}
 
 	// update this for timeSinceLastPoll
 	d.lastPoller = util.MaxTime(d.lastPoller, poller.startTime)
@@ -368,6 +395,10 @@ func (d *matcherData) MatchTaskImmediately(task *internalTask) syncMatchOutcome 
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
+	if d.stopped {
+		return syncMatchNoPoller
+	}
+
 	if !d.isBacklogNegligible() {
 		// To ensure better dispatch ordering, we block sync match when a significant backlog is present.
 		// Note that this check does not make a noticeable difference for history tasks, as they do not wait for a
@@ -378,22 +409,24 @@ func (d *matcherData) MatchTaskImmediately(task *internalTask) syncMatchOutcome 
 	}
 
 	task.initMatch(d)
+	_ = task.updateLimitersFromConfig(d.fcManager)
 	d.tasks.Add(task)
-	rateLimited := d.findAndWakeMatches()
+	outcome := d.findAndWakeMatches()
 	// don't wait, check if match() picked this one already
 	if task.matchResult != nil {
 		return syncMatchSuccess
 	}
 	d.tasks.Remove(task)
-	if rateLimited {
-		return syncMatchRateLimited
-	}
-	return syncMatchNoPoller
+	return outcome
 }
 
 func (d *matcherData) MatchPollerImmediately(poller *waitingPoller) *matchResult {
 	d.lock.Lock()
 	defer d.lock.Unlock()
+
+	if d.stopped {
+		return &matchResult{ctxErr: errMatcherStopped, ctxErrIdx: -1}
+	}
 
 	poller.initMatch(d)
 	d.pollers.Add(poller)
@@ -404,6 +437,27 @@ func (d *matcherData) MatchPollerImmediately(poller *waitingPoller) *matchResult
 	}
 	d.pollers.Remove(poller)
 	return nil
+}
+
+// RefreshLimiters applies a whole-queue rate change to tasks already in the matcher.
+func (d *matcherData) RefreshLimiters() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	if d.stopped {
+		return
+	}
+
+	wholeQueueLimit := d.fcManager.rateLimitManager.GetWholeQueueLimit()
+	d.tasks.tree.Scan(func(task *internalTask) bool {
+		if !task.isPollForwarder() {
+			task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
+		}
+		return true
+	})
+	// Rebuild readiness registrations as matching rechecks the updated limiters.
+	d.fcManager.CancelAllCallbacks(d)
+	d.findAndWakeMatches()
 }
 
 func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalTask {
@@ -423,38 +477,43 @@ func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalT
 	return reprocess
 }
 
-// findMatch returns the highest-priority task+poller pair that is not rate-limited.
-// If no ready pair is found, returns (nil, nil, minDelay) where minDelay is the
-// minimum wait until any rate-limited task (that has a compatible poller) becomes ready.
+// findMatch returns the highest-priority task+poller pair that is not rate-limited or
+// concurrency-limited, or if none, a reason that some task was blocked by. (Different tasks
+// may be blocked for different reasons.)
 // call with lock held
 // nolint:revive // will improve later
-func (d *matcherData) findMatch(allowForwarding bool, now int64) (matchedTask *internalTask, matchedPoller *waitingPoller, minDelay time.Duration) {
-	// TODO(pri): optimize so it's not O(d*n) worst case
-	// Scan keeps its callback on the stack, so this walk does not allocate; the equivalent
-	// tree.Iter() cursor escapes to the heap.
+func (d *matcherData) findMatch(allowForwarding bool) (
+	matchedTask *internalTask,
+	matchedPoller *waitingPoller,
+	blockedBy syncMatchOutcome,
+) {
+	// default if no potential matches
+	blockedBy = syncMatchNoPoller
 
-	// Without a per-key limit the whole-queue ready time is the same for every task, so one
-	// check suffices and we avoid locking readyTimeForTask per task in the scan below. Only
-	// short-circuit when a match is actually possible (tasks and pollers both present) so we
-	// don't arm the rate-limit timer in cases where the full scan would have found nothing.
-	// TODO: reaching into the rate limiter's state like this breaks its encapsulation;
-	// refactor the rate limit logic so findMatch doesn't need to know about it.
-	wholeQueueReady, perKeyLimited := d.rateLimitManager.rateLimitState()
-	if !perKeyLimited && d.tasks.Len() > 0 && d.pollers.Len() > 0 {
-		if delay := wholeQueueReady.Delay(now); delay > 0 {
-			return nil, nil, delay
-		}
-	}
-
+	// TODO(fc): optimize this with different data structures
+	ignorePriorityBelow := priorityKey(math.MinInt32)
 	d.tasks.tree.Scan(func(task *internalTask) bool {
+		if task.effectivePriority < ignorePriorityBelow {
+			return true
+		}
 		// disallow normal poll forwarding when allowForwarding is false, but allow the
 		// "priority backlog poll forwarders".
 		if !allowForwarding && task.pollForwarderType == parentPollForwarder {
 			return true
 		}
 
-		var matched *waitingPoller
-		for poller := d.pollers.head; poller != nil; poller = poller.next {
+		var poller *waitingPoller
+		for poller = d.pollers.head; poller != nil; poller = poller.next {
+			// Queries that are dispatched directly via matching do not call RecordWorkflowTaskStarted.
+			// For single session workflows, this would mean that we are not attaching an exclusive worker to the workflow
+			// on the history side in this code path.
+			// Accepting one would mark the destination assigned in Matching without establishing History's
+			// destination binding, so subsequent workflow tasks would not be routed to this session.
+			// For now, we skip this. Queries should be seen here only when a user mixes single-session workers with
+			// workers without sessions on the same task queue, which lets non-first tasks go to the normal queue.
+			if task.isQuery() && poller.pollMetadata.isSingleSessionAcquisitionInProgress() {
+				continue
+			}
 			// can't match cases:
 			if poller.queryOnly && !task.isQuery() && !task.isPollForwarder() {
 				// query-only poll only matches with query (but can match poll forwarder)
@@ -465,8 +524,9 @@ func (d *matcherData) findMatch(allowForwarding bool, now int64) (matchedTask *i
 			} else if poller.taskForwarderType == parentTaskForwarder && !allowForwarding {
 				// task forwarder only matches when forwarding is allowed
 				continue
-			} else if poller.taskForwarderType == validatorTaskForwarder && task.forwardCtx != nil {
-				// validator only matches local backlog tasks
+			} else if (poller.taskForwarderType == validatorTaskForwarder || poller.taskForwarderType == sessionWorkerQueueDrainTaskForwarder) &&
+				task.forwardCtx != nil {
+				// validator and drainer only match local backlog tasks
 				continue
 			} else if mp := poller.minPriority(); mp > 0 && task.effectivePriority > effectivePriorityFactor*mp {
 				// Note the ">" above: "min" priority is a numeric max.
@@ -474,29 +534,39 @@ func (d *matcherData) findMatch(allowForwarding bool, now int64) (matchedTask *i
 				// their priority above "1". that's inaccurate but it's just a temporary situation.
 				continue
 			}
-			matched = poller
-			break
+			break // use this poller
 		}
-		if matched == nil {
+		if poller == nil {
 			// no compatible poller for this task; keep scanning later tasks
 			return true
 		}
 
-		// skip per-key rate-limited tasks, tracking the minimum delay so the caller
-		// knows when the soonest one becomes ready
-		if perKeyLimited {
-			delay := d.rateLimitManager.readyTimeForTask(task).Delay(now)
-			if delay > 0 {
-				if minDelay == 0 || delay < minDelay {
-					minDelay = delay
-				}
-				return true
+		// We have a possible match, check limiters. Note that fcManager.TaskReady sets
+		// task.fcTx, so if we don't call it, we just ensure task.fcTx is nil.
+		if task.isPollForwarder() ||
+			poller.taskForwarderType == validatorTaskForwarder ||
+			poller.taskForwarderType == sessionWorkerQueueDrainTaskForwarder {
+			// Poll forwarders aren't real tasks: flow control applies to whatever task the
+			// forwarded poll matches on the other partition. The validator and drainer don't
+			// dispatch the task. Note that parentTaskForwarder is not exempt: forwarded tasks
+			// are checked here, on the partition that forwards them.
+			task.fcTx = nil
+		} else if blockErr := d.fcManager.TaskReady(task, d); blockErr != nil {
+			// set blockedBy to first blocked reason
+			if blockedBy == syncMatchNoPoller {
+				blockedBy = limiterErrorToSyncMatchOutcome(blockErr)
 			}
+			// ignore rest of this priority level, but allow lower priority.
+			// TODO(fc): after per-task priority, remove this and allow any.
+			ignorePriorityBelow = task.effectivePriority + 1
+			return true
 		}
 
-		matchedTask, matchedPoller = task, matched
+		// no limiters apply, we can match
+		matchedTask, matchedPoller, blockedBy = task, poller, syncMatchSuccess
 		return false
 	})
+
 	return
 }
 
@@ -529,37 +599,30 @@ func (d *matcherData) allowForwarding() (allowForwarding bool) {
 		return true
 	}
 	delayToForwardingAllowed := d.config.MaxWaitForPollerBeforeFwd() - time.Since(d.lastPoller)
-	d.reconsiderForwardTimer.set(d.timeSource, d.rematchAfterTimer, delayToForwardingAllowed)
+	d.reconsiderForwardTimer.set(d.timeSource, d.OnReady, delayToForwardingAllowed)
 	return delayToForwardingAllowed <= 0
 }
 
-// call with lock held. Returns true if a match was found but blocked by rate limiting.
-func (d *matcherData) findAndWakeMatches() (rateLimited bool) {
+// findAndWakeMatches tries to match and wake all matches that are possible and not blocked.
+// After matching as many as possible, it returns a possible reason why the next match didn't
+// happen.
+// call with lock held
+func (d *matcherData) findAndWakeMatches() syncMatchOutcome {
 	allowForwarding := d.canForward && d.allowForwarding()
 
-	now := d.timeSource.Now().UnixNano()
-
 	for {
-		// search for highest-priority ready match; skip per-key rate-limited tasks
-		task, poller, minDelay := d.findMatch(allowForwarding, now)
+		// find one match. findMatch does not return matches that are blocked by flow control.
+		task, poller, blockedBy := d.findMatch(allowForwarding)
 		if task == nil || poller == nil {
-			if minDelay > 0 {
-				d.rateLimitTimer.set(d.timeSource, d.rematchAfterTimer, minDelay)
-				d.onRateLimited()
-				return true
+			if blockedBy != syncMatchNoPoller {
+				d.onBlocked(blockedBy)
 			}
-			// no more current matches, stop rate limit timer if was running
-			d.rateLimitTimer.unset()
-			return false
+			return blockedBy
 		}
 
 		// ready to signal match
 		d.tasks.Remove(task)
 		d.pollers.Remove(poller)
-
-		// TODO(pri): maybe we can allow tasks to have costs other than 1
-		d.rateLimitManager.consumeTokens(now, task, 1)
-		task.recycleToken = d.recycleToken
 
 		res := &matchResult{task: task, poller: poller}
 		task.wake(d.logger, res)
@@ -574,19 +637,13 @@ func (d *matcherData) findAndWakeMatches() (rateLimited bool) {
 	}
 }
 
-func (d *matcherData) recycleToken(task *internalTask) {
+// called from flow control; implements fc.ReadinessCallback
+func (d *matcherData) OnReady() {
 	d.lock.Lock()
 	defer d.lock.Unlock()
-
-	now := d.timeSource.Now().UnixNano()
-	d.rateLimitManager.consumeTokens(now, task, -1)
-	d.findAndWakeMatches() // another task may be ready to match now
-}
-
-// called from timer
-func (d *matcherData) rematchAfterTimer() {
-	d.lock.Lock()
-	defer d.lock.Unlock()
+	if d.stopped {
+		return
+	}
 	d.findAndWakeMatches()
 }
 

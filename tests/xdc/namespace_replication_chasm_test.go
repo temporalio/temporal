@@ -413,7 +413,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportConcurren
 	s.Require().True(recovered, "no peer apply advanced the standby namespace")
 
 	sourceTask := nsreplication.NamespaceDetailToTaskAttributes(enumsspb.NAMESPACE_OPERATION_UPDATE, sourceNamespace.Namespace)
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		standbyNamespace, getErr := standby.TestBase().MetadataManager.GetNamespace(
 			ctx,
 			&persistence.GetNamespaceRequest{Name: namespaceName},
@@ -423,7 +423,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestAuthoritativeTransportConcurren
 		}
 		standbyTask := nsreplication.NamespaceDetailToTaskAttributes(enumsspb.NAMESPACE_OPERATION_UPDATE, standbyNamespace.Namespace)
 		return proto.Equal(sourceTask, standbyTask)
-	}, replicationWaitTime, replicationCheckInterval, "standby did not converge to the exact source state")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("standby did not converge to the exact source state"))
 
 	s.Require().Never(func() bool {
 		select {
@@ -721,7 +721,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestShadowTransportDoesNotWrite() {
 
 	s.Require().NoError(updateLegacyTask.execute())
 	var standbyAfterLegacyUpdate *persistence.GetNamespaceResponse
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		var getErr error
 		standbyAfterLegacyUpdate, getErr = standby.TestBase().MetadataManager.GetNamespace(
 			ctx,
@@ -730,7 +730,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestShadowTransportDoesNotWrite() {
 		return getErr == nil &&
 			standbyAfterLegacyUpdate.Namespace.GetConfigVersion() == initialConfigVersion+1 &&
 			standbyAfterLegacyUpdate.Namespace.GetInfo().GetDescription() == updatedDescription
-	}, replicationWaitTime, replicationCheckInterval, "legacy update did not reach standby")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("legacy update did not reach standby"))
 	s.Require().Equal(initialConfigVersion+1, standbyAfterLegacyUpdate.Namespace.GetConfigVersion())
 	s.Require().Equal(updatedDescription, standbyAfterLegacyUpdate.Namespace.GetInfo().GetDescription())
 
@@ -770,7 +770,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestShadowTransportDoesNotWrite() {
 
 	s.Require().NoError(failedUpdateLegacyTask.execute())
 	var standbyAfterFailedUpdateLegacy *persistence.GetNamespaceResponse
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		var getErr error
 		standbyAfterFailedUpdateLegacy, getErr = standby.TestBase().MetadataManager.GetNamespace(
 			ctx,
@@ -779,7 +779,7 @@ func (s *namespaceReplicationCHASMTestSuite) TestShadowTransportDoesNotWrite() {
 		return getErr == nil &&
 			standbyAfterFailedUpdateLegacy.Namespace.GetConfigVersion() == initialConfigVersion+2 &&
 			standbyAfterFailedUpdateLegacy.Namespace.GetInfo().GetDescription() == recoveredDescription
-	}, replicationWaitTime, replicationCheckInterval, "legacy update did not converge after CHASM retry")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("legacy update did not converge after CHASM retry"))
 
 	// Simulate a history converter that omits a field. Comparison with the
 	// preserved frontend reference must detect the incomplete output.
@@ -823,7 +823,8 @@ func (s *namespaceReplicationCHASMTestSuite) captureNamespaceMutationApply(
 		applyRequest.NamespaceTaskPayload = encodedTask
 		req = applyRequest
 	}
-	if s.failApplyRequests.Load() || (s.failCreateRequests.Load() && applyRequest.GetNamespaceTask().GetNamespaceOperation() == enumsspb.NAMESPACE_OPERATION_CREATE) {
+	operatorRepair := applyRequest.GetAttribution().GetOrigin() == adminservice.NamespaceMutationAttribution_ORIGIN_OPERATOR_REPAIR
+	if !operatorRepair && (s.failApplyRequests.Load() || (s.failCreateRequests.Load() && applyRequest.GetNamespaceTask().GetNamespaceOperation() == enumsspb.NAMESPACE_OPERATION_CREATE)) {
 		err := serviceerror.NewUnavailable("injected CHASM namespace replication failure")
 		s.recordObservedApply(ctx, applyRequest, nil, err)
 		return nil, err
@@ -960,7 +961,7 @@ func (s *namespaceReplicationCHASMTestSuite) requireNamespaceDescription(
 	description string,
 	configVersion int64,
 ) {
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		response, err := cluster.TestBase().MetadataManager.GetNamespace(
 			ctx,
 			&persistence.GetNamespaceRequest{Name: namespaceName},
@@ -968,7 +969,7 @@ func (s *namespaceReplicationCHASMTestSuite) requireNamespaceDescription(
 		return err == nil &&
 			response.Namespace.GetInfo().GetDescription() == description &&
 			response.Namespace.GetConfigVersion() == configVersion
-	}, replicationWaitTime, replicationCheckInterval, "namespace %q did not converge", namespaceName)
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("namespace %q did not converge", namespaceName))
 }
 
 func (s *namespaceReplicationCHASMTestSuite) requirePersistedNamespace(
@@ -977,13 +978,13 @@ func (s *namespaceReplicationCHASMTestSuite) requirePersistedNamespace(
 	namespaceName string,
 ) *persistence.GetNamespaceResponse {
 	var response *persistence.GetNamespaceResponse
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		var getErr error
 		response, getErr = cluster.TestBase().MetadataManager.GetNamespace(
 			ctx,
 			&persistence.GetNamespaceRequest{Name: namespaceName},
 		)
 		return getErr == nil
-	}, replicationWaitTime, replicationCheckInterval, "namespace %q was not persisted", namespaceName)
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval), await.Messagef("namespace %q was not persisted", namespaceName))
 	return response
 }

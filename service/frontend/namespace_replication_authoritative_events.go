@@ -12,13 +12,15 @@ import (
 )
 
 // observeAuthoritativeNamespaceMutation reports the final result of one
-// authoritative ApplyNamespaceMutation RPC.
+// authoritative ApplyNamespaceMutation RPC. details describe how the receiver
+// treated the delivery.
 func (adh *AdminHandler) observeAuthoritativeNamespaceMutation(
 	request *adminservice.ApplyNamespaceMutationRequest,
 	task *replicationspb.NamespaceTaskAttributes,
 	outcome string,
 	applyErr error,
 	startTime time.Time,
+	details map[string]any,
 ) {
 	var telemetryPanic error
 	defer log.CapturePanic(adh.logger, &telemetryPanic)
@@ -33,7 +35,9 @@ func (adh *AdminHandler) observeAuthoritativeNamespaceMutation(
 		AttemptCount:        int(request.GetAttemptCount()),
 		Duration:            time.Since(startTime),
 		Error:               applyErr,
+		Details:             details,
 	}
+	tagOperatorRepairObservation(request, &observation)
 	nsreplication.RecordCHASMAuthoritativeApply(adh.metricsHandler, observation)
 	// The executor emits successful receiver outcomes, including no-ops,
 	// with pre-mutation state and persistence requests when applicable.
@@ -50,18 +54,20 @@ func (adh *AdminHandler) withAuthoritativeNamespaceMutationEvent(
 	ctx context.Context,
 	request *adminservice.ApplyNamespaceMutationRequest,
 	task *replicationspb.NamespaceTaskAttributes,
+	details map[string]any,
 ) (observationCtx context.Context) {
 	observationCtx = ctx
 	var telemetryPanic error
 	defer log.CapturePanic(adh.logger, &telemetryPanic)
-	eventData, ok := nsreplication.CHASMAuthoritativeApplyEventData(
-		nsreplication.CHASMAuthoritativeApplyObservation{
-			Task:                task,
-			Stage:               nsreplication.CHASMApplyStageReceive,
-			ComponentBusinessID: request.GetComponentBusinessId(),
-			ComponentRunID:      request.GetComponentRunId(),
-		},
-	)
+	observation := nsreplication.CHASMAuthoritativeApplyObservation{
+		Task:                task,
+		Stage:               nsreplication.CHASMApplyStageReceive,
+		ComponentBusinessID: request.GetComponentBusinessId(),
+		ComponentRunID:      request.GetComponentRunId(),
+		Details:             details,
+	}
+	tagOperatorRepairObservation(request, &observation)
+	eventData, ok := nsreplication.CHASMAuthoritativeApplyEventData(observation)
 	if !ok {
 		return ctx
 	}
@@ -88,4 +94,27 @@ func authoritativeReceiveOutcome(outcome nsreplication.ApplyOutcome) string {
 	default:
 		return nsreplication.CHASMApplyOutcomeError
 	}
+}
+
+func tagOperatorRepairObservation(
+	request *adminservice.ApplyNamespaceMutationRequest,
+	observation *nsreplication.CHASMAuthoritativeApplyObservation,
+) {
+	if !isOperatorRepair(request) {
+		return
+	}
+	if observation.Details == nil {
+		observation.Details = make(map[string]any)
+	}
+	observation.Transport = nsreplication.OperatorRepair
+	observation.Mode = nsreplication.OperatorRepair
+	observation.Details["repair_id"] = request.GetAttribution().GetRepairId()
+	observation.Details["operator_reason"] = request.GetAttribution().GetReason()
+}
+
+func namespaceMutationTransport(request *adminservice.ApplyNamespaceMutationRequest) string {
+	if isOperatorRepair(request) {
+		return nsreplication.OperatorRepair
+	}
+	return nsreplication.CHASMReplicationTransport
 }

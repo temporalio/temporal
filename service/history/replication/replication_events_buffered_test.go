@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	enumspb "go.temporal.io/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/cluster"
@@ -86,9 +86,9 @@ func TestEmitBufferedEventsSkipped(t *testing.T) {
 		rec := capture.records[0]
 		require.Equal(t, wideevents.ReplicationLifecycleEventName, rec.EventName())
 
-		fields := map[string]otellog.Value{}
-		rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-			fields[kv.Key] = kv.Value
+		fields := map[string]attribute.Value{}
+		rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+			fields[string(kv.Key)] = kv.Value
 			return true
 		})
 		require.Equal(t, string(wideevents.ReplicationError), fields["phase"].AsString())
@@ -120,7 +120,7 @@ func TestEmitBufferedEventsSkipped(t *testing.T) {
 		capture := setup(t, enumspb.REPLICATION_STATE_NORMAL, true, nil)
 		require.Len(t, capture.records, 1)
 		var details map[string]any
-		capture.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+		capture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 			if kv.Key == "details" {
 				require.NoError(t, json.Unmarshal([]byte(kv.Value.AsString()), &details))
 			}

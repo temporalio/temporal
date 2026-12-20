@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/testx/parallelsuite"
@@ -26,6 +27,13 @@ func (s *Suite[T]) InitAssertions() {
 
 func WithContext(ctx context.Context, scope Scope) Scope {
 	return parallelsuite.WithContext(ctx, scope)
+}
+
+// Await retries fn on assertion failure with a scope for each attempt.
+// Pass [await.Messagef] to add a formatted message to the timeout failure.
+func Await(s Scope, fn func(Scope), opts ...await.Option) {
+	s.TB().Helper()
+	parallelsuite.Await(s, fn, opts...)
 }
 
 func Run[T parallelsuite.TestingSuite](t *testing.T, s T, args ...any) {

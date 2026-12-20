@@ -143,7 +143,13 @@ func (h *operationInvocationTaskHandler) Execute(
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
+	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 
 	options := nexus.StartOperationOptions{
@@ -244,7 +250,7 @@ func (h *operationInvocationTaskHandler) resolveEndpoint(
 	if args.endpointID == "" {
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
 	}
-	return lookupEndpoint(ctx, h.endpointRegistry, ns.ID(), args.endpointID, args.endpointName)
+	return h.lookupEndpoint(ctx, ns, args.endpointID, args.endpointName)
 }
 
 func (h *operationInvocationTaskHandler) validateStartResult(

@@ -320,6 +320,8 @@ func (s *VerifyFirstWorkflowTaskScheduledSuite) TestVerifyFirstWorkflowTaskSched
 		false,
 		nil,
 		0,
+		"",
+		nil,
 	)
 	wt.StartedEventID = workflowTasksStartEvent.GetEventId()
 

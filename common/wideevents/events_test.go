@@ -42,8 +42,8 @@ type sampleEvent struct {
 }
 
 func (e sampleEvent) EventName() string { return "sample" }
-func (e sampleEvent) Attributes() []log.KeyValue {
-	return []log.KeyValue{log.String("a", e.A), log.Int64("b", e.B)}
+func (e sampleEvent) Attributes() []attribute.KeyValue {
+	return []attribute.KeyValue{attribute.String("a", e.A), attribute.Int64("b", e.B)}
 }
 
 func TestEmitWritesEventWithAttributes(t *testing.T) {
@@ -56,9 +56,9 @@ func TestEmitWritesEventWithAttributes(t *testing.T) {
 	// The event type is the record's event name, for easy tracing/grepping.
 	require.Equal(t, "sample", rec.EventName())
 
-	got := map[string]log.Value{}
-	rec.WalkAttributes(func(kv log.KeyValue) bool {
-		got[kv.Key] = kv.Value
+	got := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		got[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "x", got["a"].AsString())

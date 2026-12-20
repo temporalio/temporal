@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -26,6 +27,7 @@ import (
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func Invoke(
@@ -211,8 +213,17 @@ func processActivityOptionsUpdate(
 		}
 	}
 
+	var sessionOptions *sessionpb.ActivitySessionOptions
+	if ai.GetSessionState().GetWorkflowSession() != nil {
+		sessionOptions = &sessionpb.ActivitySessionOptions{Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
+	}
+	// Only moving a regular activity onto the workflow's task queue is rejected: one scheduled there before the workflow
+	// was bound to a single-session worker keeps its other options editable.
+	_, movesTaskQueue := updateFields["taskQueue.name"]
+	requireSessionOnWorkflowTaskQueue := movesTaskQueue && mutableState.HasExclusiveBinding()
+
 	// validate the updated options
-	adjustedOptions, err := adjustActivityOptions(validator, namespaceID, mutableState.GetExecutionInfo().TaskQueue, ai.ActivityId, ai.ActivityType, mergeInto)
+	adjustedOptions, err := adjustActivityOptions(validator, namespaceID, mutableState.GetExecutionInfo().TaskQueue, ai.ActivityId, ai.ActivityType, sessionOptions, requireSessionOnWorkflowTaskQueue, mergeInto)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +237,8 @@ func adjustActivityOptions(
 	workflowTaskQueue string,
 	activityID string,
 	activityType *commonpb.ActivityType,
+	sessionOptions *sessionpb.ActivitySessionOptions,
+	requireSessionOnWorkflowTaskQueue bool,
 	ao *activitypb.ActivityOptions,
 ) (*activitypb.ActivityOptions, error) {
 	attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
@@ -236,9 +249,10 @@ func adjustActivityOptions(
 		HeartbeatTimeout:       ao.HeartbeatTimeout,
 		ActivityId:             activityID,
 		ActivityType:           activityType,
+		SessionOptions:         sessionOptions,
 	}
 
-	_, err := validator.ValidateActivityScheduleAttributes(namespace.ID(namespaceID), attributes, nil, workflowTaskQueue)
+	_, err := validator.ValidateActivityScheduleAttributes(namespace.ID(namespaceID), attributes, nil, workflowTaskQueue, requireSessionOnWorkflowTaskQueue)
 	if err != nil {
 		return nil, err
 	}

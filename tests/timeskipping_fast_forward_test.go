@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -146,7 +147,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_WithActivity() 
 	})
 	s.NoError(err)
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	transitions := s.findTransitionedEvents(hist)
 	s.Len(transitions, 2)
 
@@ -273,17 +274,17 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PauseLifecycle(
 	// Wait for the fast-forward TimeSkippingFastForwardTimerTask to fire while paused. The executor
 	// writes the disable event regardless of pause status: HasReached becomes true
 	// and Config.Enabled becomes false.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		ms := s.getMutableState(env, tv.WorkflowID(), runID)
 		tsi := ms.State.ExecutionInfo.GetTimeSkippingInfo()
 		ff := tsi.GetFastForwardInfo()
 		return ff != nil && ff.GetHasReached()
-	}, 30*time.Second, 200*time.Millisecond, "expected fastForward timer task to fire while paused")
+	}, await.Timeout(30*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("expected fastForward timer task to fire while paused"))
 
 	// Snapshot history while still paused: exactly two transitions — skip-to-timer1
 	// (from WT1 close-tx) and fast-forward-disable (from the timer task that just fired).
 	// No spurious third transition from any close-tx evaluated under pause.
-	histDuringPause := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	histDuringPause := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: tv.WorkflowID(), RunId: runID,
 	})
 	s.Len(s.findTransitionedEvents(histDuringPause), 2,
@@ -315,7 +316,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PauseLifecycle(
 	})
 	s.NoError(err)
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	transitions := s.findTransitionedEvents(hist)
 	s.Len(transitions, 2, "expected exactly two transitions across the entire lifecycle")
 
@@ -784,7 +785,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_NoUserTimer() {
 	s.NoError(err)
 	startTime := desc.WorkflowExecutionInfo.GetStartTime().AsTime()
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	transitions := s.findTransitionedEvents(hist)
 	s.Len(transitions, 1)
 	attrs := transitions[0].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes()
@@ -844,7 +845,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_EqualsRunTimeou
 	var timeoutErr *sdktemporal.TimeoutError
 	s.ErrorAs(err, &timeoutErr, "expected TimeoutError, got: %v", err)
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID})
 	indexOfEventType := func(history []*historypb.HistoryEvent, t enumspb.EventType) int {
 		for i, e := range history {
 			if e.GetEventType() == t {
@@ -898,10 +899,10 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestEventsOrderOfFastForwardTim
 	// expected to be rejected (UnhandledCommand) because the buffered transition invalidated the WT.
 	_, _ = env.TaskPoller().PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{}).
 		HandleTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			s.AwaitTruef(func() bool {
+			s.AwaitTrue(func() bool {
 				ms := s.getMutableState(env, tv.WorkflowID(), runID)
 				return ms.State.ExecutionInfo.GetTimeSkippingInfo().GetFastForwardInfo().GetHasReached()
-			}, 75*time.Second, 200*time.Millisecond, "fast-forward disable did not fire while the workflow task was started")
+			}, await.Timeout(75*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("fast-forward disable did not fire while the workflow task was started"))
 
 			// The disable transition mutates state synchronously in the close-transaction,
 			// even though its history event is still buffered while this WT is in flight:
@@ -914,7 +915,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestEventsOrderOfFastForwardTim
 			}, nil
 		}, taskpoller.WithTimeout(90*time.Second))
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 
 	// A fast-forward disable transition (DisabledAfterFastForward) must be present.
 	sawDisableTransition := false

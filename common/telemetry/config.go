@@ -177,11 +177,16 @@ func (ec *ExportConfig) MetricExporters() ([]metric.Exporter, error) {
 func (g *grpcconn) Dial() (*grpc.ClientConn, error) {
 	var err error
 	if g.cc == nil {
-		g.cc, err = grpc.NewClient(g.Endpoint, g.dialOpts()...)
+		opts := g.dialOpts()
+		if g.Insecure {
+			opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		}
+		g.cc, err = grpc.NewClient(g.Endpoint, opts...)
 	}
 	return g.cc, err
 }
 
+// dialOpts returns common options. Inline exporters select their own transport credentials.
 func (g *grpcconn) dialOpts() []grpc.DialOption {
 	out := []grpc.DialOption{
 		grpc.WithReadBufferSize(cmp.Or(g.ReadBufferSize, defaultReadBufferSize)),
@@ -196,9 +201,6 @@ func (g *grpcconn) dialOpts() []grpc.DialOption {
 				Multiplier: cmp.Or(g.ConnectParams.Backoff.Multiplier, backoff.DefaultConfig.Multiplier),
 			},
 		}),
-	}
-	if g.Insecure {
-		out = append(out, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 	if g.Block {
 		out = append(out, grpc.WithBlock())
@@ -270,7 +272,6 @@ func (ec *exportConfig) buildOtlpGrpcMetricExporter(
 		}),
 	}
 
-	// work around https://github.com/open-telemetry/opentelemetry-go/issues/2940
 	if cfg.Connection.Insecure {
 		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
@@ -305,7 +306,6 @@ func (ec *exportConfig) buildOtlpGrpcSpanExporter(
 		}),
 	}
 
-	// work around https://github.com/open-telemetry/opentelemetry-go/issues/2940
 	if cfg.Connection.Insecure {
 		opts = append(opts, otlptracegrpc.WithInsecure())
 	}

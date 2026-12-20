@@ -15,8 +15,8 @@ import (
 	"strings"
 
 	"github.com/dgryski/go-farm"
-	"go.temporal.io/server/tools/common/github"
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/github"
+	"go.temporal.io/testx/junit"
 )
 
 const (
