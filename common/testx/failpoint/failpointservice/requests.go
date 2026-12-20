@@ -35,23 +35,34 @@ func (h *Service) injectionError(target *failpointservicev1.Target, kind failpoi
 	return wireErr
 }
 
-func parseError(name, message *wrapperspb.StringValue, required bool) (injected, err error) {
+func parseReturnError(request *failpointservicev1.InjectReturnRequest) (error, error) {
+	name, message := request.GetErrorName(), request.GetErrorMessage()
+	if len(name) > maxMessageBytes || len(message) > maxMessageBytes {
+		return nil, controlstatus.InvalidArgument(fmt.Sprintf("an error name or message exceeds %d bytes", maxMessageBytes))
+	}
+	switch request.GetError().(type) {
+	case *failpointservicev1.InjectReturnRequest_ErrorName:
+		return failpointcontrol.ErrorName(name), nil
+	case *failpointservicev1.InjectReturnRequest_ErrorMessage:
+		return errors.New(message), nil
+	default:
+		return nil, controlstatus.InvalidArgument("set exactly one of error_name and error_message")
+	}
+}
+
+func parseUnblockError(name, message *wrapperspb.StringValue) (injected, err error) {
 	if len(name.GetValue()) > maxMessageBytes || len(message.GetValue()) > maxMessageBytes {
 		return nil, controlstatus.InvalidArgument(fmt.Sprintf("an error name or message exceeds %d bytes", maxMessageBytes))
 	}
 	switch {
-	case (name == nil) == (message == nil):
-		if required {
-			return nil, controlstatus.InvalidArgument("set exactly one of error_name and error_message")
-		}
-		if name != nil {
-			return nil, controlstatus.InvalidArgument("set at most one of error_name and error_message")
-		}
-		return nil, nil
+	case name != nil && message != nil:
+		return nil, controlstatus.InvalidArgument("set at most one of error_name and error_message")
 	case name != nil:
 		return failpointcontrol.ErrorName(name.GetValue()), nil
-	default:
+	case message != nil:
 		return errors.New(message.GetValue()), nil
+	default:
+		return nil, nil
 	}
 }
 

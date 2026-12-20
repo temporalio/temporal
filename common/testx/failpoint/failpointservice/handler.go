@@ -135,7 +135,7 @@ func (h *Service) InjectReturn(ctx context.Context, request *failpointservicev1.
 	if err != nil {
 		return nil, err
 	}
-	injected, err := parseError(request.GetErrorName(), request.GetErrorMessage(), true)
+	injected, err := parseReturnError(request)
 	if err != nil {
 		return nil, h.injectionError(target, failpoint.KeyKindFault, err)
 	}
@@ -179,7 +179,7 @@ func (h *Service) AwaitBlock(ctx context.Context, request *failpointservicev1.Aw
 
 func (h *Service) UnblockFailpoint(ctx context.Context, request *failpointservicev1.UnblockFailpointRequest) (*failpointservicev1.UnblockFailpointResponse, error) {
 	target := request.GetTarget()
-	injected, err := parseError(request.GetErrorName(), request.GetErrorMessage(), false)
+	injected, err := parseUnblockError(request.GetErrorName(), request.GetErrorMessage())
 	if err != nil {
 		return nil, h.injectionError(target, failpoint.KeyKindFault, err)
 	}

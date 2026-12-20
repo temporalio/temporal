@@ -38,25 +38,45 @@ func TestHandlerSuite(t *testing.T) {
 
 func (s *handlerSuite) TestWireValidation() {
 	fault := &failpointservicev1.Target{Key: testFault.Name()}
+	namedError := &failpointservicev1.InjectReturnRequest_ErrorName{ErrorName: "remote.error"}
 	for _, tc := range []struct {
-		name                    string
-		target                  *failpointservicev1.Target
-		recurrence              failpointservicev1.FailpointRecurrence
-		errorName, errorMessage *wrapperspb.StringValue
-		code                    codes.Code
-		message                 string
+		name    string
+		request *failpointservicev1.InjectReturnRequest
+		code    codes.Code
+		message string
 	}{
-		{name: "unknown key before recurrence", target: &failpointservicev1.Target{Key: "unknown"}, code: codes.NotFound, message: "unknown failpoint"},
-		{name: "unspecified recurrence", target: fault, errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
-		{name: "unknown recurrence", target: fault, recurrence: failpointservicev1.FailpointRecurrence(42), errorName: wrapperspb.String("remote.error"), code: codes.InvalidArgument, message: "ONCE or ALWAYS"},
-		{name: "no error", target: fault, recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, code: codes.InvalidArgument, message: "exactly one"},
-		{name: "both errors", target: fault, recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, errorName: wrapperspb.String("remote.error"), errorMessage: wrapperspb.String(""), code: codes.InvalidArgument, message: "exactly one"},
+		{
+			name:    "unknown key before recurrence",
+			request: &failpointservicev1.InjectReturnRequest{Target: &failpointservicev1.Target{Key: "unknown"}},
+			code:    codes.NotFound,
+			message: "unknown failpoint",
+		},
+		{
+			name:    "unspecified recurrence",
+			request: &failpointservicev1.InjectReturnRequest{Target: fault, Error: namedError},
+			code:    codes.InvalidArgument,
+			message: "ONCE or ALWAYS",
+		},
+		{
+			name: "unknown recurrence",
+			request: &failpointservicev1.InjectReturnRequest{
+				Target: fault, Error: namedError, Recurrence: failpointservicev1.FailpointRecurrence(42),
+			},
+			code:    codes.InvalidArgument,
+			message: "ONCE or ALWAYS",
+		},
+		{
+			name: "missing error",
+			request: &failpointservicev1.InjectReturnRequest{
+				Target: fault, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+			},
+			code:    codes.InvalidArgument,
+			message: "set exactly one of error_name and error_message",
+		},
 	} {
 		s.Run(tc.name, func(s *handlerSuite) {
 			registry := failpointtest.NewRegistry(s.T())
-			_, err := New(registry).InjectReturn(s.Context(), &failpointservicev1.InjectReturnRequest{
-				Target: tc.target, Recurrence: tc.recurrence, ErrorName: tc.errorName, ErrorMessage: tc.errorMessage,
-			})
+			_, err := New(registry).InjectReturn(s.Context(), tc.request)
 			s.Equal(tc.code, status.Code(err))
 			cause := failpointcontrol.ErrInvalidArgument
 			if tc.code == codes.NotFound {
@@ -112,7 +132,9 @@ func (s *handlerSuite) TestMessageSizeLimits() {
 	long := exact + "a"
 
 	_, err := controller.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, ErrorMessage: wrapperspb.String(long),
+		Target:     target,
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: long},
 	})
 	s.Equal(codes.InvalidArgument, status.Code(err))
 	_, err = controller.InjectPanic(ctx, &failpointservicev1.InjectPanicRequest{
@@ -126,7 +148,9 @@ func (s *handlerSuite) TestMessageSizeLimits() {
 	s.Equal(codes.InvalidArgument, status.Code(err))
 
 	_, err = controller.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target: target, Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS, ErrorMessage: wrapperspb.String(exact),
+		Target:     target,
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: exact},
 	})
 	s.NoError(err)
 	s.EqualError(testFault.Fail(ctx, registry), exact)
@@ -203,10 +227,10 @@ func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	controller := New(registry)
 	ctx := s.Context()
 	request := &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: testFault.Name()},
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
-		ErrorMessage: wrapperspb.String("injected"),
-		RequestId:    "request-1",
+		Target:     &failpointservicev1.Target{Key: testFault.Name()},
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected"},
+		RequestId:  "request-1",
 	}
 	_, err := controller.InjectReturn(ctx, request)
 	s.NoError(err)
@@ -226,7 +250,7 @@ func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	s.ErrorContains(err, "different operation")
 
 	retry.Target = request.GetTarget()
-	retry.ErrorMessage = wrapperspb.String("different error")
+	retry.Error = &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "different error"}
 	_, err = controller.InjectReturn(ctx, retry)
 	s.Equal(codes.InvalidArgument, status.Code(err))
 
@@ -253,7 +277,7 @@ func (s *handlerSuite) TestRetryAfterLostResponseDoesNotRearmSpentOnce() {
 	_, err = controller.InjectReturn(ctx, bad)
 	s.Equal(codes.InvalidArgument, status.Code(err))
 	bad.Recurrence = failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE
-	bad.ErrorMessage = wrapperspb.String("now valid")
+	bad.Error = &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "now valid"}
 	_, err = controller.InjectReturn(ctx, bad)
 	s.NoError(err)
 }
@@ -263,10 +287,10 @@ func (s *handlerSuite) TestRequestIDLength() {
 	service := New(registry)
 	s.T().Cleanup(service.Close)
 	request := &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: testFault.Name()},
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
-		ErrorMessage: wrapperspb.String("injected"),
-		RequestId:    strings.Repeat("é", 64),
+		Target:     &failpointservicev1.Target{Key: testFault.Name()},
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected"},
+		RequestId:  strings.Repeat("é", 64),
 	}
 	_, err := service.InjectReturn(s.Context(), request)
 	s.NoError(err)
