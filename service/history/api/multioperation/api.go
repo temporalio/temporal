@@ -207,6 +207,7 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 			updateNexusCtx := ms.GetUpdateNexusSerializationContext(updateID)
 			nexusSerializationContext := common.CloneProto(updateNexusCtx)
 			updateResponse := uws.updater.CreateCompletedResponse(
+				ctx,
 				ms,
 				workflowKey,
 				completedUpdate.GetOutcome(),
@@ -353,8 +354,7 @@ func (uws *updateWithStart) updateWorkflow(
 					return nil, conflictOptionsErr
 				}
 			}
-			updateReg := lease.GetContext().UpdateRegistry(ctx)
-			action, err := uws.updater.ApplyRequest(ctx, updateReg, ms)
+			action, err := uws.updater.ApplyRequestWithLease(ctx, lease)
 			if err != nil {
 				return nil, err
 			}

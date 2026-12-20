@@ -124,7 +124,7 @@ func pauseInteractionOpts(t *testing.T) []testcore.TestOption {
 
 // scheduledPauseFixture holds the handles produced by setupPausedScheduledWorkflow.
 type scheduledPauseFixture struct {
-	env            *testcore.TestEnv
+	env            *ScheduleTestEnv
 	ctx            context.Context
 	sid            string
 	wid            string
@@ -141,7 +141,7 @@ func setupPausedScheduledWorkflow(
 	t *testing.T,
 	newContext contextFactory,
 	policy enumspb.ScheduleOverlapPolicy,
-	register func(s *testcore.TestEnv, wt string),
+	register func(s *ScheduleTestEnv, wt string),
 ) *scheduledPauseFixture {
 	env := newScheduleEnv(t, pauseInteractionOpts(t)...)
 
@@ -182,7 +182,7 @@ func setupPausedScheduledWorkflow(
 	// Wait for the schedule to start its first workflow. RecentActions is
 	// populated for every overlap policy (including ALLOW_ALL).
 	var execution *commonpb.WorkflowExecution
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -197,7 +197,7 @@ func setupPausedScheduledWorkflow(
 			}
 		}
 		return false
-	}, scheduleStartWait, scheduleStartPoll, "schedule should start its first workflow")
+	}, await.Timeout(scheduleStartWait), await.PollFixed(scheduleStartPoll), await.Messagef("schedule should start its first workflow"))
 
 	// Pause that workflow.
 	_, err = env.FrontendClient().PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{
@@ -217,7 +217,7 @@ func setupPausedScheduledWorkflow(
 			Execution: execution,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
-	}, workflowStatusWait, workflowStatusPoll)
+	}, await.Timeout(workflowStatusWait))
 
 	actionsAtPause, err := scheduleActionCount(ctx, env, sid)
 	require.NoError(t, err)
@@ -235,7 +235,7 @@ func setupPausedScheduledWorkflow(
 
 // registerForeverWorkflow registers a workflow that runs (effectively) forever,
 // so it stays in the schedule's running set until the schedule closes it.
-func registerForeverWorkflow(s *testcore.TestEnv, wt string) {
+func registerForeverWorkflow(s *ScheduleTestEnv, wt string) {
 	s.SdkWorker().RegisterWorkflowWithOptions(
 		func(ctx workflow.Context) error {
 			return workflow.Sleep(ctx, time.Hour)
@@ -248,7 +248,7 @@ func registerForeverWorkflow(s *testcore.TestEnv, wt string) {
 // receives the "complete" signal or its context is cancelled, then closes. This
 // lets a test free the schedule's overlap slot on demand (by signalling) or via
 // the scheduler's own cancellation (CANCEL_OTHER).
-func registerSignalCompletableWorkflow(s *testcore.TestEnv, wt string) {
+func registerSignalCompletableWorkflow(s *ScheduleTestEnv, wt string) {
 	s.SdkWorker().RegisterWorkflowWithOptions(
 		func(ctx workflow.Context) error {
 			workflow.GetSignalChannel(ctx, "complete").Receive(ctx, nil)
@@ -266,11 +266,11 @@ func testSchedulePauseOverlap(t *testing.T, newContext contextFactory, policy en
 
 	if expectScheduleProgressesWhilePaused(policy) {
 		// The schedule should keep taking new actions despite the paused workflow.
-		await.RequireTruef(t, func() bool {
+		await.RequireTrue(t, func() bool {
 			c, cErr := scheduleActionCount(f.ctx, f.env, f.sid)
 			return cErr == nil && c > f.actionsAtPause
-		}, 20*time.Second, 500*time.Millisecond,
-			"schedule with %s should keep taking actions while its workflow is paused", policy)
+		}, await.Timeout(20*time.Second), await.PollBackoff(500*time.Millisecond),
+			await.Messagef("schedule with %s should keep taking actions while its workflow is paused", policy))
 	} else {
 		// The schedule must not take any new action while the workflow is
 		// paused: the paused workflow keeps the overlap slot occupied. Poll
@@ -312,11 +312,11 @@ func testSchedulePauseUnpauseRecovery(t *testing.T, newContext contextFactory, p
 
 	// Once the slot frees, the schedule should resume taking actions - the
 	// schedule is blocked only while the workflow is paused, not permanently.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		c, cErr := scheduleActionCount(f.ctx, f.env, f.sid)
 		return cErr == nil && c > f.actionsAtPause
-	}, 30*time.Second, 1*time.Second,
-		"schedule with %s should resume taking actions after the workflow is unpaused", policy)
+	}, await.Timeout(30*time.Second), await.PollBackoff(1*time.Second),
+		await.Messagef("schedule with %s should resume taking actions after the workflow is unpaused", policy))
 }
 
 // setupPausedTriggeredWorkflow creates a schedule with a long interval and
@@ -330,8 +330,8 @@ func setupPausedTriggeredWorkflow(
 	newContext contextFactory,
 	opts []testcore.TestOption,
 	idPrefix string,
-	register func(s *testcore.TestEnv, wt string),
-	afterStart func(s *testcore.TestEnv, firstRun *commonpb.WorkflowExecution),
+	register func(s *ScheduleTestEnv, wt string),
+	afterStart func(s *ScheduleTestEnv, firstRun *commonpb.WorkflowExecution),
 ) *scheduledPauseFixture {
 	env := newScheduleEnv(t, opts...)
 
@@ -375,7 +375,7 @@ func setupPausedTriggeredWorkflow(
 
 	// Wait for the first run to start.
 	var firstRun *commonpb.WorkflowExecution
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -390,7 +390,7 @@ func setupPausedTriggeredWorkflow(
 			}
 		}
 		return false
-	}, scheduleStartWait, scheduleStartPoll, "schedule should start its first workflow")
+	}, await.Timeout(scheduleStartWait), await.PollBackoff(scheduleStartPoll), await.Messagef("schedule should start its first workflow"))
 
 	if afterStart != nil {
 		afterStart(env, firstRun)
@@ -412,7 +412,7 @@ func setupPausedTriggeredWorkflow(
 			Execution: firstRun,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
-	}, workflowStatusWait, workflowStatusPoll)
+	}, await.Timeout(workflowStatusWait))
 
 	return &scheduledPauseFixture{
 		env:       env,
@@ -439,7 +439,7 @@ func testSchedulePauseContinueAsNew(t *testing.T, newContext contextFactory) {
 
 	// First run waits for the "go" signal, then continues-as-new; the continued
 	// run completes immediately.
-	register := func(s *testcore.TestEnv, wt string) {
+	register := func(s *ScheduleTestEnv, wt string) {
 		s.SdkWorker().RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
 			if workflow.GetInfo(ctx).ContinuedExecutionRunID == "" {
 				workflow.GetSignalChannel(ctx, "go").Receive(ctx, nil)
@@ -477,17 +477,17 @@ func testSchedulePauseContinueAsNew(t *testing.T, newContext contextFactory) {
 	require.NoError(t, err)
 
 	// The latest run of the chain (the continued-as-new run) should complete.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		d, dErr := f.env.FrontendClient().DescribeWorkflowExecution(f.ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: f.env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{WorkflowId: f.execution.GetWorkflowId()},
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, scheduleCompletionWait, scheduleCompletionPoll, "continued-as-new run should complete after unpause")
+	}, await.Timeout(scheduleCompletionWait), await.PollBackoff(scheduleCompletionPoll), await.Messagef("continued-as-new run should complete after unpause"))
 
 	// The scheduler should observe the completion across the continue-as-new
 	// boundary and record it as a COMPLETED action.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := f.env.FrontendClient().DescribeSchedule(f.ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  f.env.Namespace().String(),
 			ScheduleId: f.sid,
@@ -501,7 +501,7 @@ func testSchedulePauseContinueAsNew(t *testing.T, newContext contextFactory) {
 			}
 		}
 		return false
-	}, scheduleCompletionWait, scheduleCompletionPoll, "scheduler should record the continued-as-new workflow as COMPLETED")
+	}, await.Timeout(scheduleCompletionWait), await.PollBackoff(scheduleCompletionPoll), await.Messagef("scheduler should record the continued-as-new workflow as COMPLETED"))
 }
 
 // testSchedulePauseReset verifies the interaction between pause and resetting a
@@ -510,7 +510,7 @@ func testSchedulePauseContinueAsNew(t *testing.T, newContext contextFactory) {
 // event is not part of the reset history), and the scheduler keeps tracking the
 // reset run through to completion.
 func testSchedulePauseReset(t *testing.T, newContext contextFactory) {
-	register := func(s *testcore.TestEnv, wt string) {
+	register := func(s *ScheduleTestEnv, wt string) {
 		s.SdkWorker().RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
 			workflow.GetSignalChannel(ctx, "complete").Receive(ctx, nil)
 			return nil
@@ -518,7 +518,7 @@ func testSchedulePauseReset(t *testing.T, newContext contextFactory) {
 	}
 
 	// Wait until the first workflow task is complete so event 3 is a valid reset point.
-	afterStart := func(s *testcore.TestEnv, firstRun *commonpb.WorkflowExecution) {
+	afterStart := func(s *ScheduleTestEnv, firstRun *commonpb.WorkflowExecution) {
 		historyrequire.New(t).WaitForHistoryEvents(`
 			1 WorkflowExecutionStarted
 			2 WorkflowTaskScheduled
@@ -551,19 +551,19 @@ func testSchedulePauseReset(t *testing.T, newContext contextFactory) {
 
 	// The reset run is created from history before the pause event, so it is
 	// running, not paused: reset clears the pause.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		d, dErr := f.env.FrontendClient().DescribeWorkflowExecution(f.ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: f.env.Namespace().String(),
 			Execution: resetRun,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
-	}, workflowStatusWait, workflowStatusPoll, "reset run should be RUNNING (pause cleared by reset)")
+	}, await.Timeout(workflowStatusWait), await.PollBackoff(workflowStatusPoll), await.Messagef("reset run should be RUNNING (pause cleared by reset)"))
 
 	// The scheduler keeps tracking the reset run: signalling it to completion
 	// should be observed and recorded as a COMPLETED action.
 	err = f.env.SdkClient().SignalWorkflow(f.ctx, resetRun.GetWorkflowId(), resetRun.GetRunId(), "complete", nil)
 	require.NoError(t, err)
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := f.env.FrontendClient().DescribeSchedule(f.ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  f.env.Namespace().String(),
 			ScheduleId: f.sid,
@@ -577,12 +577,12 @@ func testSchedulePauseReset(t *testing.T, newContext contextFactory) {
 			}
 		}
 		return false
-	}, scheduleCompletionWait, scheduleCompletionPoll, "scheduler should record the reset run as COMPLETED")
+	}, await.Timeout(scheduleCompletionWait), await.PollBackoff(scheduleCompletionPoll), await.Messagef("scheduler should record the reset run as COMPLETED"))
 }
 
 // scheduleActionCount returns the schedule's total ActionCount (number of
 // workflows it has started).
-func scheduleActionCount(ctx context.Context, s *testcore.TestEnv, sid string) (int64, error) {
+func scheduleActionCount(ctx context.Context, s *ScheduleTestEnv, sid string) (int64, error) {
 	desc, err := s.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace:  s.Namespace().String(),
 		ScheduleId: sid,

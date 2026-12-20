@@ -148,7 +148,7 @@ func (s *FunctionalClustersTestSuite) TestNamespaceFailover_ReplicationStateIsNo
 				resp.ReplicationConfig.State,
 			)
 		}
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 // TestNamespaceFailover_SetActiveClusterOnPassiveReplica covers the self-hosted to cloud migration
@@ -192,7 +192,7 @@ func (s *FunctionalClustersTestSuite) TestNamespaceFailover_SetActiveClusterOnPa
 			protorequire.ProtoEqual(t, before.GetNamespaceInfo(), after.GetNamespaceInfo())
 			protorequire.ProtoEqual(t, before.GetConfig(), after.GetConfig())
 		}
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 // TestNamespaceFailover_BacklogMetricsFollowNamespaceState guards against loaded task queue partitions
@@ -251,7 +251,7 @@ func (s *FunctionalClustersTestSuite) TestNamespaceFailover_BacklogMetricsFollow
 	await.Require(testcore.NewContext(), s.T(), func(t *await.T) {
 		requireBacklog(t, 0, numWorkflows, 0)
 		requireBacklog(t, 1, 0, numWorkflows)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	s.failover(namespace, 0, s.clusters[1].ClusterName(), 2)
 
@@ -261,7 +261,7 @@ func (s *FunctionalClustersTestSuite) TestNamespaceFailover_BacklogMetricsFollow
 		totals0, totals1 := backlogByState(0), backlogByState(1)
 		require.InDelta(t, 0, totals0[metrics.ActiveNamespaceStateTagValue], 0.1, "cluster 0 active backlog")
 		require.InDelta(t, 0, totals1[metrics.PassiveNamespaceStateTagValue], 0.1, "cluster 1 passive backlog")
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Partitions reload with the new tag on their next access. Load each root partition directly, which
 	// also loads its child partitions.
@@ -283,7 +283,7 @@ func (s *FunctionalClustersTestSuite) TestNamespaceFailover_BacklogMetricsFollow
 	await.Require(testcore.NewContext(), s.T(), func(t *await.T) {
 		requireBacklog(t, 0, 0, numWorkflows)
 		requireBacklog(t, 1, numWorkflows, 0)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 }
 
 func (s *FunctionalClustersTestSuite) TestSimpleWorkflowFailover() {
@@ -2246,7 +2246,7 @@ func (s *FunctionalClustersTestSuite) TestActivityHeartbeatFailover() {
 		require.NoError(t, payloads.Decode(heartbeatPayload, &heartbeatValue))
 		require.Equal(t, expectedHeartbeatValue, heartbeatValue)
 		require.Equal(t, enumspb.TIMEOUT_TYPE_HEARTBEAT, pendingActivities[0].GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType())
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 
 	// start worker1
 	worker1.RegisterWorkflow(testWorkflowFn)
@@ -2919,14 +2919,14 @@ func (s *FunctionalClustersTestSuite) TestForceMigration_ClosedWorkflow_Sharded(
 	// Verify all wf in ns is now available in cluster2
 	client1, worker1 := s.newClientAndWorker(s.clusters[1].Host().FrontendGRPCAddress(), namespace, taskqueue, "worker1")
 	verify := func(wfID string, expectedRunID string) {
-		await.RequireTruef(s.T(), func() bool {
+		await.RequireTrue(s.T(), func() bool {
 			desc1, err := client1.DescribeWorkflowExecution(testCtx, wfID, "")
 			if err != nil {
 				return false
 			}
 			return desc1.WorkflowExecutionInfo.Execution.RunId == expectedRunID &&
 				desc1.WorkflowExecutionInfo.Status == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-		}, 15*time.Second, 200*time.Millisecond, "workflow %s should be replicated to cluster2", wfID)
+		}, await.Timeout(15*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("workflow %s should be replicated to cluster2", wfID))
 	}
 	verify(workflowID, run1.GetRunID())
 
@@ -2953,13 +2953,13 @@ func (s *FunctionalClustersTestSuite) TestForceMigration_ClosedWorkflow_Sharded(
 	err = resetRun.Get(testCtx, nil)
 	s.NoError(err)
 
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		descResp, err := client1.DescribeWorkflowExecution(testCtx, workflowID, resetResp.GetRunId())
 		if err != nil {
 			return false
 		}
 		return descResp.GetWorkflowExecutionInfo().Status == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, 15*time.Second, 200*time.Millisecond, "reset workflow should be visible on cluster2")
+	}, await.Timeout(15*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("reset workflow should be visible on cluster2"))
 }
 
 // TestForceMigration_ResetWorkflow_Sharded is the sharded-variant

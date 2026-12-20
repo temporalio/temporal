@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	taskqueue "go.temporal.io/server/api/taskqueue/v1"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -38,6 +39,18 @@ func NewMocklimiterTx(ctrl *gomock.Controller) *MocklimiterTx {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MocklimiterTx) EXPECT() *MocklimiterTxMockRecorder {
 	return m.recorder
+}
+
+// applyHint mocks base method.
+func (m *MocklimiterTx) applyHint(arg0 *taskqueue.LimiterHint) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "applyHint", arg0)
+}
+
+// applyHint indicates an expected call of applyHint.
+func (mr *MocklimiterTxMockRecorder) applyHint(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "applyHint", reflect.TypeOf((*MocklimiterTx)(nil).applyHint), arg0)
 }
 
 // cancelCheck mocks base method.
@@ -102,6 +115,34 @@ func (m *MocklimiterTx) commit(arg0 context.Context) error {
 func (mr *MocklimiterTxMockRecorder) commit(arg0 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "commit", reflect.TypeOf((*MocklimiterTx)(nil).commit), arg0)
+}
+
+// hint mocks base method.
+func (m *MocklimiterTx) hint() *taskqueue.LimiterHint {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "hint")
+	ret0, _ := ret[0].(*taskqueue.LimiterHint)
+	return ret0
+}
+
+// hint indicates an expected call of hint.
+func (mr *MocklimiterTxMockRecorder) hint() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "hint", reflect.TypeOf((*MocklimiterTx)(nil).hint))
+}
+
+// ref mocks base method.
+func (m *MocklimiterTx) ref() *taskqueue.LimiterRef {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ref")
+	ret0, _ := ret[0].(*taskqueue.LimiterRef)
+	return ret0
+}
+
+// ref indicates an expected call of ref.
+func (mr *MocklimiterTxMockRecorder) ref() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ref", reflect.TypeOf((*MocklimiterTx)(nil).ref))
 }
 
 // reserve mocks base method.

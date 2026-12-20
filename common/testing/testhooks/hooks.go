@@ -9,15 +9,9 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/rpc/grpcfaults"
-	"go.temporal.io/server/common/rpc/httpfaults"
 	historytasks "go.temporal.io/server/service/history/tasks"
-	testxhooks "go.temporal.io/testx/testhooks"
-	"go.uber.org/fx"
-)
-
-var Module = fx.Options(
-	fx.Provide(NewTestHooks),
+	matchinghooks "go.temporal.io/server/service/matching/hooks"
+	testxhooks "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // HistoryPassiveReplicationTestHook defines the test-only seams used to replace an
@@ -33,7 +27,7 @@ type HistoryPassiveReplicationTestHook interface {
 // Test hook keys with their return type and scope.
 // Try to avoid global scope as it requires a dedicated test cluster.
 var (
-	MatchingDisableSyncMatch                    = testxhooks.NewKey[bool, namespace.ID]()
+	MatchingTaskHookFactory                     = testxhooks.NewKey[matchinghooks.TaskHookFactory, namespace.ID]()
 	MatchingLBForceReadPartition                = testxhooks.NewKey[int, namespace.ID]()
 	MatchingLBForceWritePartition               = testxhooks.NewKey[int, namespace.ID]()
 	UpdateWithStartInBetweenLockAndStart        = testxhooks.NewKey[func(), namespace.ID]()
@@ -42,6 +36,7 @@ var (
 	MatchingIgnoreRoutingConfigRevisionCheck    = testxhooks.NewKey[bool, namespace.ID]()
 	MatchingDeploymentRegisterErrorBackoff      = testxhooks.NewKey[time.Duration, namespace.ID]()
 	MatchingForwardTaskDelay                    = testxhooks.NewKey[time.Duration, namespace.ID]()
+	MatchingSingleSessionAssignmentError        = testxhooks.NewKey[func(workflowID string) error, namespace.ID]()
 	HistoryReplicationTaskInterceptor           = testxhooks.NewGlobalKey[func(*replicationspb.ReplicationTask, func() error) error]()
 	HistoryReplicationTaskConversionInterceptor = testxhooks.NewKey[func(historytasks.Task, func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error), namespace.ID]()
 	HistoryReplicationDLQWriteInterceptor       = testxhooks.NewGlobalKey[func(*persistencespb.ReplicationTaskInfo, func() error) error]()
@@ -52,21 +47,9 @@ var (
 	// test stack for one namespace. Production builds always report it as unset.
 	HistoryPassiveReplicationTest       = testxhooks.NewKey[HistoryPassiveReplicationTestHook, namespace.ID]()
 	HistoryDLQTaskDeleteInterceptor     = testxhooks.NewGlobalKey[func(context.Context, *historyservice.DeleteDLQTasksRequest, func(context.Context, *historyservice.DeleteDLQTasksRequest) (*historyservice.DeleteDLQTasksResponse, error)) (*historyservice.DeleteDLQTasksResponse, error)]()
+	HistoryDLQErrorRulesPublished       = testxhooks.NewGlobalKey[func()]()
 	NamespaceReplicationTaskInterceptor = testxhooks.NewKey[func(context.Context, *replicationspb.NamespaceTaskAttributes, func() error) error, namespace.Name]()
 	// NamespaceReplicationBeforeLocalCommit injects a test failure after the
 	// metadata write succeeds but before the CHASM component commit begins.
-	NamespaceReplicationBeforeLocalCommit     = testxhooks.NewKey[func(context.Context) error, namespace.Name]()
-	GRPCRequestFaultGeneratorByNamespaceID    = testxhooks.NewKey[grpcfaults.RequestCallback, namespace.ID]()
-	GRPCRequestFaultGeneratorByNamespaceName  = testxhooks.NewKey[grpcfaults.RequestCallback, namespace.Name]()
-	GRPCResponseFaultGeneratorByNamespaceID   = testxhooks.NewKey[grpcfaults.ResponseCallback, namespace.ID]()
-	GRPCResponseFaultGeneratorByNamespaceName = testxhooks.NewKey[grpcfaults.ResponseCallback, namespace.Name]()
-	HTTPRequestFaultGeneratorByNamespaceID    = testxhooks.NewKey[httpfaults.RequestCallback, namespace.ID]()
-	HTTPRequestFaultGeneratorByNamespaceName  = testxhooks.NewKey[httpfaults.RequestCallback, namespace.Name]()
-	HTTPResponseFaultGeneratorByNamespaceID   = testxhooks.NewKey[httpfaults.ResponseCallback, namespace.ID]()
-	HTTPResponseFaultGeneratorByNamespaceName = testxhooks.NewKey[httpfaults.ResponseCallback, namespace.Name]()
-)
-
-const (
-	ScopeNamespace = testxhooks.ScopeValue
-	ScopeGlobal    = testxhooks.ScopeGlobal
+	NamespaceReplicationBeforeLocalCommit = testxhooks.NewKey[func(context.Context) error, namespace.Name]()
 )

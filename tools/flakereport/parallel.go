@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/github"
+	"go.temporal.io/testx/junit"
 )
 
 // ArtifactJob represents a job to download and process an artifact

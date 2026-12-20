@@ -200,6 +200,22 @@ func TestStartNexusOperation_AttachAfterClosed(t *testing.T) {
 		require.Equal(t, 1, links)
 	})
 
+	t.Run("AllowDuplicateFailedOnlyStartsNewRun", func(t *testing.T) {
+		h, ctx := newStartTestHandler(t)
+
+		first, err := startWithAttach(ctx, h, "request-1",
+			enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING)
+		require.NoError(t, err)
+		terminateOperation(ctx, t, h, first.GetRunId())
+
+		resp, err := startWithAttach(ctx, h, "request-2",
+			enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_USE_EXISTING)
+		require.NoError(t, err)
+		require.True(t, resp.GetStarted())
+	})
+
 	t.Run("RejectDuplicateFails", func(t *testing.T) {
 		h, ctx := newStartTestHandler(t)
 
@@ -219,4 +235,48 @@ func TestStartNexusOperation_AttachAfterClosed(t *testing.T) {
 		require.Equal(t, 1, cbs)
 		require.Equal(t, 1, links)
 	})
+}
+
+func TestStartNexusOperation_UnsupportedIDPolicy(t *testing.T) {
+	tests := []struct {
+		name           string
+		reusePolicy    enumspb.NexusOperationIdReusePolicy
+		conflictPolicy enumspb.NexusOperationIdConflictPolicy
+		wantErr        string
+	}{
+		{
+			name:           "UnknownReusePolicy",
+			reusePolicy:    enumspb.NexusOperationIdReusePolicy(99),
+			conflictPolicy: enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_FAIL,
+			wantErr:        "unsupported ID reuse policy: 99",
+		},
+		{
+			name:           "UnspecifiedReusePolicy",
+			reusePolicy:    enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_UNSPECIFIED,
+			conflictPolicy: enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_FAIL,
+			wantErr:        "unsupported ID reuse policy: Unspecified",
+		},
+		{
+			name:           "UnknownConflictPolicy",
+			reusePolicy:    enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			conflictPolicy: enumspb.NexusOperationIdConflictPolicy(99),
+			wantErr:        "unsupported ID conflict policy: 99",
+		},
+		{
+			name:           "UnspecifiedConflictPolicy",
+			reusePolicy:    enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			conflictPolicy: enumspb.NEXUS_OPERATION_ID_CONFLICT_POLICY_UNSPECIFIED,
+			wantErr:        "unsupported ID conflict policy: Unspecified",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ctx := newStartTestHandler(t)
+
+			_, err := startWithAttach(ctx, h, "request-1", tc.reusePolicy, tc.conflictPolicy)
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/callbacks"
 	commonlinks "go.temporal.io/server/common/links"
@@ -68,6 +69,8 @@ type InvocationData struct {
 	Header map[string]string
 	// NexusLinks are the links to the caller(s) that scheduled this operation.
 	NexusLinks []nexus.Link
+	// Principal is the authenticated caller that scheduled the operation.
+	Principal *commonpb.Principal
 }
 
 // TaskGroupName groups invocation and cancellation together for the outbound queue
@@ -83,7 +86,7 @@ type OperationStore interface {
 	OnNexusOperationCompleted(ctx chasm.MutableContext, operation *Operation, result *commonpb.Payload, links []*commonpb.Link) error
 	OnNexusOperationCancellationCompleted(ctx chasm.MutableContext, operation *Operation) error
 	OnNexusOperationCancellationFailed(ctx chasm.MutableContext, operation *Operation, cause *failurepb.Failure) error
-	// NexusOperationInvocationData loads invocation data (Input, Header, NexusLinks) from the scheduled history event.
+	// NexusOperationInvocationData loads invocation data (Input, Header, NexusLinks, Principal) from the scheduled history event.
 	NexusOperationInvocationData(ctx chasm.Context, operation *Operation) (InvocationData, error)
 	WorkflowTypeName() string
 }
@@ -114,6 +117,16 @@ type Operation struct {
 // NewOperation creates a new Operation component with the given persisted state.
 func NewOperation(state *nexusoperationpb.OperationState) *Operation {
 	return &Operation{OperationState: state}
+}
+
+// AllowsTimeSkipping reports whether the operation has no in-flight work that must complete before
+// workflow time can advance.
+func (o *Operation) AllowsTimeSkipping(ctx chasm.Context) bool {
+	if o.GetStatus() != nexusoperationpb.OPERATION_STATUS_BACKING_OFF {
+		return false
+	}
+	_, cancellationRequested := o.Cancellation.TryGet(ctx)
+	return !cancellationRequested
 }
 
 func newStandaloneOperation(
@@ -373,6 +386,7 @@ func (o *Operation) loadStartArgs(
 					RunId:       ctx.ExecutionKey().RunID,
 				}),
 			},
+			Principal: ctx.ExecutionInfo().StartedByPrincipal,
 		}
 	}
 
@@ -396,6 +410,7 @@ func (o *Operation) loadStartArgs(
 		header:                 maps.Clone(invocationData.Header),
 		nexusLinks:             invocationData.NexusLinks,
 		serializedRef:          serializedRef,
+		principal:              common.CloneProto(invocationData.Principal),
 	}, nil
 }
 

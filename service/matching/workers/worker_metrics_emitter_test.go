@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -343,9 +344,9 @@ func TestEmitWorkerConfigEvent(t *testing.T) {
 	require.Len(t, eventLogger.records, 1)
 	require.Equal(t, "worker_config", eventLogger.records[0].EventName())
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "ns", attrs["namespace"].AsString())
@@ -383,11 +384,11 @@ func TestEmitWorkerConfigEvent(t *testing.T) {
 	require.Equal(t, "s3", drivers[0].AsString())
 }
 
-// otelMapToStringMap converts an OTEL MapValue to a map[string]string for test assertions.
-func otelMapToStringMap(v otellog.Value) map[string]string {
+// otelMapToStringMap converts an OTEL map value to a map[string]string for test assertions.
+func otelMapToStringMap(v attribute.Value) map[string]string {
 	m := map[string]string{}
 	for _, kv := range v.AsMap() {
-		m[kv.Key] = kv.Value.AsString()
+		m[string(kv.Key)] = kv.Value.AsString()
 	}
 	return m
 }
@@ -402,9 +403,9 @@ func TestEmitWorkerConfigEventNoEnvironment(t *testing.T) {
 
 	emitWorkerConfigEvent(eventLogger, namespace.Name("ns"), hb)
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	// Without environment, os and architecture should be "unknown" (not empty)
@@ -429,9 +430,9 @@ func TestEmitWorkerConfigEventMacOS(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "macos", attrs["os"].AsString())
@@ -458,9 +459,9 @@ func TestEmitWorkerConfigEventWindows(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "windows", attrs["os"].AsString())
@@ -484,9 +485,9 @@ func TestEmitWorkerConfigEventHostingEnvironmentVersion(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	envs := otelMapToStringMap(attrs["hosting_environments"])
@@ -506,14 +507,14 @@ func singleEventAttrs(t *testing.T, logger *captureEventLogger) map[string]any {
 	t.Helper()
 	require.Len(t, logger.records, 1)
 	attrs := map[string]any{}
-	logger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		switch kv.Value.Kind() {
-		case otellog.KindInt64:
-			attrs[kv.Key] = kv.Value.AsInt64()
-		case otellog.KindString:
-			attrs[kv.Key] = kv.Value.AsString()
+	logger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		switch kv.Value.Type() {
+		case attribute.INT64:
+			attrs[string(kv.Key)] = kv.Value.AsInt64()
+		case attribute.STRING:
+			attrs[string(kv.Key)] = kv.Value.AsString()
 		default:
-			attrs[kv.Key] = kv.Value
+			attrs[string(kv.Key)] = kv.Value
 		}
 		return true
 	})

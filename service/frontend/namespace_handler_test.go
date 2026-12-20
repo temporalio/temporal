@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -23,6 +24,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/archiver/provider"
+	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
@@ -35,6 +37,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -122,6 +125,8 @@ func (s *namespaceHandlerCommonSuite) SetupTest() {
 		s.mockNamespaceReplicator,
 		s.archivalMetadata,
 		s.mockArchiverProvider,
+		nil,
+		nil,
 		s.fakeClock,
 		s.config,
 		nil,
@@ -396,7 +401,7 @@ func (s *namespaceHandlerCommonSuite) TestDeprecateNamespaceEventUsesPersistedAf
 	s.Require().Len(eventLogger.records, 1)
 
 	var detailsJSON string
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			detailsJSON = kv.Value.AsString()
 		}
@@ -721,8 +726,10 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationNexusHandlerCallbacks)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
-	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
+	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscaling)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowTaskCompletionPagination)
@@ -740,6 +747,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.config.Activity.Enabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
+	s.config.EnableBatchOperationsForStandaloneNexusOperations = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.BlobSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(1024)
 	s.config.MemoSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(512)
 	s.config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(false)
@@ -760,6 +768,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.True(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivities)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -768,14 +777,100 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Equal(int64(512), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(4096), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)
 
+	// NexusHandler callbacks on standalone Nexus operations require both standalone Nexus operations and the
+	// NexusHandler callback kind to be enabled.
+	for _, tc := range []struct {
+		standaloneEnabled bool
+		kinds             []callbacks.Kind
+		expected          bool
+	}{
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus}, expected: false},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus, callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: false, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: false},
+	} {
+		s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+		s.config.StandaloneNexusOperationEnabledCallbackKinds = dc.GetTypedPropertyFnFilteredByNamespace(tc.kinds)
+		resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+			Namespace: "ns",
+		})
+		s.Require().NoError(err)
+		s.Equal(tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetStandaloneNexusOperationNexusHandlerCallbacks(),
+			"standaloneEnabled=%v kinds=%v", tc.standaloneEnabled, tc.kinds)
+	}
+
 	s.config.Activity.StartDelayEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.Activity.EnableStandaloneActivityOperatorCommands = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.EnableBatchOperationsForStandaloneActivities = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
 		Namespace: "ns",
 	})
 	s.Require().NoError(err)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityStartDelay)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityOperatorCommands)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+
+	s.config.EnableBatcher = dc.GetBoolPropertyFnFilteredByNamespace(false)
+	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+		Namespace: "ns",
+	})
+	s.Require().NoError(err)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+}
+
+func TestDescribeNamespaceWorkflowUpdateCallbacks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                   string
+		chasmEnabled           bool
+		chasmCallbacksEnabled  bool
+		updateCallbacksEnabled bool
+		expected               bool
+	}{
+		{name: "all disabled"},
+		{name: "only CHASM enabled", chasmEnabled: true},
+		{name: "only CHASM callbacks enabled", chasmCallbacksEnabled: true},
+		{name: "only Update callbacks enabled", updateCallbacksEnabled: true},
+		{name: "CHASM disabled", chasmCallbacksEnabled: true, updateCallbacksEnabled: true},
+		{name: "CHASM callbacks disabled", chasmEnabled: true, updateCallbacksEnabled: true},
+		{name: "Update callbacks disabled", chasmEnabled: true, chasmCallbacksEnabled: true},
+		{name: "all enabled", chasmEnabled: true, chasmCallbacksEnabled: true, updateCallbacksEnabled: true, expected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tv := testvars.New(t)
+			collection := dc.NewCollection(dc.StaticClient{
+				dc.EnableChasm.Key():                   tc.chasmEnabled,
+				dc.EnableCHASMCallbacks.Key():          tc.chasmCallbacksEnabled,
+				dc.EnableWorkflowUpdateCallbacks.Key(): tc.updateCallbacksEnabled,
+			}, log.NewNoopLogger())
+			metadataMgr := persistence.NewMockMetadataManager(gomock.NewController(t))
+			metadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{
+				Name: tv.NamespaceName().String(),
+			}).Return(&persistence.GetNamespaceResponse{
+				Namespace: &persistencespb.NamespaceDetail{
+					Info:              &persistencespb.NamespaceInfo{Name: tv.NamespaceName().String()},
+					Config:            &persistencespb.NamespaceConfig{},
+					ReplicationConfig: &persistencespb.NamespaceReplicationConfig{},
+				},
+			}, nil)
+			handler := &namespaceHandler{
+				metadataMgr: metadataMgr,
+				config:      NewConfig(collection, 1024),
+			}
+
+			resp, err := handler.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{
+				Namespace: tv.NamespaceName().String(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetWorkflowUpdateCallbacks())
+		})
+	}
 }
 
 func (s *namespaceHandlerCommonSuite) TestRegisterNamespace_WithOneCluster() {
@@ -2174,7 +2269,7 @@ func (s *namespaceHandlerCommonSuite) TestCreateWorkflowRule_Acceptance() {
 	s.Require().Len(eventLogger.records, 1)
 
 	var detailsJSON string
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			detailsJSON = kv.Value.AsString()
 		}
@@ -2672,6 +2767,7 @@ func (s *namespaceHandlerCommonSuite) TestValidateStateUpdate_SoftDeleted() {
 		newState        enumspb.NamespaceState
 		handover        bool
 		allowSoftDelete bool
+		allowRestore    bool
 		expectedErr     error
 	}{
 		{name: "soft delete", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true},
@@ -2681,6 +2777,9 @@ func (s *namespaceHandlerCommonSuite) TestValidateStateUpdate_SoftDeleted() {
 		{name: "system namespace", id: primitives.SystemNamespaceID, oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true, expectedErr: errSoftDeleteSystemNamespace},
 		{name: "handover", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, handover: true, allowSoftDelete: true},
 		{name: "out of soft deleted", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_REGISTERED, allowSoftDelete: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "restore", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_REGISTERED, allowRestore: true},
+		{name: "restore can't soft delete", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowRestore: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "restore can't delete", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_DELETED, allowRestore: true, expectedErr: errInvalidNamespaceStateUpdate},
 		{name: "soft deleted to deleted", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_DELETED, expectedErr: errInvalidNamespaceStateUpdate},
 	}
 	for _, tc := range testCases {
@@ -2697,7 +2796,7 @@ func (s *namespaceHandlerCommonSuite) TestValidateStateUpdate_SoftDeleted() {
 				&workflowservice.UpdateNamespaceRequest{
 					UpdateInfo: &namespacepb.UpdateNamespaceInfo{State: tc.newState},
 				},
-				tc.allowSoftDelete,
+				internalUpdateOptions{allowSoftDelete: tc.allowSoftDelete, allowRestore: tc.allowRestore},
 			)
 			switch {
 			case tc.handover:

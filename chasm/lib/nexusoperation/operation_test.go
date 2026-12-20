@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -28,6 +29,34 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestAllowsTimeSkipping(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		status           nexusoperationpb.OperationStatus
+		withCancellation bool
+		want             bool
+	}{
+		{name: "scheduled", status: nexusoperationpb.OPERATION_STATUS_SCHEDULED},
+		{name: "started", status: nexusoperationpb.OPERATION_STATUS_STARTED},
+		{name: "backing off", status: nexusoperationpb.OPERATION_STATUS_BACKING_OFF, want: true},
+		{name: "backing off with cancellation", status: nexusoperationpb.OPERATION_STATUS_BACKING_OFF, withCancellation: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			op := NewOperation(&nexusoperationpb.OperationState{Status: test.status})
+			if test.withCancellation {
+				op.Cancellation = chasm.NewComponentField[*Cancellation](nil, newCancellation(&nexusoperationpb.CancellationState{}))
+			}
+
+			require.Equal(t, test.want, op.AllowsTimeSkipping(&chasm.MockContext{}))
+		})
+	}
+}
 
 func TestRequestCancelDeduplicationAfterTerminalState(t *testing.T) {
 	const requestID = "cancel-request-id"
@@ -685,5 +714,121 @@ func TestDescribeCallerRPSThrottled(t *testing.T) {
 			require.Equal(t, tc.wantReason, info.BlockedReason)
 			require.Equal(t, tc.wantReason, info.CancellationInfo.BlockedReason)
 		})
+	}
+}
+
+func TestStandaloneOperationRecordsSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	principal := &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}
+	for _, tc := range []struct {
+		name          string
+		namespaceName string
+		library       *Library
+		wantPrincipal *commonpb.Principal
+	}{
+		{
+			name:          "enabled for namespace",
+			namespaceName: "enabled-ns",
+			library: newLibrary(libraryParams{
+				Config: &Config{
+					EnablePrincipalPropagation: func(ns string) bool { return ns == "enabled-ns" },
+				},
+				DynamicConfig: dynamicconfig.NewNoopCollection(),
+			}),
+			wantPrincipal: principal,
+		},
+		{
+			name:          "disabled for namespace",
+			namespaceName: "disabled-ns",
+			library: newLibrary(libraryParams{
+				Config: &Config{
+					EnablePrincipalPropagation: func(ns string) bool { return ns == "enabled-ns" },
+				},
+				DynamicConfig: dynamicconfig.NewNoopCollection(),
+			}),
+		},
+		{
+			name:          "nil library",
+			namespaceName: "enabled-ns",
+			library:       NewNilLibrary(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := log.NewNoopLogger()
+			registry := chasm.NewRegistry(logger)
+			require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+			require.NoError(t, registry.Register(tc.library))
+			backend := &chasm.MockNodeBackend{
+				HandleGetNamespaceEntry: func() *namespace.Namespace {
+					return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: tc.namespaceName}, nil, false, nil, 0)
+				},
+				HandleNextTransitionCount: func() int64 { return 1 },
+				HandleGetCurrentVersion:   func() int64 { return 1 },
+				HandleCurrentVersionedTransition: func() *persistencespb.VersionedTransition {
+					return &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1}
+				},
+			}
+			root := chasm.NewEmptyTree(registry, backend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
+			op := newTestOperation()
+			require.NoError(t, root.SetRootComponent(op))
+			mutation, err := root.CloseTransaction(headers.SetPrincipal(t.Context(), principal), true)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.wantPrincipal, mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes().GetStartedByPrincipal())
+		})
+	}
+}
+
+func TestOperationLoadsSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		principal *commonpb.Principal
+	}{
+		{name: "no recorded principal"},
+		{name: "legacy principal", principal: &commonpb.Principal{Type: "users", Name: "scheduler"}},
+		{name: "with auth context", principal: &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}},
+	} {
+		for _, scope := range []struct {
+			name       string
+			standalone bool
+		}{
+			{name: "workflow"},
+			{name: "standalone", standalone: true},
+		} {
+			t.Run(tc.name+"/"+scope.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := &chasm.MockContext{
+					HandleExecutionInfo: func() chasm.ExecutionInfo {
+						require.True(t, scope.standalone)
+						return chasm.ExecutionInfo{StartedByPrincipal: tc.principal}
+					},
+					HandleNamespaceEntry: func() *namespace.Namespace {
+						return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0)
+					},
+				}
+				op := newTestOperation()
+				op.RequestData = chasm.NewDataField(nil, &nexusoperationpb.OperationRequestData{})
+				if !scope.standalone {
+					op.Store = chasm.NewMockParentPtr[OperationStore](&mockStoreComponent{invocationData: InvocationData{Principal: tc.principal}})
+				}
+				cancellation := newCancellation(&nexusoperationpb.CancellationState{})
+				cancellation.Operation = chasm.NewMockParentPtr(op)
+
+				start, err := op.loadStartArgs(ctx, nil)
+				require.NoError(t, err)
+				cancel, err := cancellation.loadArgs(ctx, nil)
+				require.NoError(t, err)
+				protorequire.ProtoEqual(t, tc.principal, start.principal)
+				protorequire.ProtoEqual(t, tc.principal, cancel.principal)
+				if tc.principal != nil {
+					require.NotSame(t, tc.principal, start.principal)
+					require.NotSame(t, tc.principal, cancel.principal)
+				}
+			})
+		}
 	}
 }

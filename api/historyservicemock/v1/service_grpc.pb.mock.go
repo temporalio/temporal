@@ -1463,6 +1463,26 @@ func (mr *MockHistoryServiceClientMockRecorder) TerminateWorkflowExecution(ctx, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TerminateWorkflowExecution", reflect.TypeOf((*MockHistoryServiceClient)(nil).TerminateWorkflowExecution), varargs...)
 }
 
+// UnbindSession mocks base method.
+func (m *MockHistoryServiceClient) UnbindSession(ctx context.Context, in *historyservice.UnbindSessionRequest, opts ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "UnbindSession", varargs...)
+	ret0, _ := ret[0].(*historyservice.UnbindSessionResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockHistoryServiceClientMockRecorder) UnbindSession(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockHistoryServiceClient)(nil).UnbindSession), varargs...)
+}
+
 // UnpauseActivity mocks base method.
 func (m *MockHistoryServiceClient) UnpauseActivity(ctx context.Context, in *historyservice.UnpauseActivityRequest, opts ...grpc.CallOption) (*historyservice.UnpauseActivityResponse, error) {
 	m.ctrl.T.Helper()
@@ -2827,6 +2847,21 @@ func (m *MockHistoryServiceServer) TerminateWorkflowExecution(arg0 context.Conte
 func (mr *MockHistoryServiceServerMockRecorder) TerminateWorkflowExecution(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TerminateWorkflowExecution", reflect.TypeOf((*MockHistoryServiceServer)(nil).TerminateWorkflowExecution), arg0, arg1)
+}
+
+// UnbindSession mocks base method.
+func (m *MockHistoryServiceServer) UnbindSession(arg0 context.Context, arg1 *historyservice.UnbindSessionRequest) (*historyservice.UnbindSessionResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnbindSession", arg0, arg1)
+	ret0, _ := ret[0].(*historyservice.UnbindSessionResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockHistoryServiceServerMockRecorder) UnbindSession(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockHistoryServiceServer)(nil).UnbindSession), arg0, arg1)
 }
 
 // UnpauseActivity mocks base method.

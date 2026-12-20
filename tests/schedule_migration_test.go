@@ -199,7 +199,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2AlreadyExists() {
 		)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// The V2 schedule should still exist and be describable after migration.
 	_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -314,7 +314,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1BlockedOnlyByRun
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, closedSentinel.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 	s.Equal(dummy.DummyWFTypeName, closedSentinel.GetWorkflowExecutionInfo().GetType().GetName())
 
 	_, err = env.AdminClient().MigrateSchedule(ctx, &adminservice.MigrateScheduleRequest{
@@ -334,7 +334,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1BlockedOnlyByRun
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, migrated.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 	s.Equal(scheduler.WorkflowType, migrated.GetWorkflowExecutionInfo().GetType().GetName())
 }
 
@@ -402,9 +402,9 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2RetriesAfterSent
 	v1WorkflowID := scheduler.WorkflowIDPrefix + sid
 
 	// Keep the scheduler timerless so it cannot retry migration until the test wakes it.
-	createSchedule(ctx, s.T(), env, sid, &schedulepb.Schedule{
+	env.createSchedule(ctx, s.T(), sid, &schedulepb.Schedule{
 		Spec:   intervalSpec(noOpInterval),
-		Action: startWorkflowAction(env, wid, wt),
+		Action: env.startWorkflowAction(wid, wt),
 		State:  &schedulepb.ScheduleState{Paused: true},
 	})
 
@@ -422,7 +422,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2RetriesAfterSent
 		)
 		s.NoError(err)
 		s.Greater(desc.GetWorkflowExecutionInfo().GetHistoryLength(), int64(3))
-	}, awaitTimeout, pollInterval)
+	}, await.Timeout(awaitTimeout))
 
 	sentinelResp, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
 		Namespace: nsName,
@@ -477,7 +477,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2RetriesAfterSent
 
 	env.OverrideDynamicConfig(dynamicconfig.EnableCHASMSchedulerMigration, true)
 	// A patch signal wakes the paused V1 scheduler without starting an action.
-	patchSchedule(ctx, s.T(), env, sid, &schedulepb.SchedulePatch{Pause: "wake migration blocked by sentinel"})
+	env.patchSchedule(ctx, s.T(), sid, &schedulepb.SchedulePatch{Pause: "wake migration blocked by sentinel"})
 
 	var failureTypes []string
 	var succeededMarkers int
@@ -486,7 +486,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2RetriesAfterSent
 		failureTypes, succeededMarkers, markerErr = migrationMarkerOutcomes(s.Context())
 		s.NoError(markerErr)
 		s.Len(failureTypes, 1)
-	}, awaitTimeout, pollInterval)
+	}, await.Timeout(awaitTimeout))
 	s.NoError(markerErr)
 	s.Equal([]string{util.ErrorType(serviceerror.NewUnavailable(""))}, failureTypes)
 	s.Zero(succeededMarkers)
@@ -501,14 +501,14 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2RetriesAfterSent
 	})
 	s.NoError(err)
 
-	patchSchedule(ctx, s.T(), env, sid, &schedulepb.SchedulePatch{Pause: "wake migration after sentinel deletion"})
-	awaitV1SchedulerCompleted(ctx, s.T(), env, sid)
+	env.patchSchedule(ctx, s.T(), sid, &schedulepb.SchedulePatch{Pause: "wake migration after sentinel deletion"})
+	env.awaitV1SchedulerCompleted(ctx, s.T(), sid)
 
 	failureTypes, succeededMarkers, err = migrationMarkerOutcomes(ctx)
 	s.NoError(err)
 	s.Equal([]string{util.ErrorType(serviceerror.NewUnavailable(""))}, failureTypes)
 	s.Equal(1, succeededMarkers)
-	requireV2ScheduleExists(ctx, s.T(), env, sid)
+	env.requireV2ScheduleExists(ctx, s.T(), sid)
 }
 
 func (s *ScheduleMigrationTestSuite) TestMigrateToWorkflowBlockedByCHASMSentinel() {
@@ -620,7 +620,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDynamicConfig() {
 		)
 		s.NoError(err)
 		s.Greater(desc.GetWorkflowExecutionInfo().GetHistoryLength(), int64(3))
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// V1 workflow should automatically migrate due to dynamic config and complete.
 	s.Await(func(s *ScheduleMigrationTestSuite) {
@@ -636,7 +636,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDynamicConfig() {
 		)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// V2 schedule should now exist.
 	_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -724,7 +724,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2() {
 		)
 		s.NoError(err)
 		s.Greater(desc.GetWorkflowExecutionInfo().GetHistoryLength(), int64(3))
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Issue migration from V1 to V2.
 	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
@@ -752,7 +752,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2() {
 		)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	v2Desc, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 		ctx,
@@ -777,7 +777,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2() {
 		})
 		s.NoError(err)
 		s.Len(listResp.GetSchedules(), 1)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 	s.Equal(sid, listResp.GetSchedules()[0].GetScheduleId())
 	s.Equal(schSAKeyword.Data, listResp.GetSchedules()[0].GetSearchAttributes().GetIndexedFields()[csaKeyword].GetData())
 }
@@ -815,7 +815,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 		return nil
 	}, workflow.RegisterOptions{Name: wt})
 
-	action := startWorkflowAction(env, wid, wt)
+	action := env.startWorkflowAction(wid, wt)
 	action.GetStartWorkflow().Input = &commonpb.Payloads{Payloads: []*commonpb.Payload{actionInput}}
 
 	schedule := &schedulepb.Schedule{
@@ -849,11 +849,11 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 		Memo: &commonpb.Memo{Fields: map[string]*commonpb.Payload{"round-trip": memoValue}},
 	})
 	s.NoError(err)
-	runningWfID := awaitRunningAction(ctx, s.T(), env, sid)
+	runningWfID := env.awaitRunningAction(ctx, s.T(), sid)
 
 	var predecessorRunID string
 	var successorRunID string
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, descErr := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: nsName,
 			Execution: &commonpb.WorkflowExecution{WorkflowId: runningWfID},
@@ -869,7 +869,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 		s.NotEmpty(history.GetHistory().GetEvents())
 		predecessorRunID = history.GetHistory().GetEvents()[0].GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId()
 		s.NotEmpty(predecessorRunID)
-	}, 30*time.Second, 500*time.Millisecond, "immediate action should continue as new and leave its successor running")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("immediate action should continue as new and leave its successor running"))
 
 	// Routing is disabled, so this frontend DescribeSchedule reads V1 state.
 	var before *workflowservice.DescribeScheduleResponse
@@ -879,7 +879,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 			ScheduleId: sid,
 		})
 		s.NoError(err)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 	s.Len(before.GetInfo().GetRunningWorkflows(), 1)
 	s.Equal(predecessorRunID, before.GetInfo().GetRunningWorkflows()[0].GetRunId(),
 		"V1 should retain the predecessor run ID after the action continues as new")
@@ -897,15 +897,15 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 		RequestId:  uuid.NewString(),
 	})
 	s.NoError(err)
-	awaitV1SchedulerCompleted(ctx, s.T(), env, sid)
+	env.awaitV1SchedulerCompleted(ctx, s.T(), sid)
 
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, descErr := env.SdkClient().DescribeWorkflowExecution(s.Context(), runningWfID, successorRunID)
 		s.NoError(descErr)
 		s.Len(desc.Callbacks, 1)
 		s.Equal(enumspb.CALLBACK_STATE_STANDBY, desc.Callbacks[0].State)
 		s.Equal(chasm.NexusCompletionHandlerURL, desc.Callbacks[0].Callback.GetNexus().GetUrl())
-	}, 30*time.Second, 500*time.Millisecond, "migration should attach the scheduler callback to the open successor run")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("migration should attach the scheduler callback to the open successor run"))
 
 	var v2 *schedulerpb.DescribeScheduleResponse
 	s.Await(func(s *ScheduleMigrationTestSuite) {
@@ -917,7 +917,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 			},
 		)
 		s.NoError(err)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// V2 -> V1.
 	// Prevent the restored V1 scheduler from automatically migrating back to V2.
@@ -939,7 +939,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 			ScheduleId: sid,
 		})
 		s.NoError(err)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Conflict tokens use different byte order in V1 and V2, but every leg must
 	// preserve their numeric value.
@@ -952,33 +952,19 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 	s.Equal(beforeToken, v2Token)
 	s.Equal(beforeToken, afterToken)
 
-	// TODO: This is likely a migration bug. Preserve a running action's original
-	// timestamps by joining V1 RunningWorkflows with its matching RecentActions
-	// entry. Today that entry is deduplicated and the timestamps are replaced with
-	// migration time. Characterize that known loss until it is fixed.
+	// Migration preserves a running action's original timestamps by joining V1
+	// RunningWorkflows with its matching RecentActions entry.
 	s.Len(before.GetInfo().GetRecentActions(), 1)
 	s.Len(after.GetInfo().GetRecentActions(), 1)
-	s.NotEqual(
-		before.GetInfo().GetRecentActions()[0].GetScheduleTime().AsTime(),
-		after.GetInfo().GetRecentActions()[0].GetScheduleTime().AsTime(),
-	)
-	s.NotEqual(
-		before.GetInfo().GetRecentActions()[0].GetActualTime().AsTime(),
-		after.GetInfo().GetRecentActions()[0].GetActualTime().AsTime(),
-	)
 
-	// FutureActionTimes is regenerated. Exclude it and the known timestamp loss
-	// above from the otherwise complete state comparison.
+	// FutureActionTimes is regenerated. Exclude it from the otherwise complete
+	// state comparison.
 	want := common.CloneProto(before)
 	got := common.CloneProto(after)
 	want.ConflictToken = nil
 	got.ConflictToken = nil
 	want.Info.FutureActionTimes = nil
 	got.Info.FutureActionTimes = nil
-	want.Info.RecentActions[0].ScheduleTime = nil
-	got.Info.RecentActions[0].ScheduleTime = nil
-	want.Info.RecentActions[0].ActualTime = nil
-	got.Info.RecentActions[0].ActualTime = nil
 	s.ProtoEqual(want, got)
 }
 
@@ -1088,7 +1074,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1() {
 			},
 		)
 		s.ErrorAs(chasmErr, &failedPreconditionErr)
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Wait for the V1 system scheduler workflow to be running.
 	sysWorkflowID := scheduler.WorkflowIDPrefix + sid
@@ -1104,7 +1090,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1() {
 			},
 		)
 		s.NoError(descErr)
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Describe the V1 schedule via the frontend. With routing disabled, this
 	// goes directly to the V1 path. The per-namespace worker must pick up
@@ -1116,7 +1102,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1() {
 			ScheduleId: sid,
 		})
 		s.NoError(err)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	v1Schedule := v1Desc.GetSchedule()
 
@@ -1167,7 +1153,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1() {
 		})
 		s.NoError(err)
 		s.Len(listResp.GetSchedules(), 1)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 	s.Equal(sid, listResp.GetSchedules()[0].GetScheduleId())
 
 	// Custom SAs and memo must have carried over to the V1 schedule.
@@ -1315,7 +1301,7 @@ func (s *ScheduleMigrationTestSuite) TestCHASMScheduleDescribeAfterDisablingCrea
 			}
 		}
 		s.FailNow("schedule has not reached the expected migration state")
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	// Verify the schedule exists in CHASM by describing it directly through the
 	// scheduler client (history-only path that only goes to CHASM).
@@ -1346,7 +1332,7 @@ func (s *ScheduleMigrationTestSuite) TestCHASMScheduleDescribeAfterDisablingCrea
 			}
 		}
 		s.FailNow("schedule has not reached the expected migration state")
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 }
 
 // TestScheduleMigrationV2ToV1RoutingFallback verifies that after migrating a
@@ -1422,7 +1408,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1RoutingFallback(
 			},
 		)
 		s.ErrorAs(chasmErr, &failedPreconditionErr)
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Wait for the V1 workflow to be running and query handlers registered.
 	s.Await(func(s *ScheduleMigrationTestSuite) {
@@ -1431,7 +1417,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1RoutingFallback(
 			ScheduleId: sid,
 		})
 		s.NoError(descErr)
-	}, 30*time.Second, 500*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// With CHASM routing still enabled, DescribeSchedule through the frontend
 	// should succeed by falling through from the closed CHASM schedule to V1.
@@ -1477,7 +1463,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1RoutingFallback(
 		})
 		s.NoError(err)
 		s.True(descResp.GetSchedule().GetState().GetPaused())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// DeleteSchedule should also fall through to V1.
 	_, err = env.FrontendClient().DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{
@@ -1702,7 +1688,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2WithClosedV2() {
 		)
 		s.NoError(err)
 		s.Greater(desc.GetWorkflowExecutionInfo().GetHistoryLength(), int64(3))
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Issue migration from V1 to V2. The previously deleted CHASM execution
 	// does not block creation of a new one -- StartExecution succeeds because
@@ -1731,7 +1717,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2WithClosedV2() {
 		)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// The new V2 schedule should be describable.
 	_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -1819,7 +1805,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 		a := descResp.Info.RecentActions[0]
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, a.GetStartWorkflowStatus())
 		runningWfID = a.GetStartWorkflowResult().GetWorkflowId()
-	}, 15*time.Second, 500*time.Millisecond)
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Enable CHASM and migration, allowing it for schedules with running workflows.
 	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
@@ -1851,7 +1837,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 		)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 500*time.Millisecond)
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Describe the V2 schedule and verify no duplicate RunIds in RecentActions.
 	v2Desc, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -1962,7 +1948,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 		a := descResp.Info.RecentActions[0]
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, a.GetStartWorkflowStatus())
 		runningWfID = a.GetStartWorkflowResult().GetWorkflowId()
-	}, 15*time.Second, 500*time.Millisecond)
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Enable CHASM and migration; the running-workflow gate stays off, so only the
 	// running action workflow can defer migration here.
@@ -1993,10 +1979,10 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 
 	// Turn the gate on; auto-migration now proceeds even with the workflow running.
 	env.OverrideDynamicConfig(dynamicconfig.EnableCHASMSchedulerMigrationWithRunningWorkflows, true)
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		s.True(v1Migrated(s.Context()))
-	}, 15*time.Second, 500*time.Millisecond,
-		"migration should proceed once the gate allows running workflows")
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond),
+		await.Messagef("migration should proceed once the gate allows running workflows"))
 
 	// The V2 schedule should now exist.
 	_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -2375,8 +2361,8 @@ func (s *ScheduleMigrationTestSuite) TestPatchScheduleContextMetadata() {
 	})
 }
 
-func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
-	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
+func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ValidatesNamespaceState() {
+	env := newScheduleEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
 	nsID := env.NamespaceID().String()
 	nsName := env.Namespace().String()
 
@@ -2404,7 +2390,7 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		s.Run(tt.name, func(s *ScheduleMigrationTestSuite) {
 			ctx := testcore.NewContext()
 			sid := testcore.RandomizeStr("sched-migration-validation")
 			state := &schedulerpb.SchedulerState{
@@ -2436,9 +2422,9 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 				})
 			if tt.reject {
 				var invalidArgument *serviceerror.InvalidArgument
-				require.ErrorAs(t, err, &invalidArgument)
+				s.ErrorAs(err, &invalidArgument)
 			} else {
-				require.NoError(t, err)
+				s.NoError(err)
 			}
 
 			_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(ctx,
@@ -2451,9 +2437,9 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 				})
 			if tt.reject {
 				var notFound *serviceerror.NotFound
-				require.ErrorAs(t, err, &notFound)
+				s.ErrorAs(err, &notFound)
 			} else {
-				require.NoError(t, err)
+				s.NoError(err)
 			}
 		})
 	}
@@ -2513,7 +2499,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	sched := &schedulepb.Schedule{
 		Spec: &schedulepb.ScheduleSpec{
@@ -2597,7 +2583,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 	//   - The pending start, kicked off by ProcessBuffer once isRunning
 	//     resolves to false, then run to completion by the SDK worker.
 	var lastDesc *schedulerpb.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 			s.Context(),
 			&schedulerpb.DescribeScheduleRequest{
@@ -2608,7 +2594,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 		s.NoError(err)
 		lastDesc = desc
 		s.GreaterOrEqual(len(desc.GetFrontendResponse().GetInfo().GetRecentActions()), 2)
-	}, 30*time.Second, 500*time.Millisecond, "expected both running and pending starts to surface in RecentActions")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("expected both running and pending starts to surface in RecentActions"))
 
 	// Load-bearing assertion: the pending start must NOT have been dropped
 	// under SKIP overlap policy.
@@ -2656,7 +2642,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowR
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	now := time.Now().UTC()
 	_, err = env.GetTestCluster().SchedulerClient().CreateFromMigrationState(
@@ -2705,7 +2691,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowR
 	)
 	s.NoError(err)
 
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 			s.Context(),
 			&schedulerpb.DescribeScheduleRequest{
@@ -2722,8 +2708,8 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowR
 			}
 		}
 		s.FailNow("schedule has not reached the expected migration state")
-	}, 30*time.Second, 500*time.Millisecond,
-		"closed migrated failure must be recorded and pause the V2 schedule")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond),
+		await.Messagef("closed migrated failure must be recorded and pause the V2 schedule"))
 }
 
 // TestScheduleMigrationRolloutPercent verifies that
@@ -2815,9 +2801,9 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationRolloutPercent() {
 	}
 
 	// The accepted schedule's V1 workflow should complete (migrate to CHASM).
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, v1Status(s.Context(), migrateSID))
-	}, 30*time.Second, 500*time.Millisecond, "schedule %q should migrate to CHASM", migrateSID)
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("schedule %q should migrate to CHASM", migrateSID))
 
 	// And its CHASM-side description should be present.
 	_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{
@@ -2842,13 +2828,13 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationRolloutPercent() {
 		"schedule %q rejected by the rollout must not appear on the CHASM handler", stayV1SID)
 
 	// And the schedule should still be reachable through the public frontend.
-	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
+	s.Await(func(s *ScheduleMigrationTestSuite) {
 		_, err := env.FrontendClient().DescribeSchedule(s.Context(), &workflowservice.DescribeScheduleRequest{
 			Namespace:  nsName,
 			ScheduleId: stayV1SID,
 		})
 		s.NoError(err)
-	}, 15*time.Second, 250*time.Millisecond, "frontend DescribeSchedule should succeed for V1 schedule %q", stayV1SID)
+	}, await.Timeout(15*time.Second), await.PollBackoff(250*time.Millisecond), await.Messagef("frontend DescribeSchedule should succeed for V1 schedule %q", stayV1SID))
 }
 
 func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_GeneratorStarts() {
@@ -2919,7 +2905,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_Ge
 	s.Await(func(s *ScheduleMigrationTestSuite) {
 		_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(s.Context(), descReq)
 		s.NoError(err)
-	}, 6*time.Second, 100*time.Millisecond)
+	}, await.Timeout(6*time.Second))
 
 	// If generator.Generate() was never called, the idle task is never scheduled
 	// and the schedule stays open indefinitely. Closing proves the generator ran.
@@ -2927,7 +2913,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_Ge
 	s.Await(func(s *ScheduleMigrationTestSuite) {
 		_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(s.Context(), descReq)
 		s.ErrorAs(err, &closedErr)
-	}, 6*time.Second, 100*time.Millisecond)
+	}, await.Timeout(6*time.Second))
 }
 
 func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePreservesRunningWorkflowHistory() {
@@ -2952,13 +2938,13 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 
 	sched := &schedulepb.Schedule{
 		Spec:   &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(1 * time.Hour)}}},
-		Action: startWorkflowAction(env, wid, wt),
+		Action: env.startWorkflowAction(wid, wt),
 	}
-	createV1Schedule(ctx, s.T(), env, sid, sched, &schedulepb.SchedulePatch{
+	env.createV1Schedule(ctx, s.T(), sid, sched, &schedulepb.SchedulePatch{
 		TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{},
 	})
 
-	runningWfID := awaitRunningAction(ctx, s.T(), env, sid)
+	runningWfID := env.awaitRunningAction(ctx, s.T(), sid)
 
 	// Ensure the workflow gets unblocked at the end regardless of outcome, so a
 	// failing assertion doesn't leak a permanently-running execution.
@@ -2971,7 +2957,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 	}()
 
 	// Sanity: V1 never emits this event type before migration.
-	requireNoOptionsUpdatedEvent(ctx, s.T(), env, runningWfID)
+	env.requireNoOptionsUpdatedEvent(ctx, s.T(), runningWfID)
 
 	// Migrate via the admin RPC while the fired workflow is still running.
 	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
@@ -2987,166 +2973,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 	// Migration is fully applied once the V1 scheduler workflow completes, so its
 	// side effects (including any retroactive callback attach) are already
 	// reflected in the fired workflow's history by this point.
-	awaitV1SchedulerCompleted(ctx, s.T(), env, sid)
+	env.awaitV1SchedulerCompleted(ctx, s.T(), sid)
 
-	requireNoOptionsUpdatedEvent(ctx, s.T(), env, runningWfID)
-}
-
-// requireNoChasmSentinel asserts that no CHASM entity -- sentinel or otherwise
-// -- exists yet for scheduleID under the scheduler archetype. Used right after
-// creating a V1 schedule to confirm the test's "no sentinel gets written"
-// assumption directly (rather than only inferring it from the EnableChasm
-// value passed to CreateSchedule), since a stray/unexpired sentinel would
-// invisibly gate migration behind chasm/lib/scheduler/config.go's
-// SentinelIdleTime (15 minutes) and make an otherwise-passing test hang or
-// flake for the wrong reason.
-func requireNoChasmSentinel(ctx context.Context, t *testing.T, env *testcore.TestEnv, scheduleID string) {
-	t.Helper()
-
-	resp, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
-		Namespace: env.Namespace().String(),
-		Execution: &commonpb.WorkflowExecution{WorkflowId: scheduleID},
-		Archetype: string(chasm.SchedulerArchetype),
-	})
-	if err != nil {
-		// NotFound means nothing at all was written to the CHASM key space for
-		// this schedule ID yet -- definitely no sentinel. Any other error is
-		// unexpected and should fail the test.
-		var notFoundErr *serviceerror.NotFound
-		require.ErrorAs(t, err, &notFoundErr, "unexpected error checking for a CHASM sentinel")
-		return
-	}
-
-	node := resp.GetDatabaseMutableState().GetChasmNodes()[""]
-	require.NotNil(t, node, "CHASM execution exists for %q but has no root node", scheduleID)
-
-	var state schedulerpb.SchedulerState
-	require.NoError(t, proto.Unmarshal(node.GetData().GetData(), &state))
-	require.False(t, state.GetSentinel(),
-		"a CHASM sentinel exists for schedule %q -- it would block migration for up to "+
-			"SentinelIdleTime (chasm/lib/scheduler/config.go), invalidating this test's timing", scheduleID)
-}
-
-// createV1Schedule creates a V1 (workflow-backed) schedule with CHASM disabled,
-// then asserts no CHASM sentinel was written. initialPatch may be nil.
-func createV1Schedule(
-	ctx context.Context,
-	t *testing.T,
-	env *testcore.TestEnv,
-	scheduleID string,
-	sched *schedulepb.Schedule,
-	initialPatch *schedulepb.SchedulePatch,
-) {
-	t.Helper()
-
-	// EnableChasm is unset at creation time, so no CHASM sentinel gets written (which would block migration).
-	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, false)
-
-	_, err := env.FrontendClient().CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{
-		Namespace:    env.Namespace().String(),
-		ScheduleId:   scheduleID,
-		Schedule:     sched,
-		InitialPatch: initialPatch,
-		Identity:     "test",
-		RequestId:    uuid.NewString(),
-	})
-	require.NoError(t, err)
-	requireNoChasmSentinel(ctx, t, env, scheduleID)
-}
-
-// awaitRunningAction waits until the schedule has fired an action whose workflow
-// is still RUNNING, and returns that workflow's ID.
-func awaitRunningAction(ctx context.Context, t *testing.T, env *testcore.TestEnv, scheduleID string) string {
-	t.Helper()
-
-	var runningWfID string
-	await.RequireTrue(t, func() bool {
-		descResp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
-			Namespace:  env.Namespace().String(),
-			ScheduleId: scheduleID,
-		})
-		if err != nil || len(descResp.GetInfo().GetRecentActions()) == 0 {
-			return false
-		}
-		a := descResp.Info.RecentActions[0]
-		if a.GetStartWorkflowStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
-			return false
-		}
-		runningWfID = a.GetStartWorkflowResult().GetWorkflowId()
-		return true
-	}, 15*time.Second, 500*time.Millisecond)
-	require.NotEmpty(t, runningWfID)
-	return runningWfID
-}
-
-// awaitAnyAction waits until the schedule has fired at least one action
-// (regardless of the fired workflow's status) and returns that workflow's ID.
-func awaitAnyAction(ctx context.Context, t *testing.T, env *testcore.TestEnv, scheduleID string) string {
-	t.Helper()
-
-	var wfID string
-	await.RequireTrue(t, func() bool {
-		descResp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
-			Namespace:  env.Namespace().String(),
-			ScheduleId: scheduleID,
-		})
-		if err != nil || len(descResp.GetInfo().GetRecentActions()) == 0 {
-			return false
-		}
-		wfID = descResp.Info.RecentActions[0].GetStartWorkflowResult().GetWorkflowId()
-		return wfID != ""
-	}, 15*time.Second, 500*time.Millisecond)
-	require.NotEmpty(t, wfID)
-	return wfID
-}
-
-// awaitV1SchedulerCompleted waits until the V1 scheduler workflow reaches
-// COMPLETED. The V1 scheduler workflow only completes when executeMigration()
-// succeeds, so its completion is a reliable "migration happened" signal.
-func awaitV1SchedulerCompleted(ctx context.Context, t *testing.T, env *testcore.TestEnv, scheduleID string) {
-	t.Helper()
-
-	v1WorkflowID := scheduler.WorkflowIDPrefix + scheduleID
-	await.RequireTruef(t, func() bool {
-		desc, err := env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
-			NamespaceId: env.NamespaceID().String(),
-			Request: &workflowservice.DescribeWorkflowExecutionRequest{
-				Namespace: env.Namespace().String(),
-				Execution: &commonpb.WorkflowExecution{WorkflowId: v1WorkflowID},
-			},
-		})
-		return err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, 30*time.Second, 1*time.Second, "V1 scheduler workflow should complete once migration succeeds")
-}
-
-// requireNoOptionsUpdatedEvent asserts the workflow's history does not contain
-// EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED. V1 never emits this event, so
-// older/community SDKs (whose vendored protobuf predates it) cannot decode it
-// and crash -- permanently stalling the workflow (see
-// repros/scheduler-migration-bug-evidence.md).
-func requireNoOptionsUpdatedEvent(ctx context.Context, t *testing.T, env *testcore.TestEnv, workflowID string) {
-	t.Helper()
-
-	history, err := env.FrontendClient().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
-		Namespace: env.Namespace().String(),
-		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
-	})
-	require.NoError(t, err)
-	for _, event := range history.GetHistory().GetEvents() {
-		require.NotEqual(t, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, event.GetEventType(),
-			"workflow %q gained %s (event id %d) during migration -- older SDKs cannot decode this "+
-				"event type and will permanently stall on it (see repros/scheduler-migration-bug-evidence.md)",
-			workflowID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, event.GetEventId())
-	}
-}
-
-// requireV2ScheduleExists asserts a V2 (CHASM) schedule exists for scheduleID.
-func requireV2ScheduleExists(ctx context.Context, t *testing.T, env *testcore.TestEnv, scheduleID string) {
-	t.Helper()
-
-	_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{
-		NamespaceId:     env.NamespaceID().String(),
-		FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace().String(), ScheduleId: scheduleID},
-	})
-	require.NoError(t, err)
+	env.requireNoOptionsUpdatedEvent(ctx, s.T(), runningWfID)
 }

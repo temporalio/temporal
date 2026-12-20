@@ -15,8 +15,8 @@ import (
 	sdkclient "go.temporal.io/sdk/client"
 	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
-	"go.temporal.io/server/common/testing/objectleak"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/objectleak"
 	"go.uber.org/goleak"
 )
 

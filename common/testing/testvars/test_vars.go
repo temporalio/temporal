@@ -399,8 +399,13 @@ func (tv *TestVars) WorkerInstanceKey() string {
 }
 
 // ControlQueueName returns the Nexus task queue name used to deliver control tasks to this worker.
+// MySQL allows 272 bytes for an unpartitioned queue ID. The current format uses 30 bytes
+// for the queue prefix, 1 for the separator, 36 for the worker UUID suffix, and 17 for
+// persistence encoding. That leaves 188 bytes for ns.
 func (tv *TestVars) ControlQueueName(ns string) string {
-	return fmt.Sprintf("/temporal-sys/worker-commands/%s/%s", ns, tv.WorkerInstanceKey())
+	// The test namespace already contains the test name. Keep the worker suffix short for MySQL.
+	suffix := uuid.NewSHA1(uuid.NameSpaceOID, []byte(tv.WorkerInstanceKey())).String()
+	return fmt.Sprintf("/temporal-sys/worker-commands/%s/%s", ns, suffix)
 }
 
 func (tv *TestVars) TimerID() string {
