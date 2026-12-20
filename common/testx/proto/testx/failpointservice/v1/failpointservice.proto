@@ -93,10 +93,13 @@ message InjectReturnRequest {
   Target target = 1;
   // Set to ONCE or ALWAYS.
   FailpointRecurrence recurrence = 2;
-  // A name from the declared error catalog. Set exactly one of error_name and error_message.
-  google.protobuf.StringValue error_name = 3;
-  // A free-form error message. Set exactly one of error_name and error_message.
-  google.protobuf.StringValue error_message = 4;
+  // Set exactly one of error_name and error_message.
+  oneof error {
+    // A name from the declared error catalog.
+    string error_name = 3;
+    // A free-form error message.
+    string error_message = 4;
+  }
   // Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
   // retry after a lost response does not arm the failpoint a second time. Empty turns this off.
   string request_id = 5;
