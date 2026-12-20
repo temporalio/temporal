@@ -98,6 +98,9 @@ type (
 		AddSpeculativeWorkflowTaskTimeoutTask(task *tasks.WorkflowTaskTimeoutTask) error
 		AddChasmMemoryTimer(task *tasks.ChasmMemoryTimerTask) error
 		GetHistoryTasks(ctx context.Context, request *persistence.GetHistoryTasksRequest) (*persistence.GetHistoryTasksResponse, error)
+		// CreateWorkflowExecution, UpdateWorkflowExecution, ConflictResolveWorkflowExecution, and SetWorkflowExecution
+		// return the error that persistence.OperationPossiblySucceeded needs. Use persistence.LastAttemptError to get
+		// the error to return to other callers.
 		CreateWorkflowExecution(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error)
 		UpdateWorkflowExecution(ctx context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error)
 		ConflictResolveWorkflowExecution(ctx context.Context, request *persistence.ConflictResolveWorkflowExecutionRequest) (*persistence.ConflictResolveWorkflowExecutionResponse, error)

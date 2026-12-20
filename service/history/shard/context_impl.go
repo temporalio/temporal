@@ -506,7 +506,7 @@ func (s *ContextImpl) AddTasks(
 	if persistence.OperationPossiblySucceeded(err) {
 		engine.NotifyNewTasks(request.Tasks)
 	}
-	return err
+	return persistence.LastAttemptError(err)
 }
 
 func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
@@ -1156,7 +1156,7 @@ func (s *ContextImpl) DeleteWorkflowExecution(
 						engine.NotifyNewTasks(newTasks)
 					}
 					if err != nil {
-						return err
+						return persistence.LastAttemptError(err)
 					}
 				}
 			}

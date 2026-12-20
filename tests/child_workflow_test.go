@@ -21,10 +21,13 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
@@ -32,6 +35,7 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -363,6 +367,76 @@ func (s *ChildWorkflowSuite) TestChildWorkflowExecution() {
 	var childResult string
 	s.NoError(payloads.Decode(completedAttributes.GetResult(), &childResult))
 	s.Equal("Child Done", childResult)
+}
+
+// TestStartChildInDoubtWriteThenRateLimited verifies that the task that starts a child workflow is throttled, and not
+// counted as an unexpected failure, when the retry of a create that may have committed is rate limited. One unexpected
+// failure is enough to send the task to the DLQ in this test.
+func (s *ChildWorkflowSuite) TestStartChildInDoubtWriteThenRateLimited() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts, 1),
+	)
+	tv := env.Tv()
+	childTV := tv.WithWorkflowIDNumber(2).WithTaskQueueNumber(2)
+	env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()).
+		CallWith(createInDoubtThenRateLimited(childTV.WorkflowID()))
+
+	mustStartWorkflow(env, tv)
+	_, err := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String()).PollAndHandleWorkflowTask(tv,
+		func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Commands: []*commandpb.Command{{
+					CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
+						StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
+							WorkflowId:   childTV.WorkflowID(),
+							WorkflowType: childTV.WorkflowType(),
+							TaskQueue:    childTV.TaskQueue(),
+						},
+					},
+				}},
+			}, nil
+		})
+	s.NoError(err)
+
+	ctx, cancel := context.WithTimeout(s.Context(), 15*time.Second)
+	defer cancel()
+	childTask, err := env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: childTV.TaskQueue(),
+		Identity:  childTV.WorkerIdentity(),
+	})
+	if err != nil {
+		s.Error(ctx.Err(), "poll failed before its timeout: %v", err)
+	}
+
+	clusterName := env.GetTestCluster().ClusterName()
+	dlq, err := env.GetTestCluster().TestBase().Factory.NewHistoryTaskQueueManager()
+	s.NoError(err)
+	defer dlq.Close()
+	startChildTasks := 0
+	dlqTasks, err := dlq.ReadTasks(s.Context(), &persistence.ReadTasksRequest{
+		QueueKey: persistence.QueueKey{
+			QueueType:     persistence.QueueTypeHistoryDLQ,
+			Category:      tasks.CategoryTransfer,
+			SourceCluster: clusterName,
+			TargetCluster: clusterName,
+		},
+		PageSize: 100,
+	})
+	if err != nil {
+		// The queue does not exist before its first task.
+		s.ErrorAs(err, new(*serviceerror.NotFound))
+	} else {
+		for _, task := range dlqTasks.Tasks {
+			if _, ok := task.Task.(*tasks.StartChildExecutionTask); ok {
+				startChildTasks++
+			}
+		}
+	}
+	s.T().Logf("child started: %v, start-child tasks in the DLQ: %d", len(childTask.GetTaskToken()) > 0, startChildTasks)
+	s.Zero(startChildTasks, "the task that starts the child was sent to the DLQ")
+	s.Equal(childTV.WorkflowID(), childTask.GetWorkflowExecution().GetWorkflowId(), "the child was not started")
 }
 
 func (s *ChildWorkflowSuite) TestCronChildWorkflowExecution() {

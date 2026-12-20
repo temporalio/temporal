@@ -204,6 +204,33 @@ func (p *executionRetryablePersistenceClient) GetHistoryBranchUtil() HistoryBran
 	return p.persistence.GetHistoryBranchUtil()
 }
 
+// retryTaskWrite retries a write that can add history tasks. The shard must learn when such a write may have
+// committed, because it must not read past the task IDs of that write. Most definite failures only tell that the
+// attempt that returned them did not commit. If an earlier attempt may have committed, retryTaskWrite returns an error
+// for which OperationPossiblySucceeded is true, and from which LastAttemptError returns the error of the last attempt.
+func (p *executionRetryablePersistenceClient) retryTaskWrite(
+	ctx context.Context,
+	op backoff.OperationCtx,
+) error {
+	var inDoubtErr error
+	err := backoff.ThrottleRetryContext(ctx, func(ctx context.Context) error {
+		err := op(ctx)
+		if err != nil && OperationPossiblySucceeded(err) {
+			inDoubtErr = err
+		}
+		return err
+	}, p.policy, p.isRetryable)
+
+	if inDoubtErr == nil || OperationPossiblySucceeded(err) {
+		return err
+	}
+	if _, ok := err.(*ShardOwnershipLostError); ok {
+		// The shard has a new range ID, so no earlier attempt can commit anymore.
+		return err
+	}
+	return &possiblyCommittedError{lastErr: err, inDoubtErr: inDoubtErr}
+}
+
 func (p *executionRetryablePersistenceClient) CreateWorkflowExecution(
 	ctx context.Context,
 	request *CreateWorkflowExecutionRequest,
@@ -215,7 +242,7 @@ func (p *executionRetryablePersistenceClient) CreateWorkflowExecution(
 		return err
 	}
 
-	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	err := p.retryTaskWrite(ctx, op)
 	return response, err
 }
 
@@ -245,7 +272,7 @@ func (p *executionRetryablePersistenceClient) SetWorkflowExecution(
 		return err
 	}
 
-	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	err := p.retryTaskWrite(ctx, op)
 	return response, err
 }
 
@@ -260,7 +287,7 @@ func (p *executionRetryablePersistenceClient) UpdateWorkflowExecution(
 		return err
 	}
 
-	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	err := p.retryTaskWrite(ctx, op)
 	return response, err
 }
 
@@ -275,7 +302,7 @@ func (p *executionRetryablePersistenceClient) ConflictResolveWorkflowExecution(
 		return err
 	}
 
-	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	err := p.retryTaskWrite(ctx, op)
 	return response, err
 }
 
@@ -339,7 +366,7 @@ func (p *executionRetryablePersistenceClient) AddHistoryTasks(
 		return p.persistence.AddHistoryTasks(ctx, request)
 	}
 
-	return backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	return p.retryTaskWrite(ctx, op)
 }
 
 func (p *executionRetryablePersistenceClient) GetHistoryTasks(

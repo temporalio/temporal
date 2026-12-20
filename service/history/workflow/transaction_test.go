@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -14,6 +15,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/cluster/clustertest"
 	"go.temporal.io/server/common/log"
@@ -21,6 +23,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
@@ -463,6 +466,87 @@ func (s *transactionSuite) TestConflictResolveWorkflowExecution_NotifyChasmExecu
 		true, // isWorkflow
 	)
 	s.Equal(timeoutErr, err)
+}
+
+// TestRetriedWrite verifies that every write that can add tasks notifies the queues when an earlier attempt may have
+// committed, and that it returns the error of the last attempt.
+func (s *transactionSuite) TestRetriedWrite() {
+	executionInfo := &persistencespb.WorkflowExecutionInfo{
+		NamespaceId: tests.NamespaceID.String(),
+		WorkflowId:  tests.WorkflowID,
+	}
+	executionState := &persistencespb.WorkflowExecutionState{RunId: tests.RunID}
+	snapshot := &persistence.WorkflowSnapshot{ExecutionInfo: executionInfo, ExecutionState: executionState}
+	mutation := &persistence.WorkflowMutation{ExecutionInfo: executionInfo, ExecutionState: executionState}
+
+	writes := []struct {
+		name string
+		// call runs the write, and the shard returns shardErr for it.
+		call func(shardErr error) error
+	}{
+		{"Create", func(shardErr error) error {
+			s.mockShard.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, shardErr)
+			_, err := s.transaction.CreateWorkflowExecution(context.Background(), persistence.CreateWorkflowModeBrandNew,
+				chasm.WorkflowArchetypeID, 0, snapshot, nil, true)
+			return err
+		}},
+		{"Update", func(shardErr error) error {
+			s.mockShard.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, shardErr)
+			_, _, err := s.transaction.UpdateWorkflowExecution(context.Background(), persistence.UpdateWorkflowModeUpdateCurrent,
+				chasm.WorkflowArchetypeID, 0, mutation, nil, nil, nil, nil, false, true)
+			return err
+		}},
+		{"ConflictResolve", func(shardErr error) error {
+			s.mockShard.EXPECT().ConflictResolveWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, shardErr)
+			_, _, _, err := s.transaction.ConflictResolveWorkflowExecution(context.Background(), persistence.ConflictResolveWorkflowModeUpdateCurrent,
+				chasm.WorkflowArchetypeID, 0, snapshot, nil, nil, nil, nil, nil, nil, nil, true)
+			return err
+		}},
+		{"Set", func(shardErr error) error {
+			s.mockShard.EXPECT().SetWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, shardErr)
+			return s.transaction.SetWorkflowExecution(context.Background(), chasm.WorkflowArchetypeID, snapshot)
+		}},
+	}
+	inDoubtErr := serviceerror.NewUnavailable("connection lost during commit")
+	outcomes := []struct {
+		name     string
+		attempts []error
+		notified bool
+	}{
+		{"InDoubtThenRateLimited", []error{inDoubtErr, persistence.ErrPersistenceSystemLimitExceeded}, true},
+		{"InDoubtThenSizeLimitExceeded", []error{inDoubtErr, &persistence.TransactionSizeLimitError{}}, true},
+		{"InDoubtThenConditionFailed", []error{inDoubtErr, &persistence.WorkflowConditionFailedError{}}, true},
+		{"ConditionFailed", []error{&persistence.WorkflowConditionFailedError{}}, false},
+		{"RateLimited", []error{persistence.ErrPersistenceSystemLimitExceeded}, false},
+	}
+	for _, write := range writes {
+		for _, outcome := range outcomes {
+			s.Run(write.name+"/"+outcome.name, func() {
+				s.SetupTest()
+				if outcome.notified {
+					s.setupMockForTaskNotification()
+				}
+				err := write.call(s.retriedWriteError(outcome.attempts))
+				s.Equal(outcome.attempts[len(outcome.attempts)-1], err)
+			})
+		}
+	}
+}
+
+// retriedWriteError returns the error of a write that persistence retries, and that has the given result for each
+// attempt.
+func (s *transactionSuite) retriedWriteError(attempts []error) error {
+	executionManager := persistence.NewMockExecutionManager(s.controller)
+	var calls []any
+	for _, err := range attempts {
+		calls = append(calls, executionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).Return(err))
+	}
+	gomock.InOrder(calls...)
+	return persistence.NewExecutionPersistenceRetryableClient(
+		executionManager,
+		backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+		persistenceclient.IsPersistenceTransientError,
+	).AddHistoryTasks(context.Background(), nil)
 }
 
 func (s *transactionSuite) setupMockForTaskNotification() {
