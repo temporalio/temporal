@@ -1,6 +1,7 @@
 package lanes_test
 
 import (
+	"slices"
 	"testing"
 
 	"go.temporal.io/testx/parallelsuite"
@@ -24,6 +25,7 @@ func (s *skipSuite) TestSkipMessageRoundTrip() {
 		matches = append(matches, [2]string{test, shards})
 	}
 	s.Equal([][2]string{{"TestSuite/TestMethod", "10"}}, matches)
+	s.Equal([]lanes.Skip{{Test: "TestSuite/TestMethod", Index: 2, Total: 10, Owner: 3}}, slices.Collect(lanes.ParseSkips(message)))
 }
 
 func (s *skipSuite) TestParseSkipFindsAllMessagesInLogText() {
@@ -36,4 +38,8 @@ func (s *skipSuite) TestParseSkipFindsAllMessagesInLogText() {
 		matches = append(matches, [2]string{test, shards})
 	}
 	s.Equal([][2]string{{"TestOne", "03"}, {"TestTwo", "99999999999999999999"}}, matches)
+	s.Equal([]lanes.Skip{
+		{Test: "TestOne", Index: 2, Total: 3, Owner: 1},
+		{Test: "TestTwo", Index: 2, Total: 0, Owner: 1},
+	}, slices.Collect(lanes.ParseSkips(message)))
 }

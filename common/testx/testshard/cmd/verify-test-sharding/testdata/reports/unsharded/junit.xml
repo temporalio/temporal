@@ -1,0 +1,13 @@
+<testsuites>
+  <testsuite name="example.com/lane">
+    <testcase name="TestLeft" />
+    <testcase name="TestRight">
+      <skipped message="requires a database" />
+    </testcase>
+  </testsuite>
+  <testsuite name="example.com/other">
+    <testcase name="TestOther">
+      <skipped message="Skipping TestOther in test shard 1/2 (it runs in 2)" />
+    </testcase>
+  </testsuite>
+</testsuites>

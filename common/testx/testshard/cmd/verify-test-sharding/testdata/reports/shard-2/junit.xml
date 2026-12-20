@@ -1,0 +1,8 @@
+<testsuites>
+  <testsuite name="other">
+    <testcase classname="example.com/lane" name="TestLeft">
+      <skipped message="Skipping TestLeft in test shard 2/2 (it runs in 1)" />
+    </testcase>
+    <testcase classname="example.com/lane" name="TestRight" />
+  </testsuite>
+</testsuites>

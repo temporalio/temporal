@@ -455,6 +455,29 @@ jobs:
           compose_file: ${{ env.DOCKER_COMPOSE_FILE }}
           flags: -v
 
+  verify-test-sharding:
+    name: Verify test sharding
+    needs: [functional-test]
+    if: needs.functional-test.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ env.COMMIT }}
+
+      - name: Prepare Go
+        uses: ./.github/actions/prepare-go
+
+      - name: Verify functional test sharding
+        run: go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -file .github/test-shard.yml -lane functional
+        env:
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   mixed-brain-test:
     name: Mixed brain test
     needs: [pre-build]
@@ -499,6 +522,7 @@ jobs:
       - unit-test
       - integration-test
       - functional-test
+      - verify-test-sharding
     runs-on: ubuntu-latest
     env:
       RESULTS: ${{ toJSON(needs.*.result) }}

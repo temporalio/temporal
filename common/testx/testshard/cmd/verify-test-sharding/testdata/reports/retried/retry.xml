@@ -1,0 +1,10 @@
+<testsuites>
+  <testsuite name="example.com/lane (retry 1)">
+    <testcase name="TestLeft (retry 1)">
+      <failure message="failed" />
+    </testcase>
+  </testsuite>
+  <testsuite name="example.com/lane (retry 2) (final)">
+    <testcase name="TestLeft (retry 2) (final)" />
+  </testsuite>
+</testsuites>

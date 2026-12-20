@@ -95,3 +95,29 @@ For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)`.
 
 The [`optimize-test-sharding`](cmd/optimize-test-sharding/README.md) command regenerates
 the timings from the test durations of recent CI runs.
+
+## Verify
+
+After the shard jobs succeed, the
+[`verify-test-sharding`](cmd/verify-test-sharding/README.md) command checks their JUnit
+reports independently for each variant, such as each database. It reports three
+kinds of problems:
+
+- A shard has no sharding skip messages for any package in the lane. Check that
+  the workflow sets `TESTSHARD_COUNT` and `TESTSHARD_INDEX` and that the tests honor
+  them.
+- The skip messages disagree about the shard count, or the reports have missing,
+  duplicate, or inconsistent shard indexes.
+- A unit runs on zero or multiple shards, or a skip message names an owner that
+  did not run the unit. A unit is a test that at least one shard reports skipping
+  because of sharding. Retries count once per shard. A regular test skip counts as
+  evidence that the shard selected the test.
+
+To check a run offline, download and extract each shard's JUnit artifact for one
+variant into a separate directory. From the repository root, pass one directory
+per shard:
+
+```sh
+go run go.temporal.io/testx/testshard/cmd/verify-test-sharding \
+  -file .github/test-shard.yml -lane functional /tmp/shard0 /tmp/shard1
+```

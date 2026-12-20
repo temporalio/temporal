@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, name := range laneNames {
-		artifactPattern := cmp.Or(*pattern, laneArtifactPattern(name))
+		artifactPattern := cmp.Or(*pattern, lanes.ArtifactPattern(name))
 		if _, err := path.Match(artifactPattern, ""); err != nil {
 			return fmt.Errorf("invalid artifact pattern %q: %w", artifactPattern, err)
 		}
@@ -101,7 +101,7 @@ func run(ctx context.Context, args []string) error {
 	updated, changed := configuredTimings(config, current)
 	for _, name := range laneNames {
 		timings, laneChanged, err := optimizeLane(ctx, repo, sampled, name, config.Lanes[name], current[name], laneOptions{
-			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
+			pattern:          cmp.Or(*pattern, lanes.ArtifactPattern(name)),
 			requireAllShards: *requireAllShards,
 			skipEmptyRuns:    *skipEmptyRuns,
 			combineVariants:  combine,
@@ -128,11 +128,6 @@ func configuredTimings(config lanes.Config, current map[string]lanes.Timings) (m
 		}
 	}
 	return updated, len(updated) != len(current)
-}
-
-// laneArtifactPattern names the JUnit artifacts that the lane's shard jobs upload.
-func laneArtifactPattern(lane string) string {
-	return "junit-xml--*shard*--" + lane + "-test"
 }
 
 type laneOptions struct {

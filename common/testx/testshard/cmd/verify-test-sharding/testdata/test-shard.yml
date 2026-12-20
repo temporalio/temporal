@@ -1,0 +1,4 @@
+lanes:
+  functional:
+    packages:
+      - example.com/lane
