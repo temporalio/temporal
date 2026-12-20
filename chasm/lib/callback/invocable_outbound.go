@@ -34,6 +34,10 @@ type invocableOutbound struct {
 
 func (n invocableOutbound) WrapError(result invocationResult, err error) error {
 	if retry, ok := result.(invocationResultRetry); ok {
+		if handlerErr, ok := errors.AsType[*nexus.HandlerError](retry.err); ok &&
+			handlerErr.Type == nexus.HandlerErrorTypeNotFound {
+			return err
+		}
 		return queueserrors.NewDestinationDownError(retry.err.Error(), err)
 	}
 	return err

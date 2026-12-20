@@ -2469,6 +2469,14 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionAfterReset(cha
 }
 
 func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeResetAfterCallerClosed(chasmEnabled bool) {
+	s.testNexusOperationAsyncCompletionBeforeResetAfterCallerClosed(chasmEnabled, false)
+}
+
+func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeResetAfterCallerContinuedAsNew(chasmEnabled bool) {
+	s.testNexusOperationAsyncCompletionBeforeResetAfterCallerClosed(chasmEnabled, true)
+}
+
+func (s *NexusWorkflowTestSuite) testNexusOperationAsyncCompletionBeforeResetAfterCallerClosed(chasmEnabled bool, continueAsNew bool) {
 	env := s.newTestEnv(chasmEnabled)
 	ctx := s.Context()
 	taskQueue := testcore.RandomizeStr(s.T().Name())
@@ -2483,11 +2491,22 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeResetAft
 	}
 	endpointName := env.createRandomExternalNexusServer(ctx, s.T(), h)
 
-	callerWF := func(ctx workflow.Context) (string, error) {
+	var callerWF func(workflow.Context) (string, error)
+	callerWF = func(ctx workflow.Context) (string, error) {
+		info := workflow.GetInfo(ctx)
+		if info.ContinuedExecutionRunID != "" {
+			return "", nil
+		}
 		c := workflow.NewNexusClient(endpointName, "service")
 		fut := c.ExecuteOperation(ctx, "operation", "input", workflow.NexusOperationOptions{
 			ScheduleToCloseTimeout: 3 * time.Second,
 		})
+		if continueAsNew && info.OriginalRunID == info.WorkflowExecution.RunID {
+			if err := fut.GetNexusOperationExecution().Get(ctx, nil); err != nil {
+				return "", err
+			}
+			return "", workflow.NewContinueAsNewError(ctx, callerWF)
+		}
 		var result string
 		err := fut.Get(ctx, &result)
 		return result, err
@@ -2511,18 +2530,22 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeResetAft
 			return
 		}
 		wftCompletedIdx := slices.IndexFunc(hist, func(e *historypb.HistoryEvent) bool {
-			return e.EventType == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED && e.EventId > opStartedEvent.EventId
+			return e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED && e.GetEventId() > opStartedEvent.GetEventId()
 		})
 		require.Positive(t, wftCompletedIdx, "expected WorkflowTaskCompleted after NexusOperationStarted")
-		wftCompletedEventID = hist[wftCompletedIdx].EventId
+		wftCompletedEventID = hist[wftCompletedIdx].GetEventId()
 	}, 10*time.Second, 200*time.Millisecond)
 
-	_, err = env.FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
-		Namespace:         env.Namespace().String(),
-		WorkflowExecution: wfExec,
-		Reason:            "close caller before completion",
-	})
-	s.NoError(err)
+	if continueAsNew {
+		s.NoError(run.Get(ctx, nil))
+	} else {
+		_, err = env.FrontendClient().TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: wfExec,
+			Reason:            "close caller before completion",
+		})
+		s.NoError(err)
+	}
 
 	completion := nexusrpc.CompleteOperationOptions{
 		Result: testcore.MustToPayload(s.T(), "result"),
@@ -2546,11 +2569,11 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeResetAft
 	err = s.sendNexusCompletionRequest(ctx, publicCallbackURL, completion)
 	s.NoError(err)
 
-	resetRun := env.SdkClient().GetWorkflow(ctx, run.GetID(), resetResp.RunId)
+	resetRun := env.SdkClient().GetWorkflow(ctx, run.GetID(), resetResp.GetRunId())
 	var result string
 	s.NoError(resetRun.Get(ctx, &result))
 	s.Equal("result", result)
-	resetHist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: resetResp.RunId})
+	resetHist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: resetResp.GetRunId()})
 	s.RequireHistoryEvent(resetHist, enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED)
 }
 

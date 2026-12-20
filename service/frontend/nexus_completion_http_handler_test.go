@@ -87,6 +87,12 @@ func TestIsClosedWorkflowExecution(t *testing.T) {
 			want:     true,
 		},
 		{
+			name:     "HSM continued as new run",
+			token:    func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
+			response: &historyservice.GetMutableStateResponse{WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW},
+			want:     true,
+		},
+		{
 			name:     "HSM running run",
 			token:    func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
 			response: &historyservice.GetMutableStateResponse{WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
@@ -96,6 +102,12 @@ func TestIsClosedWorkflowExecution(t *testing.T) {
 			name:  "run not found",
 			token: func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
 			err:   serviceerror.NewNotFound("run deleted"),
+			want:  false,
+		},
+		{
+			name:  "mutable state lookup unavailable",
+			token: func(*testing.T) *tokenspb.NexusOperationCompletion { return hsmCompletionToken() },
+			err:   serviceerror.NewUnavailable("history unavailable"),
 			want:  false,
 		},
 		{
@@ -116,15 +128,21 @@ func TestIsClosedWorkflowExecution(t *testing.T) {
 			t.Parallel()
 			ctrl := gomock.NewController(t)
 			client := historyservicemock.NewMockHistoryServiceClient(ctrl)
-			if tc.token(t).GetWorkflowId() != "" || len(tc.token(t).GetComponentRef()) > 0 {
+			token := tc.token(t)
+			if token.GetWorkflowId() != "" || len(token.GetComponentRef()) > 0 {
 				client.EXPECT().GetMutableState(gomock.Any(), &historyservice.GetMutableStateRequest{
 					NamespaceId: "namespace-id",
 					Execution:   &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"},
 				}).Return(tc.response, tc.err)
 			}
 
-			got := isClosedWorkflowExecution(context.Background(), client, "namespace-id", tc.token(t))
+			got, lookupErr := isClosedWorkflowExecution(context.Background(), client, "namespace-id", token)
 			require.Equal(t, tc.want, got)
+			if tc.err != nil {
+				require.ErrorIs(t, lookupErr, tc.err)
+			} else {
+				require.NoError(t, lookupErr)
+			}
 		})
 	}
 }

@@ -39,6 +39,10 @@ type nexusInvocation struct {
 
 func (n nexusInvocation) WrapError(result invocationResult, err error) error {
 	if failure, ok := result.(invocationResultRetry); ok {
+		if handlerErr, ok := errors.AsType[*nexus.HandlerError](failure.err); ok &&
+			handlerErr.Type == nexus.HandlerErrorTypeNotFound {
+			return err
+		}
 		return queueserrors.NewDestinationDownError(failure.err.Error(), err)
 	}
 	return err

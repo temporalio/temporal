@@ -215,6 +215,23 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 			},
 		},
 		{
+			name: "retryable-not-found",
+			caller: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 404,
+					Header:     http.Header{"Nexus-Request-Retryable": []string{"true"}},
+					Body:       http.NoBody,
+				}, nil
+			},
+			expectedMetricOutcome: "handler-error:NOT_FOUND",
+			expectedEvent:         "retryable-error",
+			assertOutcome: func(t *testing.T, cb *Callback, err error) {
+				require.NoError(t, err)
+				require.Equal(t, callbackspb.CALLBACK_STATUS_BACKING_OFF, cb.Status)
+				require.NotNil(t, cb.NextAttemptScheduleTime)
+			},
+		},
+		{
 			name: "non-retryable-http-error",
 			caller: func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 400, Body: http.NoBody}, nil

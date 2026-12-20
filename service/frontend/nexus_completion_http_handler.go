@@ -249,7 +249,11 @@ func (h *nexusCompletionHandler) CompleteOperation(ctx context.Context, r *nexus
 		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "cluster inactive")
 	}
 	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-		if isClosedWorkflowExecution(ctx, h.HistoryClient, ns.ID().String(), completion) {
+		closed, lookupErr := isClosedWorkflowExecution(ctx, h.HistoryClient, ns.ID().String(), completion)
+		if lookupErr != nil {
+			return commonnexus.ConvertGRPCError(lookupErr, false)
+		}
+		if closed {
 			return &nexus.HandlerError{
 				Type:          nexus.HandlerErrorTypeNotFound,
 				Message:       err.Error(),
@@ -268,16 +272,16 @@ func isClosedWorkflowExecution(
 	historyClient historyservice.HistoryServiceClient,
 	namespaceID string,
 	completion *tokenspb.NexusOperationCompletion,
-) bool {
+) (bool, error) {
 	if len(completion.GetComponentRef()) > 0 {
 		converted, err := nexusworkflowref.CHASMRefToHSMRef(completion)
 		if err != nil {
-			return false
+			return false, nil
 		}
 		completion = converted
 	}
 	if completion.GetWorkflowId() == "" {
-		return false
+		return false, nil
 	}
 	resp, err := historyClient.GetMutableState(ctx, &historyservice.GetMutableStateRequest{
 		NamespaceId: namespaceID,
@@ -287,17 +291,18 @@ func isClosedWorkflowExecution(
 		},
 	})
 	if err != nil {
-		return false
+		return false, err
 	}
 	switch resp.GetWorkflowStatus() {
 	case enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 		enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
 		enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
 		enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
-		enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
-		return true
+		enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT,
+		enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW:
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
