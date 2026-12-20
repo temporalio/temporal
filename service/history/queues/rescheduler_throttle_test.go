@@ -75,11 +75,11 @@ func newTestRescheduler(
 
 // addThrottled parks a task the way the executable does: with the class it last failed under.
 func addThrottled(r *reschedulerImpl, e *throttledExecutable, at time.Time) {
-	key := ThrottleKey{}
+	cause := enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	if e.known {
-		key = e.key
+		cause = e.key.Cause
 	}
-	r.Add(e, at, key)
+	r.Add(e, at, cause)
 }
 
 func apsKey(namespaceID namespace.ID) ThrottleKey {
@@ -394,7 +394,7 @@ func TestReschedule_NilControllerStillDispatchesClassedWork(t *testing.T) {
 	r.Lock()
 	require.Len(t, r.pqMap, 1)
 	for key := range r.pqMap {
-		require.NotEqual(t, ThrottleKey{}, key.Throttle, "the class key must carry the cause")
+		require.NotEqual(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, key.ThrottleCause, "the class key must carry the cause")
 	}
 	r.Unlock()
 
@@ -461,7 +461,7 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 			executable.Task = task
 		}
 		executable.reportThrottle(enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE)
-		rescheduler.Add(executable, timeSource.Now(), executable.throttleKey)
+		rescheduler.Add(executable, timeSource.Now(), executable.throttleCause)
 		if identity.source != "caller" || identity.destination != "endpoint" {
 			scheduler.EXPECT().TrySubmit(executable).Return(true)
 		}

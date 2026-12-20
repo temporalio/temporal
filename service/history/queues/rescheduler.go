@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -14,9 +15,11 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/timer"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/service/history/tasks"
 )
 
 const (
@@ -35,13 +38,14 @@ type (
 	RescheduleKey struct {
 		NamespaceID string
 		Priority    ctasks.Priority
+		Destination string
 	}
 
 	// Rescheduler buffers task executables that are failed to process and
 	// resubmit them to the task scheduler when the Reschedule method is called.
 	Rescheduler interface {
-		// Add queues an executable for retry. A zero throttle key bypasses pacing.
-		Add(task Executable, rescheduleTime time.Time, throttleKey ThrottleKey)
+		// Add queues an executable for retry. An unspecified throttle cause bypasses pacing.
+		Add(task Executable, rescheduleTime time.Time, throttleCause enumspb.ResourceExhaustedCause)
 
 		// Reschedule triggers an immediate reschedule for provided namespace
 		// ignoring executable's reschedule time.
@@ -62,7 +66,7 @@ type (
 	// A rejected submission stops draining the heap for its scheduling group and budget.
 	reschedulerKey struct {
 		RescheduleKey
-		Throttle ThrottleKey
+		ThrottleCause enumspb.ResourceExhaustedCause
 	}
 
 	reschedulerImpl struct {
@@ -143,9 +147,15 @@ func (r *reschedulerImpl) Stop() {
 func (r *reschedulerImpl) Add(
 	executable Executable,
 	rescheduleTime time.Time,
-	throttleKey ThrottleKey,
+	throttleCause enumspb.ResourceExhaustedCause,
 ) {
-	key := reschedulerKey{RescheduleKey: r.rescheduleKeyFn(executable), Throttle: throttleKey}
+	key := reschedulerKey{RescheduleKey: r.rescheduleKeyFn(executable), ThrottleCause: throttleCause}
+	if throttleCause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT {
+		// Preserve the caller-RPS budget's per-destination grouping.
+		if task, ok := executable.GetTask().(tasks.HasDestination); ok {
+			key.Destination = task.GetDestination()
+		}
+	}
 
 	r.Lock()
 	pq := r.getOrCreateClassLocked(key)
@@ -268,6 +278,7 @@ func (r *reschedulerImpl) drainClassLocked(
 	pq collection.Queue[rescheduledExecuable],
 	now time.Time,
 ) {
+	budget := NewThrottleKey(namespace.ID(key.NamespaceID), key.ThrottleCause, key.Destination)
 	for !pq.IsEmpty() {
 		rescheduled := pq.Peek()
 		if rescheduleTime := rescheduled.rescheduleTime; now.Before(rescheduleTime) {
@@ -283,8 +294,8 @@ func (r *reschedulerImpl) drainClassLocked(
 		}
 
 		metered := false
-		if key.Throttle != (ThrottleKey{}) {
-			allowed, admitted := r.throttleState.Admit(key.Throttle)
+		if key.ThrottleCause != enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED {
+			allowed, admitted := r.throttleState.Admit(budget)
 			if !allowed {
 				// Wait a fixed slice of the window rather than for the next token: waking per
 				// token means one task per pass, where waiting batches them.
@@ -303,7 +314,7 @@ func (r *reschedulerImpl) drainClassLocked(
 		if !r.scheduler.TrySubmit(executable) {
 			if metered {
 				executable.SetThrottleAdmitted(false)
-				r.throttleState.Return(key.Throttle)
+				r.throttleState.Return(budget)
 			}
 			r.timerGate.Update(now.Add(
 				backoff.Jitter(taskChanFullBackoff, taskChanFullBackoffJitterCoefficient)))

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -84,7 +85,7 @@ func (s *rescheudulerSuite) TestStartStop() {
 		rescheduler.Add(
 			mockExecutable,
 			timeSource.Now().Add(time.Duration(rand.Int63n(300))*time.Millisecond),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -114,7 +115,7 @@ func (s *rescheudulerSuite) TestDrain() {
 		rescheduler.Add(
 			NewMockExecutable(s.controller),
 			timeSource.Now().Add(time.Duration(rand.Int63n(300))*time.Second),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -134,13 +135,13 @@ func (s *rescheudulerSuite) TestReschedule_NoRescheduleLimit() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 
 		s.rescheduler.Add(
 			NewMockExecutable(s.controller),
 			now.Add(rescheduleInterval+time.Duration(rand.Int63n(time.Minute.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 	s.Equal(numExecutable, s.rescheduler.Len())
@@ -165,7 +166,7 @@ func (s *rescheudulerSuite) TestReschedule_TaskChanFull() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 	s.Equal(numExecutable, s.rescheduler.Len())
@@ -197,7 +198,7 @@ func (s *rescheudulerSuite) TestReschedule_DropCancelled() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -225,7 +226,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ImmediateTask() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Minute+time.Duration(rand.Int63n(time.Minute.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -257,7 +258,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	s.rescheduler.Add(
 		retryingTask,
 		now.Add(time.Minute),
-		ThrottleKey{},
+		enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 	)
 
 	// schedule queue pre-fetches tasks
@@ -269,7 +270,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	s.rescheduler.Add(
 		futureTask,
 		futureTaskTimestamp,
-		ThrottleKey{},
+		enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 	)
 
 	s.mockScheduler.EXPECT().TrySubmit(gomock.Any()).DoAndReturn(func(_ Executable) bool {
