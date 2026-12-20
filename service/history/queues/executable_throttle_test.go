@@ -20,8 +20,8 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func ThrottleKeyOf(e Executable) ThrottleKey {
-	return e.(*executableImpl).throttleKey
+func ThrottleCauseOf(e Executable) enumspb.ResourceExhaustedCause {
+	return e.(*executableImpl).throttleCause
 }
 
 func newThrottleTestExecutable(ctrl *gomock.Controller, state *ThrottleState) *executableImpl {
@@ -47,7 +47,7 @@ func TestExecutable_RejectionUnderAnotherBudgetChargesTheIssuingClass(t *testing
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
 	issuing := apsKey("ns-1-id")
-	require.Equal(t, issuing, e.throttleKey)
+	require.Equal(t, issuing.Cause, e.throttleCause)
 
 	// ...and the rescheduler then releases it from that class.
 	allowed, _ := state.Admit(issuing)
@@ -75,7 +75,7 @@ func TestExecutable_BusyWorkflowDoesNotChargeTheIssuingClass(t *testing.T) {
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
 	issuing := apsKey("ns-1-id")
-	require.Equal(t, issuing, e.throttleKey)
+	require.Equal(t, issuing.Cause, e.throttleCause)
 
 	// ...and the rescheduler then releases it from that class.
 	allowed, _ := state.Admit(issuing)
@@ -104,7 +104,7 @@ func TestExecutable_DoesNotClassifyWhileTheControllerIsOff(t *testing.T) {
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
 
-	require.Equal(t, ThrottleKey{}, e.throttleKey)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, e.throttleCause)
 	require.Zero(t, throttleLen(state))
 }
 
@@ -117,7 +117,7 @@ func TestExecutableClassifiesByNamespaceIDWithoutName(t *testing.T) {
 	key := apsKey("ns-1-id")
 	require.True(t, admitOK(state, key))
 	e.SetThrottleAdmitted(true)
-	e.throttleKey = key
+	e.throttleCause = key.Cause
 
 	e.reportThrottle(key.Cause, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE)
 
@@ -155,7 +155,7 @@ func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 	state, timeSource := newTestThrottleState(options)
 	timeSource.Advance(time.Second)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	executable, executor := newOutboundTestExecutable(t, timeSource, "caller", "endpoint", "invocation")
 	executable.throttleState = state
 	executable.scheduler, executable.rescheduler = scheduler, rescheduler
@@ -187,8 +187,8 @@ func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 			require.Zero(t, rescheduler.Len())
 		}
 	}
-	key := executable.throttleKey
-	require.Equal(t, NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint"), key)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, executable.throttleCause)
+	key := NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint")
 	releases, rejections := throttleCounters(state, key)
 	require.Equal(t, int64(1), releases)
 	require.Equal(t, int64(1), rejections)

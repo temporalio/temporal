@@ -105,7 +105,6 @@ func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
 		},
 	)
 
-	grouper := queues.GrouperStateMachineNamespaceIDAndDestination{}
 	f := &outboundQueueFactory{
 		outboundQueueFactoryParams: params,
 		hostReaderRateLimiter: queues.NewReaderPriorityRateLimiter(
@@ -122,11 +121,9 @@ func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
 				queues.Executable,
 			]{
 				Logger: params.Logger,
-				KeyFn: func(e queues.Executable) tasks.TaskGroupNamespaceIDAndDestination {
-					return grouper.KeyTyped(e.GetTask())
-				},
+				KeyFn:  queues.OutboundPoolKey,
 				RunnableFactory: func(e queues.Executable) ctasks.Runnable {
-					key := grouper.KeyTyped(e.GetTask())
+					key := queues.OutboundPoolKey(e)
 					nsName := getNamespaceNameOrDefault(
 						params.NamespaceRegistry,
 						key.NamespaceID,
@@ -221,7 +218,7 @@ func (f *outboundQueueFactory) CreateQueue(
 
 	rescheduler := queues.NewRescheduler(
 		scheduler,
-		queues.RescheduleKeyFn,
+		queues.OutboundRescheduleKey,
 		shardContext.GetTimeSource(),
 		logger,
 		metricsHandler,

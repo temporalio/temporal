@@ -38,6 +38,10 @@ func (g GrouperStateMachineNamespaceIDAndDestination) Key(task tasks.Task) (key 
 	return g.KeyTyped(task)
 }
 
+func OutboundPoolKey(e Executable) tasks.TaskGroupNamespaceIDAndDestination {
+	return GrouperStateMachineNamespaceIDAndDestination{}.KeyTyped(e.GetTask())
+}
+
 func (GrouperStateMachineNamespaceIDAndDestination) KeyTyped(task tasks.Task) (key tasks.TaskGroupNamespaceIDAndDestination) {
 	destGetter, ok := task.(tasks.HasDestination)
 	var dest string

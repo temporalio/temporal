@@ -75,11 +75,11 @@ func newTestRescheduler(
 
 // addThrottled parks a task the way the executable does: with the class it last failed under.
 func addThrottled(r *reschedulerImpl, e *throttledExecutable, at time.Time) {
-	key := ThrottleKey{}
+	cause := enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	if e.known {
-		key = e.key
+		cause = e.key.Cause
 	}
-	r.Add(e, at, key)
+	r.Add(e, at, cause)
 }
 
 func apsKey(namespaceID namespace.ID) ThrottleKey {
@@ -394,7 +394,7 @@ func TestReschedule_NilControllerStillDispatchesClassedWork(t *testing.T) {
 	r.Lock()
 	require.Len(t, r.pqMap, 1)
 	for key := range r.pqMap {
-		require.NotEqual(t, ThrottleKey{}, key.Throttle, "the class key must carry the cause")
+		require.NotEqual(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, key.ThrottleCause, "the class key must carry the cause")
 	}
 	r.Unlock()
 
@@ -441,7 +441,7 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 	options.initialRate = 1
 	state, timeSource := newTestThrottleState(options)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	for _, identity := range []struct{ source, destination, group string }{
 		{"caller", "endpoint", "nexusoperations.Invocation"},
 		{"caller", "endpoint", "nexusoperations.Cancelation"},
@@ -461,7 +461,7 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 			executable.Task = task
 		}
 		executable.reportThrottle(enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE)
-		rescheduler.Add(executable, timeSource.Now(), executable.throttleKey)
+		rescheduler.Add(executable, timeSource.Now(), executable.throttleCause)
 		if identity.source != "caller" || identity.destination != "endpoint" {
 			scheduler.EXPECT().TrySubmit(executable).Return(true)
 		}
@@ -474,5 +474,46 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 		scheduler.EXPECT().TrySubmit(gomock.Any()).Return(true)
 		rescheduler.reschedule()
 		require.Equal(t, remaining, rescheduler.Len())
+	}
+}
+
+func TestRescheduleOutboundBudgetScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		cause         enumspb.ResourceExhaustedCause
+		wantRemaining int
+	}{
+		{
+			name:          "caller RPS budgets are independent across destinations",
+			cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
+			wantRemaining: 1,
+		},
+		{
+			name:          "APS budget is shared across destinations",
+			cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+			wantRemaining: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			options := defaultThrottleOverrides()
+			options.initialRate = 1
+			state, timeSource := newTestThrottleState(options)
+			scheduler := NewMockScheduler(gomock.NewController(t))
+			r := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+			t.Cleanup(r.timerGate.Close)
+
+			blocked, _ := newOutboundTestExecutable(t, timeSource, "caller", "busy", "invocation")
+			other, _ := newOutboundTestExecutable(t, timeSource, "caller", "other", "invocation")
+			require.True(t, admitOK(state, NewThrottleKey("caller", tc.cause, "busy")))
+			r.Add(blocked, timeSource.Now(), tc.cause)
+			r.Add(other, timeSource.Now(), tc.cause)
+			scheduler.EXPECT().TrySubmit(other).Return(true).Times(2 - tc.wantRemaining)
+
+			r.reschedule()
+
+			require.Equal(t, tc.wantRemaining, r.Len())
+		})
 	}
 }

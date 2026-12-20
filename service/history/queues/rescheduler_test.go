@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -84,7 +85,7 @@ func (s *rescheudulerSuite) TestStartStop() {
 		rescheduler.Add(
 			mockExecutable,
 			timeSource.Now().Add(time.Duration(rand.Int63n(300))*time.Millisecond),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -114,7 +115,7 @@ func (s *rescheudulerSuite) TestDrain() {
 		rescheduler.Add(
 			NewMockExecutable(s.controller),
 			timeSource.Now().Add(time.Duration(rand.Int63n(300))*time.Second),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -134,13 +135,13 @@ func (s *rescheudulerSuite) TestReschedule_NoRescheduleLimit() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 
 		s.rescheduler.Add(
 			NewMockExecutable(s.controller),
 			now.Add(rescheduleInterval+time.Duration(rand.Int63n(time.Minute.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 	s.Equal(numExecutable, s.rescheduler.Len())
@@ -165,7 +166,7 @@ func (s *rescheudulerSuite) TestReschedule_TaskChanFull() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 	s.Equal(numExecutable, s.rescheduler.Len())
@@ -197,7 +198,7 @@ func (s *rescheudulerSuite) TestReschedule_DropCancelled() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Duration(rand.Int63n(rescheduleInterval.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -225,7 +226,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ImmediateTask() {
 		s.rescheduler.Add(
 			mockTask,
 			now.Add(time.Minute+time.Duration(rand.Int63n(time.Minute.Nanoseconds()))),
-			ThrottleKey{},
+			enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 		)
 	}
 
@@ -257,7 +258,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	s.rescheduler.Add(
 		retryingTask,
 		now.Add(time.Minute),
-		ThrottleKey{},
+		enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 	)
 
 	// schedule queue pre-fetches tasks
@@ -269,7 +270,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	s.rescheduler.Add(
 		futureTask,
 		futureTaskTimestamp,
-		ThrottleKey{},
+		enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
 	)
 
 	s.mockScheduler.EXPECT().TrySubmit(gomock.Any()).DoAndReturn(func(_ Executable) bool {
@@ -284,4 +285,36 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 
 func fixedTestRescheduleKey(Executable) RescheduleKey {
 	return RescheduleKey{NamespaceID: "namespace-id"}
+}
+
+func TestRescheduleOutboundPoolsIndependently(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		destination string
+		taskGroup   string
+	}{
+		{name: "different destination", destination: "healthy", taskGroup: "invocation"},
+		{name: "different task group", destination: "busy", taskGroup: "cancellation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			timeSource := clock.NewEventTimeSource()
+			scheduler := NewMockScheduler(gomock.NewController(t))
+			r := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, nil)
+			t.Cleanup(r.timerGate.Close)
+
+			blocked, _ := newOutboundTestExecutable(t, timeSource, "caller", "busy", "invocation")
+			healthy, _ := newOutboundTestExecutable(t, timeSource, "caller", tc.destination, tc.taskGroup)
+			now := timeSource.Now()
+			r.Add(blocked, now.Add(-time.Second), enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED)
+			r.Add(healthy, now, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED)
+			scheduler.EXPECT().TrySubmit(blocked).Return(false)
+			scheduler.EXPECT().TrySubmit(healthy).Return(true)
+
+			r.reschedule()
+
+			require.Equal(t, 1, r.Len())
+		})
+	}
 }

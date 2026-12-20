@@ -156,7 +156,7 @@ type (
 		invalidTask                bool
 		resourceExhaustedCount     int // does NOT include consts.ErrResourceExhaustedBusyWorkflow
 		throttleState              *ThrottleState
-		throttleKey                ThrottleKey
+		throttleCause              enumspb.ResourceExhaustedCause
 		throttleAdmitted           bool
 		dlqEnabled                 dynamicconfig.BoolPropertyFn
 		terminalFailureCause       error
@@ -802,7 +802,7 @@ func (e *executableImpl) Nack(err error) {
 			e.inMemoryNoUserLatency += backoffDuration
 		}
 
-		e.rescheduler.Add(e, e.timeSource.Now().Add(backoffDuration), e.throttleKey)
+		e.rescheduler.Add(e, e.timeSource.Now().Add(backoffDuration), e.throttleCause)
 	}
 }
 
@@ -812,7 +812,7 @@ func (e *executableImpl) Reschedule() {
 		return
 	}
 
-	e.rescheduler.Add(e, e.timeSource.Now().Add(e.backoffDuration(nil)), e.throttleKey)
+	e.rescheduler.Add(e, e.timeSource.Now().Add(e.backoffDuration(nil)), e.throttleCause)
 }
 
 func (e *executableImpl) State() ctasks.State {
@@ -869,7 +869,7 @@ func (e *executableImpl) shouldResubmitOnNack(err error) bool {
 	if !errors.Is(err, consts.ErrResourceExhaustedBusyWorkflow) && common.IsResourceExhausted(err) {
 		// Resubmitting synchronously bypasses the rescheduler, and with it the gate, so every
 		// parked task would keep rediscovering the same constraint at full dispatch cost.
-		if e.throttleState.Enabled() && e.throttleKey != (ThrottleKey{}) {
+		if e.throttleState.Enabled() && e.throttleCause != enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED {
 			return false
 		}
 		if e.resourceExhaustedCount > resourceExhaustedResubmitMaxAttempts {
@@ -899,9 +899,9 @@ func (e *executableImpl) reportThrottle(
 	scope enumspb.ResourceExhaustedScope,
 ) {
 	// The issuing class is the one the task was parked under, until reclassified below.
-	issuer, metered := e.throttleKey, e.throttleAdmitted
+	issuer, metered := e.throttleCause, e.throttleAdmitted
 	e.throttleAdmitted = false
-	e.throttleKey = ThrottleKey{}
+	e.throttleCause = enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 
 	if !e.throttleState.Enabled() {
 		return
@@ -910,19 +910,18 @@ func (e *executableImpl) reportThrottle(
 		// Not a budget this controller paces, so the release stays counted as clean.
 		return
 	}
-	key := NewThrottleKey(namespace.ID(e.GetNamespaceID()), cause, e.GetDestination())
-	e.throttleKey = key
-
-	// A metered rejection belongs to the class that issued the release, whichever budget
-	// refused it; an unmetered one is recorded against the new class but must not move it.
+	e.throttleCause = cause
 	if metered {
-		key = issuer
+		// Metered rejections count against the budget that issued the release.
+		cause = issuer
 	}
+	// Caller RPS admission uses the destination from the same task in the outbound pool key.
+	key := NewThrottleKey(namespace.ID(e.GetNamespaceID()), cause, e.GetDestination())
 	e.throttleState.ReportThrottled(key, metered)
 }
 
 func (e *executableImpl) clearThrottle() {
-	e.throttleKey = ThrottleKey{}
+	e.throttleCause = enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	e.throttleAdmitted = false
 }
 

@@ -1250,7 +1250,7 @@ func (s *executableSuite) TestTaskNack_Resubmit_Fail() {
 	executable := s.newTestExecutable()
 
 	s.mockScheduler.EXPECT().TrySubmit(executable).Return(false)
-	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ queues.ThrottleKey) {
+	s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ enumspb.ResourceExhaustedCause) {
 		s.Equal(ctasks.TaskStatePending, executable.State())
 
 		go func() {
@@ -1287,7 +1287,7 @@ func (s *executableSuite) TestTaskNack_Reschedule() {
 		s.Run(tc.name, func() {
 			executable := s.newTestExecutable()
 
-			s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ queues.ThrottleKey) {
+			s.mockRescheduler.EXPECT().Add(executable, gomock.AssignableToTypeOf(time.Now()), gomock.Any()).Do(func(_ queues.Executable, _ time.Time, _ enumspb.ResourceExhaustedCause) {
 				s.Equal(ctasks.TaskStatePending, executable.State())
 
 				go func() {
@@ -1988,7 +1988,7 @@ func (s *executableSuite) TestHandleErr_NonThrottleErrorsAreNotControllerInputs(
 			})
 
 			_ = executable.HandleErr(tc.taskErr)
-			s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+			s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, queues.ThrottleCauseOf(executable))
 		})
 	}
 }
@@ -2012,7 +2012,7 @@ func (s *executableSuite) TestNack_ThrottleScopedKeepsFastPathWhenControllerOff(
 
 	retryErr := executable.HandleErr(throttleErr)
 	s.Require().Error(retryErr)
-	s.Require().Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+	s.Require().Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, queues.ThrottleCauseOf(executable))
 
 	s.mockScheduler.EXPECT().TrySubmit(executable).Return(true)
 	s.mockRescheduler.EXPECT().Add(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
@@ -2032,12 +2032,12 @@ func (s *executableSuite) TestHandleErr_DLQRuleClearsAStaleThrottleKey() {
 	}
 	s.Error(executable.HandleErr(throttleErr))
 
-	held := queues.ThrottleKeyOf(executable) != queues.ThrottleKey{}
+	held := queues.ThrottleCauseOf(executable) != enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	s.True(held, "the throttled attempt should have attached a key")
 
 	s.Error(executable.HandleErr(serviceerror.NewUnavailable("does-not-matter")))
 
-	held = queues.ThrottleKeyOf(executable) != queues.ThrottleKey{}
+	held = queues.ThrottleCauseOf(executable) != enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	s.False(held, "a task headed for the DLQ must not still be parked on a budget")
 }
 
@@ -2054,12 +2054,12 @@ func (s *executableSuite) TestHandleErr_ThrottleErrorsDriveController() {
 	}
 
 	s.Error(executable.HandleErr(throttleErr))
-	key := queues.ThrottleKeyOf(executable)
-	s.NotEqual(queues.ThrottleKey{}, key)
-	s.Equal(queues.NewThrottleKey(tests.NamespaceID, throttleErr.Cause, ""), key)
+	key := queues.ThrottleCauseOf(executable)
+	s.NotEqual(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, key)
+	s.Equal(throttleErr.Cause, key)
 
 	s.Error(executable.HandleErr(serviceerror.NewUnavailable("unrelated")))
-	s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+	s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, queues.ThrottleCauseOf(executable))
 }
 
 func (s *executableSuite) TestHandleErr_BusyWorkflowClearsThrottleClass() {
@@ -2073,10 +2073,10 @@ func (s *executableSuite) TestHandleErr_BusyWorkflowClearsThrottleClass() {
 		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 		Message: "namespace APS limit reached",
 	}))
-	s.NotEqual(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+	s.NotEqual(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, queues.ThrottleCauseOf(executable))
 
 	s.Error(executable.HandleErr(consts.ErrResourceExhaustedBusyWorkflow))
-	s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
+	s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, queues.ThrottleCauseOf(executable))
 
 	s.mockScheduler.EXPECT().TrySubmit(executable).Return(true)
 	executable.Nack(consts.ErrResourceExhaustedBusyWorkflow)
@@ -2095,15 +2095,15 @@ func (s *executableSuite) TestNack_ParksInTheClassItFailedUnder() {
 	}
 	s.Error(executable.HandleErr(throttleErr))
 
-	var parked queues.ThrottleKey
+	var parked enumspb.ResourceExhaustedCause
 	s.mockRescheduler.EXPECT().Add(executable, gomock.Any(), gomock.Any()).
-		Do(func(_ queues.Executable, _ time.Time, key queues.ThrottleKey) {
+		Do(func(_ queues.Executable, _ time.Time, key enumspb.ResourceExhaustedCause) {
 			parked = key
 		}).Times(1)
 	executable.Nack(throttleErr)
 
 	s.Equal(
-		queues.NewThrottleKey(tests.NamespaceID, throttleErr.Cause, ""),
+		throttleErr.Cause,
 		parked,
 		"the task must be parked on the budget that refused it, not ungoverned",
 	)
