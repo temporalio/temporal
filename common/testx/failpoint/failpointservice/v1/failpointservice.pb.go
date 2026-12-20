@@ -532,10 +532,13 @@ type InjectReturnRequest struct {
 	Target *Target `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
 	// Set to ONCE or ALWAYS.
 	Recurrence FailpointRecurrence `protobuf:"varint,2,opt,name=recurrence,proto3,enum=testx.failpointservice.v1.FailpointRecurrence" json:"recurrence,omitempty"`
-	// A name from the declared error catalog. Set exactly one of error_name and error_message.
-	ErrorName *wrapperspb.StringValue `protobuf:"bytes,3,opt,name=error_name,json=errorName,proto3" json:"error_name,omitempty"`
-	// A free-form error message. Set exactly one of error_name and error_message.
-	ErrorMessage *wrapperspb.StringValue `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	// Set exactly one of error_name and error_message.
+	//
+	// Types that are valid to be assigned to Error:
+	//
+	//	*InjectReturnRequest_ErrorName
+	//	*InjectReturnRequest_ErrorMessage
+	Error isInjectReturnRequest_Error `protobuf_oneof:"error"`
 	// Makes a retry of the request safe: the service ignores a request whose ID it already handled, so a
 	// retry after a lost response does not arm the failpoint a second time. Empty turns this off.
 	RequestId     string `protobuf:"bytes,5,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -587,18 +590,29 @@ func (x *InjectReturnRequest) GetRecurrence() FailpointRecurrence {
 	return FailpointRecurrence_FAILPOINT_RECURRENCE_UNSPECIFIED
 }
 
-func (x *InjectReturnRequest) GetErrorName() *wrapperspb.StringValue {
+func (x *InjectReturnRequest) GetError() isInjectReturnRequest_Error {
 	if x != nil {
-		return x.ErrorName
+		return x.Error
 	}
 	return nil
 }
 
-func (x *InjectReturnRequest) GetErrorMessage() *wrapperspb.StringValue {
+func (x *InjectReturnRequest) GetErrorName() string {
 	if x != nil {
-		return x.ErrorMessage
+		if x, ok := x.Error.(*InjectReturnRequest_ErrorName); ok {
+			return x.ErrorName
+		}
 	}
-	return nil
+	return ""
+}
+
+func (x *InjectReturnRequest) GetErrorMessage() string {
+	if x != nil {
+		if x, ok := x.Error.(*InjectReturnRequest_ErrorMessage); ok {
+			return x.ErrorMessage
+		}
+	}
+	return ""
 }
 
 func (x *InjectReturnRequest) GetRequestId() string {
@@ -607,6 +621,24 @@ func (x *InjectReturnRequest) GetRequestId() string {
 	}
 	return ""
 }
+
+type isInjectReturnRequest_Error interface {
+	isInjectReturnRequest_Error()
+}
+
+type InjectReturnRequest_ErrorName struct {
+	// A name from the declared error catalog.
+	ErrorName string `protobuf:"bytes,3,opt,name=error_name,json=errorName,proto3,oneof"`
+}
+
+type InjectReturnRequest_ErrorMessage struct {
+	// A free-form error message.
+	ErrorMessage string `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3,oneof"`
+}
+
+func (*InjectReturnRequest_ErrorName) isInjectReturnRequest_Error() {}
+
+func (*InjectReturnRequest_ErrorMessage) isInjectReturnRequest_Error() {}
 
 type InjectReturnResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1655,17 +1687,18 @@ const file_testx_failpointservice_v1_failpointservice_proto_rawDesc = "" +
 	"\x04kind\x18\x02 \x01(\x0e2+.testx.failpointservice.v1.FailpointKeyKindR\x04kind\x12I\n" +
 	"\tkey_class\x18\x03 \x01(\x0e2,.testx.failpointservice.v1.FailpointKeyClassR\bkeyClass\x12 \n" +
 	"\vdescription\x18\x04 \x01(\tR\vdescription\x12M\n" +
-	"\rregistrations\x18\x05 \x03(\v2'.testx.failpointservice.v1.RegistrationR\rregistrations\"\xbf\x02\n" +
+	"\rregistrations\x18\x05 \x03(\v2'.testx.failpointservice.v1.RegistrationR\rregistrations\"\x90\x02\n" +
 	"\x13InjectReturnRequest\x129\n" +
 	"\x06target\x18\x01 \x01(\v2!.testx.failpointservice.v1.TargetR\x06target\x12N\n" +
 	"\n" +
 	"recurrence\x18\x02 \x01(\x0e2..testx.failpointservice.v1.FailpointRecurrenceR\n" +
-	"recurrence\x12;\n" +
+	"recurrence\x12\x1f\n" +
 	"\n" +
-	"error_name\x18\x03 \x01(\v2\x1c.google.protobuf.StringValueR\terrorName\x12A\n" +
-	"\rerror_message\x18\x04 \x01(\v2\x1c.google.protobuf.StringValueR\ferrorMessage\x12\x1d\n" +
+	"error_name\x18\x03 \x01(\tH\x00R\terrorName\x12%\n" +
+	"\rerror_message\x18\x04 \x01(\tH\x00R\ferrorMessage\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x05 \x01(\tR\trequestId\"\x16\n" +
+	"request_id\x18\x05 \x01(\tR\trequestIdB\a\n" +
+	"\x05error\"\x16\n" +
 	"\x14InjectReturnResponse\"\xbe\x01\n" +
 	"\x12InjectBlockRequest\x129\n" +
 	"\x06target\x18\x01 \x01(\v2!.testx.failpointservice.v1.TargetR\x06target\x12N\n" +
@@ -1838,56 +1871,58 @@ var file_testx_failpointservice_v1_failpointservice_proto_depIdxs = []int32{
 	6,  // 7: testx.failpointservice.v1.FailpointInfo.registrations:type_name -> testx.failpointservice.v1.Registration
 	5,  // 8: testx.failpointservice.v1.InjectReturnRequest.target:type_name -> testx.failpointservice.v1.Target
 	0,  // 9: testx.failpointservice.v1.InjectReturnRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	32, // 10: testx.failpointservice.v1.InjectReturnRequest.error_name:type_name -> google.protobuf.StringValue
-	32, // 11: testx.failpointservice.v1.InjectReturnRequest.error_message:type_name -> google.protobuf.StringValue
-	5,  // 12: testx.failpointservice.v1.InjectBlockRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 13: testx.failpointservice.v1.InjectBlockRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	5,  // 14: testx.failpointservice.v1.AwaitBlockRequest.target:type_name -> testx.failpointservice.v1.Target
-	5,  // 15: testx.failpointservice.v1.UnblockFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
-	32, // 16: testx.failpointservice.v1.UnblockFailpointRequest.error_name:type_name -> google.protobuf.StringValue
-	32, // 17: testx.failpointservice.v1.UnblockFailpointRequest.error_message:type_name -> google.protobuf.StringValue
-	5,  // 18: testx.failpointservice.v1.InjectPanicRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 19: testx.failpointservice.v1.InjectPanicRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	5,  // 20: testx.failpointservice.v1.InjectPauseRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 21: testx.failpointservice.v1.InjectPauseRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	33, // 22: testx.failpointservice.v1.InjectPauseRequest.duration:type_name -> google.protobuf.Duration
-	5,  // 23: testx.failpointservice.v1.EnableSwitchRequest.target:type_name -> testx.failpointservice.v1.Target
-	0,  // 24: testx.failpointservice.v1.EnableSwitchRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
-	5,  // 25: testx.failpointservice.v1.RemoveFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
-	7,  // 26: testx.failpointservice.v1.ListFailpointsResponse.failpoints:type_name -> testx.failpointservice.v1.FailpointInfo
-	8,  // 27: testx.failpointservice.v1.FailpointService.InjectReturn:input_type -> testx.failpointservice.v1.InjectReturnRequest
-	10, // 28: testx.failpointservice.v1.FailpointService.InjectBlock:input_type -> testx.failpointservice.v1.InjectBlockRequest
-	12, // 29: testx.failpointservice.v1.FailpointService.AwaitBlock:input_type -> testx.failpointservice.v1.AwaitBlockRequest
-	14, // 30: testx.failpointservice.v1.FailpointService.UnblockFailpoint:input_type -> testx.failpointservice.v1.UnblockFailpointRequest
-	16, // 31: testx.failpointservice.v1.FailpointService.InjectPanic:input_type -> testx.failpointservice.v1.InjectPanicRequest
-	18, // 32: testx.failpointservice.v1.FailpointService.InjectPause:input_type -> testx.failpointservice.v1.InjectPauseRequest
-	20, // 33: testx.failpointservice.v1.FailpointService.EnableSwitch:input_type -> testx.failpointservice.v1.EnableSwitchRequest
-	22, // 34: testx.failpointservice.v1.FailpointService.RemoveFailpoint:input_type -> testx.failpointservice.v1.RemoveFailpointRequest
-	24, // 35: testx.failpointservice.v1.FailpointService.RemoveAllFailpoints:input_type -> testx.failpointservice.v1.RemoveAllFailpointsRequest
-	26, // 36: testx.failpointservice.v1.FailpointService.ListFailpoints:input_type -> testx.failpointservice.v1.ListFailpointsRequest
-	28, // 37: testx.failpointservice.v1.FailpointService.ApplyRules:input_type -> testx.failpointservice.v1.ApplyRulesRequest
-	9,  // 38: testx.failpointservice.v1.FailpointService.InjectReturn:output_type -> testx.failpointservice.v1.InjectReturnResponse
-	11, // 39: testx.failpointservice.v1.FailpointService.InjectBlock:output_type -> testx.failpointservice.v1.InjectBlockResponse
-	13, // 40: testx.failpointservice.v1.FailpointService.AwaitBlock:output_type -> testx.failpointservice.v1.AwaitBlockResponse
-	15, // 41: testx.failpointservice.v1.FailpointService.UnblockFailpoint:output_type -> testx.failpointservice.v1.UnblockFailpointResponse
-	17, // 42: testx.failpointservice.v1.FailpointService.InjectPanic:output_type -> testx.failpointservice.v1.InjectPanicResponse
-	19, // 43: testx.failpointservice.v1.FailpointService.InjectPause:output_type -> testx.failpointservice.v1.InjectPauseResponse
-	21, // 44: testx.failpointservice.v1.FailpointService.EnableSwitch:output_type -> testx.failpointservice.v1.EnableSwitchResponse
-	23, // 45: testx.failpointservice.v1.FailpointService.RemoveFailpoint:output_type -> testx.failpointservice.v1.RemoveFailpointResponse
-	25, // 46: testx.failpointservice.v1.FailpointService.RemoveAllFailpoints:output_type -> testx.failpointservice.v1.RemoveAllFailpointsResponse
-	27, // 47: testx.failpointservice.v1.FailpointService.ListFailpoints:output_type -> testx.failpointservice.v1.ListFailpointsResponse
-	29, // 48: testx.failpointservice.v1.FailpointService.ApplyRules:output_type -> testx.failpointservice.v1.ApplyRulesResponse
-	38, // [38:49] is the sub-list for method output_type
-	27, // [27:38] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	5,  // 10: testx.failpointservice.v1.InjectBlockRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 11: testx.failpointservice.v1.InjectBlockRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	5,  // 12: testx.failpointservice.v1.AwaitBlockRequest.target:type_name -> testx.failpointservice.v1.Target
+	5,  // 13: testx.failpointservice.v1.UnblockFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
+	32, // 14: testx.failpointservice.v1.UnblockFailpointRequest.error_name:type_name -> google.protobuf.StringValue
+	32, // 15: testx.failpointservice.v1.UnblockFailpointRequest.error_message:type_name -> google.protobuf.StringValue
+	5,  // 16: testx.failpointservice.v1.InjectPanicRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 17: testx.failpointservice.v1.InjectPanicRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	5,  // 18: testx.failpointservice.v1.InjectPauseRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 19: testx.failpointservice.v1.InjectPauseRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	33, // 20: testx.failpointservice.v1.InjectPauseRequest.duration:type_name -> google.protobuf.Duration
+	5,  // 21: testx.failpointservice.v1.EnableSwitchRequest.target:type_name -> testx.failpointservice.v1.Target
+	0,  // 22: testx.failpointservice.v1.EnableSwitchRequest.recurrence:type_name -> testx.failpointservice.v1.FailpointRecurrence
+	5,  // 23: testx.failpointservice.v1.RemoveFailpointRequest.target:type_name -> testx.failpointservice.v1.Target
+	7,  // 24: testx.failpointservice.v1.ListFailpointsResponse.failpoints:type_name -> testx.failpointservice.v1.FailpointInfo
+	8,  // 25: testx.failpointservice.v1.FailpointService.InjectReturn:input_type -> testx.failpointservice.v1.InjectReturnRequest
+	10, // 26: testx.failpointservice.v1.FailpointService.InjectBlock:input_type -> testx.failpointservice.v1.InjectBlockRequest
+	12, // 27: testx.failpointservice.v1.FailpointService.AwaitBlock:input_type -> testx.failpointservice.v1.AwaitBlockRequest
+	14, // 28: testx.failpointservice.v1.FailpointService.UnblockFailpoint:input_type -> testx.failpointservice.v1.UnblockFailpointRequest
+	16, // 29: testx.failpointservice.v1.FailpointService.InjectPanic:input_type -> testx.failpointservice.v1.InjectPanicRequest
+	18, // 30: testx.failpointservice.v1.FailpointService.InjectPause:input_type -> testx.failpointservice.v1.InjectPauseRequest
+	20, // 31: testx.failpointservice.v1.FailpointService.EnableSwitch:input_type -> testx.failpointservice.v1.EnableSwitchRequest
+	22, // 32: testx.failpointservice.v1.FailpointService.RemoveFailpoint:input_type -> testx.failpointservice.v1.RemoveFailpointRequest
+	24, // 33: testx.failpointservice.v1.FailpointService.RemoveAllFailpoints:input_type -> testx.failpointservice.v1.RemoveAllFailpointsRequest
+	26, // 34: testx.failpointservice.v1.FailpointService.ListFailpoints:input_type -> testx.failpointservice.v1.ListFailpointsRequest
+	28, // 35: testx.failpointservice.v1.FailpointService.ApplyRules:input_type -> testx.failpointservice.v1.ApplyRulesRequest
+	9,  // 36: testx.failpointservice.v1.FailpointService.InjectReturn:output_type -> testx.failpointservice.v1.InjectReturnResponse
+	11, // 37: testx.failpointservice.v1.FailpointService.InjectBlock:output_type -> testx.failpointservice.v1.InjectBlockResponse
+	13, // 38: testx.failpointservice.v1.FailpointService.AwaitBlock:output_type -> testx.failpointservice.v1.AwaitBlockResponse
+	15, // 39: testx.failpointservice.v1.FailpointService.UnblockFailpoint:output_type -> testx.failpointservice.v1.UnblockFailpointResponse
+	17, // 40: testx.failpointservice.v1.FailpointService.InjectPanic:output_type -> testx.failpointservice.v1.InjectPanicResponse
+	19, // 41: testx.failpointservice.v1.FailpointService.InjectPause:output_type -> testx.failpointservice.v1.InjectPauseResponse
+	21, // 42: testx.failpointservice.v1.FailpointService.EnableSwitch:output_type -> testx.failpointservice.v1.EnableSwitchResponse
+	23, // 43: testx.failpointservice.v1.FailpointService.RemoveFailpoint:output_type -> testx.failpointservice.v1.RemoveFailpointResponse
+	25, // 44: testx.failpointservice.v1.FailpointService.RemoveAllFailpoints:output_type -> testx.failpointservice.v1.RemoveAllFailpointsResponse
+	27, // 45: testx.failpointservice.v1.FailpointService.ListFailpoints:output_type -> testx.failpointservice.v1.ListFailpointsResponse
+	29, // 46: testx.failpointservice.v1.FailpointService.ApplyRules:output_type -> testx.failpointservice.v1.ApplyRulesResponse
+	36, // [36:47] is the sub-list for method output_type
+	25, // [25:36] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_testx_failpointservice_v1_failpointservice_proto_init() }
 func file_testx_failpointservice_v1_failpointservice_proto_init() {
 	if File_testx_failpointservice_v1_failpointservice_proto != nil {
 		return
+	}
+	file_testx_failpointservice_v1_failpointservice_proto_msgTypes[3].OneofWrappers = []any{
+		(*InjectReturnRequest_ErrorName)(nil),
+		(*InjectReturnRequest_ErrorMessage)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
