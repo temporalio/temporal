@@ -75,10 +75,17 @@ func (c *Client) Return(ctx context.Context, key string, err error, opts ...fail
 	if optionErr != nil {
 		return optionErr
 	}
-	name, message := wireError(err)
-	_, rpcErr := c.rpc.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target: target(key, settings), Recurrence: recurrence(settings), RequestId: settings.RequestID, ErrorName: name, ErrorMessage: message,
-	})
+	request := &failpointservicev1.InjectReturnRequest{
+		Target:     target(key, settings),
+		Recurrence: recurrence(settings),
+		RequestId:  settings.RequestID,
+	}
+	if name, ok := err.(failpointcontrol.ErrorName); ok {
+		request.Error = &failpointservicev1.InjectReturnRequest_ErrorName{ErrorName: string(name)}
+	} else if err != nil {
+		request.Error = &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: err.Error()}
+	}
+	_, rpcErr := c.rpc.InjectReturn(ctx, request)
 	return controlstatus.Decode(rpcErr)
 }
 
