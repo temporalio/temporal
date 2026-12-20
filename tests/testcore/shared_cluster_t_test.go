@@ -2,11 +2,11 @@ package testcore
 
 import (
 	"sync"
+	"testing"
 	"time"
 
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testlogger"
-	"testing"
 )
 
 // heldLogT is an active test whose Logf reports when it is entered and then waits.
