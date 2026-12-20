@@ -3,6 +3,7 @@ package migration
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,8 +16,16 @@ import (
 	schedulerinternal "go.temporal.io/server/chasm/lib/scheduler/internal"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/util"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+const legacyRecentActionCount = 10
+
+// legacyScheduleInfoMemoKey is populated by the V1 scheduler for its own
+// visibility data. CHASM manages that data independently, so it must not be
+// copied into the custom memo map during migration.
+const legacyScheduleInfoMemoKey = "ScheduleInfo"
 
 // LegacyToCreateFromMigrationStateRequest converts legacy (workflow-backed) scheduler
 // state to a CreateFromMigrationStateRequest proto. This is the primary V1-to-V2
@@ -37,8 +46,8 @@ import (
 //   - High water mark (becomes Generator.LastProcessedTime)
 //   - Search attributes and memo
 //
-// Note: In V2, RunningWorkflows and RecentActions are computed on-demand from
-// BufferedStarts by the Invoker, rather than being stored separately in ScheduleInfo.
+// Note: In V2, completion-tracked RunningWorkflows and RecentActions are computed
+// on-demand from BufferedStarts. Start-only recent actions remain in ScheduleInfo.
 func LegacyToCreateFromMigrationStateRequest(
 	schedule *schedulepb.Schedule,
 	info *schedulepb.ScheduleInfo,
@@ -47,7 +56,7 @@ func LegacyToCreateFromMigrationStateRequest(
 	memo *commonpb.Memo,
 	migrationTime time.Time,
 ) *schedulerpb.CreateFromMigrationStateRequest {
-	// V2 computes RunningWorkflows/RecentActions on-demand from BufferedStarts
+	// Imported recent actions are represented by BufferedStarts in V2.
 	infoClone := common.CloneProto(info)
 	infoClone.RunningWorkflows = nil
 	infoClone.RecentActions = nil
@@ -73,10 +82,12 @@ func LegacyToCreateFromMigrationStateRequest(
 		state.ScheduleId,
 		state.ConflictToken,
 		getWorkflowID(schedule),
+		schedule.GetPolicies().GetOverlapPolicy(),
 	)
 
 	runningBufferedStarts := convertRunningWorkflowsToBufferedStarts(
 		info.RunningWorkflows,
+		info.RecentActions,
 		state.NamespaceId,
 		state.ScheduleId,
 		state.ConflictToken,
@@ -112,9 +123,22 @@ func LegacyToCreateFromMigrationStateRequest(
 			Backfillers:          backfillers,
 			LastCompletionResult: lastCompletion,
 			SearchAttributes:     customSearchAttributesForMigration(searchAttributes),
-			Memo:                 memo.GetFields(),
+			Memo:                 customMemoForMigration(memo),
 		},
 	}
+}
+
+// customMemoForMigration returns a cloned custom memo map without V1's reserved
+// ScheduleInfo entry. Keeping this local to migration avoids mutating the V1
+// workflow memo while preserving every user-provided key.
+func customMemoForMigration(memo *commonpb.Memo) map[string]*commonpb.Payload {
+	fields := memo.GetFields()
+	if len(fields) == 0 {
+		return nil
+	}
+	out := maps.Clone(fields)
+	delete(out, legacyScheduleInfoMemoKey)
+	return out
 }
 
 // customSearchAttributesForMigration returns only the user-defined search attributes
@@ -164,8 +188,38 @@ func CHASMToLegacyStartScheduleArgs(
 		invokerBuffered = invoker.GetBufferedStarts()
 	}
 	bufferedStarts, running, recent := splitBufferedStartsForLegacy(invokerBuffered)
+	recentFromInfo := len(info.GetRecentActions()) > 0
+	if recentFromInfo {
+		storedRecent := make([]*schedulepb.ScheduleActionResult, 0, len(info.GetRecentActions()))
+		for _, action := range info.GetRecentActions() {
+			storedRecent = append(storedRecent, common.CloneProto(action))
+		}
+		recent = append(storedRecent, recent...)
+	}
 	ongoingBackfills, triggerStarts := convertBackfillersCHASMToLegacy(backfillers, migrationTime)
-	bufferedStarts = append(bufferedStarts, triggerStarts...)
+
+	// recent is a concatenation of independently-ordered sources (stored info + invoker-derived),
+	// and RecentActions has no order-sensitive consumer -- it's just a display/history list -- so
+	// a plain re-sort by ActualTime is correct.
+	if recentFromInfo {
+		slices.SortFunc(recent, func(a, b *schedulepb.ScheduleActionResult) int {
+			return a.GetActualTime().AsTime().Compare(b.GetActualTime().AsTime())
+		})
+		recent = util.SliceTail(recent, legacyRecentActionCount)
+	}
+
+	// bufferedStarts is different: it's already in invoker enqueue order, and that order is
+	// load-bearing -- it's fed into the same ProcessBuffer V1 uses, where BUFFER_ONE and
+	// "nothing running" both take whichever entry comes first in iteration order, never
+	// comparing ActualTime. A pending trigger Backfiller hasn't been enqueued yet --
+	// BackfillerTaskHandler.processTrigger builds its single BufferedStart and only appends it
+	// via Invoker.EnqueueBufferedStarts once its task actually executes, regardless of the
+	// trigger's own ActualTime -- so simulating "if CHASM kept running" means every still-pending
+	// trigger belongs after whatever's already buffered, not repositioned into it by time.
+	// triggerStarts are sorted only among themselves (built from a randomized map iteration, so
+	// they have no defined relative order of their own) purely for a deterministic tie-break,
+	// then appended after bufferedStarts unchanged.
+	bufferedStarts = appendSortedTriggerStarts(bufferedStarts, triggerStarts)
 
 	var generatorLastProcessed *timestamppb.Timestamp
 	if generator != nil {
@@ -201,6 +255,26 @@ func CHASMToLegacyStartScheduleArgs(
 	}
 }
 
+// appendSortedTriggerStarts appends triggerStarts after bufferedStarts, leaving bufferedStarts'
+// own relative order untouched. See the comment at the call site for why: a pending trigger
+// Backfiller only ever gets enqueued (appended) once its task actually executes, never
+// repositioned earlier by its own ActualTime. triggerStarts are sorted only among themselves --
+// built from a randomized map iteration over pending backfillers, they have no defined relative
+// order of their own -- purely so that multiple simultaneously-pending triggers land in the
+// resulting list in a deterministic (not map-iteration-dependent) order.
+func appendSortedTriggerStarts(
+	bufferedStarts []*schedulespb.BufferedStart,
+	triggerStarts []*schedulespb.BufferedStart,
+) []*schedulespb.BufferedStart {
+	if len(triggerStarts) == 0 {
+		return bufferedStarts
+	}
+	slices.SortFunc(triggerStarts, func(a, b *schedulespb.BufferedStart) int {
+		return a.GetActualTime().AsTime().Compare(b.GetActualTime().AsTime())
+	})
+	return append(bufferedStarts, triggerStarts...)
+}
+
 // convertBufferedStartsLegacyToCHASM transforms V1 buffered starts to V2 format.
 // V2 requires request_id, workflow_id, attempt, and backoff_time fields.
 func convertBufferedStartsLegacyToCHASM(
@@ -208,6 +282,7 @@ func convertBufferedStartsLegacyToCHASM(
 	namespaceID, scheduleID string,
 	conflictToken int64,
 	baseWorkflowID string,
+	scheduleOverlapPolicy enumspb.ScheduleOverlapPolicy,
 ) []*schedulespb.BufferedStart {
 	if len(v1Starts) == 0 {
 		return nil
@@ -250,6 +325,10 @@ func convertBufferedStartsLegacyToCHASM(
 
 		v2Start.Attempt = 0
 		v2Start.BackoffTime = nil
+		v2Start.OverlapPolicy = schedulerinternal.ResolveOverlapPolicy(
+			v2Start.GetOverlapPolicy(),
+			scheduleOverlapPolicy,
+		)
 
 		v2Starts[i] = v2Start
 	}
@@ -262,6 +341,7 @@ func convertBufferedStartsLegacyToCHASM(
 // RunId and StartTime populated, and Completed field empty.
 func convertRunningWorkflowsToBufferedStarts(
 	runningWorkflows []*commonpb.WorkflowExecution,
+	recentActions []*schedulepb.ScheduleActionResult,
 	namespaceID, scheduleID string,
 	conflictToken int64,
 	migrationTime time.Time,
@@ -270,14 +350,33 @@ func convertRunningWorkflowsToBufferedStarts(
 		return nil
 	}
 
+	// V1 RunningWorkflows carries only identifiers. Use the matching RecentAction
+	// when it is still retained; otherwise migration time is the only fallback.
+	recentActionsByRunID := make(map[string]*schedulepb.ScheduleActionResult, len(recentActions))
+	for _, action := range recentActions {
+		if runID := action.GetStartWorkflowResult().GetRunId(); runID != "" {
+			recentActionsByRunID[runID] = action
+		}
+	}
+
 	bufferedStarts := make([]*schedulespb.BufferedStart, len(runningWorkflows))
 	for i, wf := range runningWorkflows {
+		actualTime := timestamppb.New(migrationTime)
+		startTime := timestamppb.New(migrationTime)
+		if action := recentActionsByRunID[wf.GetRunId()]; action != nil {
+			if action.GetScheduleTime() != nil {
+				actualTime = common.CloneProto(action.GetScheduleTime())
+			}
+			if action.GetActualTime() != nil {
+				startTime = common.CloneProto(action.GetActualTime())
+			}
+		}
+
 		bufferedStarts[i] = &schedulespb.BufferedStart{
-			NominalTime: timestamppb.New(migrationTime),
-			ActualTime:  timestamppb.New(migrationTime),
-			StartTime:   timestamppb.New(migrationTime),
-			WorkflowId:  wf.WorkflowId,
-			RunId:       wf.RunId,
+			ActualTime: actualTime,
+			StartTime:  startTime,
+			WorkflowId: wf.WorkflowId,
+			RunId:      wf.RunId,
 			// RequestId will be used with AttachRequestID to register Nexus
 			// callbacks for tracking workflow completion after migration.
 			// Include the RunId in the tag to ensure each running workflow
@@ -342,11 +441,12 @@ func convertRecentActionsToBufferedStarts(
 		}
 
 		bufferedStarts = append(bufferedStarts, &schedulespb.BufferedStart{
-			NominalTime: action.ScheduleTime,
-			ActualTime:  action.ActualTime,
-			StartTime:   action.ActualTime,
-			WorkflowId:  action.StartWorkflowResult.WorkflowId,
-			RunId:       action.StartWorkflowResult.RunId,
+			// V1 only retains the post-jitter scheduled time and the real start
+			// time. The pre-jitter nominal time cannot be reconstructed.
+			ActualTime: action.ScheduleTime,
+			StartTime:  action.ActualTime,
+			WorkflowId: action.StartWorkflowResult.WorkflowId,
+			RunId:      action.StartWorkflowResult.RunId,
 			RequestId: schedulerinternal.GenerateRequestID(
 				namespaceID,
 				scheduleID,
@@ -390,7 +490,8 @@ func convertBackfillsLegacyToCHASM(
 }
 
 // convertLastCompletionLegacyToCHASM transforms V1 completion result to V2 format.
-// V1 uses Payloads (plural), V2 uses single Payload.
+// V1 stores a list of payloads. CHASM stores the single payload a Nexus callback
+// carries, so only the first V1 payload survives.
 func convertLastCompletionLegacyToCHASM(
 	result *commonpb.Payloads,
 	failure *failurepb.Failure,
@@ -466,7 +567,7 @@ func splitBufferedStartsForLegacy(
 		// to later non-ALLOW_ALL starts. They still appear in RecentActions above,
 		// matching V1.
 		if start.GetCompleted() == nil &&
-			start.GetOverlapPolicy() != enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL {
+			schedulerinternal.TracksCompletionResult(start.GetOverlapPolicy()) {
 			running = append(running, &commonpb.WorkflowExecution{
 				WorkflowId: start.GetWorkflowId(),
 				RunId:      start.GetRunId(),
@@ -524,7 +625,7 @@ func convertLastCompletionCHASMToLegacy(
 	}
 
 	var payloads *commonpb.Payloads
-	if result.Success != nil {
+	if !schedulerinternal.IsEmptyPayload(result.Success) {
 		payloads = &commonpb.Payloads{
 			Payloads: []*commonpb.Payload{common.CloneProto(result.Success)},
 		}

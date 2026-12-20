@@ -4,11 +4,12 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/github"
+	"go.temporal.io/testx/junit"
 )
 
 // ArtifactJob represents a job to download and process an artifact
@@ -122,7 +123,9 @@ func processArtifactJob(ctx context.Context, job ArtifactJob, totalArtifacts int
 	}
 
 	// Extract XML files
-	xmlFiles, err := extractArtifactZip(zipPath, job.TempDir)
+	xmlFiles, err := github.ExtractArtifactFiles(zipPath, job.TempDir, func(name string) bool {
+		return strings.EqualFold(filepath.Ext(name), ".xml")
+	})
 	if err != nil {
 		result.Error = fmt.Errorf("failed to extract artifact %d: %w", job.Artifact.ID, err)
 		fmt.Printf("  Warning: %v\n", result.Error)

@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
@@ -36,13 +37,16 @@ import (
 
 // cancellationTaskTestEnv holds the test infrastructure for cancellation task handler tests.
 type cancellationTaskTestEnv struct {
-	t            *testing.T
-	ctrl         *gomock.Controller
-	handler      *cancellationInvocationTaskHandler
-	op           *Operation
-	cancellation *Cancellation
-	mockEngine   *chasm.MockEngine
-	timeSource   *clock.EventTimeSource
+	t              *testing.T
+	ctrl           *gomock.Controller
+	handler        *cancellationInvocationTaskHandler
+	op             *Operation
+	cancellation   *Cancellation
+	mockEngine     *chasm.MockEngine
+	timeSource     *clock.EventTimeSource
+	taskTimeout    time.Duration
+	saveCtxErr     error
+	savedPrincipal *commonpb.Principal
 }
 
 func newCancellationTaskTestEnv(
@@ -53,7 +57,7 @@ func newCancellationTaskTestEnv(
 	endpointReg nexustest.FakeEndpointRegistry,
 	clientProvider ClientProvider,
 	metricsHandler metrics.Handler,
-	requestTimeout time.Duration,
+	taskTimeout time.Duration,
 ) *cancellationTaskTestEnv {
 	t.Helper()
 
@@ -68,12 +72,15 @@ func newCancellationTaskTestEnv(
 	handler := &cancellationInvocationTaskHandler{
 		nexusTaskHandlerBase: nexusTaskHandlerBase{
 			config: &Config{
-				RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(requestTimeout),
-				MinRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-				UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				EnablePrincipalPropagation:      dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				EnableNexusEndpointNameFallback: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				StateAccessBuffer:               dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
+				MinOutboundRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+				UseNewFailureWireFormat:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 				RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
 					backoff.NewExponentialRetryPolicy(time.Second),
 				),
+				EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
 			},
 			namespaceRegistry: nsRegistry,
 			metricsHandler:    metricsHandler,
@@ -99,6 +106,7 @@ func newCancellationTaskTestEnv(
 		cancellation: cancellation,
 		mockEngine:   mockEngine,
 		timeSource:   timeSource,
+		taskTimeout:  taskTimeout,
 	}
 }
 
@@ -122,7 +130,9 @@ func (e *cancellationTaskTestEnv) setupUpdateComponent() {
 		gomock.Any(),
 		gomock.Any(),
 		gomock.Any(),
-	).DoAndReturn(func(_ context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+	).DoAndReturn(func(ctx context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+		e.saveCtxErr = ctx.Err()
+		e.savedPrincipal = headers.GetPrincipal(ctx)
 		mockCtx := &chasm.MockMutableContext{
 			MockContext: chasm.MockContext{
 				HandleNow: func(_ chasm.Component) time.Time {
@@ -141,7 +151,9 @@ func (e *cancellationTaskTestEnv) execute(task *nexusoperationpb.CancellationTas
 		BusinessID:  "wf-id",
 		RunID:       "run-id",
 	})
-	engineCtx := chasm.NewEngineContext(context.Background(), e.mockEngine)
+	ctx, cancel := context.WithTimeout(context.Background(), e.taskTimeout)
+	defer cancel()
+	engineCtx := chasm.NewEngineContext(ctx, e.mockEngine)
 	return e.handler.Execute(engineCtx, ref, chasm.TaskAttributes{Destination: "endpoint"}, task)
 }
 
@@ -305,16 +317,18 @@ func TestCancellationLoadArgs_StandaloneFallsBackToRequestData(t *testing.T) {
 
 func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 	cases := []struct {
-		name                  string
-		header                map[string]string
-		onCancelOperation     func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error
-		expectedMetricOutcome string
-		checkOutcome          func(t *testing.T, c *Cancellation)
-		requestTimeout        time.Duration
-		schedToCloseTimeout   time.Duration
-		startToCloseTimeout   time.Duration
-		destinationDown       bool
-		endpointNotFound      bool
+		name                        string
+		header                      map[string]string
+		onCancelOperation           func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error
+		expectedMetricOutcome       string
+		checkOutcome                func(t *testing.T, c *Cancellation)
+		stateAccessBuffer           time.Duration
+		taskTimeout                 time.Duration
+		schedToCloseTimeout         time.Duration
+		startToCloseTimeout         time.Duration
+		destinationDown             bool
+		endpointNotFound            bool
+		disableNewFailureWireFormat bool
 	}{
 		{
 			name: "failure",
@@ -351,11 +365,33 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 			},
 		},
 		{
-			name:   "success with headers",
+			name:   "success with temporal failure capability and user headers",
 			header: map[string]string{"key": "value"},
 			onCancelOperation: func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error {
 				if options.Header["key"] != "value" {
 					return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, `"key" header is not equal to "value"`)
+				}
+				if options.Header.Get(nexusrpc.HeaderTemporalNexusFailureSupport) != "true" {
+					return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "temporal failure capability is not enabled")
+				}
+				return nil
+			},
+			expectedMetricOutcome: "successful",
+			checkOutcome: func(t *testing.T, c *Cancellation) {
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_SUCCEEDED, c.Status)
+				require.Nil(t, c.LastAttemptFailure)
+			},
+		},
+		{
+			name:                        "success without temporal failure capability",
+			header:                      map[string]string{"key": "value"},
+			disableNewFailureWireFormat: true,
+			onCancelOperation: func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error {
+				if options.Header["key"] != "value" {
+					return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, `"key" header is not equal to "value"`)
+				}
+				if options.Header.Get(nexusrpc.HeaderTemporalNexusFailureSupport) != "" {
+					return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "temporal failure capability is enabled")
 				}
 				return nil
 			},
@@ -385,13 +421,48 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 			},
 		},
 		{
-			name:            "invocation timeout by request timeout",
-			requestTimeout:  2 * time.Millisecond,
+			name:              "invocation timeout leaves state access buffer",
+			taskTimeout:       300 * time.Millisecond,
+			stateAccessBuffer: 200 * time.Millisecond,
+			destinationDown:   true,
+			onCancelOperation: func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error {
+				time.Sleep(time.Millisecond * 300) //nolint:forbidigo
+				return nil
+			},
+			expectedMetricOutcome: "request-timeout",
+			checkOutcome: func(t *testing.T, c *Cancellation) {
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF, c.Status)
+				protorequire.ProtoEqual(t, &failurepb.Failure{
+					Message: "request timed out",
+					FailureInfo: &failurepb.Failure_ServerFailureInfo{
+						ServerFailureInfo: &failurepb.ServerFailureInfo{},
+					},
+				}, c.LastAttemptFailure)
+			},
+		},
+		{
+			name:            "invocation timeout by task deadline",
+			taskTimeout:     50 * time.Millisecond,
 			destinationDown: true,
 			onCancelOperation: func(ctx context.Context, service, operation, token string, options nexus.CancelOperationOptions) error {
 				time.Sleep(time.Millisecond * 100) //nolint:forbidigo
 				return nil
 			},
+			expectedMetricOutcome: "request-timeout",
+			checkOutcome: func(t *testing.T, c *Cancellation) {
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF, c.Status)
+				protorequire.ProtoEqual(t, &failurepb.Failure{
+					Message: "request timed out",
+					FailureInfo: &failurepb.Failure_ServerFailureInfo{
+						ServerFailureInfo: &failurepb.ServerFailureInfo{},
+					},
+				}, c.LastAttemptFailure)
+			},
+		},
+		{
+			name:                  "task deadline less than MinOutboundRequestTimeout",
+			taskTimeout:           time.Nanosecond,
+			onCancelOperation:     nil, // Should not be called.
 			expectedMetricOutcome: "request-timeout",
 			checkOutcome: func(t *testing.T, c *Cancellation) {
 				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF, c.Status)
@@ -478,7 +549,7 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 		{
 			name:              "endpoint not found",
 			endpointNotFound:  true,
-			requestTimeout:    time.Hour,
+			taskTimeout:       time.Hour,
 			onCancelOperation: nil, // Should not be called if the endpoint is not found.
 			checkOutcome: func(t *testing.T, c *Cancellation) {
 				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_FAILED, c.Status)
@@ -554,7 +625,9 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 				InvocationData{
 					Header: tc.header,
 				},
-				endpointReg, clientProvider, metricsHandler, cmp.Or(tc.requestTimeout, time.Hour))
+				endpointReg, clientProvider, metricsHandler, cmp.Or(tc.taskTimeout, time.Hour))
+			env.handler.config.StateAccessBuffer = dynamicconfig.GetDurationPropertyFnFilteredByNamespace(tc.stateAccessBuffer)
+			env.handler.config.UseNewFailureWireFormat = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!tc.disableNewFailureWireFormat)
 
 			env.setupReadComponent()
 			env.setupUpdateComponent()
@@ -567,6 +640,9 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 				require.NoError(t, err)
 			}
 			tc.checkOutcome(t, cancellation)
+			if tc.stateAccessBuffer > 0 {
+				require.NoError(t, env.saveCtxErr, "the result must be saved before the task deadline")
+			}
 
 			if tc.expectedMetricOutcome != "" {
 				snap := capture.Snapshot()
@@ -606,7 +682,27 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 		registerProcessor     bool
 		expectedMetricOutcome string
 		checkOutcome          func(t *testing.T, c *Cancellation)
+		// taskTimeout, if set, runs the task with this deadline and the default StateAccessBuffer and
+		// MinOutboundRequestTimeout.
+		taskTimeout time.Duration
 	}{
+		{
+			// The 3s transfer task deadline after 600ms of setup leaves 1.4s for the request after the default 1s
+			// StateAccessBuffer, which is less than the default MinOutboundRequestTimeout.
+			name:              "request is made below MinOutboundRequestTimeout",
+			taskTimeout:       2400 * time.Millisecond,
+			registerProcessor: true,
+			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				client.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any()).
+					Return(&historyservice.CancelNexusOperationResponse{}, nil)
+				return client
+			},
+			expectedMetricOutcome: "successful",
+			checkOutcome: func(t *testing.T, c *Cancellation) {
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_SUCCEEDED, c.Status)
+			},
+		},
 		{
 			name:              "success",
 			registerProcessor: true,
@@ -640,6 +736,22 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 						ServerFailureInfo: &failurepb.ServerFailureInfo{},
 					},
 				}, c.LastAttemptFailure)
+			},
+		},
+		{
+			// The system endpoint runs on the transfer queue, which doesn't unwrap DestinationDownError.
+			name:              "history service error - retryable handler error",
+			registerProcessor: true,
+			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				client.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any()).
+					Return(nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "internal error"))
+				return client
+			},
+			expectedMetricOutcome: "handler-error:INTERNAL",
+			checkOutcome: func(t *testing.T, c *Cancellation) {
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF, c.Status)
+				require.Equal(t, string(nexus.HandlerErrorTypeInternal), c.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
 			},
 		},
 		{
@@ -713,7 +825,11 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 
 			env := newCancellationTaskTestEnv(t, op, cancellation,
 				InvocationData{Input: mustToPayload(t, "test")},
-				nexustest.FakeEndpointRegistry{}, nil, metricsHandler, time.Hour)
+				nexustest.FakeEndpointRegistry{}, nil, metricsHandler, cmp.Or(tc.taskTimeout, time.Hour))
+			if tc.taskTimeout > 0 {
+				env.handler.config.StateAccessBuffer = StateAccessBuffer.Get(dynamicconfig.NewNoopCollection())
+				env.handler.config.MinOutboundRequestTimeout = MinOutboundRequestTimeout.Get(dynamicconfig.NewNoopCollection())
+			}
 
 			// Set up system endpoint dependencies.
 			historyClient := tc.setupHistoryClient(env.ctrl)
@@ -749,6 +865,115 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			timerRecordings := snap[OutboundRequestLatency.Name()]
 			require.Len(t, timerRecordings, 1)
 			require.Equal(t, tc.expectedMetricOutcome, timerRecordings[0].Tags["outcome"])
+		})
+	}
+}
+
+func TestCancellationInvocationTaskHandler_EnableEndpointNameFallback(t *testing.T) {
+	t.Parallel()
+
+	for _, fallbackEnabled := range []bool{true, false} {
+		name := "fallback=false"
+		if fallbackEnabled {
+			name = "fallback=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			listenAddr := nexustest.AllocListenAddress()
+			var cancelCalls int
+			h := nexustest.Handler{
+				OnCancelOperation: func(
+					_ context.Context,
+					_, _, _ string,
+					_ nexus.CancelOperationOptions,
+				) error {
+					cancelCalls++
+					return nil
+				},
+			}
+			nexustest.NewNexusServer(t, listenAddr, h)
+
+			var getByNameCalls int
+			endpointReg := nexustest.FakeEndpointRegistry{
+				OnGetByID: func(_ context.Context, endpointID string) (*persistencespb.NexusEndpointEntry, error) {
+					require.Equal(t, "stale-endpoint-id", endpointID)
+					return nil, serviceerror.NewNotFound("endpoint not found")
+				},
+				OnGetByName: func(_ context.Context, _ namespace.ID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
+					getByNameCalls++
+					require.Equal(t, "endpoint", endpointName)
+					return endpointEntry, nil
+				},
+			}
+
+			clientProvider := func(_ context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
+				return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+					BaseURL:    "http://" + listenAddr,
+					Service:    service,
+					Serializer: commonnexus.PayloadSerializer,
+				})
+			}
+
+			op := &Operation{
+				OperationState: &nexusoperationpb.OperationState{
+					Status:         nexusoperationpb.OPERATION_STATUS_STARTED,
+					Endpoint:       "endpoint",
+					EndpointId:     "stale-endpoint-id",
+					Service:        "service",
+					Operation:      "operation",
+					ScheduledTime:  timestamppb.Now(),
+					StartedTime:    timestamppb.Now(),
+					RequestId:      "request-id",
+					OperationToken: "op-token",
+					Attempt:        1,
+				},
+			}
+			cancellation := newCancellation(&nexusoperationpb.CancellationState{
+				Status:  nexusoperationpb.CANCELLATION_STATUS_SCHEDULED,
+				Attempt: 1,
+			})
+
+			env := newCancellationTaskTestEnv(
+				t,
+				op,
+				cancellation,
+				InvocationData{},
+				endpointReg,
+				clientProvider,
+				metrics.NoopMetricsHandler,
+				time.Hour,
+			)
+			var checkedNamespace string
+			env.handler.config.EnableNexusEndpointNameFallback = func(nsName string) bool {
+				checkedNamespace = nsName
+				return fallbackEnabled
+			}
+
+			env.setupReadComponent()
+			env.setupUpdateComponent()
+
+			err := env.execute(&nexusoperationpb.CancellationTask{Attempt: 1})
+			require.NoError(t, err)
+			require.Equal(t, "ns-name", checkedNamespace)
+
+			if fallbackEnabled {
+				require.Equal(t, 1, getByNameCalls)
+				require.Equal(t, 1, cancelCalls)
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_SUCCEEDED, cancellation.Status)
+			} else {
+				require.Zero(t, getByNameCalls)
+				require.Zero(t, cancelCalls)
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_FAILED, cancellation.Status)
+				protorequire.ProtoEqual(t, &failurepb.Failure{
+					Message: "endpoint not registered",
+					FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
+						NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
+							Type: string(nexus.HandlerErrorTypeNotFound),
+						},
+					},
+				}, cancellation.LastAttemptFailure)
+			}
 		})
 	}
 }

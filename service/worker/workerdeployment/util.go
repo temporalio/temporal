@@ -40,7 +40,8 @@ const (
 	WorkerDeploymentWorkflowType        = "temporal-sys-worker-deployment-workflow"
 
 	// Namespace division
-	WorkerDeploymentNamespaceDivision = "TemporalWorkerDeployment"
+	WorkerDeploymentNamespaceDivision   = "TemporalWorkerDeployment"
+	workerDeploymentWorkflowPriorityKey = 1
 
 	// Updates
 	RegisterWorkerInDeploymentVersion = "register-task-queue-worker"    // for Worker Deployment Version wf
@@ -90,8 +91,13 @@ const (
 	errVersionIsDraining          = "errVersionIsDraining"
 	errVersionHasPollers          = "errVersionHasPollersSuffix"
 
+	taskQueueFamilyBloomFilterOutcomeAccepted      = "accepted"
+	taskQueueFamilyBloomFilterOutcomeFalsePositive = "false_positive"
+	taskQueueFamilyBloomFilterOutcomeRejected      = "rejected"
+
 	errFailedPrecondition   = "FailedPrecondition"
 	errInvalidComputeConfig = "errInvalidComputeConfig"
+	errWCILimitExceeded     = "errWCILimitExceeded"
 
 	ErrVersionIsDraining         = "version '%s' cannot be deleted since it is draining"
 	ErrVersionHasPollers         = "version '%s' cannot be deleted since it has active pollers"
@@ -121,17 +127,16 @@ var (
 	)
 )
 
+func isMaxTaskQueuesInVersionError(err error) bool {
+	applicationError, ok := errors.AsType[*temporal.ApplicationError](err)
+	return ok && applicationError.Type() == errMaxTaskQueuesInVersionType
+}
+
 var (
 	defaultActivityOptions = workflow.ActivityOptions{
 		StartToCloseTimeout: 1 * time.Minute,
-		// ScheduleToCloseTimeout bounds a scheduled-but-not-yet-started attempt,
-		// which StartToCloseTimeout alone does not: if an attempt's task is lost
-		// before it starts (e.g. sent to the DLQ because matching was
-		// unreachable), there is otherwise no timer at all to fail it and let
-		// the retry policy advance, so the activity can get stuck in
-		// PENDING_ACTIVITY_STATE_SCHEDULED forever (#11402). 10 minutes gives
-		// ample headroom over the 5-attempt retry budget below for these
-		// short-lived worker-deployment coordination activities.
+		// StartToCloseTimeout only covers started attempts. Without this, an activity whose
+		// task is lost before it starts (e.g. sent to the DLQ) stays scheduled forever.
 		ScheduleToCloseTimeout: 10 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval: 100 * time.Millisecond,
@@ -395,16 +400,14 @@ func isRetryableUpdateError(err error) bool {
 		return true
 	}
 
-	var errWfNotReady *serviceerror.WorkflowNotReady
-	if errors.As(err, &errWfNotReady) {
+	if _, ok := errors.AsType[*serviceerror.WorkflowNotReady](err); ok {
 		// Update edge cases, can retry.
 		return true
 	}
 
 	// All updates that are admitted as the workflow is closing due to CaN are considered retryable.
 	// The ErrWorkflowClosing and ResourceExhausted could be nested.
-	var errMultiOps *serviceerror.MultiOperationExecution
-	if errors.As(err, &errMultiOps) {
+	if errMultiOps, ok := errors.AsType[*serviceerror.MultiOperationExecution](err); ok {
 		for _, e := range errMultiOps.OperationErrors() {
 			if e == nil {
 				continue
@@ -441,6 +444,7 @@ func makeStartRequest(
 		SearchAttributes:         buildSearchAttributes(),
 		Memo:                     memo,
 		Identity:                 identity,
+		Priority:                 &commonpb.Priority{PriorityKey: workerDeploymentWorkflowPriorityKey},
 	}
 }
 

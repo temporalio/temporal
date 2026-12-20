@@ -1,11 +1,24 @@
 package telemetry_test
 
 import (
+	"context"
+	"fmt"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	metricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	tracespb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/testtelemetry"
+	"go.temporal.io/server/tests/testutils"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"gopkg.in/yaml.v3"
 )
 
@@ -129,4 +142,77 @@ func TestOTLPTraceGRPC(t *testing.T) {
 	require.True(t, conn.Insecure)
 	require.Equal(t, "localhost:4317", conn.Endpoint)
 	require.False(t, conn.Block)
+}
+
+func TestInlineOTLPExportersUseConfiguredTLS(t *testing.T) {
+	const host = "127.0.0.1"
+	chain, err := testutils.GenerateTestChain(t.TempDir(), host)
+	require.NoError(t, err)
+	serverCreds, err := credentials.NewServerTLSFromFile(chain.CertPubFile, chain.CertKeyFile)
+	require.NoError(t, err)
+
+	server := grpc.NewServer(grpc.Creds(serverCreds))
+	traceCollector := &testtelemetry.MemoryCollector{}
+	metricCollector := &otlpMetricCollector{}
+	tracespb.RegisterTraceServiceServer(server, traceCollector)
+	metricspb.RegisterMetricsServiceServer(server, metricCollector)
+	listener, err := net.Listen("tcp", host+":0")
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+	go func() { _ = server.Serve(listener) }()
+
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", chain.CaPubFile)
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", chain.CaPubFile)
+	endpoint := listener.Addr().String()
+	var cfg telemetry.ExportConfig
+	require.NoError(t, yaml.Unmarshal(fmt.Appendf(nil, `
+exporters:
+  - kind: {signal: traces, model: otlp, protocol: grpc}
+    spec:
+      timeout: 5s
+      connection: {endpoint: %q, insecure: true}
+  - kind: {signal: metrics, model: otlp, protocol: grpc}
+    spec:
+      timeout: 5s
+      connection: {endpoint: %q, insecure: true}
+`, endpoint, endpoint), &cfg))
+
+	t.Run("traces", func(t *testing.T) {
+		ctx := t.Context()
+		exporters, err := cfg.SpanExporters()
+		require.NoError(t, err)
+		exporter := exporters[telemetry.OtelTracesOtlpExporterType]
+		starter, ok := exporter.(interface{ Start(context.Context) error })
+		require.True(t, ok)
+		require.NoError(t, starter.Start(ctx))
+		defer func() { require.NoError(t, exporter.Shutdown(ctx)) }()
+
+		spans := tracetest.SpanStubs{{Name: "test", Resource: resource.Empty()}}
+		require.NoError(t, exporter.ExportSpans(ctx, spans.Snapshots()))
+		require.Len(t, traceCollector.Spans(), 1)
+	})
+	t.Run("metrics", func(t *testing.T) {
+		ctx := t.Context()
+		exporters, err := cfg.MetricExporters()
+		require.NoError(t, err)
+		require.Len(t, exporters, 1)
+		exporter := exporters[0]
+		defer func() { require.NoError(t, exporter.Shutdown(ctx)) }()
+
+		require.NoError(t, exporter.Export(ctx, &metricdata.ResourceMetrics{Resource: resource.Empty()}))
+		require.Equal(t, int32(1), metricCollector.exports.Load())
+	})
+}
+
+type otlpMetricCollector struct {
+	metricspb.UnimplementedMetricsServiceServer
+	exports atomic.Int32
+}
+
+func (c *otlpMetricCollector) Export(
+	context.Context,
+	*metricspb.ExportMetricsServiceRequest,
+) (*metricspb.ExportMetricsServiceResponse, error) {
+	c.exports.Add(1)
+	return &metricspb.ExportMetricsServiceResponse{}, nil
 }

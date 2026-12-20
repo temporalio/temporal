@@ -2,6 +2,9 @@ package ndc
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	commonpb "go.temporal.io/api/common/v1"
@@ -35,8 +39,12 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
+	"go.temporal.io/server/service/history/historybuilder"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
@@ -132,6 +140,7 @@ func (s *workflowReplicatorSuite) SetupTest() {
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 }
 
@@ -143,6 +152,7 @@ func (s *workflowReplicatorSuite) TearDownTest() {
 func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 	namespaceID := uuid.NewString()
 	namespaceName := "namespaceName"
+	sourceCluster := "test"
 	branchInfo := &persistencespb.HistoryBranch{
 		TreeId:    s.runID,
 		BranchId:  uuid.NewString(),
@@ -164,7 +174,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 							BranchToken: historyBranch.GetData(),
 							Items: []*historyspb.VersionHistoryItem{
 								{
-									EventId: int64(100),
+									EventId: int64(6),
 									Version: int64(100),
 								},
 							},
@@ -180,7 +190,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 			},
 			NextEventId: nextEventID,
 		},
-		RemoteCluster: "test",
+		RemoteCluster: sourceCluster,
 		NamespaceId:   namespaceID,
 	}
 	we := &commonpb.WorkflowExecution{
@@ -208,19 +218,27 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 		[]*persistence.WorkflowEvents{},
 		gomock.Any(),
 	).Return(nil)
-	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
-		&persistencespb.NamespaceInfo{Name: namespaceName},
-		nil,
-		false,
-		nil,
-		int64(100),
-	), nil).AnyTimes()
-	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
+	s.mockStandbyNamespace(namespaceID, namespaceName, sourceCluster)
+	var historyBlobs []*commonpb.DataBlob
+	var nodeIDs []int64
+	for _, batch := range [][]*historypb.HistoryEvent{
+		{{EventId: 1, Version: 100}, {EventId: 2, Version: 100}},
+		{{EventId: 3, Version: 100}, {EventId: 4, Version: 100}, {EventId: 5, Version: 100}, {EventId: 6, Version: 100}},
+	} {
+		blob, err := s.serializer.SerializeEvents(batch)
+		s.NoError(err)
+		historyBlobs = append(historyBlobs, blob)
+		nodeIDs = append(nodeIDs, batch[0].GetEventId())
+	}
 	s.mockRemoteAdminClient.EXPECT().GetWorkflowExecutionRawHistoryV2(gomock.Any(), gomock.Any()).Return(
-		&adminservice.GetWorkflowExecutionRawHistoryV2Response{},
+		&adminservice.GetWorkflowExecutionRawHistoryV2Response{
+			HistoryBatches: historyBlobs,
+			HistoryNodeIds: nodeIDs,
+		},
 		nil,
 	)
 	s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("test"))
+	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).Return(nil, nil).Times(2)
 	s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
 	fakeStartHistory := &historypb.HistoryEvent{
 		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
@@ -238,9 +256,22 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_BrandNew() {
 	s.NoError(err)
 }
 
-func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
+func (s *workflowReplicatorSuite) TestApplyWorkflowStateAncestorReuse() {
+	for _, tc := range []struct {
+		name         string
+		localVersion int64
+	}{
+		{name: "matching history", localVersion: 100},
+		{name: "divergent history", localVersion: 99},
+	} {
+		s.Run(tc.name, func() { s.applyWorkflowStateWithAncestors(tc.localVersion) })
+	}
+}
+
+func (s *workflowReplicatorSuite) applyWorkflowStateWithAncestors(localVersion int64) {
 	namespaceID := uuid.NewString()
 	namespaceName := "namespaceName"
+	sourceCluster := "test"
 	branchInfo := &persistencespb.HistoryBranch{
 		TreeId:   uuid.NewString(),
 		BranchId: uuid.NewString(),
@@ -273,7 +304,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 							BranchToken: historyBranch.GetData(),
 							Items: []*historyspb.VersionHistoryItem{
 								{
-									EventId: int64(100),
+									EventId: int64(6),
 									Version: int64(100),
 								},
 							},
@@ -289,7 +320,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 			},
 			NextEventId: nextEventID,
 		},
-		RemoteCluster: "test",
+		RemoteCluster: sourceCluster,
 		NamespaceId:   namespaceID,
 	}
 	we := &commonpb.WorkflowExecution{
@@ -327,22 +358,17 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 		[]*persistence.WorkflowEvents{},
 		gomock.Any(),
 	).Return(nil)
-	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
-		&persistencespb.NamespaceInfo{Name: namespaceName},
-		nil,
-		false,
-		nil,
-		int64(100),
-	), nil).AnyTimes()
-	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
+	s.mockStandbyNamespace(namespaceID, namespaceName, sourceCluster)
 	expectedHistory := []*historypb.History{
 		{
 			Events: []*historypb.HistoryEvent{
 				{
 					EventId: 1,
+					Version: 100,
 				},
 				{
 					EventId: 2,
+					Version: 100,
 				},
 			},
 		},
@@ -350,6 +376,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 			Events: []*historypb.HistoryEvent{
 				{
 					EventId: 3,
+					Version: 100,
 				},
 			},
 		},
@@ -357,6 +384,7 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 			Events: []*historypb.HistoryEvent{
 				{
 					EventId: 4,
+					Version: 100,
 				},
 			},
 		},
@@ -364,9 +392,11 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 			Events: []*historypb.HistoryEvent{
 				{
 					EventId: 5,
+					Version: 100,
 				},
 				{
 					EventId: 6,
+					Version: 100,
 				},
 			},
 		},
@@ -392,16 +422,32 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 				Events: []*historypb.HistoryEvent{
 					{
 						EventId: 1,
+						Version: localVersion,
 					},
 					{
 						EventId: 2,
+						Version: localVersion,
 					},
 				},
 			},
 		},
 	}, nil)
 	s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).Return(nil, nil).Times(3)
+	appends := 3
+	if localVersion != 100 {
+		appends = 4
+	}
+	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *persistence.AppendRawHistoryNodesRequest) (*persistence.AppendHistoryNodesResponse, error) {
+			if localVersion != 100 {
+				branch, err := s.mockExecutionManager.GetHistoryBranchUtil().ParseHistoryBranchInfo(req.BranchToken)
+				s.NoError(err)
+				s.NotEqual(branchInfo.BranchId, branch.BranchId)
+				s.Empty(branch.Ancestors)
+			}
+			return nil, nil
+		},
+	).Times(appends)
 	fakeStartHistory := &historypb.HistoryEvent{
 		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
 			WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{},
@@ -416,6 +462,147 @@ func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_Ancestors() {
 	s.mockEventCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), completionEventBatchId, gomock.Any()).Return(fakeCompletionEvent, nil).AnyTimes()
 	err = s.workflowStateReplicator.SyncWorkflowState(context.Background(), request)
 	s.NoError(err)
+}
+
+// mockStandbyNamespace uses a global namespace because the replicated history has a nonzero failover version.
+// The source cluster owns that version, and the receiving cluster is on standby.
+func (s *workflowReplicatorSuite) mockStandbyNamespace(namespaceID, namespaceName, sourceCluster string) {
+	const failoverVersion int64 = 100
+
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, failoverVersion).Return(sourceCluster).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: namespaceID, Name: namespaceName},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: sourceCluster,
+			Clusters:          []string{sourceCluster, "test-cluster"},
+		},
+		failoverVersion,
+	), nil).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name(namespaceName), nil).AnyTimes()
+}
+
+func (s *workflowReplicatorSuite) TestApplyWorkflowStateBackfillIncomplete() {
+	testCases := []struct {
+		name          string
+		remoteBatches [][]*historypb.HistoryEvent
+		appends       int
+		errorContains string
+	}{
+		{
+			// The source returned the ancestor range but nothing from the run's own branch.
+			name: "ends at ancestor",
+			remoteBatches: [][]*historypb.HistoryEvent{
+				{{EventId: 1, Version: 100}, {EventId: 2, Version: 100}},
+				{{EventId: 3, Version: 100}},
+			},
+			appends:       2,
+			errorContains: "Backfill history ended early. Expected events up to 6, but got up to 3",
+		},
+		{
+			name: "gap",
+			remoteBatches: [][]*historypb.HistoryEvent{
+				{{EventId: 1, Version: 100}, {EventId: 2, Version: 100}},
+				{{EventId: 5, Version: 100}, {EventId: 6, Version: 100}},
+			},
+			appends:       1,
+			errorContains: "Backfill history is not contiguous. Expected event 3, but got 5",
+		},
+		{
+			name: "version mismatch",
+			remoteBatches: [][]*historypb.HistoryEvent{
+				{{EventId: 1, Version: 100}, {EventId: 2, Version: 100}},
+				{{EventId: 3, Version: 99}},
+			},
+			appends:       1,
+			errorContains: "Backfill event version does not match. Expected 100, but got 99",
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			namespaceID := uuid.NewString()
+			runID := uuid.NewString()
+			branchInfo := &persistencespb.HistoryBranch{
+				TreeId:   runID,
+				BranchId: uuid.NewString(),
+				Ancestors: []*persistencespb.HistoryBranchRange{
+					{
+						BranchId:    uuid.NewString(),
+						BeginNodeId: 1,
+						EndNodeId:   4,
+					},
+				},
+			}
+			historyBranch, err := s.serializer.HistoryBranchToBlob(branchInfo)
+			s.NoError(err)
+			request := &historyservice.ReplicateWorkflowStateRequest{
+				WorkflowState: &persistencespb.WorkflowMutableState{
+					ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+						WorkflowId:  s.workflowID,
+						NamespaceId: namespaceID,
+						VersionHistories: &historyspb.VersionHistories{
+							Histories: []*historyspb.VersionHistory{
+								{
+									BranchToken: historyBranch.GetData(),
+									Items:       []*historyspb.VersionHistoryItem{{EventId: 6, Version: 100}},
+								},
+							},
+						},
+						CompletionEventBatchId: 5,
+					},
+					ExecutionState: &persistencespb.WorkflowExecutionState{
+						RunId:  runID,
+						State:  enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+						Status: enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+					},
+					NextEventId: 7,
+				},
+				RemoteCluster: "test",
+				NamespaceId:   namespaceID,
+			}
+			mockWeCtx := historyi.NewMockWorkflowContext(s.controller)
+			s.mockWorkflowCache.EXPECT().GetOrCreateWorkflowExecution(
+				gomock.Any(),
+				s.mockShard,
+				namespace.ID(namespaceID),
+				&commonpb.WorkflowExecution{WorkflowId: s.workflowID, RunId: runID},
+				locks.PriorityHigh,
+			).Return(mockWeCtx, wcache.NoopReleaseFn, nil)
+			mockWeCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(nil, serviceerror.NewNotFound("ms not found"))
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: "namespaceName"},
+				nil,
+				false,
+				nil,
+				int64(100),
+			), nil).AnyTimes()
+
+			var historyBlobs []*commonpb.DataBlob
+			var nodeIDs []int64
+			for _, batch := range tc.remoteBatches {
+				blob, err := s.serializer.SerializeEvents(batch)
+				s.NoError(err)
+				historyBlobs = append(historyBlobs, blob)
+				nodeIDs = append(nodeIDs, batch[0].GetEventId())
+			}
+			s.mockRemoteAdminClient.EXPECT().GetWorkflowExecutionRawHistoryV2(gomock.Any(), gomock.Any()).Return(
+				&adminservice.GetWorkflowExecutionRawHistoryV2Response{
+					HistoryBatches: historyBlobs,
+					HistoryNodeIds: nodeIDs,
+				},
+				nil,
+			)
+			s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("test"))
+			s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).Return(nil, nil).Times(tc.appends)
+
+			err = s.workflowStateReplicator.SyncWorkflowState(context.Background(), request)
+			s.ErrorContains(err, tc.errorContains)
+			// Internal errors are retried by replication tasks; InvalidArgument and DataLoss are not.
+			_, isInternal := errors.AsType[*serviceerror.Internal](err)
+			s.True(isInternal)
+		})
+	}
 }
 
 func (s *workflowReplicatorSuite) Test_ApplyWorkflowState_NoClosedWorkflow_Error() {
@@ -703,9 +890,9 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_NotFound_Cap
 	s.Require().Len(eventCapture.records, 1)
 	record := eventCapture.records[0]
 	s.Equal(wideevents.ReplicationLifecycleEventName, record.EventName())
-	fields := make(map[string]otellog.Value)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := make(map[string]attribute.Value)
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal(string(wideevents.ReplicationApplied), fields["phase"].AsString())
@@ -723,6 +910,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -816,6 +1004,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_DifferentBra
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -903,6 +1092,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1001,6 +1191,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_FirstTask_Ca
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		eventCapture,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1071,9 +1262,9 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_FirstTask_Ca
 	err := workflowStateReplicator.ReplicateVersionedTransition(context.Background(), chasm.WorkflowArchetypeID, versionedTransitionArtifact, "test")
 	s.NoError(err)
 	s.Require().Len(eventCapture.records, 1)
-	fields := make(map[string]otellog.Value)
-	eventCapture.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := make(map[string]attribute.Value)
+	eventCapture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE.String(), fields["state"].AsString())
@@ -1088,6 +1279,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_MutationProv
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1178,7 +1370,174 @@ func (m *historyEventMatcher) String() string {
 	return fmt.Sprintf("is equal to %v", m.expected)
 }
 
+func (s *workflowReplicatorSuite) TestContinueAsNewClosingBatch() {
+	for _, tc := range []struct {
+		name      string
+		successor string
+		deferred  bool
+	}{
+		{name: "matching successor", successor: "successor", deferred: true},
+		{name: "different successor", successor: "different-run"},
+	} {
+		s.Run(tc.name, func() {
+			assertions := require.New(s.T())
+			namespaceID := namespace.ID("namespace-id")
+			localBranchToken := []byte("local-branch")
+			info := &persistencespb.WorkflowExecutionInfo{
+				VersionHistories: versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(
+					localBranchToken, []*historyspb.VersionHistoryItem{versionhistory.NewVersionHistoryItem(7, 1)},
+				)),
+				ExecutionStats:      &persistencespb.ExecutionStats{HistorySize: 100},
+				LastFirstEventTxnId: 42,
+			}
+			sourceHistories := versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(
+				[]byte("source-branch"), []*historyspb.VersionHistoryItem{versionhistory.NewVersionHistoryItem(10, 1)},
+			))
+			earlierBatch := []*historypb.HistoryEvent{{EventId: 8, Version: 1}}
+			closingBatch := []*historypb.HistoryEvent{
+				{EventId: 9, Version: 1, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED},
+				{
+					EventId:   10,
+					Version:   1,
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{
+						WorkflowExecutionContinuedAsNewEventAttributes: &historypb.WorkflowExecutionContinuedAsNewEventAttributes{
+							NewExecutionRunId: "successor",
+						},
+					},
+				},
+			}
+			earlierBlob, err := s.serializer.SerializeEvents(earlierBatch)
+			assertions.NoError(err)
+			closingBlob, err := s.serializer.SerializeEvents(closingBatch)
+			assertions.NoError(err)
+
+			ctrl := gomock.NewController(s.T())
+			mockMutableState := historyi.NewMockMutableState(ctrl)
+			mockShard := historyi.NewMockShardContext(ctrl)
+			mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler())
+			cfg := tests.NewDynamicConfig()
+			cfg.ExternalPayloadsEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
+			mockShard.EXPECT().GetConfig().Return(cfg).AnyTimes()
+			mockShard.EXPECT().GetEventsCache().Return(s.mockEventCache)
+			mockShard.EXPECT().GetOwner().Return("shard-owner")
+			s.workflowStateReplicator.shardContext = mockShard
+			ns := namespace.NewLocalNamespaceForTest(
+				&persistencespb.NamespaceInfo{Id: namespaceID.String(), Name: "namespace"},
+				&persistencespb.NamespaceConfig{},
+				"test-cluster",
+			)
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespaceID).Return(ns, nil)
+			mockMutableState.EXPECT().GetNamespaceEntry().Return(ns).AnyTimes()
+			mockMutableState.EXPECT().GetExecutionInfo().Return(info).AnyTimes()
+			key := definition.NewWorkflowKey(namespaceID.String(), s.workflowID, s.runID)
+			mockMutableState.EXPECT().GetWorkflowKey().Return(key).Times(3)
+			for _, event := range append(earlierBatch, closingBatch...) {
+				mockMutableState.EXPECT().AddReapplyCandidateEvent(&historyEventMatcher{expected: event})
+			}
+			s.mockEventCache.EXPECT().PutEvent(events.EventKey{
+				NamespaceID: namespaceID, WorkflowID: s.workflowID, RunID: s.runID, EventID: 10, Version: 1, ShardUUID: "shard-owner",
+			}, &historyEventMatcher{expected: closingBatch[1]})
+
+			expectAppend := func(blob *commonpb.DataBlob, nodeID, prevTxnID, txnID int64) {
+				mockShard.EXPECT().GenerateTaskID().Return(txnID, nil)
+				mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
+					BranchToken:       localBranchToken,
+					History:           blob,
+					PrevTransactionID: prevTxnID,
+					TransactionID:     txnID,
+					NodeID:            nodeID,
+					Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID.String(), s.workflowID, s.runID),
+				}).Return(nil, nil)
+			}
+			expectAppend(earlierBlob, 8, 42, 43)
+			expectedTxnID := int64(43)
+			expectedHistorySize := 100 + int64(len(earlierBlob.GetData()))
+			var expectedBatches [][]*historypb.HistoryEvent
+			if tc.deferred {
+				expectedBatches = [][]*historypb.HistoryEvent{closingBatch}
+			} else {
+				expectAppend(closingBlob, 9, 43, 44)
+				expectedTxnID = 44
+				expectedHistorySize += int64(len(closingBlob.GetData()))
+			}
+			mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).Do(func(builder *historybuilder.HistoryBuilder) {
+				assertions.Equal(int64(11), builder.NextEventID())
+				mutation, err := builder.Finish(false)
+				assertions.NoError(err)
+				protorequire.DeepEqual(s.T(), expectedBatches, mutation.DBEventsBatches)
+			})
+
+			branch, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
+				s.T().Context(), namespaceID, s.workflowID, s.runID, "source-cluster", nil,
+				mockMutableState, sourceHistories, []*commonpb.DataBlob{earlierBlob, closingBlob}, false, tc.successor,
+			)
+			assertions.NoError(err)
+			assertions.Empty(branch)
+			assertions.Equal(expectedTxnID, info.GetLastFirstEventTxnId())
+			assertions.Equal(expectedHistorySize, info.GetExecutionStats().GetHistorySize())
+		})
+	}
+}
+
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_WithGapAndTailEvents() {
+	s.bringLocalEventsUpToSourceCurrentBranchWithGapAndTailEvents(context.Background())
+}
+
+func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_RateLimited() {
+	rateLimiter := quotas.NewMockRequestRateLimiter(s.controller)
+	// One wait per appended batch: the gap, the request events and the tail.
+	rateLimiter.EXPECT().Wait(gomock.Any(), gomock.Any()).Return(nil).Times(3)
+	s.workflowStateReplicator.persistenceRateLimiter = rateLimiter
+	s.workflowStateReplicator.persistenceRateLimiterConfig = dynamicconfig.GetTypedPropertyFnFilteredByNamespace(dynamicconfig.HistoryReplicationRateLimiterSettings{
+		Enabled: true,
+		Scope:   dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication,
+	})
+
+	s.bringLocalEventsUpToSourceCurrentBranchWithGapAndTailEvents(withReplicationTaskInfo(context.Background(), replicationTaskInfo{
+		isForceReplication: true,
+		workflowStatus:     enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+	}))
+}
+
+func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_NotRateLimited() {
+	s.workflowStateReplicator.persistenceRateLimiter = quotas.NewMockRequestRateLimiter(s.controller)
+	s.workflowStateReplicator.persistenceRateLimiterConfig = dynamicconfig.GetTypedPropertyFnFilteredByNamespace(dynamicconfig.HistoryReplicationRateLimiterSettings{
+		Enabled: true,
+		Scope:   dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication,
+	})
+
+	s.bringLocalEventsUpToSourceCurrentBranchWithGapAndTailEvents(context.Background())
+}
+
+func (s *workflowReplicatorSuite) Test_shouldRateLimitHistoryAppend() {
+	live := replicationTaskInfo{workflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+	forceReplicationRunning := replicationTaskInfo{isForceReplication: true, workflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+	forceReplicationPaused := replicationTaskInfo{isForceReplication: true, workflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED}
+	forceReplicationClosed := replicationTaskInfo{isForceReplication: true, workflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED}
+	testCases := []struct {
+		name     string
+		settings dynamicconfig.HistoryReplicationRateLimiterSettings
+		info     replicationTaskInfo
+		expected bool
+	}{
+		{"disabled", dynamicconfig.HistoryReplicationRateLimiterSettings{Scope: dynamicconfig.HistoryReplicationRateLimiterScopeAll}, forceReplicationRunning, false},
+		{"enabled, no scope", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true}, forceReplicationRunning, false},
+		{"all, live", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true, Scope: dynamicconfig.HistoryReplicationRateLimiterScopeAll}, live, true},
+		{"open force replication, running", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true, Scope: dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication}, forceReplicationRunning, true},
+		{"open force replication, paused", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true, Scope: dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication}, forceReplicationPaused, true},
+		{"open force replication, closed", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true, Scope: dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication}, forceReplicationClosed, false},
+		{"open force replication, live", dynamicconfig.HistoryReplicationRateLimiterSettings{Enabled: true, Scope: dynamicconfig.HistoryReplicationRateLimiterScopeOpenForceReplication}, live, false},
+	}
+	for _, tt := range testCases {
+		s.Run(tt.name, func() {
+			s.workflowStateReplicator.persistenceRateLimiterConfig = dynamicconfig.GetTypedPropertyFnFilteredByNamespace(tt.settings)
+			s.Equal(tt.expected, s.workflowStateReplicator.shouldRateLimitHistoryAppend(withReplicationTaskInfo(context.Background(), tt.info), "ns"))
+		})
+	}
+}
+
+func (s *workflowReplicatorSuite) bringLocalEventsUpToSourceCurrentBranchWithGapAndTailEvents(ctx context.Context) {
 	namespaceID := uuid.NewString()
 	versionHistories := &historyspb.VersionHistories{
 		CurrentVersionHistoryIndex: 0,
@@ -1278,6 +1637,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 	mockShard.EXPECT().GenerateTaskID().Return(taskId3, nil).Times(1)
 	mockShard.EXPECT().GetRemoteAdminClient(sourceClusterName).Return(s.mockRemoteAdminClient, nil).AnyTimes()
 	mockShard.EXPECT().GetShardID().Return(int32(0)).AnyTimes()
+	mockShard.EXPECT().GetOwner().Return("test-shard-owner").AnyTimes()
 	mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler()).AnyTimes()
 	mockShard.EXPECT().GetConfig().Return(s.mockShard.GetConfig()).AnyTimes()
 	s.workflowStateReplicator.shardContext = mockShard
@@ -1324,8 +1684,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		VersionHistory: versionHistories.Histories[0],
 		HistoryNodeIds: []int64{27},
 	}, nil)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistoryies.Histories[0].BranchToken,
 		History:           gapBlobs,
@@ -1334,8 +1693,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		NodeID:            21,
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistoryies.Histories[0].BranchToken,
 		History:           blobs,
@@ -1344,8 +1702,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		NodeID:            25,
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistoryies.Histories[0].BranchToken,
 		History:           tailBlobs,
@@ -1355,7 +1712,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
 	_, err = s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
-		context.Background(),
+		ctx,
 		namespace.ID(namespaceID),
 		s.workflowID,
 		s.runID,
@@ -1364,7 +1721,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		mockMutableState,
 		versionHistories,
 		[]*commonpb.DataBlob{blobs},
-		false)
+		false, "")
 	s.NoError(err)
 	s.Equal(versionHistories.Histories[0].Items, mockMutableState.GetExecutionInfo().VersionHistories.Histories[0].Items)
 }
@@ -1442,6 +1799,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 	mockShard.EXPECT().GenerateTaskID().Return(taskId3, nil).Times(1)
 	mockShard.EXPECT().GetRemoteAdminClient(sourceClusterName).Return(s.mockRemoteAdminClient, nil).AnyTimes()
 	mockShard.EXPECT().GetShardID().Return(int32(0)).AnyTimes()
+	mockShard.EXPECT().GetOwner().Return("test-shard-owner").AnyTimes()
 	mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler()).AnyTimes()
 	mockShard.EXPECT().GetConfig().Return(s.mockShard.GetConfig()).AnyTimes()
 	s.workflowStateReplicator.shardContext = mockShard
@@ -1488,8 +1846,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		VersionHistory: versionHistories.Histories[0],
 		HistoryNodeIds: []int64{5},
 	}, nil)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       true,
 		BranchToken:       localVersionHistories.Histories[0].BranchToken,
 		History:           gapBlobs,
@@ -1498,8 +1855,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		NodeID:            1,
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistories.Histories[0].BranchToken,
 		History:           blobs,
@@ -1508,8 +1864,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		NodeID:            4,
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistories.Histories[0].BranchToken,
 		History:           tailBlobs,
@@ -1528,7 +1883,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		mockMutableState,
 		versionHistories,
 		[]*commonpb.DataBlob{blobs},
-		true)
+		true, "")
 	s.NoError(err)
 	s.Equal(versionHistories.Histories[0].Items, mockMutableState.GetExecutionInfo().VersionHistories.Histories[0].Items)
 }
@@ -1625,12 +1980,11 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 	mockShard := historyi.NewMockShardContext(s.controller)
 	taskId1 := int64(46)
 	taskId2 := int64(47)
-	taskId3 := int64(48)
 	mockShard.EXPECT().GenerateTaskID().Return(taskId1, nil).Times(1)
 	mockShard.EXPECT().GenerateTaskID().Return(taskId2, nil).Times(1)
-	mockShard.EXPECT().GenerateTaskID().Return(taskId3, nil).Times(1)
 	mockShard.EXPECT().GetRemoteAdminClient(sourceClusterName).Return(s.mockRemoteAdminClient, nil).AnyTimes()
 	mockShard.EXPECT().GetShardID().Return(int32(0)).AnyTimes()
+	mockShard.EXPECT().GetOwner().Return("test-shard-owner").AnyTimes()
 	mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler()).AnyTimes()
 	mockShard.EXPECT().GetConfig().Return(s.mockShard.GetConfig()).AnyTimes()
 	s.workflowStateReplicator.shardContext = mockShard
@@ -1677,8 +2031,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		VersionHistory: versionHistories.Histories[0],
 		HistoryNodeIds: []int64{27},
 	}, nil)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistoryies.Histories[0].BranchToken,
 		History:           gapBlobs,
@@ -1687,8 +2040,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		NodeID:            21,
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
-		ShardID:           mockShard.GetShardID(),
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
 		IsNewBranch:       false,
 		BranchToken:       localVersionHistoryies.Histories[0].BranchToken,
 		History:           blobs,
@@ -1707,7 +2059,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_W
 		mockMutableState,
 		versionHistories,
 		[]*commonpb.DataBlob{blobs},
-		false)
+		false, "")
 	s.ErrorIs(err, ErrEventSlicesNotConsecutive)
 }
 
@@ -1720,6 +2072,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithSnapshot_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1800,6 +2153,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithMutation_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1875,6 +2229,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_InvalidArtifac
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 
 	versionedTransitionArtifact := &replicationspb.VersionedTransitionArtifact{}
@@ -1902,6 +2257,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_CreateWorkflow
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
+		testhooks.NewTestHooks(),
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1970,6 +2326,124 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_CreateWorkflow
 	s.False(continueProcess)
 }
 
+func (s *workflowReplicatorSuite) TestHandleFirstReplicationTaskDuplicateDeletesNewBranch() {
+	testCases := []struct {
+		name      string
+		deleteErr error
+	}{
+		{name: "delete succeeds"},
+		{name: "delete fails", deleteErr: serviceerror.NewUnavailable("delete failed")},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.mockShard.GetConfig().EmitReplicationLifecycleEvents = dynamicconfig.GetBoolPropertyFn(true)
+			eventCapture := &replicationEventCapture{}
+			workflowStateReplicator := NewWorkflowStateReplicator(
+				s.mockShard,
+				s.mockWorkflowCache,
+				nil,
+				s.serializer,
+				quotas.NoopRequestRateLimiter,
+				s.logger,
+				eventCapture,
+				testhooks.NewTestHooks(),
+			)
+			mockTransactionManager := NewMockTransactionManager(s.controller)
+			mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
+			workflowStateReplicator.transactionMgr = mockTransactionManager
+			workflowStateReplicator.taskRefresher = mockTaskRefresher
+
+			namespaceID := uuid.NewString()
+			s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name("test-namespace"), nil).AnyTimes()
+			firstBatch, err := s.serializer.SerializeEvents([]*historypb.HistoryEvent{{EventId: 1, Version: 2}})
+			s.NoError(err)
+			versionedTransitionArtifact := &replicationspb.VersionedTransitionArtifact{
+				StateAttributes: &replicationspb.VersionedTransitionArtifact_SyncWorkflowStateSnapshotAttributes{
+					SyncWorkflowStateSnapshotAttributes: &replicationspb.SyncWorkflowStateSnapshotAttributes{
+						State: &persistencespb.WorkflowMutableState{
+							ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+								WorkflowId:  s.workflowID,
+								NamespaceId: namespaceID,
+								VersionHistories: versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(nil, []*historyspb.VersionHistoryItem{
+									{EventId: 1, Version: 2},
+								})),
+								WorkflowExecutionTimeout: timestamp.DurationPtr(time.Hour),
+								WorkflowRunTimeout:       timestamp.DurationPtr(time.Hour),
+							},
+							ExecutionState: &persistencespb.WorkflowExecutionState{
+								RunId:     s.runID,
+								State:     enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+								Status:    enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+								StartTime: timestamp.TimePtr(s.now),
+							},
+						},
+					},
+				},
+				EventBatches: []*commonpb.DataBlob{firstBatch},
+				IsFirstSync:  true,
+			}
+
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: "test-namespace"},
+				nil,
+				false,
+				nil,
+				int64(100),
+			), nil).AnyTimes()
+			var appendedBranchToken []byte
+			s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *persistence.AppendRawHistoryNodesRequest) (*persistence.AppendHistoryNodesResponse, error) {
+					appendedBranchToken = req.BranchToken
+					return &persistence.AppendHistoryNodesResponse{}, nil
+				},
+			)
+			mockTaskRefresher.EXPECT().Refresh(gomock.Any(), gomock.Any(), false).Return(nil)
+			mockTransactionManager.EXPECT().CreateWorkflow(
+				gomock.Any(),
+				chasm.WorkflowArchetypeID,
+				gomock.AssignableToTypeOf(&WorkflowImpl{}),
+			).Return(consts.ErrDuplicate)
+			s.mockExecutionManager.EXPECT().DeleteHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *persistence.DeleteHistoryBranchRequest) error {
+					s.Equal(&persistence.DeleteHistoryBranchRequest{
+						ShardID:     s.mockShard.GetShardID(),
+						BranchToken: appendedBranchToken,
+					}, req)
+					return tc.deleteErr
+				},
+			)
+
+			continueProcess, err := workflowStateReplicator.handleFirstReplicationTask(
+				s.T().Context(),
+				chasm.WorkflowArchetypeID,
+				historyi.NewMockWorkflowContext(s.controller),
+				versionedTransitionArtifact,
+				"test-cluster",
+				nil,
+			)
+			s.NoError(err)
+			s.True(continueProcess)
+			s.NotEmpty(appendedBranchToken)
+			if tc.deleteErr == nil {
+				s.Empty(eventCapture.records)
+				return
+			}
+			s.Require().Len(eventCapture.records, 1)
+			fields := make(map[string]attribute.Value)
+			eventCapture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+				fields[string(kv.Key)] = kv.Value
+				return true
+			})
+			s.Equal(string(wideevents.ReplicationError), fields["phase"].AsString())
+			var details map[string]any
+			s.Require().NoError(json.Unmarshal([]byte(fields["details"].AsString()), &details))
+			s.Equal(wideevents.ReplOperationHistoryBranchCleanup, details["operation"])
+			s.Equal(tc.deleteErr.Error(), details["error"])
+			s.Equal(base64.StdEncoding.EncodeToString(appendedBranchToken), details["branch_token"])
+		})
+	}
+}
+
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch() {
 	namespaceID := uuid.NewString()
 	versionHistories := &historyspb.VersionHistories{
@@ -2010,8 +2484,8 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		},
 	}
 
-	mockMutableState := historyi.NewMockMutableState(s.controller)
-	mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+	// Tip of local-branchToken1, above the fork point.
+	executionInfo := &persistencespb.WorkflowExecutionInfo{
 		NamespaceId:      namespaceID,
 		WorkflowId:       s.workflowID,
 		VersionHistories: localVersionHistoryies,
@@ -2022,7 +2496,10 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		ExecutionStats: &persistencespb.ExecutionStats{
 			HistorySize: 100,
 		},
-	}).AnyTimes()
+		LastFirstEventTxnId: 45,
+	}
+	mockMutableState := historyi.NewMockMutableState(s.controller)
+	mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
 	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
 		RunId: s.runID,
 	}).AnyTimes()
@@ -2031,6 +2508,15 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	mockWeCtx := historyi.NewMockWorkflowContext(s.controller)
 	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name("test-namespace"), nil).AnyTimes()
 	forkedBranchToken := []byte("forked-branchToken")
+	s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), &persistence.ReadHistoryBranchRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		BranchToken: forkedBranchToken,
+		MinEventID:  1,
+		MaxEventID:  31,
+		PageSize:    defaultPageSize,
+	}).Return(&persistence.ReadHistoryBranchByBatchResponse{
+		TransactionIDs: []int64{12, 17},
+	}, nil)
 	s.mockExecutionManager.EXPECT().ForkHistoryBranch(gomock.Any(), &persistence.ForkHistoryBranchRequest{
 		ForkBranchToken: localVersionHistoryies.Histories[0].BranchToken,
 		ForkNodeID:      31,
@@ -2052,12 +2538,187 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		mockMutableState,
 		versionHistories,
 		nil,
-		false)
+		false, "")
 	s.NoError(err)
 
 	s.Equal(forkedBranchToken, localVersionHistoryies.Histories[2].BranchToken)
 	s.Equal(int32(2), localVersionHistoryies.CurrentVersionHistoryIndex)
 	s.NotNil(newRunBranch)
+	s.Equal(int64(17), executionInfo.LastFirstEventTxnId)
+}
+
+func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch_LinksToForkPoint() {
+	// Local diverged after event 30, so 31-32 go on a new branch that should chain onto event 30's node.
+	localVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{
+				BranchToken: []byte("local-branchToken"),
+				Items:       []*historyspb.VersionHistoryItem{{EventId: 40, Version: 1}},
+			},
+		},
+	}
+	sourceVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{
+				BranchToken: []byte("source-branchToken"),
+				Items:       []*historyspb.VersionHistoryItem{{EventId: 30, Version: 1}, {EventId: 32, Version: 2}},
+			},
+		},
+	}
+	forkedBranchToken := []byte("forked-branchToken")
+	s.testAppendAfterBranchChange(
+		localVersionHistories,
+		sourceVersionHistories,
+		func(namespaceID string) {
+			s.mockExecutionManager.EXPECT().ForkHistoryBranch(gomock.Any(), &persistence.ForkHistoryBranchRequest{
+				ForkBranchToken: localVersionHistories.Histories[0].BranchToken,
+				ForkNodeID:      31,
+				NamespaceID:     namespaceID,
+				Info:            persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
+				ShardID:         0,
+				NewRunID:        s.runID,
+			}).Return(&persistence.ForkHistoryBranchResponse{NewBranchToken: forkedBranchToken}, nil)
+		},
+		forkedBranchToken,
+		true,
+		30,
+	)
+	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
+}
+
+func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_SwitchToExistingBranch_LinksToItsTip() {
+	// Replication switches to the second branch and appends 32, which should chain onto that branch's tip.
+	localVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{
+				BranchToken: []byte("local-branchToken1"),
+				Items:       []*historyspb.VersionHistoryItem{{EventId: 40, Version: 1}},
+			},
+			{
+				BranchToken: []byte("local-branchToken2"),
+				Items:       []*historyspb.VersionHistoryItem{{EventId: 30, Version: 1}, {EventId: 31, Version: 2}},
+			},
+		},
+	}
+	sourceVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{
+				BranchToken: []byte("source-branchToken"),
+				Items:       []*historyspb.VersionHistoryItem{{EventId: 30, Version: 1}, {EventId: 32, Version: 2}},
+			},
+		},
+	}
+	s.testAppendAfterBranchChange(
+		localVersionHistories,
+		sourceVersionHistories,
+		func(string) {},
+		localVersionHistories.Histories[1].BranchToken,
+		false,
+		31,
+	)
+	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
+}
+
+// testAppendAfterBranchChange replicates events appendAfterEventID+1..32 onto a non-current branch and
+// checks the appended node chains onto that branch.
+func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
+	localVersionHistories *historyspb.VersionHistories,
+	sourceVersionHistories *historyspb.VersionHistories,
+	expectFork func(namespaceID string),
+	appendBranchToken []byte,
+	isNewBranch bool,
+	appendAfterEventID int64,
+) {
+	namespaceID := uuid.NewString()
+	var appendEvents []*historypb.HistoryEvent
+	for id := appendAfterEventID + 1; id <= 32; id++ {
+		appendEvents = append(appendEvents, &historypb.HistoryEvent{EventId: id, Version: 2})
+	}
+	blob, err := s.serializer.SerializeEvents(appendEvents)
+	s.NoError(err)
+
+	// Tip of the current branch, which the append must not chain onto.
+	executionInfo := &persistencespb.WorkflowExecutionInfo{
+		NamespaceId:         namespaceID,
+		WorkflowId:          s.workflowID,
+		VersionHistories:    localVersionHistories,
+		ExecutionStats:      &persistencespb.ExecutionStats{HistorySize: 100},
+		LastFirstEventTxnId: 45,
+	}
+	mockMutableState := historyi.NewMockMutableState(s.controller)
+	mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
+	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: s.runID}).AnyTimes()
+	mockMutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(namespaceID, s.workflowID, s.runID)).AnyTimes()
+	mockMutableState.EXPECT().GetNamespaceEntry().Return(namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: namespaceID, Name: "test-namespace"},
+		&persistencespb.NamespaceConfig{},
+		"test-cluster",
+	)).AnyTimes()
+	mockMutableState.EXPECT().AddExternalPayloadSize(gomock.Any()).AnyTimes()
+	mockMutableState.EXPECT().AddExternalPayloadCount(gomock.Any()).AnyTimes()
+	mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).Times(1)
+	for _, event := range appendEvents {
+		mockMutableState.EXPECT().AddReapplyCandidateEvent(&historyEventMatcher{expected: event}).Times(1)
+	}
+
+	mockShard := historyi.NewMockShardContext(s.controller)
+	appendTxnID := int64(50)
+	mockShard.EXPECT().GenerateTaskID().Return(appendTxnID, nil).Times(1)
+	mockShard.EXPECT().GetShardID().Return(int32(0)).AnyTimes()
+	mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler()).AnyTimes()
+	mockShard.EXPECT().GetConfig().Return(s.mockShard.GetConfig()).AnyTimes()
+	mockShard.EXPECT().GetNamespaceRegistry().Return(s.mockNamespaceCache).AnyTimes()
+	mockShard.EXPECT().GetClusterMetadata().Return(s.mockShard.GetClusterMetadata()).AnyTimes()
+	mockShard.EXPECT().GetExecutionManager().Return(s.mockExecutionManager).AnyTimes()
+	s.workflowStateReplicator.shardContext = mockShard
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: "test-namespace"},
+		nil,
+		false,
+		nil,
+		int64(100),
+	), nil).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name("test-namespace"), nil).AnyTimes()
+
+	expectFork(namespaceID)
+	forkPointTxnID := int64(17)
+	s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), &persistence.ReadHistoryBranchRequest{
+		ShardID:     0,
+		BranchToken: appendBranchToken,
+		MinEventID:  1,
+		MaxEventID:  appendAfterEventID + 1,
+		PageSize:    defaultPageSize,
+	}).Return(&persistence.ReadHistoryBranchByBatchResponse{
+		TransactionIDs: []int64{12, forkPointTxnID},
+	}, nil)
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), &persistence.AppendRawHistoryNodesRequest{
+		ShardID:           0,
+		IsNewBranch:       isNewBranch,
+		BranchToken:       appendBranchToken,
+		History:           blob,
+		PrevTransactionID: forkPointTxnID,
+		TransactionID:     appendTxnID,
+		NodeID:            appendAfterEventID + 1,
+		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
+	}).Return(nil, nil).Times(1)
+
+	_, err = s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
+		context.Background(),
+		namespace.ID(namespaceID),
+		s.workflowID,
+		s.runID,
+		"test-cluster",
+		historyi.NewMockWorkflowContext(s.controller),
+		mockMutableState,
+		sourceVersionHistories,
+		[]*commonpb.DataBlob{blob},
+		false, "")
+	s.NoError(err)
+	s.Equal(appendTxnID, executionInfo.LastFirstEventTxnId)
 }
 
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_ExternalPayloadStats() {
@@ -2164,14 +2825,18 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_E
 	mockShard.EXPECT().GenerateTaskID().Return(taskID, nil).Times(1)
 	mockShard.EXPECT().GetRemoteAdminClient(sourceClusterName).Return(s.mockRemoteAdminClient, nil).AnyTimes()
 	mockShard.EXPECT().GetShardID().Return(int32(0)).AnyTimes()
+	mockShard.EXPECT().GetOwner().Return("test-shard-owner").AnyTimes()
 	mockShard.EXPECT().GetMetricsHandler().Return(s.mockShard.GetMetricsHandler()).AnyTimes()
 	mockShard.EXPECT().GetConfig().Return(s.mockShard.GetConfig()).AnyTimes()
 	mockEventsCache := events.NewMockCache(s.controller)
-	mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	// Assert the key is shard-scoped; an unscoped key would be rejected by the cache.
+	mockEventsCache.EXPECT().PutEvent(gomock.Cond(func(k events.EventKey) bool {
+		return k.ShardUUID == "test-shard-owner"
+	}), gomock.Any()).AnyTimes()
 	mockShard.EXPECT().GetEventsCache().Return(mockEventsCache).AnyTimes()
 	s.workflowStateReplicator.shardContext = mockShard
 
-	s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+	mockShard.EXPECT().AppendRawHistoryEvents(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
 
 	_, err = s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		context.Background(),
@@ -2183,6 +2848,51 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_E
 		mockMutableState,
 		versionHistories,
 		[]*commonpb.DataBlob{eventBlobs},
-		true)
+		true, "")
 	s.NoError(err)
+}
+
+func (s *workflowReplicatorSuite) TestApplySnapshotHistorySwitchKeepsParentVerification() {
+	localInfo := &persistencespb.WorkflowExecutionInfo{
+		VersionHistories: &historyspb.VersionHistories{
+			Histories: []*historyspb.VersionHistory{
+				versionhistory.NewVersionHistory([]byte("local"), []*historyspb.VersionHistoryItem{{EventId: 2, Version: 1}, {EventId: 5, Version: 2}}),
+				versionhistory.NewVersionHistory([]byte("source"), []*historyspb.VersionHistoryItem{{EventId: 2, Version: 1}, {EventId: 5, Version: 3}}),
+			},
+		},
+		TransitionHistory: []*persistencespb.VersionedTransition{{NamespaceFailoverVersion: 2, TransitionCount: 3}},
+	}
+	snapshot := &persistencespb.WorkflowMutableState{
+		ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+			VersionHistories:  versionhistory.NewVersionHistories(localInfo.VersionHistories.Histories[1]),
+			TransitionHistory: []*persistencespb.VersionedTransition{{NamespaceFailoverVersion: 3, TransitionCount: 4}},
+		},
+		ExecutionState: &persistencespb.WorkflowExecutionState{State: enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED},
+	}
+	mutableState := historyi.NewMockMutableState(s.controller)
+	mutableState.EXPECT().GetExecutionInfo().Return(localInfo).AnyTimes()
+	mutableState.EXPECT().GetExecutionState().Return(snapshot.ExecutionState)
+	mutableState.EXPECT().IsWorkflow().Return(true)
+	mutableState.EXPECT().SetHistoryBuilder(gomock.Any())
+	mutableState.EXPECT().GetPendingChildIds().Return(nil)
+	s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).Return(
+		&persistence.ReadHistoryBranchByBatchResponse{TransactionIDs: []int64{1}}, nil,
+	)
+	mutableState.EXPECT().ApplySnapshot(snapshot).DoAndReturn(func(*persistencespb.WorkflowMutableState) error {
+		localHistory, err := versionhistory.GetCurrentVersionHistory(localInfo.VersionHistories)
+		s.Require().NoError(err)
+		s.True(versionhistory.IsEqualVersionHistoryItems(localHistory.Items, snapshot.ExecutionInfo.VersionHistories.Histories[0].Items))
+		return nil
+	})
+	refresher := workflow.NewMockTaskRefresher(s.controller)
+	refresher.EXPECT().Refresh(gomock.Any(), mutableState, false).Return(nil)
+	transactionManager := NewMockTransactionManager(s.controller)
+	transactionManager.EXPECT().UpdateWorkflow(gomock.Any(), true, chasm.WorkflowArchetypeID, gomock.Any(), nil).Return(nil)
+	s.workflowStateReplicator.taskRefresher = refresher
+	s.workflowStateReplicator.transactionMgr = transactionManager
+	workflowContext := historyi.NewMockWorkflowContext(s.controller)
+	s.Require().NoError(s.workflowStateReplicator.applySnapshotWhenWorkflowExist(
+		s.T().Context(), tests.NamespaceID, s.workflowID, s.runID, chasm.WorkflowArchetypeID,
+		workflowContext, wcache.NoopReleaseFn, mutableState, snapshot, nil, nil, "source",
+	))
 }

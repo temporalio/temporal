@@ -57,7 +57,7 @@ type Client interface {
 		namespaceEntry *namespace.Namespace,
 		version string,
 		reportTaskQueueStats bool,
-	) (*deploymentpb.WorkerDeploymentVersionInfo, []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, error)
+	) (*deploymentpb.WorkerDeploymentVersionInfo, []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, int64, error)
 
 	DescribeWorkerDeployment(
 		ctx context.Context,
@@ -380,13 +380,14 @@ func (d *ClientImpl) RegisterTaskQueueWorker(
 	if err != nil {
 		return err
 	}
-	return d.handleRegisterVersionFailures(outcome)
+	return d.handleRegisterVersionFailures(namespaceEntry.Name(), outcome)
 }
 
-func (d *ClientImpl) handleRegisterVersionFailures(outcome *updatepb.Outcome) error {
-	if failure := outcome.GetFailure(); failure.GetApplicationFailureInfo().GetType() == errMaxTaskQueuesInVersionType ||
-		failure.GetApplicationFailureInfo().GetType() == errTooManyVersions {
-		return newResourceExhaustedError(failure.GetMessage())
+func (d *ClientImpl) handleRegisterVersionFailures(nsName namespace.Name, outcome *updatepb.Outcome) error {
+	if failure := outcome.GetFailure(); failure.GetApplicationFailureInfo().GetType() == errMaxTaskQueuesInVersionType {
+		return d.newResourceExhaustedError(nsName, metrics.WorkerDeploymentLimitTaskQueuesPerVersion, failure.GetMessage())
+	} else if failure.GetApplicationFailureInfo().GetType() == errTooManyVersions {
+		return d.newResourceExhaustedError(nsName, metrics.WorkerDeploymentLimitVersionsPerDeployment, failure.GetMessage())
 	} else if failure.GetApplicationFailureInfo().GetType() == errNoChangeType {
 		return nil
 	} else if failure != nil {
@@ -395,7 +396,8 @@ func (d *ClientImpl) handleRegisterVersionFailures(outcome *updatepb.Outcome) er
 	return nil
 }
 
-func newResourceExhaustedError(message string) *serviceerror.ResourceExhausted {
+func (d *ClientImpl) newResourceExhaustedError(nsName namespace.Name, limitType metrics.WorkerDeploymentLimitType, message string) *serviceerror.ResourceExhausted {
+	d.recordLimitExceeded(nsName, limitType)
 	return &serviceerror.ResourceExhausted{
 		Message: message,
 		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
@@ -403,12 +405,20 @@ func newResourceExhaustedError(message string) *serviceerror.ResourceExhausted {
 	}
 }
 
-func (d *ClientImpl) handleUpdateVersionFailures(outcome *updatepb.Outcome, deploymentName, buildID string) error {
+func (d *ClientImpl) recordLimitExceeded(nsName namespace.Name, limitType metrics.WorkerDeploymentLimitType) {
+	metrics.WorkerDeploymentLimitExceeded.With(d.metricsHandler).Record(1,
+		metrics.NamespaceTag(nsName.String()), metrics.WorkerDeploymentLimitTypeTag(limitType))
+}
+
+func (d *ClientImpl) handleUpdateVersionFailures(nsName namespace.Name, outcome *updatepb.Outcome, deploymentName, buildID string) error {
 	if failure := outcome.GetFailure(); failure.GetApplicationFailureInfo().GetType() == errVersionNotFound {
 		return serviceerror.NewNotFoundf(ErrWorkerDeploymentVersionNotFound, buildID, deploymentName)
 	} else if failure.GetApplicationFailureInfo().GetType() == errFailedPrecondition {
 		return serviceerror.NewFailedPrecondition(failure.Message)
 	} else if failure != nil {
+		if failure.GetApplicationFailureInfo().GetType() == errTooManyVersions {
+			d.recordLimitExceeded(nsName, metrics.WorkerDeploymentLimitVersionsPerDeployment)
+		}
 		return serviceerror.NewInternal(failure.Message)
 	}
 	return nil
@@ -422,11 +432,12 @@ func (d *ClientImpl) DescribeVersion(
 ) (
 	_ *deploymentpb.WorkerDeploymentVersionInfo,
 	_ []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue,
+	_ int64,
 	retErr error,
 ) {
 	v, err := worker_versioning.WorkerDeploymentVersionFromStringV31(version)
 	if err != nil {
-		return nil, nil, serviceerror.NewInvalidArgumentf("invalid version string %q, expected format is \"<deployment_name>.<build_id>\"", version)
+		return nil, nil, 0, serviceerror.NewInvalidArgumentf("invalid version string %q, expected format is \"<deployment_name>.<build_id>\"", version)
 	}
 	deploymentName := v.GetDeploymentName()
 	buildID := v.GetBuildId()
@@ -436,26 +447,25 @@ func (d *ClientImpl) DescribeVersion(
 
 	// validate deployment name
 	if err = validateVersionWfParams(worker_versioning.WorkerDeploymentNameFieldName, deploymentName, d.maxIDLengthLimit()); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	// validate buildID
 	if err = validateVersionWfParams(worker_versioning.WorkerDeploymentBuildIDFieldName, buildID, d.maxIDLengthLimit()); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	versionState, err := d.queryVersionState(ctx, namespaceEntry, deploymentName, buildID)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
-			return nil, nil, serviceerror.NewNotFound("Worker Deployment Version not found")
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			return nil, nil, 0, serviceerror.NewNotFound("Worker Deployment Version not found")
 		}
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
-	tqInfos, err := d.getTaskQueueDetails(ctx, namespaceEntry.ID(), versionState, reportTaskQueueStats)
+	tqInfos, loadedSingleSessionQueues, err := d.getTaskQueueDetails(ctx, namespaceEntry.ID(), versionState, reportTaskQueueStats)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	versionInfo := versionStateToVersionInfo(versionState, tqInfos)
@@ -464,15 +474,14 @@ func (d *ClientImpl) DescribeVersion(
 	wciDesc, _, err := d.workerControllerInstanceClient.DescribeWorkerControllerInstance(ctx, namespaceEntry, apiVersion)
 	if err != nil {
 		// WCI may not exist if no compute config was ever set.
-		var notFound *serviceerror.NotFound
-		if !errors.As(err, &notFound) {
-			return nil, nil, err
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); !ok {
+			return nil, nil, 0, err
 		}
 	} else {
 		versionInfo.ComputeConfig = wciSpecToComputeConfig(wciDesc.Spec)
 	}
 
-	return versionInfo, tqInfos, nil
+	return versionInfo, tqInfos, loadedSingleSessionQueues, nil
 }
 
 func (d *ClientImpl) queryWorkflowWithRetry(ctx context.Context, req *historyservice.QueryWorkflowRequest) (*historyservice.QueryWorkflowResponse, error) {
@@ -555,16 +564,20 @@ func (d *ClientImpl) UpdateVersionComputeConfig(
 		Meta:  &updatepb.Meta{UpdateId: "_update_compute_config_" + requestID, Identity: identity},
 	})
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return serviceerror.NewNotFound(fmt.Sprintf(ErrWorkerDeploymentVersionNotFound, version.GetBuildId(), version.GetDeploymentName()))
 		}
 		return err
 	}
 
 	if failure := outcome.GetFailure(); failure != nil {
-		if failure.GetApplicationFailureInfo().GetType() == errInvalidComputeConfig {
+		switch failure.GetApplicationFailureInfo().GetType() {
+		case errInvalidComputeConfig:
 			return serviceerror.NewInvalidArgument(failure.GetMessage())
+		case errFailedPrecondition:
+			return serviceerror.NewFailedPrecondition(failure.GetMessage())
+		case errWCILimitExceeded:
+			return d.newResourceExhaustedError(namespaceEntry.Name(), metrics.WorkerDeploymentLimitWorkerControllerInstances, failure.GetMessage())
 		}
 		return serviceerror.NewInternalf("update version compute config failed: %s", failure.Message)
 	}
@@ -601,8 +614,7 @@ func (d *ClientImpl) DescribeWorkerDeployment(
 
 	res, err := d.queryWorkflowWithRetry(ctx, req)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return nil, nil, serviceerror.NewNotFoundf(ErrWorkerDeploymentNotFound, deploymentName)
 		}
 		var queryFailed *serviceerror.QueryFailed
@@ -655,8 +667,7 @@ func (d *ClientImpl) queryCreateRequestID(
 
 	res, err := d.queryWorkflowWithRetry(ctx, req)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return nil, err
 		}
 		var queryFailed *serviceerror.QueryFailed
@@ -700,8 +711,7 @@ func (d *ClientImpl) workerDeploymentExists(
 		},
 	})
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return false, nil
 		}
 		return false, err
@@ -894,8 +904,7 @@ func (d *ClientImpl) SetCurrentVersion(
 			},
 		)
 		if err != nil {
-			var notFound *serviceerror.NotFound
-			if errors.As(err, &notFound) {
+			if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 				return nil, serviceerror.NewNotFoundf(ErrWorkerDeploymentNotFound, deploymentName)
 			}
 			return nil, err
@@ -911,9 +920,9 @@ func (d *ClientImpl) SetCurrentVersion(
 			res.ConflictToken = details[0].GetData()
 		}
 		return &res, nil
-	} else if updateErr := d.handleUpdateVersionFailures(outcome, deploymentName, versionObj.GetBuildId()); updateErr != nil {
+	} else if updateErr := d.handleUpdateVersionFailures(namespaceEntry.Name(), outcome, deploymentName, versionObj.GetBuildId()); updateErr != nil {
 		return nil, updateErr
-	} else if registerErr := d.handleRegisterVersionFailures(outcome); registerErr != nil {
+	} else if registerErr := d.handleRegisterVersionFailures(namespaceEntry.Name(), outcome); registerErr != nil {
 		return nil, registerErr
 	}
 
@@ -1011,8 +1020,7 @@ func (d *ClientImpl) SetRampingVersion(
 			},
 		)
 		if err != nil {
-			var notFound *serviceerror.NotFound
-			if errors.As(err, &notFound) {
+			if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 				return nil, serviceerror.NewNotFoundf(ErrWorkerDeploymentNotFound, deploymentName)
 			}
 			return nil, err
@@ -1031,9 +1039,9 @@ func (d *ClientImpl) SetRampingVersion(
 		}
 
 		return &res, nil
-	} else if updateErr := d.handleUpdateVersionFailures(outcome, deploymentName, versionObj.GetBuildId()); updateErr != nil {
+	} else if updateErr := d.handleUpdateVersionFailures(namespaceEntry.Name(), outcome, deploymentName, versionObj.GetBuildId()); updateErr != nil {
 		return nil, updateErr
-	} else if registerErr := d.handleRegisterVersionFailures(outcome); registerErr != nil {
+	} else if registerErr := d.handleRegisterVersionFailures(namespaceEntry.Name(), outcome); registerErr != nil {
 		return nil, registerErr
 	}
 
@@ -1152,8 +1160,7 @@ func (d *ClientImpl) DeleteWorkerDeployment(
 		},
 	)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return nil
 		}
 		return err
@@ -1198,7 +1205,7 @@ func (d *ClientImpl) CreateWorkerDeployment(
 	}
 	limit := d.maxDeployments(namespaceEntry.Name().String())
 	if count >= int64(limit) {
-		return nil, newResourceExhaustedError(fmt.Sprintf("reached maximum deployments in namespace (%d)", limit))
+		return nil, d.newResourceExhaustedError(namespaceEntry.Name(), metrics.WorkerDeploymentLimitDeploymentsPerNamespace, fmt.Sprintf("reached maximum deployments in namespace (%d)", limit))
 	}
 
 	// Start the deployment workflow
@@ -1277,8 +1284,7 @@ func (d *ClientImpl) ensureWorkerDeploymentDoesNotExist(
 	// right nothing in case of duplicate request ID.)
 	res, err := d.queryCreateRequestID(ctx, namespaceEntry, deploymentName)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return nil, nil
 		}
 		return nil, err
@@ -1352,8 +1358,7 @@ func (d *ClientImpl) CreateWorkerDeploymentVersion(
 		updateRequest,
 	)
 	if err != nil {
-		var notFound *serviceerror.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			return serviceerror.NewNotFound(fmt.Sprintf(ErrWorkerDeploymentNotFound, deploymentName))
 		}
 		return err
@@ -1363,10 +1368,13 @@ func (d *ClientImpl) CreateWorkerDeploymentVersion(
 			return serviceerror.NewAlreadyExists(fmt.Sprintf(ErrWorkerDeploymentVersionAlreadyExists, version))
 		}
 		if failure.GetApplicationFailureInfo().GetType() == errTooManyVersions {
-			return newResourceExhaustedError(failure.GetMessage())
+			return d.newResourceExhaustedError(namespaceEntry.Name(), metrics.WorkerDeploymentLimitVersionsPerDeployment, failure.GetMessage())
 		}
 		if failure.GetApplicationFailureInfo().GetType() == errInvalidComputeConfig {
 			return serviceerror.NewInvalidArgument(failure.GetMessage())
+		}
+		if failure.GetApplicationFailureInfo().GetType() == errWCILimitExceeded {
+			return d.newResourceExhaustedError(namespaceEntry.Name(), metrics.WorkerDeploymentLimitWorkerControllerInstances, failure.GetMessage())
 		}
 		return serviceerror.NewInternalf("create deployment version failed: %s", failure.Message)
 	}
@@ -1530,7 +1538,7 @@ func (d *ClientImpl) updateWithStartWorkerDeployment(
 		}
 		limit := d.maxDeployments(namespaceEntry.Name().String())
 		if count >= int64(limit) {
-			return nil, newResourceExhaustedError(fmt.Sprintf("reached maximum deployments in namespace (%d)", limit))
+			return nil, d.newResourceExhaustedError(namespaceEntry.Name(), metrics.WorkerDeploymentLimitDeploymentsPerNamespace, fmt.Sprintf("reached maximum deployments in namespace (%d)", limit))
 		}
 	}
 
@@ -1738,9 +1746,9 @@ func (d *ClientImpl) getTaskQueueDetails(
 	namespaceID namespace.ID,
 	state *deploymentspb.VersionLocalState,
 	reportTaskQueueStats bool,
-) ([]*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, error) {
+) ([]*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, int64, error) {
 	if state == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	tqOutputs := []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue{}
@@ -1753,9 +1761,10 @@ func (d *ClientImpl) getTaskQueueDetails(
 		}
 	}
 	if len(tqOutputs) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
+	var loadedSingleSessionQueues int64
 	// Only query the matching service for task queue stats if requested since it's an expensive operation.
 	if reportTaskQueueStats {
 		tqInputs := []*matchingservice.DescribeVersionedTaskQueuesRequest_VersionTaskQueue{}
@@ -1786,8 +1795,10 @@ func (d *ClientImpl) getTaskQueueDetails(
 				VersionTaskQueues: tqInputs,
 			})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+
+		loadedSingleSessionQueues = tqResp.GetLoadedSingleSessionQueues()
 
 		tqKey := func(tqName string, tqType enumspb.TaskQueueType) string { return fmt.Sprintf("%s-%d", tqName, tqType) }
 		tqRespMap := make(map[string]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue)
@@ -1803,11 +1814,11 @@ func (d *ClientImpl) getTaskQueueDetails(
 				continue
 			}
 			// This *should* never happen, but in case it does, we should error instead of returning partial results.
-			return nil, serviceerror.NewNotFoundf("task queue %s of type %s not found in this version", tq.Name, tq.Type)
+			return nil, 0, serviceerror.NewNotFoundf("task queue %s of type %s not found in this version", tq.Name, tq.Type)
 		}
 	}
 
-	return tqOutputs, nil
+	return tqOutputs, loadedSingleSessionQueues, nil
 }
 
 func (d *ClientImpl) deploymentStateToDeploymentInfo(deploymentName string, state *deploymentspb.WorkerDeploymentLocalState) (*deploymentpb.WorkerDeploymentInfo, error) {
@@ -1888,14 +1899,14 @@ func makeDeploymentQuery(version string) string {
 
 func (d *ClientImpl) IsVersionMissingTaskQueues(ctx context.Context, namespaceEntry *namespace.Namespace, prevCurrentVersion, newVersion string) (bool, error) {
 	// Check if all the task-queues in the prevCurrentVersion are present in the newCurrentVersion (newVersion is either the new ramping version or the new current version)
-	prevCurrentVersionInfo, _, err := d.DescribeVersion(ctx, namespaceEntry, prevCurrentVersion, false)
+	prevCurrentVersionInfo, _, _, err := d.DescribeVersion(ctx, namespaceEntry, prevCurrentVersion, false)
 	if err != nil {
-		return false, serviceerror.NewFailedPreconditionf("Version %s not found in deployment with error: %v", prevCurrentVersion, err)
+		return false, describeVersionFailedPrecondition(prevCurrentVersion, err)
 	}
 
-	newVersionInfo, _, err := d.DescribeVersion(ctx, namespaceEntry, newVersion, false)
+	newVersionInfo, _, _, err := d.DescribeVersion(ctx, namespaceEntry, newVersion, false)
 	if err != nil {
-		return false, serviceerror.NewFailedPreconditionf("Version %s not found in deployment with error: %v", newVersion, err)
+		return false, describeVersionFailedPrecondition(newVersion, err)
 	}
 
 	missingTaskQueues, err := d.checkForMissingTaskQueues(prevCurrentVersionInfo, newVersionInfo)
@@ -1921,6 +1932,17 @@ func (d *ClientImpl) IsVersionMissingTaskQueues(ctx context.Context, namespaceEn
 
 	// all expected task queues are present in the new version
 	return false, nil
+}
+
+func describeVersionFailedPrecondition(version string, err error) error {
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return serviceerror.NewFailedPreconditionf("Version %s not found in deployment", version)
+	}
+	return serviceerror.NewFailedPreconditionf(
+		"Failed to describe version %s while checking for missing task queues: %v",
+		version,
+		err,
+	)
 }
 
 // isTaskQueueExpectedInNewVersion checks if a task queue is expected in the new version. A task queue is expected in the new version if:
@@ -2041,7 +2063,17 @@ func (d *ClientImpl) RegisterWorkerInVersion(
 
 	if failure := outcome.GetFailure(); failure.GetApplicationFailureInfo().GetType() == errMaxTaskQueuesInVersionType {
 		// translate to a non-retryable error
-		return temporal.NewNonRetryableApplicationError(failure.Message, errMaxTaskQueuesInVersionType, serviceerror.NewFailedPrecondition(failure.Message))
+		var details deploymentspb.MaxTaskQueuesInVersionFailureDetails
+		if err := sdk.PreferProtoDataConverter.FromPayloads(failure.GetApplicationFailureInfo().GetDetails(), &details); err != nil {
+			d.logger.Error("failed to decode max task queues failure details", tag.Error(err))
+			return temporal.NewNonRetryableApplicationError(failure.Message, errMaxTaskQueuesInVersionType, serviceerror.NewFailedPrecondition(failure.Message))
+		}
+		return temporal.NewNonRetryableApplicationError(
+			failure.Message,
+			errMaxTaskQueuesInVersionType,
+			serviceerror.NewFailedPrecondition(failure.Message),
+			&details,
+		)
 	} else if failure.GetApplicationFailureInfo().GetType() == errNoChangeType {
 		return nil
 	} else if failure != nil {

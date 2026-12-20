@@ -135,6 +135,14 @@ type (
 		DBRecordVersion int64
 	}
 
+	// WorkflowRunAlreadyExistsError is returned when a write with CheckRunAlreadyExists set creates a run whose
+	// run ID already exists. Status is the existing run's status.
+	WorkflowRunAlreadyExistsError struct {
+		Msg    string
+		RunID  string
+		Status enumspb.WorkflowExecutionStatus
+	}
+
 	// ConditionFailedError represents a failed conditional update for execution record
 	ConditionFailedError struct {
 		Msg string
@@ -217,6 +225,10 @@ type (
 
 		ArchetypeID chasm.ArchetypeID
 
+		// CheckRunAlreadyExists is set when the run ID was derived rather than randomly generated. The create then
+		// fails with WorkflowRunAlreadyExistsError if a run with this run ID already exists.
+		CheckRunAlreadyExists bool
+
 		NewWorkflowSnapshot WorkflowSnapshot
 		NewWorkflowEvents   []*WorkflowEvents
 	}
@@ -234,6 +246,9 @@ type (
 		Mode UpdateWorkflowMode
 
 		ArchetypeID chasm.ArchetypeID
+
+		// CheckRunAlreadyExists is as on CreateWorkflowExecutionRequest, for NewWorkflowSnapshot only.
+		CheckRunAlreadyExists bool
 
 		UpdateWorkflowMutation WorkflowMutation
 		UpdateWorkflowEvents   []*WorkflowEvents
@@ -455,6 +470,9 @@ type (
 		TaskCategory        tasks.Category
 		InclusiveMinTaskKey tasks.Key
 		ExclusiveMaxTaskKey tasks.Key
+		// BatchSize caps the rows one delete statement removes. Only SQL stores honor it, and
+		// RangeDeleteReplicationTaskFromDLQ ignores it. <= 0 deletes the whole range in one statement.
+		BatchSize int
 	}
 
 	// GetReplicationTasksRequest is used to read tasks from the replication task queue
@@ -560,6 +578,9 @@ type (
 		// conflicting, because persistence implementations may only be able to identify the
 		// first conflict in a set.
 		Conflicting *bool
+		// ConflictVersion is an optional output set to the conflicting row's version when known.
+		// A negative value indicates that no version was reported.
+		ConflictVersion *int64
 	}
 
 	ListTaskQueueUserDataEntriesRequest struct {
@@ -661,6 +682,9 @@ type (
 		ExclusiveMaxTaskID int64 // Tasks less than this ID will be completed
 		Subqueue           int
 		Limit              int // Limit on the max number of tasks that can be completed. Required param
+		// If set, only delete if the task queue's range id matches this value, otherwise return
+		// ConditionFailedError. Only supported for fair (v2) task queues.
+		ConditionRangeID int64
 	}
 
 	// CreateNamespaceRequest is used to create the namespace
@@ -1364,7 +1388,149 @@ type (
 		Queues        []QueueInfo
 		NextPageToken []byte
 	}
+
+	// RequestScope holds request identifiers for fault injection. Zero values indicate absent IDs.
+	RequestScope struct {
+		NamespaceID string
+		ShardID     int32
+	}
+
+	// ScopedRequest lets generated wrappers enforce request scope coverage at compile time. Each request
+	// type declares its scope next to its definition. History branch requests omit the namespace because
+	// only some carry it, in free-form cleanup info.
+	ScopedRequest interface {
+		RequestScope() RequestScope
+	}
 )
+
+func (r *AssertShardOwnershipRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *GetCurrentExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *GetWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *ListConcreteExecutionsRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *DeleteWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *DeleteCurrentWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *GetHistoryTasksRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *CompleteHistoryTaskRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *RangeCompleteHistoryTasksRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *PutReplicationTaskToDLQRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.TaskInfo.GetNamespaceId(), ShardID: r.ShardID}
+}
+
+func (r *GetReplicationTasksFromDLQRequest) RequestScope() RequestScope {
+	return r.GetHistoryTasksRequest.RequestScope()
+}
+
+func (r *DeleteReplicationTaskFromDLQRequest) RequestScope() RequestScope {
+	return r.CompleteHistoryTaskRequest.RequestScope()
+}
+
+func (r *RangeDeleteReplicationTaskFromDLQRequest) RequestScope() RequestScope {
+	return r.RangeCompleteHistoryTasksRequest.RequestScope()
+}
+
+func (r *GetTaskQueueUserDataRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *ListTaskQueueUserDataEntriesRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *GetTaskQueuesByBuildIdRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *CountTaskQueuesByBuildIdRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *ListTaskQueueRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *DeleteTaskQueueRequest) RequestScope() RequestScope {
+	if r.TaskQueue == nil {
+		return RequestScope{}
+	}
+	return RequestScope{NamespaceID: r.TaskQueue.NamespaceID}
+}
+
+func (r *GetTasksRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *CompleteTasksLessThanRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+// RequestScope is empty for lookups by name because the request has no namespace ID.
+func (r *GetNamespaceRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.ID}
+}
+
+func (r *DeleteNamespaceRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.ID}
+}
+
+// RequestScope is empty because the request has no namespace ID.
+func (r *DeleteNamespaceByNameRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *GetAllHistoryTreeBranchesRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *GetClusterMembersRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *UpsertClusterMembershipRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *PruneClusterMembershipRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *GetNexusEndpointRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *ListNexusEndpointsRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *DeleteNexusEndpointRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
 
 func (e *InvalidPersistenceRequestError) Error() string {
 	return e.Msg
@@ -1379,6 +1545,10 @@ func (e *CurrentWorkflowConditionFailedError) Error() string {
 }
 
 func (e *WorkflowConditionFailedError) Error() string {
+	return e.Msg
+}
+
+func (e *WorkflowRunAlreadyExistsError) Error() string {
 	return e.Msg
 }
 
@@ -1406,6 +1576,7 @@ func IsConflictErr(err error) bool {
 	switch err.(type) {
 	case *CurrentWorkflowConditionFailedError,
 		*WorkflowConditionFailedError,
+		*WorkflowRunAlreadyExistsError,
 		*ConditionFailedError:
 		return true
 	}

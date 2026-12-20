@@ -56,6 +56,8 @@ type (
 		GetAllClusterInfo() map[string]ClusterInformation
 		// ClusterNameForFailoverVersion return the corresponding cluster name for a given failover version
 		ClusterNameForFailoverVersion(isGlobalNamespace bool, failoverVersion int64) string
+		// ClusterNameForClusterID returns the name of the cluster whose ID (initial failover version) is clusterID
+		ClusterNameForClusterID(clusterID int64) (string, bool)
 		// GetFailoverVersionIncrement return the Failover version increment value
 		GetFailoverVersionIncrement() int64
 		RegisterMetadataChangeCallback(callbackId any, cb CallbackFn)
@@ -362,6 +364,13 @@ func (m *metadataImpl) ClusterNameForFailoverVersion(isGlobalNamespace bool, fai
 		return unknownClusterNamePrefix + strconv.Itoa(int(initialFailoverVersion))
 	}
 	return clusterName
+}
+
+func (m *metadataImpl) ClusterNameForClusterID(clusterID int64) (string, bool) {
+	m.clusterLock.RLock()
+	defer m.clusterLock.RUnlock()
+	clusterName, ok := m.versionToClusterName[clusterID]
+	return clusterName, ok
 }
 
 func (m *metadataImpl) GetFailoverVersionIncrement() int64 {

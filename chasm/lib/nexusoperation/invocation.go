@@ -38,6 +38,7 @@ type startArgs struct {
 	payload                *commonpb.Payload
 	nexusLinks             []nexus.Link
 	serializedRef          []byte
+	principal              *commonpb.Principal
 }
 
 // invocationTraceContext captures per-call contextual information used for HTTP tracing and failure logging.
@@ -101,6 +102,26 @@ func (i *invocationTimeout) Cancel(
 	_ nexus.CancelOperationOptions,
 ) error {
 	return &operationTimeoutBelowMinError{timeoutType: i.timeoutType}
+}
+
+// invocationRequestDeadline fails a single attempt with a retryable request timeout, without making a request to an
+// external endpoint, when the task deadline, minus StateAccessBuffer, leaves less than MinOutboundRequestTimeout for it.
+type invocationRequestDeadline struct{}
+
+func (invocationRequestDeadline) Start(
+	_ context.Context,
+	_ startArgs,
+	_ nexus.StartOperationOptions,
+) (*nexusrpc.ClientStartOperationResponse[*commonpb.Payload], error) {
+	return nil, errRequestDeadlineTooShort
+}
+
+func (invocationRequestDeadline) Cancel(
+	_ context.Context,
+	_ cancelArgs,
+	_ nexus.CancelOperationOptions,
+) error {
+	return errRequestDeadlineTooShort
 }
 
 type invocationHTTP struct {

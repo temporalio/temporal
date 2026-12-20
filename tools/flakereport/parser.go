@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/junit"
 )
 
 var finalRegex = regexp.MustCompile(`\s*\(final\)$`)

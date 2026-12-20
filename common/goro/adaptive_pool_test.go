@@ -7,6 +7,7 @@ import (
 
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/goro"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 )
 
@@ -67,7 +68,7 @@ func (s *AdaptivePoolSuite) TestGrows() {
 
 	// Wait for the goroutine to block in Do.
 	// There should be one timer.
-	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, time.Second, time.Millisecond)
+	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 	select {
 	case <-doneCh:
@@ -79,7 +80,7 @@ func (s *AdaptivePoolSuite) TestGrows() {
 	s.Equal(workersBeforeDelay, p.NumWorkers()) // still 5 here
 
 	ts.Advance(15 * time.Millisecond)
-	<-doneCh
+	s.Rcv(doneCh)
 
 	s.Equal(workersAfterGrowth, p.NumWorkers()) // now 6 here
 }
@@ -122,9 +123,9 @@ func (s *AdaptivePoolSuite) TestDoesntGrowPastMax() {
 	}
 
 	// Unblock the fifth worker, which will allow the sixth call to run immediately.
-	<-interruptCh
+	s.Rcv(interruptCh)
 	// Wait for the sixth call.
-	<-doneCh
+	s.Rcv(doneCh)
 
 	s.Equal(maxWorkers, p.NumWorkers()) // still 5
 }
@@ -148,14 +149,14 @@ func (s *AdaptivePoolSuite) TestShrinksAgain() {
 	syncCh := make(chan struct{}, 10)
 	go p.Do(func() { syncCh <- struct{}{}; block() })
 	// Wait for the goroutine to block in Do.
-	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, time.Second, time.Millisecond)
+	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	ts.Advance(10 * time.Millisecond) // allow it to start another
-	<-syncCh                          // wait for it to call the function
+	s.Rcv(syncCh)                     // wait for it to call the function
 
 	go p.Do(func() { syncCh <- struct{}{} })
-	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, time.Second, time.Millisecond)
+	s.AwaitTrue(func() bool { return ts.NumTimers() == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	ts.Advance(10 * time.Millisecond) // allow it to start another
-	<-syncCh                          // wait for it to call the function
+	s.Rcv(syncCh)                     // wait for it to call the function
 
 	s.Equal(workersAfterGrowth, p.NumWorkers())
 
@@ -171,5 +172,5 @@ func (s *AdaptivePoolSuite) TestShrinksAgain() {
 			ts.AdvanceNext() // let timer fire
 		}
 		s.Equal(workersAfterShrink, p.NumWorkers())
-	}, time.Second, time.Millisecond)
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 }

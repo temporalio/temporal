@@ -11,9 +11,6 @@ import (
 	legacyscheduler "go.temporal.io/server/service/worker/scheduler"
 )
 
-// Export unexported methods for testing.
-
-// ExecutionStatus search-attribute values, exported for tests.
 var (
 	ExecutionStatusRunning   = executionStatusRunning
 	ExecutionStatusCompleted = executionStatusCompleted
@@ -40,6 +37,10 @@ func (s *Scheduler) RecordCompletedAction(
 	return invoker.recordCompletedAction(ctx, completed, requestID)
 }
 
+func (s *Scheduler) RecordMigrationCompletion(ctx chasm.MutableContext, completed *schedulespb.CompletedResult, requestID string) bool {
+	return s.completeAction(ctx, requestID, completed, nil)
+}
+
 func (i *Invoker) RunningWorkflowID(requestID string) string {
 	return i.runningWorkflowID(requestID)
 }
@@ -51,25 +52,51 @@ func ContextWithTweakables(ctx chasm.Context, tweakables Tweakables) chasm.Conte
 	return chasm.ContextWithValue(ctx, tweakablesCtxKey, config.Tweakables)
 }
 
-// RecentActionCount exposes the completed-retention limit for tests.
 const RecentActionCount = recentActionCount
 
-// ApplyCompletedRetention exposes applyCompletedRetention for tests.
+// ComputeLastEventTime is the non-monotonic value recomputed from state.
+func (s *Scheduler) ComputeLastEventTime(ctx chasm.Context) time.Time {
+	return s.computeLastEventTime(ctx)
+}
+
+// GetLastEventTimeFloored is the recomputed value floored at the persisted high water mark.
+func (s *Scheduler) GetLastEventTimeFloored(ctx chasm.Context) time.Time {
+	return s.getLastEventTime(ctx)
+}
+
+// AdvanceLastEventTime is the high-water-mark write performed by the Generator tick.
+func (s *Scheduler) AdvanceLastEventTime(ctx chasm.MutableContext) time.Time {
+	return s.advanceLastEventTime(ctx)
+}
+
+// IdleDeadline is also what SchedulerIdleTaskHandler.Validate recomputes.
+func (s *Scheduler) IdleDeadline(ctx chasm.Context, idleTime time.Duration) time.Time {
+	return s.idleDeadline(ctx, idleTime)
+}
+
 func (i *Invoker) ApplyCompletedRetention() {
 	i.applyCompletedRetention()
 }
 
-// RecordExecuteResult exposes recordExecuteResult so tests can pin the
-// per-RequestId idempotency guard against concurrent ExecuteTasks.
+// RecordExecuteResult carries the per-RequestId idempotency guard against concurrent ExecuteTasks.
 func (i *Invoker) RecordExecuteResult(
 	ctx chasm.MutableContext,
 	completed []*schedulespb.BufferedStart,
 	retryable []*schedulespb.BufferedStart,
-) (newlyStarted, droppedDuplicates int) {
-	return i.recordExecuteResult(ctx, &executeResult{
+) (newlyStarted, droppedDuplicates int, startOnlyActions []*schedulespb.BufferedStart) {
+	newlyStarted, droppedDuplicates, latestStartTime, startOnlyActions := i.recordExecuteResult(ctx, &executeResult{
 		CompletedStarts: completed,
 		RetryableStarts: retryable,
 	})
+	i.Scheduler.Get(ctx).advanceLastEventTimeTo(latestStartTime)
+	return newlyStarted, droppedDuplicates, startOnlyActions
+}
+
+func (s *Scheduler) RecordStartOnlyActions(
+	ctx chasm.MutableContext,
+	starts []*schedulespb.BufferedStart,
+) {
+	s.recordStartOnlyActions(ctx, starts)
 }
 
 func (b *BackfillerTaskHandler) ProcessBackfill(

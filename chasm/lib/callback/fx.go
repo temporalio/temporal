@@ -9,10 +9,13 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/telemetry"
 	queuescommon "go.temporal.io/server/service/history/queues/common"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
 
@@ -31,7 +34,10 @@ func httpCallerProviderProvider(
 	httpClientCache *cluster.FrontendHTTPClientCache,
 	logger log.Logger,
 	httpClientTransportInstrumenter telemetry.HTTPClientTransportInstrumenter,
+	failpoints *failpoint.Registry,
+	config *Config,
 ) (HTTPCallerProvider, error) {
+	logger = log.With(logger, tag.NexusStageHandlerOutbound)
 	localClient, err := rpcFactory.CreateLocalFrontendHTTPClient()
 	if err != nil {
 		return nil, fmt.Errorf("cannot create local frontend HTTP client: %w", err)
@@ -40,13 +46,17 @@ func httpCallerProviderProvider(
 	if err != nil {
 		return nil, err
 	}
+	roundTripper := httpClientTransportInstrumenter.Instrument(externalTransport)
+	roundTripper = commonnexus.RejectRedirects(roundTripper)
 	externalClient := &http.Client{
-		Transport: httpClientTransportInstrumenter.Instrument(externalTransport),
+		Transport: roundTripper,
 	}
 	callbackTokenGenerator := commonnexus.NewCallbackTokenGenerator()
+	httpFaults := httpfaults.NewWrapper(failpoints)
 
-	m := collection.NewOnceMap(func(queuescommon.NamespaceIDAndDestination) HTTPCaller {
-		return func(r *http.Request) (*http.Response, error) {
+	m := collection.NewOnceMap(func(key queuescommon.NamespaceIDAndDestination) HTTPCaller {
+		routingLogger := log.With(logger, tag.WorkflowNamespaceID(key.NamespaceID))
+		caller := func(r *http.Request) (*http.Response, error) {
 			return routeRequest(r,
 				clusterMetadata,
 				namespaceRegistry,
@@ -54,9 +64,11 @@ func httpCallerProviderProvider(
 				callbackTokenGenerator,
 				externalClient,
 				localClient,
-				logger,
+				routingLogger,
+				config.InspectSourceHeader(),
 			)
 		}
+		return httpFaults.Wrap(namespace.ID(key.NamespaceID), caller)
 	})
 	return m.Get, nil
 }
