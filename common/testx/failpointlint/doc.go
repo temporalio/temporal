@@ -26,6 +26,8 @@
 //	if r != nil { K.Trip(ctx, r) }            // enclosing if body; "if r == nil {} else { ... }" too
 //	if r == nil || other { return }      // earlier early exit in an enclosing block
 //
+// An early exit can be a return, a break, a continue, or a call to the predeclared panic.
+//
 // Wrap and Do run only their call for a nil registry, so they need no guard when every argument is
 // cheap: a constant, a variable, a field, a getter or a function literal. Build the scope in a
 // variable before the call, in a function that returns nil without a registry.
@@ -33,6 +35,8 @@
 // The check is syntactic and conservative. The registry expression must be identifiers and field
 // selectors, and a guard stops counting once that expression is reassigned or has its address
 // taken before the call, including anywhere in an enclosing loop or in a closure that may run later.
+// This includes later operands of the guard condition. A fresh nil check after a mutation can
+// establish the guard again.
 //
 // # Wrapper registries
 //
