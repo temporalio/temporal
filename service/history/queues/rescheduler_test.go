@@ -286,3 +286,35 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 func fixedTestRescheduleKey(Executable) RescheduleKey {
 	return RescheduleKey{NamespaceID: "namespace-id"}
 }
+
+func TestRescheduleOutboundPoolsIndependently(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		destination string
+		taskGroup   string
+	}{
+		{name: "different destination", destination: "healthy", taskGroup: "invocation"},
+		{name: "different task group", destination: "busy", taskGroup: "cancellation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			timeSource := clock.NewEventTimeSource()
+			scheduler := NewMockScheduler(gomock.NewController(t))
+			r := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, nil)
+			t.Cleanup(r.timerGate.Close)
+
+			blocked, _ := newOutboundTestExecutable(t, timeSource, "caller", "busy", "invocation")
+			healthy, _ := newOutboundTestExecutable(t, timeSource, "caller", tc.destination, tc.taskGroup)
+			now := timeSource.Now()
+			r.Add(blocked, now.Add(-time.Second), enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED)
+			r.Add(healthy, now, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED)
+			scheduler.EXPECT().TrySubmit(blocked).Return(false)
+			scheduler.EXPECT().TrySubmit(healthy).Return(true)
+
+			r.reschedule()
+
+			require.Equal(t, 1, r.Len())
+		})
+	}
+}

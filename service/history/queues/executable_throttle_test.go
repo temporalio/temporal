@@ -155,7 +155,7 @@ func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 	state, timeSource := newTestThrottleState(options)
 	timeSource.Advance(time.Second)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	executable, executor := newOutboundTestExecutable(t, timeSource, "caller", "endpoint", "invocation")
 	executable.throttleState = state
 	executable.scheduler, executable.rescheduler = scheduler, rescheduler

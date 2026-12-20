@@ -441,7 +441,7 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 	options.initialRate = 1
 	state, timeSource := newTestThrottleState(options)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	for _, identity := range []struct{ source, destination, group string }{
 		{"caller", "endpoint", "nexusoperations.Invocation"},
 		{"caller", "endpoint", "nexusoperations.Cancelation"},
@@ -474,5 +474,46 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 		scheduler.EXPECT().TrySubmit(gomock.Any()).Return(true)
 		rescheduler.reschedule()
 		require.Equal(t, remaining, rescheduler.Len())
+	}
+}
+
+func TestRescheduleOutboundBudgetScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		cause         enumspb.ResourceExhaustedCause
+		wantRemaining int
+	}{
+		{
+			name:          "caller RPS budgets are independent across destinations",
+			cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
+			wantRemaining: 1,
+		},
+		{
+			name:          "APS budget is shared across destinations",
+			cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
+			wantRemaining: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			options := defaultThrottleOverrides()
+			options.initialRate = 1
+			state, timeSource := newTestThrottleState(options)
+			scheduler := NewMockScheduler(gomock.NewController(t))
+			r := NewRescheduler(scheduler, OutboundRescheduleKey, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+			t.Cleanup(r.timerGate.Close)
+
+			blocked, _ := newOutboundTestExecutable(t, timeSource, "caller", "busy", "invocation")
+			other, _ := newOutboundTestExecutable(t, timeSource, "caller", "other", "invocation")
+			require.True(t, admitOK(state, NewThrottleKey("caller", tc.cause, "busy")))
+			r.Add(blocked, timeSource.Now(), tc.cause)
+			r.Add(other, timeSource.Now(), tc.cause)
+			scheduler.EXPECT().TrySubmit(other).Return(true).Times(2 - tc.wantRemaining)
+
+			r.reschedule()
+
+			require.Equal(t, tc.wantRemaining, r.Len())
+		})
 	}
 }

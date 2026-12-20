@@ -915,6 +915,7 @@ func (e *executableImpl) reportThrottle(
 		// Metered rejections count against the budget that issued the release.
 		cause = issuer
 	}
+	// Caller RPS admission uses the destination from the same task in the outbound pool key.
 	key := NewThrottleKey(namespace.ID(e.GetNamespaceID()), cause, e.GetDestination())
 	e.throttleState.ReportThrottled(key, metered)
 }

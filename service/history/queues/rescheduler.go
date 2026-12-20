@@ -19,7 +19,6 @@ import (
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/timer"
 	"go.temporal.io/server/common/util"
-	"go.temporal.io/server/service/history/tasks"
 )
 
 const (
@@ -38,6 +37,7 @@ type (
 	RescheduleKey struct {
 		NamespaceID string
 		Priority    ctasks.Priority
+		TaskGroup   string
 		Destination string
 	}
 
@@ -118,6 +118,16 @@ func RescheduleKeyFn(e Executable) RescheduleKey {
 	return RescheduleKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
 }
 
+func OutboundRescheduleKey(e Executable) RescheduleKey {
+	key := OutboundPoolKey(e)
+	return RescheduleKey{
+		NamespaceID: key.NamespaceID,
+		Priority:    e.GetPriority(),
+		TaskGroup:   key.TaskGroup,
+		Destination: key.Destination,
+	}
+}
+
 func (r *reschedulerImpl) Start() {
 	if !atomic.CompareAndSwapInt32(&r.status, common.DaemonStatusInitialized, common.DaemonStatusStarted) {
 		return
@@ -150,12 +160,6 @@ func (r *reschedulerImpl) Add(
 	throttleCause enumspb.ResourceExhaustedCause,
 ) {
 	key := reschedulerKey{RescheduleKey: r.rescheduleKeyFn(executable), ThrottleCause: throttleCause}
-	if throttleCause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT {
-		// Preserve the caller-RPS budget's per-destination grouping.
-		if task, ok := executable.GetTask().(tasks.HasDestination); ok {
-			key.Destination = task.GetDestination()
-		}
-	}
 
 	r.Lock()
 	pq := r.getOrCreateClassLocked(key)

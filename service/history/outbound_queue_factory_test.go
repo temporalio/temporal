@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
@@ -142,6 +143,15 @@ func TestOutboundQueueFactory_ChasmTaskGroupWiring(t *testing.T) {
 		ct, ok := executedTask.(*tasks.ChasmTask)
 		require.True(t, ok, "expected ChasmTask, got %T", executedTask)
 		require.Equal(t, "my-task-group", ct.OutboundTaskGroup())
+		executable := queues.NewMockExecutable(ctrl)
+		executable.EXPECT().GetTask().Return(ct)
+		executable.EXPECT().GetPriority().Return(ctasks.PriorityHigh)
+		require.Equal(t, queues.RescheduleKey{
+			NamespaceID: ct.GetNamespaceID(),
+			Priority:    ctasks.PriorityHigh,
+			TaskGroup:   "my-task-group",
+			Destination: ct.GetDestination(),
+		}, queues.OutboundRescheduleKey(executable))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for task to reach executor")
 	}
