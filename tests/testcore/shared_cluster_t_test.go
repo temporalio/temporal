@@ -2,11 +2,11 @@ package testcore
 
 import (
 	"sync"
-	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testlogger"
+	"testing"
 )
 
 // heldLogT is an active test whose Logf reports when it is entered and then waits.
@@ -14,16 +14,32 @@ type heldLogT struct {
 	testlogger.CleanupCapableT
 	entered chan struct{}
 	release chan struct{}
+	// releaseAll lets every waiting Logf return; it is safe to call more than once.
+	releaseAll func()
 }
 
-func (b *heldLogT) Logf(string, ...any) {
-	b.entered <- struct{}{}
-	<-b.release
+func newHeldLogT(buffer int) *heldLogT {
+	held := &heldLogT{entered: make(chan struct{}, buffer), release: make(chan struct{})}
+	held.releaseAll = sync.OnceFunc(func() { close(held.release) })
+	return held
 }
 
-func TestSharedClusterTLogsConcurrently(t *testing.T) {
-	t.Parallel()
-	active := &heldLogT{entered: make(chan struct{}, 2), release: make(chan struct{})}
+func (h *heldLogT) Logf(string, ...any) {
+	h.entered <- struct{}{}
+	<-h.release
+}
+
+type SharedClusterTSuite struct {
+	parallelsuite.Suite[*SharedClusterTSuite]
+}
+
+func TestSharedClusterTSuite(t *testing.T) {
+	parallelsuite.Run(t, &SharedClusterTSuite{})
+}
+
+func (s *SharedClusterTSuite) TestLogsConcurrently() {
+	active := newHeldLogT(2)
+	s.T().Cleanup(active.releaseAll)
 	cluster := &sharedClusterT{}
 	cluster.addTest(active)
 
@@ -31,44 +47,32 @@ func TestSharedClusterTLogsConcurrently(t *testing.T) {
 	for range 2 {
 		wg.Go(func() { cluster.Logf("line") })
 	}
-	for range 2 {
-		select {
-		case <-active.entered:
-		case <-time.After(10 * time.Second):
-			require.FailNow(t, "a second Logf call must not wait for the first")
-		}
-	}
-	close(active.release)
-	wg.Wait()
+	// Both calls must be inside Logf at once: a second call must not wait for the first.
+	s.Rcv(active.entered)
+	s.Rcv(active.entered)
+	active.releaseAll()
+	s.Join(&wg)
 }
 
-func TestSharedClusterTRemoveTestWaitsForLinesInFlight(t *testing.T) {
-	t.Parallel()
-	active := &heldLogT{entered: make(chan struct{}, 1), release: make(chan struct{})}
+func (s *SharedClusterTSuite) TestRemoveTestWaitsForLinesInFlight() {
+	active := newHeldLogT(1)
+	s.T().Cleanup(active.releaseAll)
 	cluster := &sharedClusterT{}
 	cluster.addTest(active)
 
-	logged := make(chan struct{})
-	go func() {
-		defer close(logged)
-		cluster.Logf("line")
-	}()
-	<-active.entered
+	var wg sync.WaitGroup
+	wg.Go(func() { cluster.Logf("line") })
+	s.Rcv(active.entered)
 
 	removed := make(chan bool, 1)
-	go func() { removed <- cluster.removeTest(active) }()
+	wg.Go(func() { removed <- cluster.removeTest(active) })
 	select {
 	case <-removed:
-		require.FailNow(t, "removeTest returned while a line was still being sent to the test")
+		s.FailNow("removeTest returned while a line was still being sent to the test")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(active.release)
-	<-logged
-	select {
-	case wasLast := <-removed:
-		require.True(t, wasLast)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "removeTest did not return after the line was sent")
-	}
+	active.releaseAll()
+	s.True(s.Rcv(removed))
+	s.Join(&wg)
 }
