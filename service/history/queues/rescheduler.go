@@ -31,11 +31,16 @@ const (
 )
 
 type (
+	// RescheduleKey groups retries by scheduler capacity and priority.
+	RescheduleKey struct {
+		NamespaceID string
+		Priority    ctasks.Priority
+	}
+
 	// Rescheduler buffers task executables that are failed to process and
 	// resubmit them to the task scheduler when the Reschedule method is called.
 	Rescheduler interface {
-		// Add task executable to the rescheduler. throttleKey is the budget it is waiting on,
-		// or the zero key when the controller does not pace it.
+		// Add queues an executable for retry. A zero throttle key bypasses pacing.
 		Add(task Executable, rescheduleTime time.Time, throttleKey ThrottleKey)
 
 		// Reschedule triggers an immediate reschedule for provided namespace
@@ -54,9 +59,9 @@ type (
 		rescheduleTime time.Time
 	}
 
-	// The zero ThrottleKey marks work that is not governed by the controller.
+	// A rejected submission stops draining the heap for its scheduling group and budget.
 	reschedulerKey struct {
-		TaskChannelKey
+		RescheduleKey
 		Throttle ThrottleKey
 	}
 
@@ -71,8 +76,8 @@ type (
 		shutdownCh chan struct{}
 		shutdownWG sync.WaitGroup
 
-		timerGate        timer.Gate
-		taskChannelKeyFn TaskChannelKeyFn
+		timerGate       timer.Gate
+		rescheduleKeyFn func(Executable) RescheduleKey
 
 		sync.Mutex
 		pqMap          map[reschedulerKey]collection.Queue[rescheduledExecuable]
@@ -82,6 +87,7 @@ type (
 
 func NewRescheduler(
 	scheduler Scheduler,
+	rescheduleKeyFn func(Executable) RescheduleKey,
 	timeSource clock.TimeSource,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
@@ -97,11 +103,15 @@ func NewRescheduler(
 		status:     common.DaemonStatusInitialized,
 		shutdownCh: make(chan struct{}),
 
-		timerGate:        timer.NewLocalGate(timeSource),
-		taskChannelKeyFn: scheduler.TaskChannelKeyFn(),
+		timerGate:       timer.NewLocalGate(timeSource),
+		rescheduleKeyFn: rescheduleKeyFn,
 
 		pqMap: make(map[reschedulerKey]collection.Queue[rescheduledExecuable]),
 	}
+}
+
+func RescheduleKeyFn(e Executable) RescheduleKey {
+	return RescheduleKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
 }
 
 func (r *reschedulerImpl) Start() {
@@ -135,7 +145,7 @@ func (r *reschedulerImpl) Add(
 	rescheduleTime time.Time,
 	throttleKey ThrottleKey,
 ) {
-	key := reschedulerKey{TaskChannelKey: r.taskChannelKeyFn(executable), Throttle: throttleKey}
+	key := reschedulerKey{RescheduleKey: r.rescheduleKeyFn(executable), Throttle: throttleKey}
 
 	r.Lock()
 	pq := r.getOrCreateClassLocked(key)

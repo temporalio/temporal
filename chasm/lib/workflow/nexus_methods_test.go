@@ -145,8 +145,8 @@ func TestBuildPendingNexusOperationInfosCallerRPSThrottled(t *testing.T) {
 	})
 	tcx.chasmCtx.GoCtx = context.WithValue(t.Context(), nexusoperation.OperationContextKey, &nexusoperation.OperationContext{
 		DestinationBlocked: func(string, string) bool { return false },
-		DestinationThrottled: func(ns namespace.Name, destination string) bool {
-			require.Equal(t, tests.GlobalNamespaceEntry.Name(), ns)
+		DestinationThrottled: func(ns namespace.ID, destination string) bool {
+			require.Equal(t, tests.GlobalNamespaceEntry.ID(), ns)
 			require.Equal(t, op.Endpoint, destination)
 			return true
 		},

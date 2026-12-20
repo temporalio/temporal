@@ -173,10 +173,8 @@ func TestNexusOperationDestinationThrottled(t *testing.T) {
 	t.Parallel()
 	settings := dynamicconfig.DefaultTaskThrottleControllerSettings
 	settings.Enabled = true
-	state := queues.NewThrottleState(func() dynamicconfig.TaskThrottleControllerSettings { return settings }, clock.NewEventTimeSource(), metrics.NoopMetricsHandler)
-	allowed, _ := state.Admit(queues.ThrottleKey{
-		Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, NamespaceName: "caller", Destination: "endpoint",
-	})
+	state := queues.NewThrottleState(func() dynamicconfig.TaskThrottleControllerSettings { return settings }, clock.NewEventTimeSource(), metrics.NoopMetricsHandler, nil)
+	allowed, _ := state.Admit(queues.NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint"))
 	require.True(t, allowed)
 	isThrottled := NexusOperationDestinationThrottledProvider(state)
 	require.True(t, isThrottled("caller", "endpoint"))

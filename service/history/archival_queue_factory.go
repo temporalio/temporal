@@ -154,6 +154,7 @@ func (f *archivalQueueFactory) newScheduledQueue(shard historyi.ShardContext, ex
 
 	rescheduler := queues.NewRescheduler(
 		shardScheduler,
+		queues.RescheduleKeyFn,
 		shard.GetTimeSource(),
 		logger,
 		metricsHandler,

@@ -30,7 +30,7 @@ var OperationContextKey = operationContextKeyType{}
 type DestinationBlockedFn func(namespaceID string, destination string) bool
 
 // DestinationThrottledFn reports whether the caller RPS budget is limiting a destination.
-type DestinationThrottledFn func(namespaceName namespace.Name, destination string) bool
+type DestinationThrottledFn func(namespaceID namespace.ID, destination string) bool
 
 // OperationContext holds dependencies injected into the chasm.Context for use by Operation methods.
 type OperationContext struct {

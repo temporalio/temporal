@@ -1955,6 +1955,7 @@ func (s *executableSuite) newTestThrottleState() *queues.ThrottleState {
 		func() dynamicconfig.TaskThrottleControllerSettings { return settings },
 		s.timeSource,
 		metrics.NoopMetricsHandler,
+		nil,
 	)
 }
 
@@ -1999,6 +2000,7 @@ func (s *executableSuite) TestNack_ThrottleScopedKeepsFastPathWhenControllerOff(
 		func() dynamicconfig.TaskThrottleControllerSettings { return settings },
 		s.timeSource,
 		metrics.NoopMetricsHandler,
+		nil,
 	)
 	executable := s.newTestExecutable(func(p *params) {
 		p.throttleState = throttleState
@@ -2054,7 +2056,7 @@ func (s *executableSuite) TestHandleErr_ThrottleErrorsDriveController() {
 	s.Error(executable.HandleErr(throttleErr))
 	key := queues.ThrottleKeyOf(executable)
 	s.NotEqual(queues.ThrottleKey{}, key)
-	s.Equal(queues.NewThrottleKey(throttleErr.Cause, tests.Namespace), key)
+	s.Equal(queues.NewThrottleKey(tests.NamespaceID, throttleErr.Cause, ""), key)
 
 	s.Error(executable.HandleErr(serviceerror.NewUnavailable("unrelated")))
 	s.Equal(queues.ThrottleKey{}, queues.ThrottleKeyOf(executable))
@@ -2101,7 +2103,7 @@ func (s *executableSuite) TestNack_ParksInTheClassItFailedUnder() {
 	executable.Nack(throttleErr)
 
 	s.Equal(
-		queues.NewThrottleKey(throttleErr.Cause, tests.Namespace),
+		queues.NewThrottleKey(tests.NamespaceID, throttleErr.Cause, ""),
 		parked,
 		"the task must be parked on the budget that refused it, not ungoverned",
 	)

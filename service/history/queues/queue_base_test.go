@@ -91,10 +91,6 @@ func (s *queueBaseSuite) SetupTest() {
 	s.mockScheduler = NewMockScheduler(s.controller)
 	s.mockRescheduler = NewMockRescheduler(s.controller)
 
-	s.mockScheduler.EXPECT().TaskChannelKeyFn().Return(
-		func(_ Executable) TaskChannelKey { return TaskChannelKey{} },
-	).AnyTimes()
-
 	s.config = tests.NewDynamicConfig()
 	s.options = testQueueOptions
 	s.rateLimiter = NewReaderPriorityRateLimiter(func() float64 { return 20 }, int64(s.options.MaxReaderCount()))

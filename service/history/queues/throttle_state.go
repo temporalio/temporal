@@ -20,20 +20,18 @@ const (
 )
 
 type (
-	// ThrottleKey is one bucket per budget. Priority is deliberately not part of it: the
-	// rescheduler offers the one bucket to classes in priority order, which needs it shared.
-	// It carries the namespace name because that is what the limiters key their budgets on.
-	// Destination separates caller RPS budgets by target and is empty for other causes.
+	// ThrottleKey identifies a budget shared across priorities and task groups.
 	ThrottleKey struct {
-		Cause         enumspb.ResourceExhaustedCause
-		NamespaceName namespace.Name
-		Destination   string
+		NamespaceID namespace.ID
+		Cause       enumspb.ResourceExhaustedCause
+		Destination string
 	}
 
 	ThrottleState struct {
-		settings       dynamicconfig.TypedPropertyFn[dynamicconfig.TaskThrottleControllerSettings]
-		timeSource     clock.TimeSource
-		metricsHandler metrics.Handler
+		settings          dynamicconfig.TypedPropertyFn[dynamicconfig.TaskThrottleControllerSettings]
+		timeSource        clock.TimeSource
+		metricsHandler    metrics.Handler
+		namespaceRegistry namespace.Registry
 
 		mu        sync.RWMutex
 		entries   map[ThrottleKey]*throttleEntry
@@ -57,13 +55,15 @@ func NewThrottleState(
 	settings dynamicconfig.TypedPropertyFn[dynamicconfig.TaskThrottleControllerSettings],
 	timeSource clock.TimeSource,
 	metricsHandler metrics.Handler,
+	namespaceRegistry namespace.Registry,
 ) *ThrottleState {
 	return &ThrottleState{
-		settings:       settings,
-		timeSource:     timeSource,
-		metricsHandler: metricsHandler,
-		lastSweep:      timeSource.Now(),
-		entries:        make(map[ThrottleKey]*throttleEntry),
+		settings:          settings,
+		timeSource:        timeSource,
+		metricsHandler:    metricsHandler,
+		namespaceRegistry: namespaceRegistry,
+		lastSweep:         timeSource.Now(),
+		entries:           make(map[ThrottleKey]*throttleEntry),
 	}
 }
 
@@ -79,15 +79,24 @@ func IsControllerInput(
 		cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT
 }
 
-func NewThrottleKey(cause enumspb.ResourceExhaustedCause, namespaceName namespace.Name) ThrottleKey {
-	return ThrottleKey{Cause: cause, NamespaceName: namespaceName}
+func NewThrottleKey(namespaceID namespace.ID, cause enumspb.ResourceExhaustedCause, destination string) ThrottleKey {
+	if cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT {
+		destination = ""
+	}
+	return ThrottleKey{NamespaceID: namespaceID, Cause: cause, Destination: destination}
 }
 
-func (k ThrottleKey) metricsTags() []metrics.Tag {
-	tags := []metrics.Tag{
-		metrics.ResourceExhaustedCauseTag(k.Cause),
-		metrics.NamespaceTag(k.NamespaceName.String()),
+func (s *ThrottleState) metricsTags(k ThrottleKey) []metrics.Tag {
+	namespaceTag := metrics.NamespaceUnknownTag()
+	if s.namespaceRegistry != nil {
+		ns, err := s.namespaceRegistry.GetNamespaceByIDWithOptions(
+			k.NamespaceID, namespace.GetNamespaceOptions{DisableReadthrough: true},
+		)
+		if err == nil {
+			namespaceTag = metrics.NamespaceTag(ns.Name().String())
+		}
 	}
+	tags := []metrics.Tag{metrics.ResourceExhaustedCauseTag(k.Cause), namespaceTag}
 	if k.Destination != "" {
 		tags = append(tags, metrics.DestinationTag(k.Destination))
 	}
@@ -127,23 +136,24 @@ func (s *ThrottleState) Admit(key ThrottleKey) (allowed, metered bool) {
 		return true, false
 	}
 
+	tags := s.metricsTags(key)
 	now := s.timeSource.Now()
 	window := s.settings().Window
 	entry.Lock()
 	defer entry.Unlock()
 
 	s.touchLocked(entry, now, window)
-	s.advanceWindowLocked(key, entry, now, window)
+	s.advanceWindowLocked(entry, now, window, tags)
 	entry.refillLocked(now, window)
 	if entry.tokens < 1 {
 		entry.suppressions++
-		metrics.TaskThrottleGateSuppressed.With(s.metricsHandler).Record(1, key.metricsTags()...)
+		metrics.TaskThrottleGateSuppressed.With(s.metricsHandler).Record(1, tags...)
 		return false, false
 	}
 
 	entry.tokens--
 	entry.releases++
-	metrics.TaskThrottleGateAdmitted.With(s.metricsHandler).Record(1, key.metricsTags()...)
+	metrics.TaskThrottleGateAdmitted.With(s.metricsHandler).Record(1, tags...)
 	return true, true
 }
 
@@ -178,7 +188,8 @@ func (s *ThrottleState) ReportThrottled(key ThrottleKey, metered bool) {
 		metrics.TaskThrottleRejections.With(s.metricsHandler).Record(1, key.cappedTags()...)
 		return
 	}
-	metrics.TaskThrottleRejections.With(s.metricsHandler).Record(1, key.metricsTags()...)
+	tags := s.metricsTags(key)
+	metrics.TaskThrottleRejections.With(s.metricsHandler).Record(1, tags...)
 
 	now := s.timeSource.Now()
 	window := s.settings().Window
@@ -188,17 +199,17 @@ func (s *ThrottleState) ReportThrottled(key ThrottleKey, metered bool) {
 	s.touchLocked(entry, now, window)
 	if metered {
 		entry.rejections++
-		s.advanceWindowLocked(key, entry, now, window)
+		s.advanceWindowLocked(entry, now, window, tags)
 	}
 }
 
 // Closes an elapsed window and applies at most one rate change. A window with too little
 // evidence is closed without deciding and its counters carry forward.
 func (s *ThrottleState) advanceWindowLocked(
-	key ThrottleKey,
 	entry *throttleEntry,
 	now time.Time,
 	window time.Duration,
+	tags []metrics.Tag,
 ) {
 	if now.Sub(entry.windowStart) < window {
 		return
@@ -230,7 +241,7 @@ func (s *ThrottleState) advanceWindowLocked(
 		// Never refused, so it has not asked for more. Raising it would grow the burst.
 		return
 	}
-	metrics.TaskThrottleAdmittedRate.With(s.metricsHandler).Record(entry.rate, key.metricsTags()...)
+	metrics.TaskThrottleAdmittedRate.With(s.metricsHandler).Record(entry.rate, tags...)
 }
 
 func (s *ThrottleState) touchLocked(entry *throttleEntry, now time.Time, window time.Duration) {

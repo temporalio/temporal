@@ -617,7 +617,6 @@ func buildPendingNexusOperationInfosFromHSM(
 	destinationThrottled chasmnexus.DestinationThrottledFn,
 	logger log.Logger,
 ) ([]*workflowpb.PendingNexusOperationInfo, error) {
-	namespaceName := mutableState.GetNamespaceEntry().Name()
 	opColl := nexusoperations.MachineCollection(mutableState.HSM())
 	ops := opColl.List()
 	result := make([]*workflowpb.PendingNexusOperationInfo, 0, len(ops))
@@ -634,7 +633,7 @@ func buildPendingNexusOperationInfosFromHSM(
 			return nil, serviceerror.NewInternal("failed to construct describe response")
 		}
 
-		operationInfo, err := buildPendingNexusOperationInfo(namespaceID, namespaceName, node, op, outboundQueueCBPool, destinationThrottled)
+		operationInfo, err := buildPendingNexusOperationInfo(namespaceID, node, op, outboundQueueCBPool, destinationThrottled)
 		if err != nil {
 			logger.Error(
 				"failed to build Nexus operation info while building describe response",
@@ -657,7 +656,6 @@ func buildPendingNexusOperationInfosFromHSM(
 
 func buildPendingNexusOperationInfo(
 	namespaceID namespace.ID,
-	namespaceName namespace.Name,
 	node *hsm.Node,
 	op nexusoperations.Operation,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
@@ -691,13 +689,13 @@ func buildPendingNexusOperationInfo(
 		if cb.State() != gobreaker.StateClosed {
 			state = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED
 			blockedReason = "The circuit breaker is open."
-		} else if destinationThrottled != nil && destinationThrottled(namespaceName, op.Endpoint) {
+		} else if destinationThrottled != nil && destinationThrottled(namespaceID, op.Endpoint) {
 			state = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED
 			blockedReason = "Requests from this namespace to the endpoint are being rate limited."
 		}
 	}
 
-	cancellationInfo, err := buildNexusOperationCancellationInfo(namespaceID, namespaceName, node, op, outboundQueueCBPool, destinationThrottled)
+	cancellationInfo, err := buildNexusOperationCancellationInfo(namespaceID, node, op, outboundQueueCBPool, destinationThrottled)
 	if err != nil {
 		return nil, err
 	}
@@ -732,7 +730,6 @@ func buildPendingNexusOperationInfo(
 
 func buildNexusOperationCancellationInfo(
 	namespaceID namespace.ID,
-	namespaceName namespace.Name,
 	node *hsm.Node,
 	op nexusoperations.Operation,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
@@ -757,7 +754,7 @@ func buildNexusOperationCancellationInfo(
 		if cb.State() != gobreaker.StateClosed {
 			state = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED
 			blockedReason = "The circuit breaker is open."
-		} else if destinationThrottled != nil && destinationThrottled(namespaceName, op.Endpoint) {
+		} else if destinationThrottled != nil && destinationThrottled(namespaceID, op.Endpoint) {
 			state = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED
 			blockedReason = "Requests from this namespace to the endpoint are being rate limited."
 		}

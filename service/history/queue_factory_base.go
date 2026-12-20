@@ -113,11 +113,13 @@ func ThrottleStateProvider(
 	config *configs.Config,
 	timeSource clock.TimeSource,
 	metricsHandler metrics.Handler,
+	namespaceRegistry namespace.Registry,
 ) *queues.ThrottleState {
 	return queues.NewThrottleState(
 		config.TaskThrottleController,
 		timeSource,
 		metricsHandler,
+		namespaceRegistry,
 	)
 }
 

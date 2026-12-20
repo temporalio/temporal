@@ -112,6 +112,7 @@ func (s *scheduledQueueSuite) SetupTest() {
 
 	rescheduler := NewRescheduler(
 		scheduler,
+		RescheduleKeyFn,
 		s.mockShard.GetTimeSource(),
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,

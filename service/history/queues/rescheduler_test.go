@@ -40,14 +40,12 @@ func (s *rescheudulerSuite) SetupTest() {
 
 	s.controller = gomock.NewController(s.T())
 	s.mockScheduler = NewMockScheduler(s.controller)
-	s.mockScheduler.EXPECT().TaskChannelKeyFn().Return(
-		func(_ Executable) TaskChannelKey { return TaskChannelKey{} },
-	).AnyTimes()
 
 	s.timeSource = clock.NewEventTimeSource()
 
 	s.rescheduler = NewRescheduler(
 		s.mockScheduler,
+		fixedTestRescheduleKey,
 		s.timeSource,
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
@@ -63,6 +61,7 @@ func (s *rescheudulerSuite) TestStartStop() {
 	timeSource := clock.NewRealTimeSource()
 	rescheduler := NewRescheduler(
 		s.mockScheduler,
+		fixedTestRescheduleKey,
 		timeSource,
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
@@ -101,6 +100,7 @@ func (s *rescheudulerSuite) TestDrain() {
 	timeSource := clock.NewRealTimeSource()
 	rescheduler := NewRescheduler(
 		s.mockScheduler,
+		fixedTestRescheduleKey,
 		timeSource,
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
@@ -209,7 +209,7 @@ func (s *rescheudulerSuite) TestReschedule_DropCancelled() {
 func (s *rescheudulerSuite) TestForceReschedule_ImmediateTask() {
 	now := time.Now()
 	s.timeSource.Update(now)
-	namespaceID := s.mockScheduler.TaskChannelKeyFn()(nil).NamespaceID
+	namespaceID := fixedTestRescheduleKey(nil).NamespaceID
 
 	s.rescheduler.Start()
 	defer s.rescheduler.Stop()
@@ -242,7 +242,7 @@ func (s *rescheudulerSuite) TestForceReschedule_ImmediateTask() {
 func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	now := time.Now()
 	s.timeSource.Update(now)
-	namespaceID := s.mockScheduler.TaskChannelKeyFn()(nil).NamespaceID
+	namespaceID := fixedTestRescheduleKey(nil).NamespaceID
 
 	s.rescheduler.Start()
 	defer s.rescheduler.Stop()
@@ -280,4 +280,8 @@ func (s *rescheudulerSuite) TestForceReschedule_ScheduledTask() {
 	s.rescheduler.Reschedule(namespaceID)
 	taskWG.Wait()
 	s.Equal(1, s.rescheduler.Len())
+}
+
+func fixedTestRescheduleKey(Executable) RescheduleKey {
+	return RescheduleKey{NamespaceID: "namespace-id"}
 }

@@ -116,71 +116,64 @@ func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
 			),
 			int64(params.Config.OutboundQueueMaxReaderCount()),
 		),
-		hostScheduler: &queues.CommonSchedulerWrapper{
-			Scheduler: ctasks.NewGroupByScheduler(
-				ctasks.GroupBySchedulerOptions[
-					tasks.TaskGroupNamespaceIDAndDestination,
-					queues.Executable,
-				]{
-					Logger: params.Logger,
-					KeyFn: func(e queues.Executable) tasks.TaskGroupNamespaceIDAndDestination {
-						return grouper.KeyTyped(e.GetTask())
-					},
-					RunnableFactory: func(e queues.Executable) ctasks.Runnable {
-						key := grouper.KeyTyped(e.GetTask())
-						nsName := getNamespaceNameOrDefault(
-							params.NamespaceRegistry,
-							key.NamespaceID,
-							key.NamespaceID,
-							metricsHandler,
-						)
-						taggedMetricsHandler := metricsHandler.WithTags(
+		hostScheduler: ctasks.NewGroupByScheduler(
+			ctasks.GroupBySchedulerOptions[
+				tasks.TaskGroupNamespaceIDAndDestination,
+				queues.Executable,
+			]{
+				Logger: params.Logger,
+				KeyFn: func(e queues.Executable) tasks.TaskGroupNamespaceIDAndDestination {
+					return grouper.KeyTyped(e.GetTask())
+				},
+				RunnableFactory: func(e queues.Executable) ctasks.Runnable {
+					key := grouper.KeyTyped(e.GetTask())
+					nsName := getNamespaceNameOrDefault(
+						params.NamespaceRegistry,
+						key.NamespaceID,
+						key.NamespaceID,
+						metricsHandler,
+					)
+					taggedMetricsHandler := metricsHandler.WithTags(
+						metrics.NamespaceTag(nsName),
+						metrics.DestinationTag(key.Destination),
+					)
+					return ctasks.NewRateLimitedTaskRunnableFromTask(
+						ctasks.RunnableTask{
+							Task: queues.NewCircuitBreakerExecutable(
+								e,
+								params.CircuitBreakerPool.Get(key),
+								taggedMetricsHandler,
+							),
+						},
+						rateLimiterPool.Get(key),
+						taggedMetricsHandler,
+					)
+				},
+				SchedulerFactory: func(
+					key tasks.TaskGroupNamespaceIDAndDestination,
+				) ctasks.RunnableScheduler {
+					nsName := getNamespaceNameOrDefault(
+						params.NamespaceRegistry,
+						key.NamespaceID,
+						key.NamespaceID,
+						metricsHandler,
+					)
+					return ctasks.NewDynamicWorkerPoolScheduler(
+						groupLimiter{
+							key:               key,
+							namespaceRegistry: params.NamespaceRegistry,
+							metricsHandler:    metricsHandler,
+							bufferSize:        params.Config.OutboundQueueGroupLimiterBufferSize,
+							concurrency:       params.Config.OutboundQueueGroupLimiterConcurrency,
+						},
+						metricsHandler.WithTags(
 							metrics.NamespaceTag(nsName),
 							metrics.DestinationTag(key.Destination),
-						)
-						return ctasks.NewRateLimitedTaskRunnableFromTask(
-							ctasks.RunnableTask{
-								Task: queues.NewCircuitBreakerExecutable(
-									e,
-									params.CircuitBreakerPool.Get(key),
-									taggedMetricsHandler,
-								),
-							},
-							rateLimiterPool.Get(key),
-							taggedMetricsHandler,
-						)
-					},
-					SchedulerFactory: func(
-						key tasks.TaskGroupNamespaceIDAndDestination,
-					) ctasks.RunnableScheduler {
-						nsName := getNamespaceNameOrDefault(
-							params.NamespaceRegistry,
-							key.NamespaceID,
-							key.NamespaceID,
-							metricsHandler,
-						)
-						return ctasks.NewDynamicWorkerPoolScheduler(
-							groupLimiter{
-								key:               key,
-								namespaceRegistry: params.NamespaceRegistry,
-								metricsHandler:    metricsHandler,
-								bufferSize:        params.Config.OutboundQueueGroupLimiterBufferSize,
-								concurrency:       params.Config.OutboundQueueGroupLimiterConcurrency,
-							},
-							metricsHandler.WithTags(
-								metrics.NamespaceTag(nsName),
-								metrics.DestinationTag(key.Destination),
-							),
-						)
-					},
+						),
+					)
 				},
-			),
-			TaskKeyFn: func(e queues.Executable) queues.TaskChannelKey {
-				// This key is used by the rescheduler and does not support destinations.
-				// Destination is intentionally ignored here.
-				return queues.TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
 			},
-		},
+		),
 	}
 	return f
 }
@@ -228,6 +221,7 @@ func (f *outboundQueueFactory) CreateQueue(
 
 	rescheduler := queues.NewRescheduler(
 		scheduler,
+		queues.RescheduleKeyFn,
 		shardContext.GetTimeSource(),
 		logger,
 		metricsHandler,

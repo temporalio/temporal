@@ -118,6 +118,7 @@ func (f *timerQueueFactory) CreateQueue(
 
 	rescheduler := queues.NewRescheduler(
 		shardScheduler,
+		queues.RescheduleKeyFn,
 		shardContext.GetTimeSource(),
 		logger,
 		metricsHandler,

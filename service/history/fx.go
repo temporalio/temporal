@@ -181,12 +181,10 @@ func NexusOperationDestinationBlockedProvider(
 func NexusOperationDestinationThrottledProvider(
 	throttleState *queues.ThrottleState,
 ) chasmnexus.DestinationThrottledFn {
-	return func(namespaceName namespace.Name, destination string) bool {
-		return throttleState.IsThrottled(queues.ThrottleKey{
-			Cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
-			NamespaceName: namespaceName,
-			Destination:   destination,
-		})
+	return func(namespaceID namespace.ID, destination string) bool {
+		return throttleState.IsThrottled(queues.NewThrottleKey(
+			namespaceID, enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, destination,
+		))
 	}
 }
 

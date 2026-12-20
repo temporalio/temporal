@@ -685,8 +685,8 @@ func TestDescribeCallerRPSThrottled(t *testing.T) {
 			ctx := newCallbackTestContext()
 			ctx.GoCtx = context.WithValue(t.Context(), OperationContextKey, &OperationContext{
 				DestinationBlocked: func(string, string) bool { return tc.breakerOpen },
-				DestinationThrottled: func(ns namespace.Name, destination string) bool {
-					require.Equal(t, namespace.Name("ns-name"), ns)
+				DestinationThrottled: func(ns namespace.ID, destination string) bool {
+					require.Equal(t, namespace.ID("ns-id"), ns)
 					require.Equal(t, "endpoint", destination)
 					return true
 				},

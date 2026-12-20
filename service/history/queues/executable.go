@@ -910,14 +910,7 @@ func (e *executableImpl) reportThrottle(
 		// Not a budget this controller paces, so the release stays counted as clean.
 		return
 	}
-	nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
-	if err != nil {
-		return
-	}
-	key := NewThrottleKey(cause, nsName)
-	if cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT {
-		key.Destination = e.GetDestination()
-	}
+	key := NewThrottleKey(namespace.ID(e.GetNamespaceID()), cause, e.GetDestination())
 	e.throttleKey = key
 
 	// A metered rejection belongs to the class that issued the release, whichever budget

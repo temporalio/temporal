@@ -8,10 +8,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	"go.uber.org/mock/gomock"
 )
 
 const testThrottleWindow = time.Second
@@ -68,6 +72,7 @@ func newTestThrottleStateWithWindow(
 		func() dynamicconfig.TaskThrottleControllerSettings { return settings },
 		timeSource,
 		metrics.NoopMetricsHandler,
+		nil,
 	)
 	return state, timeSource
 }
@@ -120,7 +125,7 @@ func TestIsControllerInput(t *testing.T) {
 }
 
 func testKey() ThrottleKey {
-	return NewThrottleKey(enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, "ns-1")
+	return apsKey("ns-1")
 }
 
 func admitOK(c *ThrottleState, key ThrottleKey) bool {
@@ -185,7 +190,7 @@ func closeWindow(state *ThrottleState, ts *clock.EventTimeSource, key ThrottleKe
 	entry.Lock()
 	defer entry.Unlock()
 	state.touchLocked(entry, ts.Now(), state.settings().Window)
-	state.advanceWindowLocked(key, entry, ts.Now(), state.settings().Window)
+	state.advanceWindowLocked(entry, ts.Now(), state.settings().Window, state.metricsTags(key))
 }
 
 func throttleRate(state *ThrottleState, key ThrottleKey) float64 {
@@ -331,7 +336,7 @@ func TestThrottleState_FailsOpenPastKeyCap(t *testing.T) {
 	tracked := make([]ThrottleKey, 0, 2)
 	for i := range 2 {
 		key := testKey()
-		key.NamespaceName = namespace.Name(string(rune('a' + i)))
+		key.NamespaceID = namespace.ID(string(rune('a' + i)))
 		tracked = append(tracked, key)
 		reportThrottle(state, key, true)
 		require.True(t, admitOK(state, key))
@@ -340,7 +345,7 @@ func TestThrottleState_FailsOpenPastKeyCap(t *testing.T) {
 	require.Equal(t, 2, throttleLen(state))
 
 	overflow := testKey()
-	overflow.NamespaceName = "overflow"
+	overflow.NamespaceID = "overflow"
 	reportThrottle(state, overflow, true)
 	for range 100 {
 		require.True(t, admitOK(state, overflow), "past the cap the real limiter stays the enforcement point")
@@ -357,14 +362,14 @@ func TestThrottleState_SweepsIdleKeys(t *testing.T) {
 	state, timeSource := newTestThrottleState(overrides)
 
 	idle := testKey()
-	idle.NamespaceName = "idle"
+	idle.NamespaceID = "idle"
 	reportThrottle(state, idle, true)
 	require.Equal(t, 1, throttleLen(state))
 
 	timeSource.Update(timeSource.Now().Add(2 * time.Minute))
 
 	active := testKey()
-	active.NamespaceName = "active"
+	active.NamespaceID = "active"
 	reportThrottle(state, active, true)
 
 	require.Equal(t, 1, throttleLen(state))
@@ -376,7 +381,7 @@ func TestThrottleState_ClassesAreIndependent(t *testing.T) {
 	state, timeSource := newTestThrottleState(defaultThrottleOverrides())
 
 	namespaceKey := testKey()
-	otherCause := NewThrottleKey(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT, "ns-1")
+	otherCause := NewThrottleKey("ns-1", enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT, "")
 
 	reportThrottle(state, namespaceKey, true)
 	closeWindow(state, timeSource, namespaceKey)
@@ -411,7 +416,7 @@ func TestThrottleState_UnadmittedRejectionsDoNotAllocateKeys(t *testing.T) {
 	state, _ := newTestThrottleState(defaultThrottleOverrides())
 
 	for i := range 8 {
-		reportThrottle(state, apsKey(namespace.Name(fmt.Sprintf("ns-%d", i))), false)
+		reportThrottle(state, apsKey(namespace.ID(fmt.Sprintf("ns-%d", i))), false)
 	}
 	require.Zero(t, throttleLen(state), "unmetered rejections must not cost key slots")
 }
@@ -672,7 +677,7 @@ func TestThrottleState_ZeroFloorCannotStallAClass(t *testing.T) {
 
 func TestThrottleStateIsThrottled(t *testing.T) {
 	t.Parallel()
-	key := ThrottleKey{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, NamespaceName: "caller", Destination: "endpoint"}
+	key := NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint")
 	require.False(t, (*ThrottleState)(nil).IsThrottled(key))
 	state, timeSource := newTestThrottleState(defaultThrottleOverrides())
 	require.False(t, state.IsThrottled(key))
@@ -686,4 +691,46 @@ func TestThrottleStateIsThrottled(t *testing.T) {
 	require.True(t, state.IsThrottled(key))
 	overrideThrottleSetting(state, func(s *dynamicconfig.TaskThrottleControllerSettings) { s.Enabled = false })
 	require.False(t, state.IsThrottled(key))
+}
+
+func TestThrottleBudgetUsesNamespaceID(t *testing.T) {
+	t.Parallel()
+	options := defaultThrottleOverrides()
+	options.initialRate = 1
+	state, _ := newTestThrottleState(options)
+	registry := namespace.NewMockRegistry(gomock.NewController(t))
+	state.namespaceRegistry = registry
+	handler := metricstest.NewCaptureHandler()
+	state.metricsHandler = handler
+	capture := handler.StartCapture()
+	t.Cleanup(func() { handler.StopCapture(capture) })
+
+	original := apsKey("original-id")
+	reusedName := apsKey("different-id")
+	unresolved := apsKey("unresolved-id")
+	cacheOnly := namespace.GetNamespaceOptions{DisableReadthrough: true}
+	gomock.InOrder(
+		registry.EXPECT().GetNamespaceByIDWithOptions(original.NamespaceID, cacheOnly).Return(
+			namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Id: "original-id", Name: "original"}, nil, false, nil, 0), nil),
+		registry.EXPECT().GetNamespaceByIDWithOptions(original.NamespaceID, cacheOnly).Return(
+			namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Id: "original-id", Name: "renamed"}, nil, false, nil, 0), nil),
+		registry.EXPECT().GetNamespaceByIDWithOptions(reusedName.NamespaceID, cacheOnly).Return(
+			namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Id: "different-id", Name: "original"}, nil, false, nil, 0), nil),
+		registry.EXPECT().GetNamespaceByIDWithOptions(unresolved.NamespaceID, cacheOnly).
+			Return(nil, serviceerror.NewNamespaceNotFound("unresolved-id")),
+	)
+
+	require.True(t, admitOK(state, original))
+	require.False(t, admitOK(state, original), "renaming must preserve the exhausted budget")
+	require.True(t, admitOK(state, reusedName), "a different ID has a separate budget")
+	require.True(t, admitOK(state, unresolved), "a cache miss must only affect metrics")
+
+	suppressed := capture.SnapshotMetric(metrics.TaskThrottleGateSuppressed.Name())
+	require.Len(t, suppressed, 1)
+	namespaceTag := metrics.NamespaceTag("renamed")
+	require.Equal(t, namespaceTag.Value, suppressed[0].Tags[namespaceTag.Key])
+	admitted := capture.SnapshotMetric(metrics.TaskThrottleGateAdmitted.Name())
+	require.Len(t, admitted, 3)
+	unknownTag := metrics.NamespaceUnknownTag()
+	require.Equal(t, unknownTag.Value, admitted[2].Tags[unknownTag.Key])
 }

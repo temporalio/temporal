@@ -113,20 +113,6 @@ func (mr *MockSchedulerMockRecorder) Submit(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Submit", reflect.TypeOf((*MockScheduler)(nil).Submit), arg0)
 }
 
-// TaskChannelKeyFn mocks base method.
-func (m *MockScheduler) TaskChannelKeyFn() TaskChannelKeyFn {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TaskChannelKeyFn")
-	ret0, _ := ret[0].(TaskChannelKeyFn)
-	return ret0
-}
-
-// TaskChannelKeyFn indicates an expected call of TaskChannelKeyFn.
-func (mr *MockSchedulerMockRecorder) TaskChannelKeyFn() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TaskChannelKeyFn", reflect.TypeOf((*MockScheduler)(nil).TaskChannelKeyFn))
-}
-
 // TrySubmit mocks base method.
 func (m *MockScheduler) TrySubmit(arg0 Executable) bool {
 	m.ctrl.T.Helper()

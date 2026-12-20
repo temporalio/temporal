@@ -35,17 +35,12 @@ type (
 		HandleBusyWorkflow(Executable) bool
 	}
 
-	// Scheduler is the component for scheduling and processing
-	// task executables, it's based on the common/tasks.Scheduler
-	// interface and provide the additional information of how
-	// tasks are grouped during scheduling.
+	// Scheduler submits executables for processing.
 	Scheduler interface {
 		Start()
 		Stop()
 		Submit(Executable)
 		TrySubmit(Executable) bool
-
-		TaskChannelKeyFn() TaskChannelKeyFn
 	}
 
 	TaskChannelKey struct {
@@ -76,7 +71,6 @@ type (
 		tasks.Scheduler[Executable]
 		namespaceRegistry namespace.Registry
 
-		taskChannelKeyFn      TaskChannelKeyFn
 		channelWeightFn       ChannelWeightFn
 		channelWeightUpdateCh chan struct{}
 
@@ -177,7 +171,6 @@ func NewScheduler(
 	return &schedulerImpl{
 		Scheduler:               scheduler,
 		namespaceRegistry:       namespaceRegistry,
-		taskChannelKeyFn:        taskChannelKeyFn,
 		channelWeightFn:         channelWeightFn,
 		channelWeightUpdateCh:   channelWeightUpdateCh,
 		executionAwareScheduler: executionAwareScheduler,
@@ -211,26 +204,11 @@ func (s *schedulerImpl) Stop() {
 	s.Scheduler.Stop()
 }
 
-func (s *schedulerImpl) TaskChannelKeyFn() TaskChannelKeyFn {
-	return s.taskChannelKeyFn
-}
-
 // HandleBusyWorkflow implements BusyWorkflowHandler by delegating to the
 // underlying ExecutionAwareScheduler. This is called when a task encounters
 // a busy workflow error and needs to be routed to the sequential scheduler.
 func (s *schedulerImpl) HandleBusyWorkflow(executable Executable) bool {
 	return s.executionAwareScheduler.HandleBusyWorkflow(executable)
-}
-
-// CommonSchedulerWrapper is an adapter that converts a common [task.Scheduler] to a [Scheduler] with an injectable
-// TaskChannelKeyFn.
-type CommonSchedulerWrapper struct {
-	tasks.Scheduler[Executable]
-	TaskKeyFn func(e Executable) TaskChannelKey
-}
-
-func (s *CommonSchedulerWrapper) TaskChannelKeyFn() TaskChannelKeyFn {
-	return s.TaskKeyFn
 }
 
 func NewRateLimitedScheduler(
@@ -298,10 +276,6 @@ func (s *rateLimitedSchedulerImpl) Start() {
 
 func (s *rateLimitedSchedulerImpl) Stop() {
 	s.baseScheduler.Stop()
-}
-
-func (s *rateLimitedSchedulerImpl) TaskChannelKeyFn() TaskChannelKeyFn {
-	return s.baseScheduler.TaskChannelKeyFn()
 }
 
 // HandleBusyWorkflow implements BusyWorkflowHandler by delegating to the
