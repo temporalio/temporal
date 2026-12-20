@@ -38,6 +38,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("verify-test-sharding", flag.ContinueOnError)
 	file := flags.String("file", cmp.Or(os.Getenv(lanes.ConfigFileEnv), lanes.DefaultConfigFile), "Test sharding configuration file")
 	laneName := flags.String("lane", "", "Lane to verify (required)")
+	expectedFile := flags.String("expected", "", "File of expected sharding units from list mode")
 	runID := flags.String("run", os.Getenv("GITHUB_RUN_ID"), "GitHub Actions run ID (default: GITHUB_RUN_ID)")
 	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML (default: junit-xml--*shard*--<lane>-test)")
 	if err := flags.Parse(args); err != nil {
@@ -54,14 +55,21 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if !ok {
 		return fmt.Errorf("unknown lane %q in %s", *laneName, *file)
 	}
+	var expected map[string]map[string]bool
+	if *expectedFile != "" {
+		expected, err = lanes.ReadUnits(*expectedFile)
+		if err != nil {
+			return fmt.Errorf("reading -expected: %w", err)
+		}
+	}
 	if flags.NArg() == 0 {
-		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane.Packages)
+		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane.Packages, expected)
 	}
 	reports, err := readDirectories(flags.Args())
 	if err != nil {
 		return err
 	}
-	return printVerification(output, "offline", reports, lane.Packages)
+	return printVerification(output, "offline", reports, lane.Packages, expected)
 }
 
 func readDirectories(dirs []string) ([]shardReport, error) {
@@ -108,18 +116,18 @@ func readShardReport(name string, paths []string) (shardReport, error) {
 	return shard, nil
 }
 
-func printVerification(output io.Writer, variant string, reports []shardReport, packages []string) error {
-	units, problems := verify(reports, packages)
+func printVerification(output io.Writer, variant string, reports []shardReport, packages []string, expected map[string]map[string]bool) error {
+	units, problems := verify(reports, packages, expected)
 	if len(problems) == 0 {
-		fmt.Fprintf(output, "%s: OK (%d shards, %d units checked)\n", variant, len(reports), units)
+		_, _ = fmt.Fprintf(output, "%s: OK (%d shards, %d units checked)\n", variant, len(reports), units)
 		return nil
 	}
-	fmt.Fprintf(output, "%s:\n", variant)
+	_, _ = fmt.Fprintf(output, "%s:\n", variant)
 	for _, problem := range problems[:min(len(problems), maxProblemsPerVariant)] {
-		fmt.Fprintf(output, "  %s\n", problem)
+		_, _ = fmt.Fprintf(output, "  %s\n", problem)
 	}
 	if remaining := len(problems) - maxProblemsPerVariant; remaining > 0 {
-		fmt.Fprintf(output, "  ... and %d more\n", remaining)
+		_, _ = fmt.Fprintf(output, "  ... and %d more\n", remaining)
 	}
 	return errVerification
 }

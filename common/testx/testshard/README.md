@@ -29,6 +29,30 @@ mistaken for a subtest of another sibling; avoid `/` in the names that you pass 
 
 Parallel suites need no call; see [the parallelsuite package](#parallelsuite-package).
 
+### List sharding units
+
+Set `TESTSHARD_LIST_FILE` to an output path and leave `TESTSHARD_COUNT` and
+`TESTSHARD_INDEX` unset. For packages in the manifest,
+`SkipUnlessInTestShard` appends the package import path and full test name
+as a tab-separated line, then skips the test. The outermost call defines the
+unit because skipping the test also skips its subtests. Packages outside the
+manifest run normally.
+
+Use a fresh file for each listing. Multiple test binaries can append to the
+same file, and the verifier deduplicates entries. For example, from the
+Temporal repository root, build the functional test binary and then run it
+from its package directory:
+
+```sh
+list_dir=$(mktemp -d)
+go test -c -tags disable_grpc_modules,test_dep -o "$list_dir/functional.test" ./tests
+(cd tests && TESTSHARD_LIST_FILE="$list_dir/units.tsv" "$list_dir/functional.test" -test.timeout=10s)
+```
+
+Each test binary lists units in a single process. A unit appears in the file
+only if the test reaches `SkipUnlessInTestShard`. Setup before that call
+counts against the dry-run timeout.
+
 ### Lane configuration
 
 Describe sharded CI lanes in `.github/test-shard.yml`. A lane is a set of
@@ -42,10 +66,10 @@ lanes:
       - example.com/project/tests
 ```
 
-When `TESTSHARD_COUNT` and `TESTSHARD_INDEX` are set, tests search upward from
-their working directory for the manifest. Set `TESTSHARD_CONFIG_FILE` to use a
-specific path. If the search finds no manifest or the file at the explicit path
-is missing, the tests fail. Packages outside the manifest run in full.
+In sharding and list modes, tests search upward from their working directory for
+the manifest. Set `TESTSHARD_CONFIG_FILE` to use a specific path. If the search
+finds no manifest or the file at the explicit path is missing, the tests fail.
+Packages outside the manifest run in full.
 
 ### Timings
 
@@ -109,9 +133,10 @@ kinds of problems:
 - The skip messages disagree about the shard count, or the reports have missing,
   duplicate, or inconsistent shard indexes.
 - A unit runs on zero or multiple shards, or a skip message names an owner that
-  did not run the unit. A unit is a test that at least one shard reports skipping
-  because of sharding. Retries count once per shard. A regular test skip counts as
-  evidence that the shard selected the test.
+  did not run the unit. The verifier checks units found in sharding skip
+  messages and, with `-expected`, units from the list file. Retries count once
+  per shard. A regular test skip counts as evidence that the shard selected
+  the test.
 
 To check a run offline, download and extract each shard's JUnit artifact for one
 variant into a separate directory. From the repository root, pass one directory

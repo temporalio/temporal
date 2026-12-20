@@ -463,6 +463,10 @@ jobs:
     permissions:
       actions: read
       contents: read
+    env:
+      # Keep the budget small so expensive setup stays after SkipUnlessInTestShard.
+      # A timeout panic names the tests that were still running.
+      LIST_TIMEOUT: 10s
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -472,9 +476,21 @@ jobs:
       - name: Prepare Go
         uses: ./.github/actions/prepare-go
 
+      - name: Build functional test binary
+        run: go test -c -tags disable_grpc_modules,test_dep -o "$RUNNER_TEMP/functional.test" ./tests
+
+      - name: List functional test sharding units
+        id: list-units
+        working-directory: tests
+        run: |
+          list_file=$(mktemp "$RUNNER_TEMP/testshard-units.XXXXXX")
+          TESTSHARD_LIST_FILE="$list_file" "$RUNNER_TEMP/functional.test" -test.timeout="${LIST_TIMEOUT}"
+          echo "path=$list_file" >> "$GITHUB_OUTPUT"
+
       - name: Verify functional test sharding
-        run: go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -file .github/test-shard.yml -lane functional
+        run: go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -file .github/test-shard.yml -lane functional -expected "$EXPECTED_UNITS"
         env:
+          EXPECTED_UNITS: ${{ steps.list-units.outputs.path }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

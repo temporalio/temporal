@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"go.temporal.io/testx/junit"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -113,8 +114,48 @@ func (s *verifySuite) TestCompleteness() {
 			if tt.edit != nil {
 				tt.edit(reports)
 			}
-			_, problems := verify(reports, []string{"example.com/lane"})
+			_, problems := verify(reports, []string{"example.com/lane"}, nil)
 			s.Equal(tt.want, problems)
+		})
+	}
+}
+
+func (s *verifySuite) TestExpectedUnits() {
+	const pkg = "example.com/lane"
+	const name = "TestListed"
+	expected := map[string]map[string]bool{
+		pkg:                     {name: true},
+		"example.com/elsewhere": {"TestOutsideLane": true},
+	}
+	for _, tc := range []struct {
+		name string
+		runs int
+		want []string
+	}{
+		{
+			name: "absent from all reports",
+			want: []string{"unit TestListed of package example.com/lane is expected but no shard reported it"},
+		},
+		{name: "ran once without skip evidence", runs: 1},
+		{
+			name: "ran twice without skip evidence",
+			runs: 2,
+			want: []string{"unit TestListed of package example.com/lane ran on shards [1, 2]"},
+		},
+	} {
+		s.Run(tc.name, func(s *verifySuite) {
+			reports, err := readDirectories(reportDirs("shard-1", "shard-2"))
+			s.NoError(err)
+			for _, report := range reports[:tc.runs] {
+				suite := &report.reports[0].Suites[0]
+				suite.Testcases = append(suite.Testcases, junit.Testcase{Classname: pkg, Name: name})
+			}
+			// This case never emitted a sharding skip and need not appear in the list.
+			suite := &reports[0].reports[0].Suites[0]
+			suite.Testcases = append(suite.Testcases, junit.Testcase{Classname: pkg, Name: "TestDynamic"})
+			units, problems := verify(reports, []string{pkg}, expected)
+			s.Equal(3, units)
+			s.Equal(tc.want, problems)
 		})
 	}
 }

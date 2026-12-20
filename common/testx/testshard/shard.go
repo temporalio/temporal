@@ -23,13 +23,15 @@ type shard struct {
 	total    int
 	pkg      string
 	assigner *lanes.Assigner
+	listFile string
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
 
 // ValidateTestEnv checks the shard configuration for the current Go test binary
 // and caches the result for its lifetime. When TESTSHARD_COUNT and TESTSHARD_INDEX
-// are set, a missing manifest is an error. Packages outside the manifest run unsharded.
+// are set, or when TESTSHARD_LIST_FILE is set, a missing manifest is an error.
+// Packages outside the manifest run unsharded.
 func ValidateTestEnv() error {
 	_, err := testEnvShard()
 	return err
@@ -37,12 +39,19 @@ func ValidateTestEnv() error {
 
 const shardCountEnv, shardIndexEnv = "TESTSHARD_COUNT", "TESTSHARD_INDEX"
 
+// ListFileEnv specifies the file to which tests append their sharding units in list mode.
+const ListFileEnv = "TESTSHARD_LIST_FILE"
+
 // fromTestEnv uses the current Go test binary's import path to select its lane.
 // It searches parent directories for [lanes.DefaultConfigFile] unless
-// [lanes.ConfigFileEnv] is set. When sharding is disabled, it does not read a manifest.
+// [lanes.ConfigFileEnv] is set. It reads a manifest only when sharding or listing is enabled.
 func fromTestEnv() (shard, error) {
+	listFile := os.Getenv(ListFileEnv)
+	if listFile != "" && (os.Getenv(shardCountEnv) != "" || os.Getenv(shardIndexEnv) != "") {
+		return shard{}, fmt.Errorf("%s cannot be combined with %s or %s", ListFileEnv, shardCountEnv, shardIndexEnv)
+	}
 	index, total, err := parseShardEnv()
-	if err != nil || total == 0 {
+	if err != nil || (total == 0 && listFile == "") {
 		return shard{}, err
 	}
 	info, ok := debug.ReadBuildInfo()
@@ -54,10 +63,14 @@ func fromTestEnv() (shard, error) {
 	if !ok || pkg == "" {
 		return shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
 	}
-	assigner, notice, err := lanes.PackageAssigner(pkg, total)
+	s, err := configureShard(pkg, index, total, listFile)
 	if errors.Is(err, lanes.ErrNoConfig) {
-		return shard{}, fmt.Errorf("sharding was requested through %s/%s but %w (expected %s). Set %s to specify a manifest",
-			shardCountEnv, shardIndexEnv, err, lanes.DefaultConfigFile, lanes.ConfigFileEnv)
+		env := shardCountEnv + "/" + shardIndexEnv
+		if listFile != "" {
+			env = ListFileEnv
+		}
+		return shard{}, fmt.Errorf("sharding was requested through %s but %w (expected %s). Set %s to specify a manifest",
+			env, err, lanes.DefaultConfigFile, lanes.ConfigFileEnv)
 	}
 	if errors.Is(err, lanes.ErrPackageNotConfigured) {
 		return shard{}, nil
@@ -65,10 +78,19 @@ func fromTestEnv() (shard, error) {
 	if err != nil {
 		return shard{}, err
 	}
+	return s, nil
+}
+
+func configureShard(pkg string, index, total int, listFile string) (shard, error) {
+	if listFile != "" {
+		_, _, err := lanes.PackageLane(pkg)
+		return shard{pkg: pkg, listFile: listFile}, err
+	}
+	assigner, notice, err := lanes.PackageAssigner(pkg, total)
 	if notice != "" {
 		_, _ = fmt.Fprintln(os.Stderr, notice)
 	}
-	return shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
+	return shard{index: index, total: total, pkg: pkg, assigner: assigner}, err
 }
 
 // parseShardEnv reads the shard count and zero-based index. Sharding is disabled
@@ -99,6 +121,7 @@ func parseShardEnv() (index, total int, err error) {
 // SkipUnlessInTestShard skips t if its full name belongs to another shard.
 // Tests with a recorded timing use their lane's assignment. Other tests are
 // assigned by their full name. Invalid configuration fails the test.
+// In list mode, it records the sharding unit and skips the test.
 func SkipUnlessInTestShard(t *testing.T) {
 	t.Helper()
 	shard, err := testEnvShard()
@@ -112,8 +135,15 @@ func SkipUnlessInTestShard(t *testing.T) {
 // Once selected, t and its descendants retain that decision across later sharding checks.
 func (s shard) skipUnlessInShard(t *testing.T) {
 	t.Helper()
-	if s.total == 0 || alreadySelected(t.Name()) {
+	if (s.total == 0 && s.listFile == "") || alreadySelected(t.Name()) {
 		return
+	}
+	if s.listFile != "" {
+		if err := lanes.AppendUnit(s.listFile, s.pkg, t.Name()); err != nil {
+			t.Fatalf("recording sharding unit %s: %v", t.Name(), err)
+		}
+		// Skipping the outermost caller prevents its descendants from becoming units.
+		t.Skipf("Listing %s for test sharding", t.Name())
 	}
 	index := s.testIndex(t.Name())
 	if index != s.index {

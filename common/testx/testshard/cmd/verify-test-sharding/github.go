@@ -14,7 +14,7 @@ import (
 	"go.temporal.io/testx/github"
 )
 
-func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, packages []string) error {
+func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, packages []string, expected map[string]map[string]bool) error {
 	id, err := strconv.ParseInt(runID, 10, 64)
 	if err != nil || id < 1 {
 		return fmt.Errorf("-run or GITHUB_RUN_ID must be a positive GitHub Actions run ID, got %q", runID)
@@ -43,10 +43,10 @@ func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, pac
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	return verifyArtifacts(ctx, output, repo, dir, github.GroupByVariant(artifacts), packages)
+	return verifyArtifacts(ctx, output, repo, dir, github.GroupByVariant(artifacts), packages, expected)
 }
 
-func verifyArtifacts(ctx context.Context, output io.Writer, repo, dir string, variants map[string][]github.Artifact, packages []string) error {
+func verifyArtifacts(ctx context.Context, output io.Writer, repo, dir string, variants map[string][]github.Artifact, packages []string, expected map[string]map[string]bool) error {
 	failed := false
 	var readErrors []error
 	for _, variant := range slices.Sorted(maps.Keys(variants)) {
@@ -55,7 +55,7 @@ func verifyArtifacts(ctx context.Context, output io.Writer, repo, dir string, va
 			readErrors = append(readErrors, fmt.Errorf("variant %q: %w", variant, err))
 			continue
 		}
-		if printVerification(output, variant, reports, packages) != nil {
+		if printVerification(output, variant, reports, packages, expected) != nil {
 			failed = true
 		}
 	}

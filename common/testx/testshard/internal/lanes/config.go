@@ -78,32 +78,40 @@ var ErrNoConfig = errors.New("no test sharding manifest was found")
 // PackageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
 // It also returns a notice when a lane with multiple shards is seeding its timings.
 func PackageAssigner(pkg string, total int) (*Assigner, string, error) {
-	config, path, err := findConfig()
+	name, path, err := PackageLane(pkg)
 	if err != nil {
 		return nil, "", err
 	}
-	for name, lane := range config.Lanes {
-		if !slices.Contains(lane.Packages, pkg) {
-			continue
-		}
-		timingsPath := TimingsPath(path)
-		timings, err := readTimings(timingsPath)
-		missing := errors.Is(err, fs.ErrNotExist)
-		if err != nil && !missing {
-			return nil, "", err
-		}
-		if total > 1 {
-			if missing {
-				notice := fmt.Sprintf("No timings file at %q. Lane %q is sharded by test name hash. Run optimize-test-sharding on recent runs to balance it.", timingsPath, name)
-				return NewAssigner(total, nil), notice, nil
-			}
-			if len(timings[name]) == 0 {
-				return nil, "", fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, timingsPath)
-			}
-		}
-		return NewAssigner(total, timings[name]), "", nil
+	timingsPath := TimingsPath(path)
+	timings, err := readTimings(timingsPath)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return nil, "", err
 	}
-	return nil, "", fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
+	if total > 1 {
+		if missing {
+			notice := fmt.Sprintf("No timings file at %q. Lane %q is sharded by test name hash. Run optimize-test-sharding on recent runs to balance it.", timingsPath, name)
+			return NewAssigner(total, nil), notice, nil
+		}
+		if len(timings[name]) == 0 {
+			return nil, "", fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, timingsPath)
+		}
+	}
+	return NewAssigner(total, timings[name]), "", nil
+}
+
+// PackageLane returns the name of the lane that owns pkg and the manifest path.
+func PackageLane(pkg string) (name, path string, err error) {
+	config, path, err := findConfig()
+	if err != nil {
+		return "", "", err
+	}
+	for name, lane := range config.Lanes {
+		if slices.Contains(lane.Packages, pkg) {
+			return name, path, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
 }
 
 func findConfig() (Config, string, error) {

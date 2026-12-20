@@ -32,12 +32,15 @@ type shardEvidence struct {
 
 // verify checks the shard reports of one variant. It returns the number of
 // distinct sharding units and the sorted problems.
-func verify(reports []shardReport, packages []string) (int, []string) {
+func verify(reports []shardReport, packages []string, expected map[string]map[string]bool) (int, []string) {
 	allowed := make(map[string]bool, len(packages))
+	units := make(map[testUnit]bool)
 	for _, pkg := range packages {
 		allowed[pkg] = true
+		for name := range expected[pkg] {
+			units[testUnit{pkg, name}] = true
+		}
 	}
-	units := make(map[testUnit]bool)
 	totals := make(map[int]bool)
 	shards := make([]shardEvidence, 0, len(reports))
 	for _, report := range reports {
@@ -196,6 +199,9 @@ func checkUnit(unit testUnit, shards []shardEvidence) []string {
 	}
 
 	prefix := fmt.Sprintf("unit %s of package %s", unit.name, unit.pkg)
+	if len(ran) == 0 && len(owners) == 0 {
+		return []string{prefix + " is expected but no shard reported it"}
+	}
 	if len(ran) == 0 {
 		return []string{prefix + " ran on no shard"}
 	}

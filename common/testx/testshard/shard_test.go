@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -260,4 +261,73 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 			}
 		})
 	}
+}
+
+func (s *shardSuite) TestListMode() {
+	const conflict = "TESTSHARD_LIST_FILE cannot be combined with TESTSHARD_COUNT or TESTSHARD_INDEX"
+	const unit = "TestShard/TestListModeProcess"
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		count    string
+		index    string
+		want     map[string]map[string]bool
+		wantErr  string
+	}{
+		{
+			name:     "only outermost calls",
+			manifest: testManifest,
+			want:     map[string]map[string]bool{testPackage: {unit: true}},
+		},
+		{name: "package outside manifest", manifest: "lanes: {a: {packages: [example.com/other]}}"},
+		{name: "missing manifest", wantErr: "no test sharding manifest was found"},
+		{name: "conflicts with shard count", count: "2", wantErr: conflict},
+		{name: "conflicts with shard index", index: "0", wantErr: conflict},
+	} {
+		s.Run(tc.name, func(s *shardSuite) {
+			dir := s.T().TempDir()
+			if tc.manifest != "" {
+				path := filepath.Join(dir, lanes.DefaultConfigFile)
+				s.NoError(os.MkdirAll(filepath.Dir(path), 0o755))
+				s.NoError(os.WriteFile(path, []byte(tc.manifest), 0o600))
+			}
+			listFile := filepath.Join(dir, "units.tsv")
+			executable, err := os.Executable()
+			s.NoError(err)
+			cmd := exec.CommandContext(s.Context(), executable, "-test.run=^TestShard$/^TestListModeProcess$", "-test.v")
+			cmd.Dir = dir
+			cmd.Env = append(cmd.Environ(), "TESTX_LIST_PROCESS=1", testshard.ListFileEnv+"="+listFile,
+				"TESTSHARD_COUNT="+tc.count, "TESTSHARD_INDEX="+tc.index, lanes.ConfigFileEnv+"=")
+			output, err := cmd.CombinedOutput()
+			switch {
+			case tc.wantErr != "":
+				s.Error(err, "%s", output)
+				s.Contains(string(output), tc.wantErr)
+				s.NoFileExists(listFile)
+			case tc.want == nil:
+				s.NoError(err, "%s", output)
+				s.Contains(string(output), "nested test ran")
+				s.NoFileExists(listFile)
+			default:
+				s.NoError(err, "%s", output)
+				s.Contains(string(output), "Listing "+unit+" for test sharding")
+				s.NotContains(string(output), "nested test ran")
+				s.Empty(slices.Collect(lanes.ParseSkips(string(output))))
+				units, err := lanes.ReadUnits(listFile)
+				s.NoError(err)
+				s.Equal(tc.want, units)
+			}
+		})
+	}
+}
+
+// TestListModeProcess is the suite method exercised by TestListMode in a child process.
+func (s *shardSuite) TestListModeProcess() {
+	if os.Getenv("TESTX_LIST_PROCESS") == "" {
+		return
+	}
+	s.Run("nested", func(s *shardSuite) {
+		testshard.SkipUnlessInTestShard(s.T())
+		s.T().Log("nested test ran")
+	})
 }
