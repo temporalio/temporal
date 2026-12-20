@@ -78,14 +78,13 @@ func (s *faultStream) SendMsg(message any) error {
 	if !s.registry.Configured() {
 		return s.ServerStream.SendMsg(message)
 	}
-	// Like a wrapper, the after key fires only for a failpoint that addressed it when the send started.
-	afterAddressed := StreamSend.After().HasCandidates(s.registry)
 	scope := s.scopeOf(message)
 	if fault := StreamSend.Before().FailWith(s.ctx, s.registry, message, scope...); fault != nil {
 		return fault
 	}
 	err := s.ServerStream.SendMsg(message)
-	if !afterAddressed {
+	// The after key uses the failpoints and rules installed when the send returns.
+	if !StreamSend.After().HasCandidates(s.registry) {
 		return err
 	}
 	// The message is the caller's own, and gRPC may still read it, so a callback must not change it.

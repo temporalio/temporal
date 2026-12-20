@@ -34,9 +34,15 @@ func NewWrapper(name, call string, opts ...KeyOption) Wrapper {
 func declareWrapper(name, call string, before, after keyBase, opts []KeyOption) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	declareLocked(name, call, kindWrapper, nil)
-	declareLocked(before.name, before.description, kindFault, opts)
-	declareLocked(after.name, after.description, kindFault, opts)
+	validateKeyLocked(name, call, kindWrapper, nil)
+	validateKeyLocked(before.name, before.description, kindFault, map[string]keyKind{name: kindWrapper})
+	validateKeyLocked(after.name, after.description, kindFault, map[string]keyKind{name: kindWrapper, before.name: kindFault})
+
+	beforeInfo := newKeyInfo(before.description, kindFault, opts)
+	afterInfo := newKeyInfo(after.description, kindFault, opts)
+	declaredKeys[name] = keyInfo{description: call, kind: kindWrapper}
+	declaredKeys[before.name] = beforeInfo
+	declaredKeys[after.name] = afterInfo
 }
 
 // Name returns the name that the names of both keys start with.
@@ -66,8 +72,7 @@ type Result[T any] struct {
 // argument of its callbacks. If it injects an error, Wrap returns that error without running call.
 // Then call runs, and the after key gets a Result with what call returned, even when call failed.
 // If it injects an error, Wrap returns it in place of the result of call. Both keys use scope.
-// The after key fires only for a failpoint or rule that addressed it when Wrap started. One that
-// arrives while call runs affects the next call.
+// The after key uses the failpoints and rules installed when call returns.
 // Explicit scope values override ambient values from ctx for the same dimension.
 //
 // A nil Registry has no failpoints or rules, so Wrap only runs call.
@@ -95,12 +100,11 @@ func (k Wrapper) wrap[T any](
 ) (T, error) {
 	scope = scopeWithContext(ctx, scope)
 	var zero T
-	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return zero, fault
 	}
 	response, err := call()
-	if !afterAddressed {
+	if !k.after.HasCandidates(registry) {
 		return response, err
 	}
 	result := Result[T]{Request: request, Response: response, Err: err}
@@ -110,9 +114,9 @@ func (k Wrapper) wrap[T any](
 	return response, err
 }
 
-// Do is Wrap for a call that returns only an error. A nil Registry has no failpoints or rules, so Do
-// only runs call. The same applies to FromCtx. Wrappers need a concrete registry, and failpointlint
-// reports FromCtx.
+// Do is Wrap for a call that returns only an error. The after key uses the failpoints and rules
+// installed when call returns. A nil Registry has no failpoints or rules, so Do only runs call.
+// The same applies to FromCtx. Wrappers need a concrete registry, and failpointlint reports FromCtx.
 func (k Wrapper) Do(ctx context.Context, registry *Registry, request any, call func() error, scope ...ScopeValue) error {
 	if registry == nil || registry.ctxSource {
 		return call()
@@ -122,12 +126,11 @@ func (k Wrapper) Do(ctx context.Context, registry *Registry, request any, call f
 
 func (k Wrapper) do(ctx context.Context, registry *Registry, request any, call func() error, scope []ScopeValue) error {
 	scope = scopeWithContext(ctx, scope)
-	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return fault
 	}
 	err := call()
-	if !afterAddressed {
+	if !k.after.HasCandidates(registry) {
 		return err
 	}
 	if fault := k.after.failWithScope(ctx, registry, Result[struct{}]{Request: request, Err: err}, scope); fault != nil {
@@ -144,7 +147,8 @@ type Args2[A, B any] struct {
 }
 
 // Wrapper2 is a Wrapper for a call with two arguments that determine the scope. Each position has
-// its own scope function, so the compiler checks the arguments of every call.
+// its own scope function, so the compiler checks the arguments of every call. The after key uses
+// the failpoints and rules installed when the call returns.
 type Wrapper2[A, B any] struct {
 	Wrapper
 	scopeA func(A) []ScopeValue

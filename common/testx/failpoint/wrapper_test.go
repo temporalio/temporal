@@ -67,10 +67,16 @@ func (s *wrapperSuite) TestKeys() {
 
 func (s *wrapperSuite) TestAfterCollision() {
 	name := "wrapper.collision." + uuid.NewString()
-	failpoint.NewFaultKey(name+".after", "a test fault key")
+	after := failpoint.NewFaultKey(name+".after", "a test fault key")
 	s.PanicsWithValue(fmt.Sprintf("failpoint: duplicate key %q", name+".after"), func() {
 		failpoint.NewWrapper(name, "the test call")
 	})
+	info, ok := failpoint.LookupKey(after.Name())
+	s.True(ok)
+	s.Equal(after, info.Fault)
+	_, ok = failpoint.LookupKey(name + ".before")
+	s.False(ok)
+	failpoint.NewFaultKey(name, "a standalone fault key")
 }
 
 func (s *wrapperSuite) TestWrapperNameCollisions() {
@@ -184,34 +190,56 @@ func (s *wrapperSuite) TestWrap() {
 	})
 }
 
-func (s *wrapperSuite) TestAfterKeyOfFailpointsAddressedAtStart() {
+func (s *wrapperSuite) TestAfterKeyUsesRegistryAtCompletion() {
 	for _, tc := range []struct {
-		name string
-		wrap func(context.Context, *failpoint.Registry, func()) error
+		name  string
+		after failpoint.FaultKey
+		wrap  func(context.Context, *failpoint.Registry, func()) error
 	}{
-		{"Wrap", func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+		{"Wrap", testWrapper.After(), func(ctx context.Context, registry *failpoint.Registry, during func()) error {
 			_, err := testWrapper.Wrap(ctx, registry, "request", func() (int, error) { during(); return 7, nil })
 			return err
 		}},
-		{"Do", func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+		{"Do", testWrapper.After(), func(ctx context.Context, registry *failpoint.Registry, during func()) error {
 			return testWrapper.Do(ctx, registry, "request", func() error { during(); return nil })
+		}},
+		{"Wrapper2.Wrap", twoWrapper.After(), func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+			_, err := twoWrapper.Wrap(ctx, registry, "acme", "a", func() (int, error) { during(); return 7, nil })
+			return err
+		}},
+		{"Wrapper2.Do", twoWrapper.After(), func(ctx context.Context, registry *failpoint.Registry, during func()) error {
+			return twoWrapper.Do(ctx, registry, "acme", "a", func() error { during(); return nil })
 		}},
 	} {
 		s.Run(tc.name, func(s *wrapperSuite) {
 			s.Run("registered during the call", func(s *wrapperSuite) {
 				registry := failpoint.NewRegistry()
-				fp := failpoint.New(testWrapper.After())
+				fp := failpoint.New(tc.after)
 				fp.Return(errWrapperFault)
-				s.NoError(tc.wrap(s.Context(), registry, func() { registry.Set(fp, failpoint.AnyScope) }))
-				s.Zero(fp.TotalFires())
-				s.ErrorIs(tc.wrap(s.Context(), registry, func() {}), errWrapperFault)
+				s.ErrorIs(tc.wrap(s.Context(), registry, func() { registry.Set(fp, failpoint.AnyScope) }), errWrapperFault)
+			})
+
+			s.Run("replaced during the call", func(s *wrapperSuite) {
+				registry, original := registryWithFailpoint(tc.after)
+				original.Return(errWrapperCall)
+				replacement := failpoint.New(tc.after)
+				replacement.Return(errWrapperFault)
+				s.ErrorIs(tc.wrap(s.Context(), registry, func() { registry.Set(replacement, failpoint.AnyScope) }), errWrapperFault)
+				s.Zero(original.TotalFires())
 			})
 
 			s.Run("removed during the call", func(s *wrapperSuite) {
-				registry, fp := registryWithFailpoint(testWrapper.After())
+				registry, fp := registryWithFailpoint(tc.after)
 				fp.Return(errWrapperFault)
-				s.NoError(tc.wrap(s.Context(), registry, func() { fp.Disable() }))
+				s.NoError(tc.wrap(s.Context(), registry, func() { registry.Delete(tc.after, failpoint.AnyScope) }))
 				s.Zero(fp.TotalFires())
+			})
+
+			s.Run("rule installed during the call", func(s *wrapperSuite) {
+				registry := failpoint.NewRegistry()
+				s.ErrorIs(tc.wrap(s.Context(), registry, func() {
+					s.NoError(registry.SetRules(wrapperRules(tc.after.Name())))
+				}), errWrapperDecl)
 			})
 		})
 	}
