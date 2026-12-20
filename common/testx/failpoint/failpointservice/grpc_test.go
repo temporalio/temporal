@@ -73,13 +73,13 @@ func (s *grpcSuite) TestRegister() {
 	defer cancel()
 
 	request := &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: remoteFault.Name()},
-		ErrorMessage: wrapperspb.String("injected over gRPC"),
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
+		Target:     &failpointservicev1.Target{Key: remoteFault.Name()},
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected over gRPC"},
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
 	}
 	_, err := client.InjectReturn(ctx, request)
 	s.NoError(err)
-	s.ErrorContains(remoteFault.Fail(ctx, registry), request.GetErrorMessage().GetValue())
+	s.ErrorContains(remoteFault.Fail(ctx, registry), request.GetErrorMessage())
 	s.NoError(remoteFault.Fail(ctx, registry), "the injection fires once")
 
 	// Closing the service removes what the client left behind.
@@ -142,7 +142,8 @@ func (s *grpcSuite) TestRegisterOnSharesControl() {
 	s.NoError(service.Control().Return(ctx, remoteFault.Name(), errors.New("unscoped")))
 	scoped := &failpointservicev1.Target{Key: remoteFault.Name(), Scope: map[string]string{"tenant": "acme"}}
 	request := &failpointservicev1.InjectReturnRequest{
-		Target: scoped, ErrorMessage: wrapperspb.String("for acme"),
+		Target:     scoped,
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "for acme"},
 		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
 	}
 	_, err := firstClient.InjectReturn(ctx, request)
@@ -170,9 +171,9 @@ func (s *grpcSuite) TestCleanupIsReachableThroughTheFaultInterceptor() {
 
 	// A fault on every unary call would fail the calls of the control service too, and the test could not clear it.
 	_, err := client.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: failpointgrpc.UnaryCall.Before().Name()},
-		ErrorMessage: wrapperspb.String("every call fails"),
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+		Target:     &failpointservicev1.Target{Key: failpointgrpc.UnaryCall.Before().Name()},
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "every call fails"},
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
 	})
 	s.NoError(err)
 	_, err = client.ListFailpoints(ctx, &failpointservicev1.ListFailpointsRequest{})
@@ -191,9 +192,9 @@ func (s *grpcSuite) TestProcessOwnedMapsToFailedPrecondition() {
 	local.Return(errors.New("local"))
 	registry.Set(local, failpoint.AnyScope)
 	_, err := client.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-		Target:       &failpointservicev1.Target{Key: remoteFault.Name()},
-		ErrorMessage: wrapperspb.String("remote"),
-		Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
+		Target:     &failpointservicev1.Target{Key: remoteFault.Name()},
+		Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "remote"},
+		Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ALWAYS,
 	})
 	s.Equal(codes.FailedPrecondition, status.Code(err))
 }
@@ -210,10 +211,10 @@ func (s *grpcSuite) TestRequestIDReplayAcrossEntryPoints() {
 			ctx := s.Context()
 			key := remoteFault.Name()
 			request := &failpointservicev1.InjectReturnRequest{
-				Target:       &failpointservicev1.Target{Key: key},
-				ErrorMessage: wrapperspb.String("injected"),
-				Recurrence:   failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
-				RequestId:    "shared",
+				Target:     &failpointservicev1.Target{Key: key},
+				Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected"},
+				Recurrence: failpointservicev1.FailpointRecurrence_FAILPOINT_RECURRENCE_ONCE,
+				RequestId:  "shared",
 			}
 			local := func() error {
 				return service.Control().Return(ctx, key, errors.New("injected"), failpointcontrol.Once(), failpointcontrol.WithRequestID("shared"))
@@ -261,9 +262,9 @@ func (s *grpcSuite) TestRecurrenceRoundTrip() {
 				s.EqualError(remoteFault.Fail(ctx, registry), "injected")
 			} else {
 				_, err := client.InjectReturn(ctx, &failpointservicev1.InjectReturnRequest{
-					Target:       &failpointservicev1.Target{Key: remoteFault.Name()},
-					ErrorMessage: wrapperspb.String("injected"),
-					Recurrence:   tc.recurrence,
+					Target:     &failpointservicev1.Target{Key: remoteFault.Name()},
+					Error:      &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected"},
+					Recurrence: tc.recurrence,
 				})
 				s.NoError(err)
 			}
