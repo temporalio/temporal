@@ -105,6 +105,9 @@ type (
 		// Address for prometheus to serve metrics from.
 		ListenAddress string `yaml:"listenAddress"`
 
+		// TLS enables HTTPS for the OpenTelemetry Prometheus listener.
+		TLS *PrometheusTLSConfig `yaml:"tls"`
+
 		// HandlerPath if specified will be used instead of using the default
 		// HTTP handler path "/metrics".
 		HandlerPath string `yaml:"handlerPath"`
@@ -148,6 +151,12 @@ type (
 		// specify which characters are valid and/or should be replaced before metrics
 		// are emitted.
 		SanitizeOptions *SanitizeOptions `yaml:"sanitizeOptions"`
+	}
+
+	// PrometheusTLSConfig specifies a dedicated certificate and key for the metrics endpoint.
+	PrometheusTLSConfig struct {
+		CertFile string `yaml:"certFile"`
+		KeyFile  string `yaml:"keyFile"`
 	}
 )
 
@@ -476,6 +485,15 @@ func MetricsHandlerFromConfig(logger log.Logger, c *Config) (Handler, error) {
 		return NoopMetricsHandler, nil
 	}
 
+	if c.Prometheus != nil && c.Prometheus.TLS != nil {
+		if c.Prometheus.Framework != FrameworkOpentelemetry {
+			return nil, errors.New("metrics: Prometheus TLS requires the OpenTelemetry framework")
+		}
+		if c.Statsd != nil && c.Statsd.Framework == FrameworkOpentelemetry {
+			return nil, errors.New("metrics: Prometheus TLS cannot be used when OpenTelemetry StatsD is selected")
+		}
+	}
+
 	setDefaultPerUnitHistogramBoundaries(&c.ClientConfig)
 
 	fatalOnListenerError := true
@@ -492,6 +510,9 @@ func MetricsHandlerFromConfig(logger log.Logger, c *Config) (Handler, error) {
 		// create opentelemetry provider with just prometheus
 		otelProvider, err := NewOpenTelemetryProviderWithPrometheus(logger, c.Prometheus, &c.ClientConfig, fatalOnListenerError)
 		if err != nil {
+			if c.Prometheus.TLS != nil {
+				return nil, err
+			}
 			logger.Fatal(err.Error())
 		}
 		return NewOtelMetricsHandler(logger, otelProvider, c.ClientConfig, c.RecordTimerInSeconds)
