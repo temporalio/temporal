@@ -4,6 +4,7 @@ package ndc
 
 import (
 	"context"
+	"math"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -66,6 +67,33 @@ func NewActivityStateReplicator(
 	}
 }
 
+// retryActivitySyncForMissingWorkflow requests history through the incoming branch tip.
+func retryActivitySyncForMissingWorkflow(
+	namespaceID namespace.ID,
+	execution *commonpb.WorkflowExecution,
+	incoming *historyspb.VersionHistory,
+) error {
+	items := incoming.GetItems()
+	if len(items) == 0 {
+		// Without a branch tip, there is no valid history range to resend.
+		return nil
+	}
+	lastItem := items[len(items)-1]
+	if lastItem.GetEventId() < common.FirstEventID || lastItem.GetEventId() == math.MaxInt64 {
+		return nil
+	}
+	return serviceerrors.NewRetryReplication(
+		"sync activity encountered workflow not found",
+		namespaceID.String(),
+		execution.GetWorkflowId(),
+		execution.GetRunId(),
+		common.EmptyEventID,
+		common.EmptyVersion,
+		lastItem.GetEventId()+1, // The resend range is exclusive.
+		lastItem.GetVersion(),
+	)
+}
+
 func (r *ActivityStateReplicatorImpl) SyncActivityState(
 	ctx context.Context,
 	request *historyservice.SyncActivityRequest,
@@ -99,11 +127,7 @@ func (r *ActivityStateReplicatorImpl) SyncActivityState(
 	mutableState, err := executionContext.LoadMutableState(ctx, r.shardContext)
 	if err != nil {
 		if _, isNotFound := err.(*serviceerror.NotFound); isNotFound {
-			// this can happen if the workflow start event and this sync activity task are out of order
-			// or the target workflow is long gone
-			// the safe solution to this is to throw away the sync activity task
-			// or otherwise, worker attempt will exceed limit and put this message to DLQ
-			return nil
+			return retryActivitySyncForMissingWorkflow(namespaceID, &execution, request.GetVersionHistory())
 		}
 		return err
 	}
@@ -206,13 +230,13 @@ func (r *ActivityStateReplicatorImpl) SyncActivitiesState(
 	mutableState, err := executionContext.LoadMutableState(ctx, r.shardContext)
 	if err != nil {
 		if _, isNotFound := err.(*serviceerror.NotFound); isNotFound {
-			// this can happen if the workflow start event and this sync activity task are out of order
-			// or the target workflow is long gone
-			// the safe solution to this is to throw away the sync activity task
-			// or otherwise, worker attempt will exceed limit and put this message to DLQ
-
-			// TODO: this should return serviceerrors.NewRetryReplication to trigger a resend
-			// resend logic will handle not found case and drop the task.
+			// A batch can include updates from different history branches. Restore
+			// the first known branch, then let the usual version checks handle the rest.
+			for _, info := range request.GetActivitiesInfo() {
+				if retry := retryActivitySyncForMissingWorkflow(namespaceID, execution, info.GetVersionHistory()); retry != nil {
+					return retry
+				}
+			}
 			return nil
 		}
 		return err

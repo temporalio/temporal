@@ -19,6 +19,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/client"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -249,6 +250,20 @@ func (s *executableActivityStateTaskSuite) TestHandleErr_Resend_Success() {
 	s.executableTask.EXPECT().Resend(gomock.Any(), s.sourceClusterName, err, ResendAttempt).Return(true, nil)
 
 	s.NoError(s.task.HandleErr(err))
+}
+
+func (s *executableActivityStateTaskSuite) TestHandleErr_Resend_SourceDeleted() {
+	s.executableTask.EXPECT().NamespaceName().Return("test-namespace").AnyTimes()
+	s.executableTask.EXPECT().GetNamespaceInfo(gomock.Any(), s.task.NamespaceID, gomock.Any()).Return(
+		"test-namespace", true, nil,
+	)
+	retry := serviceerrors.NewRetryReplication(
+		"workflow missing", s.task.NamespaceID, s.task.WorkflowID, s.task.RunID,
+		common.EmptyEventID, common.EmptyVersion, 9, 100,
+	)
+	s.executableTask.EXPECT().Resend(gomock.Any(), s.sourceClusterName, retry, ResendAttempt).Return(false, nil)
+
+	s.NoError(s.task.HandleErr(retry))
 }
 
 func (s *executableActivityStateTaskSuite) TestHandleErr_Resend_Error() {

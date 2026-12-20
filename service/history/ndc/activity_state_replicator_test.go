@@ -535,10 +535,14 @@ func (s *activityReplicatorStateSuite) TestSyncActivity_WorkflowNotFound() {
 	runID := uuid.NewString()
 	version := int64(100)
 
+	incoming := &historyspb.VersionHistory{
+		Items: []*historyspb.VersionHistoryItem{{EventId: 8, Version: version}},
+	}
 	request := &historyservice.SyncActivityRequest{
-		NamespaceId: namespaceID.String(),
-		WorkflowId:  workflowID,
-		RunId:       runID,
+		NamespaceId:    namespaceID.String(),
+		WorkflowId:     workflowID,
+		RunId:          runID,
+		VersionHistory: incoming,
 	}
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), &persistence.GetWorkflowExecutionRequest{
 		ShardID:     s.mockShard.GetShardID(),
@@ -563,7 +567,15 @@ func (s *activityReplicatorStateSuite) TestSyncActivity_WorkflowNotFound() {
 	).AnyTimes()
 
 	err := s.nDCActivityStateReplicator.SyncActivityState(context.Background(), request)
-	s.NoError(err)
+	var retryErr *serviceerrors.RetryReplication
+	s.ErrorAs(err, &retryErr)
+	s.Equal(namespaceID.String(), retryErr.NamespaceId)
+	s.Equal(workflowID, retryErr.WorkflowId)
+	s.Equal(runID, retryErr.RunId)
+	s.Equal(common.EmptyEventID, retryErr.StartEventId)
+	s.Equal(common.EmptyVersion, retryErr.StartEventVersion)
+	s.EqualValues(9, retryErr.EndEventId)
+	s.Equal(version, retryErr.EndEventVersion)
 }
 
 func (s *activityReplicatorStateSuite) TestSyncActivities_WorkflowNotFound() {
@@ -573,10 +585,14 @@ func (s *activityReplicatorStateSuite) TestSyncActivities_WorkflowNotFound() {
 	runID := uuid.NewString()
 	version := int64(100)
 
+	incoming := &historyspb.VersionHistory{
+		Items: []*historyspb.VersionHistoryItem{{EventId: 8, Version: version}},
+	}
 	request := &historyservice.SyncActivitiesRequest{
-		NamespaceId: namespaceID.String(),
-		WorkflowId:  workflowID,
-		RunId:       runID,
+		NamespaceId:    namespaceID.String(),
+		WorkflowId:     workflowID,
+		RunId:          runID,
+		ActivitiesInfo: []*historyservice.ActivitySyncInfo{{}, {VersionHistory: incoming}, {VersionHistory: &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{{EventId: 11, Version: version + 1}}}}},
 	}
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), &persistence.GetWorkflowExecutionRequest{
 		ShardID:     s.mockShard.GetShardID(),
@@ -601,7 +617,15 @@ func (s *activityReplicatorStateSuite) TestSyncActivities_WorkflowNotFound() {
 	).AnyTimes()
 
 	err := s.nDCActivityStateReplicator.SyncActivitiesState(context.Background(), request)
-	s.NoError(err)
+	var retryErr *serviceerrors.RetryReplication
+	s.ErrorAs(err, &retryErr)
+	s.Equal(namespaceID.String(), retryErr.NamespaceId)
+	s.Equal(workflowID, retryErr.WorkflowId)
+	s.Equal(runID, retryErr.RunId)
+	s.Equal(common.EmptyEventID, retryErr.StartEventId)
+	s.Equal(common.EmptyVersion, retryErr.StartEventVersion)
+	s.EqualValues(9, retryErr.EndEventId)
+	s.Equal(version, retryErr.EndEventVersion)
 }
 
 func (s *activityReplicatorStateSuite) TestSyncActivity_WorkflowClosed() {

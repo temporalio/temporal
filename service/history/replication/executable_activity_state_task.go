@@ -201,13 +201,13 @@ func (e *ExecutableActivityStateTask) HandleErr(err error) error {
 		ctx, cancel := newTaskContext(namespaceName, e.Config.ReplicationTaskApplyTimeout(), callerInfo)
 		defer cancel()
 
-		if doContinue, resendErr := e.Resend(
-			ctx,
-			e.SourceClusterName(),
-			retryErr,
-			ResendAttempt,
-		); resendErr != nil || !doContinue {
+		doContinue, resendErr := e.Resend(ctx, e.SourceClusterName(), retryErr, ResendAttempt)
+		if resendErr != nil {
 			return err
+		}
+		if !doContinue {
+			// The source no longer has the workflow and target cleanup succeeded.
+			return nil
 		}
 		return e.Execute()
 	default:

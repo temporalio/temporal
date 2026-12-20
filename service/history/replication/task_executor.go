@@ -187,7 +187,11 @@ func (e *taskExecutorImpl) handleActivityTask(
 		switch resendErr.(type) {
 		case *serviceerror.NotFound:
 			// workflow is not found in source cluster, cleanup workflow in target cluster
-			return e.cleanupWorkflowExecution(ctx, retryErr.NamespaceId, retryErr.WorkflowId, retryErr.RunId)
+			err := e.cleanupWorkflowExecution(ctx, retryErr.NamespaceId, retryErr.WorkflowId, retryErr.RunId)
+			if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+				return nil // A missing target workflow has already been cleaned up.
+			}
+			return err
 		case nil:
 			// no-op
 		default:
