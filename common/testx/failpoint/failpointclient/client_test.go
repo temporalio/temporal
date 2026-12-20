@@ -70,9 +70,47 @@ func (s *listSuite) TestRequestIDs() {
 	}
 }
 
+func (s *listSuite) TestReturnSendsError() {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want *failpointservicev1.InjectReturnRequest
+	}{
+		{
+			name: "catalog name",
+			err:  failpointcontrol.ErrorName("remote.error"),
+			want: &failpointservicev1.InjectReturnRequest{
+				Error: &failpointservicev1.InjectReturnRequest_ErrorName{ErrorName: "remote.error"},
+			},
+		},
+		{
+			name: "free-form message",
+			err:  errors.New("injected"),
+			want: &failpointservicev1.InjectReturnRequest{
+				Error: &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: "injected"},
+			},
+		},
+		{
+			name: "empty message",
+			err:  errors.New(""),
+			want: &failpointservicev1.InjectReturnRequest{
+				Error: &failpointservicev1.InjectReturnRequest_ErrorMessage{ErrorMessage: ""},
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *listSuite) {
+			rpc := &recordRPC{}
+			client := &Client{rpc: rpc}
+			s.NoError(client.Return(s.Context(), "key", tc.err))
+			s.Equal(tc.want.GetError(), rpc.returnRequest.GetError())
+		})
+	}
+}
+
 type recordRPC struct {
 	failpointservicev1.FailpointServiceClient
-	ids []string
+	ids           []string
+	returnRequest *failpointservicev1.InjectReturnRequest
 }
 
 func (r *recordRPC) InjectBlock(_ context.Context, req *failpointservicev1.InjectBlockRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectBlockResponse, error) {
@@ -82,6 +120,7 @@ func (r *recordRPC) InjectBlock(_ context.Context, req *failpointservicev1.Injec
 
 func (r *recordRPC) InjectReturn(_ context.Context, req *failpointservicev1.InjectReturnRequest, _ ...grpc.CallOption) (*failpointservicev1.InjectReturnResponse, error) {
 	r.ids = append(r.ids, req.GetRequestId())
+	r.returnRequest = req
 	return &failpointservicev1.InjectReturnResponse{}, nil
 }
 
