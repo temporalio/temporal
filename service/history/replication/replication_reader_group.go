@@ -113,9 +113,9 @@ func (r *replicationReaderGroup) FailoverWatermark(
 // allowExtraScopes controls the >3-scope case: with the reader group disabled it is
 // false and any scope count other than exactly 3 falls back to index 0 — the
 // pre-reader-group behavior, byte for byte. With the reader group enabled it is true
-// and scopes 3+ are tolerated: they are reserved for the per-lane cursors of
-// replication namespace isolation, introduced by a follow-up PR (which updates this
-// comment to point at the component that owns them).
+// and scopes 3+ are tolerated: a lane stream sender saves its default lane and its
+// replication lanes there (see senderLaneRegistry.BuildReaderState), and keeps scopes 0
+// and 1 at or before every lane's resume point.
 func priorityScopeIndex(priority enumsspb.TaskPriority, scopeCount int, allowExtraScopes bool) int {
 	if scopeCount == 3 || (allowExtraScopes && scopeCount > 3) {
 		switch priority {

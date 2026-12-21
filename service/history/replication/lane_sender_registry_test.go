@@ -106,6 +106,11 @@ func TestSenderLaneRegistryClaimsRestoredLaneByFilter(t *testing.T) {
 	// A lane with only some of the namespaces doesn't claim it.
 	restored = restoreSenderLaneRegistry(t, registry.BuildReaderState(syncReplicationState(100, 120, 200)))
 	require.False(t, restored.ClaimRestored("account:y", namespaceLaneFilter("a")))
+	// Neither does an empty key, or a provisional key, even another restored lane's.
+	require.False(t, restored.ClaimRestored("", filter))
+	require.False(t, restored.ClaimRestored(restoredLaneKeyPrefix+"b", filter))
+	_, ok = restored.SnapshotByKey(restoredLaneKeyPrefix + "a")
+	require.True(t, ok, "the lane keeps its provisional key")
 }
 
 func TestSenderLaneRegistryResumeFloorCarriesAckTime(t *testing.T) {
