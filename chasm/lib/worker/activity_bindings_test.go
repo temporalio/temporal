@@ -126,9 +126,9 @@ func TestApplyActivityBindings(t *testing.T) {
 func TestApplyActivityBindingsAfterReload(t *testing.T) {
 	t.Parallel()
 	tree := newTestTree(t)
-	token := []byte{0xff, 0x00}
+	token := "\xff\x00"
 	tree.update(map[string]set.Mutation[string]{
-		"worker-1": taskTokenKey.Mutation([][]byte{token, []byte("token-b")}, nil),
+		"worker-1": {Add: []string{token, "token-b"}},
 		"worker-2": {Add: []string{"token-c"}},
 	})
 
@@ -139,7 +139,7 @@ func TestApplyActivityBindingsAfterReload(t *testing.T) {
 	}, tree.read())
 
 	tree.update(map[string]set.Mutation[string]{
-		"worker-1": taskTokenKey.Mutation([][]byte{[]byte("token-d")}, [][]byte{token}),
+		"worker-1": {Add: []string{"token-d"}, Remove: []string{token}},
 	})
 	tree.reload()
 	require.Equal(t, map[string][]string{
