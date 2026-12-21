@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -287,4 +289,58 @@ func TestTokenAuthHeader_PlaintextDialRejectedByCredentials(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "transport level security")
+}
+
+type recordingTokenProvider struct {
+	rpcAddress atomic.Value
+}
+
+func (p *recordingTokenProvider) GetToken(_ context.Context, rpcAddress string) (string, error) {
+	p.rpcAddress.Store(rpcAddress)
+	return "token", nil
+}
+
+// The TLS config lookup takes the remote host and the token provider takes the remote host:port. The dial target keeps
+// the scheme, because it selects the gRPC resolver.
+func TestRemoteConnectionTargetURI(t *testing.T) {
+	t.Parallel()
+
+	env := newTLSEnv(t)
+	server := grpc.NewServer(env.serverOpt)
+	testservice.RegisterTestServiceServer(server, &TestServiceServerHandler{})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	hostPort := listener.Addr().String()
+
+	for _, scheme := range []string{"", "passthrough:///", "dns:///"} {
+		for _, poolSize := range []int{0, 2} {
+			t.Run(fmt.Sprintf("Scheme=%s/PoolSize=%d", strings.TrimSuffix(scheme, ":///"), poolSize), func(t *testing.T) {
+				t.Parallel()
+
+				tokenProvider := &recordingTokenProvider{}
+				factory := rpc.NewFactory(
+					&config.Config{Services: map[string]config.Service{
+						"frontend": {RPC: config.RPC{GRPCPort: 0, BindOnIP: localhostIPv4}},
+					}},
+					primitives.FrontendService,
+					log.NewTestLogger(),
+					metrics.NoopMetricsHandler, env.provider,
+					"dns:///127.0.0.1:0", "dns:///127.0.0.1:0", 0, nil,
+					nil, nil, nil, nil,
+					tokenProvider,
+				)
+				factory.RemoteFrontendConnPoolSize = poolSize
+				t.Cleanup(factory.Close)
+
+				rpcAddress := scheme + hostPort
+				client := testservice.NewTestServiceClient(factory.CreateRemoteFrontendGRPCConnectionPool(rpcAddress))
+				_, err := client.SendHello(t.Context(), &testservice.SendHelloRequest{Name: "test"})
+				require.NoError(t, err)
+				require.Equal(t, hostPort, tokenProvider.rpcAddress.Load())
+				require.Equal(t, rpcAddress, factory.CreateRemoteFrontendGRPCConnection(rpcAddress).Target())
+			})
+		}
+	}
 }

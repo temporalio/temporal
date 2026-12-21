@@ -88,7 +88,8 @@ type (
 	ClusterInformation struct {
 		Enabled                bool  `yaml:"enabled"`
 		InitialFailoverVersion int64 `yaml:"initialFailoverVersion"`
-		// RPCAddress indicate the remote service address(Host:Port). Host can be DNS name.
+		// RPCAddress indicates the remote service address. It is either host:port or a gRPC target URI of the form
+		// scheme://[authority]/host:port, such as "passthrough:///host:port". Host can be a DNS name.
 		RPCAddress string `yaml:"rpcAddress"`
 		// HTTPAddress indicates the address of the [go.temporal.io/server/service/frontend.HTTPAPIServer].
 		// E.g. "localhost:7243".

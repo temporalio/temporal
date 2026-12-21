@@ -244,6 +244,37 @@ func TestCreateRemoteFrontendGRPCConnection_CachedPerAddress(t *testing.T) {
 	})
 }
 
+func TestRemoteFrontendHostPort(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		rpcAddress string
+		want       string
+		wantErr    string
+	}{
+		{name: "HostPort", rpcAddress: "remote:7233", want: "remote:7233"},
+		{name: "IPv6", rpcAddress: "[::1]:7233", want: "[::1]:7233"},
+		{name: "Passthrough", rpcAddress: "passthrough:///remote:7233", want: "remote:7233"},
+		{name: "PassthroughIPv6", rpcAddress: "passthrough:///[::1]:7233", want: "[::1]:7233"},
+		{name: "DNS", rpcAddress: "dns:///remote:7233", want: "remote:7233"},
+		{name: "DNSWithAuthority", rpcAddress: "dns://8.8.8.8/remote:7233", want: "remote:7233"},
+		{name: "Unparseable", rpcAddress: "passthrough:///remote%zz:7233", wantErr: "invalid URL escape"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := remoteFrontendHostPort(tc.rpcAddress)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // Concurrent first callers for one rpcAddress converge on a single connection.
 func TestCreateRemoteFrontendGRPCConnection_ConcurrentSameAddressConverges(t *testing.T) {
 	f := NewFactory(nil, primitives.FrontendService, log.NewNoopLogger(),
