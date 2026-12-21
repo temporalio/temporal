@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -119,6 +121,88 @@ func (s *authorizerInterceptorSuite) TestIsAuthorizedWithNamespace() {
 	res, err := s.interceptor.Intercept(ctx, startWorkflowExecutionRequest, startWorkflowExecutionInfo, s.handler)
 	s.True(res.(bool))
 	s.NoError(err)
+}
+
+func (s *authorizerInterceptorSuite) TestNotFoundAuthorizerErrors() {
+	markedNotFound := NewNotFoundError("endpoint not found")
+	unmarkedNotFound := serviceerror.NewNotFound("endpoint not found")
+	unavailable := serviceerror.NewUnavailable("registry unavailable")
+	for _, tc := range []struct {
+		name          string
+		method        string
+		request       any
+		authErr       error
+		expectedErr   error
+		expectedCount string
+	}{
+		{
+			name:          "standalone nexus preserves marked not found",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       markedNotFound,
+			expectedErr:   markedNotFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+		{
+			name:          "workflow task masks unmarked not found",
+			method:        workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName,
+			request:       &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: testNamespace},
+			authErr:       unmarkedNotFound,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			// An unmarked Unavailable follows the standard authorization error masking policy.
+			name:          "standalone nexus masks unmarked unavailable",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       unavailable,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			name:          "unrelated RPC preserves marked not found without surrounding context",
+			method:        startWorkflowExecutionInfo.FullMethod,
+			request:       startWorkflowExecutionRequest,
+			authErr:       fmt.Errorf("internal context: %w", markedNotFound),
+			expectedErr:   markedNotFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockAuthorizer.EXPECT().Authorize(ctx, nil, &CallTarget{
+				Namespace: testNamespace,
+				APIName:   tc.method,
+				Request:   tc.request,
+			}).Return(Result{Decision: DecisionDeny}, tc.authErr)
+			s.mockMetricsHandler.EXPECT().Counter(tc.expectedCount).Return(metrics.NoopCounterMetricFunc)
+
+			resp, err := s.interceptor.Intercept(ctx, tc.request, &grpc.UnaryServerInfo{FullMethod: tc.method}, s.handler)
+			s.Require().Nil(resp)
+			s.Require().Same(tc.expectedErr, err)
+		})
+	}
+}
+
+func (s *authorizerInterceptorSuite) TestAuthorizePreservesNotFoundError() {
+	markedNotFound := NewNotFoundError("endpoint not found")
+	wrapped := fmt.Errorf("internal context: %w", markedNotFound)
+
+	s.mockAuthorizer.EXPECT().Authorize(ctx, nil, startWorkflowExecutionTarget).
+		Return(Result{Decision: DecisionDeny}, wrapped)
+	s.mockMetricsHandler.EXPECT().Counter(metrics.ServiceErrUnauthorizedCounter.Name()).Return(metrics.NoopCounterMetricFunc)
+
+	principal, err := s.interceptor.Authorize(ctx, nil, startWorkflowExecutionTarget)
+	s.Require().Nil(principal)
+	s.Require().Error(err)
+	s.Require().Equal("endpoint not found", err.Error())
+	s.Require().Equal(metrics.ServiceErrorTypeTag(serviceerror.NewNotFound("endpoint not found")), metrics.ServiceErrorTypeTag(err))
+	s.Require().Equal(codes.NotFound, serviceerror.ToStatus(err).Code())
+	s.Require().Equal("endpoint not found", serviceerror.ToStatus(err).Message())
+
+	inner := NotFoundError(err)
+	s.Require().Same(NotFoundError(markedNotFound), inner)
+	s.Require().NoError(NotFoundError(serviceerror.NewNotFound("unmarked")))
 }
 
 func TestNexusResponseRequiresRequestedNamespaceAuthorization(t *testing.T) {
@@ -585,7 +669,7 @@ func (s *authorizerInterceptorSuite) TestMultipleCommands_AuthDeduplication() {
 }
 
 func (s *authorizerInterceptorSuite) TestPrincipalHeader_Enabled() {
-	principal := &commonpb.Principal{Type: "user", Name: "alice"}
+	principal := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte("alice-id")}
 	s.mockAuthorizer.EXPECT().Authorize(gomock.Any(), nil, describeNamespaceTarget).
 		Return(Result{Decision: DecisionAllow, Principal: principal}, nil)
 
@@ -643,6 +727,7 @@ func (s *authorizerInterceptorSuite) TestPrincipalHeader_SpoofedHeadersStripped(
 	inCtx := metadata.NewIncomingContext(ctx, metadata.Pairs(
 		headers.PrincipalTypeHeaderName, "spoofed-type",
 		headers.PrincipalNameHeaderName, "spoofed-name",
+		headers.PrincipalAuthContextHeaderName, "spoofed-id",
 	))
 	var gotPrincipal *commonpb.Principal
 	handler := func(ctx context.Context, req any) (any, error) {

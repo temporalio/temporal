@@ -288,7 +288,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryActivity() {
 	err = util.InterruptibleSleep(s.Context(), 4*time.Second)
 	s.NoError(err)
 
-	testWorkflow.activityFailedCn <- struct{}{}
+	s.Snd(testWorkflow.activityFailedCn, struct{}{})
 
 	// check that activity was paused by the rule
 	s.EventuallyWithT(func(t *assert.CollectT) {
@@ -357,7 +357,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryActivity() {
 	}, 5*time.Second, 200*time.Millisecond)
 
 	// let activity complete
-	testWorkflow.activityCompleteCn <- struct{}{}
+	s.Snd(testWorkflow.activityCompleteCn, struct{}{})
 
 	// wait for workflow to finish
 	var out string
@@ -491,7 +491,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_RetryTask() {
 	}, 5*time.Second, 200*time.Millisecond)
 
 	// let activity complete
-	testRetryTaskWorkflow.activityCompleteCn <- struct{}{}
+	s.Snd(testRetryTaskWorkflow.activityCompleteCn, struct{}{})
 	// wait for workflow to finish
 	var out string
 	err = workflowRun.Get(s.Context(), &out)
@@ -613,7 +613,7 @@ func (s *ActivityApiRulesClientTestSuite) TestActivityRulesApi_PrePause() {
 	}, 5*time.Second, 200*time.Millisecond)
 
 	// 11. Let activity complete
-	testRetryTaskWorkflow.activityCompleteCn <- struct{}{}
+	s.Snd(testRetryTaskWorkflow.activityCompleteCn, struct{}{})
 
 	// 12. Wait for workflow to finish
 	var out string
