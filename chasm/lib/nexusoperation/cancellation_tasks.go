@@ -113,7 +113,7 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		return err
 	}
 
-	endpoint, err := h.lookupEndpoint(ctx, ns.ID(), args.endpointID, args.endpointName)
+	endpoint, err := h.lookupEndpoint(ctx, ns, args.endpointID, args.endpointName)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			h.logger.Error("endpoint not found while processing cancellation invocation", tag.Error(err))
@@ -139,7 +139,13 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		}
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
+	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 
 	traceCtx := invocationTraceContext{

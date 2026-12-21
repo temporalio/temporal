@@ -15,6 +15,7 @@ type RPCFactory interface {
 	GetInternodeGRPCServerOptions() ([]grpc.ServerOption, error)
 	GetGRPCListener() net.Listener
 	CreateRemoteFrontendGRPCConnection(rpcAddress string) *grpc.ClientConn
+	CreateRemoteFrontendGRPCConnectionPool(rpcAddress string) grpc.ClientConnInterface
 	CreateLocalFrontendGRPCConnection() *grpc.ClientConn
 	CreateHistoryGRPCConnection(rpcAddress string) *grpc.ClientConn
 	CreateMatchingGRPCConnection(rpcAddress string) *grpc.ClientConn
