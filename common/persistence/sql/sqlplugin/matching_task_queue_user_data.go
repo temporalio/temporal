@@ -12,6 +12,7 @@ type (
 		NamespaceID       []byte
 		LastTaskQueueName string
 		Limit             int
+		OrderByName       bool
 	}
 
 	AddToBuildIdToTaskQueueMapping struct {

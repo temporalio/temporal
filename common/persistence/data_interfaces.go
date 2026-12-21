@@ -587,6 +587,8 @@ type (
 		NamespaceID   string
 		PageSize      int
 		NextPageToken []byte
+		// Order SQL pages by the cursor key. Existing replication jobs may resume by page offset.
+		OrderByName bool
 	}
 
 	TaskQueueUserDataEntry struct {

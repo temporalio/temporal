@@ -24,7 +24,7 @@ const (
 		`(namespace_id, task_queue_name, data, data_encoding, version) ` +
 		`VALUES (?, ?, ?, ?, 1)`
 
-	listTaskQueueUserDataQry = `SELECT task_queue_name, data, data_encoding, version FROM task_queue_user_data WHERE namespace_id = ? AND task_queue_name > ? LIMIT ?`
+	listTaskQueueUserDataQry = `SELECT task_queue_name, data, data_encoding, version FROM task_queue_user_data WHERE namespace_id = ? AND task_queue_name > ?`
 
 	addBuildIdToTaskQueueMappingQry    = `INSERT INTO build_id_to_task_queue (namespace_id, build_id, task_queue_name) VALUES `
 	removeBuildIdToTaskQueueMappingQry = `DELETE FROM build_id_to_task_queue WHERE namespace_id = ? AND task_queue_name = ? AND build_id IN (`
@@ -103,8 +103,13 @@ func (mdb *db) RemoveFromBuildIdToTaskQueueMapping(ctx context.Context, request 
 }
 
 func (mdb *db) ListTaskQueueUserDataEntries(ctx context.Context, request *sqlplugin.ListTaskQueueUserDataEntriesRequest) ([]sqlplugin.TaskQueueUserDataEntry, error) {
+	query := listTaskQueueUserDataQry
+	if request.OrderByName {
+		query += ` ORDER BY task_queue_name`
+	}
+	query += ` LIMIT ?`
 	var rows []sqlplugin.TaskQueueUserDataEntry
-	err := mdb.SelectContext(ctx, &rows, listTaskQueueUserDataQry, request.NamespaceID, request.LastTaskQueueName, request.Limit)
+	err := mdb.SelectContext(ctx, &rows, query, request.NamespaceID, request.LastTaskQueueName, request.Limit)
 	return rows, err
 }
 

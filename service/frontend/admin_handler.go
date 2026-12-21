@@ -2030,6 +2030,7 @@ func (adh *AdminHandler) ListTaskQueueUserDataEntries(
 		NamespaceID:   namespaceID.String(),
 		PageSize:      min(pageSize, taskQueueUserDataEntriesMaxPageSize),
 		NextPageToken: request.GetNextPageToken(),
+		OrderByName:   true,
 	})
 	if err != nil {
 		return nil, err
