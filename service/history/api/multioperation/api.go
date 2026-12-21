@@ -327,9 +327,7 @@ func (uws *updateWithStart) updateWorkflow(
 		ctx,
 		currentWorkflowLease,
 		func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
-			ms := lease.GetMutableState()
-			updateReg := lease.GetContext().UpdateRegistry(ctx)
-			return uws.updater.ApplyRequest(ctx, updateReg, ms)
+			return uws.updater.ApplyRequestWithLease(ctx, lease)
 		},
 		nil,
 	)

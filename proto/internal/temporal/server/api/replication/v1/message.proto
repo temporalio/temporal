@@ -2,7 +2,6 @@ syntax = "proto3";
 
 package temporal.server.api.replication.v1;
 
-import "google/protobuf/any.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "temporal/api/common/v1/message.proto";
@@ -69,17 +68,10 @@ message SyncReplicationState {
   google.protobuf.Timestamp inclusive_low_watermark_time = 2;
   ReplicationState high_priority_state = 3;
   ReplicationState low_priority_state = 4;
-  // Namespace IDs the receiver reports as overwhelming the HIGH (live) traffic of this
-  // stream's shard. A sender's lane policy may use them to decide which lanes exist.
-  // A LaneFeedbackProvider supplies the list; the default provider returns none.
-  repeated string throttle_high_namespace_ids = 5;
-  // Applied watermarks for the legacy namespace-isolation protocol, keyed by namespace ID.
-  // Legacy fields 6 and 7 are retained for wire compatibility; their numbers must not be reused.
-  // New replication lanes report progress in lane_states.
-  map<string, ReplicationState> isolated_lane_states = 6;
-  // Capability advertisement for the legacy namespace-isolation protocol.
-  // Legacy tiered receivers set this to true. New lanes use lane_protocol_version.
-  bool supports_namespace_isolation = 7;
+  // Fields of the removed namespace isolation protocol. Released receivers may still send
+  // them, so their numbers and names must not be reused.
+  reserved 5, 6, 7;
+  reserved "throttle_high_namespace_ids", "isolated_lane_states", "supports_namespace_isolation";
   // Low watermarks of the lanes identified by WorkflowReplicationMessages.lane_info,
   // keyed by lane ID. A missing lane ID is not proof of drainage. Completing retirement
   // requires an acknowledged watermark covering the lane's retirement boundary.
@@ -90,21 +82,11 @@ message SyncReplicationState {
   // the receiver does not support lanes. The sender sets
   // WorkflowReplicationMessages.lane_info only when this is at least 1.
   int32 lane_protocol_version = 9;
-  // Opaque receiver feedback for the sender's lane policy, such as per-namespace health.
-  // A LaneFeedbackProvider produces the payload and a lane policy consumes it. The
-  // replication layer transports the payload without interpreting it. The type URL
-  // identifies the payload type; providers and policies own schema compatibility.
-  // Policies ignore types they do not recognize. Receiver configuration limits the
-  // serialized feedback size because it rides on stream acks.
-  // (-- api-linter: core::0146::any=disabled
-  //     aip.dev/not-precedent: Feedback schemas are owned by provider/policy
-  //     implementations. The replication transport carries them opaquely. --)
-  google.protobuf.Any lane_feedback = 10;
   // The most lanes the receiver tracks on this stream. Set whenever
   // lane_protocol_version is at least 1; zero means the receiver accepts no lanes. The
   // sender never has more lanes open than this, and the receiver fails the stream when
   // a message opens a lane beyond it.
-  int32 max_lanes = 11;
+  int32 max_lanes = 10;
 }
 message ReplicationState {
   int64 inclusive_low_watermark = 1;
@@ -127,13 +109,10 @@ message WorkflowReplicationMessages {
   int64 exclusive_high_watermark = 2;
   google.protobuf.Timestamp exclusive_high_watermark_time = 3;
   temporal.server.api.enums.v1.TaskPriority priority = 4;
-  // Namespace ID for routing a batch to a legacy namespace-isolation lane.
-  // Legacy fields 5 and 6 are retained for wire compatibility; their numbers must not be reused.
-  // New replication lanes use lane_info.
-  string isolated_namespace_id = 5;
-  // Marks the final batch of a legacy namespace-isolation lane.
-  // New replication lanes use lane_info.retire.
-  bool retire_isolated_lane = 6;
+  // Fields of the removed namespace isolation protocol. Released receivers still route on
+  // them, so their numbers and names must not be reused.
+  reserved 5, 6;
+  reserved "isolated_namespace_id", "retire_isolated_lane";
   // Set when this batch belongs to a lane instead of the default lane of `priority`.
   // The receiver tracks and acknowledges each lane separately, in
   // SyncReplicationState.lane_states. Lanes carry HIGH priority traffic only, and a

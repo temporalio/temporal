@@ -13,9 +13,16 @@ type (
 		IsGeneric bool
 	}
 	settingPrecedence struct {
-		Name   string
-		GoArgs string
-		Expr   string
+		Name                   string
+		GoArgs                 string
+		ConstraintCombinations []constraintCombination
+	}
+
+	constraintCombination []constraintField
+
+	constraintField struct {
+		Name  string
+		Value string
 	}
 
 	dynamicConfigData struct {
@@ -27,6 +34,15 @@ type (
 var (
 	//go:embed dynamic_config.tmpl
 	dynamicConfigTemplate string
+
+	namespace       = constraintField{"Namespace", "namespace"}
+	namespaceID     = constraintField{"NamespaceID", "namespaceID.String()"}
+	taskQueue       = constraintField{"TaskQueueName", "taskQueue"}
+	taskQueueType   = constraintField{"TaskQueueType", "taskQueueType"}
+	shardID         = constraintField{"ShardID", "shardID"}
+	historyTaskType = constraintField{"TaskType", "taskType"}
+	destination     = constraintField{"Destination", "destination"}
+	chasmTaskType   = constraintField{"ChasmTaskType", "chasmTaskType"}
 
 	data = dynamicConfigData{
 		Types: []settingType{
@@ -62,19 +78,19 @@ var (
 		},
 		Precedences: []settingPrecedence{
 			{
-				Name:   "Global",
-				GoArgs: "",
-				Expr:   "[]Constraints{{}}",
+				Name:                   "Global",
+				GoArgs:                 "",
+				ConstraintCombinations: []constraintCombination{{}},
 			},
 			{
-				Name:   "Namespace",
-				GoArgs: "namespace string",
-				Expr:   "[]Constraints{{Namespace: namespace}, {}}",
+				Name:                   "Namespace",
+				GoArgs:                 "namespace string",
+				ConstraintCombinations: []constraintCombination{{namespace}, {}},
 			},
 			{
-				Name:   "NamespaceID",
-				GoArgs: "namespaceID namespace.ID",
-				Expr:   "[]Constraints{{NamespaceID: namespaceID.String()}, {}}",
+				Name:                   "NamespaceID",
+				GoArgs:                 "namespaceID namespace.ID",
+				ConstraintCombinations: []constraintCombination{{namespaceID}, {}},
 			},
 			{
 				Name:   "TaskQueue",
@@ -82,38 +98,38 @@ var (
 				// A task-queue-name-only filter applies to a single task queue name across all
 				// namespaces, with higher precedence than a namespace-only filter. This is intended to
 				// be used by the default partition count and is probably not useful otherwise.
-				Expr: `[]Constraints{
-			{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType},
-			{Namespace: namespace, TaskQueueName: taskQueue},
-			{TaskQueueName: taskQueue},
-			{Namespace: namespace},
-			{},
-		}`,
+				ConstraintCombinations: []constraintCombination{
+					{namespace, taskQueue, taskQueueType},
+					{namespace, taskQueue},
+					{taskQueue},
+					{namespace},
+					{},
+				},
 			},
 			{
-				Name:   "ShardID",
-				GoArgs: "shardID int32",
-				Expr:   "[]Constraints{{ShardID: shardID}, {}}",
+				Name:                   "ShardID",
+				GoArgs:                 "shardID int32",
+				ConstraintCombinations: []constraintCombination{{shardID}, {}},
 			},
 			{
-				Name:   "TaskType",
-				GoArgs: "taskType enumsspb.TaskType",
-				Expr:   "[]Constraints{{TaskType: taskType}, {}}",
+				Name:                   "TaskType",
+				GoArgs:                 "taskType enumsspb.TaskType",
+				ConstraintCombinations: []constraintCombination{{historyTaskType}, {}},
 			},
 			{
 				Name:   "Destination",
 				GoArgs: "namespace string, destination string",
-				Expr: `[]Constraints{
-			{Namespace: namespace, Destination: destination},
-			{Destination: destination},
-			{Namespace: namespace},
-			{},
-		}`,
+				ConstraintCombinations: []constraintCombination{
+					{namespace, destination},
+					{destination},
+					{namespace},
+					{},
+				},
 			},
 			{
-				Name:   "ChasmTaskType",
-				GoArgs: "chasmTaskType string",
-				Expr:   "[]Constraints{{ChasmTaskType: chasmTaskType}, {}}",
+				Name:                   "ChasmTaskType",
+				GoArgs:                 "chasmTaskType string",
+				ConstraintCombinations: []constraintCombination{{chasmTaskType}, {}},
 			},
 		}}
 )

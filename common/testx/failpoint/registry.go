@@ -1,0 +1,296 @@
+package failpoint
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+type registryKey struct {
+	name string
+	kind keyKind
+}
+
+// registration is a failpoint and the executions that it applies to.
+type registration struct {
+	matcher Matcher
+	entry   entry
+	handle  Handle
+}
+
+type registrySnapshot struct {
+	// registrations holds the registrations of each key. A key has few registrations, so lookup walks them.
+	registrations map[registryKey][]*registration
+	// rules holds the rules that SetRules set, nil when there are none.
+	rules *ruleList
+}
+
+// Registry manages failpoint instances.
+// It supports concurrent registration and queries using immutable snapshots of registrations and rules.
+type Registry struct {
+	registryExt
+
+	writeMu sync.Mutex
+	// state is nil when empty. Executions read it without a lock.
+	state atomic.Pointer[registrySnapshot]
+
+	handlers eventHandlers
+}
+
+// NewRegistry creates a new failpoint registry for testing.
+func NewRegistry() *Registry {
+	return &Registry{}
+}
+
+func (r *Registry) snapshot() registrySnapshot {
+	if state := r.state.Load(); state != nil {
+		return *state
+	}
+	return registrySnapshot{}
+}
+
+// publish updates the snapshot while the caller holds writeMu.
+func (r *Registry) publish(next registrySnapshot) {
+	if len(next.registrations) == 0 {
+		if next.rules == nil {
+			r.state.Store(nil)
+			return
+		}
+		next.registrations = nil
+	}
+	r.state.Store(&next)
+}
+
+// Get retrieves the failpoint that is registered for key with exactly matcher. Returns the zero
+// handle if not found.
+func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
+	var none F
+	for _, reg := range r.snapshot().registrations[key.registryKey()] {
+		if !reg.matcher.Equal(matcher) {
+			continue
+		}
+		if fp, ok := reg.handle.(F); ok {
+			return fp
+		}
+		break
+	}
+	return none
+}
+
+// RegistrationState is a snapshot of the action registered for a key and scope.
+type RegistrationState struct {
+	Scope  map[string]string
+	Action Action
+	// Once reports whether the current action was configured to fire once.
+	Once bool
+	// RemainingFires counts the fires left for a finite action. Zero also represents an unlimited action.
+	RemainingFires int
+	// Spent reports whether the action reached its fire limit and the registration now falls through.
+	Spent bool
+}
+
+// KeyRegistrations describes a declared key and its active, disabled, or spent registrations.
+type KeyRegistrations struct {
+	KeyInfo
+	Registrations []RegistrationState
+}
+
+// KeyRegistrations returns the declared keys in name order and the registrations for each key.
+func (r *Registry) KeyRegistrations() []KeyRegistrations {
+	return r.RegistrationsForKeys(Keys())
+}
+
+// RegistrationsForKeys snapshots the registrations of the supplied keys in their given order.
+func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
+	registrations := r.snapshot().registrations
+	result := make([]KeyRegistrations, 0, len(keys))
+	for _, key := range keys {
+		info := KeyRegistrations{KeyInfo: key}
+		for _, reg := range registrations[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
+			state := reg.entry.state()
+			if len(reg.matcher.conditions) > 0 {
+				state.Scope = make(map[string]string, len(reg.matcher.conditions))
+				for _, condition := range reg.matcher.conditions {
+					state.Scope[condition.dimension.name] = condition.value
+				}
+			}
+			info.Registrations = append(info.Registrations, state)
+		}
+		result = append(result, info)
+	}
+	return result
+}
+
+// lookup returns the most specific unspent match that is not in skip, breaking ties by registration
+// order, even if it is off.
+func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
+	regs := r.snapshot().registrations[key]
+	var best entry
+	bestSpecificity := -1
+	for _, reg := range regs {
+		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
+			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
+			best, bestSpecificity = reg.entry, specificity
+		}
+	}
+	if best == nil {
+		// No registration applies: tell the ones that record why they did not fire.
+		for _, reg := range regs {
+			reg.entry.misses().noteMiss(scope)
+		}
+	}
+	return best
+}
+
+// Set registers fp for its key and matcher, replacing the failpoint registered for the same key
+// and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
+// empty name. The returned function removes and disables this registration if it is still current.
+// Setting the same failpoint for the same matcher keeps the existing registration.
+func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	e := fp.asEntry()
+	if e == nil {
+		//nolint:forbidigo // registering a nil failpoint is a programming error
+		panic("failpoint: nil failpoint")
+	}
+	key := e.registryKey()
+	if key.name == "" {
+		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
+		panic("failpoint: empty key name")
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	next := r.snapshot()
+	regs := next.registrations[key]
+	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
+	if i >= 0 && regs[i].entry == e {
+		registered := regs[i]
+		return func() { r.compareAndDelete(key, matcher, registered) }
+	}
+	registered := &registration{matcher: matcher, entry: e, handle: fp}
+	next.registrations = maps.Clone(next.registrations)
+	if next.registrations == nil {
+		next.registrations = make(map[registryKey][]*registration)
+	}
+	var replaced entry
+	if i >= 0 {
+		replaced = regs[i].entry
+		regs = slices.Clone(regs)
+		regs[i] = registered
+	} else {
+		regs = append(slices.Clip(regs), registered)
+	}
+	next.registrations[key] = regs
+	r.publish(next)
+	if replaced != nil {
+		replaced.Disable()
+	}
+	return func() { r.compareAndDelete(key, matcher, registered) }
+}
+
+// Delete removes and disables the failpoint registered for key and matcher.
+func (r *Registry) Delete(key anyKey, matcher Matcher) {
+	r.compareAndDelete(key.registryKey(), matcher, nil)
+}
+
+func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *registration) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	next := r.snapshot()
+	regs := next.registrations[key]
+	for i, reg := range regs {
+		if !reg.matcher.Equal(matcher) || (expected != nil && reg != expected) {
+			continue
+		}
+		next.registrations = maps.Clone(next.registrations)
+		if len(regs) == 1 {
+			delete(next.registrations, key)
+		} else {
+			next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
+		}
+		r.publish(next)
+		reg.entry.Disable()
+		return
+	}
+}
+
+// SetRules replaces the registry's rules and their seed. The registry consults the rules for a switch
+// only when no switch failpoint applies to its scope, so a test's switch failpoint always wins
+// over a rule.
+//
+// The first rule that matches the key and the scope decides, even if it did not activate the key. A
+// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
+//
+// SetRules returns an error for a rule that an earlier rule always decides first, such as an exact
+// key after a pattern that matches it, since it could never fire.
+//
+// SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
+// outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
+// another rule. A pattern that matches no key is valid. An empty RuleSet clears the rules.
+//
+// A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
+// Any other rule starts with fresh counters and fresh activation decisions.
+// Replacing or removing a rule state releases its in-flight delays.
+func (r *Registry) SetRules(set RuleSet) error {
+	if err := set.validate(); err != nil {
+		return err
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.snapshot()
+	switch {
+	case len(set.Rules) == 0:
+		r.replaceRules(snapshot, nil)
+	case !snapshot.rules.sameAs(set):
+		r.replaceRules(snapshot, newRuleList(set, snapshot.rules, r.handlers.snapshot))
+	default:
+	}
+	return nil
+}
+
+// ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
+// of rules uses it to remove its own, and leaves the rules that someone replaced them with.
+func (r *Registry) ClearRules(set RuleSet) bool {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.snapshot()
+	if !snapshot.rules.sameAs(set) {
+		return false
+	}
+	r.replaceRules(snapshot, nil)
+	return true
+}
+
+// replaceRules publishes next and releases retired rules while the caller holds writeMu.
+func (r *Registry) replaceRules(snapshot registrySnapshot, next *ruleList) {
+	prev := snapshot.rules
+	if prev == next {
+		return
+	}
+	snapshot.rules = next
+	r.publish(snapshot)
+	if prev == nil {
+		return
+	}
+	for _, rule := range prev.rules {
+		if next == nil || !slices.Contains(next.rules, rule) {
+			close(rule.released)
+		}
+	}
+}
+
+// fireRule returns the result of the first rule that matches the key and the scope.
+func (r *Registry) fireRule(ctx context.Context, key registryKey, scope Scope) ruleResult {
+	list := r.snapshot().rules
+	// A zero Switch has no name, which a pattern would otherwise match.
+	if list == nil || key.name == "" {
+		return ruleResult{}
+	}
+	return list.decide(ctx, key, scope)
+}
+
+// Configured reports whether the registry has any registrations or rules.
+func (r *Registry) Configured() bool {
+	return r.state.Load() != nil
+}
