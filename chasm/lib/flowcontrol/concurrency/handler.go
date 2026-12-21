@@ -9,6 +9,7 @@ import (
 	"github.com/tidwall/btree"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
@@ -161,8 +162,13 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 
 	// apply reserves
 	for i, it := range creq.items {
-		for _, slotID := range it.req.GetReserveSlots() {
-			success := c.reserve(slotID, now, creq.reserveTimeout)
+		owners := it.req.GetReserveSlotOwners()
+		for j, slotID := range it.req.GetReserveSlots() {
+			var owner *taskqueuespb.SlotOwner
+			if j < len(owners) && owners[j].GetOwner() != nil {
+				owner = owners[j] // owners with nothing set are padding from client-side batching
+			}
+			success := c.reserve(slotID, owner, now, creq.reserveTimeout)
 			ress[i].ReserveSuccess = append(ress[i].ReserveSuccess, success)
 		}
 	}

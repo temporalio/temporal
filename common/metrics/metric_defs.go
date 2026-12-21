@@ -12,6 +12,7 @@ const (
 	TaskPriorityTagName            = "task_priority"
 	QueueReaderIDTagName           = "queue_reader_id"
 	QueueActionTagName             = "queue_action"
+	FailpointActionTagName         = "failpoint_action"
 	QueueTypeTagName               = "queue_type"
 	visibilityPluginNameTagName    = "visibility_plugin_name"
 	visibilityIndexNameTagName     = "visibility_index_name"
@@ -676,6 +677,7 @@ const (
 	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
 	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
 	DroppedTaskReasonInvalid                    = "invalid"
+	DroppedTaskReasonFlowControlCommitFailed    = "fc_commit"
 )
 
 var (
@@ -686,6 +688,14 @@ var (
 	ServiceRequests = NewCounterDef(
 		"service_requests",
 		WithDescription("The number of RPC requests received by the service."),
+	)
+	FailpointFires = NewCounterDef(
+		"failpoint_fires",
+		WithDescription("The number of executions that a failpoint rule or a registered failpoint fired, by action."),
+	)
+	FailpointActivations = NewCounterDef(
+		"failpoint_activations",
+		WithDescription("The number of keys that a failpoint rule activated."),
 	)
 	ServicePendingRequests = NewGaugeDef("service_pending_requests")
 	ServiceFailures        = NewCounterDef(
@@ -949,6 +959,10 @@ var (
 	TaskTerminalFailures = NewCounterDef(
 		"task_terminal_failures",
 		WithDescription("The number of times a history task failed with a terminal failure, causing it to be sent to the DLQ."),
+	)
+	TaskDLQErrorRuleMatches = NewCounterDef(
+		"task_dlq_error_rule_matches",
+		WithDescription("The number of history task processing errors that matched a rule in history.TaskDLQErrorRules and caused the task to be marked as terminally failed."),
 	)
 	TaskDLQFailures = NewCounterDef(
 		"task_dlq_failures",
@@ -1612,6 +1626,9 @@ var (
 	)
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
 
+	// Flow control
+	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
+
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")
 	ExecutorTasksErrCount                         = NewCounterDef("executor_err")
@@ -1950,7 +1967,11 @@ var (
 	)
 	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
 		"workflow_unbound_from_session_worker",
-		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+		WithDescription("Workflows released from their session worker, by the session admission mode of the worker: a dead multi-session worker, or a single-session worker that Matching reports unavailable. Their pending work waits for the next bind."),
+	)
+	SessionQueryFallbackCounter = NewCounterDef(
+		"session_query_fallback",
+		WithDescription("Queries on a workflow bound to a dead multi-session worker, answered from the normal task queue; the workflow stays bound until the drain or a task moves it."),
 	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",

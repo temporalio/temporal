@@ -41,6 +41,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
@@ -53,6 +54,7 @@ import (
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -3927,7 +3929,7 @@ func testResetWithAdditionalCallback(s *ScheduleCHASMSuite, enableCHASMCallbacks
 	select {
 	case completion := <-ch.requestCh:
 		s.Equal(nexus.OperationStateSucceeded, completion.State)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-time.After(10 * time.Second):
 		s.Fail("timeout waiting for second callback to be delivered")
 	}
@@ -6012,6 +6014,52 @@ func (s *ScheduleSuite) TestUpdateScheduleBlobSizeLimit(chasmEnabled bool) {
 	require.ErrorAs(t, err, &invalidArgBlob)
 }
 
+// TestScheduleCreationDefaultsToCHASM verifies that, with no dynamic config
+// overrides or experiment header, CreateSchedule lands on the CHASM scheduler.
+func (s *ScheduleCHASMSuite) TestScheduleCreationDefaultsToCHASM() {
+	t := s.T()
+	// Bypass newScheduleEnv, which pins V1 creation.
+	env := testcore.NewEnv(t)
+	nsName := env.Namespace().String()
+	sid := testcore.RandomizeStr("sched-default-chasm")
+
+	_, err := env.FrontendClient().CreateSchedule(s.Context(), &workflowservice.CreateScheduleRequest{
+		Namespace:  nsName,
+		ScheduleId: sid,
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(1 * time.Hour)}},
+			},
+			Action: &schedulepb.ScheduleAction{
+				Action: &schedulepb.ScheduleAction_StartWorkflow{
+					StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+						WorkflowId:   testcore.RandomizeStr("wid"),
+						WorkflowType: &commonpb.WorkflowType{Name: testcore.RandomizeStr("wt")},
+						TaskQueue:    &taskqueuepb.TaskQueue{Name: env.WorkerTaskQueue(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+					},
+				},
+			},
+		},
+		Identity:  testcore.RandomizeStr("identity"),
+		RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+
+	s.Await(func(s *ScheduleCHASMSuite) {
+		_, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(s.Context(), &schedulerpb.DescribeScheduleRequest{
+			NamespaceId:     env.NamespaceID().String(),
+			FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
+		})
+		s.NoError(err)
+	}, await.Timeout(15*time.Second), await.PollFixed(250*time.Millisecond), await.Messagef("schedule %q should be created on CHASM by default", sid))
+
+	_, err = env.FrontendClient().DeleteSchedule(s.Context(), &workflowservice.DeleteScheduleRequest{
+		Namespace:  nsName,
+		ScheduleId: sid,
+	})
+	require.NoError(t, err)
+}
+
 // TestScheduleCreationRolloutPercent verifies that
 // CHASMSchedulerCreationRolloutPercent acts as a per-schedule sampling gate
 // after EnableCHASMSchedulerCreation is on: at 50%, two schedules whose IDs
@@ -6642,21 +6690,22 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 			capture := env.StartNamespaceMetricCapture()
 			logs := env.StartNamespaceLogCapture()
 			sid, wid, wt := testcore.RandomizeStr("aps-recovery"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
-			var runs, rejected atomic.Int32
+			var runs atomic.Int32
 			var firstRequestID atomic.Value
 			firstRequestID.Store("")
 			env.registerCountingWorkflow(wt, &runs)
-			env.InjectRequestFault(func(req any) error {
-				if request, ok := req.(*workflowservice.StartWorkflowExecutionRequest); ok {
-					firstRequestID.CompareAndSwap("", request.RequestId)
-					if request.RequestId != firstRequestID.Load().(string) {
-						return nil
-					}
-					rejected.Add(1)
-					return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"}
-				}
-				return nil
-			})
+			// Reject every start-workflow request that carries the ID of the first one, with an APS limit.
+			startFailpoint := env.InjectFailpoint(
+				grpcfaults.UnaryCall.Before(),
+				testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
+			)
+			startFailpoint.Return(
+				&serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"},
+				failpoint.When(func(request *workflowservice.StartWorkflowExecutionRequest) bool {
+					firstRequestID.CompareAndSwap("", request.GetRequestId())
+					return request.GetRequestId() == firstRequestID.Load().(string)
+				}),
+			)
 			first := time.Now().UTC().Truncate(time.Second).Add(3 * time.Second)
 			second := first.Add(20 * time.Second)
 			sched := &schedulepb.Schedule{
@@ -6682,7 +6731,7 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 					return false
 				}), "expected the terminal retry-exhaustion log")
 			}, await.Timeout(30*time.Second))
-			require.GreaterOrEqual(t, rejected.Load(), int32(chasmscheduler.InvokerMaxStartAttempts))
+			require.GreaterOrEqual(t, startFailpoint.TotalFires(), int64(chasmscheduler.InvokerMaxStartAttempts))
 
 			// The later occurrence must start without a patch/update waking the
 			// schedule, while the original request remains permanently rejected.

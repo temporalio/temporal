@@ -2,17 +2,24 @@ package frontend
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/common/authorization"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/nexusworkflowref"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
@@ -227,4 +234,85 @@ func TestCompleteChasmOperation_CanceledBareFailure(t *testing.T) {
 	require.NoError(t, h.completeChasmOperation(context.Background(), log.NewNoopLogger(), chasmCompletionToken(t), nil, req, nil))
 	require.NotNil(t, captured.GetFailure().GetCanceledFailureInfo(),
 		"bare canceled failures must carry CanceledFailureInfo")
+}
+
+func TestNexusCompletionInterceptRequest_NotFoundAuthorizerError(t *testing.T) {
+	testCases := []struct {
+		name                   string
+		authErr                error
+		exposeAuthorizerErrors bool
+		wantErrType            nexus.HandlerErrorType
+		wantErrMsg             string
+		wantOutcome            string
+		wantErrorLog           bool
+	}{
+		{
+			name:        "marked NotFound preserves message and tags unauthorized",
+			authErr:     authorization.NewNotFoundError(`endpoint "foo" not found`),
+			wantErrType: nexus.HandlerErrorTypeNotFound,
+			wantErrMsg:  `endpoint "foo" not found`,
+			wantOutcome: "unauthorized",
+		},
+		{
+			name:                   "unmarked NotFound with exposeAuthorizerErrors tags internal_auth_error and hides details",
+			authErr:                serviceerror.NewNotFound("internal namespace detail"),
+			exposeAuthorizerErrors: true,
+			wantErrType:            nexus.HandlerErrorTypeNotFound,
+			wantErrMsg:             "not found",
+			wantOutcome:            "internal_auth_error",
+			wantErrorLog:           true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockLogger := log.NewMockLogger(ctrl)
+			if tc.wantErrorLog {
+				mockLogger.EXPECT().Error(gomock.Any(), gomock.Any()).MinTimes(1)
+			}
+
+			ns := namespace.NewLocalNamespaceForTest(
+				&persistencespb.NamespaceInfo{Id: "ns-id", Name: "test-namespace", State: enumspb.NAMESPACE_STATE_REGISTERED},
+				&persistencespb.NamespaceConfig{},
+				"active-cluster",
+			)
+			authInterceptor := authorization.NewInterceptor(
+				nil,
+				funcAuthorizer(func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error) {
+					return authorization.Result{}, tc.authErr
+				}),
+				metrics.NoopMetricsHandler,
+				mockLogger,
+				mockNamespaceChecker(ns.Name()),
+				nil,
+				"",
+				"",
+				dynamicconfig.GetBoolPropertyFn(tc.exposeAuthorizerErrors),
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				dynamicconfig.GetBoolPropertyFn(false),
+			)
+
+			rCtx := &requestContext{
+				nexusCompletionHandler: &nexusCompletionHandler{
+					AuthInterceptor: authInterceptor,
+					Config: &Config{
+						NexusEnforceJWTAudience: dynamicconfig.GetBoolPropertyFn(false),
+					},
+				},
+				namespace: ns,
+				logger:    mockLogger,
+			}
+
+			err := rCtx.interceptRequest(context.Background(), &nexusrpc.CompletionRequest{
+				HTTPRequest: httptest.NewRequest(http.MethodPost, "/", nil),
+			})
+			var handlerError *nexus.HandlerError
+			require.ErrorAs(t, err, &handlerError)
+			require.Equal(t, tc.wantErrType, handlerError.Type)
+			require.Equal(t, tc.wantErrMsg, handlerError.Message)
+			require.Equal(t, metrics.OutcomeTag(tc.wantOutcome), rCtx.outcomeTag)
+		})
+	}
 }

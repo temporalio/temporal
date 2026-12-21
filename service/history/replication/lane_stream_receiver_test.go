@@ -622,7 +622,6 @@ func (s *laneStreamReceiverSuite) TestAckMessage_LaneProtocolVersion() {
 			s.Equal(tc.expectedVersion, state.GetLaneProtocolVersion())
 			// The lane limit is advertised only with lane support.
 			s.Equal(tc.expectedMaxLanes, state.GetMaxLanes())
-			s.False(state.GetSupportsNamespaceIsolation())
 		})
 	}
 }
@@ -697,14 +696,6 @@ func (s *laneStreamReceiverSuite) TestProcessMessage_RejectsUnsupportedLaneMetad
 			priority:     enumsspb.TASK_PRIORITY_LOW,
 			configure: func(m *replicationspb.WorkflowReplicationMessages) {
 				m.LaneInfo = &replicationspb.ReplicationLaneInfo{LaneId: "lane-a"}
-			},
-		},
-		{
-			name:         "NamespaceIsolationLane",
-			lanesEnabled: true,
-			priority:     enumsspb.TASK_PRIORITY_HIGH,
-			configure: func(m *replicationspb.WorkflowReplicationMessages) {
-				m.IsolatedNamespaceId = "namespace-id"
 			},
 		},
 	} {

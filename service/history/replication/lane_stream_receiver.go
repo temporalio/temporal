@@ -722,9 +722,6 @@ func (r *laneStreamReceiver) laneProtocolVersion(receiverMode ReceiverMode) int3
 // messageLaneID returns the lane ID of a batch, or an empty string for a batch on a
 // default lane. It rejects lane metadata this receiver has not advertised support for.
 func (r *laneStreamReceiver) messageLaneID(messages *replicationspb.WorkflowReplicationMessages) (string, error) {
-	if messages.GetIsolatedNamespaceId() != "" || messages.GetRetireIsolatedLane() {
-		return "", serviceerror.NewInvalidArgument("namespace isolation lanes are not supported by this receiver")
-	}
 	laneInfo := messages.GetLaneInfo()
 	if laneInfo == nil {
 		return "", nil

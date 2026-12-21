@@ -3,10 +3,19 @@ package fc
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/dynamicconfig"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
 	"go.uber.org/mock/gomock"
@@ -278,7 +287,7 @@ func (s *txSuite) TestSkipCheckCanReserveAndCommit() {
 	l := limiters[0]
 	s.NoError(tx.SkipCheck())
 
-	gomock.InOrder(l.EXPECT().reserve(ctx).Return(nil), l.EXPECT().commit(ctx).Return(nil), l.EXPECT().close())
+	gomock.InOrder(l.EXPECT().reserve(ctx).Return(nil), l.EXPECT().commit(ctx).Return(nil), l.EXPECT().hint().Return(nil), l.EXPECT().close())
 	s.NoError(tx.Reserve(ctx))
 	s.NoError(tx.Commit(ctx))
 	tx.Close()
@@ -292,7 +301,7 @@ func (s *txSuite) TestRollbackAfterSkipCheckCancelsOnlyReservations() {
 	s.NoError(tx.Reserve(ctx))
 
 	for _, limiter := range limiters {
-		gomock.InOrder(limiter.EXPECT().cancelReserve(ctx), limiter.EXPECT().close())
+		gomock.InOrder(limiter.EXPECT().cancelReserve(ctx), limiter.EXPECT().hint().Return(nil), limiter.EXPECT().close())
 	}
 	tx.Rollback(ctx)
 }
@@ -305,4 +314,175 @@ func (s *txSuite) TestInvalidSkipCheckDoesNotInventConsumedTokens() {
 	gomock.InOrder(limiters[1].EXPECT().cancelCheck(), limiters[1].EXPECT().close())
 
 	s.ErrorIs(tx.SkipCheck(), errInvalidTxState)
+}
+
+func newHintTestClient(batch func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse) *testClient {
+	return &testClient{
+		batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			return batch(req), nil
+		},
+		wait: func(ctx context.Context, _ *fcpb.ConcurrencyServiceWaitRequest) (*fcpb.ConcurrencyServiceWaitResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+}
+
+func concurrencyHint(gen int64, slots int32) *taskqueuespb.LimiterHint {
+	return &taskqueuespb.LimiterHint{
+		LimiterType:        enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:                testConKey,
+		Generation:         gen,
+		AvailableSlotsHint: slots,
+	}
+}
+
+func newHintTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) *Readiness {
+	t.Helper()
+	cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
+		return streambatcher.BatcherOptions{MaxItems: 1, IdleTime: time.Second}
+	}
+	r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+	t.Cleanup(r.Stop)
+	return r
+}
+
+func TestHints_FromReserveAndCommit(t *testing.T) {
+	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+		if len(req.ReserveSlots) > 0 {
+			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
+		}
+		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
+	}))
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.SkipCheck())
+	require.NoError(t, tx.Reserve(context.Background()))
+	require.Equal(t, int32(3), getTokens(r))
+	require.NoError(t, tx.Commit(context.Background()))
+	require.Nil(t, tx.Hints(), "hints are only available after Close")
+
+	tx.Close()
+	require.Equal(t, []*taskqueuespb.LimiterHint{concurrencyHint(7, 2)}, tx.Hints())
+}
+
+func TestHints_FromBlockedReserve(t *testing.T) {
+	r := newHintTestReadiness(t, newHintTestClient(func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{false}}
+	}))
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.SkipCheck())
+	err := tx.Reserve(context.Background())
+	var blocked *serviceerrors.FlowControlBlocked
+	require.ErrorAs(t, err, &blocked)
+	// Reserve's implicit Rollback closes the tx
+	require.Equal(t, []*taskqueuespb.LimiterHint{concurrencyHint(4, 0)}, tx.Hints())
+}
+
+func TestHints_SharedByBatchedCallers(t *testing.T) {
+	var calls atomic.Int32
+	client := newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+		calls.Add(1)
+		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{true, false}}
+	})
+	cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
+		return streambatcher.BatcherOptions{MaxItems: 2, MinDelay: time.Minute, MaxDelay: time.Minute, IdleTime: time.Minute}
+	}
+	r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+	defer r.Stop()
+
+	// Both reserves go in one rpc, and both see the state from it.
+	txs := []*Tx{
+		r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{}),
+		r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{}),
+	}
+	var wg sync.WaitGroup
+	for _, tx := range txs {
+		require.NoError(t, tx.SkipCheck())
+		wg.Go(func() {
+			_ = tx.Reserve(context.Background())
+			tx.Close()
+		})
+	}
+	wg.Wait()
+
+	require.Equal(t, int32(1), calls.Load())
+	for _, tx := range txs {
+		require.Equal(t, []*taskqueuespb.LimiterHint{concurrencyHint(4, 0)}, tx.Hints())
+	}
+}
+
+func TestHints_OnlyForForwardedTasks(t *testing.T) {
+	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+		if len(req.ReserveSlots) > 0 {
+			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
+		}
+		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
+	}))
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.Check())
+	require.NoError(t, tx.Reserve(context.Background()))
+	require.NoError(t, tx.Commit(context.Background()))
+	tx.Close()
+	require.Nil(t, tx.Hints())
+}
+
+func TestHints_ExcludeWaitResults(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+	// wake tokens from Wait are for this node only
+	setTokens(r, 3, 1)
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.SkipCheck())
+	tx.Close()
+	require.Nil(t, tx.Hints())
+}
+
+func TestApplyHints_SupersedesCheckToken(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+	setTokens(r, 1, 5)
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.Check())
+	require.Equal(t, int32(4), getTokens(r))
+
+	// forwarded, parent found no slots
+	tx.ApplyHints([]*taskqueuespb.LimiterHint{concurrencyHint(2, 0)})
+	require.Equal(t, int32(0), getTokens(r))
+
+	// rollback after a failed forward must not return the check token
+	tx.Rollback(context.Background())
+	require.Equal(t, int32(0), getTokens(r))
+}
+
+func TestApplyHints_PassedOnByMiddleHop(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+
+	// task forwarded to us, and we forwarded it further
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.SkipCheck())
+	tx.ApplyHints([]*taskqueuespb.LimiterHint{concurrencyHint(2, 0)})
+	require.Equal(t, int32(0), getTokens(r))
+	tx.Rollback(context.Background())
+
+	require.Equal(t, []*taskqueuespb.LimiterHint{concurrencyHint(2, 0)}, tx.Hints())
+}
+
+func TestApplyHints_StaleGenerationIgnored(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+	setTokens(r, 3, 5)
+
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.Check())
+	require.Equal(t, int32(4), getTokens(r))
+
+	tx.ApplyHints([]*taskqueuespb.LimiterHint{concurrencyHint(2, 0)})
+	require.Equal(t, int32(4), getTokens(r))
+
+	tx.Rollback(context.Background())
+	require.Equal(t, int32(5), getTokens(r))
 }

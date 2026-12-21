@@ -53,6 +53,7 @@ type (
 		Logger               log.SnTaggedLogger
 		SchedulerRateLimiter queues.SchedulerRateLimiter
 		DLQWriter            *queues.DLQWriter
+		DLQErrorRuleMatcher  *queues.DLQErrorRuleMatcher
 		ExecutorWrapper      queues.ExecutorWrapper `optional:"true"`
 		Serializer           serialization.Serializer
 		RemoteHistoryFetcher eventhandler.HistoryPaginatedFetcher
@@ -82,6 +83,7 @@ var QueueModule = fx.Options(
 	fx.Provide(
 		QueueSchedulerRateLimiterProvider,
 		ThrottleStateProvider,
+		dlqErrorRuleMatcherProvider,
 		func(tqm persistence.HistoryTaskQueueManager) queues.QueueWriter {
 			return tqm
 		},
@@ -117,6 +119,21 @@ func ThrottleStateProvider(
 		timeSource,
 		metricsHandler,
 	)
+}
+
+func dlqErrorRuleMatcherProvider(
+	lc fx.Lifecycle,
+	dc *dynamicconfig.Collection,
+	logger log.SnTaggedLogger,
+	testHooks testhooks.TestHooks,
+) *queues.DLQErrorRuleMatcher {
+	matcher := &queues.DLQErrorRuleMatcher{}
+	var cancel func()
+	lc.Append(fx.StartStopHook(
+		func() { cancel = matcher.Subscribe(dc, logger, testHooks) },
+		func() { cancel() },
+	))
+	return matcher
 }
 
 // additionalQueueFactories is a container for a list of queue factories that are only added to the group if
