@@ -527,6 +527,20 @@ func (c *metricClient) ListQueues(
 	return c.client.ListQueues(ctx, request, opts...)
 }
 
+func (c *metricClient) ListTaskQueueUserDataEntries(
+	ctx context.Context,
+	request *adminservice.ListTaskQueueUserDataEntriesRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.ListTaskQueueUserDataEntriesResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientListTaskQueueUserDataEntries")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.ListTaskQueueUserDataEntries(ctx, request, opts...)
+}
+
 func (c *metricClient) MergeDLQMessages(
 	ctx context.Context,
 	request *adminservice.MergeDLQMessagesRequest,
@@ -721,4 +735,18 @@ func (c *metricClient) SyncWorkflowState(
 	}()
 
 	return c.client.SyncWorkflowState(ctx, request, opts...)
+}
+
+func (c *metricClient) VerifyTaskQueueUserDataMigration(
+	ctx context.Context,
+	request *adminservice.VerifyTaskQueueUserDataMigrationRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.VerifyTaskQueueUserDataMigrationResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientVerifyTaskQueueUserDataMigration")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.VerifyTaskQueueUserDataMigration(ctx, request, opts...)
 }

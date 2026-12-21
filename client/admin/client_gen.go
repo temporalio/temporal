@@ -379,6 +379,16 @@ func (c *clientImpl) ListQueues(
 	return c.client.ListQueues(ctx, request, opts...)
 }
 
+func (c *clientImpl) ListTaskQueueUserDataEntries(
+	ctx context.Context,
+	request *adminservice.ListTaskQueueUserDataEntriesRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ListTaskQueueUserDataEntriesResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.ListTaskQueueUserDataEntries(ctx, request, opts...)
+}
+
 func (c *clientImpl) MergeDLQMessages(
 	ctx context.Context,
 	request *adminservice.MergeDLQMessagesRequest,
@@ -517,4 +527,14 @@ func (c *clientImpl) SyncWorkflowState(
 	ctx, cancel := c.createContextWithStateSyncTimeout(ctx)
 	defer cancel()
 	return c.client.SyncWorkflowState(ctx, request, opts...)
+}
+
+func (c *clientImpl) VerifyTaskQueueUserDataMigration(
+	ctx context.Context,
+	request *adminservice.VerifyTaskQueueUserDataMigrationRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.VerifyTaskQueueUserDataMigrationResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.VerifyTaskQueueUserDataMigration(ctx, request, opts...)
 }

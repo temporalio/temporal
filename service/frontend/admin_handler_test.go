@@ -219,6 +219,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
 		nil, // metricsHandler
+		nil, // taskQueueUserDataChasmClient
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
 		nsreplication.NewDefaultDeliveryPolicy(),

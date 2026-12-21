@@ -21,6 +21,7 @@ var MatchingModule = fx.Module(
 
 var FrontendModule = fx.Module(
 	"chasm.lib.taskqueue.frontend",
+	fx.Provide(taskqueuepb.NewTaskQueueUserDataServiceLayeredClient),
 	fx.Invoke(func(registry *chasm.Registry) error {
 		return registry.Register(&componentOnlyLibrary{})
 	}),

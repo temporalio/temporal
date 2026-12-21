@@ -566,6 +566,21 @@ func (c *retryableClient) ListQueues(
 	return resp, err
 }
 
+func (c *retryableClient) ListTaskQueueUserDataEntries(
+	ctx context.Context,
+	request *adminservice.ListTaskQueueUserDataEntriesRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ListTaskQueueUserDataEntriesResponse, error) {
+	var resp *adminservice.ListTaskQueueUserDataEntriesResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.ListTaskQueueUserDataEntries(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) MergeDLQMessages(
 	ctx context.Context,
 	request *adminservice.MergeDLQMessagesRequest,
@@ -770,6 +785,21 @@ func (c *retryableClient) SyncWorkflowState(
 	op := func(ctx context.Context) error {
 		var err error
 		resp, err = c.client.SyncWorkflowState(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
+func (c *retryableClient) VerifyTaskQueueUserDataMigration(
+	ctx context.Context,
+	request *adminservice.VerifyTaskQueueUserDataMigrationRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.VerifyTaskQueueUserDataMigrationResponse, error) {
+	var resp *adminservice.VerifyTaskQueueUserDataMigrationResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.VerifyTaskQueueUserDataMigration(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)

@@ -256,6 +256,16 @@ service AdminService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
   }
 
+  // ListTaskQueueUserDataEntries pages through the legacy task queue user data rows of a namespace.
+  rpc ListTaskQueueUserDataEntries(ListTaskQueueUserDataEntriesRequest) returns (ListTaskQueueUserDataEntriesResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
+  }
+
+  // VerifyTaskQueueUserDataMigration compares persisted legacy data with CHASM without loading the queue.
+  rpc VerifyTaskQueueUserDataMigration(VerifyTaskQueueUserDataMigrationRequest) returns (VerifyTaskQueueUserDataMigrationResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
+  }
+
   // MigrateSchedule migrates a schedule between V1 (workflow-backed) and V2 (CHASM-backed) implementations.
   rpc MigrateSchedule(MigrateScheduleRequest) returns (MigrateScheduleResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
