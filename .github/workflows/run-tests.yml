@@ -488,7 +488,7 @@ jobs:
           echo "path=$list_file" >> "$GITHUB_OUTPUT"
 
       - name: Verify functional test sharding
-        run: go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -file .github/test-shard.yml -lane functional -expected "$EXPECTED_UNITS"
+        run: go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -lane functional -expected "$EXPECTED_UNITS"
         env:
           EXPECTED_UNITS: ${{ steps.list-units.outputs.path }}
           GITHUB_RUN_ID: ${{ github.run_id }}
