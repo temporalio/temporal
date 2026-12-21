@@ -178,8 +178,8 @@ func MergeAndApply(
 }
 
 // rejectVersionChangeForSessionBinding rejects a versioning override that would change the effective version or
-// behavior of a workflow bound to a single-session worker: the binding never moves, so the workflow cannot follow the
-// override to another version. An override that leaves both unchanged is allowed. A multi-session binding is released
+// behavior of a workflow bound to a single-session worker: the override does not release the binding, so the workflow
+// cannot follow it to another version. An override that leaves both unchanged is allowed. A multi-session binding is released
 // by the override, and a worker on the new version binds the workflow.
 func rejectVersionChangeForSessionBinding(ms historyi.MutableState, mergedOverride *workflowpb.VersioningOverride) error {
 	if !ms.HasExclusiveBinding() {

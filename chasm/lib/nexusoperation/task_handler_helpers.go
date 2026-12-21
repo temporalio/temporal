@@ -358,20 +358,6 @@ func buildCallbackURL(
 	}
 }
 
-// lookupEndpoint gets an endpoint from the registry, preferring to look up by ID and falling back to name lookup.
-// The fallback is needed because endpoints may be deleted and recreated with the same name but a different ID.
-// In that case, the ID stored in the operation state becomes stale, but the name-based lookup still resolves correctly.
-func lookupEndpoint(ctx context.Context, registry commonnexus.EndpointRegistry, namespaceID namespace.ID, endpointID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
-	entry, err := registry.GetByID(ctx, endpointID)
-	if err != nil {
-		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			return registry.GetByName(ctx, namespaceID, endpointName)
-		}
-		return nil, err
-	}
-	return entry, nil
-}
-
 // generateCallbackToken creates a callback token for the given operation reference.
 func (h *operationInvocationTaskHandler) generateCallbackToken(
 	serializedRef []byte,

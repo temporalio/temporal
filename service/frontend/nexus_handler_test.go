@@ -29,6 +29,7 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/util"
+	"go.uber.org/mock/gomock"
 )
 
 type mockAuthorizer struct{}
@@ -39,6 +40,12 @@ func (mockAuthorizer) Authorize(ctx context.Context, caller *authorization.Claim
 }
 
 var _ authorization.Authorizer = mockAuthorizer{}
+
+type funcAuthorizer func(ctx context.Context, caller *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error)
+
+func (f funcAuthorizer) Authorize(ctx context.Context, caller *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error) {
+	return f(ctx, caller, target)
+}
 
 type mockRateLimiter struct {
 	allow bool
@@ -78,13 +85,19 @@ type contextOptions struct {
 	rateLimitAllow          bool
 	redirectAllow           bool
 	headersBlacklist        []string
+	authorizer              authorization.Authorizer
+	exposeAuthorizerErrors  bool
+	logger                  log.Logger
 }
 
 func newOperationContext(options contextOptions) *operationContext {
 	oc := &operationContext{
 		nexusContext: &nexusContext{},
 	}
-	oc.logger = log.NewTestLogger()
+	oc.logger = options.logger
+	if oc.logger == nil {
+		oc.logger = log.NewTestLogger()
+	}
 	mh := metricstest.NewCaptureHandler()
 	oc.metricsHandlerForInterceptors = mh
 	oc.metricsHandler = mh
@@ -118,17 +131,21 @@ func newOperationContext(options contextOptions) *operationContext {
 	)
 
 	checker := mockNamespaceChecker(oc.namespace.Name())
+	authorizer := options.authorizer
+	if authorizer == nil {
+		authorizer = mockAuthorizer{}
+	}
 	oc.auth = authorization.NewInterceptor(
 		nil,
-		mockAuthorizer{},
+		authorizer,
 		oc.metricsHandler,
 		oc.logger,
 		checker,
 		nil,
 		"",
 		"",
-		dynamicconfig.GetBoolPropertyFn(false), // exposeAuthorizerErrors
-		dynamicconfig.GetBoolPropertyFn(false), // enableCrossNamespaceCommands
+		dynamicconfig.GetBoolPropertyFn(options.exposeAuthorizerErrors),
+		dynamicconfig.GetBoolPropertyFn(false),                    // enableCrossNamespaceCommands
 		dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false), // enablePrincipalHeader
 		dynamicconfig.GetBoolPropertyFn(false),                    // disableStreamingAuthorizer
 	)
@@ -386,4 +403,66 @@ func TestNexusInterceptRequest_HeadersSanitization(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, initialHeader, header)
 	require.Equal(t, map[string]string{"ok-header": "ok"}, request.Request.Header)
+}
+
+func TestNexusInterceptRequest_NotFoundAuthorizerError(t *testing.T) {
+	testCases := []struct {
+		name                   string
+		authErr                error
+		exposeAuthorizerErrors bool
+		wantErrType            nexus.HandlerErrorType
+		wantErrMsg             string
+		wantOutcome            string
+		wantErrorLog           bool
+	}{
+		{
+			name:        "marked NotFound preserves message and tags unauthorized",
+			authErr:     authorization.NewNotFoundError(`endpoint "foo" not found`),
+			wantErrType: nexus.HandlerErrorTypeNotFound,
+			wantErrMsg:  `endpoint "foo" not found`,
+			wantOutcome: "unauthorized",
+		},
+		{
+			name:                   "unmarked NotFound with exposeAuthorizerErrors tags internal_auth_error and hides details",
+			authErr:                serviceerror.NewNotFound("internal namespace detail"),
+			exposeAuthorizerErrors: true,
+			wantErrType:            nexus.HandlerErrorTypeNotFound,
+			wantErrMsg:             "not found",
+			wantOutcome:            "internal_auth_error",
+			wantErrorLog:           true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockLogger := log.NewMockLogger(ctrl)
+			if tc.wantErrorLog {
+				mockLogger.EXPECT().Error(gomock.Any(), gomock.Any()).MinTimes(1)
+			}
+
+			oc := newOperationContext(contextOptions{
+				namespaceState: enumspb.NAMESPACE_STATE_REGISTERED,
+				authorizer: funcAuthorizer(func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error) {
+					return authorization.Result{}, tc.authErr
+				}),
+				exposeAuthorizerErrors: tc.exposeAuthorizerErrors,
+				logger:                 mockLogger,
+			})
+
+			err := oc.interceptRequest(context.Background(), &matchingservice.DispatchNexusTaskRequest{}, nexus.Header{})
+			var handlerError *nexus.HandlerError
+			require.ErrorAs(t, err, &handlerError)
+			require.Equal(t, tc.wantErrType, handlerError.Type)
+			require.Equal(t, tc.wantErrMsg, handlerError.Message)
+
+			mh := oc.metricsHandler.(*metricstest.CaptureHandler) //nolint:revive
+			capture := mh.StartCapture()
+			oc.metricsHandler.Counter("test").Record(1)
+			mh.StopCapture(capture)
+			snap := capture.Snapshot()
+			require.Len(t, snap["test"], 1)
+			require.Equal(t, map[string]string{"outcome": tc.wantOutcome}, snap["test"][0].Tags)
+		})
+	}
 }
