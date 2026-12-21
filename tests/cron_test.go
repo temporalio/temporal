@@ -465,7 +465,7 @@ func (s *CronTestClientSuite) TestCronWorkflowCompletionStates() {
 	durationNear(attrs1.FirstWorkflowTaskBackoff.AsDuration(), targetBackoffDuration)
 
 	// wait for first run
-	s.Equal(1, <-wfCh)
+	s.Equal(1, s.Rcv(wfCh))
 	durationNear(time.Since(ts), targetBackoffDuration)
 	ts = time.Now()
 
@@ -487,24 +487,24 @@ func (s *CronTestClientSuite) TestCronWorkflowCompletionStates() {
 	durationNear(attrs2.FirstWorkflowTaskBackoff.AsDuration(), targetBackoffDuration)
 
 	// wait for second run
-	s.Equal(2, <-wfCh)
+	s.Equal(2, s.Rcv(wfCh))
 	durationNear(time.Since(ts), targetBackoffDuration)
 	ts = time.Now()
 
 	// don't bother checking started events for subsequent runs, we covered the important parts already
 
 	// wait for third run
-	s.Equal(3, <-wfCh)
+	s.Equal(3, s.Rcv(wfCh))
 	durationNear(time.Since(ts), targetBackoffDuration)
 	ts = time.Now()
 
 	// wait for fourth run (third one waits for timeout after 5s, so will run after 6s)
-	s.Equal(4, <-wfCh)
+	s.Equal(4, s.Rcv(wfCh))
 	durationNear(time.Since(ts), 2*targetBackoffDuration)
 	ts = time.Now()
 
 	// wait for fifth run
-	s.Equal(5, <-wfCh)
+	s.Equal(5, s.Rcv(wfCh))
 	durationNear(time.Since(ts), targetBackoffDuration)
 
 	// let fifth run finish and sixth get scheduled

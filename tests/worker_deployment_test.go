@@ -2154,7 +2154,7 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersio
 	}
 
 	for range versions {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			// DeadlineExceeded and ResourceExhausted are expected errors since there could be more
@@ -2198,7 +2198,7 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_SameVersion_NoU
 	}
 
 	for range 10 {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			// DeadlineExceeded and ResourceExhausted are expected errors since there could be more
@@ -2281,7 +2281,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersio
 	}
 
 	for range versions {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			// DeadlineExceeded and ResourceExhausted are expected errors since there could be more
@@ -2326,7 +2326,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_SameVersion_NoU
 	}
 
 	for range 10 {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			// DeadlineExceeded and ResourceExhausted are expected errors since there could be more
@@ -2571,7 +2571,7 @@ func (s *WorkerDeploymentSuite) testConcurrentRequestsResourceExhausted(
 
 	// Expect ResourceExhausted errors to be converted to Internal errors with the appropriate message
 	for range versions {
-		err := <-errChan
+		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
 			case *serviceerror.ResourceExhausted:

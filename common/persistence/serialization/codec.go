@@ -60,6 +60,16 @@ func Encode(m proto.Message, options ...EncodeOption) (*commonpb.DataBlob, error
 	return encodeBlob(m, encodingTypeFromEnv(), options...)
 }
 
+// EncodeWithEncoding encodes the given proto message using the given encoding, ignoring the
+// `TEMPORAL_TEST_DATA_ENCODING` environment variable. Use it to re-encode data in the encoding it arrived in.
+func EncodeWithEncoding(
+	m proto.Message,
+	encoding enumspb.EncodingType,
+	options ...EncodeOption,
+) (*commonpb.DataBlob, error) {
+	return encodeBlob(m, encoding, options...)
+}
+
 func encodeBlob(
 	m proto.Message,
 	encoding enumspb.EncodingType,
