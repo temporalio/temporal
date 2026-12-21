@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package temporal.api.protometa.v1;
+
+option go_package = "go.temporal.io/api/protometa/v1;protometa";
+
+import "google/protobuf/descriptor.proto";
+
+// Deliberately different numbers from the real API: detection must use the schema.
+extend google.protobuf.FieldOptions { string draft = 50101; }
+extend google.protobuf.MessageOptions { string draft_message = 50102; }
+extend google.protobuf.MethodOptions { string draft_method = 50106; }

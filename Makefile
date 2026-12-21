@@ -209,8 +209,13 @@ PROTOC_GEN_GO_GRPC = $(call mise-tool,protoc-gen-go-grpc,go:google.golang.org/gr
 PROTOC_GEN_GO_HELPERS = $(shell go tool -n protoc-gen-go-helpers)
 SHELLCHECK = $(call mise-tool,shellcheck,shellcheck)
 
+DRAFTAPI := $(ROOT)/.bin/draftapi
+$(DRAFTAPI): cmd/tools/draftapi/main.go $(wildcard tools/draftapi/*.go) go.mod go.sum
+	@mkdir -p $(dir $@)
+	go build -o $@ ./cmd/tools/draftapi
+
 ##### Proto #####
-$(API_BINPB): go.mod go.sum $(PROTO_FILES)
+$(API_BINPB): go.mod go.sum $(PROTO_FILES) $(wildcard common/draft/testfixture/*.proto)
 	@printf $(COLOR) "Generating proto dependencies image..."
 	@./cmd/tools/getproto/run.sh --out $@
 
@@ -238,7 +243,7 @@ protoc: $(API_BINPB)
 		-protoc-gen-go-helpers-bin=$(PROTOC_GEN_GO_HELPERS) \
 		$(PROTO_DIRS)
 
-proto-codegen:
+proto-codegen: $(API_BINPB)
 	@printf $(COLOR) "Generate service clients..."
 	@go generate -run genrpcwrappers ./client/...
 	@printf $(COLOR) "Generate server interceptors..."
@@ -247,6 +252,8 @@ proto-codegen:
 	@go generate -run genroutingkeyextractor ./common/rpc/interceptor/...
 	@printf $(COLOR) "Generate search attributes helpers..."
 	@go generate -run gensearchattributehelpers ./common/searchattribute/...
+	@printf $(COLOR) "Generate draft omission fixtures..."
+	@API_BINPB=$(abspath $(API_BINPB)) PROTOC_GEN_GO=$(abspath $(PROTOC_GEN_GO)) go generate ./common/draft/testfixture
 
 update-go-api:
 	@printf $(COLOR) "Update go.temporal.io/api@master..."
@@ -304,7 +311,7 @@ lint-actions:
 	@printf $(COLOR) "Linting GitHub actions..."
 	@mise exec shellcheck -- $(ACTIONLINT)
 
-.PHONY: lint-code lint-code-fast
+.PHONY: lint-code lint-code-fast lint-draft-api
 # --new-from-rev filters reported issues _after_ analysis; this target also reduces package inputs _before_ analysis.
 lint-code-fast:
 	@if ! git rev-parse --verify --quiet "$(GOLANGCI_LINT_BASE_REV)^{commit}" >/dev/null; then \
@@ -315,7 +322,7 @@ lint-code-fast:
 	targets=$$({ \
 		git diff --no-renames --name-only "$$base" -- '*.go'; \
 		git ls-files --others --exclude-standard -- '*.go'; \
-	} | sed 's|^|./|; s|/[^/]*$$||' | sort -u \
+	} | sed '/\/testdata\//d; s|^|./|; s|/[^/]*$$||' | sort -u \
 	  | grep -v "^\./common/testx/" \
 	  | while read -r dir; do [ -d "$$dir" ] && printf '%s ' "$$dir"; done); \
 	if [ -z "$$targets" ]; then \
@@ -342,6 +349,10 @@ lint-code: $(GOLANGCI_LINT)
 	$(call lint-go,$(ALL_TEST_TAGS),$(LINT_CODE_TARGETS))
 	@printf $(COLOR) "Linting code with temporal_minimal..."
 	$(call lint-go,$(MINIMAL_TEST_TAGS),$(MINIMAL_VARIANT_DIRS))
+	@$(MAKE) lint-draft-api
+
+lint-draft-api: $(DRAFTAPI)
+	@go vet -tags $(ALL_TEST_TAGS) -vettool="$(DRAFTAPI)" $(LINT_CODE_TARGETS)
 
 $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
