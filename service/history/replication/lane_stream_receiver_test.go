@@ -18,15 +18,10 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
-	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type laneStreamReceiverSuite struct {
@@ -79,7 +74,6 @@ func (s *laneStreamReceiverSuite) SetupTest() {
 		LowPriorityTaskScheduler:  s.taskScheduler,
 		MetricsHandler:            metrics.NoopMetricsHandler,
 		Logger:                    log.NewTestLogger(),
-		ThrottledLogger:           log.NewTestLogger(),
 		DLQWriter:                 NoopDLQWriter{},
 	}
 	processToolBox.Config.ReplicationStreamSyncStatusDuration = dynamicconfig.GetDurationPropertyFn(5 * time.Millisecond)
@@ -89,7 +83,6 @@ func (s *laneStreamReceiverSuite) SetupTest() {
 		NewExecutableTaskConverter(processToolBox),
 		NewClusterShardKey(rand.Int31(), rand.Int31()),
 		NewClusterShardKey(rand.Int31(), rand.Int31()),
-		NewNoopLaneFeedbackProvider(),
 	)
 	s.clusterMetadata.EXPECT().GetAllClusterInfo().Return(
 		map[string]cluster.ClusterInformation{
@@ -496,143 +489,6 @@ func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_ReportsRetiredLaneU
 	s.Empty(s.stream.requests[1].GetSyncReplicationState().LaneStates)
 }
 
-func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_ReportsThrottledNamespaces() {
-	s.streamReceiver.receiverMode = ReceiverModeTieredStack
-	feedback := NewMockLaneFeedbackProvider(s.controller)
-	feedback.EXPECT().ThrottledNamespaceIDs(LaneFeedbackStream{Source: s.streamReceiver.serverShardKey, Target: s.streamReceiver.clientShardKey}).Return([]string{"ns-hot-a", "ns-hot-b"})
-	s.streamReceiver.laneFeedback = feedback
-	watermarkInfo := &WatermarkInfo{Watermark: 10, Timestamp: time.Unix(0, 1000)}
-	s.highPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
-	s.lowPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
-	s.receiverFlowController.EXPECT().GetFlowControlInfo(enumsspb.TASK_PRIORITY_HIGH).Return(FlowControlInfo{Command: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME})
-	s.receiverFlowController.EXPECT().GetFlowControlInfo(enumsspb.TASK_PRIORITY_LOW).Return(FlowControlInfo{Command: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME})
-	s.highPriorityTaskTracker.EXPECT().Size().Return(0).AnyTimes()
-	s.lowPriorityTaskTracker.EXPECT().Size().Return(0).AnyTimes()
-
-	_, err := s.streamReceiver.ackMessage(s.stream)
-	s.NoError(err)
-	s.Len(s.stream.requests, 1)
-	state := s.stream.requests[0].GetSyncReplicationState()
-	s.Equal([]string{"ns-hot-a", "ns-hot-b"}, state.ThrottleHighNamespaceIds)
-	// Without lane support, the receiver reports no lane limit or feedback.
-	s.Zero(state.MaxLanes)
-	s.Nil(state.LaneFeedback)
-}
-
-func (s *laneStreamReceiverSuite) TestAckMessage_LanesEnabled_ReportsLaneLimitAndFeedback() {
-	small, err := anypb.New(timestamppb.New(time.Unix(1, 0)))
-	s.NoError(err)
-	large, err := anypb.New(wrapperspb.Bytes(make([]byte, 4096)))
-	s.NoError(err)
-	dc := dynamicconfig.NewMemoryClient()
-	s.streamReceiver.Config.ReplicationStreamReceiverLaneFeedbackMaxBytes = dynamicconfig.ReplicationStreamReceiverLaneFeedbackMaxBytes.Get(
-		dynamicconfig.NewCollection(dc, log.NewNoopLogger()),
-	)
-	laneWatermark := WatermarkInfo{Watermark: 5, Timestamp: time.Unix(0, 500)}
-	laneTracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "lane-a", false)
-	s.NoError(err)
-	laneTracker.TrackTasks(laneWatermark)
-	s.streamReceiver.finishLaneBatch("lane-a", false)
-	for _, tc := range []struct {
-		name       string
-		maxBytes   int
-		useDefault bool
-		feedback   *anypb.Any
-		expected   *anypb.Any
-		dropped    bool
-	}{
-		{name: "DefaultAllowsSmallFeedback", useDefault: true, feedback: small, expected: small},
-		{name: "DefaultDropsLargeFeedback", useDefault: true, feedback: large, dropped: true},
-		{name: "RaisedLimitAllowsLargeFeedback", maxBytes: 8192, feedback: large, expected: large},
-		{name: "ExactLimitIncludesAnyEnvelope", maxBytes: proto.Size(large), feedback: large, expected: large},
-		{name: "OneByteOverLimit", maxBytes: proto.Size(large) - 1, feedback: large, dropped: true},
-		{name: "LoweredLimitDropsSmallFeedback", maxBytes: proto.Size(small) - 1, feedback: small, dropped: true},
-		{name: "ZeroDisablesFeedback", feedback: small},
-		{name: "NegativeDisablesFeedback", maxBytes: -1, feedback: small},
-		{name: "ReenabledOnSameReceiver", maxBytes: 8192, feedback: large, expected: large},
-		{name: "NilFeedback", maxBytes: 4096},
-	} {
-		s.Run(tc.name, func() {
-			t := s.T()
-			maxBytes := 4096
-			if !tc.useDefault {
-				maxBytes = tc.maxBytes
-				revert := dc.OverrideSetting(dynamicconfig.ReplicationStreamReceiverLaneFeedbackMaxBytes, maxBytes)
-				defer revert()
-			}
-			s.stream.requests = nil
-			s.streamReceiver.receiverMode = ReceiverModeTieredStack
-			s.streamReceiver.lanesEnabled = true
-			s.streamReceiver.maxLanes = 7
-			metricsHandler := metricstest.NewCaptureHandler()
-			capture := metricsHandler.StartCapture()
-			defer metricsHandler.StopCapture(capture)
-			s.streamReceiver.MetricsHandler = metricsHandler
-			feedback := NewMockLaneFeedbackProvider(gomock.NewController(t))
-			feedback.EXPECT().ThrottledNamespaceIDs(LaneFeedbackStream{Source: s.streamReceiver.serverShardKey, Target: s.streamReceiver.clientShardKey}).Return(nil)
-			if maxBytes > 0 {
-				feedback.EXPECT().Feedback(LaneFeedbackStream{Source: s.streamReceiver.serverShardKey, Target: s.streamReceiver.clientShardKey}, maxBytes).Return(tc.feedback)
-			}
-			s.streamReceiver.laneFeedback = feedback
-			// The drop is logged through the throttled logger: an oversized payload repeats on every ack.
-			throttledLogger := log.NewMockLogger(gomock.NewController(t))
-			if tc.dropped {
-				throttledLogger.EXPECT().Warn("Dropping replication lane feedback larger than the configured limit.", gomock.Any())
-			}
-			s.streamReceiver.throttledLogger = throttledLogger
-			watermarkInfo := &WatermarkInfo{Watermark: 10, Timestamp: time.Unix(0, 1000)}
-			s.highPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
-			s.lowPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
-			s.receiverFlowController.EXPECT().GetFlowControlInfo(enumsspb.TASK_PRIORITY_HIGH).Return(FlowControlInfo{Command: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME})
-			s.receiverFlowController.EXPECT().GetFlowControlInfo(enumsspb.TASK_PRIORITY_LOW).Return(FlowControlInfo{Command: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME})
-			s.highPriorityTaskTracker.EXPECT().Size().Return(0).AnyTimes()
-			s.lowPriorityTaskTracker.EXPECT().Size().Return(0).AnyTimes()
-
-			_, err := s.streamReceiver.ackMessage(s.stream)
-			require.NoError(t, err)
-			require.Len(t, s.stream.requests, 1)
-			state := s.stream.requests[0].GetSyncReplicationState()
-			protorequire.ProtoEqual(t, &replicationspb.SyncReplicationState{
-				InclusiveLowWatermark:     laneWatermark.Watermark,
-				InclusiveLowWatermarkTime: timestamppb.New(laneWatermark.Timestamp),
-				HighPriorityState: &replicationspb.ReplicationState{
-					InclusiveLowWatermark:     watermarkInfo.Watermark,
-					InclusiveLowWatermarkTime: timestamppb.New(watermarkInfo.Timestamp),
-					FlowControlCommand:        enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME,
-				},
-				LowPriorityState: &replicationspb.ReplicationState{
-					InclusiveLowWatermark:     watermarkInfo.Watermark,
-					InclusiveLowWatermarkTime: timestamppb.New(watermarkInfo.Timestamp),
-					FlowControlCommand:        enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME,
-				},
-				LaneStates: map[string]*replicationspb.ReplicationState{
-					"lane-a": {
-						InclusiveLowWatermark:     laneWatermark.Watermark,
-						InclusiveLowWatermarkTime: timestamppb.New(laneWatermark.Timestamp),
-					},
-				},
-				LaneProtocolVersion: replicationLaneProtocolVersion,
-				MaxLanes:            7,
-				LaneFeedback:        tc.expected,
-			}, state)
-			recordings := capture.SnapshotMetric(metrics.ReplicationLaneFeedbackDropped.Name())
-			if tc.dropped {
-				fromCluster := metrics.FromClusterIDTag(s.streamReceiver.serverShardKey.ClusterID)
-				toCluster := metrics.ToClusterIDTag(s.streamReceiver.clientShardKey.ClusterID)
-				require.Equal(t, []*metricstest.CapturedRecording{{
-					Value: int64(1),
-					Tags: map[string]string{
-						fromCluster.Key: fromCluster.Value,
-						toCluster.Key:   toCluster.Value,
-					},
-				}}, recordings)
-			} else {
-				require.Empty(t, recordings)
-			}
-		})
-	}
-}
-
 func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_MaxLanes() {
 	s.streamReceiver.maxLanes = 2
 	_, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "lane-a", false)
@@ -733,18 +589,20 @@ func (s *laneStreamReceiverSuite) TestAckMessage_SyncStatus_ReceiverModeTieredSt
 
 func (s *laneStreamReceiverSuite) TestAckMessage_LaneProtocolVersion() {
 	for _, tc := range []struct {
-		name            string
-		lanesEnabled    bool
-		receiverMode    ReceiverMode
-		expectedVersion int32
+		name             string
+		lanesEnabled     bool
+		receiverMode     ReceiverMode
+		expectedVersion  int32
+		expectedMaxLanes int32
 	}{
-		{name: "LanesDisabled", lanesEnabled: false, receiverMode: ReceiverModeTieredStack, expectedVersion: 0},
-		{name: "LanesEnabled", lanesEnabled: true, receiverMode: ReceiverModeTieredStack, expectedVersion: replicationLaneProtocolVersion},
-		{name: "LanesEnabledSingleStack", lanesEnabled: true, receiverMode: ReceiverModeSingleStack, expectedVersion: 0},
+		{name: "LanesDisabled", lanesEnabled: false, receiverMode: ReceiverModeTieredStack},
+		{name: "LanesEnabled", lanesEnabled: true, receiverMode: ReceiverModeTieredStack, expectedVersion: replicationLaneProtocolVersion, expectedMaxLanes: 7},
+		{name: "LanesEnabledSingleStack", lanesEnabled: true, receiverMode: ReceiverModeSingleStack},
 	} {
 		s.Run(tc.name, func() {
 			s.stream.requests = nil
 			s.streamReceiver.lanesEnabled = tc.lanesEnabled
+			s.streamReceiver.maxLanes = 7
 			s.streamReceiver.receiverMode = tc.receiverMode
 			watermarkInfo := &WatermarkInfo{Watermark: 10, Timestamp: time.Unix(0, 10)}
 			s.highPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
@@ -762,6 +620,8 @@ func (s *laneStreamReceiverSuite) TestAckMessage_LaneProtocolVersion() {
 			s.Len(s.stream.requests, 1)
 			state := s.stream.requests[0].GetSyncReplicationState()
 			s.Equal(tc.expectedVersion, state.GetLaneProtocolVersion())
+			// The lane limit is advertised only with lane support.
+			s.Equal(tc.expectedMaxLanes, state.GetMaxLanes())
 			s.False(state.GetSupportsNamespaceIsolation())
 		})
 	}
