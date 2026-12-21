@@ -57,10 +57,7 @@ func (s *stringSet) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 }
 
 func (s *stringSet) Update(_ chasm.MutableContext, mutation Mutation[string]) error {
-	if mutation.IsEmpty() {
-		return nil
-	}
-	keys := make(map[string]struct{}, len(s.Keys)+len(mutation.Add))
+	keys := make(map[string]struct{}, len(s.Keys))
 	for _, key := range s.Keys {
 		keys[string(key)] = struct{}{}
 	}
@@ -70,13 +67,10 @@ func (s *stringSet) Update(_ chasm.MutableContext, mutation Mutation[string]) er
 	for _, key := range mutation.Remove {
 		delete(keys, key)
 	}
-	sorted := slices.Sorted(maps.Keys(keys))
-	if slices.EqualFunc(s.Keys, sorted, func(a []byte, b string) bool { return string(a) == b }) {
-		return nil
-	}
-	s.Keys = make([][]byte, len(sorted))
-	for i, key := range sorted {
-		s.Keys[i] = []byte(key)
+
+	s.Keys = nil
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		s.Keys = append(s.Keys, []byte(key))
 	}
 	return nil
 }
