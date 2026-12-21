@@ -19,8 +19,6 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/testing/testhooks"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -40,7 +38,6 @@ type laneStreamReceiver struct {
 	// it tracks at once. Both are fixed for the life of the stream.
 	lanesEnabled bool
 	maxLanes     int
-	laneFeedback LaneFeedbackProvider
 	// lanes holds the state of each replication lane, keyed by the lane ID in
 	// WorkflowReplicationMessages.lane_info and created lazily. Each lane is its own
 	// monotonic stream for the life of the stream connection. A retired lane is
@@ -50,15 +47,14 @@ type laneStreamReceiver struct {
 	lanes       map[string]*receiverLane
 	lanesClosed bool // set by Stop; late-created lanes are pre-cancelled
 	// pausedLanes holds the IDs of the lanes this receiver currently pauses.
-	pausedLanes     map[string]struct{}
-	shutdownChan    channel.ShutdownOnce
-	logger          log.Logger
-	throttledLogger log.Logger
-	stream          Stream
-	taskConverter   ExecutableTaskConverter
-	receiverMode    ReceiverMode
-	flowController  ReceiverFlowController
-	recvSignalChan  chan struct{}
+	pausedLanes    map[string]struct{}
+	shutdownChan   channel.ShutdownOnce
+	logger         log.Logger
+	stream         Stream
+	taskConverter  ExecutableTaskConverter
+	receiverMode   ReceiverMode
+	flowController ReceiverFlowController
+	recvSignalChan chan struct{}
 
 	slowSubmissionMu         sync.RWMutex
 	slowSubmissionTimestamps map[enumsspb.TaskPriority]time.Time
@@ -95,15 +91,14 @@ func newLaneStreamReceiver(
 	taskConverter ExecutableTaskConverter,
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
-	laneFeedback LaneFeedbackProvider,
 ) *laneStreamReceiver {
-	logTags := []tag.Tag{
+	logger := log.With(
+		processToolBox.Logger,
 		tag.SourceCluster(processToolBox.ClusterMetadata.ClusterNameForFailoverVersion(true, int64(serverShardKey.ClusterID))),
 		tag.SourceShardID(serverShardKey.ShardID),
 		tag.ShardID(clientShardKey.ShardID), // client is the local cluster (target cluster, passive cluster)
 		tag.Operation("replication-stream-receiver"),
-	}
-	logger := log.With(processToolBox.Logger, logTags...)
+	)
 	highPriorityTaskTracker := NewExecutableTaskTracker(logger, processToolBox.MetricsHandler)
 	lowPriorityTaskTracker := NewExecutableTaskTracker(logger, processToolBox.MetricsHandler)
 	receiver := &laneStreamReceiver{
@@ -116,12 +111,10 @@ func newLaneStreamReceiver(
 		lowPriorityTaskTracker:  lowPriorityTaskTracker,
 		lanesEnabled:            processToolBox.Config.ReplicationStreamReceiverLanesEnabled(),
 		maxLanes:                processToolBox.Config.ReplicationStreamReceiverMaxLanes(),
-		laneFeedback:            laneFeedback,
 		lanes:                   make(map[string]*receiverLane),
 		pausedLanes:             make(map[string]struct{}),
 		shutdownChan:            channel.NewShutdownOnce(),
 		logger:                  logger,
-		throttledLogger:         log.With(processToolBox.ThrottledLogger, logTags...),
 		stream: newStream(
 			processToolBox,
 			clientShardKey,
@@ -211,10 +204,6 @@ func (r *laneStreamReceiver) Key() ClusterShardKeyPair {
 		Client: r.clientShardKey,
 		Server: r.serverShardKey,
 	}
-}
-
-func (r *laneStreamReceiver) feedbackStream() LaneFeedbackStream {
-	return LaneFeedbackStream{Source: r.serverShardKey, Target: r.clientShardKey}
 }
 
 func (r *laneStreamReceiver) sendEventLoop() error {
@@ -353,11 +342,7 @@ func (r *laneStreamReceiver) ackMessage(
 		return 0, NewStreamError("InclusiveLowWaterMark is not set", serviceerror.NewInternal("Invalid inclusive low watermark"))
 	}
 
-	var throttleHighNamespaceIDs []string
-	if receiverMode == ReceiverModeTieredStack {
-		throttleHighNamespaceIDs = r.laneFeedback.ThrottledNamespaceIDs(r.feedbackStream())
-	}
-	laneProtocolVersion, maxLanes, laneFeedback := r.laneAckFields(receiverMode)
+	laneProtocolVersion, maxLanes := r.laneAckFields(receiverMode)
 	err := stream.Send(&adminservice.StreamWorkflowReplicationMessagesRequest{
 		Attributes: &adminservice.StreamWorkflowReplicationMessagesRequest_SyncReplicationState{
 			SyncReplicationState: &replicationspb.SyncReplicationState{
@@ -365,10 +350,8 @@ func (r *laneStreamReceiver) ackMessage(
 				InclusiveLowWatermarkTime: timestamppb.New(inclusiveLowWaterMarkTime),
 				HighPriorityState:         highPriorityWatermark,
 				LowPriorityState:          lowPriorityWatermark,
-				ThrottleHighNamespaceIds:  throttleHighNamespaceIDs,
 				LaneStates:                laneStates,
 				LaneProtocolVersion:       laneProtocolVersion,
-				LaneFeedback:              laneFeedback,
 				MaxLanes:                  maxLanes,
 			},
 		},
@@ -446,16 +429,6 @@ func (r *laneStreamReceiver) processMessages(
 		if err != nil {
 			// Todo: Change to write Tasks to DLQ. As resend task will not help here
 			return NewStreamError("ReplicationTask wrong priority", err)
-		}
-
-		if priority == enumsspb.TASK_PRIORITY_HIGH {
-			// Feed the provider every HIGH task, including lane tasks, so an isolated
-			// namespace stays observable and can be released once its rate drops.
-			for _, task := range convertedTasks {
-				if nsID := task.ReplicationTask().GetRawTaskInfo().GetNamespaceId(); nsID != "" {
-					r.laneFeedback.RecordTask(r.feedbackStream(), nsID)
-				}
-			}
 		}
 
 		submissionThreshold := r.Config.ReplicationReceiverSlowSubmissionLatencyThreshold()
@@ -785,30 +758,13 @@ func (r *laneStreamReceiver) setReceiverMode(priority enumsspb.TaskPriority) {
 }
 
 // laneAckFields returns the lane fields of an ack: the lane protocol version this receiver
-// advertises, the most lanes it accepts, and its lane feedback. They are all zero when it
-// accepts no lanes. Feedback larger than ReplicationStreamReceiverLaneFeedbackMaxBytes is
-// dropped and counted.
-func (r *laneStreamReceiver) laneAckFields(receiverMode ReceiverMode) (version int32, maxLanes int32, feedback *anypb.Any) {
+// advertises and the most lanes it accepts. Both are zero when it accepts no lanes.
+func (r *laneStreamReceiver) laneAckFields(receiverMode ReceiverMode) (version int32, maxLanes int32) {
 	version = r.laneProtocolVersion(receiverMode)
 	if version == 0 {
-		return 0, 0, nil
+		return 0, 0
 	}
-	maxLanes = int32(r.maxLanes)
-	maxBytes := r.Config.ReplicationStreamReceiverLaneFeedbackMaxBytes()
-	if maxBytes <= 0 {
-		return version, maxLanes, nil
-	}
-	feedback = r.laneFeedback.Feedback(r.feedbackStream(), maxBytes)
-	if size := proto.Size(feedback); size > maxBytes {
-		metrics.ReplicationLaneFeedbackDropped.With(r.MetricsHandler).Record(
-			1,
-			metrics.FromClusterIDTag(r.serverShardKey.ClusterID),
-			metrics.ToClusterIDTag(r.clientShardKey.ClusterID),
-		)
-		r.throttledLogger.Warn("Dropping replication lane feedback larger than the configured limit.", tag.NewInt("size", size), tag.NewInt("limit", maxBytes))
-		return version, maxLanes, nil
-	}
-	return version, maxLanes, feedback
+	return version, int32(r.maxLanes)
 }
 
 // laneProtocolVersion is the replication lane protocol version this receiver advertises.
@@ -823,9 +779,6 @@ func (r *laneStreamReceiver) laneProtocolVersion(receiverMode ReceiverMode) int3
 // messageLaneID returns the lane ID of a batch, or an empty string for a batch on a
 // default lane. It rejects lane metadata this receiver has not advertised support for.
 func (r *laneStreamReceiver) messageLaneID(messages *replicationspb.WorkflowReplicationMessages) (string, error) {
-	if messages.GetIsolatedNamespaceId() != "" || messages.GetRetireIsolatedLane() {
-		return "", serviceerror.NewInvalidArgument("namespace isolation lanes are not supported by this receiver")
-	}
 	laneInfo := messages.GetLaneInfo()
 	if laneInfo == nil {
 		return "", nil

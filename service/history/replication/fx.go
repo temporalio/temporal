@@ -42,9 +42,6 @@ type (
 
 var Module = fx.Provide(
 	NewTaskFetcherFactory,
-	func() NamespaceThrottler {
-		return NoopNamespaceThrottler{}
-	},
 	func(m persistence.ExecutionManager) ExecutionManager {
 		return m
 	},
@@ -71,7 +68,6 @@ var Module = fx.Provide(
 	NewStreamSenderFactory,
 	NewStreamReceiverFactory,
 	NewManualLaneStreamPolicyFactory,
-	NewNoopLaneFeedbackProvider,
 	streamReceiverMonitorProvider,
 	eagerNamespaceRefresherProvider,
 	sequentialTaskQueueFactoryProvider,
