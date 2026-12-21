@@ -112,6 +112,7 @@ func (uds *userDataStore) ListTaskQueueUserDataEntries(ctx context.Context, requ
 		NamespaceID:       namespaceID,
 		LastTaskQueueName: lastQueueName,
 		Limit:             request.PageSize,
+		OrderByName:       request.OrderByName,
 	})
 	if err != nil {
 		return nil, serviceerror.NewUnavailablef("ListTaskQueueUserDataEntries operation failed. Failed to get rows. Error: %v", err)

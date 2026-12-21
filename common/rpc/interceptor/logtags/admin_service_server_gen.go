@@ -178,6 +178,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.ListQueuesResponse:
 		return nil
+	case *adminservice.ListTaskQueueUserDataEntriesRequest:
+		return nil
+	case *adminservice.ListTaskQueueUserDataEntriesResponse:
+		return nil
 	case *adminservice.MergeDLQMessagesRequest:
 		return nil
 	case *adminservice.MergeDLQMessagesResponse:
@@ -250,6 +254,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 			tag.WorkflowRunID(r.GetExecution().GetRunId()),
 		}
 	case *adminservice.SyncWorkflowStateResponse:
+		return nil
+	case *adminservice.VerifyTaskQueueUserDataMigrationRequest:
+		return nil
+	case *adminservice.VerifyTaskQueueUserDataMigrationResponse:
 		return nil
 	default:
 		return nil

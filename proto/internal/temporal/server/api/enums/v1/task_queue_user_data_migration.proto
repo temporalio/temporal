@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package temporal.server.api.enums.v1;
+
+option go_package = "go.temporal.io/server/api/enums/v1;enums";
+
+// Result of comparing a task queue family's legacy user data with its CHASM UserData component.
+enum TaskQueueUserDataMigrationState {
+  TASK_QUEUE_USER_DATA_MIGRATION_STATE_UNSPECIFIED = 0;
+  // Neither store holds a migrated per-type payload for this family.
+  TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY = 1;
+  // The migrated payloads match and the clocks agree when the legacy clock is present.
+  TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH = 2;
+  // The CHASM component exists but its migrated fields differ from legacy storage.
+  TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISMATCH = 3;
+  // Legacy storage holds migrated data but the CHASM execution or its UserData component is missing.
+  TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING = 4;
+}

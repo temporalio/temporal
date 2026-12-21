@@ -27,6 +27,7 @@ var (
 	FlagContextTimeoutAlias        = []string{"ct"}
 	FlagCluster                    = "cluster"
 	FlagTargetCluster              = "target-cluster"
+	FlagPopulate                   = "populate"
 	FlagPageSize                   = "pagesize"
 	FlagFrom                       = "from"
 	FlagPrintFullyDetail           = "print-full"

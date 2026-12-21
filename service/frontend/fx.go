@@ -17,6 +17,7 @@ import (
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/chasm/lib/taskqueue"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
 	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -896,6 +897,7 @@ func AdminHandlerProvider(
 	repairPolicy nsreplication.RepairPolicy,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	metricsHandler metrics.Handler,
+	taskQueueUserDataChasmClient chasmtaskqueuepb.TaskQueueUserDataServiceClient,
 	namespaceDLQHandler nsreplication.DLQMessageHandler,
 	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
 	deliveryPolicy nsreplication.DeliveryPolicy,
@@ -931,6 +933,7 @@ func AdminHandlerProvider(
 		repairPolicy,
 		schedulerClient,
 		metricsHandler,
+		taskQueueUserDataChasmClient,
 		taskCategoryRegistry,
 		matchingClient,
 		deliveryPolicy,

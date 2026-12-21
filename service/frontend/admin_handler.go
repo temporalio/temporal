@@ -38,6 +38,9 @@ import (
 	"go.temporal.io/server/chasm"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	chasmtaskqueue "go.temporal.io/server/chasm/lib/taskqueue"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+	taskqueuemigration "go.temporal.io/server/chasm/lib/taskqueue/migration"
 	"go.temporal.io/server/chasm/lib/workflow"
 	serverClient "go.temporal.io/server/client"
 	"go.temporal.io/server/client/admin"
@@ -82,6 +85,8 @@ const (
 	getNamespaceReplicationMessageBatchSize = 100
 	defaultLastMessageID                    = -1
 	listClustersPageSize                    = 100
+	taskQueueUserDataEntriesDefaultPageSize = 100
+	taskQueueUserDataEntriesMaxPageSize     = 1000
 )
 
 type (
@@ -122,6 +127,7 @@ type (
 		schedulerClient            schedulerpb.SchedulerServiceClient
 		metricsHandler             metrics.Handler
 		namespaceHandler           *namespaceHandler
+		taskQueueUserDataVerifier  *taskqueuemigration.Verifier
 
 		// DEPRECATED: only history service on server side is supposed to
 		// use the following components.
@@ -159,6 +165,7 @@ type (
 		RepairPolicy                        nsreplication.RepairPolicy
 		SchedulerClient                     schedulerpb.SchedulerServiceClient
 		MetricsHandler                      metrics.Handler
+		TaskQueueUserDataChasmClient        chasmtaskqueuepb.TaskQueueUserDataServiceClient
 
 		// DEPRECATED: only history service on server side is supposed to
 		// use the following components.
@@ -225,6 +232,7 @@ func NewAdminHandler(
 		repairPolicy:               args.RepairPolicy,
 		schedulerClient:            args.SchedulerClient,
 		metricsHandler:             args.MetricsHandler,
+		taskQueueUserDataVerifier:  taskqueuemigration.NewVerifier(args.TaskManager, args.TaskQueueUserDataChasmClient),
 	}
 }
 
@@ -1995,6 +2003,99 @@ func (adh *AdminHandler) GetTaskQueueUserData(
 		UserData: perType[int32(request.GetTaskQueueType())],
 		Version:  resp.GetUserData().GetVersion(),
 	}, nil
+}
+
+func (adh *AdminHandler) ListTaskQueueUserDataEntries(
+	ctx context.Context,
+	request *adminservice.ListTaskQueueUserDataEntriesRequest,
+) (_ *adminservice.ListTaskQueueUserDataEntriesResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.Namespace) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+
+	pageSize := int(request.GetPageSize())
+	if pageSize <= 0 {
+		pageSize = taskQueueUserDataEntriesDefaultPageSize
+	}
+	response, err := adh.taskManager.ListTaskQueueUserDataEntries(ctx, &persistence.ListTaskQueueUserDataEntriesRequest{
+		NamespaceID:   namespaceID.String(),
+		PageSize:      min(pageSize, taskQueueUserDataEntriesMaxPageSize),
+		NextPageToken: request.GetNextPageToken(),
+		OrderByName:   true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]*adminservice.ListTaskQueueUserDataEntriesResponse_Entry, len(response.Entries))
+	for i, entry := range response.Entries {
+		entries[i] = &adminservice.ListTaskQueueUserDataEntriesResponse_Entry{
+			TaskQueue:       entry.TaskQueue,
+			HasMigratedData: taskqueuemigration.HasMigratedData(entry.UserData.GetData()),
+		}
+	}
+	return &adminservice.ListTaskQueueUserDataEntriesResponse{
+		Entries:       entries,
+		NextPageToken: response.NextPageToken,
+	}, nil
+}
+
+func (adh *AdminHandler) VerifyTaskQueueUserDataMigration(
+	ctx context.Context,
+	request *adminservice.VerifyTaskQueueUserDataMigrationRequest,
+) (_ *adminservice.VerifyTaskQueueUserDataMigrationResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.Namespace) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+	// Reject partition and sticky names: user data belongs to the task queue family.
+	family, err := tqid.NewTaskQueueFamily(namespaceID.String(), request.GetTaskQueue())
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := adh.taskQueueUserDataVerifier.Verify(ctx, namespaceID.String(), family.Name())
+	if err != nil {
+		return nil, err
+	}
+
+	response := &adminservice.VerifyTaskQueueUserDataMigrationResponse{
+		State:           result.State,
+		DifferingFields: result.DifferingFields,
+		NamespaceId:     namespaceID.String(),
+		ChasmArchetype:  chasmtaskqueue.Archetype,
+		ChasmBusinessId: family.Name(),
+		Legacy: &adminservice.VerifyTaskQueueUserDataMigrationResponse_Snapshot{
+			PerType: taskqueuemigration.MigratedPerType(result.Legacy.GetData().GetPerType()),
+			Clock:   result.Legacy.GetData().GetClock(),
+			Version: result.Legacy.GetVersion(),
+		},
+	}
+	if result.Chasm != nil {
+		response.Chasm = &adminservice.VerifyTaskQueueUserDataMigrationResponse_Snapshot{
+			PerType: taskqueuemigration.MigratedPerType(result.Chasm.GetPerType()),
+			Clock:   result.Chasm.GetClock(),
+			Version: result.Chasm.GetVersion(),
+		}
+	}
+	return response, nil
 }
 
 func (adh *AdminHandler) DeleteWorkflowExecution(

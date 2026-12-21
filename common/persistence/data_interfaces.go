@@ -587,6 +587,9 @@ type (
 		NamespaceID   string
 		PageSize      int
 		NextPageToken []byte
+		// Order SQL pages by the cursor key. Force replication resumes with a page token
+		// and an index within that page, so keep its ordering unchanged across upgrades.
+		OrderByName bool
 	}
 
 	TaskQueueUserDataEntry struct {

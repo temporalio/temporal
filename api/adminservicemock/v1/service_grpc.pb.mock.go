@@ -783,6 +783,26 @@ func (mr *MockAdminServiceClientMockRecorder) ListQueues(ctx, in any, opts ...an
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListQueues", reflect.TypeOf((*MockAdminServiceClient)(nil).ListQueues), varargs...)
 }
 
+// ListTaskQueueUserDataEntries mocks base method.
+func (m *MockAdminServiceClient) ListTaskQueueUserDataEntries(ctx context.Context, in *adminservice.ListTaskQueueUserDataEntriesRequest, opts ...grpc.CallOption) (*adminservice.ListTaskQueueUserDataEntriesResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ListTaskQueueUserDataEntries", varargs...)
+	ret0, _ := ret[0].(*adminservice.ListTaskQueueUserDataEntriesResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListTaskQueueUserDataEntries indicates an expected call of ListTaskQueueUserDataEntries.
+func (mr *MockAdminServiceClientMockRecorder) ListTaskQueueUserDataEntries(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTaskQueueUserDataEntries", reflect.TypeOf((*MockAdminServiceClient)(nil).ListTaskQueueUserDataEntries), varargs...)
+}
+
 // MergeDLQMessages mocks base method.
 func (m *MockAdminServiceClient) MergeDLQMessages(ctx context.Context, in *adminservice.MergeDLQMessagesRequest, opts ...grpc.CallOption) (*adminservice.MergeDLQMessagesResponse, error) {
 	m.ctrl.T.Helper()
@@ -1081,6 +1101,26 @@ func (mr *MockAdminServiceClientMockRecorder) SyncWorkflowState(ctx, in any, opt
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, in}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncWorkflowState", reflect.TypeOf((*MockAdminServiceClient)(nil).SyncWorkflowState), varargs...)
+}
+
+// VerifyTaskQueueUserDataMigration mocks base method.
+func (m *MockAdminServiceClient) VerifyTaskQueueUserDataMigration(ctx context.Context, in *adminservice.VerifyTaskQueueUserDataMigrationRequest, opts ...grpc.CallOption) (*adminservice.VerifyTaskQueueUserDataMigrationResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "VerifyTaskQueueUserDataMigration", varargs...)
+	ret0, _ := ret[0].(*adminservice.VerifyTaskQueueUserDataMigrationResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// VerifyTaskQueueUserDataMigration indicates an expected call of VerifyTaskQueueUserDataMigration.
+func (mr *MockAdminServiceClientMockRecorder) VerifyTaskQueueUserDataMigration(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyTaskQueueUserDataMigration", reflect.TypeOf((*MockAdminServiceClient)(nil).VerifyTaskQueueUserDataMigration), varargs...)
 }
 
 // MockAdminService_StreamWorkflowReplicationMessagesClient is a mock of AdminService_StreamWorkflowReplicationMessagesClient interface.
@@ -1800,6 +1840,21 @@ func (mr *MockAdminServiceServerMockRecorder) ListQueues(arg0, arg1 any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListQueues", reflect.TypeOf((*MockAdminServiceServer)(nil).ListQueues), arg0, arg1)
 }
 
+// ListTaskQueueUserDataEntries mocks base method.
+func (m *MockAdminServiceServer) ListTaskQueueUserDataEntries(arg0 context.Context, arg1 *adminservice.ListTaskQueueUserDataEntriesRequest) (*adminservice.ListTaskQueueUserDataEntriesResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListTaskQueueUserDataEntries", arg0, arg1)
+	ret0, _ := ret[0].(*adminservice.ListTaskQueueUserDataEntriesResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListTaskQueueUserDataEntries indicates an expected call of ListTaskQueueUserDataEntries.
+func (mr *MockAdminServiceServerMockRecorder) ListTaskQueueUserDataEntries(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTaskQueueUserDataEntries", reflect.TypeOf((*MockAdminServiceServer)(nil).ListTaskQueueUserDataEntries), arg0, arg1)
+}
+
 // MergeDLQMessages mocks base method.
 func (m *MockAdminServiceServer) MergeDLQMessages(arg0 context.Context, arg1 *adminservice.MergeDLQMessagesRequest) (*adminservice.MergeDLQMessagesResponse, error) {
 	m.ctrl.T.Helper()
@@ -2022,6 +2077,21 @@ func (m *MockAdminServiceServer) SyncWorkflowState(arg0 context.Context, arg1 *a
 func (mr *MockAdminServiceServerMockRecorder) SyncWorkflowState(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncWorkflowState", reflect.TypeOf((*MockAdminServiceServer)(nil).SyncWorkflowState), arg0, arg1)
+}
+
+// VerifyTaskQueueUserDataMigration mocks base method.
+func (m *MockAdminServiceServer) VerifyTaskQueueUserDataMigration(arg0 context.Context, arg1 *adminservice.VerifyTaskQueueUserDataMigrationRequest) (*adminservice.VerifyTaskQueueUserDataMigrationResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "VerifyTaskQueueUserDataMigration", arg0, arg1)
+	ret0, _ := ret[0].(*adminservice.VerifyTaskQueueUserDataMigrationResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// VerifyTaskQueueUserDataMigration indicates an expected call of VerifyTaskQueueUserDataMigration.
+func (mr *MockAdminServiceServerMockRecorder) VerifyTaskQueueUserDataMigration(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyTaskQueueUserDataMigration", reflect.TypeOf((*MockAdminServiceServer)(nil).VerifyTaskQueueUserDataMigration), arg0, arg1)
 }
 
 // mustEmbedUnimplementedAdminServiceServer mocks base method.

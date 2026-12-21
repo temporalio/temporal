@@ -15,12 +15,14 @@ import "temporal/api/taskqueue/v1/message.proto";
 import "temporal/api/version/v1/message.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/server/api/adminservice/v1/message.proto";
+import "temporal/server/api/clock/v1/message.proto";
 import "temporal/server/api/cluster/v1/message.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 import "temporal/server/api/enums/v1/cluster.proto";
 import "temporal/server/api/enums/v1/common.proto";
 import "temporal/server/api/enums/v1/dlq.proto";
 import "temporal/server/api/enums/v1/task.proto";
+import "temporal/server/api/enums/v1/task_queue_user_data_migration.proto";
 import "temporal/server/api/health/v1/message.proto";
 import "temporal/server/api/history/v1/message.proto";
 import "temporal/server/api/namespace/v1/message.proto";
@@ -752,6 +754,65 @@ message GetTaskQueueUserDataRequest {
 message GetTaskQueueUserDataResponse {
   temporal.server.api.persistence.v1.TaskQueueTypeUserData user_data = 1;
   int64 version = 2;
+}
+
+message ListTaskQueueUserDataEntriesRequest {
+  // Namespace name.
+  string namespace = 1;
+  // Maximum rows per page. Defaults to 100 and is capped at 1000.
+  int32 page_size = 2;
+  // Opaque continuation from the previous response. Empty for the first page.
+  bytes next_page_token = 3;
+}
+
+message ListTaskQueueUserDataEntriesResponse {
+  message Entry {
+    reserved 2;
+    reserved "version";
+    // Task queue family name in legacy storage.
+    string task_queue = 1;
+    // Legacy inventory hint only. Even an empty row can have stale data in CHASM.
+    bool has_migrated_data = 3;
+  }
+
+  // All task queue families in this page, including cleared rows.
+  repeated Entry entries = 1;
+  // Empty at the end of the namespace inventory.
+  bytes next_page_token = 2;
+}
+
+message VerifyTaskQueueUserDataMigrationRequest {
+  // Namespace name.
+  string namespace = 1;
+  // Task queue family name.
+  string task_queue = 2;
+}
+
+message VerifyTaskQueueUserDataMigrationResponse {
+  // Migrated user data of one store: the per-type payloads and the HLC.
+  message Snapshot {
+    // Per-type payloads keyed by temporal.api.enums.v1.TaskQueueType, without empty payloads.
+    map<int32, temporal.server.api.persistence.v1.TaskQueueTypeUserData> per_type = 1;
+    // Legacy rows may predate the hybrid logical clock.
+    temporal.server.api.clock.v1.HybridLogicalClock clock = 2;
+    // Store-specific CAS version. Legacy and CHASM versions are independent and are not compared.
+    int64 version = 3;
+  }
+
+  // Outcome of the persisted data comparison.
+  temporal.server.api.enums.v1.TaskQueueUserDataMigrationState state = 1;
+  // Migrated fields that differ, e.g. "per_type[1]" or "clock". Set only for a mismatch.
+  repeated string differing_fields = 2;
+  // Legacy user data read from persistence.
+  Snapshot legacy = 3;
+  // UserData component of the CHASM execution. Unset when the component is missing.
+  Snapshot chasm = 4;
+  // Namespace ID of the CHASM execution.
+  string namespace_id = 5;
+  // Archetype of the task queue root.
+  string chasm_archetype = 6;
+  // Task queue family name used as the execution business ID.
+  string chasm_business_id = 7;
 }
 
 // StartAdminBatchOperationRequest starts an admin batch operation.
