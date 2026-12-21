@@ -3,12 +3,15 @@ package github
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,9 +45,7 @@ func (s *artifactsSuite) TestExtractArtifactFiles() {
 	s.NoError(zipFile.Close())
 
 	outputDir := s.T().TempDir()
-	paths, err := ExtractArtifactFiles(zipPath, outputDir, func(name string) bool {
-		return strings.EqualFold(filepath.Ext(name), ".xml")
-	})
+	paths, err := ExtractArtifactFiles(zipPath, outputDir, IsXML)
 	s.NoError(err)
 	s.ElementsMatch([]string{
 		filepath.Join(outputDir, "one.xml"),
@@ -59,7 +60,7 @@ func (s *artifactsSuite) TestExtractArtifactFiles() {
 
 func (s *artifactsSuite) TestExtractArtifactFilesOverwritesFilesWithTheSameBaseName() {
 	zipPath := filepath.Join(s.T().TempDir(), "artifact.zip")
-	s.NoError(os.WriteFile(zipPath, s.zipWithDuplicateBaseNames(), 0o600))
+	s.NoError(os.WriteFile(zipPath, s.zipWithFiles("pkg-one/junit.xml", "pkg-two/junit.xml"), 0o600))
 
 	outputDir := s.T().TempDir()
 	paths, err := ExtractArtifactFiles(zipPath, outputDir, func(string) bool { return true })
@@ -73,7 +74,7 @@ func (s *artifactsSuite) TestExtractArtifactFilesOverwritesFilesWithTheSameBaseN
 
 func (s *artifactsSuite) TestFetchArtifactFilesRejectsDuplicateBaseNamesWithoutRetrying() {
 	s.Synctest(func(s *artifactsSuite) {
-		archive := s.zipWithDuplicateBaseNames()
+		archive := s.zipWithFiles("pkg-one/junit.xml", "pkg-two/junit.xml")
 		attempts := 0
 		client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			attempts++
@@ -123,10 +124,10 @@ func (s *artifactsSuite) TestFetchArtifactFilesRetriesOnlyTransientHTTPFailures(
 	}
 }
 
-func (s *artifactsSuite) zipWithDuplicateBaseNames() []byte {
+func (s *artifactsSuite) zipWithFiles(names ...string) []byte {
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
-	for _, name := range []string{"pkg-one/junit.xml", "pkg-two/junit.xml"} {
+	for _, name := range names {
 		file, err := writer.Create(name)
 		s.NoError(err)
 		_, err = io.WriteString(file, name)
@@ -289,4 +290,127 @@ func (s *artifactsSuite) TestFetchArtifactsRejectsExpiredArtifacts() {
 	s.Nil(paths)
 	_, err = os.Stat(filepath.Join(dir, "1"))
 	s.ErrorIs(err, os.ErrNotExist)
+}
+
+func (s *artifactsSuite) TestFetchRunVariants() {
+	postgres := Artifact{ID: 1, Name: "junit-xml--10--11--1--postgres-shard0"}
+	mysql0 := Artifact{ID: 2, Name: "junit-xml--10--12--1--mysql-shard0"}
+	mysql1 := Artifact{ID: 3, Name: "junit-xml--10--13--1--mysql-shard1"}
+	mysqlRerun := Artifact{ID: 4, Name: "junit-xml--10--14--2--mysql-shard0"}
+	expired := Artifact{ID: 5, Name: "junit-xml--10--15--1--expired-shard0", Expired: true}
+	archive := s.zipWithFiles("reports/junit.xml", "retry.XML", "ignored.txt")
+
+	for _, tc := range []struct {
+		name         string
+		pattern      string
+		artifacts    []Artifact
+		want         []VariantArtifacts
+		wantErr      error
+		wantFetchErr string
+	}{
+		{
+			name:      "no matching artifacts",
+			pattern:   "junit-xml--*",
+			artifacts: []Artifact{{ID: 6, Name: "unrelated"}},
+			wantErr:   ErrNoMatchingArtifacts,
+		},
+		{
+			name:    "invalid pattern",
+			pattern: "junit-xml--*[",
+			wantErr: path.ErrBadPattern,
+		},
+		{
+			name:      "group and sort variants and clean up their files",
+			pattern:   "junit-xml--*",
+			artifacts: []Artifact{mysql1, postgres, mysql0},
+			want: []VariantArtifacts{
+				{Name: "mysql-", Artifacts: []FetchedArtifact{{Artifact: mysql0}, {Artifact: mysql1}}},
+				{Name: "postgres-", Artifacts: []FetchedArtifact{{Artifact: postgres}}},
+			},
+		},
+		{
+			name:      "keep only the latest attempt of each job",
+			pattern:   "junit-xml--*",
+			artifacts: []Artifact{mysqlRerun, mysql0, mysql1},
+			want: []VariantArtifacts{
+				{Name: "mysql-", Artifacts: []FetchedArtifact{{Artifact: mysql1}, {Artifact: mysqlRerun}}},
+			},
+		},
+		{
+			name:      "keep other variants and clean up after a fetch error",
+			pattern:   "junit-xml--*",
+			artifacts: []Artifact{expired, mysql0},
+			want: []VariantArtifacts{
+				{Name: "expired-", Artifacts: []FetchedArtifact{}, Err: errors.New(`artifact "junit-xml--10--15--1--expired-shard0" expired`)},
+				{Name: "mysql-", Artifacts: []FetchedArtifact{{Artifact: mysql0}}},
+			},
+			wantFetchErr: `variant "expired-": artifact "junit-xml--10--15--1--expired-shard0" expired`,
+		},
+	} {
+		s.Run(tc.name, func(s *artifactsSuite) {
+			const listPath = "/repos/owner/repo/actions/runs/10/artifacts"
+			response, err := json.Marshal(map[string][]Artifact{"artifacts": tc.artifacts})
+			s.NoError(err)
+			var requests []string
+			endpoint := testHandlerEndpoint(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.URL.Path)
+				if r.URL.Path == listPath {
+					_, _ = w.Write(response)
+					return
+				}
+				_, _ = w.Write(archive)
+			})
+
+			variants, cleanup, err := endpoint.fetchRunVariants(s.Context(), "owner/repo", 10, tc.pattern, IsXML)
+			defer cleanup()
+			if tc.wantFetchErr == "" {
+				s.ErrorIs(err, tc.wantErr)
+			} else {
+				s.EqualError(err, tc.wantFetchErr)
+			}
+			if tc.wantErr == path.ErrBadPattern {
+				s.Empty(requests)
+				s.Nil(variants)
+				return
+			}
+			wantRequests := []string{listPath}
+			if len(tc.want) != 0 {
+				wantRequests = append(wantRequests, s.checkFetchedVariants(tc.want, variants, cleanup)...)
+			} else {
+				s.Nil(variants)
+			}
+			s.Equal(wantRequests, requests)
+		})
+	}
+}
+
+func (s *artifactsSuite) checkFetchedVariants(want, got []VariantArtifacts, cleanup func()) []string {
+	s.T().Helper()
+	s.Len(got, len(want))
+	paths := got[len(got)-1].Paths()
+	s.NotEmpty(paths)
+	dir := filepath.Dir(filepath.Dir(paths[0]))
+	var requests []string
+	for i, variant := range want {
+		var allPaths []string
+		source := make([]Artifact, 0, len(variant.Artifacts))
+		for j, fetched := range variant.Artifacts {
+			id := strconv.FormatInt(fetched.Artifact.ID, 10)
+			requests = append(requests, "/repos/owner/repo/actions/artifacts/"+id+"/zip")
+			paths := []string{filepath.Join(dir, id, "junit.xml"), filepath.Join(dir, id, "retry.XML")}
+			variant.Artifacts[j].Paths = paths
+			allPaths = append(allPaths, paths...)
+			source = append(source, fetched.Artifact)
+		}
+		s.Equal(allPaths, got[i].Paths())
+		s.Equal(source, got[i].Source())
+		for _, filename := range allPaths {
+			s.FileExists(filename)
+		}
+	}
+	s.Equal(want, got)
+	cleanup()
+	_, err := os.Stat(dir)
+	s.ErrorIs(err, os.ErrNotExist)
+	return requests
 }

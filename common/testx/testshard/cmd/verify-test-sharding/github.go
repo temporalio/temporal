@@ -5,10 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"os"
 	"path"
-	"slices"
 	"strconv"
 
 	"go.temporal.io/testx/github"
@@ -26,36 +23,28 @@ func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, pac
 	if err != nil {
 		return err
 	}
-	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
-	if err != nil {
-		return err
-	}
-	artifacts, err = github.LatestAttemptArtifacts(artifacts, pattern)
-	if err != nil {
-		return err
-	}
-	if len(artifacts) == 0 {
+	variants, cleanup, err := github.FetchRunVariants(ctx, repo, id, pattern, github.IsXML)
+	defer cleanup()
+	if errors.Is(err, github.ErrNoMatchingArtifacts) {
 		return fmt.Errorf("run %d has no artifacts matching %q", id, pattern)
 	}
-	dir, err := os.MkdirTemp("", "verify-test-sharding-*")
-	if err != nil {
+	if err != nil && variants == nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
 
-	return verifyArtifacts(ctx, output, repo, dir, github.GroupByVariant(artifacts), packages, expected)
+	return verifyArtifacts(output, variants, packages, expected)
 }
 
-func verifyArtifacts(ctx context.Context, output io.Writer, repo, dir string, variants map[string][]github.Artifact, packages []string, expected map[string]map[string]bool) error {
+func verifyArtifacts(output io.Writer, variants []github.VariantArtifacts, packages []string, expected map[string]map[string]bool) error {
 	failed := false
 	var readErrors []error
-	for _, variant := range slices.Sorted(maps.Keys(variants)) {
-		reports, err := readArtifacts(ctx, repo, dir, variants[variant])
+	for _, variant := range variants {
+		reports, err := readArtifacts(variant)
 		if err != nil {
-			readErrors = append(readErrors, fmt.Errorf("variant %q: %w", variant, err))
+			readErrors = append(readErrors, fmt.Errorf("variant %q: %w", variant.Name, err))
 			continue
 		}
-		if printVerification(output, variant, reports, packages, expected) != nil {
+		if printVerification(output, variant.Name, reports, packages, expected) != nil {
 			failed = true
 		}
 	}
@@ -68,18 +57,17 @@ func verifyArtifacts(ctx context.Context, output io.Writer, repo, dir string, va
 	return nil
 }
 
-func readArtifacts(ctx context.Context, repo, dir string, artifacts []github.Artifact) ([]shardReport, error) {
-	reports := make([]shardReport, 0, len(artifacts))
-	for _, artifact := range artifacts {
-		paths, err := github.FetchArtifacts(ctx, repo, dir, []github.Artifact{artifact}, isXML)
-		if err != nil {
-			return nil, err
-		}
-		report, err := readShardReport(artifact.Name, paths)
+func readArtifacts(variant github.VariantArtifacts) ([]shardReport, error) {
+	reports := make([]shardReport, 0, len(variant.Artifacts))
+	for _, artifact := range variant.Artifacts {
+		report, err := readShardReport(artifact.Artifact.Name, artifact.Paths)
 		if err != nil {
 			return nil, err
 		}
 		reports = append(reports, report)
+	}
+	if variant.Err != nil {
+		return nil, variant.Err
 	}
 	return reports, nil
 }

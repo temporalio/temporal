@@ -11,8 +11,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 
+	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/junit"
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
@@ -83,7 +83,7 @@ func readDirectories(dirs []string) ([]shardReport, error) {
 			if path == dir && !entry.IsDir() {
 				return fmt.Errorf("%q is not a directory", dir)
 			}
-			if entry.Type().IsRegular() && isXML(path) {
+			if entry.Type().IsRegular() && github.IsXML(path) {
 				paths = append(paths, path)
 			}
 			return nil
@@ -98,10 +98,6 @@ func readDirectories(dirs []string) ([]shardReport, error) {
 		reports = append(reports, report)
 	}
 	return reports, nil
-}
-
-func isXML(path string) bool {
-	return strings.EqualFold(filepath.Ext(path), ".xml")
 }
 
 func readShardReport(name string, paths []string) (shardReport, error) {

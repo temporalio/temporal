@@ -2,18 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path"
 	"slices"
-	"strings"
 
 	"go.temporal.io/testx/github"
 )
-
-var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
 // runResult is what one workflow run says about the sharding units of a lane.
 type runResult struct {
@@ -26,47 +20,32 @@ type runResult struct {
 // runDurations returns the durations of a run's sharding units. With requireAllShards, each
 // variant of the run must have one artifact per shard.
 func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, requireAllShards bool) (runResult, error) {
-	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
-	if err != nil {
+	variants, cleanup, err := github.FetchRunVariants(ctx, repo, id, pattern, github.IsXML)
+	defer cleanup()
+	if err != nil && variants == nil {
 		return runResult{}, err
 	}
-	artifacts, err = github.LatestAttemptArtifacts(artifacts, pattern)
-	if err != nil {
-		return runResult{}, fmt.Errorf("invalid artifact pattern %q: %w", pattern, err)
-	}
-	if len(artifacts) == 0 {
-		return runResult{}, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
-	}
-	dir, err := os.MkdirTemp("", "testshard-run-*")
-	if err != nil {
-		return runResult{}, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
 
 	// A unit is skipped by the shards that do not own it and timed by the one that does, so the
 	// reports of all shards of a variant are read together. Variants, such as databases, run the
 	// same tests with the same assignment, and each gets its own sample of a unit's duration.
 	shards := 0
 	perVariant := make(map[string]map[testUnit]float64)
-	variants := github.GroupByVariant(artifacts)
-	for _, variant := range slices.Sorted(maps.Keys(variants)) {
-		paths, err := github.FetchArtifacts(ctx, repo, dir, variants[variant], func(name string) bool {
-			return strings.EqualFold(path.Ext(name), ".xml")
-		})
-		if err != nil {
-			return runResult{}, err
+	for _, variant := range variants {
+		if variant.Err != nil {
+			return runResult{}, variant.Err
 		}
-		durations, variantShards, err := reportDurations(paths, packages)
+		durations, variantShards, err := reportDurations(variant.Paths(), packages)
 		if err == nil && requireAllShards && variantShards != 0 {
-			err = github.ValidateShardArtifacts(variants[variant], variantShards)
+			err = github.ValidateShardArtifacts(variant.Source(), variantShards)
 		}
 		if err == nil {
 			shards, err = agreeOnShards(shards, variantShards)
 		}
 		if err != nil {
-			return runResult{}, fmt.Errorf("variant %q: %w", variant, err)
+			return runResult{}, fmt.Errorf("variant %q: %w", variant.Name, err)
 		}
-		perVariant[variant] = durations
+		perVariant[variant.Name] = durations
 	}
 	return runResult{shards: shards, variants: perVariant}, nil
 }

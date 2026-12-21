@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -31,6 +32,46 @@ type Artifact struct {
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 	Expired   bool      `json:"expired"`
+}
+
+// ErrNoMatchingArtifacts indicates that no artifacts matched the pattern.
+var ErrNoMatchingArtifacts = errors.New("no matching artifacts")
+
+// FetchedArtifact holds an artifact and the extracted paths in archive order.
+type FetchedArtifact struct {
+	Artifact Artifact
+	Paths    []string
+}
+
+// VariantArtifacts holds the fetched artifacts of a variant in artifact name order.
+type VariantArtifacts struct {
+	Name      string
+	Artifacts []FetchedArtifact
+	// Err is the first download or extraction error for this variant, if any.
+	Err error
+}
+
+// Paths returns all extracted paths in artifact order.
+func (v VariantArtifacts) Paths() []string {
+	var paths []string
+	for _, artifact := range v.Artifacts {
+		paths = append(paths, artifact.Paths...)
+	}
+	return paths
+}
+
+// Source returns the original artifacts in the same order as Artifacts.
+func (v VariantArtifacts) Source() []Artifact {
+	artifacts := make([]Artifact, 0, len(v.Artifacts))
+	for _, artifact := range v.Artifacts {
+		artifacts = append(artifacts, artifact.Artifact)
+	}
+	return artifacts
+}
+
+// IsXML reports whether name has a case-insensitive .xml extension.
+func IsXML(name string) bool {
+	return strings.EqualFold(filepath.Ext(name), ".xml")
 }
 
 // ArtifactName is an artifact name using the repository's
@@ -69,6 +110,10 @@ func ParseArtifactName(name string) (ArtifactName, bool) {
 
 // ListRunArtifacts retrieves artifacts for a GitHub Actions workflow run.
 func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64) ([]Artifact, error) {
+	return api.listRunArtifacts(ctx, repo, githubActionsRunID)
+}
+
+func (a *apiEndpoint) listRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64) ([]Artifact, error) {
 	var artifacts []Artifact
 
 	page := 1
@@ -77,7 +122,7 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 			Artifacts []Artifact `json:"artifacts"`
 		}
 		endpoint := fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=100&page=%d", repo, githubActionsRunID, page)
-		if err := getJSON(ctx, endpoint, &response); err != nil {
+		if err := a.getJSON(ctx, endpoint, &response); err != nil {
 			return nil, fmt.Errorf("failed to fetch artifacts page %d for GitHub Actions run %d: %w", page, githubActionsRunID, err)
 		}
 
@@ -94,6 +139,61 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 	}
 
 	return artifacts, nil
+}
+
+// FetchRunVariants fetches the latest matching artifacts, grouped and sorted by variant name.
+// If a variant fails to download or extract, it returns partial results and an error.
+// Call cleanup to remove temporary files. Cleanup is safe to call even on error.
+func FetchRunVariants(ctx context.Context, repo string, runID int64, pattern string, include func(name string) bool) (variants []VariantArtifacts, cleanup func(), err error) {
+	return api.fetchRunVariants(ctx, repo, runID, pattern, include)
+}
+
+func (a *apiEndpoint) fetchRunVariants(ctx context.Context, repo string, runID int64, pattern string, include func(string) bool) ([]VariantArtifacts, func(), error) {
+	cleanup := func() {}
+	if _, err := path.Match(pattern, ""); err != nil {
+		return nil, cleanup, fmt.Errorf("invalid artifact pattern %q: %w", pattern, err)
+	}
+	artifacts, err := a.listRunArtifacts(ctx, repo, runID)
+	if err != nil {
+		return nil, cleanup, err
+	}
+	artifacts, err = LatestAttemptArtifacts(artifacts, pattern)
+	if err != nil {
+		return nil, cleanup, fmt.Errorf("invalid artifact pattern %q: %w", pattern, err)
+	}
+	if len(artifacts) == 0 {
+		return nil, cleanup, fmt.Errorf("%w for %q", ErrNoMatchingArtifacts, pattern)
+	}
+	dir, err := os.MkdirTemp("", "testshard-run-*")
+	if err != nil {
+		return nil, cleanup, err
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+
+	groups := GroupByVariant(artifacts)
+	variants := make([]VariantArtifacts, 0, len(groups))
+	var fetchErrors []error
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		variant := a.fetchVariant(ctx, repo, dir, name, groups[name], include)
+		variants = append(variants, variant)
+		if variant.Err != nil {
+			fetchErrors = append(fetchErrors, fmt.Errorf("variant %q: %w", name, variant.Err))
+		}
+	}
+	return variants, cleanup, errors.Join(fetchErrors...)
+}
+
+func (a *apiEndpoint) fetchVariant(ctx context.Context, repo, dir, name string, artifacts []Artifact, include func(string) bool) VariantArtifacts {
+	variant := VariantArtifacts{Name: name, Artifacts: make([]FetchedArtifact, 0, len(artifacts))}
+	for _, artifact := range artifacts {
+		paths, err := a.fetchArtifact(ctx, repo, dir, artifact, include)
+		if err != nil {
+			variant.Err = err
+			break
+		}
+		variant.Artifacts = append(variant.Artifacts, FetchedArtifact{Artifact: artifact, Paths: paths})
+	}
+	return variant
 }
 
 // DownloadArtifact downloads a single GitHub Actions artifact zip file.
@@ -280,18 +380,26 @@ func (a *apiEndpoint) fetchArtifactFiles(ctx context.Context, repo string, artif
 func FetchArtifacts(ctx context.Context, repo, dir string, artifacts []Artifact, include func(string) bool) ([]string, error) {
 	var paths []string
 	for _, artifact := range artifacts {
-		if artifact.Expired {
-			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
-		}
-		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
-		if err := os.Mkdir(artifactDir, 0o755); err != nil {
-			return nil, err
-		}
-		files, err := FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, include)
+		files, err := api.fetchArtifact(ctx, repo, dir, artifact, include)
 		if err != nil {
-			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+			return nil, err
 		}
 		paths = append(paths, files...)
 	}
 	return paths, nil
+}
+
+func (a *apiEndpoint) fetchArtifact(ctx context.Context, repo, dir string, artifact Artifact, include func(string) bool) ([]string, error) {
+	if artifact.Expired {
+		return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+	}
+	artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+	if err := os.Mkdir(artifactDir, 0o755); err != nil {
+		return nil, err
+	}
+	files, err := a.fetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, include)
+	if err != nil {
+		return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+	}
+	return files, nil
 }

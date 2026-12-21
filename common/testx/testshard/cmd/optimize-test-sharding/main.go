@@ -145,7 +145,7 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
 		result, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards)
-		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
+		if opts.skipEmptyRuns && errors.Is(err, github.ErrNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
 		}
