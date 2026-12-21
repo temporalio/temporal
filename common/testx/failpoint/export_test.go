@@ -14,9 +14,6 @@ func UndeclaredSwitch(name string) Switch {
 	return Switch{keyBase{name: name}}
 }
 
-// MaxScopes is the number of counters that a key and a rule keep, one for each scope.
-var MaxScopes = maxScopes
-
 // Cutoffs returns the cutoffs that the fire probability and weights make on the draw grid.
 var Cutoffs = cutoffs
 
@@ -28,4 +25,14 @@ const (
 // Draw returns the grid point for the given seed, key name, and execution number.
 func Draw(seed uint64, name string, n uint64) uint64 {
 	return draw(seed, nameMix(name), n)
+}
+
+// ClaimAfter evaluates the predicates of the configured action for arg, runs between, and reports
+// whether the execution could claim a fire without evaluating the predicates again.
+func ClaimAfter[T any](f *Failpoint[T], arg any, between func()) (done bool) {
+	options, revision := f.predicates()
+	matches := options.matches(arg)
+	between()
+	_, _, done = f.claim(revision, matches)
+	return done
 }

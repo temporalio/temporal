@@ -311,32 +311,32 @@ func (tb workerAwaitTB) Fail() { tb.worker.Fail() }
 func (tb workerAwaitTB) FailNow() { tb.worker.FailNow() }
 
 func (tb workerAwaitTB) Errorf(format string, args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Errorf(format, args...)
 }
 
 func (tb workerAwaitTB) Error(args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Error(args...)
 }
 
 func (tb workerAwaitTB) Fatalf(format string, args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Fatalf(format, args...)
 }
 
 func (tb workerAwaitTB) Fatal(args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Fatal(args...)
 }
 
 func (tb workerAwaitTB) Logf(format string, args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Logf(format, args...)
 }
 
 func (tb workerAwaitTB) Log(args ...any) {
-	tb.TB.Helper()
+	tb.Helper()
 	tb.worker.Log(args...)
 }
 

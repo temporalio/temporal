@@ -42,7 +42,8 @@ func (s RuleSet) validate() error {
 // Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
 // key and rule. Each execution of an activated key draws against FireProbability and the weights of
 // its faults. The draws depend only on the seed, the key name and the execution number, so a seed
-// replays the same decisions.
+// replays the same decisions, if the executions of a key arrive in the same order. The number counts
+// the executions of the key under the rule over all scopes that the rule matches.
 // A Rule contains a Matcher, so it cannot be compared with == or used as a map key.
 // Use Rule.Equal to compare rules.
 type Rule struct {
