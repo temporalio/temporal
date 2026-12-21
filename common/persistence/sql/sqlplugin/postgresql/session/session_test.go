@@ -365,6 +365,59 @@ func TestBuildDSN_PropagatesErrorFromBuildDSNAttr(t *testing.T) {
 	require.ErrorContains(t, err, "TLS keyFile is set but TLS certFile is not set")
 }
 
+func TestBuildDSN_UsernameEscaping(t *testing.T) {
+	for _, username := range []string{"entity:serv-abcd", "entity:serv +abcd"} {
+		t.Run(username, func(t *testing.T) {
+			cfg := &config.SQL{
+				User:         username,
+				Password:     "testpass",
+				ConnectAddr:  "localhost:5432",
+				DatabaseName: "testdb",
+			}
+			mockResolver := &mockServiceResolver{addr: "localhost:5432"}
+			result, err := buildDSN(cfg, mockResolver)
+			require.NoError(t, err)
+
+			parsedURL, err := url.Parse(result)
+			require.NoError(t, err)
+			require.Equal(t, username, parsedURL.User.Username(), "username should be properly escaped and parsed")
+
+			parsedPGX, err := pgx.ParseConfig(result)
+			require.NoError(t, err)
+			require.Equal(t, username, parsedPGX.User, "username should round-trip through pgx.ParseConfig")
+		})
+	}
+}
+
+func TestBuildDSN_DatabaseNameEscaping(t *testing.T) {
+	for _, databaseName := range []string{"temporal?x", "temporal#1"} {
+		t.Run(databaseName, func(t *testing.T) {
+			cfg := &config.SQL{
+				User:         "testuser",
+				Password:     "testpass",
+				ConnectAddr:  "localhost:5432",
+				DatabaseName: databaseName,
+				TLS: &auth.TLS{
+					Enabled: true,
+				},
+			}
+			mockResolver := &mockServiceResolver{addr: "localhost:5432"}
+			result, err := buildDSN(cfg, mockResolver)
+			require.NoError(t, err)
+
+			parsedURL, err := url.Parse(result)
+			require.NoError(t, err)
+			require.Equal(t, "/"+databaseName, parsedURL.Path)
+			require.Equal(t, "require", parsedURL.Query().Get("sslmode"))
+			require.Empty(t, parsedURL.Fragment)
+
+			parsedPGX, err := pgx.ParseConfig(result)
+			require.NoError(t, err)
+			require.Equal(t, databaseName, parsedPGX.Database)
+		})
+	}
+}
+
 type mockServiceResolver struct {
 	addr string
 }
