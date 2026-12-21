@@ -2141,6 +2141,7 @@ See DynamicRateLimitingParams comments for more details.`,
 		"history.enableLocalTimersAndActivities",
 		false,
 		`EnableLocalTimersAndActivities lets History offer local execution of timers and regular Activities when it starts a Workflow Task.
+		Enable it only on unversioned queues that do not depend on Matching to enforce Activity dispatch limits or placement.
 		Disabling it stops new offers without revoking offers for tasks already started.`,
 	)
 	WorkflowTaskCompletionBufferTotalSizeLimit = NewGlobalIntSetting(

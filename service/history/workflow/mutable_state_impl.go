@@ -7296,10 +7296,6 @@ func (ms *MutableStateImpl) RetryLocalExecutionActivity(
 	return ms.retryActivity(ai, activityFailure, failureTime)
 }
 
-func (ms *MutableStateImpl) GenerateActivityRetryTasks(ai *persistencespb.ActivityInfo) error {
-	return ms.taskGenerator.GenerateActivityRetryTasks(ai)
-}
-
 func (ms *MutableStateImpl) retryActivity(
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
@@ -7371,9 +7367,8 @@ func (ms *MutableStateImpl) retryActivity(
 		retryMaxInterval = durationpb.New(*delay)
 	}
 
-	localExecution := !failureTime.IsZero()
-	if !localExecution {
-		failureTime = ms.timeSource.Now().UTC()
+	if failureTime.IsZero() {
+		failureTime = ms.Now().UTC()
 	}
 	retryBackoff, retryState := nextBackoffInterval(
 		failureTime,
@@ -7397,10 +7392,8 @@ func (ms *MutableStateImpl) retryActivity(
 		return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
 	}
 
-	if !localExecution {
-		if err := ms.taskGenerator.GenerateActivityRetryTasks(ai); err != nil {
-			return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
-		}
+	if err := ms.taskGenerator.GenerateActivityRetryTasks(ai); err != nil {
+		return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
 	}
 	return enumspb.RETRY_STATE_IN_PROGRESS, nil
 }

@@ -20,13 +20,24 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/testcontext"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestLocalExecutionCompletesInCommandOrder(t *testing.T) {
+type localExecutionSuite struct {
+	parallelsuite.Suite[*localExecutionSuite]
+}
+
+func TestLocalExecution(t *testing.T) {
+	parallelsuite.Run(t, &localExecutionSuite{})
+}
+
+func (s *localExecutionSuite) TestCompletesInCommandOrder() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	result := payloads.EncodeString("found")
 	request := localExecutionCompletion(env, task,
@@ -55,7 +66,7 @@ func TestLocalExecutionCompletesInCommandOrder(t *testing.T) {
 			{WorkflowTime: timestamppb.New(task.GetStartedTime().AsTime().Add(time.Nanosecond))},
 		},
 	}
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Empty(t, response.GetActivityTasks())
 	require.Empty(t, response.GetAdoptedActivityTasks())
@@ -82,7 +93,8 @@ func TestLocalExecutionCompletesInCommandOrder(t *testing.T) {
 	require.Equal(t, []int64{events[9].GetEventId()}, activations[1].GetEventIds())
 }
 
-func TestLocalExecutionCancelsInSameTask(t *testing.T) {
+func (s *localExecutionSuite) TestCancelsInSameTask() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	request := localExecutionCompletion(env, task,
 		startLocalExecutionTimer(time.Hour),
@@ -105,7 +117,7 @@ func TestLocalExecutionCancelsInSameTask(t *testing.T) {
 	request.SdkMetadata = &sdkpb.WorkflowTaskCompletedMetadata{
 		LocalExecutionActivations: []*sdkpb.WorkflowTaskCompletedMetadata_LocalExecutionActivation{{WorkflowTime: task.GetStartedTime()}},
 	}
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Empty(t, response.GetAdoptedActivityTasks())
 	events := localExecutionHistory(t, env, execution)
@@ -120,7 +132,8 @@ func TestLocalExecutionCancelsInSameTask(t *testing.T) {
 		events[3].GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata().GetLocalExecutionActivations()[0].GetEventIds())
 }
 
-func TestLocalExecutionAdoptsAndCancelsLater(t *testing.T) {
+func (s *localExecutionSuite) TestAdoptsAndCancelsLater() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	attempt := localExecutionAttempt(1)
 	attempt.LastHeartbeatTimeOffset = durationpb.New(0)
@@ -130,15 +143,15 @@ func TestLocalExecutionAdoptsAndCancelsLater(t *testing.T) {
 	request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{runningLocalExecutionHandoff("activity", attempt)}
 	request.ForceCreateNewWorkflowTask = true
 	request.ReturnNewWorkflowTask = true
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
 	require.Empty(t, response.GetActivityTasks())
 	adopted := response.GetAdoptedActivityTasks()[0]
 
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.ErrorAs(t, err, new(*serviceerror.NotFound))
-	desc, err := env.FrontendClient().DescribeWorkflowExecution(env.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+	desc, err := env.FrontendClient().DescribeWorkflowExecution(testcontext.For(t), &workflowservice.DescribeWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), Execution: execution,
 	})
 	require.NoError(t, err)
@@ -152,7 +165,7 @@ func TestLocalExecutionAdoptsAndCancelsLater(t *testing.T) {
 	scheduled := events[4]
 	require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, scheduled.GetEventType())
 	require.Equal(t, task.GetStartedTime().AsTime(), events[5].GetEventTime().AsTime())
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), localExecutionCompletion(env, nextTask,
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), localExecutionCompletion(env, nextTask,
 		&commandpb.Command{
 			CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
 			Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
@@ -164,12 +177,12 @@ func TestLocalExecutionAdoptsAndCancelsLater(t *testing.T) {
 		cancelLocalExecutionTimer(),
 	))
 	require.NoError(t, err)
-	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(env.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
+	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(testcontext.For(t), &workflowservice.RecordActivityTaskHeartbeatRequest{
 		Namespace: env.Namespace().String(), TaskToken: adopted.GetTaskToken(), ResourceId: execution.GetWorkflowId(),
 	})
 	require.NoError(t, err)
 	require.True(t, heartbeat.GetCancelRequested())
-	_, err = env.FrontendClient().RespondActivityTaskCanceled(env.Context(), &workflowservice.RespondActivityTaskCanceledRequest{
+	_, err = env.FrontendClient().RespondActivityTaskCanceled(testcontext.For(t), &workflowservice.RespondActivityTaskCanceledRequest{
 		Namespace: env.Namespace().String(), TaskToken: adopted.GetTaskToken(), ResourceId: execution.GetWorkflowId(),
 	})
 	require.NoError(t, err)
@@ -178,15 +191,16 @@ func TestLocalExecutionAdoptsAndCancelsLater(t *testing.T) {
 	require.Contains(t, types, enumspb.EVENT_TYPE_TIMER_CANCELED)
 }
 
-func TestLocalExecutionHandsOffRunningActivityWithCancellationRequested(t *testing.T) {
+func (s *localExecutionSuite) TestHandsOffRunningActivityWithCancellationRequested() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	request := localExecutionCompletion(env, task,
 		scheduleActivityForLocalExecution(queue), requestLocalExecutionActivityCancellation("activity"))
 	request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{runningLocalExecutionHandoff("activity", localExecutionAttempt(5))}
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
-	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(env.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
+	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(testcontext.For(t), &workflowservice.RecordActivityTaskHeartbeatRequest{
 		Namespace:  env.Namespace().String(),
 		TaskToken:  response.GetAdoptedActivityTasks()[0].GetTaskToken(),
 		ResourceId: execution.GetWorkflowId(),
@@ -195,23 +209,24 @@ func TestLocalExecutionHandsOffRunningActivityWithCancellationRequested(t *testi
 	require.True(t, heartbeat.GetCancelRequested())
 }
 
-func TestLocalExecutionCancelCommandCannotTargetAnAdoptedActivity(t *testing.T) {
+func (s *localExecutionSuite) TestCancelCommandCannotTargetAnAdoptedActivity() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	request := localExecutionCompletion(env, task, scheduleActivityForLocalExecution(queue))
 	request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{runningLocalExecutionHandoff("activity", localExecutionAttempt(1))}
 	request.ForceCreateNewWorkflowTask = true
 	request.ReturnNewWorkflowTask = true
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
 	nextTask := response.GetWorkflowTask()
 	require.NotEmpty(t, nextTask.GetTaskToken())
 
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(),
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t),
 		localExecutionCompletion(env, nextTask, requestLocalExecutionActivityCancellation("activity")))
 	require.ErrorContains(t, err, "does not reference a schedule for local execution in this completion")
 
-	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(env.Context(), &workflowservice.RecordActivityTaskHeartbeatRequest{
+	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(testcontext.For(t), &workflowservice.RecordActivityTaskHeartbeatRequest{
 		Namespace:  env.Namespace().String(),
 		TaskToken:  response.GetAdoptedActivityTasks()[0].GetTaskToken(),
 		ResourceId: execution.GetWorkflowId(),
@@ -220,7 +235,7 @@ func TestLocalExecutionCancelCommandCannotTargetAnAdoptedActivity(t *testing.T) 
 	require.False(t, heartbeat.GetCancelRequested())
 }
 
-func TestLocalExecutionPreservesRetry(t *testing.T) {
+func (s *localExecutionSuite) TestPreservesRetry() {
 	for _, tc := range []struct {
 		name  string
 		local bool
@@ -228,7 +243,8 @@ func TestLocalExecutionPreservesRetry(t *testing.T) {
 		{name: "adopt the locally started retry", local: true},
 		{name: "schedule the retry on the server"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *localExecutionSuite) {
+			t := s.T()
 			env, queue, execution, task := startLocalExecutionWorkflow(t)
 			schedule := scheduleActivityForLocalExecution(queue)
 			schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().RetryPolicy = &commonpb.RetryPolicy{
@@ -254,7 +270,7 @@ func TestLocalExecutionPreservesRetry(t *testing.T) {
 				}
 			}
 			request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{handoff}
-			result, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+			result, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 			require.NoError(t, err)
 			var token []byte
 			if tc.local {
@@ -263,7 +279,7 @@ func TestLocalExecutionPreservesRetry(t *testing.T) {
 				token = result.GetAdoptedActivityTasks()[0].GetTaskToken()
 			} else {
 				require.Empty(t, result.GetAdoptedActivityTasks())
-				next, err := env.FrontendClient().PollActivityTaskQueue(env.Context(), &workflowservice.PollActivityTaskQueueRequest{
+				next, err := env.FrontendClient().PollActivityTaskQueue(testcontext.For(t), &workflowservice.PollActivityTaskQueueRequest{
 					Namespace: env.Namespace().String(), TaskQueue: queue, Identity: "mock-sdk",
 				})
 				require.NoError(t, err)
@@ -271,7 +287,7 @@ func TestLocalExecutionPreservesRetry(t *testing.T) {
 				require.Equal(t, task.GetStartedTime().AsTime().Add(8*time.Nanosecond), next.GetCurrentAttemptScheduledTime().AsTime())
 				token = next.GetTaskToken()
 			}
-			_, err = env.FrontendClient().RespondActivityTaskCompleted(env.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(testcontext.For(t), &workflowservice.RespondActivityTaskCompletedRequest{
 				Namespace: env.Namespace().String(), TaskToken: token, ResourceId: execution.GetWorkflowId(),
 			})
 			require.NoError(t, err)
@@ -284,7 +300,8 @@ func TestLocalExecutionPreservesRetry(t *testing.T) {
 	}
 }
 
-func TestLocalExecutionReportsTerminalFailureWithoutRetryCommands(t *testing.T) {
+func (s *localExecutionSuite) TestReportsTerminalFailureWithoutRetryCommands() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	schedule := scheduleActivityForLocalExecution(queue)
 	schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().RetryPolicy = &commonpb.RetryPolicy{MaximumAttempts: 5}
@@ -300,7 +317,7 @@ func TestLocalExecutionReportsTerminalFailureWithoutRetryCommands(t *testing.T) 
 	request.SdkMetadata = &sdkpb.WorkflowTaskCompletedMetadata{
 		LocalExecutionActivations: []*sdkpb.WorkflowTaskCompletedMetadata_LocalExecutionActivation{{WorkflowTime: task.GetStartedTime()}},
 	}
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Empty(t, response.GetAdoptedActivityTasks())
 
@@ -311,7 +328,8 @@ func TestLocalExecutionReportsTerminalFailureWithoutRetryCommands(t *testing.T) 
 	require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, failed.GetRetryState())
 }
 
-func TestLocalExecutionRejectsOversizedResultWithoutTerminatingWorkflow(t *testing.T) {
+func (s *localExecutionSuite) TestRejectsOversizedResultWithoutTerminatingWorkflow() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t,
 		testcore.WithDynamicConfig(dynamicconfig.BlobSizeLimitWarn, 1024),
 		testcore.WithDynamicConfig(dynamicconfig.BlobSizeLimitError, 1024),
@@ -323,7 +341,7 @@ func TestLocalExecutionRejectsOversizedResultWithoutTerminatingWorkflow(t *testi
 			{WorkflowTime: task.GetStartedTime()},
 		},
 	}
-	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
 
 	events := localExecutionHistory(t, env, execution)
@@ -338,7 +356,8 @@ func TestLocalExecutionRejectsOversizedResultWithoutTerminatingWorkflow(t *testi
 	require.NotContains(t, localExecutionEventTypes(events), enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
 }
 
-func TestLocalExecutionOversizedHandoffHeartbeatFailsOnlyActivity(t *testing.T) {
+func (s *localExecutionSuite) TestOversizedHandoffHeartbeatFailsOnlyActivity() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t,
 		testcore.WithDynamicConfig(dynamicconfig.BlobSizeLimitWarn, 1024),
 		testcore.WithDynamicConfig(dynamicconfig.BlobSizeLimitError, 1024),
@@ -349,7 +368,7 @@ func TestLocalExecutionOversizedHandoffHeartbeatFailsOnlyActivity(t *testing.T) 
 	request := localExecutionCompletion(env, task, scheduleActivityForLocalExecution(queue))
 	request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{runningLocalExecutionHandoff("activity", attempt)}
 	request.ReturnNewWorkflowTask = true
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Empty(t, response.GetAdoptedActivityTasks())
 	require.NotNil(t, response.GetWorkflowTask())
@@ -362,7 +381,8 @@ func TestLocalExecutionOversizedHandoffHeartbeatFailsOnlyActivity(t *testing.T) 
 	require.Equal(t, common.FailureReasonHeartbeatExceedsLimit, failed.GetFailure().GetMessage())
 }
 
-func TestLocalExecutionPaginatesCommandsOverFourMiB(t *testing.T) {
+func (s *localExecutionSuite) TestPaginatesCommandsOverFourMiB() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t,
 		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowTaskCompletionPagination, true),
 		testcore.WithDynamicConfig(dynamicconfig.MaximumEventBatchSizeInBytes, 1024*1024),
@@ -390,12 +410,12 @@ func TestLocalExecutionPaginatesCommandsOverFourMiB(t *testing.T) {
 	first.IntermediatePage = true
 	first.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{handoff}
 	require.Less(t, proto.Size(first), grpcLimit)
-	intermediate, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), first)
+	intermediate, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), first)
 	require.NoError(t, err)
 	require.Empty(t, intermediate.GetAdoptedActivityTasks())
 
 	// Buffering the first page must not expose any of its schedules or results.
-	before, err := env.FrontendClient().DescribeWorkflowExecution(env.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+	before, err := env.FrontendClient().DescribeWorkflowExecution(testcontext.For(t), &workflowservice.DescribeWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), Execution: execution,
 	})
 	require.NoError(t, err)
@@ -407,13 +427,13 @@ func TestLocalExecutionPaginatesCommandsOverFourMiB(t *testing.T) {
 		LocalExecutionActivations: []*sdkpb.WorkflowTaskCompletedMetadata_LocalExecutionActivation{{WorkflowTime: task.GetStartedTime()}},
 	}
 	require.Less(t, proto.Size(final), grpcLimit)
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), final)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
 	require.EqualValues(t, 5, response.GetAdoptedActivityTasks()[0].GetAttempt())
 	require.NotEmpty(t, response.GetAdoptedActivityTasks()[0].GetTaskToken())
 
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), final)
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.ErrorAs(t, err, new(*serviceerror.NotFound))
 
 	var resultIDs []int64
@@ -426,13 +446,15 @@ func TestLocalExecutionPaginatesCommandsOverFourMiB(t *testing.T) {
 			activations := event.GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata().GetLocalExecutionActivations()
 			require.Len(t, activations, 1)
 			activationIDs = activations[0].GetEventIds()
+		default:
 		}
 	}
 	require.Len(t, resultIDs, completed)
 	require.Equal(t, resultIDs, activationIDs)
 }
 
-func TestLocalExecutionPaginatesHandoffsOverFourMiB(t *testing.T) {
+func (s *localExecutionSuite) TestPaginatesHandoffsOverFourMiB() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t,
 		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowTaskCompletionPagination, true),
 	)
@@ -466,11 +488,11 @@ func TestLocalExecutionPaginatesHandoffsOverFourMiB(t *testing.T) {
 		page.IntermediatePage = true
 		page.LocalExecutionActivityHandoffs = handoffs[i : i+1]
 		require.Less(t, proto.Size(page), grpcLimit)
-		response, err := client.RespondWorkflowTaskCompleted(env.Context(), page)
+		response, err := client.RespondWorkflowTaskCompleted(testcontext.For(t), page)
 		require.NoError(t, err)
 		require.Empty(t, response.GetAdoptedActivityTasks())
 	}
-	before, err := client.DescribeWorkflowExecution(env.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+	before, err := client.DescribeWorkflowExecution(testcontext.For(t), &workflowservice.DescribeWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), Execution: execution,
 	})
 	require.NoError(t, err)
@@ -479,12 +501,12 @@ func TestLocalExecutionPaginatesHandoffsOverFourMiB(t *testing.T) {
 	final := localExecutionCompletion(env, task, schedules[handoffCount-1])
 	final.PageNumber = handoffCount - 1
 	final.LocalExecutionActivityHandoffs = handoffs[:1]
-	_, err = client.RespondWorkflowTaskCompleted(env.Context(), final)
+	_, err = client.RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.ErrorContains(t, err, "must be on the same page as its schedule command")
 
 	final.LocalExecutionActivityHandoffs = handoffs[handoffCount-1:]
 	require.Less(t, proto.Size(final), grpcLimit)
-	response, err := client.RespondWorkflowTaskCompleted(env.Context(), final)
+	response, err := client.RespondWorkflowTaskCompleted(testcontext.For(t), final)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), handoffCount)
 	for i, adopted := range response.GetAdoptedActivityTasks() {
@@ -494,7 +516,8 @@ func TestLocalExecutionPaginatesHandoffsOverFourMiB(t *testing.T) {
 	}
 }
 
-func TestLocalExecutionAdoptsActivityTimeout(t *testing.T) {
+func (s *localExecutionSuite) TestAdoptsActivityTimeout() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	schedule := scheduleActivityForLocalExecution(queue)
 	options := schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity()
@@ -503,13 +526,13 @@ func TestLocalExecutionAdoptsActivityTimeout(t *testing.T) {
 	options.StartToCloseTimeout = durationpb.New(20 * time.Millisecond)
 	request := localExecutionCompletion(env, task, schedule)
 	request.LocalExecutionActivityHandoffs = []*workflowservice.LocalExecutionActivityHandoff{runningLocalExecutionHandoff("activity", localExecutionAttempt(1))}
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	require.Len(t, response.GetAdoptedActivityTasks(), 1)
 
 	// The mock worker never reports an outcome after handoff. The server must time out
 	// the already-started attempt and deliver that result on the next Workflow Task.
-	next, err := env.FrontendClient().PollWorkflowTaskQueue(env.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	next, err := env.FrontendClient().PollWorkflowTaskQueue(testcontext.For(t), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(), TaskQueue: queue, Identity: "mock-sdk",
 	})
 	require.NoError(t, err)
@@ -520,14 +543,15 @@ func TestLocalExecutionAdoptsActivityTimeout(t *testing.T) {
 		events[6].GetActivityTaskTimedOutEventAttributes().GetFailure().GetTimeoutFailureInfo().GetTimeoutType())
 }
 
-func TestLocalExecutionAdoptsTimerDeadline(t *testing.T) {
+func (s *localExecutionSuite) TestAdoptsTimerDeadline() {
+	t := s.T()
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	duration := 20 * time.Millisecond
-	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(),
+	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t),
 		localExecutionCompletion(env, task, startLocalExecutionTimer(duration)),
 	)
 	require.NoError(t, err)
-	next, err := env.FrontendClient().PollWorkflowTaskQueue(env.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	next, err := env.FrontendClient().PollWorkflowTaskQueue(testcontext.For(t), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(), TaskQueue: queue, Identity: "mock-sdk",
 	})
 	require.NoError(t, err)
@@ -539,13 +563,14 @@ func TestLocalExecutionAdoptsTimerDeadline(t *testing.T) {
 	require.GreaterOrEqual(t, fired.GetEventTime().AsTime().Sub(started.GetEventTime().AsTime()), duration)
 }
 
-func TestLocalExecutionRejectsCloseWithBufferedSignal(t *testing.T) {
+func (s *localExecutionSuite) TestRejectsCloseWithBufferedSignal() {
+	t := s.T()
 	env, _, execution, task := startLocalExecutionWorkflow(t)
-	_, err := env.FrontendClient().SignalWorkflowExecution(env.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+	_, err := env.FrontendClient().SignalWorkflowExecution(testcontext.For(t), &workflowservice.SignalWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowExecution: execution, SignalName: "race", RequestId: uuid.NewString(),
 	})
 	require.NoError(t, err)
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), localExecutionCompletion(env, task,
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), localExecutionCompletion(env, task,
 		startLocalExecutionTimer(time.Hour), completeLocalExecutionWorkflow(),
 	))
 	require.Error(t, err)
@@ -555,27 +580,45 @@ func TestLocalExecutionRejectsCloseWithBufferedSignal(t *testing.T) {
 	require.NotContains(t, types, enumspb.EVENT_TYPE_TIMER_STARTED)
 }
 
-func TestLocalExecutionAdvertisesOnEagerStart(t *testing.T) {
+func (s *localExecutionSuite) TestAdvertisesOnEagerStart() {
 	for _, tc := range []struct {
-		name    string
-		enabled bool
+		name         string
+		localEnabled bool
+		options      []testcore.TestOption
+		timeSkipping *commonpb.TimeSkippingConfig
+		wantOffer    bool
 	}{
 		{name: "disabled by default"},
-		{name: "enabled for the namespace", enabled: true},
+		{name: "enabled for the namespace", localEnabled: true, wantOffer: true},
+		{
+			name: "eager Activities disabled", localEnabled: true,
+			options: []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, false)},
+		},
+		{
+			name: "Matching grant required", localEnabled: true,
+			options: []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true)},
+		},
+		{
+			name: "time skipping enabled", localEnabled: true,
+			options:      []testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)},
+			timeSkipping: &commonpb.TimeSkippingConfig{Enabled: true},
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var options []testcore.TestOption
-			if tc.enabled {
+		s.Run(tc.name, func(s *localExecutionSuite) {
+			t := s.T()
+			options := tc.options
+			if tc.localEnabled {
 				options = append(options, testcore.WithDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, true))
 			}
 			env := testcore.NewEnv(t, options...)
-			task := startEagerLocalExecutionWorkflow(t, env)
-			require.Equal(t, tc.enabled, task.GetLocalTimersAndActivities())
+			task := startEagerLocalExecutionWorkflow(t, env, tc.timeSkipping)
+			require.Equal(t, tc.wantOffer, task.GetLocalTimersAndActivities())
 		})
 	}
 }
 
-func TestLocalExecutionOfferIsFixedAtTaskStart(t *testing.T) {
+func (s *localExecutionSuite) TestOfferIsFixedAtTaskStart() {
+	t := s.T()
 	env, _, execution, offered := startLocalExecutionWorkflow(t, testcore.WithDedicatedCluster())
 	require.True(t, offered.GetHistory().GetEvents()[2].GetWorkflowTaskStartedEventAttributes().GetLocalTimersAndActivities())
 
@@ -585,28 +628,29 @@ func TestLocalExecutionOfferIsFixedAtTaskStart(t *testing.T) {
 	request := localExecutionCompletion(env, offered, startLocalExecutionTimer(time.Hour), cancelLocalExecutionTimer())
 	request.ForceCreateNewWorkflowTask = true
 	request.ReturnNewWorkflowTask = true
-	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(), request)
+	response, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
 	require.NoError(t, err)
 	notOffered := response.GetWorkflowTask()
 	require.NotEmpty(t, notOffered.GetTaskToken())
 	require.False(t, notOffered.GetLocalTimersAndActivities())
 
 	env.OverrideDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, true)
-	require.True(t, startEagerLocalExecutionWorkflow(t, env).GetLocalTimersAndActivities(),
+	require.True(t, startEagerLocalExecutionWorkflow(t, env, nil).GetLocalTimersAndActivities(),
 		"the new setting must be in effect before completing the already-started task")
-	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(env.Context(),
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t),
 		localExecutionCompletion(env, notOffered, startLocalExecutionTimer(time.Hour)))
 	require.ErrorContains(t, err, "local timers and Activities are not enabled for this Workflow Task")
 }
 
-func startEagerLocalExecutionWorkflow(t *testing.T, env *testcore.TestEnv) *workflowservice.PollWorkflowTaskQueueResponse {
+func startEagerLocalExecutionWorkflow(t *testing.T, env *testcore.TestEnv, timeSkipping *commonpb.TimeSkippingConfig) *workflowservice.PollWorkflowTaskQueueResponse {
 	t.Helper()
 	id := uuid.NewString()
-	response, err := env.FrontendClient().StartWorkflowExecution(env.Context(), &workflowservice.StartWorkflowExecutionRequest{
+	response, err := env.FrontendClient().StartWorkflowExecution(testcontext.For(t), &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: id, RequestId: id,
 		WorkflowType:          &commonpb.WorkflowType{Name: "local-execution"},
 		TaskQueue:             &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		RequestEagerExecution: true,
+		TimeSkippingConfig:    timeSkipping,
 	})
 	require.NoError(t, err)
 	task := response.GetEagerWorkflowTask()
@@ -620,12 +664,12 @@ func startLocalExecutionWorkflow(t *testing.T, options ...testcore.TestOption) (
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 	client := env.FrontendClient()
-	workflow, err := client.StartWorkflowExecution(env.Context(), &workflowservice.StartWorkflowExecutionRequest{
+	workflow, err := client.StartWorkflowExecution(testcontext.For(t), &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: id, TaskQueue: queue,
 		WorkflowType: &commonpb.WorkflowType{Name: "local-execution"}, RequestId: id,
 	})
 	require.NoError(t, err)
-	task, err := client.PollWorkflowTaskQueue(env.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+	task, err := client.PollWorkflowTaskQueue(testcontext.For(t), &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: env.Namespace().String(), TaskQueue: queue, Identity: "mock-sdk",
 	})
 	require.NoError(t, err)
@@ -641,7 +685,7 @@ func localExecutionHistory(t *testing.T, env *testcore.TestEnv, execution *commo
 	}
 	var events []*historypb.HistoryEvent
 	for {
-		history, err := env.FrontendClient().GetWorkflowExecutionHistory(env.Context(), request)
+		history, err := env.FrontendClient().GetWorkflowExecutionHistory(testcontext.For(t), request)
 		require.NoError(t, err)
 		events = append(events, history.GetHistory().GetEvents()...)
 		request.NextPageToken = history.GetNextPageToken()

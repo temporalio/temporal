@@ -601,8 +601,15 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 	if workflowTaskScheduledEventCreated {
 		// Only offer local execution when the start and its offer are durable.
 		enabled := m.ms.config.EnableLocalTimersAndActivities
-		localTimersAndActivities = enabled != nil && enabled(m.ms.namespaceEntry.Name().String()) &&
-			!m.ms.IsWorkflowExecutionStatusPaused()
+		namespaceName := m.ms.namespaceEntry.Name().String()
+		// A single offer enables both timers and Activities. Withhold it when either
+		// would bypass server time skipping, session binding, or Matching's eager dispatch grant.
+		localTimersAndActivities = enabled != nil && enabled(namespaceName) &&
+			!m.ms.IsWorkflowExecutionStatusPaused() &&
+			m.ms.executionInfo.GetTimeSkippingInfo() == nil &&
+			sessionInfo == nil && m.ms.SessionWorkerQueue() == "" &&
+			m.ms.config.EnableActivityEagerExecution(namespaceName) &&
+			!m.ms.config.EnableActivityEagerDispatchCheck(namespaceName)
 		startedEvent = m.ms.hBuilder.AddWorkflowTaskStartedEvent(
 			scheduledEventID,
 			requestID,

@@ -2061,20 +2061,6 @@ func (mr *MockMutableStateMockRecorder) GenerateActivityCancelCommandsForClose()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateActivityCancelCommandsForClose", reflect.TypeOf((*MockMutableState)(nil).GenerateActivityCancelCommandsForClose))
 }
 
-// GenerateActivityRetryTasks mocks base method.
-func (m *MockMutableState) GenerateActivityRetryTasks(ai *persistence.ActivityInfo) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GenerateActivityRetryTasks", ai)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// GenerateActivityRetryTasks indicates an expected call of GenerateActivityRetryTasks.
-func (mr *MockMutableStateMockRecorder) GenerateActivityRetryTasks(ai any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateActivityRetryTasks", reflect.TypeOf((*MockMutableState)(nil).GenerateActivityRetryTasks), ai)
-}
-
 // GenerateActivityTask mocks base method.
 func (m *MockMutableState) GenerateActivityTask(scheduledEventID int64) error {
 	m.ctrl.T.Helper()

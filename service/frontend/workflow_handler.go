@@ -1780,12 +1780,13 @@ func (wh *WorkflowHandler) RespondActivityTaskCompletedWithStart(
 	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
 		return nil, errIdentityTooLong
 	}
-	if err := common.CheckEventBlobSizeLimit(
+	err = common.CheckEventBlobSizeLimit(
 		request.GetResult().Size(), wh.config.BlobSizeLimitWarn(ns), wh.config.BlobSizeLimitError(ns),
 		token.GetNamespaceId(), token.GetWorkflowId(), token.GetRunId(),
 		wh.metricsScope(ctx).WithTags(metrics.CommandTypeTag(enumspb.COMMAND_TYPE_UNSPECIFIED.String())),
 		wh.throttledLogger, "RespondActivityTaskCompletedWithStart",
-	); err != nil {
+	)
+	if err != nil {
 		// Only ordinary completion can turn an oversized result into an Activity failure.
 		return nil, serviceerror.NewFailedPrecondition("Activity result exceeds the size limit")
 	}

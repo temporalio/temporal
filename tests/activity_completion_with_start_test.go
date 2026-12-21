@@ -15,12 +15,22 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/testcontext"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type activityCompletionWithStartSuite struct {
+	parallelsuite.Suite[*activityCompletionWithStartSuite]
+}
+
 func TestActivityCompletionWithStart(t *testing.T) {
+	parallelsuite.Run(t, &activityCompletionWithStartSuite{})
+}
+
+func (s *activityCompletionWithStartSuite) TestContinuation() {
 	for _, tc := range []struct {
 		name          string
 		polled, stale bool
@@ -29,11 +39,12 @@ func TestActivityCompletionWithStart(t *testing.T) {
 		{name: "continue a normally dispatched Activity", polled: true},
 		{name: "fall back after a signal", stale: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		s.Run(tc.name, func(s *activityCompletionWithStartSuite) {
+			t := s.T()
 			env, queue, execution, task := startLocalExecutionWorkflow(t,
 				testcore.WithDynamicConfig(dynamicconfig.EnableActivityCompletionWithStart, true),
 			)
-			client, ctx := env.FrontendClient(), env.Context()
+			client, ctx := env.FrontendClient(), testcontext.For(t)
 			ns, identity := env.Namespace().String(), "mock-sdk"
 			eager := func(id string) *commandpb.Command {
 				return &commandpb.Command{

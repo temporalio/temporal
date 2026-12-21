@@ -206,7 +206,6 @@ type (
 		CloneToProto() *persistencespb.WorkflowMutableState
 		RetryActivity(ai *persistencespb.ActivityInfo, failure *failurepb.Failure) (enumspb.RetryState, error)
 		RetryLocalExecutionActivity(ai *persistencespb.ActivityInfo, failure *failurepb.Failure, failureTime time.Time) (enumspb.RetryState, error)
-		GenerateActivityRetryTasks(ai *persistencespb.ActivityInfo) error
 		RecordLastActivityCompleteTime(ai *persistencespb.ActivityInfo)
 		RegenerateActivityRetryTask(ai *persistencespb.ActivityInfo, newScheduledTime time.Time) error
 		GetTransientWorkflowTaskInfo(workflowTask *WorkflowTaskInfo, identity string) *historyspb.TransientWorkflowTaskInfo

@@ -278,7 +278,7 @@ func ForwardPollWithTarget(
 				},
 				Identity:                      identity,
 				TaskQueueMetadata:             pollMetadata.taskQueueMetadata,
-				WorkerVersionCapabilities:     pollMetadata.workerVersionCapabilities,
+				WorkerVersionCapabilities:     pollMetadata.workerVersionCapabilities, //nolint:staticcheck // Preserve forwarding for legacy workers.
 				DeploymentOptions:             pollMetadata.deploymentOptions,
 				WorkerInstanceKey:             pollMetadata.workerInstanceKey,
 				WorkerControlTaskQueue:        pollMetadata.workerControlTaskQueue,

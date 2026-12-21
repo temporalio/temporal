@@ -1427,7 +1427,7 @@ pollLoop:
 		pollerCtx = context.WithValue(pollerCtx, identityKey, request.GetIdentity())
 		pollMetadata := &pollMetadata{
 			taskQueueMetadata:             request.TaskQueueMetadata,
-			workerVersionCapabilities:     request.WorkerVersionCapabilities,
+			workerVersionCapabilities:     request.WorkerVersionCapabilities, //nolint:staticcheck // Preserve forwarding for legacy workers.
 			deploymentOptions:             request.DeploymentOptions,
 			forwardedFrom:                 req.ForwardedSource,
 			conditions:                    req.Conditions,

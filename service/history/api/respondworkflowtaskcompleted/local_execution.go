@@ -235,13 +235,14 @@ func (handler *workflowTaskCompletedHandler) recordLocalExecutionAttempt(
 	if err := handler.checkLocalExecutionPayload(report, attempt.GetPreviousAttemptFailure()); err != nil || handler.stopProcessing {
 		return err
 	}
-	if err := handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+	err := handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 		info.Attempt = attempt.GetAttempt()
 		info.RetryLastFailure = attempt.GetPreviousAttemptFailure()
 		info.LastHeartbeatUpdateTime = heartbeat
 		info.LastHeartbeatDetails = attempt.GetLastHeartbeatDetails()
 		return nil
-	}); err != nil || started.IsZero() {
+	})
+	if err != nil || started.IsZero() {
 		return err
 	}
 
@@ -252,9 +253,10 @@ func (handler *workflowTaskCompletedHandler) recordLocalExecutionAttempt(
 	buildID := handler.mutableState.GetAssignedBuildId()
 	stamp := &commonpb.WorkerVersionStamp{UseVersioning: buildID != "", BuildId: buildID}
 	return handler.mutableState.WithLocalExecutionHistoryEvents(started, func() error {
-		if _, err := handler.mutableState.AddActivityTaskStartedEvent(
+		_, err := handler.mutableState.AddActivityTaskStartedEvent(
 			ai, ai.GetScheduledEventId(), s.requestID, handler.identity, stamp, nil, nil, handler.workerControlTaskQueue, clock,
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 		// With a retry policy the normal start path records a transient start using server time.
@@ -292,15 +294,15 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityFailed(
 		return nil, err
 	}
 	finished, _ := handler.localExecution.offsetTime(attr.GetFailureTimeOffset())
-	failure := attr.GetFailure()
-	if failure == nil {
+	activityFailure := attr.GetFailure()
+	if activityFailure == nil {
 		return nil, handler.badLocalExecution("invalid failure for a locally executed Activity")
 	}
 	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED.String()
-	if err := handler.checkLocalExecutionPayload(report, failure, attr.GetLastAttempt().GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
+	if err := handler.checkLocalExecutionPayload(report, activityFailure, attr.GetLastAttempt().GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
 		return nil, err
 	}
-	canceled := failure.GetCanceledFailureInfo()
+	canceled := activityFailure.GetCanceledFailureInfo()
 	if canceled != nil && !ai.GetCancelRequested() {
 		return nil, handler.badLocalExecution("cancellation of a locally executed Activity requires a preceding cancellation request")
 	}
@@ -319,10 +321,10 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityFailed(
 	default:
 		return nil, handler.badLocalExecution("local Activity failure must report a terminal retry state")
 	}
-	if failure.GetTimeoutFailureInfo() != nil {
-		return handler.mutableState.AddActivityTaskTimedOutEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), proto.CloneOf(failure), retryState)
+	if activityFailure.GetTimeoutFailureInfo() != nil {
+		return handler.mutableState.AddActivityTaskTimedOutEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), proto.CloneOf(activityFailure), retryState)
 	}
-	return handler.mutableState.AddActivityTaskFailedEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), failure, retryState, handler.identity, nil)
+	return handler.mutableState.AddActivityTaskFailedEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(), activityFailure, retryState, handler.identity, nil)
 }
 
 func (handler *workflowTaskCompletedHandler) handleLocalExecutionTimerFired(
@@ -426,67 +428,78 @@ func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTas
 func (handler *workflowTaskCompletedHandler) applyLocalExecutionActivityHandoff(
 	ai *persistencespb.ActivityInfo, handoff *workflowservice.LocalExecutionActivityHandoff,
 ) error {
-	const report = "LocalExecutionActivityHandoff"
 	switch state := handoff.GetState().(type) {
 	case *workflowservice.LocalExecutionActivityHandoff_Running:
-		if err := handler.validateLocalExecutionPayload(report, state.Running.GetLastHeartbeatDetails()); err != nil {
-			// Nobody has observed an outcome from a running handoff. As with a normal
-			// heartbeat RPC, fail just this Activity and don't persist the rejected details.
-			attempt := &commandpb.LocalExecutionActivityAttempt{
-				Attempt:                state.Running.GetAttempt(),
-				StartTimeOffset:        state.Running.GetStartTimeOffset(),
-				PreviousAttemptFailure: state.Running.GetPreviousAttemptFailure(),
-			}
-			if err := handler.recordLocalExecutionAttempt(ai, attempt, handler.localExecution.completedTime, false, report); err != nil || handler.stopProcessing {
-				return err
-			}
-			heartbeatFailure := failure.NewServerFailure(common.FailureReasonHeartbeatExceedsLimit, true)
-			retryState, err := handler.mutableState.RetryActivity(ai, heartbeatFailure)
-			if err != nil || retryState == enumspb.RETRY_STATE_IN_PROGRESS {
-				return err
-			}
-			return handler.mutableState.WithLocalExecutionHistoryEvents(handler.localExecution.completedTime, func() error {
-				if _, err := handler.mutableState.AddActivityTaskFailedEvent(
-					ai.GetScheduledEventId(), ai.GetStartedEventId(), heartbeatFailure, retryState, handler.identity, nil,
-				); err != nil {
-					return err
-				}
-				handler.localExecution.undeliveredOutcome = true
-				return nil
-			})
-		}
-		return handler.recordLocalExecutionAttempt(ai, state.Running, handler.localExecution.completedTime, false, report)
+		return handler.adoptRunningLocalExecutionActivity(ai, state.Running)
 	case *workflowservice.LocalExecutionActivityHandoff_RetryBackoff_:
-		backoff := state.RetryBackoff
-		failed, ok := handler.localExecution.offsetTime(backoff.GetFailureTimeOffset())
-		if !ok || failed.Before(ai.GetFirstScheduledTime().AsTime()) || failed.After(handler.localExecution.completedTime) ||
-			backoff.GetLastAttempt() < 1 || backoff.GetLastAttempt() == math.MaxInt32 || backoff.GetFailure() == nil {
-			return handler.badLocalExecution("invalid retry backoff in local Activity handoff")
-		}
-		if err := handler.checkLocalExecutionPayload(report, backoff.GetFailure(), backoff.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
-			return err
-		}
-		if err := handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-			info.Attempt = backoff.GetLastAttempt()
-			info.LastHeartbeatDetails = backoff.GetLastHeartbeatDetails()
-			return nil
-		}); err != nil {
-			return err
-		}
-		retryState, err := handler.mutableState.RetryLocalExecutionActivity(ai, backoff.GetFailure(), failed)
-		if err != nil {
-			return err
-		}
-		if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
-			return handler.badLocalExecution("local Activity handoff does not allow another attempt")
-		}
-		if ai.GetPaused() {
-			return nil
-		}
-		return handler.mutableState.GenerateActivityRetryTasks(ai)
+		return handler.adoptLocalExecutionRetry(ai, state.RetryBackoff)
 	default:
 		return handler.badLocalExecution("local Activity handoff is missing its state")
 	}
+}
+
+func (handler *workflowTaskCompletedHandler) adoptRunningLocalExecutionActivity(
+	ai *persistencespb.ActivityInfo, running *commandpb.LocalExecutionActivityAttempt,
+) error {
+	const report = "LocalExecutionActivityHandoff"
+	completedTime := handler.localExecution.completedTime
+	if err := handler.validateLocalExecutionPayload(report, running.GetLastHeartbeatDetails()); err == nil {
+		return handler.recordLocalExecutionAttempt(ai, running, completedTime, false, report)
+	}
+	// Nobody has observed an outcome from a running handoff. As with a normal
+	// heartbeat RPC, fail just this Activity and don't persist the rejected details.
+	attempt := &commandpb.LocalExecutionActivityAttempt{
+		Attempt:                running.GetAttempt(),
+		StartTimeOffset:        running.GetStartTimeOffset(),
+		PreviousAttemptFailure: running.GetPreviousAttemptFailure(),
+	}
+	if err := handler.recordLocalExecutionAttempt(ai, attempt, completedTime, false, report); err != nil || handler.stopProcessing {
+		return err
+	}
+	heartbeatFailure := failure.NewServerFailure(common.FailureReasonHeartbeatExceedsLimit, true)
+	retryState, err := handler.mutableState.RetryActivity(ai, heartbeatFailure)
+	if err != nil || retryState == enumspb.RETRY_STATE_IN_PROGRESS {
+		return err
+	}
+	return handler.mutableState.WithLocalExecutionHistoryEvents(completedTime, func() error {
+		_, err := handler.mutableState.AddActivityTaskFailedEvent(
+			ai.GetScheduledEventId(), ai.GetStartedEventId(), heartbeatFailure, retryState, handler.identity, nil,
+		)
+		if err != nil {
+			return err
+		}
+		handler.localExecution.undeliveredOutcome = true
+		return nil
+	})
+}
+
+func (handler *workflowTaskCompletedHandler) adoptLocalExecutionRetry(
+	ai *persistencespb.ActivityInfo, backoff *workflowservice.LocalExecutionActivityHandoff_RetryBackoff,
+) error {
+	failed, ok := handler.localExecution.offsetTime(backoff.GetFailureTimeOffset())
+	if !ok || failed.Before(ai.GetFirstScheduledTime().AsTime()) || failed.After(handler.localExecution.completedTime) ||
+		backoff.GetLastAttempt() < 1 || backoff.GetLastAttempt() == math.MaxInt32 || backoff.GetFailure() == nil {
+		return handler.badLocalExecution("invalid retry backoff in local Activity handoff")
+	}
+	if err := handler.checkLocalExecutionPayload("LocalExecutionActivityHandoff", backoff.GetFailure(), backoff.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
+		return err
+	}
+	err := handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+		info.Attempt = backoff.GetLastAttempt()
+		info.LastHeartbeatDetails = backoff.GetLastHeartbeatDetails()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	retryState, err := handler.mutableState.RetryLocalExecutionActivity(ai, backoff.GetFailure(), failed)
+	if err != nil {
+		return err
+	}
+	if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
+		return handler.badLocalExecution("local Activity handoff does not allow another attempt")
+	}
+	return nil
 }
 
 func adoptedActivityTasks(
