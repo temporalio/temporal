@@ -14,11 +14,22 @@ import (
 // ClockField identifies a missing or mismatched CHASM clock.
 const ClockField = "clock"
 
-// MigratedPerType returns the per-type payloads that CHASM stores. Nil and empty payloads are
-// dropped because the CHASM component ignores them on write.
+// MigratedPerType treats empty config and deployment containers as absent.
+// Keep populated fields and unknown data intact, including explicit zero-valued limits.
 func MigratedPerType(perType map[int32]*persistencespb.TaskQueueTypeUserData) map[int32]*persistencespb.TaskQueueTypeUserData {
 	migrated := make(map[int32]*persistencespb.TaskQueueTypeUserData, len(perType))
 	for taskQueueType, data := range perType {
+		emptyConfig := data.GetConfig() != nil && proto.Size(data.GetConfig()) == 0
+		emptyDeployment := data.GetDeploymentData() != nil && proto.Size(data.GetDeploymentData()) == 0
+		if emptyConfig || emptyDeployment {
+			data = proto.CloneOf(data)
+			if emptyConfig {
+				data.Config = nil
+			}
+			if emptyDeployment {
+				data.DeploymentData = nil
+			}
+		}
 		if proto.Size(data) > 0 {
 			migrated[taskQueueType] = data
 		}

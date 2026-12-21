@@ -1084,8 +1084,9 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 				},
 				&cli.BoolFlag{
 					Name: FlagPopulate,
-					Usage: "For missing CHASM data only, request a normal Matching load and verify again. " +
-						"Requires the CHASM write gate. Matching can seed or repair data on load.",
+					Usage: "Run the full sweep: load nonempty queues through DescribeTaskQueue, check served config, " +
+						"and reverify storage. Requires the CHASM write gate for population. " +
+						"Matching can seed or repair data on load. Existing drift stops the sweep before loading.",
 				},
 				&cli.StringFlag{
 					Name:     FlagNamespace,

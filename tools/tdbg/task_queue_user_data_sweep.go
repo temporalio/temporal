@@ -1,16 +1,24 @@
 package tdbg
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"time"
 
 	"github.com/urfave/cli/v2"
 	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/codec"
+	"go.temporal.io/server/common/util"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 )
 
 type (
@@ -21,13 +29,13 @@ type (
 		Scanned int `json:"scanned"`
 		// Skipped counts rows without migrated data, which need no CHASM UserData.
 		Skipped int `json:"skipped"`
-		// Loaded counts successful Matching load requests, including already loaded families.
+		// Loaded counts families described through Matching, including already loaded families.
 		Loaded int `json:"loaded"`
 		// Verified counts families whose CHASM UserData equals legacy storage.
 		Verified int `json:"verified"`
 		// Failed counts failed inventory requests and family comparisons.
 		Failed int `json:"failed"`
-		// Mismatched counts the failed families whose CHASM UserData exists but differs.
+		// Mismatched counts differences between stores or in the configuration Matching serves.
 		Mismatched int `json:"mismatched"`
 		// Complete is true when the whole inventory was scanned without a failure.
 		Complete bool                           `json:"complete"`
@@ -56,6 +64,10 @@ func AdminSweepTaskQueueUserData(c *cli.Context, clientFactory ClientFactory) er
 	}
 	limiter := rate.NewLimiter(rate.Limit(c.Int(FlagRPS)), 1)
 	client := clientFactory.AdminClient(c)
+	var matching workflowservice.WorkflowServiceClient
+	if c.Bool(FlagPopulate) {
+		matching = clientFactory.WorkflowClient(c)
+	}
 	report := &taskQueueUserDataSweepReport{Namespace: namespace}
 
 	sweepErr := func() error {
@@ -79,7 +91,7 @@ func AdminSweepTaskQueueUserData(c *cli.Context, clientFactory ClientFactory) er
 					report.Failure = &taskQueueUserDataSweepFailure{TaskQueue: entry.GetTaskQueue(), Error: err.Error()}
 					return err
 				}
-				if !verifyTaskQueueUserDataEntry(c, client, report, entry.GetTaskQueue()) {
+				if !verifyTaskQueueUserDataEntry(c, client, matching, report, entry.GetTaskQueue()) {
 					return errTaskQueueUserDataSweepFailed
 				}
 			}
@@ -115,6 +127,7 @@ func listTaskQueueUserDataEntries(
 func verifyTaskQueueUserDataEntry(
 	c *cli.Context,
 	client adminservice.AdminServiceClient,
+	matching workflowservice.WorkflowServiceClient,
 	report *taskQueueUserDataSweepReport,
 	taskQueue string,
 ) bool {
@@ -122,15 +135,8 @@ func verifyTaskQueueUserDataEntry(
 	defer cancel()
 	req := &adminservice.VerifyTaskQueueUserDataMigrationRequest{Namespace: report.Namespace, TaskQueue: taskQueue}
 	response, err := client.VerifyTaskQueueUserDataMigration(ctx, req)
-	if err == nil && response.GetState() == enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING && c.Bool(FlagPopulate) {
-		// Matching owns population. Its cached response cannot establish that the write succeeded.
-		_, err = client.GetTaskQueueUserData(ctx, &adminservice.GetTaskQueueUserDataRequest{
-			Namespace: report.Namespace, TaskQueue: taskQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-		})
-		if err == nil {
-			report.Loaded++
-			response, err = client.VerifyTaskQueueUserDataMigration(ctx, req)
-		}
+	if err == nil && matching != nil {
+		response, err = verifyMatchingConfig(ctx, client, matching, req, response, report)
 	}
 	if err != nil {
 		report.Failed++
@@ -159,6 +165,70 @@ func verifyTaskQueueUserDataEntry(
 		report.Failure.Comparison = comparison
 	}
 	return false
+}
+
+// verifyMatchingConfig checks what callers see as well as both persisted copies.
+// Describe can populate a cold queue, so reject existing drift before the first load.
+func verifyMatchingConfig(
+	ctx context.Context,
+	client adminservice.AdminServiceClient,
+	matching workflowservice.WorkflowServiceClient,
+	req *adminservice.VerifyTaskQueueUserDataMigrationRequest,
+	before *adminservice.VerifyTaskQueueUserDataMigrationResponse,
+	report *taskQueueUserDataSweepReport,
+) (*adminservice.VerifyTaskQueueUserDataMigrationResponse, error) {
+	var previous []string
+	for attempt := range 4 {
+		switch before.GetState() {
+		case enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH, enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING:
+		default:
+			return before, nil
+		}
+		if len(previous) > 0 {
+			if err := util.InterruptibleSleep(ctx, 250*time.Millisecond); err != nil {
+				return nil, err
+			}
+		}
+
+		perType := before.GetLegacy().GetPerType()
+		var fields []string
+		for _, typ := range slices.Sorted(maps.Keys(perType)) {
+			desc, err := matching.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+				Namespace: req.GetNamespace(), TaskQueue: &taskqueuepb.TaskQueue{Name: req.GetTaskQueue()},
+				TaskQueueType: enumspb.TaskQueueType(typ), ReportConfig: true,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("describe task queue type %d: %w", typ, err)
+			}
+			got, want := desc.GetConfig(), perType[typ].GetConfig()
+			if !proto.Equal(got, want) && (proto.Size(got) != 0 || proto.Size(want) != 0) {
+				fields = append(fields, fmt.Sprintf("matching.per_type[%d].config", typ))
+			}
+		}
+		if attempt == 0 {
+			report.Loaded++
+		}
+
+		after, err := client.VerifyTaskQueueUserDataMigration(ctx, req)
+		if err != nil || after.GetState() != enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH {
+			return after, err
+		}
+		// Discard comparisons that raced a legacy update. Otherwise allow a lagging
+		// partition to catch up before reporting the same mismatch twice.
+		if before.GetLegacy().GetVersion() != after.GetLegacy().GetVersion() {
+			previous = nil
+		} else if len(fields) == 0 {
+			return after, nil
+		} else if slices.Equal(fields, previous) {
+			after.State = enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISMATCH
+			after.DifferingFields = fields
+			return after, nil
+		} else {
+			previous = fields
+		}
+		before = after
+	}
+	return nil, errors.New("task queue user data kept changing during the Matching check")
 }
 
 // AdminVerifyTaskQueueUserDataMigration compares one family's legacy user data with CHASM.

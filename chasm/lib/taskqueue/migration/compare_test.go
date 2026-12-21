@@ -31,6 +31,12 @@ func TestHasMigratedData(t *testing.T) {
 		{"empty and nil per-type payloads", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
 			1: {}, 2: nil,
 		}}, false},
+		{"empty containers", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			1: {Config: &taskqueuepb.TaskQueueConfig{}, DeploymentData: &persistencespb.DeploymentData{}},
+		}}, false},
+		{"explicit zero rate", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			1: {Config: &taskqueuepb.TaskQueueConfig{QueueRateLimit: &taskqueuepb.RateLimitConfig{RateLimit: &taskqueuepb.RateLimit{}}}},
+		}}, true},
 		{"per-type payload", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
 			1: {}, 2: testPerType(3),
 		}}, true},
@@ -40,6 +46,16 @@ func TestHasMigratedData(t *testing.T) {
 			require.Equal(t, testCase.want, HasMigratedData(testCase.data))
 		})
 	}
+}
+
+func TestMigratedPerTypePreservesInput(t *testing.T) {
+	t.Parallel()
+	data := testPerType(1)
+	data.DeploymentData = &persistencespb.DeploymentData{}
+	got := MigratedPerType(map[int32]*persistencespb.TaskQueueTypeUserData{1: data})
+	require.Nil(t, got[1].GetDeploymentData())
+	require.Equal(t, map[string]float32{"key": 1}, got[1].GetConfig().GetFairnessWeightOverrides())
+	require.NotNil(t, data.GetDeploymentData())
 }
 
 func TestDifferingFields(t *testing.T) {
