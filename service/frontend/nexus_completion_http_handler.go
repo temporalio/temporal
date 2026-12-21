@@ -612,9 +612,13 @@ func (c *requestContext) interceptRequest(ctx context.Context, request *nexusrpc
 		Request:   request,
 	})
 	if err != nil {
-		// If frontend.exposeAuthorizerErrors is false, Authorize err is either an explicitly set reason, or a generic
-		// "Request unauthorized." message.
+		// If frontend.exposeAuthorizerErrors is false, Authorize err is either an explicitly set reason,
+		// a marked NotFound rejection, or a generic "Request unauthorized." message.
 		// Otherwise, expose the underlying error.
+		if nfErr := authorization.NotFoundError(err); nfErr != nil {
+			c.outcomeTag = metrics.OutcomeTag("unauthorized")
+			return commonnexus.ConvertGRPCError(nfErr, true)
+		}
 		if permissionDeniedError, ok := errors.AsType[*serviceerror.PermissionDenied](err); ok {
 			c.outcomeTag = metrics.OutcomeTag("unauthorized")
 			return commonnexus.AdaptAuthorizeError(permissionDeniedError)

@@ -1,7 +1,6 @@
-// Package parallelsuitelint checks parallelsuite ownership, style and test entrypoints.
+// Package parallelsuitelint checks parallelsuite ownership, style, channel operations and test entrypoints.
 //
-// The analyzer reports three kinds of problems. Each check lives in its own file,
-// and its doc comment shows the offending code and the expected code.
+// Each check lives in its own file and documents the offending and expected code.
 //
 // Suite scope (check_suite_scope.go): after a suite starts a subtest, the parent
 // receiver is sealed. Use the child callback's suite.
@@ -22,6 +21,14 @@
 // parallelsuite.Run instead of using plain test functions or testify/suite.
 //
 //	func TestThing(t *testing.T) { parallelsuite.Run(t, &thingSuite{}) }
+//
+// The channel check (check_suite_channels.go) applies in files with a suite test.
+// Use the suite's context-aware channel helpers in functions with a suite receiver
+// or parameter. This includes direct suite callbacks and immediately invoked or
+// deferred literals within those functions. A Go callback uses its own suite parameter.
+//
+//	value := <-ch    // reported: use s.Rcv(ch)
+//	ch <- value      // reported: use s.Snd(ch, value)
 //
 // The testdata/src directory holds one package per check; its // want comments
 // are the executable form of these examples.
