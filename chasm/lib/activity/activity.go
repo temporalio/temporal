@@ -902,6 +902,7 @@ func (a *Activity) WorkflowActivityAttempt(ctx chasm.Context) chasm.WorkflowActi
 		TaskStartedTime:  attempt.GetStartedTime(),
 		ScheduledTime:    attempt.GetDispatchTime(),
 		CompleteTime:     attempt.GetCompleteTime(),
+		TaskQueue:        a.GetTaskQueue().GetName(),
 		WorkerIdentity:   attempt.GetLastWorkerIdentity(),
 		LastFailure:      attempt.GetLastFailureDetails().GetFailure(),
 		HeartbeatTime:    heartbeat.GetRecordedTime(),

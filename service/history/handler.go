@@ -295,6 +295,11 @@ func (h *Handler) RecordActivityTaskHeartbeat(ctx context.Context, request *hist
 		return nil, h.convertError(err)
 	}
 
+	// Mark the activity ID before CHASM-backed workflow activities return early.
+	if workflowID := taskToken.GetWorkflowId(); workflowID != "" {
+		h.markActivityIDForContextMetadata(ctx, taskToken.GetActivityId(), workflowID)
+	}
+
 	// Component-backed activities execute under the CHASM owner.
 	if componentRef := taskToken.GetComponentRef(); len(componentRef) > 0 {
 		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
@@ -310,9 +315,7 @@ func (h *Handler) RecordActivityTaskHeartbeat(ctx context.Context, request *hist
 		return response, h.convertError(err)
 	}
 
-	h.markActivityIDForContextMetadata(ctx, taskToken.GetActivityId(), taskToken.GetWorkflowId())
-
-	// Handle worklow activity (mutable state backed implementation).
+	// Handle workflow activity (mutable state backed implementation).
 	namespaceID := namespace.ID(request.GetNamespaceId())
 	if namespaceID == "" {
 		return nil, h.convertError(errNamespaceNotSet)

@@ -19,9 +19,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/chasm/lib/activity/model"
+	"go.temporal.io/server/common/contextutil"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
@@ -146,6 +150,46 @@ func (s *workflowActivityOperatorSuite) TestWorkflowActivityOptionsRejectInvalid
 			require.Equal(t, validName, a.pendingActivityInfo(t).GetActivityOptions().GetTaskQueue().GetName())
 		})
 	}
+}
+
+func (s *workflowActivityOperatorSuite) TestHandoffHeartbeatMetadataAfterTaskQueueUpdate() {
+	t := s.T()
+	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.FrontendContextMetadataSetTrailer, true))
+	cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+
+	// Move the activity before pickup so the scheduled event and the worker task have different queues.
+	newQueue := a.taskQueue + "-updated"
+	update := &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace:  env.Namespace().String(),
+		WorkflowId: a.workflowID,
+		RunId:      a.runID,
+		ActivityId: a.activityID,
+		RequestId:  "move-activity",
+		ActivityOptions: &activitypb.ActivityOptions{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: newQueue},
+		},
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}},
+	}
+	_, err := env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), update)
+	require.NoError(t, err)
+
+	a.taskQueue = newQueue
+	a.driveEvent(t, model.Poll)
+	task := a.taskResponse()
+
+	var trailer metadata.MD
+	heartbeat := &workflowservice.RecordActivityTaskHeartbeatRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: task.GetTaskToken(),
+	}
+	_, err = env.FrontendClient().RecordActivityTaskHeartbeat(a.testContext(), heartbeat, grpc.Trailer(&trailer))
+	require.NoError(t, err)
+
+	entries := contextMetadataFromTrailer(t, trailer)
+	require.Equal(t, task.GetActivityType().GetName(), entries[contextutil.ActivityTypeKey(a.scheduledEventID)])
+	require.Equal(t, newQueue, entries[contextutil.ActivityTaskQueueKey(a.scheduledEventID)])
+	a.driveEvent(t, model.Complete)
 }
 
 func TestActivityAPIUpdateSuite(t *testing.T) {
