@@ -27,7 +27,9 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
@@ -36,6 +38,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -1543,14 +1546,11 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 
 	// Inject StickyWorkerUnavailable for AddWorkflowTask on the sticky queue.
 	// This causes history to fall back to the normal queue.
-	env.InjectRequestFault(
-		func(req any) error {
-			r, ok := req.(*matchingservice.AddWorkflowTaskRequest)
-			if ok && r.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
-				return serviceerrors.NewStickyWorkerUnavailable()
-			}
-			return nil
-		})
+	env.InjectFailpoint(grpcfaults.UnaryCall.Before(),
+		testcore.OnEndpoint(matchingservice.MatchingService_AddWorkflowTask_FullMethodName)).
+		Return(serviceerrors.NewStickyWorkerUnavailable(), failpoint.When(func(req *matchingservice.AddWorkflowTaskRequest) bool {
+			return req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+		}))
 
 	// Send an update. History tries sticky queue first, gets StickyWorkerUnavailable,
 	// and falls back to the normal queue.
@@ -5100,6 +5100,71 @@ func (s *WorkflowUpdateSuite) TestContinueAsNew_Suggestion() {
 	s.Rcv(updateResultCh)
 }
 
+var inFlightLimitCases = []struct {
+	name         string
+	countLimit   int
+	payloadLimit int
+}{
+	{name: "count limit", countLimit: 1},
+	{name: "payload limit", payloadLimit: 2048},
+}
+
+func (s *WorkflowUpdateSuite) TestInFlightLimitRejectionPreservesOriginalWorkflowTask() {
+	for _, tc := range inFlightLimitCases {
+		s.Run(tc.name, func(s *WorkflowUpdateSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, tc.countLimit),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdatePayloads, tc.payloadLimit),
+			)
+			testInFlightLimitRejection(s, env, tc.payloadLimit, func(req *workflowservice.UpdateWorkflowExecutionRequest) error {
+				_, err := env.FrontendClient().UpdateWorkflowExecution(s.Context(), req)
+				return err
+			})
+		})
+	}
+}
+
+func testInFlightLimitRejection(
+	s parallelsuite.Scope,
+	env *testcore.TestEnv,
+	payloadLimit int,
+	reject func(*workflowservice.UpdateWorkflowExecutionRequest) error,
+) {
+	s.TB().Helper()
+	tv := env.Tv()
+	mustStartWorkflow(env, tv)
+	_, err := env.TaskPoller().PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+	s.NoError(err)
+
+	first := tv.WithUpdateIDNumber(1)
+	firstResult := sendUpdate(s.Context(), env, first)
+	second := updateWorkflowRequest(env, tv.WithUpdateIDNumber(2), nil)
+	wantLimitError := "limit on number of concurrent in-flight updates"
+	if payloadLimit > 0 {
+		second.Request.Input.Args = payloads.EncodeString(strings.Repeat("x", payloadLimit))
+		wantLimitError = "limit on total payload size of in-flight updates"
+	}
+
+	_, err = env.TaskPoller().PollAndHandleWorkflowTask(first,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.Len(task.GetMessages(), 1)
+
+			limitErr := reject(second)
+			var resourceExhausted *serviceerror.ResourceExhausted
+			s.Require().ErrorAs(limitErr, &resourceExhausted)
+			s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, resourceExhausted.Cause)
+			s.Require().ErrorContains(limitErr, wantLimitError)
+
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Messages: env.UpdateAcceptCompleteMessages(first, task.GetMessages()[0]),
+			}, nil
+		})
+	s.NoError(err)
+	result := await.Rcv(s.TB(), firstResult)
+	s.NoError(result.err)
+	s.Equal("success-result-of-"+first.UpdateID(), testcore.DecodeString(s.AssertionT(), result.response.GetOutcome().GetSuccess()))
+}
+
 type UpdateWithStartSuite struct {
 	parallelsuite.Suite[*UpdateWithStartSuite]
 }
@@ -5113,29 +5178,35 @@ type multiopsResponseErr struct {
 	err      error
 }
 
+func multiOpUpdateWithStartRequest(
+	namespace string,
+	startReq *workflowservice.StartWorkflowExecutionRequest,
+	updateReq *workflowservice.UpdateWorkflowExecutionRequest,
+) *workflowservice.ExecuteMultiOperationRequest {
+	return &workflowservice.ExecuteMultiOperationRequest{
+		Namespace: namespace,
+		Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
+			{
+				Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{
+					StartWorkflow: startReq,
+				},
+			},
+			{
+				Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{
+					UpdateWorkflow: updateReq,
+				},
+			},
+		},
+	}
+}
+
 func (s *UpdateWithStartSuite) sendUpdateWithStart(env *testcore.TestEnv, startReq *workflowservice.StartWorkflowExecutionRequest, updateReq *workflowservice.UpdateWorkflowExecutionRequest) chan multiopsResponseErr {
 	ctx := s.Context()
 	capture := env.StartNamespaceMetricCapture()
 
 	retCh := make(chan multiopsResponseErr)
 	go func() {
-		resp, err := env.FrontendClient().ExecuteMultiOperation(
-			ctx,
-			&workflowservice.ExecuteMultiOperationRequest{
-				Namespace: env.Namespace().String(),
-				Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
-					{
-						Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{
-							StartWorkflow: startReq,
-						},
-					},
-					{
-						Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{
-							UpdateWorkflow: updateReq,
-						},
-					},
-				},
-			})
+		resp, err := env.FrontendClient().ExecuteMultiOperation(ctx, multiOpUpdateWithStartRequest(env.Namespace().String(), startReq, updateReq))
 
 		if err == nil {
 			completedStage := updateReq.WaitPolicy != nil &&
@@ -6074,6 +6145,28 @@ func (s *UpdateWithStartSuite) TestReturnUpdateInFlightLimitError() {
 		s.Contains(resExhausted.Message, "limit on number of concurrent in-flight updates")
 	case <-ctx.Done():
 		s.Fail("timed out waiting for update")
+	}
+}
+
+func (s *UpdateWithStartSuite) TestInFlightLimitRejectionPreservesOriginalWorkflowTask() {
+	for _, tc := range inFlightLimitCases {
+		s.Run(tc.name, func(s *UpdateWithStartSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, tc.countLimit),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdatePayloads, tc.payloadLimit),
+			)
+			testInFlightLimitRejection(s, env, tc.payloadLimit, func(req *workflowservice.UpdateWorkflowExecutionRequest) error {
+				start := startWorkflowRequest(env, env.Tv())
+				start.WorkflowIdConflictPolicy = enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+				_, err := env.FrontendClient().ExecuteMultiOperation(s.Context(), multiOpUpdateWithStartRequest(env.Namespace().String(), start, req))
+
+				var multiErr *serviceerror.MultiOperationExecution
+				s.ErrorAs(err, &multiErr)
+				operationErrors := multiErr.OperationErrors()
+				s.Len(operationErrors, 2)
+				return operationErrors[1]
+			})
+		})
 	}
 }
 

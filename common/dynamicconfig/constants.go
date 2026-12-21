@@ -230,7 +230,7 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	)
 	EnableCancelActivityWorkerCommand = NewNamespaceBoolSetting(
 		"system.enableCancelActivityWorkerCommand",
-		false,
+		true,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
 	)
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
@@ -1073,7 +1073,8 @@ EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history. Requires EnablePrincipalHeader.`,
+workflow history, recorded on standalone Nexus operations, and propagated on outbound Nexus operation
+invocations. Requires EnablePrincipalHeader.`,
 	)
 	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enableStandaloneActivityPrincipalPropagation",
@@ -1226,6 +1227,7 @@ used when the first cache layer has a miss. Requires server restart for change t
 			"temporal-nexus-failure-support",
 			"temporal-internal-nexus-cloud-caller-namespace-id",
 			"temporal-internal-nexus-cloud-caller-type",
+			"temporal-internal-nexus-cloud-caller-principal",
 		}),
 		`Nexus request headers to be removed before being sent to a user handler. Wildcards (*) are expanded to
 allow any substring. By default headers that are meant for internal use are disallowed. Concrete type should be list of
@@ -1301,6 +1303,12 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.MaxExecutionCountBatchOperationPerNamespace",
 		1000,
 		`FrontendMaxExecutionCountBatchOperationPerNamespace is the max execution count batch operation supports per namespace`,
+	)
+	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
+		"frontend.omitBatchOperationExecutionsInMemo",
+		false,
+		`FrontendOmitBatchOperationExecutionsInMemo stops copying a batch's explicit execution list into its memo.
+Keep it off while older frontends, which read the list from the memo, may serve DescribeBatchOperation.`,
 	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",
@@ -4217,7 +4225,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	WorkerCommandsEnabled = NewNamespaceBoolSetting(
 		"frontend.WorkerCommandsEnabled",
-		false,
+		true,
 		`WorkerCommandsEnabled is a "feature enable" flag. It allows clients to send commands to the workers.`,
 	)
 

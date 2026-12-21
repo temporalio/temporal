@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -1325,12 +1327,13 @@ func (s *ChildWorkflowSuite) TestStartChildWorkflow_CrossRunRequestIDDedup() {
 			var releaseChildClose atomic.Bool
 			childCloseHeld := make(chan struct{})
 			var childCloseHeldOnce sync.Once
-			env.InjectRequestFault(func(req any) error {
-				if _, ok := req.(*historyservice.RecordChildExecutionCompletedRequest); ok && !releaseChildClose.Load() {
-					childCloseHeldOnce.Do(func() { close(childCloseHeld) })
-					return serviceerror.NewUnavailable("hold child close notification")
+			recordChildCompleted := testcore.OnEndpoint(historyservice.HistoryService_RecordChildExecutionCompleted_FullMethodName)
+			env.InjectFailpoint(grpcfaults.UnaryCall.Before(), recordChildCompleted).CallWith(func(_ context.Context, _ *historyservice.RecordChildExecutionCompletedRequest) error {
+				if releaseChildClose.Load() {
+					return nil
 				}
-				return nil
+				childCloseHeldOnce.Do(func() { close(childCloseHeld) })
+				return serviceerror.NewUnavailable("hold child close notification")
 			})
 
 			type supersede struct {
@@ -1340,40 +1343,39 @@ func (s *ChildWorkflowSuite) TestStartChildWorkflow_CrossRunRequestIDDedup() {
 			supersededCh := make(chan supersede, 1)
 			childCloseErrCh := make(chan error, 1)
 			var firstChildStart atomic.Bool
-			env.InjectResponseFault(func(req, resp any, handlerErr error) error {
-				switch r := req.(type) {
-				case *historyservice.StartWorkflowExecutionRequest:
-					if r.GetParentExecutionInfo() == nil || handlerErr != nil || !firstChildStart.CompareAndSwap(false, true) {
-						return nil
-					}
-					// The child run is created. Supersede it with another start of the same workflow ID, then
-					// fail the response so the start-child transfer task retries with the same request ID.
-					startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
-						RequestId:                uuid.NewString(),
-						Namespace:                env.Namespace().String(),
-						WorkflowId:               childID,
-						WorkflowType:             tv.WorkflowType(),
-						TaskQueue:                tv.TaskQueue(),
-						WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
-					})
-					supersededCh <- supersede{
-						firstRunID:   resp.(*historyservice.StartWorkflowExecutionResponse).GetRunId(),
-						currentRunID: startResp.GetRunId(),
-						err:          err,
-					}
-					// Keep the start-child retry behind the superseded run's close notification.
-					if err == nil {
-						select {
-						case <-childCloseHeld:
-						case <-s.Context().Done():
-						}
-					}
-					return serviceerror.NewUnavailable("lost start child response")
-				case *historyservice.RecordChildExecutionCompletedRequest:
+			startChild := testcore.OnEndpoint(historyservice.HistoryService_StartWorkflowExecution_FullMethodName)
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), startChild).CallWith(func(_ context.Context, result grpcfaults.Result) error {
+				r := result.Request.(*historyservice.StartWorkflowExecutionRequest)
+				if r.GetParentExecutionInfo() == nil || result.Err != nil || !firstChildStart.CompareAndSwap(false, true) {
+					return nil
+				}
+				// The child run is created. Supersede it with another start of the same workflow ID, then
+				// fail the response so the start-child transfer task retries with the same request ID.
+				startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+					RequestId:                uuid.NewString(),
+					Namespace:                env.Namespace().String(),
+					WorkflowId:               childID,
+					WorkflowType:             tv.WorkflowType(),
+					TaskQueue:                tv.TaskQueue(),
+					WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
+				})
+				supersededCh <- supersede{
+					firstRunID:   result.Response.(*historyservice.StartWorkflowExecutionResponse).GetRunId(),
+					currentRunID: startResp.GetRunId(),
+					err:          err,
+				}
+				// Keep the start-child retry behind the superseded run's close notification.
+				if err == nil {
 					select {
-					case childCloseErrCh <- handlerErr:
-					default:
+					case <-childCloseHeld:
+					case <-s.Context().Done():
 					}
+				}
+				return serviceerror.NewUnavailable("lost start child response")
+			})
+			env.InjectFailpoint(grpcfaults.UnaryCall.After(), recordChildCompleted).CallWith(func(_ context.Context, result grpcfaults.Result) error {
+				select {
+				case childCloseErrCh <- result.Err:
 				default:
 				}
 				return nil

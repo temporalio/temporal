@@ -5,8 +5,6 @@ package failpointrules
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
-	"slices"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -20,6 +18,10 @@ import (
 // registry, if the startup switch enabled failpoints. Without them it installs nothing, subscribes
 // to nothing and does not read the setting. Put it in the server process's graph, before the
 // server's lifecycle hook, so the rules are in place before the services start.
+//
+// The rules apply when the server starts. The construction of the graph, which includes the
+// cluster metadata check against persistence, runs without them. A failpoint that a caller registers
+// on the registry it supplies is already in place then.
 var Module = fx.Options(
 	fx.Provide(newApplierFromParams),
 	fx.Invoke(func(lc fx.Lifecycle, a *applier) {
@@ -31,29 +33,24 @@ var Module = fx.Options(
 
 type params struct {
 	fx.In
-	FailpointRegistry *failpoint.Registry
-	Client            dynamicconfig.Client
-	Logger            log.Logger
+	Registry *failpoint.Registry
+	Client   dynamicconfig.Client
+	Logger   log.Logger
 }
 
 type applier struct {
-	registry *failpoint.Registry
-	client   dynamicconfig.Client
-	logger   log.Logger
-	watcher  *configWatcher
-
-	// The fields below are only used by applyValue, which the watcher serializes.
-
-	// generated is the seed the server picked for a setting without one. It is picked once, so
-	// changing the rules doesn't change the draws of the rules that stay.
-	generated *uint64
-	// seed and rules are the ones last applied.
-	seed  uint64
-	rules []failpoint.Rule
+	rules   *failpoint.RuleSetApplier
+	client  dynamicconfig.Client
+	logger  log.Logger
+	watcher *configWatcher
 }
 
 func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{registry: registry, client: client, logger: logger}
+	a := &applier{
+		rules:  failpoint.NewRuleSetApplier(registry, failpointscope.RuleDimensions),
+		client: client,
+		logger: logger,
+	}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -62,10 +59,10 @@ func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logge
 
 // newApplierFromParams returns nil without a failpoint registry.
 func newApplierFromParams(p params) *applier {
-	if p.FailpointRegistry == nil {
+	if p.Registry == nil {
 		return nil
 	}
-	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
+	return newApplier(p.Registry, p.Client, p.Logger)
 }
 
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
@@ -90,59 +87,26 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	if len(a.rules) > 0 {
-		a.registry.ClearRules(failpoint.RuleSet{Seed: a.seed, Rules: a.rules})
-	}
-	return nil
+	return a.rules.Release()
 }
 
 func (a *applier) applyValue(raw any) error {
-	spec, err := failpoint.DecodeRules(raw)
+	result, err := a.rules.Apply(raw)
 	if err != nil {
-		return err
-	}
-	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0))
-	if err != nil {
-		return err
-	}
-	seed, rules := set.Seed, set.Rules
-	// Without rules to install or remove, the registry is not ours to change: a test can pass one that
-	// already has rules.
-	if len(rules) == 0 && len(a.rules) == 0 {
-		return nil
-	}
-	if err := a.registry.SetRules(set); err != nil {
 		return err
 	}
 	switch {
-	case len(rules) == 0 && len(a.rules) > 0:
+	case result.Removed:
 		a.logger.Info("Removed the failpoint rules")
-	case len(rules) > 0 && (seed != a.seed || !slices.EqualFunc(rules, a.rules, failpoint.Rule.Equal)):
+	case result.Installed:
 		a.logger.Info("Applied the failpoint rules",
-			tag.NewUInt64("failpoint-seed", seed),
-			tag.NewBoolTag("failpoint-seed-generated", spec.Seed == nil),
-			tag.NewInt("failpoint-rules", len(rules)),
+			tag.NewUInt64("failpoint-seed", result.Seed),
+			tag.NewBoolTag("failpoint-seed-generated", result.SeedGenerated),
+			tag.NewInt("failpoint-rules", result.Rules),
 		)
 	default:
 	}
-	a.seed, a.rules = seed, rules
 	return nil
-}
-
-// seedOf returns the setting's seed. Without one, it returns a seed the server picks the first time
-// rules need one.
-func (a *applier) seedOf(spec failpoint.RuleSetSpec, needed bool) uint64 {
-	if spec.Seed != nil {
-		return *spec.Seed
-	}
-	if needed && a.generated == nil {
-		//nolint:gosec // the seed makes a run repeatable; it is not a secret
-		a.generated = new(rand.Uint64())
-	}
-	if a.generated == nil {
-		return 0
-	}
-	return *a.generated
 }
 
 func invalidValueError(err error) error {
