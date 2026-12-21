@@ -474,9 +474,11 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 
 func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
 	selector := d.signalHandler.signalSelector
-	readyToContinueAsNew := func() bool {
-		return !selector.HasPending() && d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx) &&
-			(d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested())
+	shouldContinueAsNew := func() bool {
+		if !workflow.AllHandlersFinished(ctx) {
+			return false
+		}
+		return d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested()
 	}
 
 	if workflow.GetVersion(ctx, "deployment-inline-signals", workflow.DefaultVersion, 0) == workflow.DefaultVersion {
@@ -488,7 +490,8 @@ func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
 			}
 		})
 		return workflow.Await(ctx, func() bool {
-			return d.deleteDeployment || readyToContinueAsNew()
+			signalsDrained := !selector.HasPending() && d.signalHandler.processingSignals == 0
+			return d.deleteDeployment || (signalsDrained && shouldContinueAsNew())
 		})
 	}
 
@@ -497,12 +500,12 @@ func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
 	d.registerSignalHandlers(ctx)
 	for {
 		err := workflow.Await(ctx, func() bool {
-			return d.deleteDeployment || selector.HasPending() || readyToContinueAsNew()
+			return d.deleteDeployment || selector.HasPending() || shouldContinueAsNew()
 		})
-		if err != nil || d.deleteDeployment {
+		if err != nil {
 			return err
 		}
-		if !selector.HasPending() {
+		if d.deleteDeployment || !selector.HasPending() {
 			return nil
 		}
 		selector.Select(ctx)

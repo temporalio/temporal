@@ -11,8 +11,6 @@ import (
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	"go.temporal.io/sdk/activity"
-	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -1137,16 +1135,12 @@ func (s *WorkerDeploymentSuite) Test_HandlePropagationComplete() {
 	s.Contains(state.State.PropagatingRevisions[buildID].RevisionNumbers, int64(3))
 	s.Contains(state.State.PropagatingRevisions[buildID].RevisionNumbers, int64(7))
 
-	var canErr *workflow.ContinueAsNewError
-	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
-	var nextArgs deploymentspb.WorkerDeploymentWorkflowArgs
-	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
-	s.Equal([]int64{3, 7}, nextArgs.GetState().GetPropagatingRevisions()[buildID].GetRevisionNumbers())
+	s.Equal([]int64{3, 7}, s.nextRunState().GetPropagatingRevisions()[buildID].GetRevisionNumbers())
 }
 
-func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdateIsCarriedIntoNextRun() {
-	// A single completion can be reserved by the old listener, leaving no pending
-	// signal to prevent Continue-As-New from carrying revision 98 into the next run.
+func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdate() {
+	// The old listener could reserve the only signal before applying it.
+	// The next run must carry only revision 99, even when the update finishes in the same task.
 	s.checkPropagationWithFinalUpdate([]int64{98}, 99)
 }
 
@@ -1163,29 +1157,23 @@ func (s *WorkerDeploymentSuite) checkPropagationWithFinalUpdate(completed []int6
 	currentVersion := tv.DeploymentVersionString()
 	const previousBuild = "previous"
 
-	// Keep SetCurrentVersion open until we can deliver the completion signals
-	// and finish the activity in the same workflow task.
+	// Queue the signals without starting a workflow task. Completing this activity
+	// delivers them in the same task that finishes SetCurrentVersion.
 	var a *Activities
-	s.env.RegisterActivity(a.IsVersionMissingTaskQueues)
-	s.env.OnActivity(a.IsVersionMissingTaskQueues, mock.Anything, mock.Anything).
-		Return((*deploymentspb.IsVersionMissingTaskQueuesResult)(nil), activity.ErrResultPending).Once()
-	s.env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
-		s.env.RegisterDelayedCallback(func() {
-			for _, revision := range completed {
-				s.env.SignalWorkflowSkippingWorkflowTask(PropagationCompleteSignal, &deploymentspb.PropagationCompletionInfo{
-					BuildId:        previousBuild,
-					RevisionNumber: revision,
-				})
-			}
-			s.Require().NoError(s.env.CompleteActivity(info.TaskToken, &deploymentspb.IsVersionMissingTaskQueuesResult{}, nil))
-		}, time.Millisecond)
-	})
+	s.env.OnActivity(a.IsVersionMissingTaskQueues, mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+		for _, revision := range completed {
+			s.env.SignalWorkflowSkippingWorkflowTask(PropagationCompleteSignal, &deploymentspb.PropagationCompletionInfo{
+				BuildId:        previousBuild,
+				RevisionNumber: revision,
+			})
+		}
+	}).Return(&deploymentspb.IsVersionMissingTaskQueuesResult{}, nil).Once()
 
+	// Start the update after the workflow has installed its signal listener.
 	updateCompleted := false
 	s.env.RegisterDelayedCallback(func() {
 		s.env.UpdateWorkflow(SetCurrentVersion, "set-current", &testsuite.TestUpdateCallback{
 			OnReject: func(err error) { s.Fail("update rejected", "%v", err) },
-			OnAccept: func() {},
 			OnComplete: func(_ any, err error) {
 				s.NoError(err)
 				updateCompleted = err == nil
@@ -1211,11 +1199,16 @@ func (s *WorkerDeploymentSuite) checkPropagationWithFinalUpdate(completed []int6
 	})
 
 	s.Require().True(updateCompleted)
+	s.Equal([]int64{pending}, s.nextRunState().GetPropagatingRevisions()[previousBuild].GetRevisionNumbers())
+}
+
+func (s *WorkerDeploymentSuite) nextRunState() *deploymentspb.WorkerDeploymentLocalState {
+	s.T().Helper()
 	var canErr *workflow.ContinueAsNewError
 	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
 	var nextArgs deploymentspb.WorkerDeploymentWorkflowArgs
 	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
-	s.Equal([]int64{pending}, nextArgs.GetState().GetPropagatingRevisions()[previousBuild].GetRevisionNumbers())
+	return nextArgs.GetState()
 }
 
 // Test_HandlePropagationComplete_RemovesEmptyBuildId tests that the deployment workflow
