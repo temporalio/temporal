@@ -9,13 +9,10 @@ const (
 	stringSetComponentName = "string_set"
 )
 
-// Library registers the Set implementations so that any process decoding a tree that holds one can
-// resolve its type. It has no handlers or tasks.
 type Library struct {
 	chasm.UnimplementedLibrary
 }
 
-// NewNilLibrary registers persisted component types for offline readers.
 func NewNilLibrary() *Library {
 	return &Library{}
 }

@@ -1,5 +1,3 @@
-// Package set provides Set, a CHASM component holding a set of keys, for use as a child of other
-// libraries' components.
 package set
 
 import (
@@ -11,22 +9,17 @@ import (
 	"go.temporal.io/server/common/util"
 )
 
-// Mutation is a batch of changes to a Set.
 type Mutation[K comparable] struct {
 	Add    []K
 	Remove []K
 }
 
-// IsEmpty reports whether the mutation neither adds nor removes any key.
 func (m Mutation[K]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
 }
 
-// KeyFunc identifies an element by the key the set should store.
-// Use the same extractor when adding and removing elements.
 type KeyFunc[E any, K comparable] func(E) K
 
-// Mutation extracts the keys from both lists. The set only needs the resulting keys.
 func (key KeyFunc[E, K]) Mutation(add, remove []E) Mutation[K] {
 	return Mutation[K]{
 		Add:    util.MapSlice(add, key),
@@ -34,16 +27,8 @@ func (key KeyFunc[E, K]) Mutation(add, remove []E) Mutation[K] {
 	}
 }
 
-// Set is a CHASM component holding a set of keys.
-//
-// Update is idempotent: adding a key that is present, or removing one that is absent, is a no-op.
-// If a key appears in both Add and Remove of one mutation, Remove wins, so the key is absent after
-// the update whether or not it was present before.
-//
-// Read returns each key once, in ascending byte order.
-//
-// Callers depend only on this interface so that the implementation can change, for example to one
-// that persists deltas instead of the full set.
+// Set is a CHASM component holding unique keys. Update is idempotent, and a key in both Add and
+// Remove of one mutation ends up absent. Read returns keys in ascending byte order.
 type Set[K comparable] interface {
 	chasm.Component
 
@@ -53,20 +38,12 @@ type Set[K comparable] interface {
 
 var _ Set[string] = (*stringSet)(nil)
 
-// stringSet is a Set that persists its full contents in one node on every update. Its cost grows
-// with the set size rather than the mutation size.
-//
-// TODO: Replace with a Set backed by a CHASM log store that persists deltas, once one exists.
-// Register it under a new component name rather than changing this one, so that persisted
-// string_set nodes still decode. Callers hold the set as a Set[string], so only NewStringSet
-// needs to change.
+// stringSet stores every key in one node, so each change rewrites the whole set.
 type stringSet struct {
 	chasm.UnimplementedComponent
 	*setpb.StringSetState
 }
 
-// NewStringSet returns an empty Set of strings, to be attached to a component as a child, e.g. with
-// chasm.NewComponentField[Set[string]].
 func NewStringSet() Set[string] {
 	return newStringSet()
 }
@@ -93,11 +70,8 @@ func (s *stringSet) Update(_ chasm.MutableContext, mutation Mutation[string]) er
 	for _, key := range mutation.Remove {
 		delete(keys, key)
 	}
-	// Sorted so that the persisted state does not depend on map iteration order.
-	// Go compares strings bytewise, so this is ascending byte order.
 	sorted := slices.Sorted(maps.Keys(keys))
 	if slices.EqualFunc(s.Keys, sorted, func(a []byte, b string) bool { return string(a) == b }) {
-		// The mutation changed nothing, so leave the state as is.
 		return nil
 	}
 	s.Keys = make([][]byte, len(sorted))
