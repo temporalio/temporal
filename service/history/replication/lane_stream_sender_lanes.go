@@ -174,16 +174,21 @@ func (s *laneStreamSender) recordLanePolicyFailure(reason metrics.ReasonString) 
 func (s *laneStreamSender) initLaneRegistry() {
 	readerState := s.persistedReaderState()
 	var persistedDefaultCursor int64
-	var persistedLanes []*persistencespb.QueueReaderLane
+	var persistedLanes []*persistencespb.QueueSliceScope
+	var err error
 	if readerState != nil && len(readerState.GetScopes()) > laneReaderHighScopeIndex {
 		persistedDefaultCursor = laneDefaultCursor(readerState)
-		persistedLanes = readerState.GetLanes()
-		if len(persistedLanes) > 0 {
+		// A lane stream sender saves the default lane's scope only while lanes exist.
+		if len(readerState.GetScopes()) > laneReaderDefaultLaneScopeIndex {
 			s.hasPersistedLanes = true
 			s.laneRecoveryFloor = readerState.GetScopes()[laneReaderHighScopeIndex].GetRange().GetInclusiveMin().GetTaskId()
+			persistedLanes, err = persistedLaneScopes(readerState)
 		}
 	}
-	registry, err := newSenderLaneRegistry(persistedDefaultCursor, persistedLanes)
+	var registry *senderLaneRegistry
+	if err == nil {
+		registry, err = newSenderLaneRegistry(persistedDefaultCursor, persistedLanes)
+	}
 	if err != nil {
 		s.logger.Error("Unable to restore persisted replication lanes. Re-sending their tasks on the default lane.", tag.Error(err))
 		s.laneRestoreIncomplete = true
@@ -292,6 +297,10 @@ func (s *laneStreamSender) reconcileLanes(attr *replicationspb.SyncReplicationSt
 	defer s.laneReconcileMu.Unlock()
 	signals := s.laneSignals(attr)
 	desired := s.evaluateLanes(signals)
+	// A restored lane continues under the key of the policy's lane with the same filter.
+	for _, lane := range desired {
+		s.laneRegistry.ClaimRestored(lane.Key, lane.Filter)
+	}
 	if first {
 		s.dropRestoredLanesOverLimit(desired, signals.ReceiverMaxLanes)
 	}
@@ -317,10 +326,9 @@ func (s *laneStreamSender) reconcileLanes(attr *replicationspb.SyncReplicationSt
 			continue
 		}
 		if _, ok := s.laneRegistry.SnapshotByKey(lane.Key); ok {
-			s.laneRegistry.SetPolicyState(lane.Key, lane.PolicyState)
 			continue
 		}
-		if _, _, err := s.laneRegistry.Create(lane.Key, lane.Filter, signals.DefaultAcked, lane.PolicyState); err != nil {
+		if _, _, err := s.laneRegistry.Create(lane.Key, lane.Filter, signals.DefaultAcked); err != nil {
 			return err
 		}
 	}
@@ -365,7 +373,6 @@ func (s *laneStreamSender) laneSignals(attr *replicationspb.SyncReplicationState
 			AckedTime:   lane.ackedTime,
 			Retiring:    lane.retiring,
 			LastRefused: s.laneRefusedAt[lane.logicalKey],
-			PolicyState: slices.Clone(lane.policyState),
 		})
 	}
 	s.laneStateMu.Unlock()
@@ -469,16 +476,6 @@ func (s *laneStreamSender) admitDesiredLanes(desired []DesiredLane, receiverMaxL
 	return admitted
 }
 
-func sameLaneFilter(a, b LaneFilter) bool {
-	if slices.Equal(a.NamespaceIDs, b.NamespaceIDs) {
-		return true
-	}
-	aIDs, bIDs := slices.Clone(a.NamespaceIDs), slices.Clone(b.NamespaceIDs)
-	slices.Sort(aIDs)
-	slices.Sort(bIDs)
-	return slices.Equal(aIDs, bIDs)
-}
-
 // laneFilterOwner returns another lane that owns a namespace in filter, or "".
 func laneFilterOwner(filter LaneFilter, key string, owners map[namespace.ID]string) string {
 	for _, namespaceID := range filter.NamespaceIDs {
@@ -505,9 +502,6 @@ func validateDesiredLane(lane DesiredLane) error {
 			return fmt.Errorf("lane %q: filter names namespace %q twice", lane.Key, namespaceID)
 		}
 		seen[namespaceID] = struct{}{}
-	}
-	if n := len(lane.PolicyState); n > lanePolicyStateMaxBytes {
-		return fmt.Errorf("lane %q: policy state is %d bytes, want at most %d", lane.Key, n, lanePolicyStateMaxBytes)
 	}
 	return nil
 }

@@ -15,17 +15,14 @@ func TestSenderLaneRegistryOwnsDesiredFilter(t *testing.T) {
 	registry, err := newSenderLaneRegistry(100, nil)
 	require.NoError(t, err)
 	filter := namespaceLaneFilter("ns-a")
-	policyState := []byte{1}
-	lane, _, err := registry.Create("first", filter, 100, policyState)
+	lane, _, err := registry.Create("first", filter, 100)
 	require.NoError(t, err)
 
 	// A policy can reuse the slices from its previous answer.
 	filter.NamespaceIDs[0] = "ns-b"
-	policyState[0] = 2
 	current, ok := registry.SnapshotByID(lane.id)
 	require.True(t, ok)
 	require.Equal(t, namespaceLaneFilter("ns-a"), current.filter)
-	require.Equal(t, []byte{1}, current.policyState)
 	require.True(t, current.scope.Contains(retirementTask("ns-a", 101)))
 	require.False(t, current.scope.Contains(retirementTask("ns-b", 101)))
 }
@@ -36,17 +33,16 @@ func (s *laneStreamSenderSuite) TestPolicyInputsCannotChangeLaneOwnership() {
 	s.streamSender.laneRegistry = registry
 	policy := NewMockLaneStreamPolicy(s.controller)
 	s.streamSender.lanePolicy = policy
-	first := DesiredLane{Key: "first", Filter: namespaceLaneFilter("ns-a"), PolicyState: []byte{1}}
-	var observedPolicyState byte
+	first := DesiredLane{Key: "first", Filter: namespaceLaneFilter("ns-a")}
+	var observedFilter LaneFilter
 	gomock.InOrder(
 		policy.EXPECT().Evaluate(gomock.Any()).Return([]DesiredLane{first}, nil),
 		policy.EXPECT().Evaluate(gomock.Any()).DoAndReturn(func(signals LaneSignals) ([]DesiredLane, error) {
 			s.Len(signals.Lanes, 1)
 			signals.Lanes[0].Filter.NamespaceIDs[0] = "ns-b"
-			signals.Lanes[0].PolicyState[0] = 2
 			current, ok := registry.SnapshotByKey("first")
 			s.True(ok)
-			observedPolicyState = current.policyState[0]
+			observedFilter = current.filter
 			return []DesiredLane{first, {Key: "second", Filter: namespaceLaneFilter("ns-a")}}, nil
 		}),
 	)
@@ -57,7 +53,7 @@ func (s *laneStreamSenderSuite) TestPolicyInputsCannotChangeLaneOwnership() {
 
 	s.NoError(s.streamSender.reconcileLanes(ack, false))
 	s.NoError(s.streamSender.reconcileLanes(ack, false))
-	s.Equal(byte(1), observedPolicyState, "mutating policy inputs must not change registry state")
+	s.Equal(namespaceLaneFilter("ns-a"), observedFilter, "mutating policy inputs must not change registry state")
 	current, ok := registry.SnapshotByKey("first")
 	s.True(ok)
 	s.Equal(namespaceLaneFilter("ns-a"), current.filter)
@@ -73,7 +69,7 @@ func (s *laneStreamSenderSuite) TestPolicyInputsCannotChangeLaneOwnership() {
 func (s *laneStreamSenderSuite) TestPolicyPanicWhileLanesReadRequestedState() {
 	registry, err := newSenderLaneRegistry(100, nil)
 	s.NoError(err)
-	_, _, err = registry.Create("a", namespaceLaneFilter("ns-a"), 100, nil)
+	_, _, err = registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	s.streamSender.laneLimiters["a"] = &fakeLaneLimiter{}

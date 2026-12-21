@@ -24,11 +24,8 @@ import (
 func (s *laneStreamSenderSuite) TestRestoreFailureReplaysBeforeNewLaneHandoff() {
 	s.streamSender.isTieredStackEnabled = true
 	reader := s.laneTestReaderState(500, 500, 900)
-	reader.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950))
-	reader.Lanes = []*persistencespb.QueueReaderLane{{
-		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      reader.Scopes[1], // A universal predicate cannot be restored as a lane.
-	}}
+	// A universal predicate cannot be restored as a lane.
+	reader.Scopes = append(reader.Scopes, universalReaderScope(950), reader.Scopes[1])
 	s.expectPersistedReaderState(reader)
 	s.streamSender.initLaneRegistry()
 	s.True(s.streamSender.laneRestoreIncomplete)
@@ -75,16 +72,14 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 	readerID := shard.ReplicationReaderIDFromClusterShardID(int64(s.clientShardKey.ClusterID), s.clientShardKey.ShardID)
 	scope := laneScope(namespaceLaneFilter("ns-a"), 150)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	state := &persistencespb.QueueReaderState{
-		Lanes:                        []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}},
-		ReplicationLaneDefaultCursor: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950)),
-	}
+	state := &persistencespb.QueueReaderState{}
 	for _, floor := range []int64{150, 150, 900} {
 		state.Scopes = append(state.Scopes, queues.ToPersistenceScope(queues.NewScope(
 			queues.NewRange(tasks.NewImmediateKey(floor), tasks.NewImmediateKey(1000)),
 			predicates.Universal[tasks.Task](),
 		), nil))
 	}
+	state.Scopes = append(state.Scopes, universalReaderScope(950), queues.ToPersistenceScope(scope, nil))
 	s.shardContext.EXPECT().GetQueueState(tasks.CategoryReplication).Return(&persistencespb.QueueState{
 		ReaderStates: map[int64]*persistencespb.QueueReaderState{readerID: state},
 	}, true).AnyTimes()
@@ -92,14 +87,17 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 	for _, tc := range []struct {
 		name        string
 		readerGroup *replicationReaderGroup
+		expectedLow int64
 	}{
-		{name: "ReaderGroupDisabled"},
-		{name: "ReaderGroupEnabled", readerGroup: newReplicationReaderGroup(s.shardContext, s.clientShardKey, true, log.NewNoopLogger())},
+		// Without the reader group, a state with extra scopes resumes both priorities from the
+		// overall scope.
+		{name: "ReaderGroupDisabled", expectedLow: 150},
+		{name: "ReaderGroupEnabled", readerGroup: newReplicationReaderGroup(s.shardContext, s.clientShardKey, true, log.NewNoopLogger()), expectedLow: 900},
 	} {
 		s.Run(tc.name, func() {
 			s.streamSender.readerGroup = tc.readerGroup
 			s.Equal(int64(150), s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_HIGH, 1000))
-			s.Equal(int64(900), s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_LOW, 1000))
+			s.Equal(tc.expectedLow, s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_LOW, 1000))
 		})
 	}
 }
@@ -107,7 +105,7 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 100)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}})
+	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)})
 	s.NoError(err)
 	lane := registry.Snapshots()[0]
 	current, acquired := registry.Acquire(lane.id)
@@ -130,7 +128,7 @@ func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix
 func (s *laneStreamSenderSuite) TestRestoredEmptyRetirementPrimesItsNewReceiverTracker() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 200)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}})
+	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)})
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	lane := registry.Snapshots()[0]
@@ -155,7 +153,7 @@ func (s *laneStreamSenderSuite) TestReconcileRecreatesKeyAfterRetirementComplete
 	registry, err := newSenderLaneRegistry(100, nil)
 	s.NoError(err)
 	key := namespaceLaneKey("ns-a")
-	lane, _, err := registry.Create(key, namespaceLaneFilter("ns-a"), 100, nil)
+	lane, _, err := registry.Create(key, namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	s.True(registry.RequestRetirement(key))
 	s.streamSender.laneRegistry = registry
@@ -206,7 +204,7 @@ func (s *laneStreamSenderSuite) TestReconcileInstallsLimiterBeforePublishingLane
 func (s *laneStreamSenderSuite) TestLaneSignalsPreserveRefusalTimeAndRetirementIntent() {
 	registry, err := newSenderLaneRegistry(100, nil)
 	s.NoError(err)
-	_, _, err = registry.Create("a", namespaceLaneFilter("ns-a"), 100, nil)
+	_, _, err = registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	s.True(registry.RequestRetirement("a"))
 	s.streamSender.laneRegistry = registry
@@ -262,7 +260,7 @@ func (s *laneStreamSenderSuite) TestStopWithHangingCloseAllowsStreamReplacement(
 func (s *laneStreamSenderSuite) TestRetirementSendDoesNotBlockAckProcessing() {
 	registry, err := newSenderLaneRegistry(100, nil)
 	s.NoError(err)
-	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100, nil)
+	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 100}})
 	s.True(registry.RequestRetirement("a"))
@@ -332,7 +330,7 @@ func (s *laneStreamSenderSuite) TestRetirementSendsPrefixBeforeDefaultSuffix() {
 	s.streamSender.isTieredStackEnabled = true
 	registry, err := newSenderLaneRegistry(100, nil)
 	s.NoError(err)
-	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100, nil)
+	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	_, acquired := registry.AcquireDefault(200)
 	s.True(acquired)

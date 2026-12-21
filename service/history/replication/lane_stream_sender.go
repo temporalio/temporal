@@ -509,8 +509,9 @@ func (s *laneStreamSender) getSendCatchupBeginInclusiveWatermark(readerState *pe
 	// tiered format (3 scopes -> HIGH=1, LOW=2). When switching from single to tiered
 	// stack the reader state is still in the old format, in which case using the overall
 	// low watermark (scope 0) is safe as long as we always guarantee the overall low
-	// watermark is Min(lowPriorityLowWatermark, highPriorityLowWatermark).
-	return readerState.Scopes[priorityScopeIndex(priority, len(readerState.Scopes), s.readerGroup != nil)].Range.InclusiveMin.TaskId
+	// watermark is Min(lowPriorityLowWatermark, highPriorityLowWatermark). This sender saves its
+	// lanes' scopes after the tiered ones, so it reads the HIGH and LOW scopes past any extra scopes.
+	return readerState.Scopes[priorityScopeIndex(priority, len(readerState.Scopes), true)].Range.InclusiveMin.TaskId
 }
 
 func (s *laneStreamSender) sendLive(
