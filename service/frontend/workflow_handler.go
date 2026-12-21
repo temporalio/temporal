@@ -3702,14 +3702,14 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 	})
 	if err != nil {
 		// The CHASM handler returns NotFound when the key is occupied by a
-		// sentinel (written by a V1-path node that raced us). Translate to
-		// WorkflowExecutionAlreadyStarted so the SDK can map it to
-		// ErrScheduleAlreadyRunning.
+		// sentinel: a V1-path create, possibly this request's own earlier
+		// attempt, is in progress or died after phase 1.
 		if isSchedulerErrorLegacyRoutable(err) {
-			wh.logger.Warn("CreateSchedule race detected: sentinel found at CHASM key",
-				tag.ScheduleID(request.ScheduleId))
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+			wh.logger.Warn("CreateSchedule: sentinel found at CHASM key",
+				tag.ScheduleID(request.ScheduleId),
+				tag.WorkflowNamespace(request.Namespace),
+				tag.RequestID(request.RequestId))
+			return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 		}
 		if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
@@ -3734,7 +3734,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// Phase 1: Write sentinel to CHASM key space to prevent a concurrent CHASM
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId); err != nil {
+		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId); err != nil {
 			// Translate AlreadyExists (from CHASM handler) to
 			// WorkflowExecutionAlreadyStarted for SDK compatibility.
 			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
@@ -3828,11 +3828,14 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 				return nil, checkErr
 			}
 			if !isReal {
-				// A dummy workflow exists — a CHASM-path node raced us.
-				wh.logger.Warn("CreateSchedule race detected: sentinel found at V1 key",
-					tag.ScheduleID(request.ScheduleId))
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+				// A dummy workflow holds the V1 key: a CHASM-path create, possibly
+				// this request's own earlier attempt, is in progress or died after
+				// phase 1.
+				wh.logger.Warn("CreateSchedule: sentinel found at V1 key",
+					tag.ScheduleID(request.ScheduleId),
+					tag.WorkflowNamespace(request.Namespace),
+					tag.RequestID(request.RequestId))
+				return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 			}
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
 				fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
@@ -3846,6 +3849,17 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	}, nil
 }
 
+// errScheduleCreationBlockedBySentinel is returned when the other create path's
+// sentinel holds the phase-2 key. It is retryable, not AlreadyStarted: the
+// sentinel may be from a create that died (or from this request's own earlier
+// attempt on the other path), in which case no schedule exists, and the SDK
+// would otherwise report ErrScheduleAlreadyRunning. Creates succeed once the
+// sentinel expires.
+func errScheduleCreationBlockedBySentinel(scheduleID string) error {
+	return serviceerror.NewUnavailablef(
+		"schedule %q: another creation is in progress or was interrupted, retry later", scheduleID)
+}
+
 // writeSchedulerWorkflowSentinel starts a dummy workflow to reserve the V1
 // workflow ID space for the given schedule ID. The dummy workflow sleeps for a
 // fixed duration and then completes, releasing the reservation.
@@ -3855,12 +3869,14 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 	request *workflowservice.CreateScheduleRequest,
 ) error {
 	startReq := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:                request.Namespace,
-		WorkflowId:               scheduler.WorkflowIDPrefix + request.ScheduleId,
-		WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
-		Identity:                 request.Identity,
-		RequestId:                request.RequestId,
+		Namespace:    request.Namespace,
+		WorkflowId:   scheduler.WorkflowIDPrefix + request.ScheduleId,
+		WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+		TaskQueue:    &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+		Identity:     request.Identity,
+		// Distinct from the request's own ID, or a V1-path retry of this request
+		// would dedup onto the dummy and report success with no scheduler.
+		RequestId:                chasmscheduler.SentinelRequestID(request.RequestId),
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		// Set TemporalNamespaceDivision so the dummy is hidden from
@@ -3884,12 +3900,13 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 // duration via the idle task mechanism.
 func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	ctx context.Context,
-	namespaceID, namespaceName, scheduleID string,
+	namespaceID, namespaceName, scheduleID, requestID string,
 ) error {
 	_, err := wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 		NamespaceId: namespaceID,
 		Namespace:   namespaceName,
 		ScheduleId:  scheduleID,
+		RequestId:   requestID,
 	})
 	return err
 }
@@ -3969,7 +3986,7 @@ func (wh *WorkflowHandler) CreateSchedule(
 	if err := wh.validateSchedulePatchTimestamps(request.InitialPatch, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -4174,7 +4191,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 		versionStr = worker_versioning.ExternalWorkerDeploymentVersionToStringV31(request.GetDeploymentVersion())
 	}
 
-	versionInfo, vtq, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.ReportTaskQueueStats)
+	versionInfo, vtq, loadedSingleSessionQueues, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.GetReportTaskQueueStats())
 	if err != nil {
 		return nil, err
 	}
@@ -4184,6 +4201,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
 		WorkerDeploymentVersionInfo: versionInfo,
 		VersionTaskQueues:           vtq,
+		LoadedSingleSessionQueues:   loadedSingleSessionQueues,
 	}, nil
 }
 
@@ -4790,7 +4808,7 @@ func (wh *WorkflowHandler) UpdateSchedule(
 	if err := wh.validateScheduleOverlapPolicies(request.Schedule, nil, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -5359,6 +5377,7 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 		return nil, err
 	}
 
+	stripV2ScheduleInfoMemo := wh.config.StripV2ScheduleInfoMemo(namespaceName.String())
 	schedules := make([]*schedulepb.ScheduleListEntry, len(resp.Executions))
 	for i, ex := range resp.Executions {
 		// Schedules returned may have either a Memo (V1) or a ChasmMemo (V2) containing
@@ -5372,6 +5391,10 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 			wh.cleanScheduleMemo(customMemo)
 		} else {
 			scheduler.CleanSpec(listInfo.Spec) // done as part of decodeScheduleListInfo for V1
+			// V2 schedules migrated before #11880 persisted V1's ScheduleInfo key in their custom memo.
+			if stripV2ScheduleInfoMemo {
+				wh.cleanScheduleMemo(customMemo)
+			}
 		}
 
 		scheduleID := ex.BusinessID
@@ -5946,6 +5969,14 @@ func (wh *WorkflowHandler) StartBatchOperation(
 		return nil, err
 	}
 
+	//nolint:staticcheck // SA1019: Executions is deprecated but still counts toward the limit
+	executionCount := len(request.GetExecutions()) + len(request.GetTargetExecutions())
+	if maxExecutionCount := wh.config.MaxExecutionCountBatchOperation(request.GetNamespace()); executionCount > maxExecutionCount {
+		return nil, serviceerror.NewInvalidArgumentf(
+			"batch operation lists %d executions, exceeding the limit of %d; use a visibility query for larger batches",
+			executionCount, maxExecutionCount)
+	}
+
 	// Validate visibility query syntax before starting the batch workflow.
 	// Malformed queries (e.g. "()") would otherwise cause the batch activity
 	// to retry indefinitely since the error is not marked non-retryable.
@@ -6075,12 +6106,18 @@ func (wh *WorkflowHandler) StartBatchOperation(
 	if len(visibilityQuery) > 0 {
 		memo.Fields[batcher.BatchOperationVisibilityQueryMemo] = payload.EncodeString(visibilityQuery)
 	}
-	if executions := batchOperationExecutionsFromRequest(request); len(executions) > 0 {
-		executionsPayload, err := payload.Encode(executions)
+	// Memo has only count, because list can exceed the memo size limit. Describe reads workflow input.
+	if executionCount > 0 {
+		countPayload, err := payload.Encode(executionCount)
 		if err != nil {
 			return nil, err
 		}
-		memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+		memo.Fields[batcher.BatchOperationExecutionCountMemo] = countPayload
+		if !wh.config.OmitBatchOperationExecutionsInMemo() {
+			if err := wh.addBatchOperationExecutionsMemo(memo, request); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Add predefined search attributes
@@ -6200,6 +6237,37 @@ func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 	}
 }
 
+// batchMemoStatsHeadroom is the memo space left for the stats the batch workflow
+// upserts on completion; history terminates the workflow if that upsert exceeds
+// the memo size limit. The stats entry is at most about 120 bytes.
+const batchMemoStatsHeadroom = 256
+
+// addBatchOperationExecutionsMemo copies the explicit target list into the memo
+// for frontends that read it only from there. The list is skipped, not truncated,
+// when it doesn't fit, so those frontends never return a partial list.
+func (wh *WorkflowHandler) addBatchOperationExecutionsMemo(
+	memo *commonpb.Memo,
+	request *workflowservice.StartBatchOperationRequest,
+) error {
+	executionsPayload, err := payload.Encode(batchOperationExecutionsFromRequest(request))
+	if err != nil {
+		return err
+	}
+	memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+	memoSize := memo.Size()
+	if memoSizeLimit := wh.config.MemoSizeLimitError(request.GetNamespace()); memoSizeLimit > 0 && memoSize+batchMemoStatsHeadroom > memoSizeLimit {
+		delete(memo.Fields, batcher.BatchOperationExecutionsMemo)
+		wh.logger.Warn("Batch operation execution list is too large for memo; older frontends will describe it with no executions.",
+			tag.WorkflowNamespace(request.GetNamespace()),
+			tag.WorkflowID(request.GetJobId()),
+			tag.NewInt("execution-count", len(batchOperationExecutionsFromRequest(request))),
+			tag.NewInt("memo-size", memoSize),
+			tag.NewInt("memo-size-limit", memoSizeLimit),
+		)
+	}
+	return nil
+}
+
 // batchOperationExecutionsFromRequest normalizes the explicit target executions
 // on a batch request (if any) into the unified Execution representation used by
 // DescribeBatchOperation. It prefers TargetExecutions and falls back to the
@@ -6223,6 +6291,54 @@ func batchOperationExecutionsFromRequest(request *workflowservice.StartBatchOper
 		})
 	}
 	return result
+}
+
+// batchOperationExecutionsFromInput reads the explicit target executions of a batch
+// operation from the input in its WorkflowExecutionStarted event.
+func (wh *WorkflowHandler) batchOperationExecutionsFromInput(
+	ctx context.Context,
+	nsName string,
+	execution *commonpb.WorkflowExecution,
+) ([]*commonpb.Execution, error) {
+	namespaceID, err := wh.namespaceRegistry.GetNamespaceID(namespace.Name(nsName))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := wh.historyClient.GetWorkflowExecutionHistory(ctx, &historyservice.GetWorkflowExecutionHistoryRequest{
+		NamespaceId: namespaceID.String(),
+		Request: &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:       nsName,
+			Execution:       execution,
+			MaximumPageSize: 1,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// With history.sendRawHistoryBetweenInternalServices, events arrive in the outer History;
+	// with frontend.sendRawWorkflowHistory, as serialized blobs in RawHistory.
+	events := resp.GetHistory().GetEvents()
+	if len(events) == 0 {
+		events = resp.GetResponse().GetHistory().GetEvents()
+	}
+	if rawHistory := resp.GetResponse().GetRawHistory(); len(events) == 0 && len(rawHistory) > 0 {
+		events, err = wh.payloadSerializer.DeserializeEvents(rawHistory[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(events) == 0 {
+		return nil, serviceerror.NewInternal("batch operation history has no events")
+	}
+	attributes := events[0].GetWorkflowExecutionStartedEventAttributes()
+	if attributes == nil {
+		return nil, serviceerror.NewInternalf("batch operation history starts with %v", events[0].GetEventType())
+	}
+	var input batchspb.BatchOperationInput
+	if err := payloads.Decode(attributes.GetInput(), &input); err != nil {
+		return nil, err
+	}
+	return batchOperationExecutionsFromRequest(input.GetRequest()), nil
 }
 
 func (wh *WorkflowHandler) StopBatchOperation(
@@ -6386,11 +6502,17 @@ func (wh *WorkflowHandler) DescribeBatchOperation(
 		}
 	}
 
-	// The explicit target executions are recorded in the memo at start time for
-	// batch operations started by execution list rather than visibility query.
+	// The explicit target executions were previously recorded in memo, but
+	// now only the count is recorded, and the list is in the workflow input.
+	// The memo list, when present, is complete: it is skipped rather than truncated.
 	var executions []*commonpb.Execution
 	if executionsPayload, ok := memo[batcher.BatchOperationExecutionsMemo]; ok {
 		if err = payload.Decode(executionsPayload, &executions); err != nil {
+			return nil, err
+		}
+	} else if _, ok := memo[batcher.BatchOperationExecutionCountMemo]; ok {
+		executions, err = wh.batchOperationExecutionsFromInput(ctx, request.GetNamespace(), executionInfo.GetExecution())
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -7221,6 +7343,17 @@ func validateScheduleTimestamps(spec *schedulepb.ScheduleSpec) error {
 	return validateTimestamp(spec.GetEndTime(), "end time")
 }
 
+// Exclude calendars aren't range-checked by NewCompiledSpec, and compiling an
+// unbounded range is expensive (per-year allocation, unbounded loops, panics).
+func validateScheduleExcludeCalendars(spec *schedulepb.ScheduleSpec) error {
+	for i, cal := range spec.GetExcludeStructuredCalendar() {
+		if err := scheduler.ValidateStructuredCalendar(cal); err != nil {
+			return fmt.Errorf("exclude calendar %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func validateTimestamp(value *timestamppb.Timestamp, field string) error {
 	if value != nil {
 		if err := value.CheckValid(); err != nil {
@@ -7318,7 +7451,7 @@ func (wh *WorkflowHandler) handleScheduleValidationError(err error, validation, 
 	return nil
 }
 
-func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string) error {
+func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string, scheduleID string) error {
 	if schedule.Spec == nil {
 		schedule.Spec = &schedulepb.ScheduleSpec{}
 	}
@@ -7343,9 +7476,23 @@ func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedul
 			return err
 		}
 	}
+	// Must run before NewCompiledSpec.
+	if err := validateScheduleExcludeCalendars(schedule.Spec); err != nil {
+		if err := wh.handleScheduleValidationError(err, scheduleValidationExcludeCalendar, namespaceName); err != nil {
+			return err
+		}
+	}
 	compiledSpec, err := wh.scheduleSpecBuilder.NewCompiledSpec(schedule.Spec)
 	if err != nil {
 		return serviceerror.NewInvalidArgumentf("Invalid schedule spec: %v", err)
+	}
+	if removed := compiledSpec.DuplicatesRemoved(); removed > 0 {
+		wh.throttledLogger.Warn(
+			"Removed duplicate schedule spec entries",
+			tag.WorkflowNamespace(namespaceName),
+			tag.ScheduleID(scheduleID),
+			tag.NewInt("removed-entries", removed),
+		)
 	}
 	// This mutates a part of the request message, but it's safe even in the presence of
 	// retries (reusing the same message) because canonicalization is idempotent.
@@ -8153,10 +8300,12 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		if !wh.config.EnableMultiSessionWorkers(namespaceName) {
 			return errMultiSessionWorkersDisabled
 		}
-		// Sent on both normal and sticky polls.
-		if deploymentOptions.GetWorkerVersioningMode() == enumspb.WORKER_VERSIONING_MODE_VERSIONED || versionCapabilities.GetUseVersioning() {
-			// TODO (Shivam): Bindings of multi-session workers do not follow versioning transitions yet (MTC-934).
-			return serviceerror.NewInvalidArgument("multi-session workers do not support worker versioning yet")
+		// Sent on both normal and sticky polls. Only Worker Deployment versioning is supported, as for single-session
+		// workers.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
+			return serviceerror.NewInvalidArgument("multi-session workers do not support this worker versioning mode yet")
 		}
 	case *sessionpb.WorkerSessionOptions_SingleSession:
 		if !wh.config.EnableSingleSessionWorkers(namespaceName) {
@@ -8172,8 +8321,8 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		// Only Worker Deployment versioning is supported. Go SDK workers using it also set the old use_versioning bit,
 		// so they are told apart by their versioning mode.
 		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
-			// TODO (Shivam): Bindings of single-session workers do not follow build-ID or deployment-series versioning
-			// (MTC-934).
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
 			return serviceerror.NewInvalidArgument("single-session workers do not support this worker versioning mode yet")
 		}
 	default:

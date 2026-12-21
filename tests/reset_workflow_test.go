@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -39,6 +41,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/api/resetworkflow"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -366,16 +369,16 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflow_HistoryTransactionIDsAboveSha
 			// Shard IDs start at 1, so 0 matches no shard.
 			var staleShardID atomic.Int32
 			if tc.staleOwner {
-				opts = append(opts, testcore.InjectPersistenceFault(
-					func(target config.FaultInjectionTarget) error {
-						request := target.Request.(*persistence.AssertShardOwnershipRequest)
-						if !staleShardID.CompareAndSwap(request.ShardID, 0) {
-							return nil
-						}
-						return &persistence.ShardOwnershipLostError{ShardID: request.ShardID, Msg: "injected shard ownership lost"}
+				opts = append(opts, testcore.WithFailpoint(
+					faultinjection.FailpointWrapper(config.ShardStoreName, "AssertShardOwnership").Before(),
+					func(fp *failpoint.Failpoint[error]) {
+						fp.CallWith(func(_ context.Context, request *persistence.AssertShardOwnershipRequest) error {
+							if request == nil || !staleShardID.CompareAndSwap(request.ShardID, 0) {
+								return nil
+							}
+							return &persistence.ShardOwnershipLostError{ShardID: request.ShardID, Msg: "injected shard ownership lost"}
+						})
 					},
-					testcore.WithStore(config.ShardStoreName),
-					testcore.WithMethod("AssertShardOwnership"),
 				))
 			}
 			env := testcore.NewEnv(s.T(), opts...)

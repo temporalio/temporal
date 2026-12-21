@@ -103,3 +103,20 @@ func TestProtoDecode(t *testing.T) {
 		require.Contains(t, err.Error(), "error deserializing using Proto3 encoding")
 	})
 }
+
+func TestEncodeWithEncoding(t *testing.T) {
+	// the env var must not influence an explicitly requested encoding
+	t.Setenv(SerializerDataEncodingEnvVar, "json")
+	msg := &persistencespb.ShardInfo{ShardId: 7}
+
+	blob, err := EncodeWithEncoding(msg, enumspb.ENCODING_TYPE_PROTO3)
+	require.NoError(t, err)
+	require.Equal(t, enumspb.ENCODING_TYPE_PROTO3, blob.GetEncodingType())
+
+	got := &persistencespb.ShardInfo{}
+	require.NoError(t, Decode(blob, got))
+	require.Equal(t, int32(7), got.GetShardId())
+
+	_, err = EncodeWithEncoding(msg, enumspb.ENCODING_TYPE_UNSPECIFIED)
+	require.Error(t, err)
+}

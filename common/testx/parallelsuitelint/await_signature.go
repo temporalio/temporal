@@ -10,8 +10,8 @@ import (
 // from the await function's name and compared structurally. For example, a forwarding
 // wrapper in another package matches when it declares:
 //
-//	func Require(ctx context.Context, tb testing.TB, condition func(*await.T), timeout, interval time.Duration)
-//	func RequireTrue(tb testing.TB, condition func() bool, timeout, interval time.Duration)
+//	func Require(ctx context.Context, tb testing.TB, condition func(*await.T), opts ...await.Option)
+//	func RequireTrue(tb testing.TB, condition func() bool, opts ...await.Option)
 //	func Rcv[T any](tb testing.TB, ch <-chan T) T
 //
 // A function with the same name but another shape, such as a different callback
@@ -29,7 +29,7 @@ func matchesAwaitSignature(fn *types.Func, awaitType *types.Named) bool {
 		}
 		group, ok := types.Unalias(params.At(1).Type()).(*types.Pointer)
 		return ok && isNamedType(group.Elem(), "sync", "WaitGroup")
-	case "Require", "Requiref", "RequireTrue", "RequireTruef":
+	case "Require", "RequireTrue":
 		return matchesAwaitPollingSignature(fn, awaitType)
 	default:
 		return false
@@ -60,38 +60,31 @@ func matchesAwaitChannelSignature(fn *types.Func) bool {
 		types.Identical(params.At(2).Type(), element)
 }
 
-// matchesAwaitPollingSignature matches the four polling helpers. The shape depends on
-// the name: Require and Requiref take a context first and a callback over *await.T,
-// the RequireTrue forms take no context and a func() bool, and the f forms end with a
-// format string and variadic arguments.
+// matchesAwaitPollingSignature matches the polling helpers. Require takes a
+// context first and a callback over *await.T. RequireTrue takes no context and
+// a func() bool. Both take variadic await options.
 //
-//	Require     (ctx, tb, func(*await.T), timeout, interval)
-//	Requiref    (ctx, tb, func(*await.T), timeout, interval, msg string, args ...any)
-//	RequireTrue (tb, func() bool, timeout, interval)
-//	RequireTruef(tb, func() bool, timeout, interval, msg string, args ...any)
+//	Require(ctx, tb, func(*await.T), opts ...await.Option)
+//	RequireTrue(tb, func() bool, opts ...await.Option)
 func matchesAwaitPollingSignature(fn *types.Func, awaitType *types.Named) bool {
 	sig := fn.Signature()
-	name := fn.Name()
-	hasContext := name == "Require" || name == "Requiref"
-	formatted := name == "Requiref" || name == "RequireTruef"
-	handleIndex, arity := 0, 4
+	hasContext := fn.Name() == "Require"
+	handleIndex := 0
 	if hasContext {
-		handleIndex++
-		arity++
-	}
-	if formatted {
-		arity += 2
+		handleIndex = 1
 	}
 	params := sig.Params()
-	if params.Len() != arity || sig.Results().Len() != 0 || sig.TypeParams().Len() != 0 || sig.Variadic() != formatted {
+	if params.Len() != handleIndex+3 || sig.Results().Len() != 0 || sig.TypeParams().Len() != 0 || !sig.Variadic() {
 		return false
 	}
 	if hasContext && !isNamedType(params.At(0).Type(), "context", "Context") {
 		return false
 	}
-	if !isNamedType(params.At(handleIndex).Type(), "testing", "TB") ||
-		!isNamedType(params.At(handleIndex+2).Type(), "time", "Duration") ||
-		!isNamedType(params.At(handleIndex+3).Type(), "time", "Duration") {
+	if !isNamedType(params.At(handleIndex).Type(), "testing", "TB") {
+		return false
+	}
+	options, ok := params.At(handleIndex + 2).Type().(*types.Slice)
+	if !ok || !isNamedType(options.Elem(), awaitPath, "Option") {
 		return false
 	}
 	callbackParams := types.NewTuple()
@@ -101,11 +94,7 @@ func matchesAwaitPollingSignature(fn *types.Func, awaitType *types.Named) bool {
 		callbackResults = types.NewTuple()
 	}
 	callback := types.NewSignatureType(nil, nil, nil, callbackParams, callbackResults, false)
-	if !types.Identical(params.At(handleIndex+1).Type(), callback) {
-		return false
-	}
-	return !formatted || types.Identical(params.At(arity-2).Type(), types.Typ[types.String]) &&
-		types.Identical(params.At(arity-1).Type(), types.NewSlice(types.Universe.Lookup("any").Type()))
+	return types.Identical(params.At(handleIndex+1).Type(), callback)
 }
 
 // isNamedType reports whether t is the named type path.name, looking through aliases.

@@ -386,9 +386,12 @@ func describeMutableState(c *cli.Context, clientFactory ClientFactory) (*adminse
 func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *Prompter) error {
 	adminClient := clientFactory.AdminClient(c)
 
-	namespace, err := getRequiredOption(c, FlagNamespace)
-	if err != nil {
-		return err
+	namespaceID := c.String(FlagNamespaceID)
+	namespace := c.String(FlagNamespace)
+	// --namespace defaults to "default". With --namespace-id, send the name only if it was set explicitly,
+	// so that the default does not conflict with the ID.
+	if namespaceID != "" && !c.IsSet(FlagNamespace) {
+		namespace = ""
 	}
 	wid, err := getRequiredOption(c, FlagWorkflowID)
 	if err != nil {
@@ -396,14 +399,15 @@ func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *
 	}
 	rid := c.String(FlagRunID)
 
-	msg := fmt.Sprintf("Namespace: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, wid, rid)
+	msg := fmt.Sprintf("Namespace: %s NamespaceID: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, namespaceID, wid, rid)
 	prompter.Prompt(msg)
 
 	ctx, cancel := newContext(c)
 	defer cancel()
 
 	resp, err := adminClient.DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
-		Namespace: namespace,
+		Namespace:   namespace,
+		NamespaceId: namespaceID,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: wid,
 			RunId:      rid,
@@ -624,12 +628,12 @@ func AdminListGossipMembers(c *cli.Context, clientFactory ClientFactory) error {
 // AdminListClusterMembers outputs a list of cluster members
 func AdminListClusterMembers(c *cli.Context, clientFactory ClientFactory) error {
 	role, _ := StringToEnum(c.String(FlagClusterMembershipRole), enumsspb.ClusterMemberRole_value)
-	// TODO: refactor this: parseTime shouldn't be used for duration.
-	heartbeatFlag, err := parseTime(c.String(FlagFrom), time.Time{}, time.Now().UTC())
+	now := time.Now().UTC()
+	heartbeatSince, err := parseTime(c.String(FlagHeartbeatedWithin), now, now)
 	if err != nil {
 		return fmt.Errorf("unable to parse Heartbeat time: %s", err)
 	}
-	heartbeat := time.Duration(heartbeatFlag.UnixNano())
+	heartbeat := now.Sub(heartbeatSince)
 
 	adminClient := clientFactory.AdminClient(c)
 	ctx, cancel := newContext(c)

@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -187,16 +188,21 @@ func (s *laneStreamSender) recordLanePolicyFailure(reason metrics.ReasonString) 
 func (s *laneStreamSender) initLaneRegistry() {
 	readerState := s.persistedReaderState()
 	var persistedDefaultCursor int64
-	var persistedLanes []*persistencespb.QueueReaderLane
+	var persistedLanes []*persistencespb.QueueSliceScope
+	var err error
 	if readerState != nil && len(readerState.GetScopes()) > laneReaderHighScopeIndex {
 		persistedDefaultCursor = laneDefaultCursor(readerState)
-		persistedLanes = readerState.GetLanes()
-		if len(persistedLanes) > 0 {
+		// A lane stream sender saves the default lane's scope only while lanes exist.
+		if len(readerState.GetScopes()) > laneReaderDefaultLaneScopeIndex {
 			s.hasPersistedLanes = true
 			s.laneRecoveryFloor = readerState.GetScopes()[laneReaderHighScopeIndex].GetRange().GetInclusiveMin().GetTaskId()
+			persistedLanes, err = persistedLaneScopes(readerState)
 		}
 	}
-	registry, err := newSenderLaneRegistry(persistedDefaultCursor, persistedLanes, s.logger)
+	var registry *senderLaneRegistry
+	if err == nil {
+		registry, err = newSenderLaneRegistry(persistedDefaultCursor, persistedLanes, s.logger)
+	}
 	if err != nil {
 		s.logger.Error("Unable to restore persisted replication lanes. Re-sending their tasks on the default lane.", tag.Error(err))
 		s.laneRestoreIncomplete = true
@@ -237,7 +243,7 @@ func (s *laneStreamSender) laneCatchupBeginWatermark(end int64) int64 {
 // sendLaneCatchUpPrime sends an empty HIGH batch so the receiver acks, and waits until
 // that first ack has been applied. The batch does not move the receiver's HIGH watermark
 // past any persisted lane's tasks.
-func (s *laneStreamSender) sendLaneCatchUpPrime(end int64) error {
+func (s *laneStreamSender) sendLaneCatchUpPrime(ctx context.Context, end int64) error {
 	prime := s.catchupBeginWatermark(enumsspb.TASK_PRIORITY_HIGH, end)
 	if readerState := s.persistedReaderState(); readerState != nil && len(readerState.GetScopes()) > laneReaderHighScopeIndex {
 		prime = min(prime, laneDefaultCursor(readerState))
@@ -245,7 +251,7 @@ func (s *laneStreamSender) sendLaneCatchUpPrime(end int64) error {
 	if s.hasPersistedLanes {
 		prime = min(prime, s.laneRecoveryFloor)
 	}
-	if err := s.sendTasks(enumsspb.TASK_PRIORITY_HIGH, prime, prime, nil); err != nil {
+	if err := s.sendTasks(ctx, enumsspb.TASK_PRIORITY_HIGH, prime, prime, nil); err != nil {
 		return err
 	}
 	select {
@@ -316,6 +322,7 @@ func (s *laneStreamSender) reconcileLanes(attr *replicationspb.SyncReplicationSt
 	}
 	signals := s.laneSignals(attr)
 	desired := s.evaluateLanes(signals)
+	s.claimRestoredLanes(desired)
 	if first {
 		s.dropRestoredLanesOverLimit(desired, signals.ReceiverMaxLanes)
 	}
@@ -341,10 +348,9 @@ func (s *laneStreamSender) reconcileLanes(attr *replicationspb.SyncReplicationSt
 			continue
 		}
 		if _, ok := s.laneRegistry.SnapshotByKey(lane.Key); ok {
-			s.laneRegistry.SetPolicyState(lane.Key, lane.PolicyState)
 			continue
 		}
-		_, created, err := s.laneRegistry.Create(lane.Key, lane.Filter, signals.DefaultAcked, lane.PolicyState)
+		_, created, err := s.laneRegistry.Create(lane.Key, lane.Filter, signals.DefaultAcked)
 		if err != nil {
 			return err
 		}
@@ -398,19 +404,16 @@ func (s *laneStreamSender) laneSignals(attr *replicationspb.SyncReplicationState
 			Retiring:    lane.retiring,
 			LastRefused: s.laneRefusedAt[lane.logicalKey],
 			Paused:      lane.paused,
-			PolicyState: slices.Clone(lane.policyState),
 		})
 	}
 	s.laneStateMu.Unlock()
 	return LaneSignals{
-		Now:                   now,
-		ThrottledNamespaceIDs: attr.GetThrottleHighNamespaceIds(),
-		Feedback:              attr.GetLaneFeedback(),
-		ReceiverMaxLanes:      int(attr.GetMaxLanes()),
-		SourceHighWatermark:   s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
-		DefaultAcked:          attr.GetHighPriorityState().GetInclusiveLowWatermark(),
-		HandoverInProgress:    s.handoverInProgress.Load(),
-		Lanes:                 lanes,
+		Now:                 now,
+		ReceiverMaxLanes:    int(attr.GetMaxLanes()),
+		SourceHighWatermark: s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
+		DefaultAcked:        attr.GetHighPriorityState().GetInclusiveLowWatermark(),
+		HandoverInProgress:  s.handoverInProgress.Load(),
+		Lanes:               lanes,
 	}
 }
 
@@ -447,6 +450,16 @@ func (s *laneStreamSender) dropRestoredLanesOverLimit(desired []DesiredLane, lim
 // ones whose filters are disjoint from every other lane's, up to ReplicationStreamSenderMaxLanes,
 // and without more lanes open than the receiver accepts. An existing lane keeps the filter it was
 // created with. A lane that overlaps a retiring lane is created once that lane has retired.
+// claimRestoredLanes gives each lane restored from the reader state the key of the first valid
+// lane in the policy's answer with the same filter, so that the restored lane continues under it.
+func (s *laneStreamSender) claimRestoredLanes(desired []DesiredLane) {
+	for _, lane := range desired {
+		if validateDesiredLane(lane) == nil {
+			s.laneRegistry.ClaimRestored(lane.Key, lane.Filter)
+		}
+	}
+}
+
 func (s *laneStreamSender) admitDesiredLanes(desired []DesiredLane, receiverMaxLanes int) []DesiredLane {
 	snapshots := s.laneRegistry.Snapshots()
 	// The receiver counts every lane until it receives the lane's retirement marker.
@@ -505,16 +518,6 @@ func (s *laneStreamSender) admitDesiredLanes(desired []DesiredLane, receiverMaxL
 	return admitted
 }
 
-func sameLaneFilter(a, b LaneFilter) bool {
-	if slices.Equal(a.NamespaceIDs, b.NamespaceIDs) {
-		return true
-	}
-	aIDs, bIDs := slices.Clone(a.NamespaceIDs), slices.Clone(b.NamespaceIDs)
-	slices.Sort(aIDs)
-	slices.Sort(bIDs)
-	return slices.Equal(aIDs, bIDs)
-}
-
 // laneFilterOwner returns another lane that owns a namespace in filter, or "".
 func laneFilterOwner(filter LaneFilter, key string, owners map[namespace.ID]string) string {
 	for _, namespaceID := range filter.NamespaceIDs {
@@ -529,6 +532,9 @@ func validateDesiredLane(lane DesiredLane) error {
 	if lane.Key == "" {
 		return errors.New("lane key is empty")
 	}
+	if strings.HasPrefix(lane.Key, restoredLaneKeyPrefix) {
+		return fmt.Errorf("lane %q: keys starting with %q are reserved for restored lanes", lane.Key, restoredLaneKeyPrefix)
+	}
 	if n := len(lane.Filter.NamespaceIDs); n == 0 || n > laneFilterMaxNamespaces {
 		return fmt.Errorf("lane %q: filter has %d namespaces, want 1 to %d", lane.Key, n, laneFilterMaxNamespaces)
 	}
@@ -541,9 +547,6 @@ func validateDesiredLane(lane DesiredLane) error {
 			return fmt.Errorf("lane %q: filter names namespace %q twice", lane.Key, namespaceID)
 		}
 		seen[namespaceID] = struct{}{}
-	}
-	if n := len(lane.PolicyState); n > lanePolicyStateMaxBytes {
-		return fmt.Errorf("lane %q: policy state is %d bytes, want at most %d", lane.Key, n, lanePolicyStateMaxBytes)
 	}
 	return nil
 }
@@ -764,9 +767,9 @@ func (s *laneStreamSender) laneFailoverWatermark(attr *replicationspb.SyncReplic
 // sendDefaultTasks sends a default lane range. On the HIGH priority default lane of a
 // stream with lanes, it skips the tasks that lanes own, and waits while a lane handoff or
 // retirement is in progress.
-func (s *laneStreamSender) sendDefaultTasks(priority enumsspb.TaskPriority, begin, end int64) error {
+func (s *laneStreamSender) sendDefaultTasks(ctx context.Context, priority enumsspb.TaskPriority, begin, end int64) error {
 	if s.laneRegistry == nil || priority != enumsspb.TASK_PRIORITY_HIGH {
-		return s.sendTasks(priority, begin, end, nil)
+		return s.sendTasks(ctx, priority, begin, end, nil)
 	}
 	var laneOwner func(tasks.Task) string
 	for {
@@ -782,7 +785,7 @@ func (s *laneStreamSender) sendDefaultTasks(priority enumsspb.TaskPriority, begi
 			return nil
 		}
 	}
-	err := s.sendTasks(priority, begin, end, &laneSendTarget{laneOwner: laneOwner})
+	err := s.sendTasks(ctx, priority, begin, end, &laneSendTarget{laneOwner: laneOwner})
 	s.laneRegistry.ReleaseDefault(end, err == nil && !s.shutdownChan.IsShutdown())
 	return err
 }
@@ -853,12 +856,13 @@ func (s *laneStreamSender) laneSendLoop(laneID string) error {
 	defer s.historyEngine.UnsubscribeReplicationNotification(subscriberID)
 	syncStatusTimer := time.NewTimer(s.config.ReplicationStreamSendEmptyTaskDuration())
 	defer syncStatusTimer.Stop()
+	ctx := headers.SetCallerInfo(s.server.Context(), getReplicaitonCallerInfo(enumsspb.TASK_PRIORITY_HIGH))
 
 	for {
 		changed := s.laneRegistry.Changed()
 		lane, acquired := s.laneRegistry.Acquire(laneID)
 		if acquired {
-			err := s.sendLaneRange(lane)
+			err := s.sendLaneRange(ctx, lane)
 			s.laneRegistry.Release(laneID)
 			if err != nil {
 				return err
@@ -877,12 +881,12 @@ func (s *laneStreamSender) laneSendLoop(laneID string) error {
 	}
 }
 
-func (s *laneStreamSender) sendLaneRange(lane senderLaneSnapshot) error {
+func (s *laneStreamSender) sendLaneRange(ctx context.Context, lane senderLaneSnapshot) error {
 	end := min(s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID, lane.scope.Range.ExclusiveMax.TaskID)
 	if lane.cursor > end || (lane.cursor == end && lane.acked >= end) {
 		return nil
 	}
-	err := s.sendTasks(enumsspb.TASK_PRIORITY_HIGH, lane.cursor, end, &laneSendTarget{
+	err := s.sendTasks(ctx, enumsspb.TASK_PRIORITY_HIGH, lane.cursor, end, &laneSendTarget{
 		laneInfo:   &replicationspb.ReplicationLaneInfo{LaneId: lane.id},
 		logicalKey: lane.logicalKey,
 		accept:     lane.scope.Contains,

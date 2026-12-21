@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,19 +26,24 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexustest"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -948,7 +956,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestDescribeWorkflowShowsUpdateCallbacks(
 
 	// Complete the update and stop the workflow.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "complete-update", nil))
-	<-updateDone
+	s.Rcv(updateDone)
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "stop", nil))
 }
 
@@ -1631,7 +1639,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateCallbackOnNexusOperatio
 	s.cancelOperation(caller, op)
 
 	// The cancel request should be delivered to the nexus handler.
-	s.AwaitTruef(cancelReceived.Load, 10*time.Second, 100*time.Millisecond, "cancel request was not delivered")
+	s.AwaitTrue(cancelReceived.Load, await.Timeout(10*time.Second), await.Messagef("cancel request was not delivered"))
 
 	// Signal the update handler to complete the update, then signal the target workflow to stop.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, cfg.childWfID, "", "complete-update", nil))
@@ -1848,6 +1856,147 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateCallbackOnRejectedUpdat
 
 	// Clean up: stop the target workflow.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, cfg.childWfID, "", "stop", nil))
+}
+
+func (s *NexusWorkflowUpdateTestSuite) TestUpdateCallbackRequestIDMirroring(standalone bool) {
+	if standalone {
+		s.T().Skip("test uses a direct Update request")
+	}
+	for _, tc := range []struct {
+		name       string
+		wantMirror bool
+	}{
+		{name: "DualWritesByDefault", wantMirror: true},
+		{name: "CHASMOnlyThenDisableUpdateCallbacks"},
+	} {
+		s.Run(tc.name, func(s *NexusWorkflowUpdateTestSuite) {
+			t := s.T()
+			env := newNexusTestEnv(t, true, enableUpdateCallbacksOpts()...)
+			if !tc.wantMirror {
+				env.OverrideDynamicConfig(configs.EnableUpdateCallbackRequestIDMirroring, false)
+			}
+
+			ctx := s.Context()
+			namespace := env.Namespace().String()
+			taskQueue := env.Tv().TaskQueue().Name
+			const updateID = "update-id"
+			const requestID = "callback-request-id"
+			const eventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+
+			type delivery struct {
+				header http.Header
+				body   []byte
+				err    error
+			}
+			deliveries := make(chan delivery, 1)
+			var attempts atomic.Int32
+			callbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if attempts.Add(1) == 1 {
+					deliveries <- delivery{header: r.Header, body: body, err: err}
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(callbackServer.Close)
+
+			wf := newUpdateChildWorkflow(true)
+			w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+			w.RegisterWorkflow(wf)
+			s.NoError(w.Start())
+			t.Cleanup(w.Stop)
+			run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, wf, "initial")
+			s.NoError(err)
+			execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+			request := &workflowservice.UpdateWorkflowExecutionRequest{
+				Namespace:         namespace,
+				WorkflowExecution: execution,
+				WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+				Request: &updatepb.Request{
+					Meta:      &updatepb.Meta{UpdateId: updateID},
+					Input:     &updatepb.Input{Name: "update", Args: &commonpb.Payloads{Payloads: []*commonpb.Payload{testcore.MustToPayload(t, "test")}}},
+					RequestId: requestID,
+					CompletionCallbacks: []*commonpb.Callback{{
+						Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: callbackServer.URL}},
+					}},
+				},
+			}
+			_, err = env.FrontendClient().UpdateWorkflowExecution(ctx, request)
+			s.NoError(err)
+
+			readReferences := func() int64 {
+				t.Helper()
+				description, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+					Namespace: namespace, Execution: execution, Archetype: chasm.WorkflowArchetype,
+				})
+				s.NoError(err)
+				state := description.GetDatabaseMutableState()
+				node := state.GetChasmNodes()["Updates#"+updateID]
+				s.NotNil(node)
+				var updateState chasmworkflowpb.UpdateState
+				s.NoError(serialization.Decode(node.GetData(), &updateState))
+				reference := updateState.GetCallbackAttachmentEventReferences()[requestID]
+				s.Equal(eventType, reference.GetEventType())
+				s.Positive(reference.GetEventId())
+				legacy, mirrored := state.GetExecutionState().GetRequestIds()[requestID]
+				s.Equal(tc.wantMirror, mirrored)
+				if tc.wantMirror {
+					s.Equal(eventType, legacy.GetEventType())
+					s.Equal(reference.GetEventId(), legacy.GetEventId())
+				}
+				return reference.GetEventId()
+			}
+			eventID := readReferences()
+
+			assertRetry := func() {
+				retry, err := env.FrontendClient().UpdateWorkflowExecution(ctx, request)
+				s.NoError(err)
+				s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, retry.GetStage())
+				retryRef := retry.GetLink().GetWorkflowEvent().GetRequestIdRef()
+				s.Equal(requestID, retryRef.GetRequestId())
+				s.Equal(eventType, retryRef.GetEventType())
+				s.Equal(eventID, readReferences())
+			}
+			assertRetry()
+			if !tc.wantMirror {
+				env.OverrideDynamicConfig(dynamicconfig.EnableWorkflowUpdateCallbacks, false)
+				ns, err := env.FrontendClient().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: namespace})
+				s.NoError(err)
+				s.False(ns.GetNamespaceInfo().GetCapabilities().GetWorkflowUpdateCallbacks())
+				assertRetry()
+			}
+
+			s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "complete-update", nil))
+			received := s.Rcv(deliveries)
+			s.NoError(received.err)
+			s.Equal("succeeded", received.header.Get("Nexus-Operation-State"))
+			s.Contains(received.header.Get("Nexus-Link"), "requestID="+requestID)
+			s.JSONEq(`"updated: test"`, string(received.body))
+
+			s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+				description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), run.GetID(), run.GetRunID())
+				s.NoError(err)
+				s.Len(description.GetCallbacks(), 1)
+				s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, description.GetCallbacks()[0].GetState())
+				info := description.GetWorkflowExtendedInfo().GetRequestIdInfos()[requestID]
+				s.Equal(eventType, info.GetEventType())
+				s.Equal(eventID, info.GetEventId())
+				s.False(info.GetBuffered())
+			}, await.Timeout(20*time.Second))
+			s.EqualValues(1, attempts.Load())
+
+			s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "stop", nil))
+			s.NoError(run.Get(ctx, nil))
+			history := env.SdkClient().GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for history.HasNext() {
+				event, err := history.Next()
+				s.NoError(err)
+				for _, option := range event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions() {
+					s.False(option.GetUpdateId() == updateID && option.GetAttachedRequestId() == requestID,
+						"retry wrote duplicate attachment event %d", event.GetEventId())
+				}
+			}
+		})
+	}
 }
 
 // TestWorkflowUpdateRequestIDInAcceptedEvent verifies that when an update request includes
@@ -2525,4 +2674,149 @@ func (s *NexusWorkflowUpdateTestSuite) TestCallbacksAttachedForDuplicateOfReappl
 	s.Equal("http://localhost:9999/second", updateOptions[0].GetAttachedCompletionCallbacks()[0].GetNexus().GetUrl())
 
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), newRunID, "stop", nil))
+}
+
+func (s *NexusWorkflowUpdateTestSuite) TestResetReappliesOnlyNewUpdateCallbacks(standalone bool) {
+	if standalone {
+		s.T().Skip("test has no Nexus caller")
+	}
+	env := newNexusTestEnv(s.T(), true, enableUpdateCallbacksOpts()...)
+	ctx := s.Context()
+	taskQueue := env.Tv().TaskQueue().Name
+	const updateID = "update-id"
+	const originalRequestID, newRequestID = "original-callback", "new-callback"
+	var wf func(workflow.Context, bool) error
+	wf = func(ctx workflow.Context, continued bool) error {
+		handler := func(ctx workflow.Context) (string, error) {
+			workflow.GetSignalChannel(ctx, "complete-update").Receive(ctx, nil)
+			return "done", nil
+		}
+		if err := workflow.SetUpdateHandler(ctx, "update", handler); err != nil {
+			return err
+		}
+		if !continued {
+			workflow.GetSignalChannel(ctx, "continue").Receive(ctx, nil)
+			return workflow.NewContinueAsNewError(ctx, wf, true)
+		}
+		workflow.GetSignalChannel(ctx, "stop").Receive(ctx, nil)
+		return nil
+	}
+	w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	w.RegisterWorkflow(wf)
+	s.NoError(w.Start())
+	stopped := false
+	s.T().Cleanup(func() {
+		if !stopped {
+			w.Stop()
+		}
+	})
+	first, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, wf, false)
+	s.NoError(err)
+	workflowID, firstRunID := first.GetID(), first.GetRunID()
+	execution := func(runID string) *commonpb.WorkflowExecution {
+		return &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID}
+	}
+	update := func(runID, requestID string, withCallback bool) {
+		req := &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: execution(runID),
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+			Request: &updatepb.Request{
+				RequestId: requestID,
+				Meta:      &updatepb.Meta{UpdateId: updateID},
+				Input:     &updatepb.Input{Name: "update"},
+			},
+		}
+		if withCallback {
+			req.Request.CompletionCallbacks = []*commonpb.Callback{{
+				Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost:9999/callback"}},
+			}}
+		}
+		resp, err := env.FrontendClient().UpdateWorkflowExecution(ctx, req)
+		s.NoError(err)
+		s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, resp.GetStage())
+	}
+	collectOptions := func(hist []*historypb.HistoryEvent) []string {
+		var requestIDs []string
+		for _, event := range hist {
+			for _, entry := range event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions() {
+				requestIDs = append(requestIDs, entry.GetAttachedRequestId())
+			}
+		}
+		return requestIDs
+	}
+
+	// Complete the Update so reset can keep its callback attachment in the retained history.
+	update(firstRunID, originalRequestID, true)
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, workflowID, firstRunID, "complete-update", nil))
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.NotNil(s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED))
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
+	accepted := s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
+	s.NotNil(accepted)
+	var resetPoint int64
+	for _, event := range env.RequireHistory(s, execution(firstRunID)) {
+		if event.GetEventId() > accepted.GetEventId() && event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+			break
+		}
+	}
+	s.Positive(resetPoint)
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, workflowID, firstRunID, "continue", nil))
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.NotNil(s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW))
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
+	firstContinued := s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+	secondRunID := firstContinued.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	s.NotEmpty(secondRunID)
+	// Accept the Update in the second run, then record both attachments as OptionsUpdated events.
+	update(secondRunID, "accept-without-callback", false)
+	update(secondRunID, originalRequestID, true)
+	update(secondRunID, newRequestID, true)
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.Equal([]string{originalRequestID, newRequestID}, collectOptions(env.RequireHistory(s, execution(secondRunID))))
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
+
+	// Stop the worker so no new workflow tasks run while we inspect the reset history.
+	w.Stop()
+	stopped = true
+	reset, err := env.FrontendClient().ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         execution(firstRunID),
+		Reason:                    "reset across continue-as-new",
+		RequestId:                 env.Tv().RequestID(),
+		WorkflowTaskFinishEventId: resetPoint,
+		// Exclude later Update requests while still reapplying callback attachment options.
+		ResetReapplyExcludeTypes: []enumspb.ResetReapplyExcludeType{enumspb.RESET_REAPPLY_EXCLUDE_TYPE_UPDATE},
+	})
+	s.NoError(err)
+	s.NotEmpty(reset.GetRunId())
+	resetExecution := execution(reset.GetRunId())
+	hist := env.RequireHistory(s, resetExecution)
+	acceptedRequest := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED).
+		GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest()
+	s.Equal(originalRequestID, acceptedRequest.GetRequestId())
+	s.Len(acceptedRequest.GetCompletionCallbacks(), 1)
+	s.Equal([]string{newRequestID}, collectOptions(hist))
+
+	lastEventBeforeReplay := hist[len(hist)-1].GetEventId()
+	replayWorker := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	replayWorker.RegisterWorkflow(wf)
+	s.NoError(replayWorker.Start())
+	s.T().Cleanup(replayWorker.Stop)
+
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		var completedTaskID int64
+		for _, event := range env.RequireHistory(s, resetExecution) {
+			if event.GetEventId() <= lastEventBeforeReplay {
+				continue
+			}
+			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+				completedTaskID = event.GetEventId()
+			}
+			s.NotEqual(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR,
+				event.GetWorkflowTaskFailedEventAttributes().GetCause())
+		}
+		s.Positive(completedTaskID, "fresh worker should complete a Workflow Task on the reset run")
+	}, await.Timeout(10*time.Second), await.PollFixed(200*time.Millisecond))
 }

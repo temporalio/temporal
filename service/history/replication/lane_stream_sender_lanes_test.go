@@ -124,7 +124,7 @@ func (s *laneStreamSenderSuite) TestSendTasks_LaneTarget() {
 	rateLimited := 0
 	laneScope := laneScope(namespaceLaneFilter("ns-a"), 100)
 
-	err := s.streamSender.sendTasks(enumsspb.TASK_PRIORITY_HIGH, 100, 200, &laneSendTarget{
+	err := s.streamSender.sendTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 100, 200, &laneSendTarget{
 		laneInfo: laneInfo,
 		accept:   laneScope.Contains,
 		rateLimit: func(context.Context) error {
@@ -171,7 +171,7 @@ func (s *laneStreamSenderSuite) TestPaceLane_WaitsWhileReceiverPausesLane() {
 	logicalKey := namespaceLaneKey("ns-a")
 	limiter := &fakeLaneLimiter{}
 	s.requestLane(logicalKey, limiter)
-	lane, _, err := s.streamSender.laneRegistry.Create(logicalKey, namespaceLaneFilter("ns-a"), 0, nil)
+	lane, _, err := s.streamSender.laneRegistry.Create(logicalKey, namespaceLaneFilter("ns-a"), 0)
 	s.NoError(err)
 	s.streamSender.laneRegistry.ObserveAcks(map[string]*replicationspb.ReplicationState{
 		lane.id: {FlowControlCommand: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE},
@@ -423,7 +423,7 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_SkipsLaneOwnedTasks() {
 	s.streamSender.isTieredStackEnabled = true
 	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
-	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100, nil)
+	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	s.expectLaneTestNamespaces("ns-a", "ns-b")
@@ -444,7 +444,7 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_SkipsLaneOwnedTasks() {
 		return nil
 	}).Times(2)
 
-	err = s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_HIGH, 100, 200)
+	err = s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 100, 200)
 	s.NoError(err)
 	s.Equal(int64(200), registry.DefaultReservedCursor())
 	// The skipped task counts toward the intake of the lane that owns it.
@@ -456,7 +456,7 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_LowPriorityIgnoresLanes() {
 	s.streamSender.isTieredStackEnabled = true
 	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
-	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100, nil)
+	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	s.expectLaneTestNamespaces("ns-a")
@@ -469,18 +469,15 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_LowPriorityIgnoresLanes() {
 	s.senderFlowController.EXPECT().Wait(gomock.Any(), enumsspb.TASK_PRIORITY_LOW).Return(nil)
 	s.server.EXPECT().Send(gomock.Any()).Return(nil).Times(2)
 
-	s.NoError(s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_LOW, 100, 200))
+	s.NoError(s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_LOW, 100, 200))
 	// The LOW priority default lane does not reserve a HIGH priority default range.
 	s.Equal(int64(100), registry.DefaultReservedCursor())
 }
 
 func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_WithoutLaneSupport() {
 	s.streamSender.isTieredStackEnabled = true
-	persistedLane := &persistencespb.QueueReaderLane{
-		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
-	}
-	registry, err := newSenderLaneRegistry(950, []*persistencespb.QueueReaderLane{persistedLane}, log.NewNoopLogger())
+	persistedLane := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil)
+	registry, err := newSenderLaneRegistry(950, []*persistencespb.QueueSliceScope{persistedLane}, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	// Without lane support, the stream never creates a policy.
@@ -490,8 +487,8 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_WithoutLaneSupp
 	attr := syncReplicationState(700, 700, 900)
 	s.shardContext.EXPECT().UpdateReplicationQueueReaderState(readerID, gomock.Any()).DoAndReturn(
 		func(_ int64, state *persistencespb.QueueReaderState) error {
-			s.Empty(state.GetLanes())
-			s.Nil(state.GetReplicationLaneDefaultCursor())
+			// Without lanes, the reader state has only the overall, HIGH and LOW scopes.
+			s.Len(state.GetScopes(), 3)
 			s.Equal(int64(700), state.GetScopes()[laneReaderHighScopeIndex].GetRange().GetInclusiveMin().GetTaskId())
 			return nil
 		})
@@ -525,26 +522,24 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_ReconcilesLanes
 	limiter := &fakeLaneLimiter{}
 
 	// The first ack confirms lane support and creates the requested lane at the acked HIGH
-	// position, with the limiter and the policy state from the policy.
+	// position, with the limiter from the policy.
 	attr := syncReplicationState(80, 100, 90)
 	attr.LaneProtocolVersion = replicationLaneProtocolVersion
-	attr.ThrottleHighNamespaceIds = []string{"ns-a"}
 	attr.MaxLanes = 7
 	policy.EXPECT().Evaluate(gomock.Any()).DoAndReturn(func(signals LaneSignals) ([]DesiredLane, error) {
-		s.Equal([]string{"ns-a"}, signals.ThrottledNamespaceIDs)
 		s.Equal(7, signals.ReceiverMaxLanes)
 		s.Equal(int64(200), signals.SourceHighWatermark)
 		s.Equal(int64(100), signals.DefaultAcked)
 		s.Empty(signals.Lanes)
-		return []DesiredLane{{Key: logicalKey, Filter: namespaceLaneFilter("ns-a"), PolicyState: []byte("class=1")}}, nil
+		return []DesiredLane{{Key: logicalKey, Filter: namespaceLaneFilter("ns-a")}}, nil
 	})
 	policy.EXPECT().Limiter(logicalKey).Return(limiter)
 	s.shardContext.EXPECT().UpdateReplicationQueueReaderState(readerID, gomock.Any()).DoAndReturn(
 		func(_ int64, state *persistencespb.QueueReaderState) error {
-			s.Len(state.GetLanes(), 1)
-			s.Equal(logicalKey, state.GetLanes()[0].GetLogicalKey())
-			s.Equal([]byte("class=1"), state.GetLanes()[0].GetPolicyState())
-			s.Equal(int64(100), state.GetLanes()[0].GetScope().GetRange().GetInclusiveMin().GetTaskId())
+			lanes := savedLaneScopes(s.T(), state)
+			s.Len(lanes, 1)
+			s.Equal([]string{"ns-a"}, lanes[0].GetPredicate().GetNamespaceIdPredicateAttributes().GetNamespaceIds())
+			s.Equal(int64(100), lanes[0].GetRange().GetInclusiveMin().GetTaskId())
 			s.Equal(int64(80), state.GetScopes()[laneReaderOverallScopeIndex].GetRange().GetInclusiveMin().GetTaskId())
 			s.Equal(int64(100), state.GetScopes()[laneReaderHighScopeIndex].GetRange().GetInclusiveMin().GetTaskId())
 			return nil
@@ -561,10 +556,9 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_ReconcilesLanes
 	// without a rate limit until it can retire.
 	policy.EXPECT().Evaluate(gomock.Any()).DoAndReturn(func(signals LaneSignals) ([]DesiredLane, error) {
 		s.Equal([]LaneStatus{{
-			Key:         logicalKey,
-			Filter:      namespaceLaneFilter("ns-a"),
-			SentCursor:  100,
-			PolicyState: []byte("class=1"),
+			Key:        logicalKey,
+			Filter:     namespaceLaneFilter("ns-a"),
+			SentCursor: 100,
 		}}, signals.Lanes)
 		return nil, nil
 	})
@@ -594,11 +588,10 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_LaneSupportChan
 
 func (s *laneStreamSenderSuite) TestLaneCatchupBeginWatermark() {
 	withLanes := s.laneTestReaderState(600, 700, 600)
-	withLanes.Lanes = []*persistencespb.QueueReaderLane{{
-		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
-	}}
-	withLanes.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950))
+	withLanes.Scopes = append(withLanes.Scopes,
+		universalReaderScope(950),
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
+	)
 	for _, tc := range []struct {
 		name              string
 		readerState       *persistencespb.QueueReaderState
@@ -613,7 +606,7 @@ func (s *laneStreamSenderSuite) TestLaneCatchupBeginWatermark() {
 	} {
 		s.Run(tc.name, func() {
 			s.expectPersistedReaderState(tc.readerState)
-			s.streamSender.hasPersistedLanes = len(tc.readerState.GetLanes()) > 0
+			s.streamSender.hasPersistedLanes = len(tc.readerState.GetScopes()) > laneReaderDefaultLaneScopeIndex
 			s.streamSender.laneRecoveryFloor = 700
 			s.streamSender.laneRestoreIncomplete = tc.laneRestoreFailed
 			s.streamSender.lanesConfirmed.Store(tc.lanesConfirmed)
@@ -625,7 +618,7 @@ func (s *laneStreamSenderSuite) TestLaneCatchupBeginWatermark() {
 func (s *laneStreamSenderSuite) TestSendReadyLaneRetirements() {
 	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
-	lane, _, err := registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100, nil)
+	lane, _, err := registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
 	registry.AdvanceLaneCursor(lane.id, 150)
 	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 150}})
@@ -720,7 +713,7 @@ func (s *laneStreamSenderSuite) TestReconcileLanes_PolicyErrorRetiresLanes() {
 	registry, err := newSenderLaneRegistry(0, nil, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
-	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 0, nil)
+	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 0)
 	s.NoError(err)
 	s.streamSender.requestedLanes = map[string]struct{}{namespaceLaneKey("ns-a"): {}}
 	policy := NewMockLaneStreamPolicy(s.controller)
@@ -737,7 +730,7 @@ func (s *laneStreamSenderSuite) TestReconcileLanes_WithoutPolicy() {
 	registry, err := newSenderLaneRegistry(0, nil, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
-	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 0, nil)
+	_, _, err = registry.Create(namespaceLaneKey("ns-a"), namespaceLaneFilter("ns-a"), 0)
 	s.NoError(err)
 	s.streamSender.requestedLanes = map[string]struct{}{namespaceLaneKey("ns-a"): {}}
 	s.shardContext.EXPECT().GetReplicationStatus(gomock.Any()).Return(nil, nil, nil)
@@ -763,19 +756,11 @@ func (s *laneStreamSenderSuite) TestAdmitDesiredLanes() {
 		expected         []DesiredLane
 	}{
 		{name: "EmptyKey", desired: []DesiredLane{nsLane("", "ns-a")}},
+		{name: "ReservedKey", desired: []DesiredLane{nsLane(restoredLaneKeyPrefix+"ns-a", "ns-a")}},
 		{name: "EmptyFilter", desired: []DesiredLane{nsLane("a")}},
 		{name: "TooManyNamespaces", desired: []DesiredLane{nsLane("a", tooMany...)}},
 		{name: "EmptyNamespaceID", desired: []DesiredLane{nsLane("a", "")}},
 		{name: "RepeatedNamespaceID", desired: []DesiredLane{nsLane("a", "ns-a", "ns-a")}},
-		{
-			name:    "PolicyStateTooLarge",
-			desired: []DesiredLane{{Key: "a", Filter: namespaceLaneFilter("ns-a"), PolicyState: make([]byte, lanePolicyStateMaxBytes+1)}},
-		},
-		{
-			name:     "PolicyStateAtLimit",
-			desired:  []DesiredLane{{Key: "a", Filter: namespaceLaneFilter("ns-a"), PolicyState: make([]byte, lanePolicyStateMaxBytes)}},
-			expected: []DesiredLane{{Key: "a", Filter: namespaceLaneFilter("ns-a"), PolicyState: make([]byte, lanePolicyStateMaxBytes)}},
-		},
 		{name: "SeveralNamespaces", desired: []DesiredLane{nsLane("a", "ns-a", "ns-b")}, expected: []DesiredLane{nsLane("a", "ns-a", "ns-b")}},
 		{name: "RepeatedKey", desired: []DesiredLane{nsLane("a", "ns-a"), nsLane("a", "ns-b")}, expected: []DesiredLane{nsLane("a", "ns-a")}},
 		{name: "OverlapsEarlierLane", desired: []DesiredLane{nsLane("a", "ns-a"), nsLane("b", "ns-b", "ns-a")}, expected: []DesiredLane{nsLane("a", "ns-a")}},
@@ -806,7 +791,7 @@ func (s *laneStreamSenderSuite) TestAdmitDesiredLanes() {
 			registry, err := newSenderLaneRegistry(0, nil, log.NewNoopLogger())
 			s.NoError(err)
 			for _, lane := range tc.existing {
-				_, _, err := registry.Create(lane.Key, lane.Filter, 0, nil)
+				_, _, err := registry.Create(lane.Key, lane.Filter, 0)
 				s.NoError(err)
 			}
 			s.streamSender.laneRegistry = registry
@@ -816,15 +801,16 @@ func (s *laneStreamSenderSuite) TestAdmitDesiredLanes() {
 }
 
 func (s *laneStreamSenderSuite) TestReconcileLanes_FirstAckDropsRestoredLanesOverLimit() {
-	var persisted []*persistencespb.QueueReaderLane
+	var persisted []*persistencespb.QueueSliceScope
 	for _, namespaceID := range []namespace.ID{"ns-a", "ns-b", "ns-c"} {
-		persisted = append(persisted, &persistencespb.QueueReaderLane{
-			LogicalKey: namespaceLaneKey(namespaceID),
-			Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter(namespaceID), 100), nil),
-		})
+		persisted = append(persisted, queues.ToPersistenceScope(laneScope(namespaceLaneFilter(namespaceID), 100), nil))
 	}
 	registry, err := newSenderLaneRegistry(100, persisted, log.NewNoopLogger())
 	s.NoError(err)
+	restoredIDs := make(map[namespace.ID]string)
+	for _, lane := range registry.Snapshots() {
+		restoredIDs[lane.filter.NamespaceIDs[0]] = lane.id
+	}
 	s.streamSender.laneRegistry = registry
 	policy := NewMockLaneStreamPolicy(s.controller)
 	s.streamSender.lanePolicy = policy
@@ -838,15 +824,73 @@ func (s *laneStreamSenderSuite) TestReconcileLanes_FirstAckDropsRestoredLanesOve
 	attr := syncReplicationState(100, 100, 100)
 	attr.MaxLanes = 2
 
-	// The receiver accepts two lanes: the policy's two are kept, and ns-b goes back to the
-	// default lane, which re-sends its tasks from the recovery floor.
+	// The receiver accepts two lanes: the policy's two claim their restored lanes and are kept,
+	// and ns-b goes back to the default lane, which re-sends its tasks from the recovery floor.
 	s.NoError(s.streamSender.reconcileLanes(attr, true))
 	var logicalKeys []string
 	for _, lane := range registry.Snapshots() {
 		logicalKeys = append(logicalKeys, lane.logicalKey)
+		// The policy's lanes continue the restored lanes instead of replacing them.
+		s.Equal(restoredIDs[lane.filter.NamespaceIDs[0]], lane.id)
 	}
 	s.ElementsMatch([]string{namespaceLaneKey("ns-c"), namespaceLaneKey("ns-a")}, logicalKeys)
 	s.True(s.streamSender.laneRestoreIncomplete)
+}
+
+func (s *laneStreamSenderSuite) TestReconcileLanes_InvalidLaneDoesNotClaimRestoredLane() {
+	registry, err := newSenderLaneRegistry(100, []*persistencespb.QueueSliceScope{
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 100), nil),
+	}, log.NewNoopLogger())
+	s.NoError(err)
+	restored := registry.Snapshots()
+	s.Len(restored, 1)
+	s.streamSender.laneRegistry = registry
+	policy := NewMockLaneStreamPolicy(s.controller)
+	s.streamSender.lanePolicy = policy
+	logicalKey := namespaceLaneKey("ns-a")
+	// The policy's answer has a lane without a key ahead of a valid lane with the same filter.
+	policy.EXPECT().Evaluate(gomock.Any()).Return([]DesiredLane{
+		{Filter: namespaceLaneFilter("ns-a")},
+		{Key: logicalKey, Filter: namespaceLaneFilter("ns-a")},
+	}, nil)
+	policy.EXPECT().Limiter(logicalKey).Return(&fakeLaneLimiter{})
+	s.shardContext.EXPECT().GetReplicationStatus(gomock.Any()).Return(nil, nil, nil)
+	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(100))
+	attr := syncReplicationState(100, 100, 100)
+	attr.MaxLanes = 2
+
+	// The invalid lane is ignored, so the valid lane continues the restored lane.
+	s.NoError(s.streamSender.reconcileLanes(attr, true))
+	lane, ok := registry.SnapshotByKey(logicalKey)
+	s.True(ok)
+	s.Equal(restored[0].id, lane.id)
+	s.False(lane.retiring)
+	s.Len(registry.Snapshots(), 1)
+}
+
+func (s *laneStreamSenderSuite) TestReconcileLanes_ProvisionalKeyIsNotAPolicyKey() {
+	registry, err := newSenderLaneRegistry(100, []*persistencespb.QueueSliceScope{
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 100), nil),
+	}, log.NewNoopLogger())
+	s.NoError(err)
+	s.streamSender.laneRegistry = registry
+	policy := NewMockLaneStreamPolicy(s.controller)
+	s.streamSender.lanePolicy = policy
+	// The policy asks for ns-b under the key that the restored ns-a lane has. The sender never
+	// asks the policy for that key's limiter, so the ns-a lane cannot take ns-b's rate.
+	policy.EXPECT().Evaluate(gomock.Any()).Return([]DesiredLane{
+		{Key: restoredLaneKeyPrefix + "ns-a", Filter: namespaceLaneFilter("ns-b")},
+	}, nil)
+	s.shardContext.EXPECT().GetReplicationStatus(gomock.Any()).Return(nil, nil, nil)
+	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(100))
+	attr := syncReplicationState(100, 100, 100)
+	attr.MaxLanes = 2
+
+	s.NoError(s.streamSender.reconcileLanes(attr, true))
+	lanes := registry.Snapshots()
+	s.Len(lanes, 1)
+	s.Equal(namespaceLaneFilter("ns-a"), lanes[0].filter)
+	s.True(lanes[0].retiring)
 }
 
 func (s *laneStreamSenderSuite) TestEvaluateLanes_ErrorThenRecovery() {
@@ -1025,9 +1069,9 @@ func (s *laneStreamSenderSuite) TestStartLanePolicy_FactoryError() {
 func (s *laneStreamSenderSuite) TestRecordLaneLag() {
 	registry, err := newSenderLaneRegistry(0, nil, log.NewNoopLogger())
 	s.NoError(err)
-	behind, _, err := registry.Create(namespaceLaneKey("ns-behind"), namespaceLaneFilter("ns-behind"), 0, nil)
+	behind, _, err := registry.Create(namespaceLaneKey("ns-behind"), namespaceLaneFilter("ns-behind"), 0)
 	s.NoError(err)
-	current, _, err := registry.Create(namespaceLaneKey("ns-current"), namespaceLaneFilter("ns-current"), 0, nil)
+	current, _, err := registry.Create(namespaceLaneKey("ns-current"), namespaceLaneFilter("ns-current"), 0)
 	s.NoError(err)
 	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{
 		behind.id:  {InclusiveLowWatermark: 1, InclusiveLowWatermarkTime: timestamppb.New(time.Now().Add(-time.Hour))},
@@ -1086,7 +1130,7 @@ func (s *laneStreamSenderSuite) TestRecordLaneLagBoundaries() {
 			t := s.T()
 			registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 			require.NoError(t, err)
-			lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100, nil)
+			lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 			require.NoError(t, err)
 			if tc.retirementEnd != 0 {
 				registry.AdvanceLaneCursor(lane.id, tc.retirementEnd)

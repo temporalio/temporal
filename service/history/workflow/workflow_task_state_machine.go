@@ -211,6 +211,7 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 		Attempt:                     workflowTask.Attempt,
 		AttemptsSinceLastSuccess:    workflowTask.AttemptsSinceLastSuccess,
 		StartedTime:                 startedTime,
+		StartedClock:                workflowTask.StartedClock,
 		WorkerControlQueue:          workflowTask.WorkerControlQueue,
 		ScheduledTime:               workflowTask.ScheduledTime,
 		TaskQueue:                   workflowTask.TaskQueue,
@@ -330,7 +331,9 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskScheduledEventAsHeartbeat(
 		m.ms.executionInfo.WorkflowTaskAttempt = 1
 		workflowTaskType = enumsspb.WORKFLOW_TASK_TYPE_NORMAL
 		createWorkflowTaskScheduledEvent = true
-		m.ms.updatePendingEventIDs(m.ms.hBuilder.FlushBufferToCurrentBatch())
+		if err := m.ms.updatePendingEventIDs(m.ms.hBuilder.FlushBufferToCurrentBatch()); err != nil {
+			return nil, err
+		}
 	}
 	if m.ms.IsTransientWorkflowTask() {
 		// TODO: ideally this should be the version of the last started workflow task.
@@ -611,6 +614,10 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 	}
 
 	workflowTask.WorkerControlQueue = workerControlQueue
+	workflowTask.StartedClock, err = m.ms.shard.NewVectorClock()
+	if err != nil {
+		return nil, nil, err
+	}
 
 	workflowTask, err = m.ApplyWorkflowTaskStartedEvent(
 		workflowTask,
@@ -1056,8 +1063,8 @@ func (m *workflowTaskStateMachine) failWorkflowTask(
 	m.recordTimeoutTasksForDeletion(currentWorkflowTask)
 
 	// Ordinary sticky failures get one retry on the normal queue before creating a transient task.
-	// Bound workflows keep their binding and increment attempts: an exclusive binding never changes, and a
-	// non-exclusive binding moves only when its worker is gone.
+	// Bound workflows keep their binding and increment attempts: a binding is only released once Matching reports its
+	// worker unavailable.
 	if m.ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure) {
 		incrementAttempt = false
 	}
@@ -1166,6 +1173,7 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 	if !workflowTask.StartedTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskStartedTime = timestamppb.New(workflowTask.StartedTime)
 	}
+	m.ms.executionInfo.WorkflowTaskStartedClock = common.CloneProto(workflowTask.StartedClock)
 	m.ms.executionInfo.WorkflowTaskWorkerControlQueue = workflowTask.WorkerControlQueue
 	if !workflowTask.ScheduledTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskScheduledTime = timestamppb.New(workflowTask.ScheduledTime)
@@ -1304,6 +1312,7 @@ func (m *workflowTaskStateMachine) getWorkflowTaskInfo() *historyi.WorkflowTaskI
 		Attempt:                     m.ms.executionInfo.WorkflowTaskAttempt,
 		AttemptsSinceLastSuccess:    m.ms.executionInfo.WorkflowTaskAttemptsSinceLastSuccess,
 		StartedTime:                 m.ms.executionInfo.WorkflowTaskStartedTime.AsTime(),
+		StartedClock:                common.CloneProto(m.ms.executionInfo.WorkflowTaskStartedClock),
 		WorkerControlQueue:          m.ms.executionInfo.WorkflowTaskWorkerControlQueue,
 		ScheduledTime:               m.ms.executionInfo.WorkflowTaskScheduledTime.AsTime(),
 		TaskQueue:                   m.ms.CurrentTaskQueue(),

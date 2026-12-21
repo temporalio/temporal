@@ -3926,6 +3926,7 @@ type DeleteWorkflowExecutionRequest struct {
 	Archetype string                 `protobuf:"bytes,3,opt,name=archetype,proto3" json:"archetype,omitempty"`
 	// (-- api-linter: core::0141::forbidden-types=disabled --)
 	ArchetypeId   uint32 `protobuf:"varint,4,opt,name=archetype_id,json=archetypeId,proto3" json:"archetype_id,omitempty"`
+	NamespaceId   string `protobuf:"bytes,5,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3986,6 +3987,13 @@ func (x *DeleteWorkflowExecutionRequest) GetArchetypeId() uint32 {
 		return x.ArchetypeId
 	}
 	return 0
+}
+
+func (x *DeleteWorkflowExecutionRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
 }
 
 type DeleteWorkflowExecutionResponse struct {
@@ -7415,12 +7423,13 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\bsubqueue\x18\b \x01(\x05R\bsubqueue\"\x90\x01\n" +
 	"\x19GetTaskQueueTasksResponse\x12K\n" +
 	"\x05tasks\x18\x01 \x03(\v25.temporal.server.api.persistence.v1.AllocatedTaskInfoR\x05tasks\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\"\xc8\x01\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\"\xeb\x01\n" +
 	"\x1eDeleteWorkflowExecutionRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution\x12\x1c\n" +
 	"\tarchetype\x18\x03 \x01(\tR\tarchetype\x12!\n" +
-	"\farchetype_id\x18\x04 \x01(\rR\varchetypeId\"=\n" +
+	"\farchetype_id\x18\x04 \x01(\rR\varchetypeId\x12!\n" +
+	"\fnamespace_id\x18\x05 \x01(\tR\vnamespaceId\"=\n" +
 	"\x1fDeleteWorkflowExecutionResponse\x12\x1a\n" +
 	"\bwarnings\x18\x01 \x03(\tR\bwarnings\"\xaa\x01\n" +
 	"(StreamWorkflowReplicationMessagesRequest\x12p\n" +

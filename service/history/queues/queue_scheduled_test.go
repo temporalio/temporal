@@ -140,9 +140,7 @@ func (s *scheduledQueueSuite) SetupTest() {
 		func() bool {
 			return false
 		},
-		func() string {
-			return ""
-		},
+		nil,
 		nil,
 	)
 	s.scheduledQueue = NewScheduledQueue(

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -27,6 +28,7 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/queues"
@@ -58,7 +60,8 @@ type (
 		priorityAssigner           queues.PriorityAssigner
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRules              []dynamicconfig.TaskDLQErrorRule
+		task                       tasks.Task
 		logger                     log.Logger
 		throttleState              *queues.ThrottleState
 	}
@@ -1335,15 +1338,41 @@ func (s *executableSuite) TestTaskCancellation() {
 	s.False(executable.IsRetryableError(errors.New("some random error")))
 }
 
-func (s *executableSuite) TestExecute_SendToDLQErrPatternDoesNotMatch() {
+func (s *executableSuite) TestExecute_DLQRuleDoesNotMatch() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "testpattern"
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "testpattern"}}
+	})
+	executionError := errors.New("some random error")
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutionMetricTags: nil,
+		ExecutedAsActive:    false,
+		ExecutionErr:        executionError,
+	}).Times(2)
+
+	// Attempt 1
+	err := executable.Execute()
+	err2 := executable.HandleErr(err)
+	s.Error(err2)
+	s.NotErrorIs(err2, queues.ErrTerminalTaskFailure)
+	s.Contains(err2.Error(), executionError.Error())
+
+	// Attempt 2
+	s.Error(executable.Execute())
+	s.Error(executable.HandleErr(err))
+	s.Empty(queueWriter.EnqueueTaskRequests)
+}
+
+func (s *executableSuite) TestExecute_NoDLQRules() {
+	queueWriter := &queuestest.FakeQueueWriter{}
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+		p.dlqEnabled = func() bool {
+			return true
 		}
 	})
 	executionError := errors.New("some random error")
@@ -1366,47 +1395,14 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternDoesNotMatch() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
-func (s *executableSuite) TestExecute_SendToDLQErrPatternEmptyString() {
-	queueWriter := &queuestest.FakeQueueWriter{}
-	executable := s.newTestExecutable(func(p *params) {
-		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
-		p.dlqEnabled = func() bool {
-			return true
-		}
-		p.dlqErrorPattern = func() string {
-			return ""
-		}
-	})
-	executionError := errors.New("some random error")
-	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
-		ExecutionMetricTags: nil,
-		ExecutedAsActive:    false,
-		ExecutionErr:        executionError,
-	}).Times(2)
-
-	// Attempt 1
-	err := executable.Execute()
-	err2 := executable.HandleErr(err)
-	s.Error(err2)
-	s.NotErrorIs(err2, queues.ErrTerminalTaskFailure)
-	s.Contains(err2.Error(), executionError.Error())
-
-	// Attempt 2
-	s.Error(executable.Execute())
-	s.Error(executable.HandleErr(err))
-	s.Empty(queueWriter.EnqueueTaskRequests)
-}
-
-func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
+func (s *executableSuite) TestExecute_DLQRuleMatchesMultipleTasks() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable1 := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring 1|test substring 2"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring 1|test substring 2"}}
 	})
 	executionError1 := errors.New("some random error with test substring 1")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable1).Return(queues.ExecuteResponse{
@@ -1420,9 +1416,7 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
 		p.dlqEnabled = func() bool {
 			return true
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring 1|test substring 2"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring 1|test substring 2"}}
 	})
 	executionError2 := errors.New("some random error with test substring 2")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable2).Return(queues.ExecuteResponse{
@@ -1450,16 +1444,14 @@ func (s *executableSuite) TestExecute_SendToDLQErrPatternMatchesMultiple() {
 	s.Len(queueWriter.EnqueueTaskRequests, 2)
 }
 
-func (s *executableSuite) TestExecute_ErrPatternIfDLQDisabled() {
+func (s *executableSuite) TestExecute_DLQRuleIfDLQDisabled() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	executable := s.newTestExecutable(func(p *params) {
 		p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
 		p.dlqEnabled = func() bool {
 			return false
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring"}}
 	})
 	executionError := errors.New("some random error with test substring")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
@@ -1481,7 +1473,7 @@ func (s *executableSuite) TestExecute_ErrPatternIfDLQDisabled() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
-func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
+func (s *executableSuite) TestExecute_DLQRuleThenDisableDLQ() {
 	queueWriter := &queuestest.FakeQueueWriter{}
 	dlqEnabled := true
 	executable := s.newTestExecutable(func(p *params) {
@@ -1489,9 +1481,7 @@ func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
 		p.dlqEnabled = func() bool {
 			return dlqEnabled
 		}
-		p.dlqErrorPattern = func() string {
-			return "test substring"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "test substring"}}
 	})
 	execError := errors.New("some random error with test substring")
 	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
@@ -1518,6 +1508,266 @@ func (s *executableSuite) TestExecute_ErrorErrPatternThenDisableDLQ() {
 	s.Empty(queueWriter.EnqueueTaskRequests)
 }
 
+func (s *executableSuite) TestHandleErr_DLQErrorRules() {
+	const busyErrMsg = "Workflow is busy."
+	s.timeSource.Update(time.Unix(1_800_000_000, 0))
+
+	testCases := []struct {
+		name            string
+		dlqDisabled     bool
+		rules           []dynamicconfig.TaskDLQErrorRule
+		visibilityDelay time.Duration
+		// terminalAttempt is the first attempt whose error becomes ErrTerminalTaskFailure; 0 means none of the 3 attempts.
+		terminalAttempt int
+	}{
+		{
+			name: "nil rules do not match",
+		},
+		{
+			name: "empty rule disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{},
+				{ErrorPattern: "busy"},
+			},
+		},
+		{
+			name: "expiry-only rule disables even an earlier matching rule",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ExpiryTime: s.timeSource.Now().Add(time.Hour)},
+			},
+		},
+		{
+			name:            "rule without ExpiryTime matches on first attempt",
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "^Workflow is busy"}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "rule ending in 72 hours matches immediately",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now().Add(72 * time.Hour),
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "wildcard rule matches when namespace and task type match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "wildcard rule skips tasks with a different namespace",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{"other-ns"},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+		},
+		{
+			name: "wildcard rule skips tasks with a different task type",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: ".*",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK},
+			}},
+		},
+		{
+			name: "filter with no ErrorPattern disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{Namespaces: []string{tests.Namespace.String()}},
+			},
+		},
+		{
+			name: "rule with invalid ErrorPattern disables all rules",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "busy("},
+			},
+		},
+		{
+			name: "invalid field in one rule disables matching rules before and after it",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "timeout", MinAttempts: -1},
+				{ErrorPattern: ".*"},
+			},
+		},
+		{
+			name: "unknown internal task type disables an earlier matching rule",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy"},
+				{ErrorPattern: "timeout", TaskTypes: []enumsspb.TaskType{999}},
+			},
+		},
+		{
+			name: "expired rule does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now().Add(-time.Second),
+			}},
+		},
+		{
+			name: "rule does not match at ExpiryTime",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				ExpiryTime:   s.timeSource.Now(),
+			}},
+		},
+		{
+			name:  "error message does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "some other error"}},
+		},
+		{
+			name:            "rule still matches when DLQ is disabled",
+			dlqDisabled:     true,
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "busy"}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "namespace matches",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns", tests.Namespace.String()},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "namespace does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns"},
+			}},
+		},
+		{
+			name: "task type matches",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+			}},
+			terminalAttempt: 1,
+		},
+		{
+			name: "task type does not match",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_ACTIVITY_TIMEOUT},
+			}},
+		},
+		{
+			name: "MinAttempts reached on third attempt",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinAttempts:  3,
+			}},
+			terminalAttempt: 3,
+		},
+		{
+			name: "MinAttempts not reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinAttempts:  4,
+			}},
+		},
+		{
+			name:            "unset MinDelay matches a task with visibility time in the future",
+			rules:           []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "busy"}},
+			visibilityDelay: -time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinDelay reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 1,
+		},
+		{
+			name: "MinDelay not reached",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 30 * time.Minute,
+		},
+		{
+			name: "all conditions satisfied",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{tests.Namespace.String()},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:  2,
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+			terminalAttempt: 2,
+		},
+		{
+			name: "all conditions but namespace satisfied",
+			rules: []dynamicconfig.TaskDLQErrorRule{{
+				ErrorPattern: "busy",
+				Namespaces:   []string{"other-ns"},
+				TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_ACTIVITY_TASK},
+				MinAttempts:  2,
+				MinDelay:     time.Hour,
+			}},
+			visibilityDelay: 2 * time.Hour,
+		},
+		{
+			name: "second rule matches when first does not",
+			rules: []dynamicconfig.TaskDLQErrorRule{
+				{ErrorPattern: "busy", Namespaces: []string{"other-ns"}},
+				{ErrorPattern: "busy", MinAttempts: 2},
+			},
+			terminalAttempt: 2,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			parentAssertions := s.Assertions
+			s.Assertions = require.New(s.T())
+			defer func() { s.Assertions = parentAssertions }()
+
+			task := &tasks.ActivityTask{
+				WorkflowKey:         definition.NewWorkflowKey(tests.NamespaceID.String(), tests.WorkflowID, tests.RunID),
+				VisibilityTimestamp: s.timeSource.Now().Add(-tc.visibilityDelay),
+			}
+			executable := s.newTestExecutable(func(p *params) {
+				p.task = task
+				p.dlqEnabled = func() bool { return !tc.dlqDisabled }
+				p.dlqErrorRules = tc.rules
+			})
+			capture := s.metricsHandler.StartCapture()
+			defer s.metricsHandler.StopCapture(capture)
+
+			for attempt := 1; attempt <= 3; attempt++ {
+				err := executable.HandleErr(errors.New(busyErrMsg))
+				if attempt == tc.terminalAttempt {
+					s.ErrorIs(err, queues.ErrTerminalTaskFailure, "attempt %d", attempt)
+					break
+				}
+				s.EqualError(err, busyErrMsg, "attempt %d", attempt)
+			}
+
+			recordings := capture.Snapshot()[metrics.TaskDLQErrorRuleMatches.Name()]
+			if tc.terminalAttempt == 0 {
+				s.Empty(recordings)
+				return
+			}
+			s.Len(recordings, 1)
+			s.Equal(tests.Namespace.String(), recordings[0].Tags[metrics.NamespaceTag("").Key])
+			s.Equal(queues.GetTaskTypeTagValue(task, true, s.chasmRegistry), recordings[0].Tags[metrics.TaskTypeTagName])
+		})
+	}
+}
+
 func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 	p := params{
 		dlqWriter: nil,
@@ -1531,17 +1781,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 		maxUnexpectedErrorAttempts: func() int {
 			return math.MaxInt
 		},
-		dlqErrorPattern: func() string {
-			return ""
-		},
-		logger: log.NewTestLogger(),
-	}
-	for _, opt := range opts {
-		opt(&p)
-	}
-	return queues.NewExecutable(
-		queues.DefaultReaderId,
-		tasks.NewFakeTask(
+		task: tasks.NewFakeTask(
 			definition.NewWorkflowKey(
 				tests.NamespaceID.String(),
 				tests.WorkflowID,
@@ -1550,6 +1790,22 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			tasks.CategoryTransfer,
 			s.timeSource.Now(),
 		),
+		logger: log.NewTestLogger(),
+	}
+	for _, opt := range opts {
+		opt(&p)
+	}
+	var matcher *queues.DLQErrorRuleMatcher
+	if len(p.dlqErrorRules) > 0 {
+		dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+			dynamicconfig.HistoryTaskDLQErrorRules.Key(): p.dlqErrorRules,
+		}, p.logger)
+		matcher = &queues.DLQErrorRuleMatcher{}
+		s.T().Cleanup(matcher.Subscribe(dc, p.logger, testhooks.NewTestHooks()))
+	}
+	return queues.NewExecutable(
+		queues.DefaultReaderId,
+		p.task,
 		s.mockExecutor,
 		s.mockScheduler,
 		s.mockRescheduler,
@@ -1567,7 +1823,7 @@ func (s *executableSuite) newTestExecutable(opts ...option) queues.Executable {
 			params.DLQWriter = p.dlqWriter
 			params.MaxUnexpectedErrorAttempts = p.maxUnexpectedErrorAttempts
 			params.DLQInternalErrors = p.dlqInternalErrors
-			params.DLQErrorPattern = p.dlqErrorPattern
+			params.DLQErrorRuleMatcher = matcher
 			params.ThrottleState = p.throttleState
 		},
 	)
@@ -1761,13 +2017,11 @@ func (s *executableSuite) TestNack_ThrottleScopedKeepsFastPathWhenControllerOff(
 	executable.Nack(retryErr)
 }
 
-func (s *executableSuite) TestHandleErr_DLQPatternClearsAStaleThrottleKey() {
+func (s *executableSuite) TestHandleErr_DLQRuleClearsAStaleThrottleKey() {
 	throttleState := s.newTestThrottleState()
 	executable := s.newTestExecutable(func(p *params) {
 		p.throttleState = throttleState
-		p.dlqErrorPattern = func() string {
-			return "does-not-matter"
-		}
+		p.dlqErrorRules = []dynamicconfig.TaskDLQErrorRule{{ErrorPattern: "does-not-matter"}}
 	})
 
 	throttleErr := &serviceerror.ResourceExhausted{

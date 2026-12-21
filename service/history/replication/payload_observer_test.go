@@ -57,12 +57,11 @@ func TestPayloadObserverTrackedReceipts(t *testing.T) {
 				ProcessToolBox: box, serverShardKey: ClusterShardKey{ClusterID: 1, ShardID: 7},
 				clientShardKey:          ClusterShardKey{ClusterID: 2, ShardID: 7},
 				highPriorityTaskTracker: NewExecutableTaskTracker(box.Logger, box.MetricsHandler),
-				taskConverter:           NewExecutableTaskConverter(box), laneFeedback: NewNoopLaneFeedbackProvider(),
-				logger: box.Logger, lanesEnabled: true, maxLanes: 1, memberLanes: make(map[string]*receiverLane),
+				taskConverter:           NewExecutableTaskConverter(box),
+				logger:                  box.Logger, lanesEnabled: true, maxLanes: 1, lanes: make(map[string]*receiverLane),
 			}
 			processMessages := receiver.processMessages
 			if tc.legacy {
-				box.NamespaceThrottler = NoopNamespaceThrottler{}
 				legacy := &StreamReceiverImpl{
 					ProcessToolBox: box, serverShardKey: receiver.serverShardKey, clientShardKey: receiver.clientShardKey,
 					highPriorityTaskTracker: receiver.highPriorityTaskTracker, taskConverter: receiver.taskConverter,

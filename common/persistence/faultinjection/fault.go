@@ -16,6 +16,8 @@ type (
 		execOp bool
 		// How often this fault should be injected. 0.0 means never, 1.0 means always.
 		rate float64
+		// after gets the store result and returns an error to inject, or nil to preserve the result.
+		after func(response any, callErr error) error
 	}
 )
 
@@ -58,15 +60,22 @@ func newFault(errName string, errRate float64, methodName string) fault {
 	}
 }
 
-func (f *fault) inject(op func() error) error {
+// inject reports whether an after-hook replaced the result, so the wrapper can clear its response.
+func (f *fault) inject(op func() error, response func() any) (replaced bool, err error) {
 	if f == nil {
-		return op()
+		return false, op()
 	}
-	if f.execOp {
-		err := op()
-		if err != nil {
-			return err
+	if f.after == nil && !f.execOp {
+		return false, f.err
+	}
+	callErr := op()
+	if f.after != nil {
+		if err := f.after(response(), callErr); err != nil {
+			return true, err
 		}
 	}
-	return f.err
+	if callErr != nil {
+		return false, callErr
+	}
+	return false, f.err
 }

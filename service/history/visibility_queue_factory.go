@@ -136,7 +136,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 		f.Config.TaskDLQEnabled,
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
-		f.Config.TaskDLQErrorPattern,
+		f.DLQErrorRuleMatcher,
 		f.ThrottleState,
 	)
 	return queues.NewImmediateQueue(
@@ -168,6 +168,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
 			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
 			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
 			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,
