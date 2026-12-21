@@ -73,7 +73,6 @@ func TestStringSetUpdate(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, keys)
 
-			// Applying the same mutation again changes nothing.
 			require.NoError(t, set.Update(ctx, tc.mutation))
 			keys, err = set.Read(ctx)
 			require.NoError(t, err)
@@ -82,8 +81,6 @@ func TestStringSetUpdate(t *testing.T) {
 	}
 }
 
-// TestStringSetUnchangedUpdateKeepsState checks that a mutation which leaves the keys as they are
-// does not replace the stored keys.
 func TestStringSetUnchangedUpdateKeepsState(t *testing.T) {
 	t.Parallel()
 	ctx := &chasm.MockMutableContext{}
