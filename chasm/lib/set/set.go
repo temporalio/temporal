@@ -6,7 +6,6 @@ import (
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
-	"go.temporal.io/server/common/util"
 )
 
 type Mutation[K comparable] struct {
@@ -16,15 +15,6 @@ type Mutation[K comparable] struct {
 
 func (m Mutation[K]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
-}
-
-type KeyFunc[E any, K comparable] func(E) K
-
-func (key KeyFunc[E, K]) Mutation(add, remove []E) Mutation[K] {
-	return Mutation[K]{
-		Add:    util.MapSlice(add, key),
-		Remove: util.MapSlice(remove, key),
-	}
 }
 
 // Set is a CHASM component holding unique keys. Update is idempotent, and a key in both Add and

@@ -81,22 +81,11 @@ func TestStringSetUpdate(t *testing.T) {
 	}
 }
 
-func TestStringSetPersistsExtractedKeys(t *testing.T) {
+func TestStringSetPersistsArbitraryBytes(t *testing.T) {
 	t.Parallel()
-	type binding struct {
-		token []byte
-		label string
-	}
-	var tokenKey KeyFunc[binding, string] = func(b binding) string { return string(b.token) }
-
 	ctx := &chasm.MockMutableContext{}
 	set := newStringSet()
-	add := []binding{
-		{[]byte{0xff, 0xfe}, "first"},
-		{[]byte{0x00, 0x01}, "second"},
-		{[]byte{0xff, 0xfe}, "same token, different label"},
-	}
-	require.NoError(t, set.Update(ctx, tokenKey.Mutation(add, nil)))
+	require.NoError(t, set.Update(ctx, Mutation[string]{Add: []string{"\xff\xfe", "\x00\x01"}}))
 
 	blob, err := proto.Marshal(set.StringSetState)
 	require.NoError(t, err)
@@ -106,8 +95,7 @@ func TestStringSetPersistsExtractedKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"\x00\x01", "\xff\xfe"}, read)
 
-	remove := []binding{{token: []byte{0xff, 0xfe}}}
-	require.NoError(t, decoded.Update(ctx, tokenKey.Mutation(nil, remove)))
+	require.NoError(t, decoded.Update(ctx, Mutation[string]{Remove: []string{"\xff\xfe"}}))
 	read, err = decoded.Read(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"\x00\x01"}, read)
