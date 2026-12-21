@@ -1,55 +1,70 @@
 package set
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
+	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-func TestStringSetUpdate(t *testing.T) {
+func stringValue(v *wrapperspb.StringValue) string { return v.GetValue() }
+
+func stringValues(values ...string) []*wrapperspb.StringValue {
+	elements := make([]*wrapperspb.StringValue, len(values))
+	for i, value := range values {
+		elements[i] = wrapperspb.String(value)
+	}
+	return elements
+}
+
+func TestSetUpdate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		initial  []string
-		mutation Mutation[string]
+		add      []string
+		remove   []string
 		expected []string
 	}{
 		{
 			name:     "add to empty set",
-			mutation: Mutation[string]{Add: []string{"b", "a"}},
-			expected: []string{"a", "b"},
+			add:      []string{"b", "a"},
+			expected: []string{"b", "a"},
 		},
 		{
 			name:     "add present key",
 			initial:  []string{"a"},
-			mutation: Mutation[string]{Add: []string{"a", "a", "b"}},
+			add:      []string{"a", "a", "b"},
 			expected: []string{"a", "b"},
 		},
 		{
 			name:     "remove present key",
 			initial:  []string{"a", "b"},
-			mutation: Mutation[string]{Remove: []string{"a"}},
+			remove:   []string{"a"},
 			expected: []string{"b"},
 		},
 		{
 			name:     "remove absent key",
 			initial:  []string{"a"},
-			mutation: Mutation[string]{Remove: []string{"b"}},
+			remove:   []string{"b"},
 			expected: []string{"a"},
 		},
 		{
 			name:     "remove wins over add for absent key",
-			mutation: Mutation[string]{Add: []string{"a", "b"}, Remove: []string{"a"}},
+			add:      []string{"a", "b"},
+			remove:   []string{"a"},
 			expected: []string{"b"},
 		},
 		{
 			name:     "remove wins over add for present key",
 			initial:  []string{"a"},
-			mutation: Mutation[string]{Add: []string{"a"}, Remove: []string{"a"}},
+			add:      []string{"a"},
+			remove:   []string{"a"},
 			expected: []string{},
 		},
 		{
@@ -65,57 +80,47 @@ func TestStringSetUpdate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := &chasm.MockMutableContext{}
-			set := NewStringSet()
-			require.NoError(t, set.Update(ctx, Mutation[string]{Add: tc.initial}))
+			set := NewSet[*wrapperspb.StringValue, string]()
+			require.NoError(t, set.Update(ctx, Mutation[*wrapperspb.StringValue]{Add: stringValues(tc.initial...)}, stringValue))
 
-			require.NoError(t, set.Update(ctx, tc.mutation))
-			keys, err := set.Read(ctx)
-			require.NoError(t, err)
-			require.Equal(t, tc.expected, keys)
-
-			require.NoError(t, set.Update(ctx, tc.mutation))
-			keys, err = set.Read(ctx)
-			require.NoError(t, err)
-			require.Equal(t, tc.expected, keys)
+			mutation := Mutation[*wrapperspb.StringValue]{Add: stringValues(tc.add...), Remove: stringValues(tc.remove...)}
+			for range 2 {
+				require.NoError(t, set.Update(ctx, mutation, stringValue))
+				elements, err := set.Read(ctx)
+				require.NoError(t, err)
+				protorequire.ProtoSliceEqual(t, stringValues(tc.expected...), elements)
+			}
 		})
 	}
 }
 
-func TestStringSetPersistsExtractedKeys(t *testing.T) {
+func TestSetIdentifiesElementsByKey(t *testing.T) {
 	t.Parallel()
-	type binding struct {
-		token []byte
-		label string
-	}
-	var tokenKey KeyFunc[binding, string] = func(b binding) string { return string(b.token) }
+	workflowID := func(e *commonpb.WorkflowExecution) string { return e.GetWorkflowId() }
 
 	ctx := &chasm.MockMutableContext{}
-	set := newStringSet()
-	add := []binding{
-		{[]byte{0xff, 0xfe}, "first"},
-		{[]byte{0x00, 0x01}, "second"},
-		{[]byte{0xff, 0xfe}, "same token, different label"},
-	}
-	require.NoError(t, set.Update(ctx, tokenKey.Mutation(add, nil)))
+	set := NewSet[*commonpb.WorkflowExecution, string]()
+	require.NoError(t, set.Update(ctx, Mutation[*commonpb.WorkflowExecution]{Add: []*commonpb.WorkflowExecution{
+		{WorkflowId: "wf-1", RunId: "run-a"},
+		{WorkflowId: "wf-2", RunId: "run-b"},
+		{WorkflowId: "wf-1", RunId: "run-c"},
+	}}, workflowID))
 
-	blob, err := proto.Marshal(set.StringSetState)
+	blob, err := proto.Marshal(set.(*SetImpl[*commonpb.WorkflowExecution, string]).SetState)
 	require.NoError(t, err)
-	decoded := &stringSet{StringSetState: &setpb.StringSetState{}}
-	require.NoError(t, proto.Unmarshal(blob, decoded.StringSetState))
-	read, err := decoded.Read(ctx)
+	decoded := &SetImpl[*commonpb.WorkflowExecution, string]{SetState: &setpb.SetState{}}
+	require.NoError(t, proto.Unmarshal(blob, decoded.SetState))
+	elements, err := decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"\x00\x01", "\xff\xfe"}, read)
+	protorequire.ProtoSliceEqual(t, []*commonpb.WorkflowExecution{
+		{WorkflowId: "wf-1", RunId: "run-a"},
+		{WorkflowId: "wf-2", RunId: "run-b"},
+	}, elements)
 
-	remove := []binding{{token: []byte{0xff, 0xfe}}}
-	require.NoError(t, decoded.Update(ctx, tokenKey.Mutation(nil, remove)))
-	read, err = decoded.Read(ctx)
+	require.NoError(t, decoded.Update(ctx, Mutation[*commonpb.WorkflowExecution]{Remove: []*commonpb.WorkflowExecution{
+		{WorkflowId: "wf-1"},
+	}}, workflowID))
+	elements, err = decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"\x00\x01"}, read)
-}
-
-func TestLibraryRegistersStringSet(t *testing.T) {
-	t.Parallel()
-	components := NewNilLibrary().Components()
-	require.Len(t, components, 1)
-	require.Equal(t, reflect.TypeFor[*stringSet](), components[0].GoType())
+	protorequire.ProtoSliceEqual(t, []*commonpb.WorkflowExecution{{WorkflowId: "wf-2", RunId: "run-b"}}, elements)
 }

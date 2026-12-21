@@ -1,84 +1,85 @@
 package set
 
 import (
-	"maps"
 	"slices"
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
-	"go.temporal.io/server/common/util"
+	"google.golang.org/protobuf/proto"
 )
 
-type Mutation[K comparable] struct {
-	Add    []K
-	Remove []K
+type Mutation[E any] struct {
+	Add    []E
+	Remove []E
 }
 
-func (m Mutation[K]) IsEmpty() bool {
+func (m Mutation[E]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
 }
 
+// KeyFunc returns the key that identifies an element. Pass the same KeyFunc to every Update of a set.
 type KeyFunc[E any, K comparable] func(E) K
 
-func (key KeyFunc[E, K]) Mutation(add, remove []E) Mutation[K] {
-	return Mutation[K]{
-		Add:    util.MapSlice(add, key),
-		Remove: util.MapSlice(remove, key),
-	}
-}
-
-// Set is a CHASM component holding unique keys. Update is idempotent, and a key in both Add and
-// Remove of one mutation ends up absent. Read returns keys in ascending byte order.
-type Set[K comparable] interface {
+// Set is a CHASM component holding elements with unique keys, in the order they were added. Adding
+// an element whose key is present is a no-op, and a key in both Add and Remove ends up absent.
+type Set[E proto.Message, K comparable] interface {
 	chasm.Component
 
-	Update(ctx chasm.MutableContext, mutation Mutation[K]) error
-	Read(ctx chasm.Context) ([]K, error)
+	Update(ctx chasm.MutableContext, mutation Mutation[E], key KeyFunc[E, K]) error
+	Read(ctx chasm.Context) ([]E, error)
 }
 
-var _ Set[string] = (*stringSet)(nil)
-
-// stringSet stores every key in one node, so each change rewrites the whole set.
-type stringSet struct {
+// SetImpl stores every element in one node, so each change rewrites the whole set.
+type SetImpl[E proto.Message, K comparable] struct {
 	chasm.UnimplementedComponent
-	*setpb.StringSetState
+	*setpb.SetState
 }
 
-func NewStringSet() Set[string] {
-	return newStringSet()
+func NewSet[E proto.Message, K comparable]() Set[E, K] {
+	return &SetImpl[E, K]{SetState: &setpb.SetState{}}
 }
 
-func newStringSet() *stringSet {
-	return &stringSet{StringSetState: &setpb.StringSetState{}}
-}
-
-func (s *stringSet) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+func (s *SetImpl[E, K]) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
 }
 
-func (s *stringSet) Update(_ chasm.MutableContext, mutation Mutation[string]) error {
-	keys := make(map[string]struct{}, len(s.Keys))
-	for _, key := range s.Keys {
-		keys[string(key)] = struct{}{}
+func (s *SetImpl[E, K]) Update(ctx chasm.MutableContext, mutation Mutation[E], key KeyFunc[E, K]) error {
+	current, err := s.Read(ctx)
+	if err != nil {
+		return err
 	}
-	for _, key := range mutation.Add {
-		keys[key] = struct{}{}
-	}
-	for _, key := range mutation.Remove {
-		delete(keys, key)
+	removed := make(map[K]bool, len(mutation.Remove))
+	for _, element := range mutation.Remove {
+		removed[key(element)] = true
 	}
 
-	s.Keys = nil
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		s.Keys = append(s.Keys, []byte(key))
+	kept := make(map[K]bool, len(current)+len(mutation.Add))
+	var elements [][]byte
+	for _, element := range slices.Concat(current, mutation.Add) {
+		k := key(element)
+		if removed[k] || kept[k] {
+			continue
+		}
+		kept[k] = true
+		data, err := proto.Marshal(element)
+		if err != nil {
+			return err
+		}
+		elements = append(elements, data)
 	}
+	s.Elements = elements
 	return nil
 }
 
-func (s *stringSet) Read(_ chasm.Context) ([]string, error) {
-	keys := make([]string, len(s.Keys))
-	for i, key := range s.Keys {
-		keys[i] = string(key)
+func (s *SetImpl[E, K]) Read(_ chasm.Context) ([]E, error) {
+	elements := make([]E, len(s.Elements))
+	for i, data := range s.Elements {
+		var zero E
+		element := zero.ProtoReflect().New().Interface().(E)
+		if err := proto.Unmarshal(data, element); err != nil {
+			return nil, err
+		}
+		elements[i] = element
 	}
-	return keys, nil
+	return elements, nil
 }
