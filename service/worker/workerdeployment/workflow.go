@@ -474,10 +474,12 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 
 func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
 	selector := d.signalHandler.signalSelector
-	inlineSignals := workflow.GetVersion(ctx, "deployment-inline-signals", workflow.DefaultVersion, 0) != workflow.DefaultVersion
-	if inlineSignals {
-		d.registerSignalHandlers(ctx)
-	} else {
+	readyToContinueAsNew := func() bool {
+		return !selector.HasPending() && d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx) &&
+			(d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested())
+	}
+
+	if workflow.GetVersion(ctx, "deployment-inline-signals", workflow.DefaultVersion, 0) == workflow.DefaultVersion {
 		// Preserve signal scheduling for histories recorded before the change.
 		workflow.Go(ctx, func(ctx workflow.Context) {
 			d.registerSignalHandlers(ctx)
@@ -485,24 +487,24 @@ func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
 				selector.Select(ctx)
 			}
 		})
+		return workflow.Await(ctx, func() bool {
+			return d.deleteDeployment || readyToContinueAsNew()
+		})
 	}
 
+	// A blocked Select in another coroutine can reserve a signal before its handler runs.
+	// Apply each signal here before deciding whether to snapshot the next run's state.
+	d.registerSignalHandlers(ctx)
 	for {
 		err := workflow.Await(ctx, func() bool {
-			if d.deleteDeployment {
-				return true
-			}
-			if selector.HasPending() {
-				return inlineSignals
-			}
-			return d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx) &&
-				(d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested())
+			return d.deleteDeployment || selector.HasPending() || readyToContinueAsNew()
 		})
-		if err != nil || d.deleteDeployment || !inlineSignals || !selector.HasPending() {
+		if err != nil || d.deleteDeployment {
 			return err
 		}
-		// A blocked Select in another coroutine can reserve a signal before its handler runs.
-		// Handle it here so its state changes precede the Continue-As-New snapshot.
+		if !selector.HasPending() {
+			return nil
+		}
 		selector.Select(ctx)
 	}
 }

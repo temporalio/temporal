@@ -1145,25 +1145,38 @@ func (s *WorkerDeploymentSuite) Test_HandlePropagationComplete() {
 }
 
 func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdateIsCarriedIntoNextRun() {
+	// A single completion can be reserved by the old listener, leaving no pending
+	// signal to prevent Continue-As-New from carrying revision 98 into the next run.
+	s.checkPropagationWithFinalUpdate([]int64{98}, 99)
+}
+
+func (s *WorkerDeploymentSuite) Test_MultiplePropagationCompletionsWithFinalUpdate() {
+	// Both completions must be applied in the same workflow task. Only revision 100 stays pending.
+	s.checkPropagationWithFinalUpdate([]int64{98, 99}, 100)
+}
+
+func (s *WorkerDeploymentSuite) checkPropagationWithFinalUpdate(completed []int64, pending int64) {
+	s.T().Helper()
 	s.skipBeforeVersion(AsyncSetCurrentAndRamping)
 	s.env.OnUpsertMemo(mock.Anything).Return(nil)
 	tv := testvars.New(s.T())
 	currentVersion := tv.DeploymentVersionString()
 	const previousBuild = "previous"
-	const completedRevision int64 = 98
-	const pendingRevision int64 = 99
 
+	// Keep SetCurrentVersion open until we can deliver the completion signals
+	// and finish the activity in the same workflow task.
 	var a *Activities
 	s.env.RegisterActivity(a.IsVersionMissingTaskQueues)
 	s.env.OnActivity(a.IsVersionMissingTaskQueues, mock.Anything, mock.Anything).
 		Return((*deploymentspb.IsVersionMissingTaskQueuesResult)(nil), activity.ErrResultPending).Once()
 	s.env.SetOnActivityStartedListener(func(info *activity.Info, _ context.Context, _ converter.EncodedValues) {
 		s.env.RegisterDelayedCallback(func() {
-			// Deliver both inputs in one workflow task, as in the reported history.
-			s.env.SignalWorkflowSkippingWorkflowTask(PropagationCompleteSignal, &deploymentspb.PropagationCompletionInfo{
-				BuildId:        previousBuild,
-				RevisionNumber: completedRevision,
-			})
+			for _, revision := range completed {
+				s.env.SignalWorkflowSkippingWorkflowTask(PropagationCompleteSignal, &deploymentspb.PropagationCompletionInfo{
+					BuildId:        previousBuild,
+					RevisionNumber: revision,
+				})
+			}
 			s.Require().NoError(s.env.CompleteActivity(info.TaskToken, &deploymentspb.IsVersionMissingTaskQueuesResult{}, nil))
 		}, time.Millisecond)
 	})
@@ -1192,7 +1205,7 @@ func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdateIsCarried
 				currentVersion: {Version: currentVersion},
 			},
 			PropagatingRevisions: map[string]*deploymentspb.PropagatingRevisions{
-				previousBuild: {RevisionNumbers: []int64{completedRevision, pendingRevision}},
+				previousBuild: {RevisionNumbers: append(completed, pending)},
 			},
 		},
 	})
@@ -1202,7 +1215,7 @@ func (s *WorkerDeploymentSuite) Test_PropagationCompleteWithFinalUpdateIsCarried
 	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
 	var nextArgs deploymentspb.WorkerDeploymentWorkflowArgs
 	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
-	s.Equal([]int64{pendingRevision}, nextArgs.GetState().GetPropagatingRevisions()[previousBuild].GetRevisionNumbers())
+	s.Equal([]int64{pending}, nextArgs.GetState().GetPropagatingRevisions()[previousBuild].GetRevisionNumbers())
 }
 
 // Test_HandlePropagationComplete_RemovesEmptyBuildId tests that the deployment workflow
