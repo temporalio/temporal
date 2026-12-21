@@ -45,7 +45,7 @@ func main() {
 }
 
 func buildTemplateData() templateData {
-	fd := workflowservice.File_temporal_api_workflowservice_v1_service_proto
+	fd := workflowservice.File_temporal_api_next_workflowservice_v1_service_proto
 
 	if fd.Services().Len() == 0 {
 		codegen.Fatalf("no services found in %s", fd.Path())
