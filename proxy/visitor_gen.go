@@ -189,11 +189,7 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*persistence.ChasmVisibilityData]():                                   {},
 	reflect.TypeFor[*persistence.ChasmVisibilityTaskData]():                               {},
 	reflect.TypeFor[*persistence.OutboundTaskInfo]():                                      {},
-	reflect.TypeFor[*persistence.QueueReaderLane]():                                       {},
-	reflect.TypeFor[*persistence.QueueReaderState]():                                      {},
-	reflect.TypeFor[*persistence.QueueState]():                                            {},
 	reflect.TypeFor[*persistence.ReplicationTaskInfo]():                                   {},
-	reflect.TypeFor[*persistence.ShardInfo]():                                             {},
 	reflect.TypeFor[*persistence.StateMachineMap]():                                       {},
 	reflect.TypeFor[*persistence.StateMachineNode]():                                      {},
 	reflect.TypeFor[*persistence.StateMachineTaskInfo]():                                  {},
@@ -460,19 +456,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			}
 			if v := o.GetAddWorkflowExecutionInfo(); v != nil {
 				if err := w.visitPublic(ctx, p.field("AddWorkflowExecutionInfo", "temporal.server.api.adminservice.v1.GetSearchAttributesResponse.add_workflow_execution_info"), v); err != nil {
-					return err
-				}
-			}
-		case *adminservice.GetShardResponse:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetShardInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ShardInfo", "temporal.server.api.adminservice.v1.GetShardResponse.shard_info"), v); err != nil {
 					return err
 				}
 			}
@@ -860,56 +843,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			}
 			if v := o.GetChasmTaskInfo(); v != nil {
 				if err := w.visit(ctx, p.field("ChasmTaskInfo", "temporal.server.api.persistence.v1.OutboundTaskInfo.chasm_task_info"), v); err != nil {
-					return err
-				}
-			}
-		case *persistence.QueueReaderLane:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("PolicyState", "temporal.server.api.persistence.v1.QueueReaderLane.policy_state"), o.GetPolicyState()); err != nil {
-				return err
-			}
-		case *persistence.QueueReaderState:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			for i, v := range o.GetLanes() {
-				if err := w.visit(ctx, p.field("Lanes", "temporal.server.api.persistence.v1.QueueReaderState.lanes").index(i), v); err != nil {
-					return err
-				}
-			}
-		case *persistence.QueueState:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			for k, v := range o.GetReaderStates() {
-				if err := w.visit(ctx, p.field("ReaderStates", "temporal.server.api.persistence.v1.QueueState.reader_states").key(k), v); err != nil {
-					return err
-				}
-			}
-		case *persistence.ShardInfo:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			for k, v := range o.GetQueueStates() {
-				if err := w.visit(ctx, p.field("QueueStates", "temporal.server.api.persistence.v1.ShardInfo.queue_states").key(k), v); err != nil {
 					return err
 				}
 			}
@@ -1845,6 +1778,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.GetReplicationMessagesRequest,
 			*adminservice.GetSearchAttributesRequest,
 			*adminservice.GetShardRequest,
+			*adminservice.GetShardResponse,
 			*adminservice.GetTaskQueueTasksRequest,
 			*adminservice.GetTaskQueueTasksResponse,
 			*adminservice.GetTaskQueueUserDataRequest,
