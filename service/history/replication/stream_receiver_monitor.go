@@ -415,7 +415,9 @@ func (m *StreamReceiverMonitorImpl) fillStatusMap(statusMap map[ClusterShardKeyP
 			}
 			continue
 		}
-		if len(readerState.Scopes) == 3 {
+		// A lane stream sender saves its lanes after the overall, HIGH and LOW scopes, and keeps
+		// the overall and HIGH scopes at or before every lane's resume point.
+		if len(readerState.Scopes) >= 3 {
 			statusMap[ClusterShardKeyPair{Client: clientKey, Server: serverKey}] = &streamStatus{
 				defaultAckLevel:      readerState.Scopes[0].Range.InclusiveMin.TaskId,
 				highPriorityAckLevel: readerState.Scopes[1].Range.InclusiveMin.TaskId,

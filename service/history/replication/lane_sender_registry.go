@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +33,8 @@ const (
 	laneReaderFirstLaneScopeIndex   = 4
 )
 
-// restoredLaneKeyPrefix starts the provisional key of a lane restored from the reader state.
+// restoredLaneKeyPrefix starts the provisional key of a lane restored from the reader state. Policy
+// lane keys must not start with it.
 const restoredLaneKeyPrefix = "restored:"
 
 // senderLaneSnapshot is a copy of one lane's state, taken under the registry mutex so that the
@@ -366,8 +368,12 @@ func (r *senderLaneRegistry) boundRetiringLane(lane *senderLane) bool {
 
 // ClaimRestored gives logicalKey to the restored lane with filter's namespaces, if no lane has
 // the key yet and that lane is not retiring, and reports whether it did. The sender calls it for
-// each lane in the policy's answer, so that a restored lane continues under the policy's key.
+// each lane in the policy's answer, so that a restored lane continues under the policy's key. An
+// empty key or a provisional one never claims a lane.
 func (r *senderLaneRegistry) ClaimRestored(logicalKey string, filter LaneFilter) bool {
+	if logicalKey == "" || strings.HasPrefix(logicalKey, restoredLaneKeyPrefix) {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.byKey[logicalKey]; ok {
