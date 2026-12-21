@@ -258,7 +258,9 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 			}))
 
 			result := make(chan error, 1)
-			go func() { result <- testFault.FailWith(s.Context(), registry, "first", tenant.Is("acme")) }()
+			s.Go(func(s *registrySuite) {
+				s.Snd(result, testFault.FailWith(s.Context(), registry, "first", tenant.Is("acme")))
+			})
 			s.Rcv(checking)
 			s.ErrorIs(testFault.FailWith(s.Context(), registry, "skip", tenant.Is("acme")), errBang, "a rejected execution falls through")
 			s.ErrorIs(testFault.FailWith(s.Context(), registry, "second", tenant.Is("acme")), errBoom)

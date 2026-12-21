@@ -893,7 +893,7 @@ func (s *goFailureSuite) TestGoRejectedInAwait(child bool) {
 						if attempts > 1 {
 							tb.Error("second attempt")
 						}
-						s.Go(func(*goFailureSuite) { tb.Error("worker started") })
+						s.Go(func(*goFailureSuite) { tb.Error("worker started") }) //nolint:parallelsuitelint // Exercise the runtime rejection.
 						tb.Error("attempt continued after s.Go")
 					}
 					if name == "Await" {
@@ -959,7 +959,7 @@ func checkJoinedBeforeCleanup[T interface {
 	s.Go(func(s T) {
 		ctx := s.Context()
 		<-ctx.Done()
-		finished <- contextErrors{callback: ctx.Err(), test: tb.Context().Err()}
+		finished <- contextErrors{callback: ctx.Err(), test: tb.Context().Err()} //nolint:parallelsuitelint // T is a type parameter without Snd.
 	})
 }
 

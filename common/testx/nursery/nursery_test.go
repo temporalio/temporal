@@ -346,7 +346,7 @@ func (s *GoroutineSuite) TestFailureAfterBodyReturnsAddsOneHint() {
 		fail func(*nursery.T)
 	}{
 		{name: "Assertion", fail: func(t *nursery.T) { require.NoError(t, t.Context().Err()) }},
-		{name: "ErrorAndErrorf", fail: func(t *nursery.T) { t.Error("error"); t.Errorf("errorf") }},
+		{name: "ErrorAndErrorf", fail: func(t *nursery.T) { t.Error("error"); t.Errorf("%s", "errorf") }},
 		{name: "Fail", fail: func(t *nursery.T) { t.Fail() }},
 		{name: "FailNow", fail: func(t *nursery.T) { t.FailNow() }},
 		{name: "Panic", fail: func(*nursery.T) { panic("worker panic") }}, //nolint:forbidigo // Exercise panic recovery in nursery.
@@ -386,7 +386,7 @@ func (s *GoroutineSuite) TestFailureAfterBodyReturnsOmitsHintForExpiredContext()
 			<-ctx.Done()
 			expired <- context.Cause(ctx)
 			<-time.After(500 * time.Millisecond)
-			t.Errorf("worker failed")
+			t.Errorf("%s", "worker failed")
 		})
 
 		s.ErrorIs(s.Rcv(expired), context.DeadlineExceeded)
@@ -450,6 +450,26 @@ func (s *GoroutineSuite) TestJoinWaitsNoLongerThanTheTestContext() {
 		s.Snd(release, struct{}{})
 		s.Rcv(finished)
 	})
+}
+
+func (s *GoroutineSuite) TestJoinGrace() {
+	for _, tc := range []struct {
+		name             string
+		contextRemaining time.Duration
+		goTestRemaining  time.Duration
+		want             time.Duration
+	}{
+		{"FullGrace", time.Minute, time.Minute, nursery.GracePeriod},
+		{"ContextDeadline", 3 * time.Second, time.Minute, 3 * time.Second},
+		{"ExpiredContext", -time.Second, time.Minute, nursery.MinGrace},
+		{"HardDeadline", time.Minute, 2 * time.Second, 2 * time.Second},
+		{"HardDeadlineBelowFloor", -time.Second, nursery.MinGrace / 2, nursery.MinGrace / 2},
+		{"ExpiredHardDeadline", time.Minute, -time.Second, 0},
+	} {
+		s.Run(tc.name, func(s *GoroutineSuite) {
+			s.Equal(tc.want, nursery.JoinGrace(tc.contextRemaining, tc.goTestRemaining))
+		})
+	}
 }
 
 func (s *GoroutineSuite) TestJoinTimeoutCancelsFailureContext() {
