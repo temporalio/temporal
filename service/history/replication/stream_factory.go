@@ -58,9 +58,7 @@ type (
 	streamSenderFactory struct {
 		lanePolicyFactory LaneStreamPolicyFactory
 	}
-	streamReceiverFactory struct {
-		laneFeedback LaneFeedbackProvider
-	}
+	streamReceiverFactory struct{}
 
 	// selectedStreamSender is invalid once the implementation selected for its stream changes.
 	// The stream receiver monitor then stops it, and the stream reconnects with the newly
@@ -102,10 +100,9 @@ func NewStreamSenderFactory(lanePolicyFactory LaneStreamPolicyFactory) StreamSen
 }
 
 // NewStreamReceiverFactory returns a factory that creates the receiver implementation selected
-// by the ReplicationLaneStreamSelection dynamic config. Lane receivers report laneFeedback to
-// their senders.
-func NewStreamReceiverFactory(laneFeedback LaneFeedbackProvider) StreamReceiverFactory {
-	return streamReceiverFactory{laneFeedback: laneFeedback}
+// by the ReplicationLaneStreamSelection dynamic config.
+func NewStreamReceiverFactory() StreamReceiverFactory {
+	return streamReceiverFactory{}
 }
 
 func (f streamSenderFactory) NewStreamSender(
@@ -175,7 +172,7 @@ func (f streamSenderFactory) NewStreamSender(
 	}
 }
 
-func (f streamReceiverFactory) NewStreamReceiver(
+func (streamReceiverFactory) NewStreamReceiver(
 	processToolBox ProcessToolBox,
 	taskConverter ExecutableTaskConverter,
 	clientShardKey ClusterShardKey,
@@ -203,7 +200,7 @@ func (f streamReceiverFactory) NewStreamReceiver(
 
 	var receiver StreamReceiver
 	if implementation == streamImplementationLane {
-		receiver = newLaneStreamReceiver(processToolBox, taskConverter, clientShardKey, serverShardKey, f.laneFeedback)
+		receiver = newLaneStreamReceiver(processToolBox, taskConverter, clientShardKey, serverShardKey)
 	} else {
 		receiver = NewStreamReceiver(processToolBox, taskConverter, clientShardKey, serverShardKey)
 	}

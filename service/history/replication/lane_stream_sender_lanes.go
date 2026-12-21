@@ -404,14 +404,12 @@ func (s *laneStreamSender) laneSignals(attr *replicationspb.SyncReplicationState
 	}
 	s.laneStateMu.Unlock()
 	return LaneSignals{
-		Now:                   now,
-		ThrottledNamespaceIDs: attr.GetThrottleHighNamespaceIds(),
-		Feedback:              attr.GetLaneFeedback(),
-		ReceiverMaxLanes:      int(attr.GetMaxLanes()),
-		SourceHighWatermark:   s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
-		DefaultAcked:          attr.GetHighPriorityState().GetInclusiveLowWatermark(),
-		HandoverInProgress:    s.handoverInProgress.Load(),
-		Lanes:                 lanes,
+		Now:                 now,
+		ReceiverMaxLanes:    int(attr.GetMaxLanes()),
+		SourceHighWatermark: s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
+		DefaultAcked:        attr.GetHighPriorityState().GetInclusiveLowWatermark(),
+		HandoverInProgress:  s.handoverInProgress.Load(),
+		Lanes:               lanes,
 	}
 }
 

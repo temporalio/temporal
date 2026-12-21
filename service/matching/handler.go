@@ -27,9 +27,11 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/workers"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -71,6 +73,7 @@ type (
 		VisibilityManager             manager.VisibilityManager
 		NexusEndpointManager          persistence.NexusEndpointManager
 		TestHooks                     testhooks.TestHooks
+		FailpointRegistry             *failpoint.Registry
 		SearchAttributeProvider       searchattribute.Provider
 		SearchAttributeMapperProvider searchattribute.MapperProvider
 		RateLimiter                   TaskDispatchRateLimiter `optional:"true"`
@@ -78,6 +81,7 @@ type (
 		Serializer                    serialization.Serializer
 		TaskHookFactories             []hooks.TaskHookFactory `group:"TaskHookFactories"`
 		PartitionScalerFactory        PartitionScalerFactory
+		FCReadiness                   *fc.Readiness
 	}
 )
 
@@ -116,6 +120,7 @@ func NewHandler(
 			params.VisibilityManager,
 			params.NexusEndpointManager,
 			params.TestHooks,
+			params.FailpointRegistry,
 			params.SearchAttributeProvider,
 			params.SearchAttributeMapperProvider,
 			params.RateLimiter,
@@ -123,6 +128,7 @@ func NewHandler(
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
 			params.EventLogger,
+			params.FCReadiness,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
@@ -361,6 +367,9 @@ func (h *Handler) DescribeTaskQueue(
 	if err != nil {
 		return nil, err
 	}
+	if request.GetDescRequest().GetReportStats() {
+		resp.DescResponse.LoadedSingleSessionQueues = h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
+	}
 
 	// TODO: remove after 1.24.0-m3
 	if len(resp.DescResponse.Pollers) > 0 || resp.DescResponse.TaskQueueStatus != nil {
@@ -385,7 +394,15 @@ func (h *Handler) DescribeVersionedTaskQueues(
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (_ *matchingservice.DescribeVersionedTaskQueuesResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
-	return h.engine.DescribeVersionedTaskQueues(ctx, request)
+	resp, err := h.engine.DescribeVersionedTaskQueues(ctx, request)
+	if err != nil || len(request.GetVersionTaskQueues()) == 0 {
+		return resp, err
+	}
+	// The engine may return cached queue stats. Attach the current estimate to a new response.
+	return &matchingservice.DescribeVersionedTaskQueuesResponse{
+		VersionTaskQueues:         resp.GetVersionTaskQueues(),
+		LoadedSingleSessionQueues: h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
+	}, nil
 }
 
 // DescribeTaskQueuePartition returns information about the target task queue partition.

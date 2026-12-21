@@ -528,10 +528,8 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_ReconcilesLanes
 	// position, with the limiter and the policy state from the policy.
 	attr := syncReplicationState(80, 100, 90)
 	attr.LaneProtocolVersion = replicationLaneProtocolVersion
-	attr.ThrottleHighNamespaceIds = []string{"ns-a"}
 	attr.MaxLanes = 7
 	policy.EXPECT().Evaluate(gomock.Any()).DoAndReturn(func(signals LaneSignals) ([]DesiredLane, error) {
-		s.Equal([]string{"ns-a"}, signals.ThrottledNamespaceIDs)
 		s.Equal(7, signals.ReceiverMaxLanes)
 		s.Equal(int64(200), signals.SourceHighWatermark)
 		s.Equal(int64(100), signals.DefaultAcked)

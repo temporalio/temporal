@@ -733,12 +733,13 @@ func (s *engineSuite) TestQueryWorkflow_DirectlyThroughMatching() {
 }
 
 /*
-TestSessionQueryDoesNotFallback tests queries for a workflow bound to worker S, exclusively or not:
+TestSessionQuery tests queries for a workflow bound to worker S, exclusively or not:
 1. Load the persisted workflow binding and issue a query with a caller deadline.
 2. Send exactly one query to sticky queue S while preserving that deadline.
-3. Return the result or Matching error without unbinding the workflow or retrying on the normal queue.
+3. Return the result or Matching error without changing the workflow. Only when a multi-session S is dead is the query
+retried on the normal queue, still without unbinding the workflow.
 */
-func (s *engineSuite) TestSessionQueryDoesNotFallback() {
+func (s *engineSuite) TestSessionQuery() {
 	s.historyEngine.matchingClient = s.mockMatchingClient
 	s.historyEngine.rawMatchingClient = s.mockMatchingClient
 	for _, exclusive := range []bool{true, false} {
@@ -764,7 +765,8 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
 				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
 				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
-				// The workflow is never updated: a failed query does not unbind it.
+				// The workflow is never updated: a failed query does not unbind it, even when it falls back to the normal queue.
+				fallsBack := !exclusive && common.IsStickyWorkerUnavailable(tc.err)
 				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
 					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
 
@@ -782,6 +784,15 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 						require.Equal(t, callerDeadline, deadline)
 						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, tc.err
 					}).Times(1)
+				if fallsBack {
+					s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+							require.Equal(t, "foo", req.GetTaskQueue().GetName())
+							require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, req.GetTaskQueue().GetKind())
+							require.Nil(t, req.GetSessionDirective())
+							return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, nil
+						}).Times(1)
+				}
 				response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
 					NamespaceId: tests.NamespaceID.String(),
 					Request: &workflowservice.QueryWorkflowRequest{
@@ -789,12 +800,12 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 						Query:     &querypb.WorkflowQuery{},
 					},
 				})
-				if tc.err != nil {
-					require.ErrorIs(t, err, tc.err)
-					require.Nil(t, response)
-				} else {
+				if fallsBack || tc.err == nil {
 					require.NoError(t, err)
 					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
+				} else {
+					require.ErrorIs(t, err, tc.err)
+					require.Nil(t, response)
 				}
 			})
 		}
