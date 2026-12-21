@@ -58,12 +58,10 @@ func (s *laneStreamSenderSuite) TestLanesOffIgnoresPersistedLaneState() {
 	s.shardContext.EXPECT().GetQueueState(tasks.CategoryReplication).Return(&persistencespb.QueueState{
 		ReaderStates: map[int64]*persistencespb.QueueReaderState{
 			readerID: {
-				Scopes: []*persistencespb.QueueSliceScope{universalScope(650), universalScope(700), universalScope(900)},
-				Lanes: []*persistencespb.QueueReaderLane{{
-					LogicalKey: namespaceLaneKey("ns-a"),
-					Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
-				}},
-				ReplicationLaneDefaultCursor: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950)),
+				Scopes: []*persistencespb.QueueSliceScope{
+					universalScope(650), universalScope(700), universalScope(900),
+					universalScope(950), queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
+				},
 			},
 		},
 	}, true).AnyTimes()
@@ -127,11 +125,10 @@ func (s *laneStreamSenderSuite) TestLanesOffIgnoresPersistedLaneState() {
 // so the receiver cannot pass the lane's tasks before the lane is continued.
 func (s *laneStreamSenderSuite) TestInitLaneRegistryRestoresPersistedLanes() {
 	persisted := s.laneTestReaderState(650, 700, 900)
-	persisted.Lanes = []*persistencespb.QueueReaderLane{{
-		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
-	}}
-	persisted.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950))
+	persisted.Scopes = append(persisted.Scopes,
+		universalReaderScope(950),
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
+	)
 	s.expectPersistedReaderState(persisted)
 	s.config.EnableReplicationTaskTieredProcessing = dynamicconfig.GetBoolPropertyFn(true)
 	s.config.ReplicationStreamSenderLanesEnabled = dynamicconfig.GetBoolPropertyFn(true)
@@ -154,7 +151,8 @@ func (s *laneStreamSenderSuite) TestInitLaneRegistryRestoresPersistedLanes() {
 	s.Equal(int64(700), sender.laneRecoveryFloor)
 	lanes := sender.laneRegistry.Snapshots()
 	s.Len(lanes, 1)
-	s.Equal(namespaceLaneKey("ns-a"), lanes[0].logicalKey)
+	// The lane keeps a provisional key until the policy's first answer claims it.
+	s.Equal(restoredLaneKeyPrefix+"ns-a", lanes[0].logicalKey)
 	s.Equal(int64(700), lanes[0].scope.Range.InclusiveMin.TaskID)
 	s.Equal(int64(math.MaxInt64), lanes[0].scope.Range.ExclusiveMax.TaskID)
 
