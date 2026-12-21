@@ -292,6 +292,19 @@ func readCallbackWorkflow(
 	return wf, chasmCtx, nil
 }
 
+// HasUpdateCallbackAttachment checks CHASM ownership for reset reapply independently of whether
+// new Update callbacks can be stored in CHASM.
+func HasUpdateCallbackAttachment(ctx context.Context, ms historyi.MutableState, updateID, requestID string) (bool, error) {
+	if updateID == "" {
+		return false, nil
+	}
+	wf, chasmCtx, err := readCallbackWorkflow(ctx, ms)
+	if err != nil || wf == nil {
+		return false, err
+	}
+	return wf.HasUpdateCallbackAttachmentForRequestID(chasmCtx, updateID, requestID), nil
+}
+
 // GetEffectiveDeployment returns the effective deployment in the following order:
 //  1. DeploymentVersionTransition.Deployment: this is returned when the wf is transitioning to a
 //     new deployment
