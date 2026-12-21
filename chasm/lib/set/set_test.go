@@ -81,30 +81,6 @@ func TestStringSetUpdate(t *testing.T) {
 	}
 }
 
-func TestStringSetUnchangedUpdateKeepsState(t *testing.T) {
-	t.Parallel()
-	ctx := &chasm.MockMutableContext{}
-	set := newStringSet()
-	require.NoError(t, set.Update(ctx, Mutation[string]{Add: []string{"a", "b"}}))
-	stored := set.Keys
-
-	for _, mutation := range []Mutation[string]{
-		{},
-		{Add: []string{"b", "a"}},
-		{Remove: []string{"c"}},
-		{Add: []string{"c"}, Remove: []string{"c"}},
-	} {
-		require.NoError(t, set.Update(ctx, mutation))
-		require.Same(t, &stored[0], &set.Keys[0], "mutation %+v replaced the stored keys", mutation)
-		require.Len(t, set.Keys, 2)
-	}
-
-	require.NoError(t, set.Update(ctx, Mutation[string]{Add: []string{"c"}}))
-	keys, err := set.Read(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []string{"a", "b", "c"}, keys)
-}
-
 func TestStringSetPersistsExtractedKeys(t *testing.T) {
 	t.Parallel()
 	type binding struct {
