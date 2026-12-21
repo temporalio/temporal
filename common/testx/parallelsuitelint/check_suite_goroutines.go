@@ -29,6 +29,7 @@ func (c *suiteScopeChecker) checkGoroutines() {
 				if capture, ok := c.captureGoroutineContext(node, stack); ok {
 					captures = append(captures, capture)
 				}
+			default:
 			}
 			return true
 		})
@@ -84,6 +85,7 @@ func (c *suiteScopeChecker) recordSuiteCallbacks(call *ast.CallExpr) {
 				c.recordCallbackSuite(callback, name)
 			}
 		}
+	default:
 	}
 }
 
@@ -115,11 +117,13 @@ func callbackCallRestriction(callback, method string) string {
 			return "cannot be used inside a Go callback; start subtests in the test body"
 		case "Synctest":
 			return "cannot be used inside a Go callback; start the bubble in the test body"
+		default:
 		}
 	case "Await":
 		if method == "Go" {
 			return "cannot be used inside an Await callback; start the goroutine before Await and wait for it in the body"
 		}
+	default:
 	}
 	return ""
 }
