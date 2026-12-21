@@ -1,4 +1,7 @@
 lanes:
   functional:
+    # These tags must match the lane's test job (see the Makefile). The dry run
+    # builds the test binary with these tags.
+    tags: [disable_grpc_modules, test_dep]
     packages:
       - go.temporal.io/server/tests

@@ -15,20 +15,28 @@ In GitHub Actions, `-run` defaults to `GITHUB_RUN_ID`. Set `GH_TOKEN` to a
 token with Actions read access. The default artifact pattern is
 `junit-xml--*shard*--<lane>-test`. Use `-artifact-pattern` to override it.
 
-By default, sharding skip messages define the units to check. Use
-`-expected <file>` to also check units from [testshard list mode](../../README.md#list-sharding-units).
-To produce that file, run the same test binary as the shard jobs with
-`TESTSHARD_LIST_FILE` set and both shard variables unset. Each binary lists its
-units in a single process, and a unit only appears if it reaches
-`SkipUnlessInTestShard`. Setup before the call counts against the dry-run
-timeout. Build the binary separately so compilation stays outside that budget.
+Before reading shard reports, the verifier builds a test binary for each
+package in the lane using its optional [build tags](../../README.md#lane-configuration).
+It runs the binaries in sequence from their package directories in
+[list mode](../../README.md#list-sharding-units). They append their units to
+one temporary file. The verifier checks those units alongside units found in
+sharding skip messages and reports listed units that are absent from all
+shard reports.
 
-The verifier checks listed units in the selected lane's packages and reports
-any that are absent from all shard reports.
+`-list-timeout` sets the test timeout for each binary and defaults to 10
+seconds. Compilation is outside the timeout. Setup before
+`SkipUnlessInTestShard` counts against it. If a binary fails, the verifier
+includes its output, including the names of any tests still running when a
+timeout occurs.
+
+Use `-list-only` to print the expected unit count and exit before reading
+shard reports. Use `-expected <file>` to skip the dry run and supply a list of
+expected units. Each line must contain a package import path and a full test
+name separated by a tab.
 
 For offline use, pass the extracted JUnit artifact directories for a single
 variant, one directory per shard. The command reads XML files in those
-directories and skips GitHub access:
+directories and skips GitHub access.
 
 ```sh
 go run go.temporal.io/testx/testshard/cmd/verify-test-sharding \

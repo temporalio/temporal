@@ -38,20 +38,18 @@ as a tab-separated line, then skips the test. The outermost call defines the
 unit because skipping the test also skips its subtests. Packages outside the
 manifest run normally.
 
-Use a fresh file for each listing. Multiple test binaries can append to the
-same file, and the verifier deduplicates entries. For example, from the
-Temporal repository root, build the functional test binary and then run it
-from its package directory:
+The verifier builds each package's test binary with the lane's build tags and
+runs it from the package directory. The binaries run in sequence and append
+to the same temporary file. The verifier deduplicates entries. To print the
+unit count, run the following command from the Temporal repository root.
 
 ```sh
-list_dir=$(mktemp -d)
-go test -c -tags disable_grpc_modules,test_dep -o "$list_dir/functional.test" ./tests
-(cd tests && TESTSHARD_LIST_FILE="$list_dir/units.tsv" "$list_dir/functional.test" -test.timeout=10s)
+go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -lane functional -list-only
 ```
 
-Each test binary lists units in a single process. A unit appears in the file
-only if the test reaches `SkipUnlessInTestShard`. Setup before that call
-counts against the dry-run timeout.
+A unit appears in the file only if the test reaches `SkipUnlessInTestShard`.
+Setup before that call counts against `-list-timeout`, which defaults to 10
+seconds per binary. The timeout excludes compilation.
 
 ### Lane configuration
 
@@ -62,9 +60,14 @@ workflow decides how many shard jobs run and sets `TESTSHARD_COUNT` for each:
 ```yaml
 lanes:
   functional:
+    tags: [disable_grpc_modules, test_dep]
     packages:
       - example.com/project/tests
 ```
+
+The optional `tags` list specifies the Go build tags for the verifier's dry run.
+Use the same tags as the lane's CI test jobs. Tags must be unique, non-empty
+strings without whitespace or commas.
 
 In sharding and list modes, tests search upward from their working directory for
 the manifest. Set `TESTSHARD_CONFIG_FILE` to use a specific path. If the search
@@ -134,7 +137,8 @@ kinds of problems:
   duplicate, or inconsistent shard indexes.
 - A unit runs on zero or multiple shards, or a skip message names an owner that
   did not run the unit. The verifier checks units found in sharding skip
-  messages and, with `-expected`, units from the list file. Retries count once
+  messages and units from the dry run. Use `-expected <file>` to read a
+  previously generated unit list in place of the dry run. Retries count once
   per shard. A regular test skip counts as evidence that the shard selected
   the test.
 

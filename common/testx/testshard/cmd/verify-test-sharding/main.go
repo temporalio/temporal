@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/junit"
@@ -24,7 +25,7 @@ var errVerification = errors.New("test sharding verification failed")
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	err := run(ctx, os.Args[1:], os.Stdout)
+	err := run(ctx, os.Args[1:], os.Stdout, listUnits)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -34,11 +35,13 @@ func main() {
 	os.Exit(1)
 }
 
-func run(ctx context.Context, args []string, output io.Writer) error {
+func run(ctx context.Context, args []string, output io.Writer, list unitLister) error {
 	flags := flag.NewFlagSet("verify-test-sharding", flag.ContinueOnError)
 	file := flags.String("file", cmp.Or(os.Getenv(lanes.ConfigFileEnv), lanes.DefaultConfigFile), "Test sharding configuration file")
 	laneName := flags.String("lane", "", "Lane to verify (required)")
-	expectedFile := flags.String("expected", "", "File of expected sharding units from list mode")
+	expectedFile := flags.String("expected", "", "Read expected sharding units from this file and skip the dry run")
+	listOnly := flags.Bool("list-only", false, "Print the expected unit count and exit before checking shard reports")
+	listTimeout := flags.Duration("list-timeout", 10*time.Second, "Test timeout for each package's list-mode run. Keep the budget small so expensive setup stays after SkipUnlessInTestShard. A timeout panic names the tests that were still running.")
 	runID := flags.String("run", os.Getenv("GITHUB_RUN_ID"), "GitHub Actions run ID (default: GITHUB_RUN_ID)")
 	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML (default: junit-xml--*shard*--<lane>-test)")
 	if err := flags.Parse(args); err != nil {
@@ -61,6 +64,22 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("reading -expected: %w", err)
 		}
+	} else {
+		if *listTimeout <= 0 {
+			return errors.New("-list-timeout must be positive")
+		}
+		expected, err = list(ctx, lane, *file, *listTimeout)
+		if err != nil {
+			return err
+		}
+	}
+	if *listOnly {
+		count := 0
+		for _, pkg := range lane.Packages {
+			count += len(expected[pkg])
+		}
+		_, err := fmt.Fprintf(output, "%s: %d sharding units\n", *laneName, count)
+		return err
 	}
 	if flags.NArg() == 0 {
 		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane.Packages, expected)

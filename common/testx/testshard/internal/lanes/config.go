@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,7 +31,32 @@ type Config struct {
 // Lane is a set of Go packages that run in the same shard jobs. The packages
 // share the timings and the shard count, which the CI workflow decides.
 type Lane struct {
-	Packages []string `yaml:"packages"`
+	Packages []string  `yaml:"packages"`
+	Tags     buildTags `yaml:"tags,omitempty"`
+}
+
+type buildTags []string
+
+func (tags *buildTags) UnmarshalYAML(node *yaml.Node) error {
+	var values []any
+	if err := node.Decode(&values); err != nil {
+		return err
+	}
+	parsed := make(buildTags, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	for _, value := range values {
+		tag, ok := value.(string)
+		if !ok || tag == "" || strings.ContainsRune(tag, ',') || strings.IndexFunc(tag, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("invalid build tag %v: tags must be non-empty strings without whitespace or commas", value)
+		}
+		if seen[tag] {
+			return fmt.Errorf("duplicate build tag %q", tag)
+		}
+		seen[tag] = true
+		parsed = append(parsed, tag)
+	}
+	*tags = parsed
+	return nil
 }
 
 // ReadConfig loads lane settings from a configuration file.

@@ -107,6 +107,14 @@ func (s *configSuite) TestReadConfigRejectsInvalidLanes() {
 		"no packages":        {"lanes: {a: {}}", "at least one package"},
 		"package in 2 lanes": {"lanes: {a: {packages: [p]}, b: {packages: [p]}}", "is in lanes"},
 		"unknown lane field": {"lanes: {a: {packages: [p], shards: 2}}", "field shards not found"},
+		"tags not a list":    {"lanes: {a: {packages: [p], tags: test_dep}}", "cannot unmarshal"},
+		"empty tag":          {`lanes: {a: {packages: [p], tags: [""]}}`, "invalid build tag"},
+		"tag with space":     {`lanes: {a: {packages: [p], tags: ["a b"]}}`, "invalid build tag"},
+		"tag with tab":       {`lanes: {a: {packages: [p], tags: ["a\tb"]}}`, "invalid build tag"},
+		"tag with comma":     {`lanes: {a: {packages: [p], tags: ["a,b"]}}`, "invalid build tag"},
+		"tag as a number":    {"lanes: {a: {packages: [p], tags: [3]}}", "invalid build tag"},
+		"null tag":           {"lanes: {a: {packages: [p], tags: [null]}}", "invalid build tag"},
+		"duplicate tags":     {"lanes: {a: {packages: [p], tags: [test_dep, test_dep]}}", `duplicate build tag "test_dep"`},
 	} {
 		s.Run(name, func(s *configSuite) {
 			path := filepath.Join(s.T().TempDir(), "test-shard.yml")
@@ -115,4 +123,20 @@ func (s *configSuite) TestReadConfigRejectsInvalidLanes() {
 			s.ErrorContains(err, tc.want)
 		})
 	}
+}
+
+func (s *configSuite) TestReadConfigTags() {
+	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
+	s.NoError(os.WriteFile(path, []byte(`lanes:
+  tagged: {packages: [p], tags: [disable_grpc_modules, test_dep]}
+  untagged: {packages: [q]}
+  empty_tags: {packages: [r], tags: []}
+`), 0600))
+	config, err := lanes.ReadConfig(path)
+	s.NoError(err)
+	s.Equal(lanes.Config{Lanes: map[string]lanes.Lane{
+		"tagged":     {Packages: []string{"p"}, Tags: []string{"disable_grpc_modules", "test_dep"}},
+		"untagged":   {Packages: []string{"q"}},
+		"empty_tags": {Packages: []string{"r"}, Tags: []string{}},
+	}}, config)
 }
