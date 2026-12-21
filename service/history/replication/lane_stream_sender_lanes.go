@@ -297,10 +297,7 @@ func (s *laneStreamSender) reconcileLanes(attr *replicationspb.SyncReplicationSt
 	defer s.laneReconcileMu.Unlock()
 	signals := s.laneSignals(attr)
 	desired := s.evaluateLanes(signals)
-	// A restored lane continues under the key of the policy's lane with the same filter.
-	for _, lane := range desired {
-		s.laneRegistry.ClaimRestored(lane.Key, lane.Filter)
-	}
+	s.claimRestoredLanes(desired)
 	if first {
 		s.dropRestoredLanesOverLimit(desired, signals.ReceiverMaxLanes)
 	}
@@ -418,6 +415,16 @@ func (s *laneStreamSender) dropRestoredLanesOverLimit(desired []DesiredLane, lim
 // ones whose filters are disjoint from every other lane's, up to ReplicationStreamSenderMaxLanes,
 // and without more lanes open than the receiver accepts. An existing lane keeps the filter it was
 // created with. A lane that overlaps a retiring lane is created once that lane has retired.
+// claimRestoredLanes gives each lane restored from the reader state the key of the first valid
+// lane in the policy's answer with the same filter, so that the restored lane continues under it.
+func (s *laneStreamSender) claimRestoredLanes(desired []DesiredLane) {
+	for _, lane := range desired {
+		if validateDesiredLane(lane) == nil {
+			s.laneRegistry.ClaimRestored(lane.Key, lane.Filter)
+		}
+	}
+}
+
 func (s *laneStreamSender) admitDesiredLanes(desired []DesiredLane, receiverMaxLanes int) []DesiredLane {
 	snapshots := s.laneRegistry.Snapshots()
 	// The receiver counts every lane until it receives the lane's retirement marker.
@@ -489,6 +496,9 @@ func laneFilterOwner(filter LaneFilter, key string, owners map[namespace.ID]stri
 func validateDesiredLane(lane DesiredLane) error {
 	if lane.Key == "" {
 		return errors.New("lane key is empty")
+	}
+	if strings.HasPrefix(lane.Key, restoredLaneKeyPrefix) {
+		return fmt.Errorf("lane %q: keys starting with %q are reserved for restored lanes", lane.Key, restoredLaneKeyPrefix)
 	}
 	if n := len(lane.Filter.NamespaceIDs); n == 0 || n > laneFilterMaxNamespaces {
 		return fmt.Errorf("lane %q: filter has %d namespaces, want 1 to %d", lane.Key, n, laneFilterMaxNamespaces)

@@ -660,6 +660,7 @@ func (s *laneStreamSenderSuite) TestAdmitDesiredLanes() {
 		expected         []DesiredLane
 	}{
 		{name: "EmptyKey", desired: []DesiredLane{nsLane("", "ns-a")}},
+		{name: "ReservedKey", desired: []DesiredLane{nsLane(restoredLaneKeyPrefix+"ns-a", "ns-a")}},
 		{name: "EmptyFilter", desired: []DesiredLane{nsLane("a")}},
 		{name: "TooManyNamespaces", desired: []DesiredLane{nsLane("a", tooMany...)}},
 		{name: "EmptyNamespaceID", desired: []DesiredLane{nsLane("a", "")}},
@@ -737,6 +738,60 @@ func (s *laneStreamSenderSuite) TestReconcileLanes_FirstAckDropsRestoredLanesOve
 	}
 	s.ElementsMatch([]string{namespaceLaneKey("ns-c"), namespaceLaneKey("ns-a")}, logicalKeys)
 	s.True(s.streamSender.laneRestoreIncomplete)
+}
+
+func (s *laneStreamSenderSuite) TestReconcileLanes_InvalidLaneDoesNotClaimRestoredLane() {
+	registry, err := newSenderLaneRegistry(100, []*persistencespb.QueueSliceScope{
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 100), nil),
+	})
+	s.NoError(err)
+	restored := registry.Snapshots()
+	s.Len(restored, 1)
+	s.streamSender.laneRegistry = registry
+	policy := NewMockLaneStreamPolicy(s.controller)
+	s.streamSender.lanePolicy = policy
+	logicalKey := namespaceLaneKey("ns-a")
+	// The policy's answer has a lane without a key ahead of a valid lane with the same filter.
+	policy.EXPECT().Evaluate(gomock.Any()).Return([]DesiredLane{
+		{Filter: namespaceLaneFilter("ns-a")},
+		{Key: logicalKey, Filter: namespaceLaneFilter("ns-a")},
+	}, nil)
+	policy.EXPECT().Limiter(logicalKey).Return(&fakeLaneLimiter{})
+	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(100))
+	attr := syncReplicationState(100, 100, 100)
+	attr.MaxLanes = 2
+
+	// The invalid lane is ignored, so the valid lane continues the restored lane.
+	s.NoError(s.streamSender.reconcileLanes(attr, true))
+	lane, ok := registry.SnapshotByKey(logicalKey)
+	s.True(ok)
+	s.Equal(restored[0].id, lane.id)
+	s.False(lane.retiring)
+	s.Len(registry.Snapshots(), 1)
+}
+
+func (s *laneStreamSenderSuite) TestReconcileLanes_ProvisionalKeyIsNotAPolicyKey() {
+	registry, err := newSenderLaneRegistry(100, []*persistencespb.QueueSliceScope{
+		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 100), nil),
+	})
+	s.NoError(err)
+	s.streamSender.laneRegistry = registry
+	policy := NewMockLaneStreamPolicy(s.controller)
+	s.streamSender.lanePolicy = policy
+	// The policy asks for ns-b under the key that the restored ns-a lane has. The sender never
+	// asks the policy for that key's limiter, so the ns-a lane cannot take ns-b's rate.
+	policy.EXPECT().Evaluate(gomock.Any()).Return([]DesiredLane{
+		{Key: restoredLaneKeyPrefix + "ns-a", Filter: namespaceLaneFilter("ns-b")},
+	}, nil)
+	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(100))
+	attr := syncReplicationState(100, 100, 100)
+	attr.MaxLanes = 2
+
+	s.NoError(s.streamSender.reconcileLanes(attr, true))
+	lanes := registry.Snapshots()
+	s.Len(lanes, 1)
+	s.Equal(namespaceLaneFilter("ns-a"), lanes[0].filter)
+	s.True(lanes[0].retiring)
 }
 
 func (s *laneStreamSenderSuite) TestEvaluateLanes_ErrorThenRecovery() {

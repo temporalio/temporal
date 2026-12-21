@@ -72,7 +72,8 @@ type (
 
 	// DesiredLane is a lane that a LaneStreamPolicy wants on its stream.
 	DesiredLane struct {
-		// Key identifies the lane on the stream. The policy chooses its format. Keys are not
+		// Key identifies the lane on the stream. The policy chooses its format, but a key must
+		// not start with "restored:", which the sender gives the lanes it restores. Keys are not
 		// saved: after the shard moves, a restored lane takes the key of the lane in the
 		// policy's first answer that has the same filter.
 		Key string
