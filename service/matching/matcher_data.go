@@ -487,6 +487,10 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 	matchedPoller *waitingPoller,
 	blockedBy syncMatchOutcome,
 ) {
+	if d.pollers.head == nil {
+		return nil, nil, syncMatchNoPoller
+	}
+
 	// default if no potential matches
 	blockedBy = syncMatchNoPoller
 
