@@ -15,7 +15,6 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
 	"golang.org/x/time/rate"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // namespaceLaneKeyPrefix starts the keys of the open-source policy's lanes, one per namespace.
@@ -96,11 +95,6 @@ type (
 	// LaneSignals are the inputs to LaneStreamPolicy.Evaluate.
 	LaneSignals struct {
 		Now time.Time
-		// ThrottledNamespaceIDs are the namespaces the receiver reports as overwhelming this
-		// stream's HIGH priority traffic.
-		ThrottledNamespaceIDs []string
-		// Feedback is the receiver's feedback for lane policies, or nil.
-		Feedback *anypb.Any
 		// ReceiverMaxLanes is the most lanes the receiver accepts on this stream.
 		ReceiverMaxLanes int
 		// SourceHighWatermark is the exclusive end of this shard's replication tasks.
