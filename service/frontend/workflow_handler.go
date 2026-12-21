@@ -1235,6 +1235,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
 		PollerScalingDecision:      matchingResp.PollerScalingDecision,
+		LocalTimersAndActivities:   matchingResp.GetLocalTimersAndActivities(),
 	}, nil
 }
 
@@ -1293,9 +1294,10 @@ func (wh *WorkflowHandler) RespondWorkflowTaskCompleted(
 	}
 
 	return &workflowservice.RespondWorkflowTaskCompletedResponse{
-		WorkflowTask:        response.NewWorkflowTask,
-		ActivityTasks:       response.ActivityTasks,
-		ResetHistoryEventId: response.ResetHistoryEventId,
+		WorkflowTask:         response.GetNewWorkflowTask(),
+		ActivityTasks:        response.ActivityTasks,
+		ResetHistoryEventId:  response.ResetHistoryEventId,
+		AdoptedActivityTasks: response.AdoptedActivityTasks,
 	}, nil
 }
 
@@ -1755,6 +1757,14 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 // created for the workflow so new commands could be made.  Similar to RespondActivityTaskCompleted but use Namespace,
 // WorkflowId and ActivityId instead of 'taskToken' for completion. It fails with 'NotFoundFailure'
 // if the these Ids are not valid anymore due to activity timeout.
+// RespondActivityTaskCompletedWithStart is part of the pinned API but is not supported by this server.
+func (wh *WorkflowHandler) RespondActivityTaskCompletedWithStart(
+	context.Context,
+	*workflowservice.RespondActivityTaskCompletedWithStartRequest,
+) (*workflowservice.RespondActivityTaskCompletedWithStartResponse, error) {
+	return nil, serviceerror.NewUnimplemented("RespondActivityTaskCompletedWithStart is not supported")
+}
+
 func (wh *WorkflowHandler) RespondActivityTaskCompletedById(ctx context.Context, request *workflowservice.RespondActivityTaskCompletedByIdRequest) (_ *workflowservice.RespondActivityTaskCompletedByIdResponse, retError error) {
 	defer log.CapturePanic(wh.logger, &retError)
 

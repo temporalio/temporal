@@ -621,6 +621,22 @@ func finalPage(pageNumber int32, commands []*commandpb.Command) *workflowservice
 	}
 }
 
+func localExecutionHandoffPage(pageNumber int32, intermediate bool, activityID string) *workflowservice.RespondWorkflowTaskCompletedRequest {
+	return &workflowservice.RespondWorkflowTaskCompletedRequest{
+		PageNumber:       pageNumber,
+		IntermediatePage: intermediate,
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED,
+			Attributes: &commandpb.Command_LocalExecutionActivityScheduledCommandAttributes{
+				LocalExecutionActivityScheduledCommandAttributes: &commandpb.LocalExecutionActivityScheduledCommandAttributes{
+					Activity: &commandpb.ScheduleActivityTaskCommandAttributes{ActivityId: activityID},
+				},
+			},
+		}},
+		LocalExecutionActivityHandoffs: []*workflowservice.LocalExecutionActivityHandoff{{ActivityId: activityID}},
+	}
+}
+
 func (s *contextSuite) setTaskCompletionBufferSizeLimit(limit int) {
 	s.workflowContext.config.WorkflowTaskCompletionBufferSizeLimit = func(string) int { return limit }
 	mockMutableState := historyi.NewMockMutableState(gomock.NewController(s.T()))
@@ -670,14 +686,51 @@ func (s *contextSuite) TestTaskCompletionBuffer_Idempotency() {
 	const schedID = int64(12)
 	s.setTaskCompletionBufferSizeLimit(0)
 
-	s.NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, intermediatePage(0, "first")))
+	s.NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, localExecutionHandoffPage(0, true, "first")))
 	// Resend page 0 with different content; first write must win.
-	s.NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, intermediatePage(0, "second")))
+	s.NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, localExecutionHandoffPage(0, true, "second")))
 
-	merged, _, err := s.workflowContext.GetMergedTaskCompletionPages(schedID, 1, finalPage(1, intermediatePage(1, "final").Commands))
-	s.NoError(err)
-	s.Len(merged, 1)
-	s.Equal("first", merged[0].GetRecordMarkerCommandAttributes().GetMarkerName())
+	final := localExecutionHandoffPage(1, false, "final")
+	merged, release, err := s.workflowContext.GetMergedTaskCompletionPages(schedID, 1, final)
+	s.Require().NoError(err)
+	defer release()
+	s.Require().Len(merged.Commands, 2)
+	s.Equal("first", merged.Commands[0].GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().GetActivityId())
+	s.Equal("final", merged.Commands[1].GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().GetActivityId())
+	s.Require().Len(merged.ActivityHandoffs, 2)
+	s.Equal("first", merged.ActivityHandoffs[0].GetActivityId())
+	s.Equal("final", merged.ActivityHandoffs[1].GetActivityId())
+}
+
+func (s *contextSuite) TestTaskCompletionBuffer_RejectsHandoffOnDifferentPage() {
+	const schedID = int64(12)
+	s.setTaskCompletionBufferSizeLimit(0)
+
+	first := localExecutionHandoffPage(0, true, "activity")
+	handoffs := first.GetLocalExecutionActivityHandoffs()
+	first.LocalExecutionActivityHandoffs = nil
+	s.Require().NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, first))
+
+	wrongPage := finalPage(1, intermediatePage(1, "marker").GetCommands())
+	wrongPage.LocalExecutionActivityHandoffs = handoffs
+	_, _, err := s.workflowContext.GetMergedTaskCompletionPages(schedID, 1, wrongPage)
+	s.ErrorContains(err, "must be on the same page as its schedule command")
+
+	wrongPage.IntermediatePage = true
+	err = s.workflowContext.AppendTaskCompletionPage(schedID, 1, wrongPage)
+	s.ErrorContains(err, "must be on the same page as its schedule command")
+}
+
+func (s *contextSuite) TestTaskCompletionBuffer_RejectsHandoffForSupersededSchedule() {
+	const schedID = int64(12)
+	s.setTaskCompletionBufferSizeLimit(0)
+
+	first := localExecutionHandoffPage(0, true, "activity")
+	s.Require().NoError(s.workflowContext.AppendTaskCompletionPage(schedID, 1, first))
+
+	// Even though the handoff was paired on page 0, it cannot apply to a reused ID on page 1.
+	_, _, err := s.workflowContext.GetMergedTaskCompletionPages(schedID, 1, finalPage(1, first.GetCommands()))
+	s.ErrorContains(err, "is not on the page of its latest schedule command")
 }
 
 func (s *contextSuite) TestTaskCompletionBuffer_PageCountLimit() {
@@ -705,6 +758,22 @@ func (s *contextSuite) TestTaskCompletionBuffer_PerWorkflowCapTerminates() {
 	s.ErrorIs(err, ErrTaskCompletionBufferSizeExceeded)
 	s.Nil(s.workflowContext.taskCompletionBuffer)
 	s.Equal(int64(0), s.workflowContext.paginationLimiter.Used())
+}
+
+func (s *contextSuite) TestTaskCompletionBuffer_HandoffCountsTowardLimit() {
+	first := intermediatePage(0, "p0")
+	second := localExecutionHandoffPage(1, true, "activity")
+	// The commands fit on their own, but adding the handoff exceeds the buffer limit.
+	s.setTaskCompletionBufferSizeLimit(int(taskCompletionPageBytes(first) + taskCompletionPageBytes(finalPage(1, second.GetCommands()))))
+	budget := limiter.NewKeyedBytesLimiter()
+	s.workflowContext.paginationLimiter = budget
+	s.Require().NoError(s.workflowContext.AppendTaskCompletionPage(10, 1, first))
+	s.Require().Positive(budget.Used())
+
+	err := s.workflowContext.AppendTaskCompletionPage(10, 1, second)
+	s.ErrorIs(err, ErrTaskCompletionBufferSizeExceeded)
+	s.Nil(s.workflowContext.taskCompletionBuffer)
+	s.Zero(budget.Used())
 }
 
 // TestTaskCompletionBuffer_ProcessLimitRejects verifies that a page which would push the
