@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -658,6 +660,56 @@ func (s *commandAttrValidatorSuite) TestValidateCrossNamespaceCall_GlobalToGloba
 
 	err := s.validator.validateCrossNamespaceCall(s.testNamespaceID, "test-workflow-id", targetNamespaceID, "test-target-workflow-id")
 	s.Nil(err)
+}
+
+func TestValidateTimerScheduleAttributesMaxDuration(t *testing.T) {
+	t.Parallel()
+
+	const limitedNamespace, unlimitedNamespace = namespace.Name("limited"), namespace.Name("unlimited")
+	for _, tc := range []struct {
+		name      string
+		namespace namespace.Name
+		taskQueue string
+		timeout   *durationpb.Duration
+		wantErr   string
+	}{
+		{name: "BelowLimit", namespace: limitedNamespace, timeout: durationpb.New(time.Hour - 1)},
+		{name: "AtLimit", namespace: limitedNamespace, timeout: durationpb.New(time.Hour)},
+		{name: "AboveLimit", namespace: limitedNamespace, timeout: durationpb.New(time.Hour + 1), wantErr: "TimerId=timer StartToFireTimeout=1h0m0.000000001s Limit=1h0m0s"},
+		{name: "CappedDurationAboveLimit", namespace: limitedNamespace, timeout: &durationpb.Duration{Seconds: math.MaxInt64}, wantErr: "StartToFireTimeout=876000h0m0s"},
+		{name: "NilTimeout", namespace: limitedNamespace},
+		{name: "NegativeKeepsExistingError", namespace: limitedNamespace, timeout: durationpb.New(-1), wantErr: "negative duration"},
+		{name: "OtherNamespaceUnlimited", namespace: unlimitedNamespace, timeout: durationpb.New(1000 * time.Hour)},
+		{name: "InternalTaskQueueUnlimited", namespace: limitedNamespace, taskQueue: primitives.PerNSWorkerTaskQueue, timeout: durationpb.New(1000 * time.Hour)},
+		{name: "SystemNamespaceUnlimited", namespace: primitives.SystemLocalNamespace, taskQueue: primitives.DefaultWorkerTaskQueue, timeout: durationpb.New(1000 * time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			validator := NewCommandAttrValidator(nil, &configs.Config{
+				MaxIDLengthLimit: dynamicconfig.GetIntPropertyFn(1000),
+				MaxTimerDuration: func(namespaceName string) time.Duration {
+					if namespaceName == unlimitedNamespace.String() {
+						return 0
+					}
+					return time.Hour
+				},
+			}, nil)
+			cause, err := validator.ValidateTimerScheduleAttributes(tc.namespace, &commandpb.StartTimerCommandAttributes{
+				TimerId:            "timer",
+				StartToFireTimeout: tc.timeout,
+			}, tc.taskQueue)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
+				return
+			}
+			_, ok := errors.AsType[*serviceerror.InvalidArgument](err)
+			require.True(t, ok)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_TIMER_ATTRIBUTES, cause)
+		})
+	}
 }
 
 func (s *commandAttrValidatorSuite) TestValidateActivityRetryPolicy() {

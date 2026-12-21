@@ -905,7 +905,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartTimer(
 ) (*historypb.HistoryEvent, error) {
 	if err := handler.validateCommandAttr(
 		func() (enumspb.WorkflowTaskFailedCause, error) {
-			return handler.attrValidator.ValidateTimerScheduleAttributes(attr)
+			return handler.attrValidator.ValidateTimerScheduleAttributes(
+				handler.mutableState.GetNamespaceEntry().Name(),
+				attr,
+				handler.mutableState.GetExecutionInfo().GetTaskQueue(),
+			)
 		},
 	); err != nil || handler.stopProcessing {
 		return nil, err

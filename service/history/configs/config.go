@@ -295,6 +295,7 @@ type Config struct {
 	NumPendingActivitiesLimit                      dynamicconfig.IntPropertyFnWithNamespaceFilter
 	NumPendingSignalsLimit                         dynamicconfig.IntPropertyFnWithNamespaceFilter
 	NumPendingCancelsRequestLimit                  dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxTimerDuration                               dynamicconfig.DurationPropertyFnWithNamespaceFilter
 
 	// DefaultActivityRetryOptions specifies the out-of-box retry policy if
 	// none is configured on the Activity by the user.
@@ -784,6 +785,7 @@ func NewConfig(
 		NumPendingActivitiesLimit:                      dynamicconfig.NumPendingActivitiesLimitError.Get(dc),
 		NumPendingSignalsLimit:                         dynamicconfig.NumPendingSignalsLimitError.Get(dc),
 		NumPendingCancelsRequestLimit:                  dynamicconfig.NumPendingCancelRequestsLimitError.Get(dc),
+		MaxTimerDuration:                               dynamicconfig.MaxTimerDuration.Get(dc),
 		HistorySizeLimitError:                          dynamicconfig.HistorySizeLimitError.Get(dc),
 		HistorySizeLimitWarn:                           dynamicconfig.HistorySizeLimitWarn.Get(dc),
 		HistorySizeSuggestContinueAsNew:                dynamicconfig.HistorySizeSuggestContinueAsNew.Get(dc),
