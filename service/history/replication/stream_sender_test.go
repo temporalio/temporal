@@ -162,7 +162,7 @@ func (s *streamSenderSuite) TestRecvSyncReplicationState_SingleStack_Success() {
 // TestCatchupBeginWatermark_WithLaneState checks that the legacy sender resumes from the
 // scopes a lane sender persisted, which are held back to the slowest lane, so a sender
 // that ignores lanes re-sends every lane's tasks.
-func (s *streamSenderSuite) TestCatchupBeginWatermark_WithLaneState() {
+func (s *streamSenderSuite) TestCatchupBeginWatermark_WithLaneScopes() {
 	readerID := shard.ReplicationReaderIDFromClusterShardID(
 		int64(s.clientShardKey.ClusterID),
 		s.clientShardKey.ShardID,
@@ -179,16 +179,20 @@ func (s *streamSenderSuite) TestCatchupBeginWatermark_WithLaneState() {
 			},
 		}
 	}
-	// The HIGH scope is held back to the lane's resume position (700), behind the
-	// default lane cursor (950), so a sender that ignores lanes re-covers the lane.
+	laneScope := scope(700)
+	laneScope.Predicate = &persistencespb.Predicate{
+		PredicateType: enumsspb.PREDICATE_TYPE_NAMESPACE_ID,
+		Attributes: &persistencespb.Predicate_NamespaceIdPredicateAttributes{
+			NamespaceIdPredicateAttributes: &persistencespb.NamespaceIdPredicateAttributes{NamespaceIds: []string{"namespace-id"}},
+		},
+	}
+	// A lane stream sender appends a scope for its default lane (950) and one per lane
+	// (resuming at 700), and holds the overall and HIGH scopes back to the lane's resume
+	// position, so a sender that ignores lanes re-covers the lane.
 	s.shardContext.EXPECT().GetQueueState(tasks.CategoryReplication).Return(&persistencespb.QueueState{
 		ReaderStates: map[int64]*persistencespb.QueueReaderState{
 			readerID: {
-				Scopes: []*persistencespb.QueueSliceScope{scope(700), scope(700), scope(900)},
-				Lanes: []*persistencespb.QueueReaderLane{
-					{LogicalKey: "namespace-id", Scope: scope(700)},
-				},
-				ReplicationLaneDefaultCursor: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950)),
+				Scopes: []*persistencespb.QueueSliceScope{scope(700), scope(700), scope(900), scope(950), laneScope},
 			},
 		},
 	}, true).AnyTimes()
@@ -197,14 +201,17 @@ func (s *streamSenderSuite) TestCatchupBeginWatermark_WithLaneState() {
 	for _, tc := range []struct {
 		name        string
 		readerGroup *replicationReaderGroup
+		expectedLow int64
 	}{
-		{name: "ReaderGroupDisabled"},
-		{name: "ReaderGroupEnabled", readerGroup: newReplicationReaderGroup(s.shardContext, s.clientShardKey, true, log.NewNoopLogger())},
+		// Without the reader group, a state with extra scopes resumes both priorities from
+		// the overall scope.
+		{name: "ReaderGroupDisabled", expectedLow: 700},
+		{name: "ReaderGroupEnabled", readerGroup: newReplicationReaderGroup(s.shardContext, s.clientShardKey, true, log.NewNoopLogger()), expectedLow: 900},
 	} {
 		s.Run(tc.name, func() {
 			s.streamSender.readerGroup = tc.readerGroup
 			s.Equal(int64(700), s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_HIGH, 1000))
-			s.Equal(int64(900), s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_LOW, 1000))
+			s.Equal(tc.expectedLow, s.streamSender.catchupBeginWatermark(enumsspb.TASK_PRIORITY_LOW, 1000))
 		})
 	}
 }

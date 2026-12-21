@@ -1,8 +1,10 @@
 package replication
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -20,16 +22,23 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 )
 
-// Indexes of the tiered QueueReaderState scopes.
+// Indexes of the scopes in a replication reader's QueueReaderState. The tiered stack saves the
+// overall, HIGH and LOW scopes. While lanes exist, a lane stream sender saves the default HIGH
+// lane's own position after them, and then one scope per lane.
 const (
-	laneReaderOverallScopeIndex = 0
-	laneReaderHighScopeIndex    = 1
+	laneReaderOverallScopeIndex     = 0
+	laneReaderHighScopeIndex        = 1
+	laneReaderDefaultLaneScopeIndex = 3
+	laneReaderFirstLaneScopeIndex   = 4
 )
+
+// restoredLaneKeyPrefix starts the provisional key of a lane restored from the reader state.
+const restoredLaneKeyPrefix = "restored:"
 
 // senderLaneSnapshot is a copy of one lane's state, taken under the registry mutex so that the
 // sender can use it without holding the lock. It can be out of date as soon as it is returned.
-// Its namespace IDs, scope predicate, and policy state are shared with the registry, so callers
-// must not modify them.
+// Its namespace IDs and scope predicate are shared with the registry, so callers must not modify
+// them.
 type senderLaneSnapshot struct {
 	id         string
 	logicalKey string
@@ -46,8 +55,6 @@ type senderLaneSnapshot struct {
 	retiring bool
 	// paused is whether the receiver's last ack paused the lane.
 	paused bool
-	// policyState is saved with the lane for the policy that created it.
-	policyState []byte
 }
 
 // senderLane is the registry's state of one lane. Only the registry reads or changes it, under
@@ -60,6 +67,9 @@ type senderLane struct {
 	// recovery pass. A pending lane is saved with the reader state, but cannot send until the
 	// default lane has neither.
 	pending bool
+	// restored is set on a lane restored from the reader state until a lane in the policy's
+	// answer claims it. Until then, its key is provisional.
+	restored bool
 }
 
 // lanePauseChange is a change, reported by a receiver ack, to whether a lane is paused.
@@ -99,9 +109,9 @@ func (lane *senderLane) retirementReady() bool {
 //     its retirement cannot be requested, its boundary is not fixed, and its retirement
 //     marker is not sent.
 //
-// Each lane's logical key, scope, and policy state are saved with the shard's queue reader
-// state, so that lanes resume after the shard moves. A lane's ID only exists on this stream: a
-// restored lane gets a new one.
+// Each lane's scope is saved with the shard's queue reader state, so that lanes resume after the
+// shard moves. A lane's key and ID are not saved. A restored lane gets a new ID and a provisional
+// key, until the lane in the policy's answer with the same filter claims it.
 //
 // The registry logs one event for each lane transition. Every event carries the lane's whole
 // state and the default lane's cursors, so that a split or a retirement handoff can be
@@ -125,7 +135,9 @@ type senderLaneRegistry struct {
 	logger  log.Logger
 }
 
-func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistencespb.QueueReaderLane, logger log.Logger) (*senderLaneRegistry, error) {
+// newSenderLaneRegistry creates a registry whose default lane has sent everything before
+// persistedDefaultCursor, and restores a lane from each of the persisted lane scopes.
+func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistencespb.QueueSliceScope, logger log.Logger) (*senderLaneRegistry, error) {
 	r := &senderLaneRegistry{
 		defaultReservedCursor:  persistedDefaultCursor,
 		defaultCompletedCursor: persistedDefaultCursor,
@@ -135,39 +147,41 @@ func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistenc
 		changed:                make(chan struct{}),
 		logger:                 logger,
 	}
-	for i, persistedLane := range persisted {
-		if persistedLane.GetLogicalKey() == "" || persistedLane.GetScope() == nil {
-			return nil, fmt.Errorf("persisted replication lane %d is missing its logical key or scope", i)
-		}
-		if _, duplicate := r.byKey[persistedLane.GetLogicalKey()]; duplicate {
-			return nil, fmt.Errorf("duplicate persisted replication lane logical key %q", persistedLane.GetLogicalKey())
-		}
-		persistenceScope := persistedLane.GetScope()
+	owners := make(map[namespace.ID]int)
+	for i, persistenceScope := range persisted {
 		if persistenceScope.GetPredicate().GetPredicateType() != enumsspb.PREDICATE_TYPE_NAMESPACE_ID {
-			return nil, fmt.Errorf("persisted replication lane %q: scope is not a namespace filter", persistedLane.GetLogicalKey())
+			return nil, fmt.Errorf("persisted replication lane %d: scope is not a namespace filter", i)
 		}
 		rangeState := persistenceScope.GetRange()
 		if rangeState.GetInclusiveMin() == nil || rangeState.GetExclusiveMax() == nil {
-			return nil, fmt.Errorf("persisted replication lane %q is missing its range", persistedLane.GetLogicalKey())
+			return nil, fmt.Errorf("persisted replication lane %d is missing its range", i)
 		}
 		if queues.FromPersistenceTaskKey(rangeState.GetInclusiveMin()).CompareTo(queues.FromPersistenceTaskKey(rangeState.GetExclusiveMax())) > 0 {
-			return nil, fmt.Errorf("persisted replication lane %q has an inverted range", persistedLane.GetLogicalKey())
+			return nil, fmt.Errorf("persisted replication lane %d has an inverted range", i)
 		}
 		// Lanes are saved without a namespace ID table, so their namespace IDs are always strings.
-		scope, unresolved := queues.FromPersistenceScope(persistedLane.GetScope(), nil)
+		scope, unresolved := queues.FromPersistenceScope(persistenceScope, nil)
 		if unresolved {
-			return nil, fmt.Errorf("persisted replication lane %q has unresolvable namespace indexes", persistedLane.GetLogicalKey())
+			return nil, fmt.Errorf("persisted replication lane %d has unresolvable namespace indexes", i)
 		}
 		filter, err := laneFilterFromScope(scope)
 		if err != nil {
-			return nil, fmt.Errorf("persisted replication lane %q: %w", persistedLane.GetLogicalKey(), err)
+			return nil, fmt.Errorf("persisted replication lane %d: %w", i, err)
 		}
-		lane := r.newLane(persistedLane.GetLogicalKey(), filter, scope, persistedLane.GetPolicyState())
+		for _, namespaceID := range filter.NamespaceIDs {
+			if other, ok := owners[namespaceID]; ok {
+				return nil, fmt.Errorf("persisted replication lanes %d and %d both own namespace %q", other, i, namespaceID)
+			}
+			owners[namespaceID] = i
+		}
+		// Filters are disjoint, so a lane's first namespace ID is unique among restored lanes.
+		lane := r.newLane(restoredLaneKeyPrefix+filter.NamespaceIDs[0].String(), filter, scope)
+		lane.restored = true
 		r.byKey[lane.logicalKey] = lane
 		r.byID[lane.id] = lane
 	}
-	for _, persistedLane := range persisted {
-		r.logger.Info("Restored a replication lane.", r.laneEventTags(r.byKey[persistedLane.GetLogicalKey()])...)
+	for _, lane := range r.byKey {
+		r.logger.Info("Restored a replication lane.", r.laneEventTags(lane)...)
 	}
 	return r, nil
 }
@@ -192,7 +206,7 @@ func (r *senderLaneRegistry) notifyChanged() {
 	r.changed = make(chan struct{})
 }
 
-func (r *senderLaneRegistry) newLane(logicalKey string, filter LaneFilter, scope queues.Scope, policyState []byte) *senderLane {
+func (r *senderLaneRegistry) newLane(logicalKey string, filter LaneFilter, scope queues.Scope) *senderLane {
 	laneID := r.generateLaneID()
 	for {
 		if _, exists := r.byID[laneID]; !exists {
@@ -201,20 +215,19 @@ func (r *senderLaneRegistry) newLane(logicalKey string, filter LaneFilter, scope
 		laneID = r.generateLaneID()
 	}
 	return &senderLane{senderLaneSnapshot: senderLaneSnapshot{
-		id:          laneID,
-		logicalKey:  logicalKey,
-		filter:      LaneFilter{NamespaceIDs: slices.Clone(filter.NamespaceIDs)},
-		scope:       scope,
-		cursor:      scope.Range.InclusiveMin.TaskID,
-		retiring:    scope.Range.ExclusiveMax.TaskID != math.MaxInt64,
-		policyState: slices.Clone(policyState),
+		id:         laneID,
+		logicalKey: logicalKey,
+		filter:     LaneFilter{NamespaceIDs: slices.Clone(filter.NamespaceIDs)},
+		scope:      scope,
+		cursor:     scope.Range.InclusiveMin.TaskID,
+		retiring:   scope.Range.ExclusiveMax.TaskID != math.MaxInt64,
 	}}
 }
 
 // Create adds a lane for logicalKey if none exists, owning the tasks that filter selects from
 // floor. The lane cannot send until every default range in flight has completed, so that the
 // default lane and the new lane never both own a task.
-func (r *senderLaneRegistry) Create(logicalKey string, filter LaneFilter, floor int64, policyState []byte) (senderLaneSnapshot, bool, error) {
+func (r *senderLaneRegistry) Create(logicalKey string, filter LaneFilter, floor int64) (senderLaneSnapshot, bool, error) {
 	if logicalKey == "" {
 		return senderLaneSnapshot{}, false, errors.New("replication lane logical key is empty")
 	}
@@ -223,7 +236,7 @@ func (r *senderLaneRegistry) Create(logicalKey string, filter LaneFilter, floor 
 	if lane, ok := r.byKey[logicalKey]; ok {
 		return lane.senderLaneSnapshot, false, nil
 	}
-	lane := r.newLane(logicalKey, filter, laneScope(filter, floor), policyState)
+	lane := r.newLane(logicalKey, filter, laneScope(filter, floor))
 	if r.defaultLeases == 0 && !r.defaultRecoveryPending {
 		lane.cursor = max(lane.cursor, r.defaultCompletedCursor)
 	} else {
@@ -351,13 +364,26 @@ func (r *senderLaneRegistry) boundRetiringLane(lane *senderLane) bool {
 	return true
 }
 
-// SetPolicyState replaces the state saved with a lane.
-func (r *senderLaneRegistry) SetPolicyState(logicalKey string, policyState []byte) {
+// ClaimRestored gives logicalKey to the restored lane with filter's namespaces, if no lane has
+// the key yet and that lane is not retiring, and reports whether it did. The sender calls it for
+// each lane in the policy's answer, so that a restored lane continues under the policy's key.
+func (r *senderLaneRegistry) ClaimRestored(logicalKey string, filter LaneFilter) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if lane, ok := r.byKey[logicalKey]; ok {
-		lane.policyState = slices.Clone(policyState)
+	if _, ok := r.byKey[logicalKey]; ok {
+		return false
 	}
+	for provisionalKey, lane := range r.byKey {
+		if lane.restored && !lane.retiring && sameLaneFilter(lane.filter, filter) {
+			delete(r.byKey, provisionalKey)
+			lane.logicalKey = logicalKey
+			lane.restored = false
+			r.byKey[logicalKey] = lane
+			r.logger.Info("A policy lane claimed a restored replication lane.", r.laneEventTags(lane)...)
+			return true
+		}
+	}
+	return false
 }
 
 // ReadyRetirements returns the lanes that can retire: their boundary is fixed and acknowledged,
@@ -590,35 +616,28 @@ func (r *senderLaneRegistry) ClearLanes() {
 	r.notifyChanged()
 }
 
-// BuildReaderState returns the reader state to persist for a receiver ack. While lanes
-// exist, the overall and HIGH scopes start no later than any lane's resume point, so a
-// sender that ignores lanes still re-sends every lane's tasks. The default lane's own
-// position is kept in replication_lane_default_cursor.
+// BuildReaderState returns the reader state to persist for a receiver ack. While lanes exist, it
+// adds the default HIGH lane's position after the overall, HIGH and LOW scopes, and then each
+// lane's scope from its resume point. The overall and HIGH scopes start no later than any lane's
+// resume point, so a sender that ignores lanes still re-sends every lane's tasks.
 func (r *senderLaneRegistry) BuildReaderState(attr *replicationspb.SyncReplicationState) *persistencespb.QueueReaderState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	state := buildTieredReaderState(attr)
-	if len(r.byKey) != 0 {
-		state.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(
-			tasks.NewImmediateKey(attr.GetHighPriorityState().GetInclusiveLowWatermark()),
-		)
+	if len(r.byKey) == 0 {
+		return state
 	}
-	keys := make([]string, 0, len(r.byKey))
-	for logicalKey := range r.byKey {
-		keys = append(keys, logicalKey)
-	}
-	slices.Sort(keys)
-	for _, logicalKey := range keys {
-		lane := r.byKey[logicalKey]
+	state.Scopes = append(state.Scopes, universalReaderScope(attr.GetHighPriorityState().GetInclusiveLowWatermark()))
+	lanes := slices.Collect(maps.Values(r.byKey))
+	slices.SortFunc(lanes, func(a, b *senderLane) int {
+		return cmp.Compare(a.filter.NamespaceIDs[0], b.filter.NamespaceIDs[0])
+	})
+	for _, lane := range lanes {
 		resume := min(max(lane.scope.Range.InclusiveMin.TaskID, lane.acked), lane.scope.Range.ExclusiveMax.TaskID)
 		scope := lane.scope
 		scope.Range.InclusiveMin = tasks.NewImmediateKey(resume)
-		state.Lanes = append(state.Lanes, &persistencespb.QueueReaderLane{
-			LogicalKey:  logicalKey,
-			Scope:       queues.ToPersistenceScope(scope, nil),
-			PolicyState: lane.policyState,
-		})
+		state.Scopes = append(state.Scopes, queues.ToPersistenceScope(scope, nil))
 		state.Scopes[laneReaderOverallScopeIndex].Range.InclusiveMin.TaskId = min(
 			state.Scopes[laneReaderOverallScopeIndex].Range.InclusiveMin.TaskId,
 			resume,
@@ -649,8 +668,23 @@ func (r *senderLaneRegistry) laneEventTags(lane *senderLane) []tag.Tag {
 		tag.NewBoolTag("lane-pending", lane.pending),
 		tag.NewBoolTag("lane-retiring", lane.retiring),
 		tag.NewBoolTag("lane-paused", lane.paused),
+		tag.NewBoolTag("lane-restored", lane.restored),
 		tag.NewInt64("default-reserved-cursor", r.defaultReservedCursor),
 		tag.NewInt64("default-completed-cursor", r.defaultCompletedCursor),
+	}
+}
+
+// universalReaderScope is a persisted scope over every task from inclusiveMin.
+func universalReaderScope(inclusiveMin int64) *persistencespb.QueueSliceScope {
+	return &persistencespb.QueueSliceScope{
+		Range: &persistencespb.QueueSliceRange{
+			InclusiveMin: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(inclusiveMin)),
+			ExclusiveMax: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(math.MaxInt64)),
+		},
+		Predicate: &persistencespb.Predicate{
+			PredicateType: enumsspb.PREDICATE_TYPE_UNIVERSAL,
+			Attributes:    &persistencespb.Predicate_UniversalPredicateAttributes{},
+		},
 	}
 }
 
@@ -680,11 +714,35 @@ func laneFilterFromScope(scope queues.Scope) (LaneFilter, error) {
 	return LaneFilter{NamespaceIDs: namespaceIDs}, nil
 }
 
-// laneDefaultCursor returns the persisted position of the default HIGH lane: the default
-// lane cursor when lanes were persisted, otherwise the HIGH scope.
+// laneDefaultCursor returns the persisted position of the default HIGH lane: its own scope when
+// lanes were persisted, otherwise the HIGH scope.
 func laneDefaultCursor(readerState *persistencespb.QueueReaderState) int64 {
-	if cursor := readerState.GetReplicationLaneDefaultCursor(); cursor != nil {
-		return cursor.GetTaskId()
+	if scopes := readerState.GetScopes(); len(scopes) > laneReaderDefaultLaneScopeIndex {
+		return scopes[laneReaderDefaultLaneScopeIndex].GetRange().GetInclusiveMin().GetTaskId()
 	}
 	return readerState.Scopes[laneReaderHighScopeIndex].GetRange().GetInclusiveMin().GetTaskId()
+}
+
+// persistedLaneScopes returns the lane scopes saved in readerState after the default HIGH lane's
+// scope. It fails if that scope is not the universal scope a lane stream sender saves.
+func persistedLaneScopes(readerState *persistencespb.QueueReaderState) ([]*persistencespb.QueueSliceScope, error) {
+	scopes := readerState.GetScopes()
+	if len(scopes) <= laneReaderDefaultLaneScopeIndex {
+		return nil, nil
+	}
+	if scopes[laneReaderDefaultLaneScopeIndex].GetPredicate().GetPredicateType() != enumsspb.PREDICATE_TYPE_UNIVERSAL {
+		return nil, errors.New("the persisted scope of the default replication lane is not universal")
+	}
+	return scopes[laneReaderFirstLaneScopeIndex:], nil
+}
+
+// sameLaneFilter reports whether two filters select the same namespaces.
+func sameLaneFilter(a, b LaneFilter) bool {
+	if slices.Equal(a.NamespaceIDs, b.NamespaceIDs) {
+		return true
+	}
+	aIDs, bIDs := slices.Clone(a.NamespaceIDs), slices.Clone(b.NamespaceIDs)
+	slices.Sort(aIDs)
+	slices.Sort(bIDs)
+	return slices.Equal(aIDs, bIDs)
 }

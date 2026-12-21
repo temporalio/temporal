@@ -69,7 +69,7 @@ func TestSenderLaneRegistryLogsEachLaneTransition(t *testing.T) {
 	// A default range in flight keeps the new lane pending until the range completes.
 	_, acquired := r.AcquireDefault(200)
 	require.True(t, acquired)
-	lane, created, err := r.Create("a", namespaceLaneFilter("a"), 150, nil)
+	lane, created, err := r.Create("a", namespaceLaneFilter("a"), 150)
 	require.NoError(t, err)
 	require.True(t, created)
 	r.ReleaseDefault(200, true)
@@ -108,22 +108,45 @@ func TestSenderLaneRegistryLogsRestoredAndDroppedLanes(t *testing.T) {
 	t.Parallel()
 	source, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
-	lane, _, err := source.Create("a", namespaceLaneFilter("a"), 150, nil)
+	lane, _, err := source.Create("a", namespaceLaneFilter("a"), 150)
 	require.NoError(t, err)
 	source.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 170}})
 	state := source.BuildReaderState(syncReplicationState(400, 400, 400))
 
 	core, logs := observer.New(zap.InfoLevel)
-	restored, err := newSenderLaneRegistry(laneDefaultCursor(state), state.Lanes, log.NewZapLogger(zap.New(core)))
+	lanes, err := persistedLaneScopes(state)
 	require.NoError(t, err)
-	restored.Forget("a")
+	restored, err := newSenderLaneRegistry(laneDefaultCursor(state), lanes, log.NewZapLogger(zap.New(core)))
+	require.NoError(t, err)
+	restored.Forget(restoredLaneKeyPrefix + "a")
 	restored.RequireDefaultRecovery(170)
 
 	fields := []string{"lane-key", "lane-scope-min", "lane-scope-end", "default-replay-floor"}
 	require.Equal(t, []loggedEvent{
-		{message: "Restored a replication lane.", fields: map[string]any{"lane-key": "a", "lane-scope-min": int64(170), "lane-scope-end": int64(math.MaxInt64)}},
-		{message: "Dropped a restored replication lane.", fields: map[string]any{"lane-key": "a", "lane-scope-min": int64(170), "lane-scope-end": int64(math.MaxInt64)}},
+		{message: "Restored a replication lane.", fields: map[string]any{"lane-key": restoredLaneKeyPrefix + "a", "lane-scope-min": int64(170), "lane-scope-end": int64(math.MaxInt64)}},
+		{message: "Dropped a restored replication lane.", fields: map[string]any{"lane-key": restoredLaneKeyPrefix + "a", "lane-scope-min": int64(170), "lane-scope-end": int64(math.MaxInt64)}},
 		{message: "Required a default lane replay before any lane handoff.", fields: map[string]any{"default-replay-floor": int64(170)}},
+	}, loggedEvents(logs, fields))
+}
+
+func TestSenderLaneRegistryLogsClaimedLane(t *testing.T) {
+	t.Parallel()
+	source, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
+	require.NoError(t, err)
+	_, _, err = source.Create("a", namespaceLaneFilter("a"), 150)
+	require.NoError(t, err)
+	lanes, err := persistedLaneScopes(source.BuildReaderState(syncReplicationState(400, 400, 400)))
+	require.NoError(t, err)
+
+	core, logs := observer.New(zap.InfoLevel)
+	restored, err := newSenderLaneRegistry(400, lanes, log.NewZapLogger(zap.New(core)))
+	require.NoError(t, err)
+	require.True(t, restored.ClaimRestored("a", namespaceLaneFilter("a")))
+
+	fields := []string{"lane-key", "lane-restored"}
+	require.Equal(t, []loggedEvent{
+		{message: "Restored a replication lane.", fields: map[string]any{"lane-key": restoredLaneKeyPrefix + "a", "lane-restored": true}},
+		{message: "A policy lane claimed a restored replication lane.", fields: map[string]any{"lane-key": "a", "lane-restored": false}},
 	}, loggedEvents(logs, fields))
 }
 

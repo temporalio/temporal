@@ -20,14 +20,9 @@ import (
 // namespaceLaneKeyPrefix starts the keys of the open-source policy's lanes, one per namespace.
 const namespaceLaneKeyPrefix = "namespace:"
 
-const (
-	// laneFilterMaxNamespaces is the most namespaces one lane's filter may name. Every lane's
-	// filter is saved with the shard's queue state.
-	laneFilterMaxNamespaces = 100
-	// lanePolicyStateMaxBytes is the most policy state one lane may save. It is saved with the
-	// shard's queue state.
-	lanePolicyStateMaxBytes = 256
-)
+// laneFilterMaxNamespaces is the most namespaces one lane's filter may name. Every lane's
+// filter is saved with the shard's queue state.
+const laneFilterMaxNamespaces = 100
 
 type (
 	// LaneStreamPolicyFactory creates the lane policy of each replication stream that the lane
@@ -77,13 +72,12 @@ type (
 
 	// DesiredLane is a lane that a LaneStreamPolicy wants on its stream.
 	DesiredLane struct {
-		// Key identifies the lane across restarts. The policy chooses its format.
+		// Key identifies the lane on the stream. The policy chooses its format. Keys are not
+		// saved: after the shard moves, a restored lane takes the key of the lane in the
+		// policy's first answer that has the same filter.
 		Key string
 		// Filter selects the HIGH priority tasks the lane carries.
 		Filter LaneFilter
-		// PolicyState is saved with the lane and returned in LaneStatus, so that the policy
-		// can resume the lane after the shard moves. At most 256 bytes.
-		PolicyState []byte
 	}
 
 	// LaneFilter selects the tasks of a lane.
@@ -126,8 +120,6 @@ type (
 		LastRefused time.Time
 		// Paused is whether the receiver has paused the lane.
 		Paused bool
-		// PolicyState is the state last saved with the lane.
-		PolicyState []byte
 	}
 
 	// LaneLimiter paces a lane without blocking. The lane stream sender may call it from
