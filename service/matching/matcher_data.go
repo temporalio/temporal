@@ -487,6 +487,7 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 	matchedPoller *waitingPoller,
 	blockedBy syncMatchOutcome,
 ) {
+	// The previous match may have removed the last poller. Skip scanning the task queue.
 	if d.pollers.head == nil {
 		return nil, nil, syncMatchNoPoller
 	}
