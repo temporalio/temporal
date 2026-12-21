@@ -267,8 +267,13 @@ type TaskQueueInfo struct {
 	// Dynamic partition scaling state (root only):
 	PartitionScaleState       *PartitionScaleState       `protobuf:"bytes,11,opt,name=partition_scale_state,json=partitionScaleState,proto3" json:"partition_scale_state,omitempty"`
 	ExclusiveWorkerAssignment *ExclusiveWorkerAssignment `protobuf:"bytes,12,opt,name=exclusive_worker_assignment,json=exclusiveWorkerAssignment,proto3" json:"exclusive_worker_assignment,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// Set on a dead multi-session worker's sticky queue once its drain has emptied the backlog, and never cleared (the
+	// row still expires with the queue's TTL): the queue's name is the worker's instance key, which is never reused. Once
+	// set, no task is written to the queue, so an add that passed the drain's in-memory check cannot leave a task behind
+	// a finished drain. Unset (the default, and on every other queue) admits tasks as before.
+	SessionWorkerQueueClosed bool `protobuf:"varint,13,opt,name=session_worker_queue_closed,json=sessionWorkerQueueClosed,proto3" json:"session_worker_queue_closed,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *TaskQueueInfo) Reset() {
@@ -383,6 +388,13 @@ func (x *TaskQueueInfo) GetExclusiveWorkerAssignment() *ExclusiveWorkerAssignmen
 		return x.ExclusiveWorkerAssignment
 	}
 	return nil
+}
+
+func (x *TaskQueueInfo) GetSessionWorkerQueueClosed() bool {
+	if x != nil {
+		return x.SessionWorkerQueueClosed
+	}
+	return false
 }
 
 // Written to a single-session worker's sticky queue when the worker acquires a workflow, or when a task is added for
@@ -813,7 +825,7 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\bpriority\x18\n" +
 	" \x01(\v2 .temporal.api.common.v1.PriorityR\bpriority\x12#\n" +
 	"\rcomponent_ref\x18\v \x01(\fR\fcomponentRef\x12c\n" +
-	"\x11session_directive\x18\f \x01(\v26.temporal.server.api.taskqueue.v1.TaskSessionDirectiveR\x10sessionDirective\"\x83\x06\n" +
+	"\x11session_directive\x18\f \x01(\v26.temporal.server.api.taskqueue.v1.TaskSessionDirectiveR\x10sessionDirective\"\xc2\x06\n" +
 	"\rTaskQueueInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12A\n" +
@@ -828,7 +840,8 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x0fother_has_tasks\x18\n" +
 	" \x01(\bR\rotherHasTasks\x12k\n" +
 	"\x15partition_scale_state\x18\v \x01(\v27.temporal.server.api.persistence.v1.PartitionScaleStateR\x13partitionScaleState\x12}\n" +
-	"\x1bexclusive_worker_assignment\x18\f \x01(\v2=.temporal.server.api.persistence.v1.ExclusiveWorkerAssignmentR\x19exclusiveWorkerAssignment\"<\n" +
+	"\x1bexclusive_worker_assignment\x18\f \x01(\v2=.temporal.server.api.persistence.v1.ExclusiveWorkerAssignmentR\x19exclusiveWorkerAssignment\x12=\n" +
+	"\x1bsession_worker_queue_closed\x18\r \x01(\bR\x18sessionWorkerQueueClosed\"<\n" +
 	"\x19ExclusiveWorkerAssignment\x12\x1f\n" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\"\xc2\x03\n" +

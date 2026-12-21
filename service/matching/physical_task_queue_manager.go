@@ -909,15 +909,7 @@ func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause un
 }
 
 func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
-	backlogDrained := func() bool {
-		for _, status := range c.backlogMgr.InternalStatus() {
-			if !status.GetBacklogDrained() {
-				return false
-			}
-		}
-		return true
-	}
-	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, c.backlogMgr.CloseSessionWorkerQueueIfDrained, onDone)
 }
 
 func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {

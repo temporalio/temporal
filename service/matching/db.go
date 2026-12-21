@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/service/matching/counter"
 	"google.golang.org/protobuf/proto"
@@ -50,6 +51,7 @@ type (
 		otherHasTasks             bool
 		scaleState                *persistencespb.PartitionScaleState
 		exclusiveWorkerAssignment *persistencespb.ExclusiveWorkerAssignment
+		sessionWorkerQueueClosed  bool
 
 		// used to avoid unnecessary metadata writes:
 		lastChange time.Time // updated when metadata is changed in memory
@@ -142,6 +144,24 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context, workflowID str
 	return nil
 }
 
+// closeSessionWorkerQueue persists that this multi-session worker's queue takes no new tasks. Holding the lock orders it
+// against every CreateTasks: no task is written after it.
+func (db *taskQueueDB) closeSessionWorkerQueue(ctx context.Context) error {
+	db.Lock()
+	defer db.Unlock()
+	if db.sessionWorkerQueueClosed {
+		return nil
+	}
+	db.sessionWorkerQueueClosed = true
+	db.lastChange = time.Now()
+	if err := db.updateTaskQueueLocked(ctx, false); err != nil {
+		// The drain finishes only once the queue is persisted as closed.
+		db.sessionWorkerQueueClosed = false
+		return err
+	}
+	return nil
+}
+
 // RangeID returns the current persistence view of rangeID
 func (db *taskQueueDB) RangeID() int64 {
 	db.Lock()
@@ -224,6 +244,7 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 		)
 		db.scaleState = response.TaskQueueInfo.PartitionScaleState
 		db.exclusiveWorkerAssignment = response.TaskQueueInfo.GetExclusiveWorkerAssignment()
+		db.sessionWorkerQueueClosed = response.TaskQueueInfo.GetSessionWorkerQueueClosed()
 		err := db.updateTaskQueueLocked(ctx, true)
 		if err != nil {
 			db.rangeID = 0
@@ -528,6 +549,11 @@ func (db *taskQueueDB) CreateTasks(
 
 	if len(reqs) == 0 {
 		return createTasksResponse{}, nil
+	}
+	if db.sessionWorkerQueueClosed {
+		// The queue's worker is dead and its drain has finished: History sends the task to the normal queue instead.
+		// CreateFairTasks needs no such check: sticky queues never use the fair backlog.
+		return createTasksResponse{}, serviceerrors.NewStickyWorkerUnavailable()
 	}
 
 	updates := make(map[subqueueIndex]subqueueCreateTasksResponse)
@@ -854,6 +880,7 @@ func (db *taskQueueDB) cachedQueueInfo() *persistencespb.TaskQueueInfo {
 		OtherHasTasks:             db.otherHasTasks,
 		PartitionScaleState:       db.scaleState,
 		ExclusiveWorkerAssignment: db.exclusiveWorkerAssignment,
+		SessionWorkerQueueClosed:  db.sessionWorkerQueueClosed,
 	}
 	// Retain metadata for assigned exclusive workers so queue reloads cannot allow
 	// the same destination to acquire another workflow, even after its workflow completes.

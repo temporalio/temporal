@@ -388,6 +388,36 @@ func (c *priBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
 	return err
 }
 
+func (c *priBacklogManagerImpl) CloseSessionWorkerQueueIfDrained() (bool, error) {
+	// The reader locks are held through the close, so no task is taken or written back in between, and the close holds
+	// the database lock, so no new task is written in between: a closed queue has an empty backlog. The readers stall
+	// for the write, which happens once, on an empty queue.
+	drained, err := func() (bool, error) {
+		c.subqueueLock.Lock()
+		defer c.subqueueLock.Unlock()
+		for _, r := range c.subqueues {
+			r.lock.Lock()
+			defer r.lock.Unlock() // every reader stays locked until the queue is closed
+			if !r.isDrainedLocked() {
+				return false, nil
+			}
+		}
+		ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
+		defer cancel()
+		return true, c.db.closeSessionWorkerQueue(ctx)
+	}()
+	if err != nil {
+		// The queue stays open and the drain retries the close. Unloading on a fatal error takes the locks released above.
+		c.throttledLogger.Error("Persistent store operation failure",
+			tag.StoreOperationUpdateTaskQueue,
+			tag.Error(err),
+			tag.TaskQueueName(c.queueKey().PersistenceName()),
+			tag.TaskQueueType(c.queueKey().TaskType()))
+		c.signalIfFatal(err)
+	}
+	return drained, err
+}
+
 func (c *priBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {
 	// We cannot just remove it from persistence because then it will be lost.
 	// We handle this by writing the task back to persistence with a higher taskID.

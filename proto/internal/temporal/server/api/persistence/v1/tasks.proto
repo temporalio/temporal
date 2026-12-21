@@ -82,6 +82,12 @@ message TaskQueueInfo {
   PartitionScaleState partition_scale_state = 11;
 
   ExclusiveWorkerAssignment exclusive_worker_assignment = 12;
+
+  // Set on a dead multi-session worker's sticky queue once its drain has emptied the backlog, and never cleared (the
+  // row still expires with the queue's TTL): the queue's name is the worker's instance key, which is never reused. Once
+  // set, no task is written to the queue, so an add that passed the drain's in-memory check cannot leave a task behind
+  // a finished drain. Unset (the default, and on every other queue) admits tasks as before.
+  bool session_worker_queue_closed = 13;
 }
 
 // Written to a single-session worker's sticky queue when the worker acquires a workflow, or when a task is added for

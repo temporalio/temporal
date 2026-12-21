@@ -1788,7 +1788,7 @@ func (s *PriMatcherSuite) TestSessionQueueDrainsAtZeroDispatchRate() {
 				unbound = append(unbound, task)
 				return nil
 			},
-			func() bool { return len(unbound) > 0 },
+			func() (bool, error) { return len(unbound) > 0, nil },
 			func(done bool) { drained = done },
 		)
 

@@ -490,13 +490,13 @@ func (pm *taskQueuePartitionManagerImpl) AddTask(
 	if err := pm.checkPartitionCounts(ctx, true); err != nil {
 		return "", false, err
 	}
-	// TODO (Shivam): an add that passed this check just before a drain started can commit after the drain found the
-	// backlog empty and unloaded the partition, leaving the task on a queue nobody loads. Re-checking the flag after the
-	// spool closes it.
+	// An add that passes this check just before a drain starts is either written before the drain closes the queue, so
+	// the drain reads it, or refused when it writes its task.
 	if pm.sessionWorkerQueueDraining.Load() {
 		// The queue's worker is dead: History sends the task to the normal queue instead.
 		return "", false, serviceerrors.NewStickyWorkerUnavailable()
 	}
+	testhooks.Call(pm.engine.testHooks, testhooks.MatchingSessionWorkerQueueTaskAdmitted, pm.ns.ID())
 	if params.forwardInfo == nil {
 		pm.signalPartitionScaler(ctx)
 	}
@@ -2137,6 +2137,7 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
 		if drained {
 			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
+			testhooks.Call(pm.engine.testHooks, testhooks.MatchingSessionWorkerQueueDrained, pm.ns.ID())
 			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
 			return
 		}

@@ -343,11 +343,11 @@ func (tm *priTaskMatcher) validateTasks(retrier backoff.Retrier) {
 }
 
 // drainSessionWorkerQueue unbinds each backlog task's workflow from this dead worker in History and drops the task. It
-// calls done(true) once the backlog is empty, or done(false) if the queue closes or History will not release a
-// workflow here (see unbindStopsDrain).
+// calls done(true) once closeIfDrained closed the queue with an empty backlog, or done(false) if the queue unloads or
+// History will not release a workflow here (see unbindStopsDrain).
 func (tm *priTaskMatcher) drainSessionWorkerQueue(
 	unbind func(context.Context, *persistencespb.AllocatedTaskInfo) error,
-	isDrained func() bool,
+	closeIfDrained func() (bool, error),
 	done func(drained bool),
 ) {
 	retrier := tm.newBacklogTaskRetrier()
@@ -368,7 +368,8 @@ func (tm *priTaskMatcher) drainSessionWorkerQueue(
 				done(false)
 				return
 			}
-			if isDrained() {
+			// A failed close leaves the queue open: it is retried on the next wake-up.
+			if closed, err := closeIfDrained(); err == nil && closed {
 				done(true)
 				return
 			}

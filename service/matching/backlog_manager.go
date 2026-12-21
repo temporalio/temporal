@@ -45,6 +45,9 @@ type (
 		FinalGC()
 		// AssignExclusiveWorker persists the workflow this queue's single-session worker is assigned to.
 		AssignExclusiveWorker(workflowID string) error
+		// CloseSessionWorkerQueueIfDrained persists that this dead multi-session worker's queue takes no new tasks, if
+		// its backlog is empty. It reports whether the queue is closed.
+		CloseSessionWorkerQueueIfDrained() (bool, error)
 
 		// TODO(pri): remove
 		getDB() *taskQueueDB

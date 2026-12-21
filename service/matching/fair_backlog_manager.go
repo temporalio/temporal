@@ -411,6 +411,10 @@ func (c *fairBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error 
 	return err
 }
 
+func (c *fairBacklogManagerImpl) CloseSessionWorkerQueueIfDrained() (bool, error) {
+	return false, softassert.UnexpectedInternalErr(c.logger, "a session worker queue never uses the fair backlog", nil)
+}
+
 func (c *fairBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {
 	// We cannot just remove it from persistence because then it will be lost.
 	// We handle this by writing the task back to persistence with a higher taskID.

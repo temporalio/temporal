@@ -8622,6 +8622,83 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 	}
 }
 
+// TestDrainSessionWorkerQueueLateAdd tests that a task admitted to a multi-session worker's queue just before its drain
+// started, and written only once the drain emptied and closed the queue, is refused: if its add returned OK, the queue
+// would unload with the task left behind, where nothing reads it again and its workflow stays bound to the dead worker.
+func (s *matchingEngineSuite) TestDrainSessionWorkerQueueLateAdd() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+
+	admitted := make(chan struct{})
+	releaseAdd := make(chan struct{})
+	addDone := make(chan struct{})
+	s.matchingEngine.testHooks = testhooks.NewTestHooks()
+	// The add pauses after the queue admitted it, until the drain has found the queue empty.
+	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSessionWorkerQueueTaskAdmitted, func() {
+		close(admitted)
+		<-releaseAdd
+	}, s.ns.ID())
+	// The drained queue unloads only once the add has returned.
+	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSessionWorkerQueueDrained, func() {
+		close(releaseAdd)
+		<-addDone
+	}, s.ns.ID())
+	s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+
+	var addErr error
+	go func() {
+		defer close(addDone)
+		// The exclusive directive skips the bound-worker liveness check; the queue is not exclusively assigned.
+		_, _, addErr = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+			ScheduledEventId: 7, SessionDirective: &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true},
+		})
+	}()
+	<-admitted
+
+	_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue: tv.TaskQueue().GetName(), TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: tv.StickyTaskQueue().GetName()},
+		},
+	})
+	require.NoError(t, err)
+	<-addDone
+	require.ErrorAs(t, addErr, new(*serviceerrors.StickyWorkerUnavailable))
+}
+
+// TestDrainSessionWorkerQueueClosedAfterReload tests that a drained multi-session worker's queue stays closed after it
+// unloads: a task added later reloads the queue, and is refused although no drain runs in memory.
+func (s *matchingEngineSuite) TestDrainSessionWorkerQueueClosedAfterReload() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY).StickyPartition(tv.StickyTaskQueue().GetName())
+	s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+
+	_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue: tv.TaskQueue().GetName(), TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: tv.StickyTaskQueue().GetName()},
+		},
+	})
+	require.NoError(t, err)
+	await.RequireTrue(t, func() bool {
+		pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+		return err == nil && pm == nil
+	}, await.PollFixed(50*time.Millisecond))
+
+	// The exclusive directive skips the bound-worker liveness check; the queue is not exclusively assigned.
+	_, _, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+		NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+		ScheduledEventId: 7, SessionDirective: &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true},
+	})
+	require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+}
+
 // TestQueryWorkflowStickyWithoutSessionDirective tests that a sticky query for a workflow that is not bound to a worker
 // fails at once when the queue has no recent poller, without reading the queue's metadata, as for any sticky query.
 func TestQueryWorkflowStickyWithoutSessionDirective(t *testing.T) {
