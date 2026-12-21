@@ -2,6 +2,7 @@ package history_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,17 +10,23 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/client/history"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/membership"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/nettest"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/status"
 )
 
 type (
@@ -231,6 +238,82 @@ func TestIsActivityTaskValidRouting(t *testing.T) {
 			require.True(t, response.GetIsValid())
 		})
 	}
+}
+
+func TestForceRescheduleActivitiesRouting(t *testing.T) {
+	t.Parallel()
+
+	const namespaceID = "test-namespace-id"
+	const numberOfShards = 2
+	makeToken := func(workflowID string, scheduledEventID int64, clockShardID int32) []byte {
+		token, err := (&tokenspb.Task{
+			NamespaceId:      namespaceID,
+			WorkflowId:       workflowID,
+			RunId:            "2292b82b-181a-41b8-b77f-257e75cf6077",
+			ScheduledEventId: scheduledEventID,
+			ActivityId:       "activity",
+			Attempt:          1,
+			Clock:            &clockspb.VectorClock{ShardId: clockShardID},
+		}).Marshal()
+		require.NoError(t, err)
+		return token
+	}
+	// Use clocks from the other shard to verify routing by workflow ID.
+	first := makeToken("workflow-c", 2, 2)
+	second := makeToken("workflow-a", 2, 1)
+	third := makeToken("workflow-c", 3, 2)
+
+	ctrl := gomock.NewController(t)
+	resolver := membership.NewMockServiceResolver(ctrl)
+	resolver.EXPECT().Lookup("1").Return(membership.NewHostInfoFromAddress("127.0.0.1"), nil)
+	resolver.EXPECT().Lookup("2").Return(membership.NewHostInfoFromAddress("127.0.0.2"), nil)
+	resolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	resolver.EXPECT().RemoveListener(gomock.Any()).Return(nil).AnyTimes()
+	resolver.EXPECT().Members().Return(nil).AnyTimes()
+
+	listener := nettest.NewListener(nettest.NewPipe())
+	rpcFactory := &testRPCFactory{base: nettest.NewRPCFactory(listener, grpc.WithUnaryInterceptor(func(
+		ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
+	) error {
+		return serviceerrors.FromStatus(status.Convert(invoke(ctx, method, req, reply, conn, opts...)))
+	}))}
+	requests := make(chan *historyservice.ForceRescheduleActivitiesRequest, 3)
+	var calls atomic.Int32
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(
+		_ context.Context, req any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler,
+	) (any, error) {
+		call := calls.Add(1)
+		if call > 3 {
+			return nil, serviceerror.NewInternal("Unexpected reschedule call")
+		}
+		requests <- req.(*historyservice.ForceRescheduleActivitiesRequest)
+		if call == 1 {
+			return nil, serviceerror.ToStatus(serviceerrors.NewShardOwnershipLost("127.0.0.3", "127.0.0.1")).Err()
+		}
+		return &historyservice.ForceRescheduleActivitiesResponse{}, nil
+	}))
+	historyservice.RegisterHistoryServiceServer(server, &testHistoryService{})
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serveErr)
+	}()
+	client := history.NewClient(dynamicconfig.NewNoopCollection(), resolver, log.NewTestLogger(), numberOfShards, rpcFactory, time.Second)
+
+	response, err := client.ForceRescheduleActivities(t.Context(), &historyservice.ForceRescheduleActivitiesRequest{
+		NamespaceId: namespaceID,
+		TaskTokens:  [][]byte{first, second, third},
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{}, response)
+	for _, expected := range [][][]byte{{first, third}, {first, third}, {second}} {
+		protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesRequest{
+			NamespaceId: namespaceID,
+			TaskTokens:  expected,
+		}, await.Rcv(t, requests))
+	}
+	require.Equal(t, []string{"127.0.0.1", "127.0.0.3", "127.0.0.2"}, rpcFactory.dialedAddresses)
 }
 
 func TestIsActivityTaskValidInvalidComponentRef(t *testing.T) {

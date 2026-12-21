@@ -7,6 +7,7 @@ import (
 	"context"
 	"maps"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -114,13 +115,43 @@ func (c *clientImpl) DescribeHistoryHost(
 	return response, nil
 }
 
-// ForceRescheduleActivities is not routed until the client splits each batch by shard.
 func (c *clientImpl) ForceRescheduleActivities(
-	_ context.Context,
-	_ *historyservice.ForceRescheduleActivitiesRequest,
-	_ ...grpc.CallOption,
+	ctx context.Context,
+	request *historyservice.ForceRescheduleActivitiesRequest,
+	opts ...grpc.CallOption,
 ) (*historyservice.ForceRescheduleActivitiesResponse, error) {
-	return nil, serviceerror.NewUnimplemented("ForceRescheduleActivities is not supported by the history client")
+	namespaceID := request.GetNamespaceId()
+	taskTokens := request.GetTaskTokens()
+	tokens, err := c.tokenSerializer.DeserializeForceRescheduleActivityTokens(namespaceID, taskTokens)
+	if err != nil {
+		return nil, err
+	}
+
+	// Keep each subrequest on a single shard so an ownership error can redirect it safely.
+	requestsByShard := make(map[int32]*historyservice.ForceRescheduleActivitiesRequest)
+	for i, token := range tokens {
+		shardID := c.shardIDFromWorkflowID(namespaceID, token.GetWorkflowId())
+		req := requestsByShard[shardID]
+		if req == nil {
+			req = &historyservice.ForceRescheduleActivitiesRequest{NamespaceId: namespaceID}
+			requestsByShard[shardID] = req
+		}
+		req.TaskTokens = append(req.TaskTokens, taskTokens[i])
+	}
+
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	for _, shardID := range slices.Sorted(maps.Keys(requestsByShard)) {
+		req := requestsByShard[shardID]
+		err := c.executeWithRedirect(ctx, shardID, func(ctx context.Context, client historyservice.HistoryServiceClient) error {
+			_, err := client.ForceRescheduleActivities(ctx, req, opts...)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &historyservice.ForceRescheduleActivitiesResponse{}, nil
 }
 
 func (c *clientImpl) GetReplicationMessages(
