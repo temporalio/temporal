@@ -522,7 +522,7 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_ReconcilesLanes
 	limiter := &fakeLaneLimiter{}
 
 	// The first ack confirms lane support and creates the requested lane at the acked HIGH
-	// position, with the limiter and the policy state from the policy.
+	// position, with the limiter from the policy.
 	attr := syncReplicationState(80, 100, 90)
 	attr.LaneProtocolVersion = replicationLaneProtocolVersion
 	attr.MaxLanes = 7
