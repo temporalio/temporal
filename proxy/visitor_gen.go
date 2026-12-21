@@ -212,7 +212,6 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*replication.ReplicationTask]():                                       {},
 	reflect.TypeFor[*replication.SyncActivityTaskAttributes]():                            {},
 	reflect.TypeFor[*replication.SyncHSMAttributes]():                                     {},
-	reflect.TypeFor[*replication.SyncReplicationState]():                                  {},
 	reflect.TypeFor[*replication.SyncVersionedTransitionTaskAttributes]():                 {},
 	reflect.TypeFor[*replication.SyncWorkflowStateMutationAttributes]():                   {},
 	reflect.TypeFor[*replication.SyncWorkflowStateSnapshotAttributes]():                   {},
@@ -563,19 +562,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			}
 			if v := o.GetEvents(); v != nil {
 				if err := w.visitEventBatch(ctx, p.field("Events", "temporal.server.api.adminservice.v1.ReapplyEventsRequest.events"), v); err != nil {
-					return err
-				}
-			}
-		case *adminservice.StreamWorkflowReplicationMessagesRequest:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetSyncReplicationState(); v != nil {
-				if err := w.visit(ctx, p.field("SyncReplicationState", "temporal.server.api.adminservice.v1.StreamWorkflowReplicationMessagesRequest.sync_replication_state"), v); err != nil {
 					return err
 				}
 			}
@@ -1264,19 +1250,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 					return err
 				}
 			}
-		case *replication.SyncReplicationState:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetLaneFeedback(); v != nil {
-				if err := w.visitAny(ctx, p.field("LaneFeedback", "temporal.server.api.replication.v1.SyncReplicationState.lane_feedback"), v); err != nil {
-					return err
-				}
-			}
 		case *replication.SyncVersionedTransitionTaskAttributes:
 			if o == nil {
 				continue
@@ -1911,6 +1884,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.ResendReplicationTasksResponse,
 			*adminservice.StartAdminBatchOperationRequest,
 			*adminservice.StartAdminBatchOperationResponse,
+			*adminservice.StreamWorkflowReplicationMessagesRequest,
 			*adminservice.SyncWorkflowStateRequest,
 			*persistence.ArchivalTaskInfo,
 			*persistence.ChasmVisibilityData,
