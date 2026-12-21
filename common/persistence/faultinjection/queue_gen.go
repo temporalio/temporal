@@ -142,7 +142,7 @@ func (d faultInjectionQueue) Init(ctx context.Context, blob *commonpb.DataBlob) 
 
 // RangeDeleteMessagesFromDLQ wraps Queue.RangeDeleteMessagesFromDLQ.
 func (d faultInjectionQueue) RangeDeleteMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64) (err error) {
-	_, err = d.generator.generate(ctx, "RangeDeleteMessagesFromDLQ", firstMessageID).inject(func() error {
+	_, err = d.generator.generate(ctx, "RangeDeleteMessagesFromDLQ", nil).inject(func() error {
 		err = d.Queue.RangeDeleteMessagesFromDLQ(ctx, firstMessageID, lastMessageID)
 		return err
 	}, func() any {
@@ -154,7 +154,7 @@ func (d faultInjectionQueue) RangeDeleteMessagesFromDLQ(ctx context.Context, fir
 // ReadMessages wraps Queue.ReadMessages.
 func (d faultInjectionQueue) ReadMessages(ctx context.Context, lastMessageID int64, maxCount int) (qpa1 []*_sourcePersistence.QueueMessage, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadMessages", lastMessageID).inject(func() error {
+	replaced, err = d.generator.generate(ctx, "ReadMessages", nil).inject(func() error {
 		qpa1, err = d.Queue.ReadMessages(ctx, lastMessageID, maxCount)
 		return err
 	}, func() any {
@@ -170,7 +170,7 @@ func (d faultInjectionQueue) ReadMessages(ctx context.Context, lastMessageID int
 // ReadMessagesFromDLQ wraps Queue.ReadMessagesFromDLQ.
 func (d faultInjectionQueue) ReadMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64, pageSize int, pageToken []byte) (qpa1 []*_sourcePersistence.QueueMessage, ba1 []byte, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadMessagesFromDLQ", firstMessageID).inject(func() error {
+	replaced, err = d.generator.generate(ctx, "ReadMessagesFromDLQ", nil).inject(func() error {
 		qpa1, ba1, err = d.Queue.ReadMessagesFromDLQ(ctx, firstMessageID, lastMessageID, pageSize, pageToken)
 		return err
 	}, func() any {

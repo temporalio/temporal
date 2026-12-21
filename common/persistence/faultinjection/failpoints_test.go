@@ -228,7 +228,7 @@ func (s *injectorSuite) TestAfterMultipleResponses() {
 	baseQueue.EXPECT().ReadMessagesFromDLQ(gomock.Any(), int64(0), int64(100), 1, nil).Return(messages, token, nil)
 
 	gotMessages, gotToken, err := queue.ReadMessagesFromDLQ(s.Context(), 0, 100, 1, nil)
-	s.Equal(failpoint.Result[any]{Request: int64(0), Response: []any{messages, token}}, got)
+	s.Equal(failpoint.Result[any]{Request: nil, Response: []any{messages, token}}, got)
 	s.ErrorIs(err, errInjected)
 	s.Nil(gotMessages)
 	s.Nil(gotToken)
