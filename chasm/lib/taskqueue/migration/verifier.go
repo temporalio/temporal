@@ -14,10 +14,11 @@ import (
 	"go.temporal.io/server/common/util"
 )
 
-const (
-	verifyAttempts = 4
-	verifyBackoff  = 250 * time.Millisecond
-)
+// VerificationDelays gives the wait before each observation of storage or served data.
+// A lagging copy gets the whole window to converge. A match ends the check immediately.
+func VerificationDelays() [4]time.Duration {
+	return [4]time.Duration{0, 250 * time.Millisecond, 500 * time.Millisecond, time.Second}
+}
 
 type (
 	// Verifier compares persisted legacy user data with the family's CHASM UserData child.
@@ -45,33 +46,39 @@ func NewVerifier(
 	return &Verifier{taskManager: taskManager, chasmClient: chasmClient}
 }
 
-// Verify returns a mismatch or missing result only when it is stable: the same result was seen
-// twice against one legacy version, each time with the CHASM read bracketed by legacy reads that
-// returned that version. This keeps a mirror write that is still in flight from being reported
-// as drift. If legacy user data keeps changing, it returns an Unavailable error.
+// Verify discards samples that raced a write. A failure must persist through
+// the last two observations of the same versions before it counts as drift.
 func (v *Verifier) Verify(ctx context.Context, namespaceID string, taskQueue string) (*Result, error) {
+	return verifyStable(ctx, func() (*Result, error) {
+		return v.verifyOnce(ctx, namespaceID, taskQueue)
+	})
+}
+
+func verifyStable(ctx context.Context, read func() (*Result, error)) (*Result, error) {
 	var previous *Result
-	for attempt := range verifyAttempts {
-		if attempt > 0 {
-			if err := util.InterruptibleSleep(ctx, verifyBackoff); err != nil {
+	delays := VerificationDelays()
+	for i, delay := range delays {
+		if delay > 0 {
+			if err := util.InterruptibleSleep(ctx, delay); err != nil {
 				return nil, err
 			}
 		}
-		result, err := v.verifyOnce(ctx, namespaceID, taskQueue)
+		result, err := read()
 		if err != nil {
 			return nil, err
 		}
 		if result == nil {
-			// Legacy user data changed around the CHASM read.
 			previous = nil
 			continue
 		}
-		if result.State == enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH {
+		if result.State == enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH ||
+			result.State == enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY {
 			return result, nil
 		}
-		if previous != nil &&
+		if i == len(delays)-1 && previous != nil &&
 			previous.State == result.State &&
 			previous.Legacy.GetVersion() == result.Legacy.GetVersion() &&
+			previous.Chasm.GetVersion() == result.Chasm.GetVersion() &&
 			slices.Equal(previous.DifferingFields, result.DifferingFields) {
 			return result, nil
 		}
@@ -105,7 +112,8 @@ func (v *Verifier) verifyOnce(ctx context.Context, namespaceID string, taskQueue
 
 	result := &Result{Legacy: before, Chasm: snapshot}
 	switch {
-	case !HasMigratedData(before.GetData()):
+	// A cleared legacy row can still have a stale CHASM child after a missed write.
+	case !HasMigratedData(before.GetData()) && len(MigratedPerType(snapshot.GetPerType())) == 0:
 		result.State = enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY
 	case snapshot == nil:
 		result.State = enumsspb.TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISSING

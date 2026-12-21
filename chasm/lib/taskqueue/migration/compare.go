@@ -19,22 +19,31 @@ const ClockField = "clock"
 func MigratedPerType(perType map[int32]*persistencespb.TaskQueueTypeUserData) map[int32]*persistencespb.TaskQueueTypeUserData {
 	migrated := make(map[int32]*persistencespb.TaskQueueTypeUserData, len(perType))
 	for taskQueueType, data := range perType {
-		emptyConfig := data.GetConfig() != nil && proto.Size(data.GetConfig()) == 0
-		emptyDeployment := data.GetDeploymentData() != nil && proto.Size(data.GetDeploymentData()) == 0
-		if emptyConfig || emptyDeployment {
-			data = proto.CloneOf(data)
-			if emptyConfig {
-				data.Config = nil
-			}
-			if emptyDeployment {
-				data.DeploymentData = nil
-			}
-		}
-		if proto.Size(data) > 0 {
+		data = MigratedType(data)
+		if data != nil {
 			migrated[taskQueueType] = data
 		}
 	}
 	return migrated
+}
+
+// MigratedType normalizes a single type consistently for stored and served comparisons.
+func MigratedType(data *persistencespb.TaskQueueTypeUserData) *persistencespb.TaskQueueTypeUserData {
+	emptyConfig := data.GetConfig() != nil && proto.Size(data.GetConfig()) == 0
+	emptyDeployment := data.GetDeploymentData() != nil && proto.Size(data.GetDeploymentData()) == 0
+	if emptyConfig || emptyDeployment {
+		data = proto.CloneOf(data)
+		if emptyConfig {
+			data.Config = nil
+		}
+		if emptyDeployment {
+			data.DeploymentData = nil
+		}
+	}
+	if proto.Size(data) == 0 {
+		return nil
+	}
+	return data
 }
 
 // HasMigratedData reports whether legacy user data holds anything the migration carries forward.

@@ -2040,7 +2040,6 @@ func (adh *AdminHandler) ListTaskQueueUserDataEntries(
 	for i, entry := range response.Entries {
 		entries[i] = &adminservice.ListTaskQueueUserDataEntriesResponse_Entry{
 			TaskQueue:       entry.TaskQueue,
-			Version:         entry.UserData.GetVersion(),
 			HasMigratedData: taskqueuemigration.HasMigratedData(entry.UserData.GetData()),
 		}
 	}

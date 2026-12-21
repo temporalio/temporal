@@ -161,3 +161,10 @@ func TestDifferingFields(t *testing.T) {
 		})
 	}
 }
+
+func TestClearedLegacyPayloadDiffersFromStaleChild(t *testing.T) {
+	t.Parallel()
+	legacy := &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: {Config: &taskqueuepb.TaskQueueConfig{}}}}
+	child := &chasmtaskqueuepb.GetTaskQueueUserDataResponse{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(5)}, Clock: &clockspb.HybridLogicalClock{WallClock: 1}}
+	require.Equal(t, []string{"per_type[1]"}, DifferingFields(legacy, child))
+}

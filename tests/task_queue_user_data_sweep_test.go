@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -15,12 +14,14 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -39,6 +40,8 @@ func TestTaskQueueUserDataSweepSuite(t *testing.T) {
 
 type taskQueueUserDataSweepReport struct {
 	Namespace  string
+	Populate   bool
+	RPS        int
 	Scanned    int
 	Skipped    int
 	Loaded     int
@@ -129,6 +132,7 @@ func (s *TaskQueueUserDataSweepSuite) TestPopulatesColdFamilies() {
 	require.ErrorAs(t, err, new(*serviceerror.NotFound))
 
 	want := &taskQueueUserDataSweepReport{
+		Populate: true, RPS: 10,
 		Namespace: env.Namespace().String(),
 		Scanned:   families + 1, Skipped: 1, Loaded: families, Verified: families, Complete: true,
 	}
@@ -201,6 +205,7 @@ func (s *TaskQueueUserDataSweepSuite) TestStopsAtMissingUserData() {
 	report, err = runTaskQueueUserDataSweep(t, env, 100, "--populate")
 	require.NoError(t, err)
 	require.Equal(t, &taskQueueUserDataSweepReport{
+		Populate: true, RPS: 10,
 		Namespace: env.Namespace().String(), Scanned: 2, Loaded: 2, Verified: 2, Complete: true,
 	}, report)
 }
@@ -338,6 +343,7 @@ func (s *TaskQueueUserDataSweepSuite) TestLoadsActivityOnlyFamily() {
 	report, err := runTaskQueueUserDataSweep(t, env, 100, "--populate")
 	require.NoError(t, err, "%+v", report.Failure)
 	require.Equal(t, &taskQueueUserDataSweepReport{
+		Populate: true, RPS: 10,
 		Namespace: env.Namespace().String(), Scanned: 1, Loaded: 1, Verified: 1, Complete: true,
 	}, report)
 }
@@ -345,73 +351,41 @@ func (s *TaskQueueUserDataSweepSuite) TestLoadsActivityOnlyFamily() {
 func (s *TaskQueueUserDataSweepSuite) TestDuringConcurrentDualWrites() {
 	t := s.T()
 	env := newTaskQueueUserDataChasmEnv(t, true)
-	tv := testvars.New(t)
-	taskQueues := []string{tv.WithTaskQueueNumber(0).TaskQueue().GetName(), tv.WithTaskQueueNumber(1).TaskQueue().GetName()}
-	for _, taskQueue := range taskQueues {
-		updateTaskQueueUserDataConfig(t, env, taskQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
-	}
+	queue := testvars.New(t).TaskQueue().GetName()
+	updateTaskQueueUserDataConfig(t, env, queue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
 
-	ctx, cancel := context.WithCancel(testcore.NewContext(t.Context()))
-	defer cancel()
-	var writes atomic.Int32
-	writersDone := make(chan struct{}, len(taskQueues))
-	for _, taskQueue := range taskQueues {
-		go func() {
-			count := 0
-			defer func() { writersDone <- struct{}{} }()
-			// Leave a gap between updates: verification needs one legacy version to hold across
-			// its bracketed CHASM read, and the root partition serves no reads during an update.
-			ticker := time.NewTicker(150 * time.Millisecond)
-			defer ticker.Stop()
-			for ctx.Err() == nil {
-				select {
-				case <-ticker.C:
-				case <-ctx.Done():
-					return
-				}
-				_, err := env.FrontendClient().UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
-					Namespace: env.Namespace().String(), TaskQueue: taskQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-					SetFairnessWeightOverrides: map[string]float32{"priority": float32(count + 2)},
-				})
-				if err == nil {
-					count++
-					writes.Add(1)
-				}
+	// Advance both stores exactly between the first storage comparison and Describe.
+	// The sweep must discard the obsolete comparison and recheck this family.
+	var describes atomic.Int32
+	scope := grpcfaults.Scope{NamespaceName: env.Namespace()}
+	client := env.FrontendClient()
+	unregister := env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(scope,
+		func(ctx context.Context, _ string, req any) *grpcfaults.Outcome {
+			if _, ok := req.(*workflowservice.DescribeTaskQueueRequest); !ok || describes.Add(1) != 1 {
+				return nil
 			}
-		}()
-	}
+			_, err := client.UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
+				Namespace: env.Namespace().String(), TaskQueue: queue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				SetFairnessWeightOverrides: map[string]float32{"priority": 2},
+			})
+			if err != nil {
+				return &grpcfaults.Outcome{Error: err}
+			}
+			return nil
+		})
+	defer unregister()
 
-	// Sweep until enough writes have landed for the sweeps to have overlapped them.
-	const minSweeps, minWrites = 20, 6
-	deadline := time.Now().Add(30 * time.Second)
-	sweeps := 0
-	for ; sweeps < minSweeps || writes.Load() < minWrites; sweeps++ {
-		require.True(t, time.Now().Before(deadline), "only %d writes landed", writes.Load())
-		var flags []string
-		loaded := 0
-		if sweeps%2 == 1 {
-			flags = []string{"--populate"}
-			loaded = len(taskQueues)
-		}
-		report, err := runTaskQueueUserDataSweep(t, env, 1, flags...)
-		require.NoError(t, err, "%+v", report.Failure)
-		require.Equal(t, &taskQueueUserDataSweepReport{
-			Namespace: env.Namespace().String(), Scanned: 2, Loaded: loaded, Verified: 2, Complete: true,
-		}, report)
-	}
-	cancel()
-	for range taskQueues {
-		<-writersDone
-	}
-	t.Logf("%d sweeps ran alongside %d dual writes", sweeps, writes.Load())
-
-	// The concurrent updates are all in CHASM.
-	for _, taskQueue := range taskQueues {
-		db := readTaskQueueUserDataFromDB(t, env, taskQueue)
-		snapshot := readTaskQueueUserDataFromChasm(t, env, taskQueue)
-		protorequire.ProtoEqual(t, db.Data.Clock, snapshot.Clock)
-		protorequire.ProtoEqual(t, db.Data.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)], snapshot.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)])
-	}
+	report, err := runTaskQueueUserDataSweep(t, env, 1, "--populate")
+	require.NoError(t, err, "%+v", report.Failure)
+	require.GreaterOrEqual(t, describes.Load(), int32(2))
+	require.Equal(t, &taskQueueUserDataSweepReport{
+		Namespace: env.Namespace().String(), Populate: true, RPS: 10, Scanned: 1, Loaded: 1, Verified: 1, Complete: true,
+	}, report)
+	db := readTaskQueueUserDataFromDB(t, env, queue)
+	chasm := readTaskQueueUserDataFromChasm(t, env, queue)
+	require.Equal(t, map[string]float32{"priority": 2}, db.GetData().GetPerType()[1].GetConfig().GetFairnessWeightOverrides())
+	protorequire.ProtoEqual(t, db.Data.PerType[1], chasm.PerType[1])
+	protorequire.ProtoEqual(t, db.Data.Clock, chasm.Clock)
 }
 
 func (s *TaskQueueUserDataSweepSuite) TestVerifyMigrationRejectsPartitionName() {
@@ -446,4 +420,79 @@ func readTaskQueueUserDataFromChasm(t *testing.T, env *testcore.TestEnv, taskQue
 	snapshot, err := env.GetTestCluster().TaskQueueUserDataClient().GetTaskQueueUserData(testcore.NewContext(t.Context()), taskQueueUserDataSnapshotRequest(env, taskQueue))
 	require.NoError(t, err)
 	return snapshot
+}
+
+// Removing the last override while writes are disabled leaves an empty config
+// on the legacy side and a stale, nonempty CHASM child.
+func (s *TaskQueueUserDataSweepSuite) TestRollbackLeavesStaleChasmData() {
+	t := s.T()
+	env := newTaskQueueUserDataChasmEnv(t, true)
+	queue := testvars.New(t).TaskQueue().GetName()
+	updateTaskQueueUserDataConfig(t, env, queue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 5)
+	env.OverrideDynamicConfig(dynamicconfig.MatchingTaskQueueUserDataWriteToChasm, false)
+	_, err := env.FrontendClient().UpdateTaskQueueConfig(testcore.NewContext(t.Context()), &workflowservice.UpdateTaskQueueConfigRequest{
+		Namespace: env.Namespace().String(), TaskQueue: queue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		UnsetFairnessWeightOverrides: []string{"priority"},
+	})
+	require.NoError(t, err)
+	env.OverrideDynamicConfig(dynamicconfig.MatchingTaskQueueUserDataWriteToChasm, true)
+	stale := readTaskQueueUserDataFromChasm(t, env, queue)
+	for _, flags := range [][]string{nil, {"--populate"}} {
+		report, err := runTaskQueueUserDataSweep(t, env, 10, flags...)
+		require.Error(t, err)
+		require.False(t, report.Complete)
+		require.Zero(t, report.Skipped)
+		require.Zero(t, report.Loaded)
+		require.Equal(t, 1, report.Mismatched)
+		require.NotNil(t, report.Failure)
+		require.Contains(t, report.Failure.Comparison.DifferingFields, "per_type[1]")
+	}
+	out, err := runTaskQueueCommand(t, env, "verify-user-data-migration", "--"+tdbg.FlagNamespace, env.Namespace().String(), "--"+tdbg.FlagTaskQueue, queue)
+	require.Error(t, err)
+	require.Contains(t, string(out), "TASK_QUEUE_USER_DATA_MIGRATION_STATE_MISMATCH")
+	protorequire.ProtoEqual(t, stale, readTaskQueueUserDataFromChasm(t, env, queue))
+}
+
+func (s *TaskQueueUserDataSweepSuite) TestStaleServedDeploymentWithMatchingStores() {
+	t := s.T()
+	env := newTaskQueueUserDataChasmEnv(t, true)
+	queue := testvars.New(t).TaskQueue().GetName()
+	updateTaskQueueUserDataConfig(t, env, queue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 1)
+	// Keep config identical but advance deployment membership behind Matching's cache.
+	db := readTaskQueueUserDataFromDB(t, env, queue)
+	db.Data.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].DeploymentData = &persistencespb.DeploymentData{
+		DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
+			"deployment": {Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"build": {}}},
+		},
+	}
+	persistLegacyUserData(t, env, queue, db)
+	chasm := readTaskQueueUserDataFromChasm(t, env, queue)
+	_, err := env.GetTestCluster().TaskQueueUserDataClient().UpsertTaskQueueUserData(testcore.NewContext(t.Context()), &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
+		NamespaceId: env.NamespaceID().String(), TaskQueue: queue, Clock: db.Data.Clock, PerType: db.Data.PerType, ExpectedVersion: chasm.GetVersion(),
+	})
+	require.NoError(t, err)
+
+	report, err := runTaskQueueUserDataSweep(t, env, 100, "--populate")
+	require.Error(t, err)
+	require.Equal(t, 1, report.Mismatched)
+	require.NotNil(t, report.Failure)
+	require.Equal(t, []string{"matching.per_type[1].deployment_data"}, report.Failure.Comparison.DifferingFields)
+}
+
+func (s *TaskQueueUserDataSweepSuite) TestRetryInventory() {
+	t := s.T()
+	env := newTaskQueueUserDataChasmEnv(t, true)
+	var calls atomic.Int32
+	env.InjectRequestFault(func(req any) error {
+		if _, ok := req.(*adminservice.ListTaskQueueUserDataEntriesRequest); ok && calls.Add(1) == 1 {
+			return serviceerror.NewUnavailable("inventory unavailable")
+		}
+		return nil
+	})
+	report, err := runTaskQueueUserDataSweep(t, env, 100, "--rps", "3")
+	require.NoError(t, err)
+	require.True(t, report.Complete)
+	require.False(t, report.Populate)
+	require.Equal(t, 3, report.RPS)
+	require.Equal(t, int32(2), calls.Load())
 }

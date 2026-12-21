@@ -6188,10 +6188,13 @@ func (x *GetTaskQueueUserDataResponse) GetVersion() int64 {
 }
 
 type ListTaskQueueUserDataEntriesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	PageSize      int32                  `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
-	NextPageToken []byte                 `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace name.
+	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Maximum rows per page. Defaults to 100 and is capped at 1000.
+	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// Opaque continuation from the previous response. Empty for the first page.
+	NextPageToken []byte `protobuf:"bytes,3,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6248,9 +6251,11 @@ func (x *ListTaskQueueUserDataEntriesRequest) GetNextPageToken() []byte {
 }
 
 type ListTaskQueueUserDataEntriesResponse struct {
-	state         protoimpl.MessageState                        `protogen:"open.v1"`
-	Entries       []*ListTaskQueueUserDataEntriesResponse_Entry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
-	NextPageToken []byte                                        `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// All task queue families in this page, including cleared rows.
+	Entries []*ListTaskQueueUserDataEntriesResponse_Entry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	// Empty at the end of the namespace inventory.
+	NextPageToken []byte `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6300,8 +6305,9 @@ func (x *ListTaskQueueUserDataEntriesResponse) GetNextPageToken() []byte {
 }
 
 type VerifyTaskQueueUserDataMigrationRequest struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Namespace string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace name.
+	Namespace string `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// Task queue family name.
 	TaskQueue     string `protobuf:"bytes,2,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -6353,7 +6359,8 @@ func (x *VerifyTaskQueueUserDataMigrationRequest) GetTaskQueue() string {
 }
 
 type VerifyTaskQueueUserDataMigrationResponse struct {
-	state protoimpl.MessageState              `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Outcome of the persisted data comparison.
 	State v14.TaskQueueUserDataMigrationState `protobuf:"varint,1,opt,name=state,proto3,enum=temporal.server.api.enums.v1.TaskQueueUserDataMigrationState" json:"state,omitempty"`
 	// Migrated fields that differ, e.g. "per_type[1]" or "clock". Set only for a mismatch.
 	DifferingFields []string `protobuf:"bytes,2,rep,name=differing_fields,json=differingFields,proto3" json:"differing_fields,omitempty"`
@@ -6361,9 +6368,11 @@ type VerifyTaskQueueUserDataMigrationResponse struct {
 	Legacy *VerifyTaskQueueUserDataMigrationResponse_Snapshot `protobuf:"bytes,3,opt,name=legacy,proto3" json:"legacy,omitempty"`
 	// UserData component of the CHASM execution. Unset when the component is missing.
 	Chasm *VerifyTaskQueueUserDataMigrationResponse_Snapshot `protobuf:"bytes,4,opt,name=chasm,proto3" json:"chasm,omitempty"`
-	// CHASM execution of the task queue family: namespace ID, archetype and business ID.
-	NamespaceId     string `protobuf:"bytes,5,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	ChasmArchetype  string `protobuf:"bytes,6,opt,name=chasm_archetype,json=chasmArchetype,proto3" json:"chasm_archetype,omitempty"`
+	// Namespace ID of the CHASM execution.
+	NamespaceId string `protobuf:"bytes,5,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Archetype of the task queue root.
+	ChasmArchetype string `protobuf:"bytes,6,opt,name=chasm_archetype,json=chasmArchetype,proto3" json:"chasm_archetype,omitempty"`
+	// Task queue family name used as the execution business ID.
 	ChasmBusinessId string `protobuf:"bytes,7,opt,name=chasm_business_id,json=chasmBusinessId,proto3" json:"chasm_business_id,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -7326,12 +7335,10 @@ func (x *ListQueuesResponse_QueueInfo) GetLastMessageId() int64 {
 }
 
 type ListTaskQueueUserDataEntriesResponse_Entry struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	TaskQueue string                 `protobuf:"bytes,1,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
-	// Legacy storage version of the row.
-	Version int64 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
-	// Whether the row holds data that the CHASM migration carries forward. Rows that hold only
-	// retired v1/v2 versioning data, a clock, or empty per-type payloads do not.
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Task queue family name in legacy storage.
+	TaskQueue string `protobuf:"bytes,1,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
+	// Legacy inventory hint only. Even an empty row can have stale data in CHASM.
 	HasMigratedData bool `protobuf:"varint,3,opt,name=has_migrated_data,json=hasMigratedData,proto3" json:"has_migrated_data,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -7374,13 +7381,6 @@ func (x *ListTaskQueueUserDataEntriesResponse_Entry) GetTaskQueue() string {
 	return ""
 }
 
-func (x *ListTaskQueueUserDataEntriesResponse_Entry) GetVersion() int64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
-}
-
 func (x *ListTaskQueueUserDataEntriesResponse_Entry) GetHasMigratedData() bool {
 	if x != nil {
 		return x.HasMigratedData
@@ -7393,7 +7393,8 @@ type VerifyTaskQueueUserDataMigrationResponse_Snapshot struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Per-type payloads keyed by temporal.api.enums.v1.TaskQueueType, without empty payloads.
 	PerType map[int32]*v12.TaskQueueTypeUserData `protobuf:"bytes,1,rep,name=per_type,json=perType,proto3" json:"per_type,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Clock   *v116.HybridLogicalClock             `protobuf:"bytes,2,opt,name=clock,proto3" json:"clock,omitempty"`
+	// Legacy rows may predate the hybrid logical clock.
+	Clock *v116.HybridLogicalClock `protobuf:"bytes,2,opt,name=clock,proto3" json:"clock,omitempty"`
 	// Store-specific CAS version. Legacy and CHASM versions are independent and are not compared.
 	Version       int64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -7965,15 +7966,14 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"#ListTaskQueueUserDataEntriesRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x1b\n" +
 	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12&\n" +
-	"\x0fnext_page_token\x18\x03 \x01(\fR\rnextPageToken\"\xa7\x02\n" +
+	"\x0fnext_page_token\x18\x03 \x01(\fR\rnextPageToken\"\x9c\x02\n" +
 	"$ListTaskQueueUserDataEntriesResponse\x12i\n" +
 	"\aentries\x18\x01 \x03(\v2O.temporal.server.api.adminservice.v1.ListTaskQueueUserDataEntriesResponse.EntryR\aentries\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\x1al\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\x1aa\n" +
 	"\x05Entry\x12\x1d\n" +
 	"\n" +
-	"task_queue\x18\x01 \x01(\tR\ttaskQueue\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\x12*\n" +
-	"\x11has_migrated_data\x18\x03 \x01(\bR\x0fhasMigratedData\"f\n" +
+	"task_queue\x18\x01 \x01(\tR\ttaskQueue\x12*\n" +
+	"\x11has_migrated_data\x18\x03 \x01(\bR\x0fhasMigratedDataJ\x04\b\x02\x10\x03R\aversion\"f\n" +
 	"'VerifyTaskQueueUserDataMigrationRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x1d\n" +
 	"\n" +

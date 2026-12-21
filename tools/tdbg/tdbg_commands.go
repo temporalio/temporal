@@ -1074,7 +1074,7 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 		},
 		{
 			Name: "sweep-user-data",
-			Usage: "Verify nonempty migrated task queue data against CHASM without loading queues. " +
+			Usage: "Verify persisted task queue data against CHASM, including cleared rows, without loading queues. " +
 				"Stop at the first failure and exit nonzero.",
 			Flags: []cli.Flag{
 				&cli.IntFlag{
@@ -1084,7 +1084,7 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 				},
 				&cli.BoolFlag{
 					Name: FlagPopulate,
-					Usage: "Run the full sweep: load nonempty queues through DescribeTaskQueue, check served config, " +
+					Usage: "Run the full sweep: load nonempty queues through DescribeTaskQueue, check served config and deployment data, " +
 						"and reverify storage. Requires the CHASM write gate for population. " +
 						"Matching can seed or repair data on load. Existing drift stops the sweep before loading.",
 				},

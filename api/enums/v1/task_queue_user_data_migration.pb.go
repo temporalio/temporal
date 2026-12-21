@@ -28,7 +28,7 @@ type TaskQueueUserDataMigrationState int32
 
 const (
 	TASK_QUEUE_USER_DATA_MIGRATION_STATE_UNSPECIFIED TaskQueueUserDataMigrationState = 0
-	// Legacy storage holds no migrated data for the family, so nothing is expected in CHASM.
+	// Neither store holds a migrated per-type payload for this family.
 	TASK_QUEUE_USER_DATA_MIGRATION_STATE_EMPTY TaskQueueUserDataMigrationState = 1
 	// The migrated payloads match and the clocks agree when the legacy clock is present.
 	TASK_QUEUE_USER_DATA_MIGRATION_STATE_MATCH TaskQueueUserDataMigrationState = 2

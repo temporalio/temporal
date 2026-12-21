@@ -757,26 +757,32 @@ message GetTaskQueueUserDataResponse {
 }
 
 message ListTaskQueueUserDataEntriesRequest {
+  // Namespace name.
   string namespace = 1;
+  // Maximum rows per page. Defaults to 100 and is capped at 1000.
   int32 page_size = 2;
+  // Opaque continuation from the previous response. Empty for the first page.
   bytes next_page_token = 3;
 }
 
 message ListTaskQueueUserDataEntriesResponse {
   message Entry {
+    reserved 2;
+    reserved "version";
+    // Task queue family name in legacy storage.
     string task_queue = 1;
-    // Legacy storage version of the row.
-    int64 version = 2;
-    // Whether the row holds data that the CHASM migration carries forward. Rows that hold only
-    // retired v1/v2 versioning data, a clock, or empty per-type payloads do not.
+    // Legacy inventory hint only. Even an empty row can have stale data in CHASM.
     bool has_migrated_data = 3;
   }
 
+  // All task queue families in this page, including cleared rows.
   repeated Entry entries = 1;
+  // Empty at the end of the namespace inventory.
   bytes next_page_token = 2;
 }
 
 message VerifyTaskQueueUserDataMigrationRequest {
+  // Namespace name.
   string namespace = 1;
   // Task queue family name.
   string task_queue = 2;
@@ -787,11 +793,13 @@ message VerifyTaskQueueUserDataMigrationResponse {
   message Snapshot {
     // Per-type payloads keyed by temporal.api.enums.v1.TaskQueueType, without empty payloads.
     map<int32, temporal.server.api.persistence.v1.TaskQueueTypeUserData> per_type = 1;
+    // Legacy rows may predate the hybrid logical clock.
     temporal.server.api.clock.v1.HybridLogicalClock clock = 2;
     // Store-specific CAS version. Legacy and CHASM versions are independent and are not compared.
     int64 version = 3;
   }
 
+  // Outcome of the persisted data comparison.
   temporal.server.api.enums.v1.TaskQueueUserDataMigrationState state = 1;
   // Migrated fields that differ, e.g. "per_type[1]" or "clock". Set only for a mismatch.
   repeated string differing_fields = 2;
@@ -799,9 +807,11 @@ message VerifyTaskQueueUserDataMigrationResponse {
   Snapshot legacy = 3;
   // UserData component of the CHASM execution. Unset when the component is missing.
   Snapshot chasm = 4;
-  // CHASM execution of the task queue family: namespace ID, archetype and business ID.
+  // Namespace ID of the CHASM execution.
   string namespace_id = 5;
+  // Archetype of the task queue root.
   string chasm_archetype = 6;
+  // Task queue family name used as the execution business ID.
   string chasm_business_id = 7;
 }
 
