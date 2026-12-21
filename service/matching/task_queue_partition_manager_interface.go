@@ -19,8 +19,9 @@ type (
 		Stop(unloadCause)
 		Namespace() *namespace.Namespace
 		WaitUntilInitialized(context.Context) error
-		// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running.
-		StartSessionWorkerQueueDrain()
+		// StartSessionWorkerQueueDrain persists and starts a drain of this dead multi-session worker's queue unless a
+		// drain is running.
+		StartSessionWorkerQueueDrain() error
 		// ExclusiveWorkerWorkflowID returns the workflow this sticky partition's single-session worker is assigned to, or
 		// "" if none.
 		ExclusiveWorkerWorkflowID() string

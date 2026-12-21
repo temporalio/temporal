@@ -45,6 +45,8 @@ type (
 		FinalGC()
 		// AssignExclusiveWorker persists the workflow this queue's single-session worker is assigned to.
 		AssignExclusiveWorker(workflowID string) error
+		// SetSessionWorkerQueueDraining persists whether this dead multi-session worker's queue is being drained.
+		SetSessionWorkerQueueDraining(draining bool) error
 
 		// TODO(pri): remove
 		getDB() *taskQueueDB

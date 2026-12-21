@@ -342,13 +342,25 @@ func (tm *priTaskMatcher) validateTasks(retrier backoff.Retrier) {
 	}
 }
 
+// sessionWorkerQueueDrainResult is how a session worker queue drain ended.
+type sessionWorkerQueueDrainResult int
+
+const (
+	// sessionWorkerQueueDrainResultDrained: the backlog is empty.
+	sessionWorkerQueueDrainResultDrained sessionWorkerQueueDrainResult = iota
+	// sessionWorkerQueueDrainResultStopped: the drain gave up early, and the queue takes tasks again.
+	sessionWorkerQueueDrainResultStopped
+	// sessionWorkerQueueDrainResultInterrupted: the queue closed part-way, so the drain resumes when it is loaded again.
+	sessionWorkerQueueDrainResultInterrupted
+)
+
 // drainSessionWorkerQueue unbinds each backlog task's workflow from this dead worker in History and drops the task. It
-// calls done(true) once the backlog is empty, or done(false) if the queue closes or History will not release a
-// workflow here (see unbindStopsDrain).
+// calls done once the backlog is empty, the queue closes, or the drain stops early because History will not release a
+// workflow here (see unbindStopsDrain) or the drain rate is 0.
 func (tm *priTaskMatcher) drainSessionWorkerQueue(
 	unbind func(context.Context, *persistencespb.AllocatedTaskInfo) error,
 	isDrained func() bool,
-	done func(drained bool),
+	done func(sessionWorkerQueueDrainResult),
 ) {
 	retrier := tm.newBacklogTaskRetrier()
 	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.SessionWorkerQueueDrainMaxRatePerSecond)
@@ -356,7 +368,11 @@ func (tm *priTaskMatcher) drainSessionWorkerQueue(
 		// A draining queue has no pollers and refuses new tasks, so it would otherwise be unloaded as idle.
 		tm.markAlive()
 		if lim.Wait(tm.tqCtx) != nil {
-			done(false)
+			if tm.tqCtx.Err() != nil {
+				done(sessionWorkerQueueDrainResultInterrupted)
+			} else {
+				done(sessionWorkerQueueDrainResultStopped)
+			}
 			return
 		}
 		// Wake up periodically without a task to check whether the backlog is empty.
@@ -365,11 +381,11 @@ func (tm *priTaskMatcher) drainSessionWorkerQueue(
 		cancel()
 		if res.ctxErr != nil {
 			if res.ctxErrIdx == 0 {
-				done(false)
+				done(sessionWorkerQueueDrainResultInterrupted)
 				return
 			}
 			if isDrained() {
-				done(true)
+				done(sessionWorkerQueueDrainResultDrained)
 				return
 			}
 			continue
@@ -385,7 +401,7 @@ func (tm *priTaskMatcher) drainSessionWorkerQueue(
 			// Retrying would not change History's answer, and the drain keeps the partition loaded, so it would retry
 			// indefinitely. Keep the task and stop; the queue takes tasks again.
 			task.finish(err)
-			done(false)
+			done(sessionWorkerQueueDrainResultStopped)
 			return
 		default:
 			// The task reader retries transient errors in memory and re-spools the task on other errors.

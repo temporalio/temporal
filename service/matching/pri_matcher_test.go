@@ -1789,7 +1789,7 @@ func (s *PriMatcherSuite) TestSessionQueueDrainsAtZeroDispatchRate() {
 				return nil
 			},
 			func() bool { return len(unbound) > 0 },
-			func(done bool) { drained = done },
+			func(result sessionWorkerQueueDrainResult) { drained = result == sessionWorkerQueueDrainResultDrained },
 		)
 
 		require.True(t, drained)

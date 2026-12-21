@@ -3283,18 +3283,20 @@ func (e *matchingEngineImpl) DrainSessionWorkerQueue(
 	if !ns.ActiveInCluster(e.clusterMeta.GetCurrentClusterName()) {
 		return &matchingservice.DrainSessionWorkerQueueResponse{}, nil
 	}
-	// A dead worker's queue is almost always still loaded, so this rarely reads the database. An unload at any point
-	// stops the drain part-way; the drain is best effort.
+	// A dead worker's queue is almost always still loaded, so this rarely reads the database. The drain is persisted on
+	// the queue, so one cut short by an unload resumes the next time the queue is loaded.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, true, loadCauseSessionWorkerQueueDrain)
 	if err == nil {
 		// The queue's exclusive worker assignment is known once it is initialized.
 		err = pm.WaitUntilInitialized(ctx)
 	}
+	if err == nil {
+		err = pm.StartSessionWorkerQueueDrain()
+	}
 	if err != nil {
 		recordSessionWorkerQueueDrain(e.metricsHandler, ns.Name().String(), sessionWorkerQueueDrainStartFailed)
 		return nil, err
 	}
-	pm.StartSessionWorkerQueueDrain()
 	return &matchingservice.DrainSessionWorkerQueueResponse{}, nil
 }
 
@@ -3303,6 +3305,8 @@ const (
 	sessionWorkerQueueDrainCompleted   = "completed"
 	sessionWorkerQueueDrainStopped     = "stopped"
 	sessionWorkerQueueDrainStartFailed = "start_failed"
+	// The queue unloaded part-way; the drain resumes when the queue is loaded again.
+	sessionWorkerQueueDrainInterrupted = "interrupted"
 )
 
 // recordSessionWorkerQueueDrain counts a drain's outcome. Only the namespace is tagged: a worker's queue name is

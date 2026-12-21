@@ -50,6 +50,8 @@ type (
 		otherHasTasks             bool
 		scaleState                *persistencespb.PartitionScaleState
 		exclusiveWorkerAssignment *persistencespb.ExclusiveWorkerAssignment
+		// sessionWorkerQueueDraining is persisted while a dead multi-session worker's queue is drained.
+		sessionWorkerQueueDraining bool
 
 		// used to avoid unnecessary metadata writes:
 		lastChange time.Time // updated when metadata is changed in memory
@@ -142,6 +144,29 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context, workflowID str
 	return nil
 }
 
+// SessionWorkerQueueDraining reports whether this queue is persisted as a dead multi-session worker's queue that is
+// being drained.
+func (db *taskQueueDB) SessionWorkerQueueDraining() bool {
+	db.Lock()
+	defer db.Unlock()
+	return db.sessionWorkerQueueDraining
+}
+
+func (db *taskQueueDB) setSessionWorkerQueueDraining(ctx context.Context, draining bool) error {
+	db.Lock()
+	defer db.Unlock()
+	if db.sessionWorkerQueueDraining == draining {
+		return nil
+	}
+	db.sessionWorkerQueueDraining = draining
+	db.lastChange = time.Now()
+	if err := db.updateTaskQueueLocked(ctx, false); err != nil {
+		db.sessionWorkerQueueDraining = !draining
+		return err
+	}
+	return nil
+}
+
 // RangeID returns the current persistence view of rangeID
 func (db *taskQueueDB) RangeID() int64 {
 	db.Lock()
@@ -224,6 +249,7 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 		)
 		db.scaleState = response.TaskQueueInfo.PartitionScaleState
 		db.exclusiveWorkerAssignment = response.TaskQueueInfo.GetExclusiveWorkerAssignment()
+		db.sessionWorkerQueueDraining = response.TaskQueueInfo.GetSessionWorkerQueueDraining()
 		err := db.updateTaskQueueLocked(ctx, true)
 		if err != nil {
 			db.rangeID = 0
@@ -843,17 +869,18 @@ func (db *taskQueueDB) cachedQueueInfo() *persistencespb.TaskQueueInfo {
 		infos[i] = &db.subqueues[i].SubqueueInfo
 	}
 	info := &persistencespb.TaskQueueInfo{
-		NamespaceId:               db.queue.NamespaceId(),
-		Name:                      db.queue.PersistenceName(),
-		TaskType:                  db.queue.TaskType(),
-		Kind:                      db.queue.Partition().Kind(),
-		AckLevel:                  db.subqueues[subqueueZero].AckLevel, // backwards compatibility
-		LastUpdateTime:            timestamp.TimeNowPtrUtc(),
-		ApproximateBacklogCount:   db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
-		Subqueues:                 infos,
-		OtherHasTasks:             db.otherHasTasks,
-		PartitionScaleState:       db.scaleState,
-		ExclusiveWorkerAssignment: db.exclusiveWorkerAssignment,
+		NamespaceId:                db.queue.NamespaceId(),
+		Name:                       db.queue.PersistenceName(),
+		TaskType:                   db.queue.TaskType(),
+		Kind:                       db.queue.Partition().Kind(),
+		AckLevel:                   db.subqueues[subqueueZero].AckLevel, // backwards compatibility
+		LastUpdateTime:             timestamp.TimeNowPtrUtc(),
+		ApproximateBacklogCount:    db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
+		Subqueues:                  infos,
+		OtherHasTasks:              db.otherHasTasks,
+		PartitionScaleState:        db.scaleState,
+		ExclusiveWorkerAssignment:  db.exclusiveWorkerAssignment,
+		SessionWorkerQueueDraining: db.sessionWorkerQueueDraining,
 	}
 	// Retain metadata for assigned exclusive workers so queue reloads cannot allow
 	// the same destination to acquire another workflow, even after its workflow completes.

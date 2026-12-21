@@ -82,6 +82,10 @@ message TaskQueueInfo {
   PartitionScaleState partition_scale_state = 11;
 
   ExclusiveWorkerAssignment exclusive_worker_assignment = 12;
+
+  // Set on a dead multi-session worker's sticky queue while its backlog is drained, so a drain cut short by an unload
+  // resumes when the queue is loaded again. Cleared once the drain empties the queue or stops early.
+  bool session_worker_queue_draining = 13;
 }
 
 // Written to a single-session worker's sticky queue when the worker acquires a workflow, or when a task is added for

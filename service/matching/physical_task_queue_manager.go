@@ -908,7 +908,7 @@ func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause un
 	c.partitionMgr.unloadPhysicalQueue(c, unloadCause)
 }
 
-func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
+func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(sessionWorkerQueueDrainResult)) {
 	backlogDrained := func() bool {
 		for _, status := range c.backlogMgr.InternalStatus() {
 			if !status.GetBacklogDrained() {
@@ -1111,6 +1111,14 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 
 func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
 	return c.backlogMgr.getDB().ExclusiveWorkerWorkflowID()
+}
+
+func (c *physicalTaskQueueManagerImpl) SessionWorkerQueueDraining() bool {
+	return c.backlogMgr.getDB().SessionWorkerQueueDraining()
+}
+
+func (c *physicalTaskQueueManagerImpl) SetSessionWorkerQueueDraining(draining bool) error {
+	return c.backlogMgr.SetSessionWorkerQueueDraining(draining)
 }
 
 func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {

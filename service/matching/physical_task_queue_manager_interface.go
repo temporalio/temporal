@@ -66,8 +66,13 @@ type (
 		GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus
 		UnloadFromPartitionManager(unloadCause)
 		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
-		// whether it emptied.
-		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// how the drain ended.
+		DrainSessionWorkerQueueAsync(onDone func(sessionWorkerQueueDrainResult))
+		// SessionWorkerQueueDraining reports whether this queue is persisted as being drained.
+		SessionWorkerQueueDraining() bool
+		// SetSessionWorkerQueueDraining persists whether this dead multi-session worker's queue is being drained, so a
+		// drain cut short by an unload resumes on the next load.
+		SetSessionWorkerQueueDraining(draining bool) error
 		// UnbindSession asks History to unbind the task's workflow from this queue's multi-session worker.
 		UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error
 		// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker is assigned to, or "" if none.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -8428,6 +8429,8 @@ with the exclusive directive only to skip the bound-worker liveness check; their
  5. A drain rate of 0 stops the drain before any unbind: the task stays queued.
  6. An exclusively assigned queue is left alone: its tasks wait for the single-session worker's replacement, so nothing
     is unbound or dropped and new tasks are still admitted.
+ 7. A drain cut short by an unload stays persisted on the queue: the next load resumes it, refuses new tasks, and
+    clears the persisted drain once the queue is empty.
 */
 func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 	addTask := func(ctx context.Context, tv *testvars.TestVars, taskType enumspb.TaskQueueType) error {
@@ -8557,6 +8560,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 			require.NotNil(t, pm)
 			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			require.False(t, queue.SessionWorkerQueueDraining(), "a stopped drain is not resumed on the next load")
 			require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
 		})
@@ -8594,6 +8598,75 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 		require.NotNil(t, pm)
 		queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
 		require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+	})
+
+	s.Run("unload resumes the drain on the next load", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		metricsHandler := metricstest.NewCaptureHandler()
+		capture := metricsHandler.StartCapture()
+		defer metricsHandler.StopCapture(capture)
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.metricsHandler = metricsHandler
+		s.matchingEngine.Start()
+		taskType := enumspb.TASK_QUEUE_TYPE_ACTIVITY
+		require.NoError(t, addTask(ctx, tv, taskType))
+		partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+		unbindReq := &historyservice.UnbindSessionRequest{
+			NamespaceId: tv.NamespaceID().String(), Execution: tv.WorkflowExecution(), WorkerQueue: tv.StickyTaskQueue().GetName(),
+		}
+		outcomes := func() []string {
+			var out []string
+			for _, r := range capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name()) {
+				out = append(out, r.Tags["outcome"])
+			}
+			return out
+		}
+
+		// The first unbind is still in flight when the queue unloads.
+		unbinding := make(chan struct{})
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(unbindReq)).DoAndReturn(
+			func(ctx context.Context, _ *historyservice.UnbindSessionRequest, _ ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+				close(unbinding)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, taskType),
+		})
+		require.NoError(t, err)
+		await.Rcv(t, unbinding)
+		require.True(t, s.matchingEngine.unloadTaskQueuePartitionByKey(partition, nil, unloadCauseForce))
+		await.RequireTrue(t, func() bool { return slices.Contains(outcomes(), sessionWorkerQueueDrainInterrupted) }, await.PollFixed(50*time.Millisecond))
+
+		// Loading the queue again resumes the drain: new tasks are refused, and the queued task is unbound.
+		release := make(chan struct{})
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(unbindReq)).DoAndReturn(
+			func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+				<-release
+				return &historyservice.UnbindSessionResponse{}, nil
+			})
+		pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseTask)
+		require.NoError(t, err)
+		await.RequireTrue(t, func() bool {
+			return pm.(*taskQueuePartitionManagerImpl).sessionWorkerQueueDraining.Load()
+		}, await.PollFixed(50*time.Millisecond))
+		require.ErrorAs(t, addTask(ctx, tv, taskType), new(*serviceerrors.StickyWorkerUnavailable))
+		queueKey := pm.(*taskQueuePartitionManagerImpl).defaultQueue().QueueKey()
+
+		close(release)
+		await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, await.PollFixed(50*time.Millisecond))
+		require.Equal(t, []string{sessionWorkerQueueDrainInterrupted, sessionWorkerQueueDrainCompleted}, outcomes())
+		require.Zero(t, s.v1TaskManager.getTaskCount(queueKey)+s.fairTaskManager.getTaskCount(queueKey))
+
+		// The drain is cleared, so the next load does not drain the queue again.
+		pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseTask)
+		require.NoError(t, err)
+		require.NoError(t, pm.WaitUntilInitialized(ctx))
+		require.False(t, pm.(*taskQueuePartitionManagerImpl).defaultQueue().SessionWorkerQueueDraining())
+		require.NoError(t, addTask(ctx, tv, taskType))
 	})
 
 	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {

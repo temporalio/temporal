@@ -263,6 +263,7 @@ func (pm *taskQueuePartitionManagerImpl) initialize() (retErr error) {
 	// loaded. We're in a separate goroutine in initialize() so we can do it here.
 	if defaultQ.WaitUntilInitialized(pm.initCtx) == nil {
 		pm.ForceLoadAllChildPartitions()
+		pm.resumeSessionWorkerQueueDrain(defaultQ)
 	}
 
 	return nil
@@ -2119,30 +2120,73 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 	unloadedDbq.ReprocessRedirectedTasksAfterStop()
 }
 
-// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The partition
+// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The drain is
+// persisted before it starts, so a drain cut short by an unload resumes when the queue is loaded again. The partition
 // unloads once drained, and takes tasks again if the drain stops early.
-func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
+func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() error {
 	if pm.ExclusiveWorkerWorkflowID() != "" {
 		// A queue assigned to a single-session worker is never drained: it is named after the worker's stable identity,
 		// and its tasks wait for a worker with that identity to poll it again.
-		return
+		return nil
 	}
 	dbq := pm.defaultQueue()
 	if dbq == nil {
+		return errDefaultQueueNotInit
+	}
+	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
+		return nil
+	}
+	if err := dbq.SetSessionWorkerQueueDraining(true); err != nil {
+		pm.sessionWorkerQueueDraining.Store(false)
+		return err
+	}
+	pm.runSessionWorkerQueueDrain(dbq)
+	return nil
+}
+
+// resumeSessionWorkerQueueDrain restarts a drain that was persisted on this queue before it was last unloaded. A
+// standby cluster leaves the drain for the active one; the marker stays, so a load after failover resumes it.
+func (pm *taskQueuePartitionManagerImpl) resumeSessionWorkerQueueDrain(dbq physicalTaskQueueManager) {
+	if pm.partition.Kind() != enumspb.TASK_QUEUE_KIND_STICKY || !dbq.SessionWorkerQueueDraining() {
+		return
+	}
+	if dbq.ExclusiveWorkerWorkflowID() != "" {
+		return
+	}
+	if active, err := pm.isActiveInCluster(); err != nil || !active {
 		return
 	}
 	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
 		return
 	}
-	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
-		if drained {
-			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
+	pm.logger.Info("Resuming session worker queue drain")
+	pm.runSessionWorkerQueueDrain(dbq)
+}
+
+func (pm *taskQueuePartitionManagerImpl) runSessionWorkerQueueDrain(dbq physicalTaskQueueManager) {
+	nsName := pm.ns.Name().String()
+	dbq.DrainSessionWorkerQueueAsync(func(result sessionWorkerQueueDrainResult) {
+		switch result {
+		case sessionWorkerQueueDrainResultDrained:
+			// If clearing fails, the next load resumes the drain, finds nothing left, and clears it then.
+			pm.clearSessionWorkerQueueDrain(dbq)
+			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, nsName, sessionWorkerQueueDrainCompleted)
 			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
-			return
+		case sessionWorkerQueueDrainResultInterrupted:
+			// The queue is unloading. The drain stays persisted and resumes on the next load.
+			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, nsName, sessionWorkerQueueDrainInterrupted)
+		default:
+			pm.clearSessionWorkerQueueDrain(dbq)
+			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, nsName, sessionWorkerQueueDrainStopped)
+			pm.sessionWorkerQueueDraining.Store(false)
 		}
-		recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainStopped)
-		pm.sessionWorkerQueueDraining.Store(false)
 	})
+}
+
+func (pm *taskQueuePartitionManagerImpl) clearSessionWorkerQueueDrain(dbq physicalTaskQueueManager) {
+	if err := dbq.SetSessionWorkerQueueDraining(false); err != nil {
+		pm.logger.Warn("Failed to clear the persisted session worker queue drain", tag.Error(err))
+	}
 }
 
 func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerWorkflowID() string {

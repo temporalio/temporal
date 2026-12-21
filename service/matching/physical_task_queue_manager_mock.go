@@ -119,7 +119,7 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) DispatchQueryTask(ctx, task 
 }
 
 // DrainSessionWorkerQueueAsync mocks base method.
-func (m *MockphysicalTaskQueueManager) DrainSessionWorkerQueueAsync(onDone func(bool)) {
+func (m *MockphysicalTaskQueueManager) DrainSessionWorkerQueueAsync(onDone func(sessionWorkerQueueDrainResult)) {
 	m.ctrl.T.Helper()
 	m.ctrl.Call(m, "DrainSessionWorkerQueueAsync", onDone)
 }
@@ -355,6 +355,34 @@ func (m *MockphysicalTaskQueueManager) ReprocessRedirectedTasksAfterStop() {
 func (mr *MockphysicalTaskQueueManagerMockRecorder) ReprocessRedirectedTasksAfterStop() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReprocessRedirectedTasksAfterStop", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).ReprocessRedirectedTasksAfterStop))
+}
+
+// SessionWorkerQueueDraining mocks base method.
+func (m *MockphysicalTaskQueueManager) SessionWorkerQueueDraining() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SessionWorkerQueueDraining")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// SessionWorkerQueueDraining indicates an expected call of SessionWorkerQueueDraining.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) SessionWorkerQueueDraining() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SessionWorkerQueueDraining", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).SessionWorkerQueueDraining))
+}
+
+// SetSessionWorkerQueueDraining mocks base method.
+func (m *MockphysicalTaskQueueManager) SetSessionWorkerQueueDraining(draining bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetSessionWorkerQueueDraining", draining)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetSessionWorkerQueueDraining indicates an expected call of SetSessionWorkerQueueDraining.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) SetSessionWorkerQueueDraining(draining any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSessionWorkerQueueDraining", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).SetSessionWorkerQueueDraining), draining)
 }
 
 // SetupDraining mocks base method.

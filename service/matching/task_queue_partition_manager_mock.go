@@ -397,9 +397,11 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) Start() *gomock.Call {
 }
 
 // StartSessionWorkerQueueDrain mocks base method.
-func (m *MocktaskQueuePartitionManager) StartSessionWorkerQueueDrain() {
+func (m *MocktaskQueuePartitionManager) StartSessionWorkerQueueDrain() error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "StartSessionWorkerQueueDrain")
+	ret := m.ctrl.Call(m, "StartSessionWorkerQueueDrain")
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // StartSessionWorkerQueueDrain indicates an expected call of StartSessionWorkerQueueDrain.

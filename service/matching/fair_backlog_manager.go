@@ -384,10 +384,24 @@ func (c *fairBacklogManagerImpl) InternalStatus() []*taskqueuespb.InternalTaskQu
 }
 
 func (c *fairBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	return c.writeQueueMetadata(func(ctx context.Context) error {
+		return c.db.assignExclusiveWorker(ctx, workflowID)
+	})
+}
+
+func (c *fairBacklogManagerImpl) SetSessionWorkerQueueDraining(draining bool) error {
+	return c.writeQueueMetadata(func(ctx context.Context) error {
+		return c.db.setSessionWorkerQueueDraining(ctx, draining)
+	})
+}
+
+// writeQueueMetadata retries a metadata write on transient errors. The queue unloads if the write fails without a
+// definite answer.
+func (c *fairBacklogManagerImpl) writeQueueMetadata(write func(context.Context) error) error {
 	err := backoff.ThrottleRetryContext(c.tqCtx, func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, ioTimeout)
 		defer cancel()
-		return c.db.assignExclusiveWorker(ctx, workflowID)
+		return write(ctx)
 	}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
 	if err == nil {
 		return nil
@@ -399,7 +413,7 @@ func (c *fairBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error 
 	if c.signalIfFatal(err) {
 		return err
 	}
-	// The write may have persisted even though it failed, so the queue reloads to read the assignment from
+	// The write may have persisted even though it failed, so the queue reloads to read its metadata from
 	// persistence. Skip the final update, which would overwrite it with the in-memory state.
 	c.logger.Error("Persistent store operation failure",
 		tag.StoreOperationUpdateTaskQueue,

@@ -1971,7 +1971,7 @@ var (
 	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",
-		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),
+		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early and the queue takes tasks again), interrupted (the queue unloaded part-way; the drain resumes on its next load), or start_failed."),
 	)
 
 	// Continue-as-new
