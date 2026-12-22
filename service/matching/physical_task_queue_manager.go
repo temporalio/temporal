@@ -121,7 +121,7 @@ var (
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
-	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
+	SkipSyncMatch = failpoint.NewSwitch("matching.skip_sync_match",
 		"Skips sync match optimization, always sends tasks through backlog")
 )
 

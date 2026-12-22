@@ -17,8 +17,8 @@ var (
 
 // DeclareError makes err nameable by the rules of the data form and returns it unchanged. Declare
 // an error at package level, next to the code that owns it, with a name that starts with the owner,
-// such as "persistence.Timeout". It panics on an empty name, a name with "*", a name that is
-// already declared, and an error that no Rule accepts.
+// such as "persistence.timeout". It panics on an invalid name, a name that is already declared,
+// and an error that no Rule accepts.
 func DeclareError(name string, err error) error {
 	if name == "" {
 		//nolint:forbidigo // an empty error name is a programming error
@@ -27,6 +27,10 @@ func DeclareError(name string, err error) error {
 	if strings.Contains(name, "*") {
 		//nolint:forbidigo // a name with a wildcard is a programming error
 		panic(fmt.Sprintf("failpoint: error name %q contains \"*\"", name))
+	}
+	if !validDeclaredName.MatchString(name) {
+		//nolint:forbidigo // an invalid error name is a programming error
+		panic(fmt.Sprintf("failpoint: error name %q must be lowercase and dot-separated (%s)", name, declaredNamePattern))
 	}
 	if problem := errorValueProblem(err); problem != "" {
 		//nolint:forbidigo // an error that no rule accepts is a programming error

@@ -66,7 +66,7 @@ func (s *wrapperSuite) TestKeys() {
 }
 
 func (s *wrapperSuite) TestAfterCollision() {
-	name := "wrapper.collision." + uuid.NewString()
+	name := fmt.Sprintf("wrapper.collision.%x", [16]byte(uuid.New()))
 	after := failpoint.NewFaultKey(name+".after", "a test fault key")
 	s.PanicsWithValue(fmt.Sprintf("failpoint: duplicate key %q", name+".after"), func() {
 		failpoint.NewWrapper(name, "the test call")
@@ -97,12 +97,13 @@ func (s *wrapperSuite) TestWrapperNameCollisions() {
 	})
 }
 
-func (s *wrapperSuite) TestNewWrapperRejectsEmptyInput() {
+func (s *wrapperSuite) TestNewWrapperRejectsInvalidInput() {
 	for _, tc := range []struct {
 		test, name, call, message string
 	}{
 		{test: "empty name", call: "the test call", message: "failpoint: empty key name"},
 		{test: "empty call", name: "wrapper.emptycall", message: `failpoint: key "wrapper.emptycall" has no description`},
+		{test: "uppercase name", name: "wrapper.Upper", call: "the test call", message: `failpoint: key "wrapper.Upper" must be lowercase and dot-separated (^[a-z0-9_]+(\.[a-z0-9_]+)*$)`},
 	} {
 		s.Run(tc.test, func(s *wrapperSuite) {
 			s.PanicsWithValue(tc.message, func() { failpoint.NewWrapper(tc.name, tc.call) })
