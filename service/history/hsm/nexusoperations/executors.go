@@ -33,10 +33,12 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/resource"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 )
 
@@ -71,7 +73,7 @@ type TaskExecutorOptions struct {
 	HTTPTraceProvider      commonnexus.HTTPClientTraceProvider
 	HistoryClient          resource.HistoryClient
 	ChasmRegistry          *chasm.Registry
-	TestHooks              testhooks.TestHooks
+	FailpointRegistry      *failpoint.Registry
 	LinkValidator          commonlinks.Validator
 }
 
@@ -689,10 +691,15 @@ func (e taskExecutor) executeOperationTimeout(node *hsm.Node, timeoutType enumsp
 	return nil
 }
 
+var NexusRetainTimedOutOperation = testonlyfailpoint.NewValueKey[bool]("history.nexus.retain_timed_out_operation", "Retain timed-out Nexus operation nodes.")
+
 func (e taskExecutor) deleteTimedOutOperation(node *hsm.Node) error {
 	// Tests can retain timeout nodes to reproduce executions persisted by older servers.
-	if retain, _ := testhooks.Get(e.TestHooks, testhooks.NexusRetainTimedOutOperation, namespace.Name(node.NamespaceName())); retain {
-		return nil
+	if testonlyfailpoint.Enabled {
+		retain, _ := NexusRetainTimedOutOperation.Execute(context.Background(), e.FailpointRegistry, failpointscope.NamespaceName.Is(namespace.Name(node.NamespaceName())))
+		if retain {
+			return nil
+		}
 	}
 	return node.Parent.DeleteChild(node.Key)
 }
