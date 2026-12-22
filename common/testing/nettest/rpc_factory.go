@@ -42,6 +42,10 @@ func (f *RPCFactory) CreateRemoteFrontendGRPCConnection(rpcAddress string) *grpc
 	return f.dial(rpcAddress)
 }
 
+func (f *RPCFactory) CreateRemoteFrontendGRPCConnectionPool(rpcAddress string) grpc.ClientConnInterface {
+	return f.dial(rpcAddress)
+}
+
 func (f *RPCFactory) CreateLocalFrontendGRPCConnection() *grpc.ClientConn {
 	return f.dial(f.listener.Addr().String())
 }

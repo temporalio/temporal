@@ -6,17 +6,19 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/failpoint"
 )
 
 func TestHooksDisabled(t *testing.T) {
 	t.Parallel()
 
-	hooks := NewTestHooks()
+	registry := failpoint.NewRegistry()
 	key := NewKey[int, string]()
-	value, ok := Get(hooks, key, "scope")
+	value, ok := Get(registry, key, "scope")
 	require.Zero(t, value)
 	require.False(t, ok)
-	require.Panics(t, func() { Set(hooks, key, 42, "scope") })
+	Call(registry, NewKey[func(), string](), "scope")
+	require.Panics(t, func() { Set(registry, key, 42, "scope") })
 }
 
 func TestHookDisabled(t *testing.T) {
@@ -24,8 +26,8 @@ func TestHookDisabled(t *testing.T) {
 
 	var hook Hook
 	require.Panics(t, func() { NewHook(NewGlobalKey[int](), 42) })
-	require.Panics(t, func() { hook.Scope() })
-	require.Panics(t, func() { hook.Apply(NewTestHooks(), GlobalScope) })
+	require.Panics(t, func() { hook.ScopeOf() })
+	require.Panics(t, func() { hook.Apply(nil, GlobalScope) })
 }
 
 func TestEnabled(t *testing.T) { //nolint:parallelsuitelint // Enabled is a package variable that no other test changes

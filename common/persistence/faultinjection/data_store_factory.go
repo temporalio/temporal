@@ -3,12 +3,14 @@ package faultinjection
 import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/testx/failpoint"
 )
 
 type (
 	FaultInjectionDataStoreFactory struct {
 		baseFactory persistence.DataStoreFactory
 		fiConfig    *config.FaultInjection
+		registry    *failpoint.Registry
 
 		taskStore          persistence.TaskStore
 		fairTaskStore      persistence.TaskStore
@@ -22,13 +24,20 @@ type (
 	}
 )
 
+// NewFaultInjectionDatastoreFactory tries the registry's failpoints, the configured callback,
+// then YAML faults. The registry can be nil.
 func NewFaultInjectionDatastoreFactory(
 	fiConfig *config.FaultInjection,
 	baseFactory persistence.DataStoreFactory,
+	registry *failpoint.Registry,
 ) *FaultInjectionDataStoreFactory {
+	if fiConfig == nil {
+		fiConfig = &config.FaultInjection{}
+	}
 	return &FaultInjectionDataStoreFactory{
 		baseFactory: baseFactory,
 		fiConfig:    fiConfig,
+		registry:    registry,
 	}
 }
 
@@ -197,10 +206,10 @@ func (d *FaultInjectionDataStoreFactory) NewNexusEndpointStore() (persistence.Ne
 	return d.nexusEndpointStore, nil
 }
 
-func (d *FaultInjectionDataStoreFactory) storeFaultInjector(storeName config.DataStoreName) (faultGenerator, bool) {
-	storeConfig, ok := d.fiConfig.Targets.DataStores[storeName]
-	if !ok {
-		storeConfig = config.FaultInjectionDataStoreConfig{}
-	}
-	return newStoreFaultInjector(storeName, &storeConfig, d.fiConfig.Injector)
+func (d *FaultInjectionDataStoreFactory) storeFaultInjector(storeName config.DataStoreName) (*storeFaultInjector, bool) {
+	storeConfig := d.fiConfig.Targets.DataStores[storeName]
+	//nolint:staticcheck // Preserve support for the legacy config callback.
+	otherInjection := d.fiConfig.Injector != nil || len(storeConfig.Methods) > 0
+	//nolint:staticcheck // Preserve support for the legacy config callback.
+	return newStoreFaultInjector(storeName, &storeConfig, failpointFaultInjector(d.registry, otherInjection), d.fiConfig.Injector)
 }

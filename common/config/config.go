@@ -313,6 +313,8 @@ type (
 		Targets FaultInjectionTargets `yaml:"targets"`
 
 		// Injector optionally injects faults using runtime code instead of static YAML config.
+		//
+		// Deprecated: Use a failpoint, see faultinjection.FailpointWrapper in common/persistence/faultinjection.
 		Injector FaultInjector `yaml:"-" json:"-"`
 	}
 
@@ -680,6 +682,8 @@ type (
 	JWTKeyProvider struct {
 		KeySourceURIs   []string      `yaml:"keySourceURIs"`
 		RefreshInterval time.Duration `yaml:"refreshInterval"`
+		// FetchTimeout bounds each request for a key set. Defaults to 30s when not set.
+		FetchTimeout time.Duration `yaml:"fetchTimeout"`
 	}
 	// @@@SNIPEND
 )

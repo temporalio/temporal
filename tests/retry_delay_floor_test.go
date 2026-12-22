@@ -203,7 +203,7 @@ func (s *NamespaceInterceptorTestSuite) TestRetryDelayFloorHTTPAPI() {
 	var retryStatusBody []byte
 	sawNonRejectedResponse := false
 	for range numRequests {
-		result := <-responses
+		result := s.Rcv(responses)
 		s.NoError(result.err)
 		if result.statusCode == http.StatusTooManyRequests {
 			retryStatusBody = result.body

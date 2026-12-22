@@ -41,6 +41,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
@@ -53,6 +54,7 @@ import (
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -3927,7 +3929,7 @@ func testResetWithAdditionalCallback(s *ScheduleCHASMSuite, enableCHASMCallbacks
 	select {
 	case completion := <-ch.requestCh:
 		s.Equal(nexus.OperationStateSucceeded, completion.State)
-		ch.requestCompleteCh <- nil
+		s.Snd(ch.requestCompleteCh, nil)
 	case <-time.After(10 * time.Second):
 		s.Fail("timeout waiting for second callback to be delivered")
 	}
@@ -6688,21 +6690,22 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 			capture := env.StartNamespaceMetricCapture()
 			logs := env.StartNamespaceLogCapture()
 			sid, wid, wt := testcore.RandomizeStr("aps-recovery"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
-			var runs, rejected atomic.Int32
+			var runs atomic.Int32
 			var firstRequestID atomic.Value
 			firstRequestID.Store("")
 			env.registerCountingWorkflow(wt, &runs)
-			env.InjectRequestFault(func(req any) error {
-				if request, ok := req.(*workflowservice.StartWorkflowExecutionRequest); ok {
-					firstRequestID.CompareAndSwap("", request.RequestId)
-					if request.RequestId != firstRequestID.Load().(string) {
-						return nil
-					}
-					rejected.Add(1)
-					return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"}
-				}
-				return nil
-			})
+			// Reject every start-workflow request that carries the ID of the first one, with an APS limit.
+			startFailpoint := env.InjectFailpoint(
+				grpcfaults.UnaryCall.Before(),
+				testcore.OnEndpoint(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
+			)
+			startFailpoint.Return(
+				&serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"},
+				failpoint.When(func(request *workflowservice.StartWorkflowExecutionRequest) bool {
+					firstRequestID.CompareAndSwap("", request.GetRequestId())
+					return request.GetRequestId() == firstRequestID.Load().(string)
+				}),
+			)
 			first := time.Now().UTC().Truncate(time.Second).Add(3 * time.Second)
 			second := first.Add(20 * time.Second)
 			sched := &schedulepb.Schedule{
@@ -6728,7 +6731,7 @@ func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 					return false
 				}), "expected the terminal retry-exhaustion log")
 			}, await.Timeout(30*time.Second))
-			require.GreaterOrEqual(t, rejected.Load(), int32(chasmscheduler.InvokerMaxStartAttempts))
+			require.GreaterOrEqual(t, startFailpoint.TotalFires(), int64(chasmscheduler.InvokerMaxStartAttempts))
 
 			// The later occurrence must start without a patch/update waking the
 			// schedule, while the original request remains permanently rejected.

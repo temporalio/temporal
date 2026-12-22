@@ -1032,7 +1032,7 @@ func (s *mutableStateSuite) TestTimeSkippingConfigUpdatedMetric() {
 		s.Require().NoError(err)
 		recordings := capture.Snapshot()[metrics.ExecutionTimeSkippingConfigUpdatedCounter.Name()]
 		s.Require().Len(recordings, 1)
-		s.requireTimeSkippingRecording(recordings[0], chasm.WorkflowComponentName)
+		s.requireTimeSkippingRecording(recordings[0], chasm.WorkflowArchetype)
 
 		s.Require().NoError(s.mutableState.ApplyWorkflowExecutionOptionsUpdatedEvent(event))
 		s.Len(capture.Snapshot()[metrics.ExecutionTimeSkippingConfigUpdatedCounter.Name()], 1)
@@ -2345,7 +2345,7 @@ func (s *mutableStateSuite) TestWorkflowTimeSkippingTransitionedMetric() {
 	s.Require().NoError(err)
 	recordings := capture.Snapshot()[metrics.ExecutionTimeSkippingTransitionedCounter.Name()]
 	s.Require().Len(recordings, 1)
-	s.requireTimeSkippingRecording(recordings[0], chasm.WorkflowComponentName)
+	s.requireTimeSkippingRecording(recordings[0], chasm.WorkflowArchetype)
 
 	// replaying the event must not record the metric again
 	s.Require().NoError(s.mutableState.ApplyWorkflowExecutionTimeSkippingTransitionedEvent(ctx, event))

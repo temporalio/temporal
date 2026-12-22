@@ -1063,8 +1063,8 @@ func (m *workflowTaskStateMachine) failWorkflowTask(
 	m.recordTimeoutTasksForDeletion(currentWorkflowTask)
 
 	// Ordinary sticky failures get one retry on the normal queue before creating a transient task.
-	// Bound workflows keep their binding and increment attempts: an exclusive binding never changes, and a
-	// non-exclusive binding moves only when its worker is gone.
+	// Bound workflows keep their binding and increment attempts: a binding is only released once Matching reports its
+	// worker unavailable.
 	if m.ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure) {
 		incrementAttempt = false
 	}
