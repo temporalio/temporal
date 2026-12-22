@@ -33,24 +33,44 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 	fireTime := time.Unix(100, 0).UTC()
 	validBlob, err := serializer.SerializeTask(&tasks.UserTimerTask{TaskID: 1, VisibilityTimestamp: fireTime})
 	require.NoError(t, err)
-	storeResponse := &p.InternalGetHistoryTasksResponse{
-		Tasks: []p.InternalHistoryTask{
-			{Key: tasks.NewKey(fireTime, 1), Blob: validBlob},
-			{Key: tasks.NewKey(fireTime, 2), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{0xff}}},
-			{Key: tasks.NewKey(fireTime, 3), Blob: &commonpb.DataBlob{EncodingType: enumspb.EncodingType(123), Data: []byte{0x80}}},
-			// A valid protobuf with an unknown task type produces an unrelated error.
-			{Key: tasks.NewKey(fireTime, 4), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3}},
-		},
+	historyTasks := []p.InternalHistoryTask{
+		{Key: tasks.NewKey(fireTime, 1), Blob: validBlob},
+		{Key: tasks.NewKey(fireTime, 2), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{0xff}}},
+		{Key: tasks.NewKey(fireTime, 3), Blob: validBlob},
+		{Key: tasks.NewKey(fireTime, 4), Blob: &commonpb.DataBlob{EncodingType: enumspb.EncodingType(123), Data: []byte{0x80}}},
+		{Key: tasks.NewKey(fireTime, 5), Blob: validBlob},
 	}
+	validTasks := []tasks.Task{
+		&tasks.UserTimerTask{TaskID: 1, VisibilityTimestamp: fireTime},
+		&tasks.UserTimerTask{TaskID: 3, VisibilityTimestamp: fireTime},
+		&tasks.UserTimerTask{TaskID: 5, VisibilityTimestamp: fireTime},
+	}
+	pageToken := []byte("next-page")
 
 	for _, tc := range []struct {
 		name        string
 		skip        bool
+		storeTasks  []p.InternalHistoryTask
 		errorTarget any
+		response    *p.GetHistoryTasksResponse
 		loggedTasks int
 	}{
-		{name: "log only", errorTarget: new(*serialization.DeserializationError), loggedTasks: 1},
-		{name: "skip corruption", skip: true, errorTarget: new(*serviceerror.Internal), loggedTasks: 2},
+		{
+			name: "log only", storeTasks: historyTasks,
+			errorTarget: new(*serialization.DeserializationError), loggedTasks: 1,
+		},
+		{
+			name: "return valid tasks between and after corrupt tasks", skip: true, storeTasks: historyTasks,
+			response: &p.GetHistoryTasksResponse{Tasks: validTasks, NextPageToken: pageToken}, loggedTasks: 2,
+		},
+		{
+			name: "return unrelated error", skip: true,
+			// A valid protobuf with an unknown task type produces an unrelated error.
+			storeTasks: append(historyTasks, p.InternalHistoryTask{
+				Key: tasks.NewKey(fireTime, 6), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3},
+			}),
+			errorTarget: new(*serviceerror.Internal), loggedTasks: 2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -63,11 +83,17 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 				ShardID: 1, TaskCategory: tasks.CategoryTimer,
 				ExclusiveMaxTaskKey: tasks.NewKey(fireTime.Add(time.Second), 0),
 			}
-			store.EXPECT().GetHistoryTasks(gomock.Any(), request).Return(storeResponse, nil)
+			store.EXPECT().GetHistoryTasks(gomock.Any(), request).Return(&p.InternalGetHistoryTasksResponse{
+				Tasks: tc.storeTasks, NextPageToken: pageToken,
+			}, nil)
 
 			response, err := manager.GetHistoryTasks(t.Context(), request)
-			require.ErrorAs(t, err, tc.errorTarget)
-			require.Nil(t, response)
+			if tc.errorTarget != nil {
+				require.ErrorAs(t, err, tc.errorTarget)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.response, response)
 			require.Equal(t, tc.loggedTasks, logs.Len())
 		})
 	}
