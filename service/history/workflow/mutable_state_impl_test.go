@@ -12795,8 +12795,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		s.Assertions = originalAssertions
 	}()
 
-	// Automatic pause rules must use the CHASM activity's current attempt, not the parent's stored attempt.
-	s.Run("PauseRuleUsesCurrentAttempt", func() {
+	s.Run("PauseRuleUsesCurrentAttemptAndTaskQueue", func() {
 		r := require.New(s.T())
 		s.Assertions = r
 
@@ -12807,6 +12806,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 
 		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
 		ai := s.scheduleAndStartActivity("embedded")
+		originalQueue := ai.GetTaskQueue()
 		s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
 			&persistencespb.NamespaceInfo{
 				Id:   s.namespaceEntry.ID().String(),
@@ -12816,7 +12816,9 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 				"attempt-limit": {Spec: &rulespb.WorkflowRuleSpec{
 					Id: "attempt-limit",
 					Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{
-						ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 3"},
+						ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{
+							Predicate: "Attempts = 3 AND TaskQueue = 'updated-queue'",
+						},
 					},
 					Actions: []*rulespb.WorkflowRuleAction{
 						{
@@ -12829,10 +12831,11 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 			}}, cluster.TestCurrentClusterName,
 		)
 
-		// The stored failure belongs to the child, not the workflow's persisted index entry.
+		// The workflow still stores the original queue after the CHASM activity moves.
 		ai.RetryLastFailure = nil
 		attempt := chasm.WorkflowActivityAttempt{
 			Attempt:       3,
+			TaskQueue:     "updated-queue",
 			StartedTime:   ai.GetStartedTime(),
 			ScheduledTime: ai.GetScheduledTime(),
 			LastFailure:   &failurepb.Failure{Message: "external system overload"},
@@ -12842,6 +12845,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		r.NoError(err)
 		r.False(allowed)
 		r.True(ai.Paused)
+		r.Equal(originalQueue, ai.GetTaskQueue())
 		r.Nil(ai.RetryLastFailure)
 	})
 

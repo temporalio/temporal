@@ -8435,16 +8435,30 @@ func (ms *MutableStateImpl) SetContextMetadata(
 			contextutil.ContextMetadataSet(ctx, contextutil.MetadataKeyWorkflowTaskQueue, ms.executionInfo.TaskQueue)
 		}
 
-		for _, activityID := range contextutil.ContextMetadataGetMarkedActivityIDs(ctx) {
-			if ai, ok := ms.GetActivityByActivityID(activityID); ok {
-				contextutil.ContextMetadataSet(ctx, contextutil.ActivityTypeKey(ai.ScheduledEventId), ai.ActivityType.GetName())
-				contextutil.ContextMetadataSet(ctx, contextutil.ActivityTaskQueueKey(ai.ScheduledEventId), ai.TaskQueue)
-			} else {
+		activityIDs := contextutil.ContextMetadataGetMarkedActivityIDs(ctx)
+		if len(activityIDs) == 0 {
+			return
+		}
+
+		wf, chasmCtx, err := chasmWorkflowForActivityOwnership(ctx, ms)
+		for _, activityID := range activityIDs {
+			ai, ok := ms.GetActivityByActivityID(activityID)
+			if !ok {
 				ms.logger.Warn("Activity ID marked for metadata but not found",
 					tag.WorkflowNamespaceID(ms.executionInfo.NamespaceId),
 					tag.WorkflowID(ms.executionInfo.WorkflowId),
 					tag.ActivityID(activityID))
+				continue
 			}
+
+			// For CHASM-backed activities, ActivityInfo still has the original queue after an options update.
+			taskQueue := ai.GetTaskQueue()
+			if err == nil && wf != nil && wf.HasActivity(ai.GetScheduledEventId()) {
+				taskQueue = wf.ActivityTaskQueue(chasmCtx, ai.GetScheduledEventId())
+			}
+
+			contextutil.ContextMetadataSet(ctx, contextutil.ActivityTypeKey(ai.GetScheduledEventId()), ai.GetActivityType().GetName())
+			contextutil.ContextMetadataSet(ctx, contextutil.ActivityTaskQueueKey(ai.GetScheduledEventId()), taskQueue)
 		}
 	default:
 		// No metadata to set for other archetype types

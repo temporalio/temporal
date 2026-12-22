@@ -991,10 +991,10 @@ func (ms *MutableStateImpl) PrepareWorkflowActivity(
 	}
 
 	if !ai.Paused {
-		// Evaluate workflow pause rules using the CHASM activity's current attempt and failure.
-		// Copy ActivityInfo for the check without changing the saved ActivityInfo.
+		// Evaluate pause rules with the current CHASM values without changing the stored ActivityInfo.
 		pauseCheckInfo := common.CloneProto(ai)
 		pauseCheckInfo.Attempt = attempt.Attempt
+		pauseCheckInfo.TaskQueue = attempt.TaskQueue
 		pauseCheckInfo.StartedTime = attempt.StartedTime
 		pauseCheckInfo.ScheduledTime = attempt.ScheduledTime
 		pauseCheckInfo.LastAttemptCompleteTime = attempt.CompleteTime

@@ -107,6 +107,7 @@ type WorkflowActivityAttempt struct {
 	// TaskStartedTime retains the last pickup, including for force completion during queue wait.
 	TaskStartedTime             *timestamppb.Timestamp
 	ScheduledTime, CompleteTime *timestamppb.Timestamp
+	TaskQueue                   string
 	WorkerIdentity              string
 	LastFailure                 *failurepb.Failure
 	HeartbeatTime               *timestamppb.Timestamp

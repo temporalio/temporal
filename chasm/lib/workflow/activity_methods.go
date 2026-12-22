@@ -537,6 +537,10 @@ func (w *Workflow) TaskMetadata(ctx chasm.Context, child *activity.Activity) map
 	}
 }
 
+func (w *Workflow) ActivityTaskQueue(ctx chasm.Context, scheduledEventID int64) string {
+	return w.Activities[scheduledEventID].Get(ctx).GetTaskQueue().GetName()
+}
+
 func (w *Workflow) PendingActivityInfo(
 	ctx chasm.Context,
 	scheduledEventID int64,
