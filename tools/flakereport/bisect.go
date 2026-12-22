@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 	"golang.org/x/sync/errgroup"
 )
 

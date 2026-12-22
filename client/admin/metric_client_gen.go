@@ -65,6 +65,20 @@ func (c *metricClient) ApplyNamespaceMutation(
 	return c.client.ApplyNamespaceMutation(ctx, request, opts...)
 }
 
+func (c *metricClient) ApplyRemoteClusterNamespaceRepair(
+	ctx context.Context,
+	request *adminservice.ApplyRemoteClusterNamespaceRepairRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.ApplyRemoteClusterNamespaceRepairResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientApplyRemoteClusterNamespaceRepair")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.ApplyRemoteClusterNamespaceRepair(ctx, request, opts...)
+}
+
 func (c *metricClient) CancelDLQJob(
 	ctx context.Context,
 	request *adminservice.CancelDLQJobRequest,
@@ -77,6 +91,20 @@ func (c *metricClient) CancelDLQJob(
 	}()
 
 	return c.client.CancelDLQJob(ctx, request, opts...)
+}
+
+func (c *metricClient) CloseNamespaceRestore(
+	ctx context.Context,
+	request *adminservice.CloseNamespaceRestoreRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.CloseNamespaceRestoreResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientCloseNamespaceRestore")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.CloseNamespaceRestore(ctx, request, opts...)
 }
 
 func (c *metricClient) CloseShard(

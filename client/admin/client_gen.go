@@ -49,6 +49,16 @@ func (c *clientImpl) ApplyNamespaceMutation(
 	return c.client.ApplyNamespaceMutation(ctx, request, opts...)
 }
 
+func (c *clientImpl) ApplyRemoteClusterNamespaceRepair(
+	ctx context.Context,
+	request *adminservice.ApplyRemoteClusterNamespaceRepairRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ApplyRemoteClusterNamespaceRepairResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.ApplyRemoteClusterNamespaceRepair(ctx, request, opts...)
+}
+
 func (c *clientImpl) CancelDLQJob(
 	ctx context.Context,
 	request *adminservice.CancelDLQJobRequest,
@@ -57,6 +67,16 @@ func (c *clientImpl) CancelDLQJob(
 	ctx, cancel := c.createContext(ctx)
 	defer cancel()
 	return c.client.CancelDLQJob(ctx, request, opts...)
+}
+
+func (c *clientImpl) CloseNamespaceRestore(
+	ctx context.Context,
+	request *adminservice.CloseNamespaceRestoreRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.CloseNamespaceRestoreResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.CloseNamespaceRestore(ctx, request, opts...)
 }
 
 func (c *clientImpl) CloseShard(

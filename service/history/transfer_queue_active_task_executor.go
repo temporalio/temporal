@@ -39,9 +39,10 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/sdk"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -116,16 +117,19 @@ func (t *transferQueueActiveTaskExecutor) Execute(
 	task := executable.GetTask()
 
 	// Tests use this hook to intercept tasks.
-	if hook, ok := testhooks.Get(
-		t.testHooks,
-		testhooks.HistoryTransferTaskInterceptor,
-		namespace.ID(task.GetNamespaceID()),
-	); ok {
-		var response queues.ExecuteResponse
-		hook(task, func() {
-			response = t.execute(ctx, executable, task)
-		})
-		return response
+	if testhooks.Enabled {
+		hook, ok := testhooks.Get(
+			t.testHooks,
+			testhooks.HistoryTransferTaskInterceptor,
+			namespace.ID(task.GetNamespaceID()),
+		)
+		if ok {
+			var response queues.ExecuteResponse
+			hook(task, func() {
+				response = t.execute(ctx, executable, task)
+			})
+			return response
+		}
 	}
 
 	return t.execute(ctx, executable, task)
@@ -299,7 +303,7 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		return consts.ErrActivityTaskNotFound
 	}
 
-	if ai.Stamp != task.Stamp || ai.Paused {
+	if ai.Stamp != task.Stamp || ai.Paused || workflow.WaitsForSessionBinding(mutableState, ai) {
 		release(nil)                    // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference // drop the task
 	}
@@ -314,6 +318,8 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 		return consts.ErrWorkflowCompleted
 	}
 
+	taskQueue := workflow.ActivityTaskQueue(mutableState, ai)
+	sessionState := common.CloneProto(mutableState.GetExecutionInfo().GetSessionState())
 	timeout := timestamp.DurationValue(ai.ScheduleToStartTimeout)
 	directive := MakeDirectiveForActivityTask(mutableState, ai)
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, ai.Priority)
@@ -323,7 +329,7 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	// the rest of logic is making RPC call, which takes time.
 	release(nil)
 
-	return t.pushActivity(ctx, task, timeout, directive, priority, historyi.TransactionPolicyActive)
+	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
 }
 
 func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
@@ -355,6 +361,12 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		release(nil) // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference
 	}
+	if workflowTask.StartedEventID != common.EmptyEventID {
+		// A duplicate push, as when this task is retried after Matching took it. If Matching refused this push, a session
+		// workflow would be unbound while its worker runs the task and moved to another worker for no reason.
+		release(nil) // release(nil) so that the mutable state is not unloaded from cache
+		return nil
+	}
 	err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), workflowTask.Version, transferTask.Version, transferTask)
 	if err != nil {
 		return err
@@ -367,6 +379,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	taskQueue, scheduleToStartTimeout := mutableState.TaskQueueScheduleToStartTimeout(transferTask.TaskQueue)
 
 	normalTaskQueueName := mutableState.GetExecutionInfo().TaskQueue
+	sessionState := common.CloneProto(mutableState.GetExecutionInfo().GetSessionState())
 
 	directive := MakeDirectiveForWorkflowTask(mutableState)
 	priority := mutableState.GetExecutionInfo().Priority
@@ -380,14 +393,28 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		ctx,
 		transferTask,
 		taskQueue,
+		sessionState,
 		scheduleToStartTimeout.AsDuration(),
 		directive,
 		priority,
 		historyi.TransactionPolicyActive,
 	)
 
-	if _, ok := err.(*serviceerrors.StickyWorkerUnavailable); ok {
-		// sticky worker is unavailable, switch to original normal task queue
+	if !common.IsStickyWorkerUnavailable(err) {
+		return err
+	}
+	switch sessionDirective := workflow.TaskSessionDirective(sessionState, taskQueue); {
+	case workflow.IsSingleSessionDirective(sessionDirective), workflow.IsMultiSessionDirective(sessionDirective):
+		// The bound worker can't take the task: a multi-session worker is dead, or a single-session worker is assigned
+		// to another workflow or no longer on the workflow's target version (to be handled with versioning and
+		// sessions, MTC-934). Unbind, so the task goes to the normal queue.
+		return unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
+			NamespaceId: transferTask.NamespaceID,
+			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},
+			WorkerQueue: taskQueue.GetName(),
+		}, t.shardContext, api.NewWorkflowConsistencyChecker(t.shardContext, t.cache))
+	default:
+		// sticky worker is unavailable, switch to original normal task queue.
 		taskQueue = &taskqueuepb.TaskQueue{
 			// do not use task.TaskQueue which is sticky, use original normal task queue from mutable state
 			Name: normalTaskQueueName,
@@ -403,6 +430,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 			ctx,
 			transferTask,
 			taskQueue,
+			sessionState,
 			scheduleToStartTimeout.AsDuration(),
 			directive,
 			priority,

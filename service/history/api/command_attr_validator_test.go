@@ -13,6 +13,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/cluster"
@@ -30,6 +31,7 @@ import (
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 var (
@@ -894,6 +896,7 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_Workf
 				attributes,
 				durationpb.New(0),
 				tt.workflowTaskQueue,
+				false, // requireSessionOnWorkflowTaskQueue
 			)
 
 			if tt.expectError {
@@ -905,6 +908,51 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_Workf
 			} else {
 				s.NoError(err)
 				s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, fc)
+			}
+		})
+	}
+}
+
+func TestValidateActivitySessionOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                              string
+		useSession                        bool
+		requireSessionOnWorkflowTaskQueue bool
+		activityQueue                     string
+		wantError                         string
+	}{
+		{name: "session", useSession: true, activityQueue: "workflow-queue"},
+		{name: "missing task queue", useSession: true, wantError: "missing task queue name"},
+		{name: "cross queue", useSession: true, activityQueue: "other-queue", wantError: "must use the workflow task queue"},
+		{name: "regular cross queue", activityQueue: "other-queue"},
+		{name: "regular on workflow queue", activityQueue: "workflow-queue"},
+		{name: "single-session session", useSession: true, requireSessionOnWorkflowTaskQueue: true, activityQueue: "workflow-queue"},
+		{name: "single-session regular on workflow queue", requireSessionOnWorkflowTaskQueue: true, activityQueue: "workflow-queue", wantError: "require workflow-session placement"},
+		{name: "single-session regular cross queue", requireSessionOnWorkflowTaskQueue: true, activityQueue: "other-queue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			registry := namespace.NewMockRegistry(ctrl)
+			registry.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil)
+			config := configs.NewConfig(dynamicconfig.NewNoopCollection(), 1)
+			validator := NewCommandAttrValidator(registry, config, nil)
+			attr := &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId: "activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
+				TaskQueue:           &taskqueuepb.TaskQueue{Name: tc.activityQueue},
+				StartToCloseTimeout: durationpb.New(time.Second),
+			}
+			if tc.useSession {
+				attr.SessionOptions = &sessionpb.ActivitySessionOptions{Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
+			}
+			cause, err := validator.ValidateActivityScheduleAttributes(tests.NamespaceID, attr, nil, "workflow-queue", tc.requireSessionOnWorkflowTaskQueue)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -25,6 +26,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
@@ -47,6 +49,7 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 			noop       bool
 			removePeer bool
 			promote    bool
+			softDelete bool
 			writeErr   error
 			publishErr error
 		}{
@@ -59,6 +62,8 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 			{name: "update write failure", writeErr: serviceerror.NewUnavailable("write failed")},
 			{name: "create publish failure", create: true, publishErr: serviceerror.NewUnavailable("publish failed")},
 			{name: "update publish failure", publishErr: serviceerror.NewUnavailable("publish failed")},
+			{name: "soft delete", softDelete: true},
+			{name: "soft delete retry", softDelete: true, noop: true},
 		} {
 			authoritative := mode == dynamicconfig.NamespaceReplicationTransportModeCHASM
 			if authoritative && (tc.writeErr != nil || tc.publishErr != nil) {
@@ -78,7 +83,7 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 				handler := newNamespaceHandler(logger, wideevents.NoopLogger(), metadata, nil, clusters,
 					nsreplication.NewReplicator(queue, logger, nil, dynamicconfig.GetBoolPropertyFn(false), "cell-a"),
 					archiver.NewArchivalMetadata(dc, "", false, "", false, &config.ArchivalNamespaceDefaults{}),
-					nil, clock.NewEventTimeSource(), cfg, client, nil)
+					nil, nil, nil, clock.NewEventTimeSource(), cfg, client, nil, namespace.NewDefaultReplicationResolverFactory())
 				clusters.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
 				clusters.EXPECT().IsMasterCluster().Return(true).AnyTimes()
 				clusters.EXPECT().GetCurrentClusterName().Return("cell-a").AnyTimes()
@@ -98,10 +103,14 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 					if tc.promote {
 						existingClusters = []string{"cell-a"}
 					}
+					existingState := enumspb.NAMESPACE_STATE_REGISTERED
+					if tc.softDelete && tc.noop {
+						existingState = enumspb.NAMESPACE_STATE_SOFT_DELETED
+					}
 					metadata.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{NotificationVersion: 7}, nil)
 					metadata.EXPECT().GetNamespace(gomock.Any(), gomock.Any()).Return(&persistence.GetNamespaceResponse{
 						Namespace: &persistencespb.NamespaceDetail{
-							Info:              &persistencespb.NamespaceInfo{Id: "namespace-id", Name: "ns", State: enumspb.NAMESPACE_STATE_REGISTERED},
+							Info:              &persistencespb.NamespaceInfo{Id: "namespace-id", Name: "ns", State: existingState},
 							Config:            &persistencespb.NamespaceConfig{BadBinaries: &namespacepb.BadBinaries{}},
 							ReplicationConfig: &persistencespb.NamespaceReplicationConfig{ActiveClusterName: "cell-a", Clusters: existingClusters},
 						}, IsGlobalNamespace: !tc.promote,
@@ -127,6 +136,8 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 						WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
 						Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: "cell-a"}, {ClusterName: "cell-b"}},
 					})
+				} else if tc.softDelete {
+					err = handler.SoftDeleteNamespace(t.Context(), "ns", "")
 				} else {
 					request := &workflowservice.UpdateNamespaceRequest{Namespace: "ns"}
 					if tc.removePeer {
@@ -151,10 +162,16 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 					require.Empty(t, mutation.GetShadowLegacyTaskPayload())
 					require.Equal(t, []string{"cell-b"}, mutation.GetPeerCells())
 					require.True(t, mutation.GetIsGlobalNamespace())
+					if tc.softDelete {
+						require.Equal(t, enumspb.NAMESPACE_STATE_SOFT_DELETED, mutation.GetNamespaceDetail().GetInfo().GetState())
+					}
 					if tc.removePeer {
 						require.Equal(t, []string{"cell-a"}, mutation.GetNamespaceDetail().GetReplicationConfig().GetClusters())
 					}
-				} else if mode == dynamicconfig.NamespaceReplicationTransportModeShadow && err == nil {
+				} else if tc.softDelete {
+					require.Equal(t, enumspb.NAMESPACE_STATE_SOFT_DELETED, legacyTask.GetInfo().GetState())
+				}
+				if !authoritative && mode == dynamicconfig.NamespaceReplicationTransportModeShadow && err == nil {
 					mutation := await.Rcv(t, client.requests).GetMutation()
 					require.Equal(t, []string{"cell-b"}, mutation.GetPeerCells())
 					if tc.removePeer {
@@ -238,6 +255,7 @@ func TestInvokeShadowNamespaceMutation(t *testing.T) {
 		detail,
 		legacyDetail,
 		7,
+		detail.GetReplicationConfig().GetClusters(),
 		[]string{"cell-a", "cell-c"},
 		true,
 		true,
@@ -284,7 +302,7 @@ func TestInvokeShadowNamespaceMutationSkipsWhenLegacyWouldNotReplicate(t *testin
 			if tc.deleted {
 				detail.Info.State = enumspb.NAMESPACE_STATE_DELETED
 			}
-			handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE, detail, detail, 0, nil, tc.global, false)
+			handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE, detail, detail, 0, detail.GetReplicationConfig().GetClusters(), nil, tc.global, false)
 			select {
 			case <-client.requests:
 				t.Fatal("unexpected shadow dispatch")
@@ -298,9 +316,9 @@ func namespaceReplicationEventDetails(t *testing.T, record otellog.Record) map[s
 	t.Helper()
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 	attributes := make(map[string]string)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		if kv.Value.Kind() == otellog.KindString {
-			attributes[kv.Key] = kv.Value.AsString()
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if kv.Value.Type() == attribute.STRING {
+			attributes[string(kv.Key)] = kv.Value.AsString()
 		}
 		return true
 	})
@@ -351,6 +369,7 @@ func TestInvokeShadowNamespaceMutationDoesNotBlockCaller(t *testing.T) {
 			detail,
 			detail,
 			7,
+			detail.GetReplicationConfig().GetClusters(),
 			nil,
 			true,
 			true,
@@ -393,7 +412,7 @@ func TestInvokeShadowNamespaceMutationReferencePreparationFailure(t *testing.T) 
 		ReplicationConfig: &persistencespb.NamespaceReplicationConfig{Clusters: []string{"cell-a", "cell-b"}},
 	}
 	handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE,
-		detail, detail, 7, nil, true, false)
+		detail, detail, 7, detail.GetReplicationConfig().GetClusters(), nil, true, false)
 	select {
 	case <-client.requests:
 		t.Fatal("shadow dispatch started without a valid legacy reference")
@@ -490,7 +509,7 @@ func (c failingNamespaceReplicationClient) TriggerNamespaceMutation(
 
 func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 	t.Parallel()
-	const message = "namespace replication authoritative trigger RPC did not complete"
+	const message = "namespace replication authoritative trigger returned an error"
 	for _, shadow := range []bool{false, true} {
 		name := "authoritative"
 		if shadow {
@@ -504,7 +523,7 @@ func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 			handler := &namespaceHandler{logger: logger, chasmNsReplClient: failingNamespaceReplicationClient{err: triggerErr}}
 			err := handler.triggerNamespaceMutation(t.Context(), "namespace-id:mutation-id", &namespacereplicationpb.NamespaceMutation{
 				Operation:         enumsspb.NAMESPACE_OPERATION_UPDATE,
-				NamespaceDetail:   &persistencespb.NamespaceDetail{Info: &persistencespb.NamespaceInfo{Id: "namespace-id"}},
+				NamespaceDetail:   &persistencespb.NamespaceDetail{Info: &persistencespb.NamespaceInfo{Id: "namespace-id", Name: "my-namespace"}},
 				IsGlobalNamespace: true,
 				Shadow:            shadow,
 			})
@@ -521,6 +540,7 @@ func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 				Message: message,
 				Tags: map[string]any{
 					"wf-namespace-id": "namespace-id",
+					"wf-namespace":    "my-namespace",
 					"business_id":     "namespace-id:mutation-id",
 					"operation":       enumsspb.NAMESPACE_OPERATION_UPDATE.String(),
 				},

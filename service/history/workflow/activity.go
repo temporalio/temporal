@@ -27,6 +27,29 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// ActivityTaskQueue returns where an activity is dispatched. A workflow-session activity goes to the
+// worker the workflow is bound to; with no binding (the workflow was unbound), it falls back to its normal queue.
+// When the location changes later, the move reschedules the activity.
+func ActivityTaskQueue(ms historyi.MutableState, ai *persistencespb.ActivityInfo) *taskqueuepb.TaskQueue {
+	normalQueue := &taskqueuepb.TaskQueue{Name: ai.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	if ai.GetSessionState().GetWorkflowSession() == nil {
+		return normalQueue
+	}
+	workerQueue := ms.SessionWorkerQueue()
+	if workerQueue == "" {
+		// Not dispatched while unbound (see WaitsForSessionBinding); kept as a safe default.
+		return normalQueue
+	}
+	return &taskqueuepb.TaskQueue{Name: workerQueue, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: ai.TaskQueue}
+}
+
+// WaitsForSessionBinding reports whether the activity follows the workflow's session while the workflow is not bound
+// to a worker. Such an activity is not dispatched: a session worker starting a workflow task binds the workflow and
+// reissues it.
+func WaitsForSessionBinding(ms historyi.MutableState, ai *persistencespb.ActivityInfo) bool {
+	return ai.GetSessionState().GetWorkflowSession() != nil && ms.SessionWorkerQueue() == ""
+}
+
 func GetActivityState(ai *persistencespb.ActivityInfo) enumspb.PendingActivityState {
 	if ai.CancelRequested {
 		return enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
@@ -55,6 +78,7 @@ func ClearActivityStartedState(ai *persistencespb.ActivityInfo) {
 	ai.RequestId = ""
 	ai.StartedTime = nil
 	ai.StartedClock = nil
+	ai.Limiters = nil
 }
 
 func UpdateActivityInfoForRetries(

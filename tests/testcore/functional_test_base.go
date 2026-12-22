@@ -48,6 +48,8 @@ import (
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/softassert"
 )
 
 type (
@@ -106,6 +108,7 @@ type (
 		EnableArchival            bool
 		SpanExporter              sdktrace.SpanExporter
 		AdditionalServerOptions   []temporal.ServerOption
+		Failpoints                []func(*failpoint.Registry)
 	}
 	TestClusterOption func(params *testClusterParams)
 )
@@ -206,10 +209,6 @@ func (s *functionalTestBase) GetTestCluster() *TestCluster {
 	return s.testCluster
 }
 
-func (s *functionalTestBase) GetTestClusterConfig() *TestClusterConfig {
-	return s.testClusterConfig
-}
-
 func (s *functionalTestBase) FrontendClient() workflowservice.WorkflowServiceClient {
 	return s.testCluster.FrontendClient()
 }
@@ -306,7 +305,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		}
 		tl := testlogger.NewTestLogger(s.t, testlogger.FailOnExpectedErrorOnly)
 		// Fail tests when a soft assertion fires (see `softassert` package).
-		tl.Expect(testlogger.Error, ".*", tag.FailedAssertion)
+		tl.Expect(testlogger.Error, ".*", softassert.FailedAssertion)
 		s.Logger = tl
 	}
 
@@ -323,6 +322,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		EnableReplicationRecorder: params.EnableReplicationRecorder,
 		EnableArchival:            params.EnableArchival,
 		AdditionalServerOptions:   params.AdditionalServerOptions,
+		Failpoints:                params.Failpoints,
 		WorkerConfig:              WorkerConfig{DisableWorker: !params.EnableWorkerService},
 	}
 	if params.SpanExporter != nil {
@@ -655,13 +655,13 @@ func (s *functionalTestBase) OverrideDynamicConfig(setting dynamicconfig.Generic
 // InjectHook sets a test hook inside the cluster.
 func (s *functionalTestBase) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
-	switch hook.Scope() {
-	case testhooks.ScopeNamespace:
+	switch hook.ScopeOf() {
+	case namespace.ID(""):
 		scope = s.NamespaceID()
-	case testhooks.ScopeGlobal:
+	case testhooks.GlobalScope:
 		scope = testhooks.GlobalScope
 	default:
-		s.T().Fatalf("InjectHook: unknown scope %v", hook.Scope())
+		s.T().Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
 	return s.testCluster.host.injectHook(s.T(), hook, scope)
 }
@@ -702,19 +702,6 @@ func (s *functionalTestBase) RunTestWithMatchingBehavior(subtest func()) {
 			subtest()
 		})
 	}
-}
-
-func (s *functionalTestBase) SendSignal(nsName namespace.Name, execution *commonpb.WorkflowExecution, signalName string,
-	input *commonpb.Payloads, identity string) error {
-	_, err := s.FrontendClient().SignalWorkflowExecution(NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace:         nsName.String(),
-		WorkflowExecution: execution,
-		SignalName:        signalName,
-		Input:             input,
-		Identity:          identity,
-	})
-
-	return err
 }
 
 // RegisterTest records t as currently using this cluster. At t's Cleanup it

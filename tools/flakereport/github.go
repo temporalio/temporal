@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // fetchWorkflowRuns retrieves all completed workflow runs within a date range.

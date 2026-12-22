@@ -8,8 +8,11 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-jose/go-jose/v4"
@@ -141,6 +144,40 @@ func TestDefaultTokenKeyProviderEdDSARefresh(t *testing.T) {
 	require.NoError(t, provider.updateKeys())
 	_, err = parseJWT(newToken, provider)
 	require.ErrorContains(t, err, "Ed25519 key not found")
+}
+
+func TestDefaultTokenKeyProviderEdDSAHTTPError(t *testing.T) {
+	t.Parallel()
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	keys, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+		{Key: key.Public(), KeyID: "ed", Algorithm: "EdDSA"},
+	}})
+	require.NoError(t, err)
+	var failRefresh atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failRefresh.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+			return
+		}
+		_, _ = w.Write(keys)
+	}))
+	t.Cleanup(srv.Close)
+	provider := NewDefaultTokenKeyProvider(&config.Authorization{
+		JWTKeyProvider: config.JWTKeyProvider{KeySourceURIs: []string{srv.URL}},
+	}, log.NewNoopLogger())
+	t.Cleanup(provider.Close)
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"sub": "user"})
+	token.Header["kid"] = "ed"
+	signed, err := token.SignedString(key)
+	require.NoError(t, err)
+	_, err = parseJWT(signed, provider)
+	require.NoError(t, err)
+
+	failRefresh.Store(true)
+	require.ErrorContains(t, provider.updateKeys(), "unexpected HTTP status 500")
+	_, err = parseJWT(signed, provider)
+	require.NoError(t, err, "HTTP errors must retain the last usable Ed25519 keys")
 }
 
 func writeJWTTestKeys(t *testing.T, path string, keys ...jose.JSONWebKey) {

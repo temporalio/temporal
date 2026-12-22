@@ -961,6 +961,20 @@ func (c *metricClient) TerminateWorkflowExecution(
 	return c.client.TerminateWorkflowExecution(ctx, request, opts...)
 }
 
+func (c *metricClient) UnbindSession(
+	ctx context.Context,
+	request *historyservice.UnbindSessionRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.UnbindSessionResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientUnbindSession")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.UnbindSession(ctx, request, opts...)
+}
+
 func (c *metricClient) UnpauseActivity(
 	ctx context.Context,
 	request *historyservice.UnpauseActivityRequest,

@@ -40,6 +40,55 @@ type tqmTestOpts struct {
 	expectUserDataError bool
 }
 
+func TestUserDataReplicationObservesOwnerAcknowledgmentBeforePublicationFailure(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	opts := defaultTqmTestOpts(controller)
+	manager := createUserDataManager(t, controller, opts)
+	manager.setUserDataState(userDataEnabled, nil)
+	registry := namespace.NewMockRegistry(controller)
+	manager.namespaceRegistry = registry
+	ns := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: manager.partition.NamespaceId(), Name: "payments"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{Clusters: []string{"source", "target"}},
+		0,
+	)
+	registry.EXPECT().GetNamespaceByID(namespace.ID(manager.partition.NamespaceId())).Return(ns, nil)
+	observation := &userDataReplicationApplyObservation{
+		info:    &matchingservice.TaskQueueUserDataReplicationInfo{CallId: "call"},
+		details: make(map[string]any),
+	}
+	var ownerRequest *matchingservice.UpdateTaskQueueUserDataRequest
+	gomock.InOrder(
+		opts.matchingClientMock.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *matchingservice.UpdateTaskQueueUserDataRequest, _ ...grpc.CallOption) (*matchingservice.UpdateTaskQueueUserDataResponse, error) {
+				ownerRequest = req
+				return &matchingservice.UpdateTaskQueueUserDataResponse{}, nil
+			}),
+		opts.matchingClientMock.EXPECT().ReplicateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			Return(nil, serviceerror.NewUnavailable("publication failed")),
+	)
+
+	version, err := manager.UpdateUserData(t.Context(), UserDataUpdateOptions{replicationObservation: observation},
+		func(_ *persistencespb.TaskQueueUserData) (*persistencespb.TaskQueueUserData, bool, error) {
+			return mkUserData(1), true, nil
+		},
+	)
+
+	require.ErrorContains(t, err, "storing task queue user data succeeded")
+	require.Zero(t, version)
+	require.Same(t, observation.info, ownerRequest.GetReplicationInfo())
+	require.Equal(t, "follow_up_publication", observation.stage)
+	require.Equal(t, map[string]any{
+		"cached_storage_version":       int64(0),
+		"owner_rpc_outcome":            "acknowledged",
+		"owner_rpc_status":             "OK",
+		"follow_up_publication_status": "Unavailable",
+	}, observation.details)
+}
+
 func createUserDataManager(
 	t *testing.T,
 	controller *gomock.Controller,

@@ -29,7 +29,7 @@ func TestNexusMatchingTestSuite(t *testing.T) {
 }
 
 func (s *NexusMatchingTestSuite) TestDispatchNexusTaskWithMatchingBehaviors() {
-	runWithMatchingBehaviors(s.T(), nil, func(env *testcore.TestEnv, b testcore.MatchingBehavior) {
+	runWithMatchingBehaviors(s, nil, func(s *NexusMatchingTestSuite, env *testcore.TestEnv, b testcore.MatchingBehavior) {
 		dispatchAndCompleteNexusTask(s.T(), env, b.ForceTaskForward, b.ForcePollForward)
 	})
 }
@@ -45,7 +45,6 @@ func (s *NexusMatchingTestSuite) TestDispatchNexusTaskOnNonRootPartitionNoForwar
 	env.OverrideDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingPolls, 0) // disable forwarding
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, 1))
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, 1))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, false))
 
 	dispatchAndCompleteNexusTask(s.T(), env, false, false)
 }

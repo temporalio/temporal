@@ -5,6 +5,43 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Marshal an object of type TaskSessionDirective to the protobuf v3 wire format
+func (val *TaskSessionDirective) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TaskSessionDirective from the protobuf v3 wire format
+func (val *TaskSessionDirective) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TaskSessionDirective) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TaskSessionDirective values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TaskSessionDirective) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TaskSessionDirective
+	switch t := that.(type) {
+	case *TaskSessionDirective:
+		that1 = t
+	case TaskSessionDirective:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type TaskVersionDirective to the protobuf v3 wire format
 func (val *TaskVersionDirective) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
@@ -515,6 +552,117 @@ func (this *LimiterRef) Equal(that interface{}) bool {
 	case *LimiterRef:
 		that1 = t
 	case LimiterRef:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type LimiterHint to the protobuf v3 wire format
+func (val *LimiterHint) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type LimiterHint from the protobuf v3 wire format
+func (val *LimiterHint) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *LimiterHint) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two LimiterHint values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *LimiterHint) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *LimiterHint
+	switch t := that.(type) {
+	case *LimiterHint:
+		that1 = t
+	case LimiterHint:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type LimiterHints to the protobuf v3 wire format
+func (val *LimiterHints) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type LimiterHints from the protobuf v3 wire format
+func (val *LimiterHints) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *LimiterHints) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two LimiterHints values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *LimiterHints) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *LimiterHints
+	switch t := that.(type) {
+	case *LimiterHints:
+		that1 = t
+	case LimiterHints:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type SlotOwner to the protobuf v3 wire format
+func (val *SlotOwner) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type SlotOwner from the protobuf v3 wire format
+func (val *SlotOwner) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *SlotOwner) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two SlotOwner values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *SlotOwner) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *SlotOwner
+	switch t := that.(type) {
+	case *SlotOwner:
+		that1 = t
+	case SlotOwner:
 		that1 = &t
 	default:
 		return false

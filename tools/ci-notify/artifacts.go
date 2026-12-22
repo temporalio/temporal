@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 const (

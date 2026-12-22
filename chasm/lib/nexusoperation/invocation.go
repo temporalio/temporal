@@ -38,6 +38,7 @@ type startArgs struct {
 	payload                *commonpb.Payload
 	nexusLinks             []nexus.Link
 	serializedRef          []byte
+	principal              *commonpb.Principal
 }
 
 // invocationTraceContext captures per-call contextual information used for HTTP tracing and failure logging.
