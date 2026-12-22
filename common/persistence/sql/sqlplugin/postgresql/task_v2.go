@@ -25,11 +25,12 @@ const (
 	// Rows are matched by ctid so that the delete is a TID lookup on at most $5
 	// rows under any plan. Task rows are only inserted and deleted, never updated,
 	// so a row's ctid cannot change between the subquery and the delete.
+	// Do not repeat the range_hash/task_queue_id filter outside the subquery: it lets
+	// a generic plan scan the whole queue by primary key instead.
 	rangeDeleteTaskV2Qry = `DELETE FROM tasks_v2 ` +
 		`WHERE ctid = ANY(ARRAY(SELECT ctid FROM ` +
 		`tasks_v2 WHERE range_hash = $1 AND task_queue_id = $2 AND (pass, task_id) < ($3, $4) ` +
-		`ORDER BY task_queue_id,pass,task_id LIMIT $5 )) ` +
-		`AND range_hash = $1 AND task_queue_id = $2`
+		`ORDER BY task_queue_id,pass,task_id LIMIT $5 ))`
 )
 
 // InsertIntoTasks inserts one or more rows into tasks table
