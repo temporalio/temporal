@@ -19,6 +19,9 @@ const (
 	kindUnknown keyKind = iota
 	kindSwitch
 	kindFault
+	// kindValue is a key that injects a value of its own type. It exists in the process only: no request
+	// can name a type, so it is not listed and no rule can fire it.
+	kindValue
 	// kindWrapper is the name of a wrapper. It is no key: a rule cannot name it, only the keys under it.
 	kindWrapper
 )
@@ -86,7 +89,7 @@ func Keys() []KeyInfo {
 	defer keysMu.Unlock()
 	keys := make([]KeyInfo, 0, len(declaredKeys))
 	for _, name := range slices.Sorted(maps.Keys(declaredKeys)) {
-		if info := declaredKeys[name]; info.kind != kindWrapper {
+		if info := declaredKeys[name]; info.kind != kindWrapper && info.kind != kindValue {
 			keys = append(keys, info.public(name))
 		}
 	}
@@ -98,7 +101,7 @@ func LookupKey(name string) (KeyInfo, bool) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	info, ok := declaredKeys[name]
-	if !ok || info.kind == kindWrapper {
+	if !ok || info.kind == kindWrapper || info.kind == kindValue {
 		return KeyInfo{}, false
 	}
 	return info.public(name), true
@@ -122,11 +125,12 @@ func (info keyInfo) public(name string) KeyInfo {
 func declare(name, description string, kind keyKind, opts []KeyOption) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	declareLocked(name, description, kind, opts)
+	validateKeyLocked(name, description, kind, nil)
+	declaredKeys[name] = newKeyInfo(description, kind, opts)
 }
 
-// declareLocked declares a key, or a wrapper's name if kind is kindWrapper. It requires keysMu to be held.
-func declareLocked(name, description string, kind keyKind, opts []KeyOption) {
+// validateKeyLocked validates a key, or a wrapper's name if kind is kindWrapper. It requires keysMu to be held.
+func validateKeyLocked(name, description string, kind keyKind, pending map[string]keyKind) {
 	if name == "" {
 		//nolint:forbidigo // an empty key name is a programming error
 		panic("failpoint: empty key name")
@@ -139,15 +143,19 @@ func declareLocked(name, description string, kind keyKind, opts []KeyOption) {
 		//nolint:forbidigo // an undocumented key is a programming error
 		panic(fmt.Sprintf("failpoint: key %q has no description", name))
 	}
+	existingKind, exists := pending[name]
 	if existing, ok := declaredKeys[name]; ok {
+		existingKind, exists = existing.kind, true
+	}
+	if exists {
 		switch {
-		case kind == kindWrapper && existing.kind == kindWrapper:
+		case kind == kindWrapper && existingKind == kindWrapper:
 			//nolint:forbidigo // duplicate wrapper is a programming error
 			panic(fmt.Sprintf("failpoint: duplicate wrapper %q", name))
 		case kind == kindWrapper:
 			//nolint:forbidigo // a wrapper name must be distinct from its keys and all other keys
 			panic(fmt.Sprintf("failpoint: wrapper name %q is already a key", name))
-		case existing.kind == kindWrapper:
+		case existingKind == kindWrapper:
 			//nolint:forbidigo // a key and a wrapper sharing a name is a programming error
 			panic(fmt.Sprintf("failpoint: key %q conflicts with a wrapper name", name))
 		default:
@@ -155,11 +163,14 @@ func declareLocked(name, description string, kind keyKind, opts []KeyOption) {
 			panic(fmt.Sprintf("failpoint: duplicate key %q", name))
 		}
 	}
+}
+
+func newKeyInfo(description string, kind keyKind, opts []KeyOption) keyInfo {
 	info := keyInfo{description: description, kind: kind}
 	for _, opt := range opts {
 		opt(&info)
 	}
-	declaredKeys[name] = info
+	return info
 }
 
 // lookupKey returns the declaration that name names, which is a wrapper's if name is a wrapper's name,
@@ -167,12 +178,13 @@ func declareLocked(name, description string, kind keyKind, opts []KeyOption) {
 func lookupKey(name string) (keyInfo, bool, []string) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	if info, ok := declaredKeys[name]; ok {
+	// A value key exists in the process only, so to a rule it does not exist.
+	if info, ok := declaredKeys[name]; ok && info.kind != kindValue {
 		return info, true, nil
 	}
 	var names []string
 	for name, info := range declaredKeys {
-		if info.kind != kindWrapper {
+		if info.kind != kindWrapper && info.kind != kindValue {
 			names = append(names, name)
 		}
 	}

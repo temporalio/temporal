@@ -2,6 +2,7 @@ package failpoint
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -32,11 +33,49 @@ type registrySnapshot struct {
 type Registry struct {
 	registryExt
 
+	ctxSource bool
+
 	writeMu sync.Mutex
 	// state is nil when empty. Executions read it without a lock.
 	state atomic.Pointer[registrySnapshot]
 
 	handlers eventHandlers
+}
+
+// FromCtx is a marker value passed where a registry is expected, not a function.
+// Pass it to a FaultKey, ValueKey, or Switch execution to use the registries attached to its context.
+// FromCtx has no effect on wrappers. They need a concrete registry, and failpointlint reports FromCtx.
+var FromCtx = &Registry{ctxSource: true}
+
+type registryContextKey struct{}
+
+// WithRegistry attaches r after any registries already attached to ctx.
+// It ignores a nil registry and panics if r is FromCtx.
+func WithRegistry(ctx context.Context, r *Registry) context.Context {
+	if r == nil {
+		return ctx
+	}
+	if r.ctxSource {
+		//nolint:forbidigo // attaching the marker instead of a registry is a programming error
+		panic("failpoint: cannot attach FromCtx to a context")
+	}
+	return context.WithValue(ctx, registryContextKey{}, slices.Concat(contextRegistries(ctx), []*Registry{r}))
+}
+
+// Registries returns a copy of the registries attached to ctx in attachment order, or nil if none.
+func Registries(ctx context.Context) []*Registry {
+	return slices.Clone(contextRegistries(ctx))
+}
+
+func contextRegistries(ctx context.Context) []*Registry {
+	if ctx == nil {
+		return nil
+	}
+	registries, ok := ctx.Value(registryContextKey{}).([]*Registry)
+	if !ok {
+		return nil
+	}
+	return registries
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -125,14 +164,14 @@ func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
 
 // lookup returns the most specific unspent match that is not in skip, breaking ties by registration
 // order, even if it is off.
-func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
+func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registration {
 	regs := r.snapshot().registrations[key]
-	var best entry
+	var best *registration
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
 			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
-			best, bestSpecificity = reg.entry, specificity
+			best, bestSpecificity = reg, specificity
 		}
 	}
 	if best == nil {
@@ -148,8 +187,13 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
+// Set panics if r is FromCtx.
 // Set panics if fp is already registered in r for a different matcher.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	if r.ctxSource {
+		//nolint:forbidigo // configuring the marker instead of a registry is a programming error
+		panic("failpoint: cannot register a failpoint on FromCtx")
+	}
 	e := fp.asEntry()
 	if e == nil {
 		//nolint:forbidigo // registering a nil failpoint is a programming error
@@ -164,7 +208,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	defer r.writeMu.Unlock()
 	next := r.snapshot()
 	regs := next.registrations[key]
-	i := slices.IndexFunc(regs, func(reg *registration) bool { return reg.matcher.Equal(matcher) })
+	i := indexByMatcher(regs, matcher)
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }
@@ -206,20 +250,32 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 	defer r.writeMu.Unlock()
 	next := r.snapshot()
 	regs := next.registrations[key]
-	for i, reg := range regs {
-		if !reg.matcher.Equal(matcher) || (expected != nil && reg != expected) {
-			continue
-		}
-		next.registrations = maps.Clone(next.registrations)
-		if len(regs) == 1 {
-			delete(next.registrations, key)
-		} else {
-			next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
-		}
-		r.publish(next)
-		reg.entry.Disable()
+	var i int
+	if expected == nil {
+		i = indexByMatcher(regs, matcher)
+	} else {
+		i = slices.Index(regs, expected)
+	}
+	if i < 0 {
 		return
 	}
+	next.registrations = maps.Clone(next.registrations)
+	if len(regs) == 1 {
+		delete(next.registrations, key)
+	} else {
+		next.registrations[key] = slices.Delete(slices.Clone(regs), i, i+1)
+	}
+	r.publish(next)
+	regs[i].entry.Disable()
+}
+
+func indexByMatcher(regs []*registration, matcher Matcher) int {
+	for i, reg := range regs {
+		if reg.matcher.Equal(matcher) {
+			return i
+		}
+	}
+	return -1
 }
 
 // SetRules replaces the registry's rules and their seed. The registry consults the rules for a switch
@@ -239,7 +295,11 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
 // Any other rule starts with fresh counters and fresh activation decisions.
 // Replacing or removing a rule state releases its in-flight delays.
+// SetRules returns an error if r is FromCtx.
 func (r *Registry) SetRules(set RuleSet) error {
+	if r.ctxSource {
+		return errors.New("failpoint: cannot set rules on FromCtx")
+	}
 	if err := set.validate(); err != nil {
 		return err
 	}

@@ -33,7 +33,12 @@ type Wrapper struct {
 	scope    func(*http.Request) failpoint.Scope
 }
 
+// NewWrapper creates a wrapper for HTTP client calls. failpoint.FromCtx acts like a nil registry.
+// Wrappers need a concrete registry, and failpointlint reports FromCtx.
 func NewWrapper(registry *failpoint.Registry, scope func(*http.Request) failpoint.Scope) Wrapper {
+	if registry == failpoint.FromCtx {
+		return Wrapper{}
+	}
 	return Wrapper{registry: registry, scope: scope}
 }
 

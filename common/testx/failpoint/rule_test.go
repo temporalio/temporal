@@ -13,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 )
@@ -63,9 +62,9 @@ func (s *rulesSuite) TestClearRules() {
 
 	s.Run("clears the rules that it is given", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(1, always)
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 		s.True(registry.ClearRules(set))
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 		s.False(registry.ClearRules(set), "nothing is left to clear")
 	})
 
@@ -73,7 +72,7 @@ func (s *rulesSuite) TestClearRules() {
 		registry := s.newRulesRegistry(1, always)
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{always}}))
 		s.False(registry.ClearRules(set), "the seed differs")
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 
 		s.NoError(registry.SetRules(failpoint.RuleSet{
 			Seed: 1,
@@ -85,7 +84,7 @@ func (s *rulesSuite) TestClearRules() {
 			}},
 		}))
 		s.False(registry.ClearRules(set), "the rules differ")
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("does nothing for a registry without rules", func(s *rulesSuite) {
@@ -646,7 +645,7 @@ func (s *rulesSuite) TestDraws() {
 			Faults:                []failpoint.Fault{fault(0)},
 		}
 		registry := s.newRulesRegistry(18062595791057884922, rule)
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("activation is decided once per key and rule", func(s *rulesSuite) {
@@ -1083,23 +1082,23 @@ func (s *rulesSuite) TestSwitchRegistrationOverridesRules() {
 		FireProbability:       1,
 		Faults:                []failpoint.Fault{{}},
 	})
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 
 	fp := failpoint.New(testSwitch)
 	registry.Set(fp, failpoint.AnyScope)
-	s.False(testSwitch.Trip(registry), "an off failpoint shadows the rule")
+	s.False(testSwitch.Trip(s.Context(), registry), "an off failpoint shadows the rule")
 	fp.On()
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 	fp.Disable()
-	s.False(testSwitch.Trip(registry))
+	s.False(testSwitch.Trip(s.Context(), registry))
 	s.EqualValues(1, fp.TotalFires())
 
 	registry.Delete(testSwitch, failpoint.AnyScope)
-	s.True(testSwitch.Trip(registry), "the rule applies again")
+	s.True(testSwitch.Trip(s.Context(), registry), "the rule applies again")
 
 	registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
-	s.False(testSwitch.Trip(registry, tenant.Is("acme")))
-	s.True(testSwitch.Trip(registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
+	s.False(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
+	s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
 }
 
 func (s *rulesSuite) TestRuleKindFilteringAndRegistrationPrecedence() {
@@ -1197,14 +1196,14 @@ func (s *rulesSuite) TestRuleKindFilteringAndRegistrationPrecedence() {
 			}
 			ctx := s.Context()
 			s.Equal(tc.want, outcome{
-				switchOn:     testSwitch.Trip(registry, tc.scope...),
+				switchOn:     testSwitch.Trip(s.Context(), registry, tc.scope...),
 				err:          errorRuleKey.FailWith(ctx, registry, nil, tc.scope...),
-				exactOnlyOn:  exactOnlySwitch.Trip(registry, tc.scope...),
+				exactOnlyOn:  exactOnlySwitch.Trip(s.Context(), registry, tc.scope...),
 				exactOnlyErr: exactOnlyFault.Fail(ctx, registry, tc.scope...),
 			})
-			s.False(failpoint.Switch{}.Trip(registry, tc.scope...))
+			s.False(failpoint.Switch{}.Trip(s.Context(), registry, tc.scope...))
 			s.NoError(failpoint.FaultKey{}.Fail(ctx, registry, tc.scope...))
-			s.False(failpoint.UndeclaredSwitch(errorRuleKey.Name()).Trip(registry, tc.scope...))
+			s.False(failpoint.UndeclaredSwitch(errorRuleKey.Name()).Trip(s.Context(), registry, tc.scope...))
 		})
 	}
 }
@@ -1307,7 +1306,7 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 				Faults:          []failpoint.Fault{{}},
 			}},
 		}))
-		s.True(testSwitch.Trip(registry))
+		s.True(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("a list with the rule unchanged continues the sequence", func(s *rulesSuite) {
@@ -1331,13 +1330,13 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		scoped.FireProbability = 1
 		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
 		registry := s.newRulesRegistry(9, scoped)
-		s.True(key.Trip(registry, tenant.Is("acme"), region.Is("eu")))
-		s.False(key.Trip(registry, tenant.Is("acme"), region.Is("us")))
+		s.True(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
+		s.False(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("us")))
 
 		scoped.Scope = tenant.Matches("acme").And(region.Matches("us"))
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{scoped}}))
-		s.False(key.Trip(registry, tenant.Is("acme"), region.Is("eu")))
-		s.True(key.Trip(registry, tenant.Is("acme"), region.Is("us")))
+		s.False(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("eu")))
+		s.True(key.Trip(s.Context(), registry, tenant.Is("acme"), region.Is("us")))
 	})
 
 	s.Run("reversing matcher conditions continues the sequence", func(s *rulesSuite) {
@@ -1445,7 +1444,7 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 	for range goroutines {
 		wg.Go(func() {
 			for range executions {
-				if key.Trip(registry) {
+				if key.Trip(s.Context(), registry) {
 					fired.Add(1)
 				}
 			}
@@ -1483,7 +1482,7 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope ...failpoint.ScopeValue) string {
 	var b strings.Builder
 	for range n {
-		if key.Trip(registry, scope...) {
+		if key.Trip(context.Background(), registry, scope...) {
 			b.WriteByte('1')
 		} else {
 			b.WriteByte('0')
@@ -1492,12 +1491,10 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 	return b.String()
 }
 
-// Not in rulesSuite because testing.AllocsPerRun cannot run in parallel with other tests.
-//
-//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
-func TestRuleExecutionDoesNotAllocate(t *testing.T) {
+// AllocsPerRun requires a sequential test.
+func (s *rulesSuite) TestRuleExecutionDoesNotAllocate(parallelsuite.Sequential) {
 	registry := failpoint.NewRegistry()
-	require.NoError(t, registry.SetRules(failpoint.RuleSet{
+	s.NoError(registry.SetRules(failpoint.RuleSet{
 		Seed: 1,
 		Rules: []failpoint.Rule{
 			{
@@ -1511,12 +1508,13 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
 	for _, key := range []failpoint.Switch{hit, miss} {
-		t.Run(key.Name(), func(t *testing.T) {
-			_ = key.Trip(registry, tenant.Is("acme"), region.Is("eu")) // Creates the state.
+		s.RunSequential(key.Name(), func(s *rulesSuite) {
+			ctx := s.Context()
+			_ = key.Trip(ctx, registry, tenant.Is("acme"), region.Is("eu")) // Creates the state.
 			allocs := testing.AllocsPerRun(100, func() {
-				_ = key.Trip(registry, tenant.Is("acme"), region.Is("eu"))
+				_ = key.Trip(ctx, registry, tenant.Is("acme"), region.Is("eu"))
 			})
-			require.Zero(t, allocs)
+			s.Zero(allocs)
 		})
 	}
 }
@@ -1742,7 +1740,7 @@ func (s *rulesSuite) TestDelayRuleKindAndPrecedence() {
 					registry.Set(failpoint.New(errorRuleKey), tenant.Matches("acme"))
 				}
 				scope := failpoint.Scope{tenant.Is("acme")}
-				switchOn := testSwitch.Trip(registry, scope...)
+				switchOn := testSwitch.Trip(s.Context(), registry, scope...)
 				start := time.Now()
 				s.NoError(errorRuleKey.Fail(s.Context(), registry, scope...))
 				s.Equal(tc.want, outcome{switchOn: switchOn, delay: time.Since(start)})
