@@ -83,6 +83,9 @@ type ActivityStore interface {
 	// It runs before the transition assigns the terminal status.
 	OnActivityClosed(chasm.MutableContext, *Activity, CloseEvent, func(chasm.MutableContext) error) error
 
+	// WorkerPrincipal returns the authenticated principal to store on the activity attempt, if any.
+	WorkerPrincipal(chasm.Context) *commonpb.Principal
+
 	HandoffEnabled(chasm.Context) bool
 	TaskMetadata(chasm.Context, *Activity) map[string]string
 	WorkflowTypeName() string
@@ -641,20 +644,24 @@ func (a *Activity) recordLastWorker(
 ) {
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.LastWorkerIdentity = identity
+	attempt.LastWorkerPrincipal = a.StoreOrSelf(ctx).WorkerPrincipal(ctx)
+}
+
+func (a *Activity) WorkerPrincipal(ctx chasm.Context) *commonpb.Principal {
 	if !activityContextFromChasm(ctx).config.EnablePrincipalPropagation(ctx.NamespaceEntry().Name().String()) {
-		attempt.LastWorkerPrincipal = nil
-		return
+		return nil
 	}
+
 	principalType := ctx.RequestHeader(headers.PrincipalTypeHeaderName)
 	principalName := ctx.RequestHeader(headers.PrincipalNameHeaderName)
-	if principalType != "" || principalName != "" {
-		attempt.LastWorkerPrincipal = &commonpb.Principal{
-			Type: principalType,
-			Name: principalName,
-		}
-		return
+	if principalType == "" && principalName == "" {
+		return nil
 	}
-	attempt.LastWorkerPrincipal = nil
+
+	return &commonpb.Principal{
+		Type: principalType,
+		Name: principalName,
+	}
 }
 
 // Terminate implements the chasm.RootComponent interface.
