@@ -389,22 +389,24 @@ func (c *priBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
 }
 
 func (c *priBacklogManagerImpl) CloseSessionWorkerQueueIfDrained() (bool, error) {
-	// The reader locks are held through the close, so no task is taken or written back in between, and the close holds
-	// the database lock, so no new task is written in between: a closed queue has an empty backlog. The readers stall
-	// for the write, which happens once, on an empty queue.
 	drained, err := func() (bool, error) {
 		c.subqueueLock.Lock()
 		defer c.subqueueLock.Unlock()
-		for _, r := range c.subqueues {
+		readLevels := make([]int64, len(c.subqueues))
+		for i, r := range c.subqueues {
+			// The reader's lock is taken only to read its own fields. A task written after this look is caught by the
+			// close, which compares against how far each reader had read under the lock every task write holds.
 			r.lock.Lock()
-			defer r.lock.Unlock() // every reader stays locked until the queue is closed
-			if !r.isDrainedLocked() {
+			inFlight, readLevel := !r.outstandingTasks.Empty(), r.readLevel
+			r.lock.Unlock()
+			if inFlight {
 				return false, nil
 			}
+			readLevels[i] = readLevel
 		}
 		ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
 		defer cancel()
-		return true, c.db.closeSessionWorkerQueue(ctx)
+		return c.db.closeSessionWorkerQueue(ctx, readLevels)
 	}()
 	if err != nil {
 		// The queue stays open and the drain retries the close. Unloading on a fatal error takes the locks released above.

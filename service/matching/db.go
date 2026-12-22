@@ -144,22 +144,28 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context, workflowID str
 	return nil
 }
 
-// closeSessionWorkerQueue persists that this multi-session worker's queue takes no new tasks. Holding the lock orders it
-// against every CreateTasks: no task is written after it.
-func (db *taskQueueDB) closeSessionWorkerQueue(ctx context.Context) error {
+// closeSessionWorkerQueue persists that this multi-session worker's queue takes no new tasks, unless a task was written
+// past readLevels, how far each subqueue's reader had read. Checking and closing under the lock every CreateTasks holds
+// means a task is either written first, and the queue stays open for the drain to read it, or refused.
+func (db *taskQueueDB) closeSessionWorkerQueue(ctx context.Context, readLevels []int64) (bool, error) {
 	db.Lock()
 	defer db.Unlock()
+	for i, readLevel := range readLevels {
+		if db.getMaxReadLevelLocked(subqueueIndex(i)) > readLevel {
+			return false, nil
+		}
+	}
 	if db.sessionWorkerQueueClosed {
-		return nil
+		return true, nil
 	}
 	db.sessionWorkerQueueClosed = true
 	db.lastChange = time.Now()
 	if err := db.updateTaskQueueLocked(ctx, false); err != nil {
 		// The drain finishes only once the queue is persisted as closed.
 		db.sessionWorkerQueueClosed = false
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // RangeID returns the current persistence view of rangeID
