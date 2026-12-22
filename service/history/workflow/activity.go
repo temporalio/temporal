@@ -300,25 +300,23 @@ func PauseActivity(
 	}
 
 	if wf != nil {
-		err := wf.PauseActivity(workflowContext, ai.ScheduledEventId, &workflowservice.PauseActivityExecutionRequest{
-			Namespace:  mutableState.GetNamespaceEntry().Name().String(),
-			ActivityId: activityId,
-			RequestId:  pauseInfo.GetRequestId(),
-			Identity:   pauseInfo.GetManual().GetIdentity(),
-			Reason:     pauseInfo.GetManual().GetReason(),
-		})
+		// The child keeps the request ID for deduplication even after unpause.
+		// The workflow keeps manual and rule-based pause details only while paused.
+		err := wf.PauseActivity(workflowContext, ai.GetScheduledEventId(), pauseInfo.GetRequestId())
 		if err != nil {
 			return err
 		}
 
-		return mutableState.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-			info.Paused = wf.IsActivityPaused(workflowContext, ai.ScheduledEventId)
-			if info.Paused {
-				info.PauseInfo = pauseInfo
-			} else {
-				info.PauseInfo = nil
-			}
+		if ai.GetPaused() || !wf.IsActivityPaused(workflowContext, ai.GetScheduledEventId()) {
+			return nil // Replay of an existing pause or a pause that has since been lifted.
+		}
 
+		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+			info.Paused = true
+			info.PauseInfo = &persistencespb.ActivityInfo_PauseInfo{
+				PauseTime: pauseInfo.GetPauseTime(),
+				PausedBy:  pauseInfo.GetPausedBy(),
+			}
 			return nil
 		})
 	}
@@ -797,6 +795,10 @@ func (ms *MutableStateImpl) RecordWorkflowActivityEvent(_ context.Context, event
 			// CHASM owns the heartbeat. Clear any duplicate left in ActivityInfo by an earlier pickup.
 			ai.LastHeartbeatDetails = nil
 			ai.LastHeartbeatUpdateTime = nil
+		} else {
+			// Remove the pause from workflow visibility before deleting the activity.
+			ai.Paused = false
+			ai.PauseInfo = nil
 		}
 
 		ai.RetryLastWorkerIdentity = attempt.WorkerIdentity
@@ -998,6 +1000,13 @@ func (ms *MutableStateImpl) PrepareWorkflowActivity(
 		pauseCheckInfo := common.CloneProto(ai)
 		pauseCheckInfo.Attempt = attempt.Attempt
 		pauseCheckInfo.TaskQueue = attempt.TaskQueue
+
+		// Rules use the started event ID to distinguish scheduled tasks from running tasks.
+		// A queued handoff retry still has the previous pickup's start time.
+		if !attempt.TaskActive {
+			pauseCheckInfo.StartedEventId = common.EmptyEventID
+		}
+
 		pauseCheckInfo.StartedTime = attempt.StartedTime
 		pauseCheckInfo.ScheduledTime = attempt.ScheduledTime
 		pauseCheckInfo.LastAttemptCompleteTime = attempt.CompleteTime

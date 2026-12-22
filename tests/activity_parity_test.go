@@ -2389,14 +2389,6 @@ func (s *activityParityTestSuite) TestHandoff() {
 				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED},
 			},
 			{
-				name:              "cancellation takes precedence over pause after handoff",
-				trace:             []model.Event{model.Poll, model.Handoff, model.Pause, model.RequestCancel},
-				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true},
-				expectedRunState:  enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED,
-				finish:            []model.Event{model.RespondCanceled},
-				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED},
-			},
-			{
 				name:              "pause requested before handoff",
 				trace:             []model.Event{model.Poll, model.Pause, model.Handoff},
 				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{ActivityPaused: true},

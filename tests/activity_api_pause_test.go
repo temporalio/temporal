@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/failpoint"
@@ -117,6 +118,27 @@ type ActivityAPIPauseSuite struct {
 	parallelsuite.Suite[*ActivityAPIPauseSuite]
 }
 
+func (s *workflowActivityOperatorSuite) TestWorkflowActivityPauseSearchAttribute() {
+	for _, testCase := range []struct {
+		name  string
+		event model.Event
+	}{
+		{name: "CancellationRequested", event: model.RequestCancel},
+		{name: "Completed", event: model.Complete},
+	} {
+		s.Run(testCase.name, func(s *workflowActivityOperatorSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+			a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+			require.True(t, activityPauseListed(t, env, a))
+
+			a.driveEvent(t, testCase.event)
+			require.False(t, activityPauseListed(t, env, a))
+		})
+	}
+}
+
 func (s *workflowActivityOperatorSuite) TestActivityRequestReplay() {
 	s.Run("UnpauseAfterPause", (*workflowActivityOperatorSuite).runChasmWorkflowUnpauseReplay)
 	s.Run("PauseAfterUnpause", (*workflowActivityOperatorSuite).runChasmWorkflowPauseReplayAfterUnpause)
@@ -176,6 +198,13 @@ func (s *workflowActivityOperatorSuite) runChasmWorkflowPauseReplayAfterUnpause(
 	require.True(t, paused.GetPaused())
 	require.Equal(t, "test", paused.GetPauseInfo().GetManual().GetIdentity())
 	require.Equal(t, "inspect replay", paused.GetPauseInfo().GetManual().GetReason())
+
+	// A retry with the same request ID must preserve the first pause, including its timestamp.
+	pause.Reason = "retried request"
+	_, err = client.PauseActivityExecution(a.testContext(), pause)
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, paused.GetPauseInfo(), a.pendingActivityInfo(t).GetPauseInfo())
+
 	_, err = client.UnpauseActivityExecution(a.testContext(), &workflowservice.UnpauseActivityExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
 		ActivityId: a.activityID, RequestId: "later-unpause", Identity: "test",

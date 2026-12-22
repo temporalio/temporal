@@ -4813,7 +4813,9 @@ func (ms *MutableStateImpl) ApplyActivityTaskScheduledEvent(
 		}
 	}
 
-	if ai.HasRetryPolicy {
+	// Workflow history uses HasRetryPolicy to defer recording ActivityTaskStarted.
+	// CHASM stores the retry policy and handles retries.
+	if ai.HasRetryPolicy && attributes.GetHandoffOptions() == nil {
 		ai.RetryInitialInterval = attributes.RetryPolicy.GetInitialInterval()
 		ai.RetryBackoffCoefficient = attributes.RetryPolicy.GetBackoffCoefficient()
 		ai.RetryMaximumInterval = attributes.RetryPolicy.GetMaximumInterval()
@@ -4835,7 +4837,6 @@ func (ms *MutableStateImpl) ApplyActivityTaskScheduledEvent(
 		ai.ScheduleToStartTimeout = nil
 		ai.StartToCloseTimeout = nil
 		ai.HeartbeatTimeout = nil
-		ai.RetryExpirationTime = nil
 	}
 
 	ms.addPendingActivityInfo(ai)

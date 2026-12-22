@@ -4393,6 +4393,69 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
 	})
 
+	s.Run("NoDuplicateActivityData", func(s *ActivityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		client := env.FrontendClient()
+		ns := env.Namespace().String()
+
+		const (
+			activityError = "activity-policy-exclusion"
+			handoffError  = "handoff-policy-exclusion"
+			controlQueue  = "handoff-worker-control-queue"
+			reason        = "manual-pause-reason"
+			pauseID       = "manual-pause-request-id"
+		)
+
+		cfg := activityConfig{
+			NonRetryableErrorTypes: []string{activityError},
+			HandoffOptions: &activitypb.HandoffOptions{
+				RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: []string{handoffError}},
+			},
+		}
+		a := newWFADriver(t, env, cfg).driveTrace(t, nil)
+
+		task, err := client.PollActivityTaskQueue(a.testContext(), &workflowservice.PollActivityTaskQueueRequest{
+			Namespace:              ns,
+			TaskQueue:              &taskqueuepb.TaskQueue{Name: a.taskQueue},
+			WorkerControlTaskQueue: controlQueue,
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{activityError}, task.GetRetryPolicy().GetNonRetryableErrorTypes())
+		require.Equal(t, []string{handoffError}, task.GetHandoffOptions().GetRetryPolicy().GetNonRetryableErrorTypes())
+
+		_, err = client.PauseActivityExecution(a.testContext(), &workflowservice.PauseActivityExecutionRequest{
+			Namespace:  ns,
+			WorkflowId: a.workflowID,
+			RunId:      a.runID,
+			ActivityId: a.activityID,
+			RequestId:  pauseID,
+			Reason:     reason,
+		})
+		require.NoError(t, err)
+
+		storedState := func() []byte {
+			t.Helper()
+			response, err := env.AdminClient().DescribeMutableState(a.testContext(), &adminservice.DescribeMutableStateRequest{
+				Namespace: ns,
+				Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+			})
+			require.NoError(t, err)
+			data, err := proto.Marshal(response.GetDatabaseMutableState())
+			require.NoError(t, err)
+			return data
+		}
+
+		// Count distinct values across the workflow and child, including serialized CHASM nodes.
+		paused := storedState()
+		for _, value := range []string{activityError, handoffError, controlQueue, reason, pauseID} {
+			require.Equal(t, 1, bytes.Count(paused, []byte(value)), "stored copies of %q", value)
+		}
+
+		require.NoError(t, a.rpc(t, model.Unpause))
+		require.False(t, bytes.Contains(storedState(), []byte(reason)), "unpause must release the pause reason")
+	})
+
 	s.Run("ScheduleToCloseBeforeRetryPickup", func(s *ActivityTestSuite) {
 		t := s.T()
 		env := testcore.NewEnv(t,

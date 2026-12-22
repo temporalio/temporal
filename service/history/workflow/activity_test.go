@@ -440,13 +440,19 @@ func (s *activitySuite) TestWorkflowRulePausesChasmActivityOnStart() {
 	ai, _, child, ctx := s.setupChasmActivity()
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
 	ai.Paused = false
-	child.LastAttempt.Get(ctx).Count = 5
+	// A queued handoff retry retains the previous pickup's time and transient event ID.
+	ai.StartedEventId = common.TransientEventID
+	attempt := child.LastAttempt.Get(ctx)
+	attempt.Count = 5
+	attempt.StartedTime = timestamppb.Now()
+	attempt.PendingRetryType = chasmactivitypb.ACTIVITY_RETRY_TYPE_HANDOFF
+
 	s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Id: tests.NamespaceID.String(), Name: tests.Namespace.String()},
 		&persistencespb.NamespaceConfig{WorkflowRules: map[string]*rulespb.WorkflowRule{
 			"pause-rule": {Spec: &rulespb.WorkflowRuleSpec{
 				Id:      "pause-rule",
-				Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 5"}},
+				Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 5 AND ActivityState = 'Scheduled'"}},
 				Actions: []*rulespb.WorkflowRuleAction{{Variant: &rulespb.WorkflowRuleAction_ActivityPause{ActivityPause: &rulespb.WorkflowRuleAction_ActionActivityPause{}}}},
 			}},
 		}}, cluster.TestCurrentClusterName,

@@ -874,6 +874,18 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 				handler.activityNotStartedCancelled = true
 				return actCancelReqEvent, nil
 			}
+
+			// Cancellation supersedes a pending pause on the running CHASM activity.
+			if ai.GetPaused() {
+				err = handler.mutableState.UpdateActivity(scheduledEventID, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+					info.Paused = false
+					info.PauseInfo = nil
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 
 		// If ai is nil, the activity has already been canceled/completed/timedout. The cancel request

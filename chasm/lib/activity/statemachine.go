@@ -486,11 +486,9 @@ func (a *Activity) applyStarted(ctx chasm.MutableContext, request *historyservic
 
 	attempt := a.LastAttempt.Get(ctx)
 
-	// Store the ComponentRef that matching used to build the poll token. This is
-	// the ref from the dispatch task data, which matching also embeds in the task
-	// token sent to the worker. Using this ref (rather than ctx.Ref) guarantees
-	// the cancel command token matches the poll token.
-	attempt.ComponentRef = request.GetComponentRef()
+	// Discard any prior delivery's cancellation data. The owner records the new worker's routing.
+	attempt.ComponentRef = nil
+	attempt.WorkerControlTaskQueue = ""
 
 	attempt.StartedTime = timestamppb.New(ctx.Now(a))
 	attempt.StartedStamp = request.GetStamp()
@@ -501,7 +499,6 @@ func (a *Activity) applyStarted(ctx chasm.MutableContext, request *historyservic
 	attempt.StartRequestId = request.GetRequestId()
 	attempt.SdkName = ctx.RequestHeader(headers.ClientNameHeaderName)
 	attempt.SdkVersion = ctx.RequestHeader(headers.ClientVersionHeaderName)
-	attempt.WorkerControlTaskQueue = request.GetPollRequest().GetWorkerControlTaskQueue()
 	if versionDirective := request.GetVersionDirective().GetDeploymentVersion(); versionDirective != nil {
 		attempt.LastDeploymentVersion = &deploymentpb.WorkerDeploymentVersion{
 			BuildId:        versionDirective.GetBuildId(),
@@ -786,11 +783,13 @@ func (a *Activity) applyReset(ctx chasm.MutableContext, event resetEvent) error 
 }
 
 func (a *Activity) applyResetAttemptFailedToPaused(ctx chasm.MutableContext, event rescheduleEvent) error {
-	a.clearHandoffState()
+	if err := a.applyDeferredOptionRestore(ctx); err != nil {
+		return err
+	}
 
+	a.clearHandoffState()
 	attempt := a.LastAttempt.Get(ctx)
 	a.ResetShouldPause = false
-	a.applyDeferredOptionRestore(ctx)
 	a.applyDeferredHeartbeatClear(ctx)
 	attempt.Count = 1
 	attempt.Stamp++
@@ -806,13 +805,15 @@ func (a *Activity) applyResetAttemptFailedToPaused(ctx chasm.MutableContext, eve
 }
 
 func (a *Activity) applyResetAttemptFailedToScheduled(ctx chasm.MutableContext, event rescheduleEvent) error {
-	a.clearHandoffState()
+	if err := a.applyDeferredOptionRestore(ctx); err != nil {
+		return err
+	}
 
+	a.clearHandoffState()
 	attempt := a.LastAttempt.Get(ctx)
 	currentTime := ctx.Now(a)
 
 	a.ResetShouldPause = false
-	a.applyDeferredOptionRestore(ctx)
 	a.applyDeferredHeartbeatClear(ctx)
 
 	attempt.Count = 1

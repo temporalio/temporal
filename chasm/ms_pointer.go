@@ -100,8 +100,9 @@ func (m MSPointer) WorkflowPaused() bool {
 // WorkflowActivityAttempt contains execution values needed for history and workflow pause rules.
 // These values are read under the workflow lease and must not be mutated by the receiver.
 type WorkflowActivityAttempt struct {
-	Attempt   int32
-	RequestID string
+	TaskActive bool
+	Attempt    int32
+	RequestID  string
 	// StartedTime is nil before a new activity attempt starts. A handoff retry retains it.
 	StartedTime *timestamppb.Timestamp
 	// TaskStartedTime retains the last pickup, including for force completion during queue wait.
