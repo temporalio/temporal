@@ -92,14 +92,14 @@ history.persistenceMaxQPS:
 	})
 }
 
-// TestStart_GlobalFlagAfterSubcommand_Helpful asserts that when a user passes
+// TestStartGlobalFlagAfterSubcommandHelpful asserts that when a user passes
 // a global flag (such as `-c`, `--config`, `-e`, `--env`, `-r`, `--root`,
 // `--zone`, `--config-file`) AFTER the `start` subcommand, the resulting
 // error message points them at the correct placement instead of the bare
 // "flag provided but not defined" string from urfave/cli.
 //
 // See https://github.com/temporalio/temporal/issues/6226.
-func TestStart_GlobalFlagAfterSubcommand_Helpful(t *testing.T) {
+func TestStartGlobalFlagAfterSubcommandHelpful(t *testing.T) {
 	cases := []struct {
 		name string
 		args []string
@@ -132,10 +132,10 @@ func TestStart_GlobalFlagAfterSubcommand_Helpful(t *testing.T) {
 	}
 }
 
-// TestStart_UnknownFlag_PreservesOriginalError asserts that unrelated unknown
+// TestStartUnknownFlagPreservesOriginalError asserts that unrelated unknown
 // flags still return the original urfave/cli error followed by the command
 // help (we only rewrite when the flag actually maps to a known global flag).
-func TestStart_UnknownFlag_PreservesOriginalError(t *testing.T) {
+func TestStartUnknownFlagPreservesOriginalError(t *testing.T) {
 	app := buildCLI()
 	out := &bytes.Buffer{}
 	app.Writer = out
@@ -150,10 +150,10 @@ func TestStart_UnknownFlag_PreservesOriginalError(t *testing.T) {
 	require.Contains(t, out.String(), "--service value")
 }
 
-// TestStart_GlobalFlagAfterSubcommand_Example asserts that the suggested
+// TestStartGlobalFlagAfterSubcommandExample asserts that the suggested
 // invocation names the server binary and passes the value with `=`, which
 // boolean global flags such as `--allow-no-auth` also accept.
-func TestStart_GlobalFlagAfterSubcommand_Example(t *testing.T) {
+func TestStartGlobalFlagAfterSubcommandExample(t *testing.T) {
 	app := buildCLI()
 	out := &bytes.Buffer{}
 	app.Writer = out
@@ -201,9 +201,9 @@ func TestRewriteAsGlobalFlagPlacementError(t *testing.T) {
 	})
 }
 
-// TestHelpfulSubcommandFlagError_NilInputs exercises the nil-safety of the
+// TestHelpfulSubcommandFlagErrorNilInputs exercises the nil-safety of the
 // top-level OnUsageError callback.
-func TestHelpfulSubcommandFlagError_NilInputs(t *testing.T) {
+func TestHelpfulSubcommandFlagErrorNilInputs(t *testing.T) {
 	app := cli.NewApp()
 	cCtx := cli.NewContext(app, nil, nil)
 	require.NoError(t, helpfulSubcommandFlagError(cCtx, nil, true))
