@@ -16,7 +16,6 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/failpointscope"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/consts"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/testx/failpoint/failpointtest"
@@ -137,7 +136,7 @@ func TestActiveStandbyExecutor_ActiveFailureSkipsSecondStandby(t *testing.T) {
 	require.ErrorIs(t, response.ExecutionErr, activeErr)
 }
 
-func TestActiveStandbyExecutorLegacyHookRouting(t *testing.T) {
+func TestActiveStandbyExecutorHookRouting(t *testing.T) {
 	t.Parallel()
 	ctrl := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(ctrl)
@@ -145,12 +144,9 @@ func TestActiveStandbyExecutorLegacyHookRouting(t *testing.T) {
 	standbyExecutor := NewMockExecutor(ctrl)
 	failpointRegistry := failpointtest.NewRegistry(t)
 	const hookedNamespace = namespace.ID("namespace_id")
-	removeHook := testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testhooks.NewTestHooksOn(failpointRegistry),
-		testhooks.HistoryPassiveReplicationTest,
-		activeStandbyPassiveReplicationTestHook{},
-		hookedNamespace,
-	)
+	hook := testonlyfailpoint.New(HistoryPassiveReplicationTest)
+	hook.Return(activeStandbyPassiveReplicationTestHook{})
+	removeHook := failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(hookedNamespace))
 	t.Cleanup(removeHook)
 	metricsHandler := metricstest.NewCaptureHandler()
 	capture := metricsHandler.StartCapture()

@@ -138,3 +138,10 @@ func (s *failpointSuite) TestGuardedFailpointsDisabled() {
 		s.Empty(Registries(guarded))
 	})
 }
+
+func (s *failpointSuite) TestValueHookRequiresTestDep() {
+	s.PanicsWithValue(
+		"testonlyfailpoint.NewValueHook called but hooks are disabled: use -tags=test_dep when running go test",
+		func() { NewValueHook(ValueKey[int]{configuredValue}, 42, GlobalMatcher) },
+	)
+}

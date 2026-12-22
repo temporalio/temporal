@@ -11,11 +11,12 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/failpointscope"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
-	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 type workflowStateReplicatorPassiveReplicationTestHook struct{}
@@ -38,12 +39,9 @@ func (workflowStateReplicatorPassiveReplicationTestHook) ShouldExecuteTaskAsPass
 
 func (s *workflowReplicatorSuite) Test_GetWorkflowContext_PassiveReplicationHookRecordsMetric() {
 	namespaceID := namespace.ID("namespace-id")
-	s.T().Cleanup(testonlyfailpoint.Set[testhooks.HistoryPassiveReplicationTestHook](
-		s.failpointRegistry,
-		testhooks.HistoryPassiveReplicationTest,
-		workflowStateReplicatorPassiveReplicationTestHook{},
-		namespaceID,
-	))
+	hook := testonlyfailpoint.New(queues.HistoryPassiveReplicationTest)
+	hook.Return(workflowStateReplicatorPassiveReplicationTestHook{})
+	s.T().Cleanup(s.failpointRegistry.Set(hook, failpointscope.NamespaceID.Matches(namespaceID)))
 	metricsHandler := metricstest.NewCaptureHandler()
 	capture := metricsHandler.StartCapture()
 	s.T().Cleanup(func() { metricsHandler.StopCapture(capture) })

@@ -136,9 +136,7 @@ func NewValueKey[T any](name, description string, opts ...KeyOption) ValueKey[T]
 		return ValueKey[T]{}
 	}
 	//nolint:failpointlint // The underlying key is declared at the caller's package level.
-	key := ValueKey[T]{failpoint.NewValueKey[T](name, description, opts...)}
-	rememberLegacyValueKey(name, key)
-	return key
+	return ValueKey[T]{failpoint.NewValueKey[T](name, description, opts...)}
 }
 
 // Execute reports the injected value, if any, when enabled.
@@ -183,11 +181,72 @@ func (k Switch) Trip(ctx context.Context, registry *Registry, scope ...ScopeValu
 	return k.coreSwitch.Trip(ctx, registry, scope...)
 }
 
-// NewValueHook binds a native value to a key for a caller that supplies the scope at runtime.
-// Pass a dimension's Matches method for scoped hooks, or GlobalMatcher for global hooks.
-func NewValueHook[T any, S any](key ValueKey[T], value T, matcher func(S) Matcher) Hook {
-	return newValueHook(key, value, matcher)
-}
+type globalScope struct{}
+
+// GlobalScope is the scope for hooks registered with [GlobalMatcher].
+var GlobalScope = globalScope{}
 
 // GlobalMatcher lets a native value hook use the global scope in a test harness.
 func GlobalMatcher(globalScope) Matcher { return AnyScope }
+
+// Hook bundles a key and value for callers that supply the scope at runtime.
+type Hook struct {
+	scope any
+	apply func(*Registry, any, *Matcher) func()
+}
+
+// ScopeOf returns the zero value of the hook's scope type, so that a caller can choose the scope
+// to apply the hook in by that type.
+func (h Hook) ScopeOf() any {
+	if !Enabled {
+		//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
+		panic("testonlyfailpoint.Hook used but hooks are disabled: use -tags=test_dep when running go test")
+	}
+	return h.scope
+}
+
+// Apply registers the hook in the given scope and returns its cleanup function.
+// The registry must be non-nil.
+func (h Hook) Apply(registry *Registry, scope any) func() {
+	if !Enabled {
+		//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
+		panic("testonlyfailpoint.Hook used but hooks are disabled: use -tags=test_dep when running go test")
+	}
+	return h.apply(registry, scope, nil)
+}
+
+// ApplyWithMatcher registers the hook using a caller-supplied matcher for native values.
+// The registry must be non-nil.
+func (h Hook) ApplyWithMatcher(registry *Registry, scope any, matcher Matcher) func() {
+	if !Enabled {
+		return h.Apply(registry, scope)
+	}
+	return h.apply(registry, scope, &matcher)
+}
+
+// NewValueHook binds a native value to a key for a caller that supplies the scope at runtime.
+// Pass a dimension's Matches method for scoped hooks, or GlobalMatcher for global hooks.
+func NewValueHook[T any, S any](key ValueKey[T], value T, matcher func(S) Matcher) Hook {
+	if !Enabled {
+		//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
+		panic("testonlyfailpoint.NewValueHook called but hooks are disabled: use -tags=test_dep when running go test")
+	}
+	var zero S
+	return Hook{
+		scope: zero,
+		apply: func(registry *Registry, scope any, override *Matcher) func() {
+			typedScope, ok := scope.(S)
+			if !ok {
+				//nolint:forbidigo // A mismatched scope is a test configuration error.
+				panic("testonlyfailpoint: scope type mismatch")
+			}
+			if override == nil {
+				selected := matcher(typedScope)
+				override = &selected
+			}
+			fp := New(key)
+			fp.Return(value)
+			return registry.Set(fp, *override)
+		},
+	}
+}
