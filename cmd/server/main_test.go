@@ -133,11 +133,12 @@ func TestStart_GlobalFlagAfterSubcommand_Helpful(t *testing.T) {
 }
 
 // TestStart_UnknownFlag_PreservesOriginalError asserts that unrelated unknown
-// flags still return the original urfave/cli error (we only rewrite when the
-// flag actually maps to a known global flag).
+// flags still return the original urfave/cli error followed by the command
+// help (we only rewrite when the flag actually maps to a known global flag).
 func TestStart_UnknownFlag_PreservesOriginalError(t *testing.T) {
 	app := buildCLI()
-	app.Writer = &bytes.Buffer{}
+	out := &bytes.Buffer{}
+	app.Writer = out
 	app.ErrWriter = &bytes.Buffer{}
 
 	err := app.Run([]string{"temporal", "start", "--not-a-real-flag", "x"})
@@ -145,6 +146,25 @@ func TestStart_UnknownFlag_PreservesOriginalError(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "flag provided but not defined")
 	require.NotContains(t, err.Error(), "is a global flag")
+	require.Contains(t, out.String(), "Incorrect Usage: flag provided but not defined: -not-a-real-flag\n\n")
+	require.Contains(t, out.String(), "--service value")
+}
+
+// TestStart_GlobalFlagAfterSubcommand_Example asserts that the suggested
+// invocation names the server binary and passes the value with `=`, which
+// boolean global flags such as `--allow-no-auth` also accept.
+func TestStart_GlobalFlagAfterSubcommand_Example(t *testing.T) {
+	app := buildCLI()
+	out := &bytes.Buffer{}
+	app.Writer = out
+	app.ErrWriter = &bytes.Buffer{}
+
+	err := app.Run([]string{"temporal-server", "start", "--allow-no-auth"})
+
+	const want = "--allow-no-auth is a global flag and must be passed before `start` " +
+		"(for example, `temporal-server --allow-no-auth=<value> start ...`)"
+	require.EqualError(t, err, want)
+	require.Equal(t, "Incorrect Usage: "+want+"\n", out.String())
 }
 
 // TestRewriteAsGlobalFlagPlacementError exercises the unit-level helper for

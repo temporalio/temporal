@@ -273,14 +273,17 @@ func helpfulSubcommandFlagError(cCtx *cli.Context, err error, isSubcommand bool)
 	if err == nil {
 		return nil
 	}
-	out := err
-	if rewritten, ok := rewriteAsGlobalFlagPlacementError(cCtx, err); ok {
-		out = rewritten
-	}
+	out, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, err)
 	// Mirror urfave/cli's default "Incorrect Usage: ..." behavior, which is
 	// otherwise suppressed when OnUsageError is set.
 	if cCtx != nil && cCtx.App != nil && cCtx.App.Writer != nil {
 		_, _ = fmt.Fprintf(cCtx.App.Writer, "Incorrect Usage: %s\n", out.Error())
+		// A rewritten error already says how to fix the invocation; any other
+		// usage error is followed by the command help, as in the default.
+		if !rewritten && isSubcommand && !cCtx.Command.HideHelp {
+			_, _ = fmt.Fprintln(cCtx.App.Writer)
+			_ = cli.ShowCommandHelp(cCtx.Lineage()[1], cCtx.Command.Name)
+		}
 	}
 	return out
 }
@@ -322,7 +325,7 @@ func rewriteAsGlobalFlagPlacementError(cCtx *cli.Context, err error) (error, boo
 	}
 	return fmt.Errorf(
 		"--%s is a global flag and must be passed before %s "+
-			"(for example, `%s --%s <value> %s ...`)",
-		canonical, subcommand, cCtx.App.Name, canonical, example,
+			"(for example, `temporal-server --%s=<value> %s ...`)",
+		canonical, subcommand, canonical, example,
 	), true
 }
