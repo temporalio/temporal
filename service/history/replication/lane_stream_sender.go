@@ -34,6 +34,7 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -61,6 +62,7 @@ type laneStreamSender struct {
 	// lanesEnabledSetting is ReplicationStreamSenderLanesEnabled when the stream started.
 	lanesEnabledSetting bool
 	lanePolicyFactory   LaneStreamPolicyFactory
+	failpointRegistry   *failpoint.Registry
 	// lanePolicyMu serializes calls to lanePolicy, which is nil when the stream has no lane
 	// policy.
 	lanePolicyMu     sync.Mutex
@@ -117,6 +119,7 @@ func newLaneStreamSender(
 	serverShardKey ClusterShardKey,
 	config *configs.Config,
 	lanePolicyFactory LaneStreamPolicyFactory,
+	failpointRegistry *failpoint.Registry,
 ) *laneStreamSender {
 	logger := log.With(
 		shardContext.GetLogger(),
@@ -151,6 +154,7 @@ func newLaneStreamSender(
 		ssRateLimiter:           ssRateLimiter,
 		lanesEnabledSetting:     lanesEnabledSetting,
 		lanePolicyFactory:       lanePolicyFactory,
+		failpointRegistry:       failpointRegistry,
 		initialLaneState:        make(chan struct{}),
 		laneLimiters:            make(map[string]LaneLimiter),
 		laneDrainLimiters:       make(map[string]LaneLimiter),
@@ -734,20 +738,30 @@ Loop:
 					return s.recordRetry(item, task.GetTaskType(), priority, attempt, wideevents.ReplOperationRateLimit, fmt.Errorf("lane_rate_limit: %w", limitErr), target)
 				}
 			}
-			if s.config.EmitReplicationLifecycleEvents() {
-				s.emitReplicationSent(task, item, target)
-			}
-			sendErr := s.sendToStream(&historyservice.StreamWorkflowReplicationMessagesResponse{
-				Attributes: &historyservice.StreamWorkflowReplicationMessagesResponse_Messages{
-					Messages: &replicationspb.WorkflowReplicationMessages{
-						ReplicationTasks:           []*replicationspb.ReplicationTask{task},
-						ExclusiveHighWatermark:     task.SourceTaskId + 1,
-						ExclusiveHighWatermarkTime: task.VisibilityTime,
-						Priority:                   priority,
-						LaneInfo:                   target.getLaneInfo(),
+			send := func() error {
+				if s.config.EmitReplicationLifecycleEvents() {
+					s.emitReplicationSent(task, item, target)
+				}
+				return s.sendToStream(&historyservice.StreamWorkflowReplicationMessagesResponse{
+					Attributes: &historyservice.StreamWorkflowReplicationMessagesResponse_Messages{
+						Messages: &replicationspb.WorkflowReplicationMessages{
+							ReplicationTasks:           []*replicationspb.ReplicationTask{task},
+							ExclusiveHighWatermark:     task.SourceTaskId + 1,
+							ExclusiveHighWatermarkTime: task.VisibilityTime,
+							Priority:                   priority,
+							LaneInfo:                   target.getLaneInfo(),
+						},
 					},
-				},
-			})
+				})
+			}
+			// A delay the failpoint injects holds this target's send loop: the default lane's,
+			// or one lane's, and ends when the stream ends.
+			var sendErr error
+			if s.failpointRegistry != nil {
+				sendErr = replicationSend.Do(s.server.Context(), s.failpointRegistry, item, s.clientClusterName, send)
+			} else {
+				sendErr = send()
+			}
 			if sendErr != nil {
 				return s.recordRetry(item, task.GetTaskType(), priority, attempt, wideevents.ReplOperationStreamSend, fmt.Errorf("send: %w", sendErr), target)
 			}

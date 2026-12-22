@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 )
+
+var validRulePattern = regexp.MustCompile(`^[a-z0-9_.*]+$`)
 
 // RuleSet is the rules of a registry and the seed of their draws. A seed only means something
 // together with its rules.
@@ -59,8 +62,8 @@ type Rule struct {
 	// FireProbability is the probability, in [0, 1], that an execution of an activated key fires.
 	// It is decided on every execution.
 	FireProbability float64
-	// Faults are what the rule does to a fired execution. A rule has at least one fault, and the
-	// same draw that decides whether the execution fires selects one in proportion to its weight.
+	// Faults are what the rule does to a fired execution. A rule has at least one fault, and
+	// a separate draw selects one in proportion to its weight.
 	Faults []Fault
 }
 
@@ -91,6 +94,9 @@ func (r Rule) validate() error {
 	if r.Key.exact() {
 		return validateExactKey(string(r.Key), r.kind())
 	}
+	if !validRulePattern.MatchString(string(r.Key)) {
+		return errors.New("key patterns must use only lowercase letters, digits, underscores, dots, and '*'")
+	}
 	return nil
 }
 
@@ -113,7 +119,7 @@ func (r Rule) Equal(other Rule) bool {
 // a pattern before a narrower one, and it does not find every case.
 func (r Rule) shadows(later Rule) bool {
 	if !r.Key.exact() && later.Key.exact() {
-		if info, declared, _ := lookupKey(string(later.Key)); declared && info.exactOnly {
+		if info, declared, _, _ := lookupKey(string(later.Key)); declared && info.exactOnly {
 			return false
 		}
 	}
@@ -197,8 +203,14 @@ func validProbability(p float64) bool {
 }
 
 func validateExactKey(name string, kind keyKind) error {
-	info, declared, names := lookupKey(name)
+	info, declared, names, caseMatch := lookupKey(name)
 	if !declared {
+		if caseMatch != "" {
+			return fmt.Errorf("key %q must be lowercase and dot-separated (%s); did you mean `%s`?", name, declaredNamePattern, caseMatch)
+		}
+		if !validDeclaredName.MatchString(name) {
+			return fmt.Errorf("key %q must be lowercase and dot-separated (%s)", name, declaredNamePattern)
+		}
 		return fmt.Errorf("key %q is not declared; declared keys: %s", name, strings.Join(names, ", "))
 	}
 	if info.kind == kindWrapper {
@@ -264,4 +276,20 @@ func isComparableValue(value reflect.Value) bool {
 	default:
 	}
 	return true
+}
+
+// clone returns a copy of the set that shares no slice with it.
+func (s RuleSet) clone() RuleSet {
+	rules := make([]Rule, len(s.Rules))
+	for i, rule := range s.Rules {
+		rule.Faults = slices.Clone(rule.Faults)
+		for j := range rule.Faults {
+			rule.Faults[j].Errors = slices.Clone(rule.Faults[j].Errors)
+		}
+		rules[i] = rule
+	}
+	if s.Rules == nil {
+		rules = nil
+	}
+	return RuleSet{Seed: s.Seed, Rules: rules}
 }

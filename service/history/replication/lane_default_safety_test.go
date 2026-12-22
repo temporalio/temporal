@@ -96,6 +96,7 @@ func (s *laneStreamSenderSuite) TestLanesOffIgnoresPersistedLaneState() {
 				s.serverShardKey,
 				s.config,
 				policyFactory,
+				nil,
 			)
 			s.Nil(sender.laneRegistry)
 
@@ -145,6 +146,7 @@ func (s *laneStreamSenderSuite) TestInitLaneRegistryRestoresPersistedLanes() {
 		s.serverShardKey,
 		s.config,
 		NewMockLaneStreamPolicyFactory(s.controller),
+		nil,
 	)
 	s.True(sender.hasPersistedLanes)
 	s.False(sender.laneRestoreIncomplete)

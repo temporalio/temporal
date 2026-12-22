@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -35,6 +36,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -42,6 +44,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -110,6 +113,7 @@ func (s *streamSenderSuite) SetupTest() {
 		s.clientShardKey,
 		s.serverShardKey,
 		s.config,
+		nil,
 	)
 	s.senderFlowController = NewMockSenderFlowController(s.controller)
 	s.streamSender.flowController = s.senderFlowController
@@ -117,6 +121,28 @@ func (s *streamSenderSuite) SetupTest() {
 
 func (s *streamSenderSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+func (s *streamSenderSuite) TestRetryContextEndsWhenTheSenderStopsOrTheStreamEnds() {
+	// The sender has no failpoint registry here: the retry context behaves the same without one.
+	s.Run("the sender stops", func() {
+		retryCtx, cancel := s.streamSender.retryContext(context.Background())
+		defer cancel()
+		s.NoError(retryCtx.Err())
+
+		s.streamSender.shutdownChan.Shutdown()
+		<-retryCtx.Done()
+		s.ErrorIs(retryCtx.Err(), context.Canceled)
+	})
+	s.Run("the stream ends", func() {
+		streamCtx, endStream := context.WithCancel(context.Background())
+		retryCtx, cancel := s.streamSender.retryContext(streamCtx)
+		defer cancel()
+
+		endStream()
+		<-retryCtx.Done()
+		s.ErrorIs(retryCtx.Err(), context.Canceled)
+	})
 }
 
 func (s *streamSenderSuite) TestRecvSyncReplicationState_SingleStack_Success() {
@@ -769,6 +795,7 @@ func (s *streamSenderSuite) TestSendCatchUp_SingleStack_NoQueueState() {
 
 func (s *streamSenderSuite) TestSendLive() {
 	channel := make(chan struct{})
+	doneSending := make(chan struct{})
 	watermark0 := rand.Int63()
 	watermark1 := watermark0 + 1 + rand.Int63n(100)
 	watermark2 := watermark1 + 1 + rand.Int63n(100)
@@ -816,12 +843,14 @@ func (s *streamSenderSuite) TestSendLive() {
 		s.server.EXPECT().Send(gomock.Any()).DoAndReturn(func(resp *historyservice.StreamWorkflowReplicationMessagesResponse) error {
 			s.Equal(watermark2, resp.GetMessages().ExclusiveHighWatermark)
 			s.NotNil(resp.GetMessages().ExclusiveHighWatermarkTime)
+			close(doneSending)
 			return nil
 		}),
 	)
 	go func() {
 		channel <- struct{}{}
 		channel <- struct{}{}
+		<-doneSending
 		s.streamSender.shutdownChan.Shutdown()
 	}()
 	err := s.streamSender.sendLive(
@@ -1892,4 +1921,38 @@ func (c *eventCaptureLogger) Emit(_ context.Context, r otellog.Record) {
 }
 func (c *eventCaptureLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
 	return true
+}
+
+func TestReplicationSendRuleDelaysOnlyItsNamespaceAndCluster(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	// The rule as the testing.failpointRules dynamic config setting gives it.
+	var raw any
+	require.NoError(t, json.Unmarshal([]byte(`{"rules": [{
+		"key": "replication.send.before",
+		"scope": {"namespaceID": "slow-ns", "remoteCluster": "standby"},
+		"activationProbability": 1,
+		"fireProbability": 1,
+		"delay": {"min": "100ms", "max": "100ms"}
+	}]}`), &raw))
+	spec, err := failpoint.DecodeRules(raw)
+	require.NoError(t, err)
+	rules, err := spec.Resolve(failpointscope.RuleDimensions, 1)
+	require.NoError(t, err)
+	registry := failpoint.NewRegistry()
+	require.NoError(t, registry.SetRules(rules))
+
+	send := func(namespaceID, remoteCluster string) time.Duration {
+		item := &tasks.HistoryReplicationTask{WorkflowKey: definition.NewWorkflowKey(namespaceID, "workflow", "run")}
+		sent := false
+		start := time.Now()
+		require.NoError(t, replicationSend.Do(context.Background(), registry, item, remoteCluster, func() error {
+			sent = true
+			return nil
+		}))
+		require.True(t, sent)
+		return time.Since(start)
+	}
+	require.GreaterOrEqual(t, send("slow-ns", "standby"), delay)
+	require.Less(t, send("other-ns", "standby"), delay, "the rule delays only the namespace it names")
+	require.Less(t, send("slow-ns", "other-cluster"), delay, "the rule delays only the remote cluster it names")
 }

@@ -25,6 +25,11 @@ func (s *interceptorSuite) TestNilRegistry() {
 	s.Nil(failpointgrpc.UnaryServerInterceptor(nil, nil))
 }
 
+func (s *interceptorSuite) TestFromCtxReturnsNilInterceptor() {
+	marker := failpoint.FromCtx
+	s.Nil(failpointgrpc.UnaryServerInterceptor(marker, nil))
+}
+
 func (s *interceptorSuite) TestRequestFaultSkipsHandler() {
 	registry := failpoint.NewRegistry()
 	intercept := failpointgrpc.UnaryServerInterceptor(registry, nil)
@@ -113,7 +118,11 @@ func (s *interceptorSuite) TestScopeUsedForBothStages() {
 	})
 
 	_, err := intercept(s.Context(), req, &grpc.UnaryServerInfo{FullMethod: method},
-		func(context.Context, any) (any, error) { return nil, nil })
+		func(ctx context.Context, _ any) (any, error) {
+			s.Equal(failpoint.Scope{tenant.Is("target")}, failpoint.ScopeFrom(ctx))
+			s.Empty(failpoint.Registries(ctx))
+			return nil, nil
+		})
 	s.NoError(err)
 	s.Equal(1, calls)
 }

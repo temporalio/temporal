@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -57,6 +58,7 @@ type (
 
 	streamSenderFactory struct {
 		lanePolicyFactory LaneStreamPolicyFactory
+		failpointRegistry *failpoint.Registry
 	}
 	streamReceiverFactory struct{}
 
@@ -94,9 +96,10 @@ type (
 
 // NewStreamSenderFactory returns a factory that creates the sender implementation selected by
 // the ReplicationLaneStreamSelection dynamic config. Lane senders get each stream's lane
-// policy from lanePolicyFactory.
-func NewStreamSenderFactory(lanePolicyFactory LaneStreamPolicyFactory) StreamSenderFactory {
-	return streamSenderFactory{lanePolicyFactory: lanePolicyFactory}
+// policy from lanePolicyFactory. Both implementations fire the replication.send failpoint of
+// failpointRegistry, which is nil unless failpoints are enabled.
+func NewStreamSenderFactory(lanePolicyFactory LaneStreamPolicyFactory, failpointRegistry *failpoint.Registry) StreamSenderFactory {
+	return streamSenderFactory{lanePolicyFactory: lanePolicyFactory, failpointRegistry: failpointRegistry}
 }
 
 // NewStreamReceiverFactory returns a factory that creates the receiver implementation selected
@@ -150,6 +153,7 @@ func (f streamSenderFactory) NewStreamSender(
 			serverShardKey,
 			config,
 			f.lanePolicyFactory,
+			f.failpointRegistry,
 		)
 	} else {
 		sender = NewStreamSender(
@@ -163,6 +167,7 @@ func (f streamSenderFactory) NewStreamSender(
 			clientShardKey,
 			serverShardKey,
 			config,
+			f.failpointRegistry,
 		)
 	}
 	return &selectedStreamSender{

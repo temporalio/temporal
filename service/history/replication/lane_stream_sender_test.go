@@ -110,6 +110,7 @@ func (s *laneStreamSenderSuite) SetupTest() {
 		s.serverShardKey,
 		s.config,
 		nil,
+		nil,
 	)
 	s.senderFlowController = NewMockSenderFlowController(s.controller)
 	s.streamSender.flowController = s.senderFlowController

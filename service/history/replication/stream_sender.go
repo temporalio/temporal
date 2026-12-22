@@ -29,18 +29,30 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
 	TaskMaxSkipCount = 1000
 )
+
+// replicationSend wraps the send of a task to a remote cluster. A call passes the task item, which gives
+// the namespace scope, and the name of the cluster.
+var replicationSend = failpoint.NewWrapper2("replication.send", "the send of a replication task to a remote cluster",
+	func(item tasks.Task) []failpoint.ScopeValue {
+		return failpointscope.NamespaceScope(namespace.ID(item.GetNamespaceID()))
+	},
+	func(cluster string) []failpoint.ScopeValue {
+		return []failpoint.ScopeValue{failpointscope.RemoteCluster.Is(cluster)}
+	})
 
 type (
 	StreamSender interface {
@@ -70,6 +82,7 @@ type (
 		flowController          SenderFlowController
 		sendLock                sync.Mutex
 		ssRateLimiter           ServerSchedulerRateLimiter
+		failpointRegistry       *failpoint.Registry
 	}
 )
 
@@ -84,6 +97,7 @@ func NewStreamSender(
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
 	config *configs.Config,
+	failpointRegistry *failpoint.Registry,
 ) *StreamSenderImpl {
 	logger := log.With(
 		shardContext.GetLogger(),
@@ -115,6 +129,7 @@ func NewStreamSender(
 		readerGroup:             newReaderGroupIfEnabled(config.EnableReplicationReaderGroup, shardContext, clientShardKey, tieredStackEnabled, logger),
 		flowController:          NewSenderFlowController(config, logger),
 		ssRateLimiter:           ssRateLimiter,
+		failpointRegistry:       failpointRegistry,
 	}
 }
 
@@ -128,7 +143,11 @@ func (s *StreamSenderImpl) Start() {
 	}
 	getSenderEventLoop := func(priority enumsspb.TaskPriority) func() error {
 		return func() error {
-			return s.sendEventLoop(priority)
+			err := s.sendEventLoop(priority)
+			if errors.Is(err, context.Canceled) && s.shutdownChan.IsShutdown() {
+				return nil
+			}
+			return err
 		}
 	}
 
@@ -525,11 +544,14 @@ func (s *StreamSenderImpl) sendTasks(
 	if err != nil {
 		return err
 	}
+
+	retryCtx, cancel := s.retryContext(ctx)
+	defer cancel()
 	skipCount := 0
 Loop:
 	for iter.HasNext() {
 		if s.shutdownChan.IsShutdown() {
-			return nil
+			return context.Canceled
 		}
 
 		item, err := iter.Next()
@@ -573,7 +595,7 @@ Loop:
 		var attempt int64
 		workflowLockPriority := locks.PriorityLow
 		lowPriorityLockAttempts := 0
-		operation := func() error {
+		operation := func(ctx context.Context) error {
 			attempt++
 			startTime := time.Now().UTC()
 			defer func() {
@@ -635,19 +657,15 @@ Loop:
 				}
 				metrics.ReplicationRateLimitLatency.With(s.metrics).Record(time.Since(rlStartTime), metrics.OperationTag(TaskOperationTag(task)))
 			}
-			if s.config.EmitReplicationLifecycleEvents() {
-				s.emitReplicationSent(task, item)
+			send := func() error {
+				return s.sendReplicationTask(task, item, priority)
 			}
-			if err := s.sendToStream(&historyservice.StreamWorkflowReplicationMessagesResponse{
-				Attributes: &historyservice.StreamWorkflowReplicationMessagesResponse_Messages{
-					Messages: &replicationspb.WorkflowReplicationMessages{
-						ReplicationTasks:           []*replicationspb.ReplicationTask{task},
-						ExclusiveHighWatermark:     task.SourceTaskId + 1,
-						ExclusiveHighWatermarkTime: task.VisibilityTime,
-						Priority:                   priority,
-					},
-				},
-			}); err != nil {
+			if s.failpointRegistry != nil {
+				err = replicationSend.Do(ctx, s.failpointRegistry, item, s.clientClusterName, send)
+			} else {
+				err = send()
+			}
+			if err != nil {
 				return s.recordRetry(item, task.GetTaskType(), priority, attempt, wideevents.ReplOperationStreamSend, fmt.Errorf("send: %w", err))
 			}
 			skipCount = 0
@@ -666,7 +684,7 @@ Loop:
 			WithMaximumAttempts(s.config.ReplicationStreamSenderErrorRetryMaxAttempts()).
 			WithExpirationInterval(s.config.ReplicationStreamSenderErrorRetryExpiration())
 
-		err = backoff.ThrottleRetry(operation, retryPolicy, isRetryableError)
+		err = backoff.ThrottleRetryContext(retryCtx, operation, retryPolicy, isRetryableError)
 		metrics.ReplicationTaskSendAttempt.With(s.metrics).Record(
 			attempt,
 			metrics.FromClusterIDTag(s.serverShardKey.ClusterID),
@@ -682,6 +700,9 @@ Loop:
 			metrics.ReplicationTaskPriorityTag(priority),
 		)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && s.shutdownChan.IsShutdown() {
+				return err
+			}
 			metrics.ReplicationTaskSendError.With(s.metrics).Record(
 				int64(1),
 				metrics.FromClusterIDTag(s.serverShardKey.ClusterID),
@@ -719,9 +740,47 @@ Loop:
 	})
 }
 
+// retryContext is the context that the retries of a send run in. It ends when ctx ends or when the
+// sender stops, so that a stop interrupts a retry backoff, and a delay that a failpoint injected.
+// Call the returned cancel function when the retries are done.
+func (s *StreamSenderImpl) retryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	retryCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-s.shutdownChan.Channel():
+			cancel()
+		case <-retryCtx.Done():
+		}
+	}()
+	return retryCtx, cancel
+}
+
+func (s *StreamSenderImpl) sendReplicationTask(
+	task *replicationspb.ReplicationTask,
+	item tasks.Task,
+	priority enumsspb.TaskPriority,
+) error {
+	if s.config.EmitReplicationLifecycleEvents() {
+		s.emitReplicationSent(task, item)
+	}
+	return s.sendToStream(&historyservice.StreamWorkflowReplicationMessagesResponse{
+		Attributes: &historyservice.StreamWorkflowReplicationMessagesResponse_Messages{
+			Messages: &replicationspb.WorkflowReplicationMessages{
+				ReplicationTasks:           []*replicationspb.ReplicationTask{task},
+				ExclusiveHighWatermark:     task.SourceTaskId + 1,
+				ExclusiveHighWatermarkTime: task.VisibilityTime,
+				Priority:                   priority,
+			},
+		},
+	})
+}
+
 func (s *StreamSenderImpl) sendToStream(payload *historyservice.StreamWorkflowReplicationMessagesResponse) error {
 	s.sendLock.Lock()
 	defer s.sendLock.Unlock()
+	if s.shutdownChan.IsShutdown() {
+		return context.Canceled
+	}
 	err := s.server.Send(payload)
 	if err != nil {
 		return NewStreamError("Stream Sender unable to send", err)

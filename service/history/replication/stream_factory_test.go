@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 )
 
@@ -201,7 +202,9 @@ func TestStreamSenderFactory(t *testing.T) {
 	shardContext.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
 	dc := dynamicconfig.NewMemoryClient()
 	config := configs.NewConfig(dynamicconfig.NewCollection(dc, log.NewNoopLogger()), 1)
-	factory := NewStreamSenderFactory(nil)
+	// Both implementations fire the replication.send failpoint of the factory's registry.
+	registry := failpoint.NewRegistry()
+	factory := NewStreamSenderFactory(nil, registry)
 	newSender := func() *selectedStreamSender {
 		sender := factory.NewStreamSender(
 			nil,
@@ -220,6 +223,7 @@ func TestStreamSenderFactory(t *testing.T) {
 
 	legacySender := newSender()
 	require.IsType(t, &StreamSenderImpl{}, legacySender.StreamSender)
+	require.Same(t, registry, legacySender.StreamSender.(*StreamSenderImpl).failpointRegistry)
 
 	dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
 		Sender: []dynamicconfig.ReplicationLaneStreamSelectionRule{
@@ -233,6 +237,7 @@ func TestStreamSenderFactory(t *testing.T) {
 	laneSender := newSender()
 	require.IsType(t, &laneStreamSender{}, laneSender.StreamSender)
 	require.Equal(t, streamImplementationLane, laneSender.implementation)
+	require.Same(t, registry, laneSender.StreamSender.(*laneStreamSender).failpointRegistry)
 }
 
 func TestStreamReceiverFactory(t *testing.T) {
@@ -284,7 +289,7 @@ func TestStreamFactoriesRecordSameImplementationTags(t *testing.T) {
 	shardContext.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
 	shardContext.EXPECT().GetThrottledLogger().Return(log.NewNoopLogger()).AnyTimes()
 	shardContext.EXPECT().GetMetricsHandler().Return(captureHandler).AnyTimes()
-	NewStreamSenderFactory(nil).NewStreamSender(nil, shardContext, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config)
+	NewStreamSenderFactory(nil, nil).NewStreamSender(nil, shardContext, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config)
 
 	clusterMetadata := cluster.NewMockMetadata(ctrl)
 	clusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, int64(2)).Return("remote").AnyTimes()
@@ -387,7 +392,7 @@ func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 						shard.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
 						shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
 						shard.EXPECT().GetThrottledLogger().Return(throttled)
-						sender := NewStreamSenderFactory(nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
+						sender := NewStreamSenderFactory(nil, nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
 						selected, selectImplementation = sender.implementation, sender.selector.selectImplementation
 						if tc.implementation == "lane" {
 							require.IsType(t, &laneStreamSender{}, sender.StreamSender)
@@ -443,7 +448,7 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 				shard.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
 				shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
 				shard.EXPECT().GetThrottledLogger().Return(throttled)
-				sender := NewStreamSenderFactory(nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
+				sender := NewStreamSenderFactory(nil, nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
 				require.Equal(t, streamImplementationLegacy, sender.implementation)
 				// Stand in for a started stream.
 				started := NewMockStreamSender(ctrl)
