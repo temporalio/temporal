@@ -1,0 +1,30 @@
+name: Install onelint
+description: Install the repository's pinned onelint version after Go and mise are set up.
+
+inputs:
+  module-read-token:
+    description: Read-only access to the onelint repository while it is internal.
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned onelint
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.module-read-token }}
+        GOPRIVATE: github.com/temporalio/onelint
+      run: |
+        version=$(mise config get --file mise.toml 'tools."go:github.com/temporalio/onelint"')
+        install_dir=$(mktemp -d "$RUNNER_TEMP/onelint.XXXXXXXX")
+        export GIT_CONFIG_GLOBAL="$install_dir/gitconfig"
+        export GOMODCACHE="$install_dir/modules"
+        export GOCACHE="$install_dir/build"
+        export GOBIN="$install_dir/bin"
+        # Keep private source and build outputs out of shared Actions caches.
+        trap 'rm -rf "$GIT_CONFIG_GLOBAL" "$GOMODCACHE" "$GOCACHE"' EXIT
+        if [[ -n "$GH_TOKEN" ]]; then
+          gh auth setup-git --hostname github.com
+        fi
+        go install "github.com/temporalio/onelint@v$version"
+        printf 'ONELINT=%s/onelint\n' "$GOBIN" >> "$GITHUB_ENV"

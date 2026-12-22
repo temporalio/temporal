@@ -28,6 +28,15 @@ jobs:
             common/testx/parallelsuitelint/go.sum
             common/testx/failpointlint/go.sum
 
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        with:
+          install: false
+          cache: false
+
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
+
       - name: Check, test, and lint testx modules
         shell: bash
         env:

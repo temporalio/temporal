@@ -21,6 +21,10 @@ jobs:
           minimum_release_age: 14d
           auto_update: true
 
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
+
       - name: lint actions
         run: |
           echo "::add-matcher::.github/actionlint-matcher.json"
@@ -111,6 +115,10 @@ jobs:
           minimum_release_age: 14d
           auto_update: true
 
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
+
       - name: apply formatters
         run: |
           make fmt
@@ -164,6 +172,10 @@ jobs:
           cache_save_post: true
           minimum_release_age: 14d
           auto_update: true
+
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
 
       - name: lint code
         run: |
