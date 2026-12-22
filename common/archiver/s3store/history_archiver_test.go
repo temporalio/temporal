@@ -562,6 +562,24 @@ func (s *historyArchiverSuite) TestGet_Fail_KeyNotExist() {
 	s.IsType(&serviceerror.NotFound{}, err)
 }
 
+func (s *historyArchiverSuite) TestGet_Fail_RetryableListError() {
+	s3cli := mocks.NewMockS3API(s.controller)
+	s3cli.EXPECT().ListObjectsV2(gomock.Any(), gomock.Any()).Return(
+		nil, &smithy.GenericAPIError{Code: "SlowDown", Message: "Please reduce your request rate."})
+	historyArchiver := s.newTestHistoryArchiver(nil)
+	historyArchiver.s3cli = s3cli
+	request := &archiver.GetHistoryRequest{
+		NamespaceID: testNamespaceID,
+		WorkflowID:  testWorkflowID,
+		RunID:       testRunID,
+		PageSize:    testPageSize,
+	}
+	response, err := historyArchiver.Get(context.Background(), s.testArchivalURI, request)
+	s.Nil(response)
+	var unavailable *serviceerror.Unavailable
+	s.ErrorAs(err, &unavailable)
+}
+
 func (s *historyArchiverSuite) TestGet_Success_PickHighestVersion() {
 	historyArchiver := s.newTestHistoryArchiver(nil)
 	request := &archiver.GetHistoryRequest{

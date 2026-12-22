@@ -282,6 +282,9 @@ func (h *historyArchiver) Get(
 			if err == archiver.ErrHistoryNotExist {
 				return nil, serviceerror.NewNotFound(err.Error())
 			}
+			if isRetryableError(err) {
+				return nil, serviceerror.NewUnavailable(err.Error())
+			}
 			return nil, serviceerror.NewInvalidArgument(err.Error())
 		}
 		token = &getHistoryToken{
