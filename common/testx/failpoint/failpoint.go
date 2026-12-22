@@ -190,14 +190,14 @@ func (f *Failpoint[T]) Panic(value any, opts ...Option) {
 
 // execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
 // A spent action, or an execution that a When predicate rejected, tells the caller to look for
-// another registration.
-func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, err error) {
+// another registration. action is the action that ran, and ActionNone for a registration that applies but does nothing, such as an off switch.
+func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any) (value T, applies bool, action Action, err error) {
 	config, waiter, applies, err := f.begin(ctx, arg)
 	if err != nil {
-		return value, applies, err
+		return value, applies, config.action, err
 	}
 	if config.action == ActionNone {
-		return value, applies, nil
+		return value, applies, ActionNone, nil
 	}
 	if config.onLastFire != nil {
 		defer config.onLastFire()
@@ -227,17 +227,21 @@ func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg
 
 	switch config.action {
 	case ActionReturn:
-		return config.value, applies, nil
+		return config.value, applies, config.action, nil
 	case ActionCall:
-		return config.callback(ctx, arg), applies, nil
+		return config.callback(ctx, arg), applies, config.action, nil
 	case ActionBlock, ActionPause:
-		_, err := config.hold(ctx, waiter)
-		return value, applies, err
+		injected, err := config.hold(ctx, waiter)
+		if injected {
+			// A release gave the execution an error: that is the outcome of the call, as if a Return had injected it.
+			return value, applies, ActionReturn, err
+		}
+		return value, applies, config.action, err
 	case ActionPanic:
 		//nolint:forbidigo // The failpoint is configured to inject this panic.
 		panic(config.panicValue)
 	default:
-		return value, applies, nil
+		return value, applies, config.action, nil
 	}
 }
 
