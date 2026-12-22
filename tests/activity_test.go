@@ -3440,7 +3440,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}})
 		require.NoError(t, err)
 		require.Empty(t, description.GetPendingActivities())
-		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
+		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, tv.ClientIdentity())
 	})
 
 	for _, testCase := range []struct {
@@ -4374,7 +4374,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			require.Zero(t, taskQueueBacklog(t), "Matching must discard the force-completed activity")
 		}, await.Timeout(activityDriverTimeout), await.PollFixed(activityDriverPollInterval))
 
-		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
+		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, tv.ClientIdentity())
 	})
 
 	s.Run("ScheduleToCloseBeforeRetryPickup", func(s *ActivityTestSuite) {

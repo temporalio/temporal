@@ -77,6 +77,7 @@ func Invoke(
 					updateRequest,
 					request.GetNamespaceId(),
 					request.GetRequestId(),
+					shardContext.GetConfig().DefaultActivityRetryPolicy(updateRequest.GetNamespace()),
 				)
 			}
 
@@ -140,6 +141,7 @@ func processActivityOptionsRequest(
 	mutableState historyi.MutableState,
 	updateRequest *workflowservice.UpdateActivityOptionsRequest,
 	namespaceID, requestID string,
+	defaultRetrySettings retrypolicy.DefaultRetrySettings,
 ) (*historyservice.UpdateActivityOptionsResponse, []*persistencespb.ActivityInfo, error) {
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return nil, nil, consts.ErrWorkflowCompleted
@@ -161,6 +163,18 @@ func processActivityOptionsRequest(
 	}
 
 	updateFields := util.ParseFieldMask(mask)
+	if _, replacePolicy := updateFields["retryPolicy"]; replacePolicy {
+		// Like UpdateActivityExecutionOptions, a replaced policy takes namespace defaults for unset
+		// fields. Otherwise a partial policy persists zero intervals and a zero backoff coefficient.
+		mergeFrom = common.CloneProto(mergeFrom)
+		if mergeFrom.RetryPolicy == nil {
+			mergeFrom.RetryPolicy = &commonpb.RetryPolicy{}
+		}
+		retrypolicy.EnsureDefaults(mergeFrom.RetryPolicy, defaultRetrySettings)
+		if err := retrypolicy.Validate(mergeFrom.RetryPolicy); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	var adjustedOptions *activitypb.ActivityOptions
 	updatedActivities := make([]*persistencespb.ActivityInfo, 0, len(activityIDs))

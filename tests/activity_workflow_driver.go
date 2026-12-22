@@ -654,6 +654,71 @@ func (a *wfaHandle) terminalFailureInfo(t require.TestingT) activityFailureInfo 
 	}
 }
 
+// activityHistoryEvent is the part of an activity history event that legacy and CHASM-backed
+// workflow activities record identically.
+type activityHistoryEvent struct {
+	eventType     enumspb.EventType
+	attempt       int32  // started
+	identity      string // started
+	hasRequestID  bool   // started
+	details       string // canceled
+	failureSource string // timed out
+}
+
+// activityHistory returns the activity's events from workflow history, in order.
+func (a *wfaHandle) activityHistory(t require.TestingT) []activityHistoryEvent {
+	response, err := a.d.env.FrontendClient().GetWorkflowExecutionHistory(
+		a.testContext(),
+		&workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: a.d.env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+		},
+	)
+	require.NoError(t, err)
+
+	var scheduledEventID int64
+	var events []activityHistoryEvent
+	for _, event := range response.GetHistory().GetEvents() {
+		entry := activityHistoryEvent{eventType: event.GetEventType()}
+		var eventScheduledID int64
+		switch event.GetEventType() {
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+			if event.GetActivityTaskScheduledEventAttributes().GetActivityId() == a.activityID {
+				scheduledEventID = event.GetEventId()
+			}
+			eventScheduledID = event.GetEventId()
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+			attributes := event.GetActivityTaskStartedEventAttributes()
+			eventScheduledID = attributes.GetScheduledEventId()
+			entry.attempt = attributes.GetAttempt()
+			entry.identity = attributes.GetIdentity()
+			entry.hasRequestID = attributes.GetRequestId() != ""
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED:
+			eventScheduledID = event.GetActivityTaskCancelRequestedEventAttributes().GetScheduledEventId()
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+			eventScheduledID = event.GetActivityTaskCompletedEventAttributes().GetScheduledEventId()
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+			eventScheduledID = event.GetActivityTaskFailedEventAttributes().GetScheduledEventId()
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+			attributes := event.GetActivityTaskTimedOutEventAttributes()
+			eventScheduledID = attributes.GetScheduledEventId()
+			entry.failureSource = attributes.GetFailure().GetSource()
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+			attributes := event.GetActivityTaskCanceledEventAttributes()
+			eventScheduledID = attributes.GetScheduledEventId()
+			if details := attributes.GetDetails(); details != nil {
+				require.NoError(t, payloads.Decode(details, &entry.details))
+			}
+		default:
+			continue
+		}
+		if eventScheduledID == scheduledEventID {
+			events = append(events, entry)
+		}
+	}
+	return events
+}
+
 // terminalEvent waits for the activity's completion, failure, cancellation, or timeout event.
 // It reads history because manually driven workflows stay open after the activity closes.
 func (a *wfaHandle) terminalEvent() *historypb.HistoryEvent {

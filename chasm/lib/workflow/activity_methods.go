@@ -22,6 +22,7 @@ import (
 	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
+	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/priorities"
 	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -316,7 +317,14 @@ func (w *Workflow) OnActivityClosed(
 		attempt.StartedTime = priorStartedTime
 	}
 
-	if event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED && attempt.StartedTime == nil {
+	// Immediate cancellation passes through the cancel-requested status, which reads as started. Unless a
+	// handoff retry keeps the logical attempt started, no attempt was running, so history records no start.
+	if event.ImmediateCancellation && !child.HandoffRetryPending(ctx) {
+		attempt.StartedTime = nil
+	}
+
+	syntheticStart := event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED && attempt.StartedTime == nil
+	if syntheticStart {
 		// Force completion records a synthetic start without starting worker or phase clocks.
 		attempt.StartedTime = attempt.TaskStartedTime
 	}
@@ -325,15 +333,22 @@ func (w *Workflow) OnActivityClosed(
 	// so DeleteActivity subtracts the same bytes we counted when it was saved.
 	attempt.LastFailure = priorFailure
 	outcome := child.ClosingOutcome(ctx)
+	failure := outcome.GetFailure()
+	if event.ImmediateCancellation && attempt.StartedTime == nil {
+		// Match legacy workflow history for an activity canceled before any worker started it.
+		failure = common.CloneProto(failure)
+		failure.GetCanceledFailureInfo().Details = payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")
+	}
 
 	err = w.RecordWorkflowActivityEvent(ctx, chasm.WorkflowActivityEvent{
 		ScheduledEventID:   parentData.GetScheduledEventId(),
 		Type:               event.Type,
 		Attempt:            attempt,
 		Identity:           event.Identity,
+		SyntheticStart:     syntheticStart,
 		CreateWorkflowTask: !event.ImmediateCancellation,
 		Result:             outcome.GetResult(),
-		Failure:            outcome.GetFailure(),
+		Failure:            failure,
 		RetryState:         outcome.GetRetryState(),
 	})
 	if err != nil {

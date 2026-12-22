@@ -177,16 +177,9 @@ func (a *Activity) recordScheduleToStartOrCloseTimeoutFailure(
 	message string,
 	cause *failurepb.Failure,
 ) error {
-	failure := &failurepb.Failure{
-		Message: message,
-		Cause:   cause,
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
-			TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
-				TimeoutType:          timeoutType,
-				LastHeartbeatDetails: a.lastHeartbeatDetails(ctx),
-			},
-		},
-	}
+	failure := commonfailure.NewTimeoutFailure(message, timeoutType)
+	failure.Cause = cause
+	failure.GetTimeoutFailureInfo().LastHeartbeatDetails = a.lastHeartbeatDetails(ctx)
 
 	a.Outcome.Get(ctx).Variant = &activitypb.ActivityOutcome_Failed_{
 		Failed: &activitypb.ActivityOutcome_Failed{
@@ -634,10 +627,7 @@ func (a *Activity) scheduleToCloseDeadline() time.Time {
 }
 
 func createActivityTimeoutFailure(timeoutType enumspb.TimeoutType) *failurepb.Failure {
-	return &failurepb.Failure{
-		Message:     fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()),
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{TimeoutType: timeoutType}},
-	}
+	return commonfailure.NewTimeoutFailure(fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()), timeoutType)
 }
 
 func retryTypeForFailure(optionsPresent, handedOff bool) activitypb.ActivityRetryType {

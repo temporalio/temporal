@@ -132,6 +132,8 @@ type WorkflowActivityEvent struct {
 	Result                 *commonpb.Payloads
 	Failure                *failurepb.Failure
 	RetryState             enumspb.RetryState
+	// SyntheticStart attributes the start of a force-completed activity to Identity.
+	SyntheticStart bool
 	// False for command cancellation, whose handler owns workflow-task scheduling.
 	CreateWorkflowTask bool
 }

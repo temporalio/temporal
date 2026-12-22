@@ -917,6 +917,11 @@ func (a *Activity) WorkflowActivityAttempt(ctx chasm.Context) chasm.WorkflowActi
 	return result
 }
 
+// HandoffRetryPending reports whether a handoff retry keeps the logical activity attempt started.
+func (a *Activity) HandoffRetryPending(ctx chasm.Context) bool {
+	return a.LastAttempt.Get(ctx).GetPendingRetryType() == activitypb.ACTIVITY_RETRY_TYPE_HANDOFF
+}
+
 // RetainedRetryFailure returns the stored retry failure included in the workflow-wide size limit.
 func (a *Activity) RetainedRetryFailure(ctx chasm.Context) *failurepb.Failure {
 	return a.LastAttempt.Get(ctx).GetLastFailureDetails().GetFailure()

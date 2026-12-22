@@ -835,9 +835,15 @@ func (ms *MutableStateImpl) RecordWorkflowActivityEvent(_ context.Context, event
 	}
 
 	// A carried timeout can close the logical attempt while its last delivery is in backoff.
-	if ai.StartedEventId == common.EmptyEventID && attempt.StartedTime != nil {
+	if event.SyntheticStart || (ai.StartedEventId == common.EmptyEventID && attempt.StartedTime != nil) {
 		err = ms.UpdateActivity(event.ScheduledEventID, func(ai *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 			ai.StartedEventId = common.TransientEventID
+			if event.SyntheticStart {
+				// Like legacy force completion by ID, attribute the start to the completer rather than
+				// to an earlier attempt's worker and request.
+				ai.RequestId = ""
+				ai.StartedIdentity = event.Identity
+			}
 			return nil
 		})
 		if err != nil {
