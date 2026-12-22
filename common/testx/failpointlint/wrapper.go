@@ -16,6 +16,7 @@ func (c *checker) checkWrapperFromCtx(call *ast.CallExpr, file *ast.File) {
 		name = arg
 	case *ast.SelectorExpr:
 		name = arg.Sel
+	default:
 	}
 	marker, ok := c.pass.TypesInfo.Uses[name].(*types.Var)
 	if !ok || marker.Name() != "FromCtx" || marker.Pkg() == nil || marker.Parent() != marker.Pkg().Scope() {
@@ -47,6 +48,7 @@ func (c *checker) wrapperRegistryArg(call *ast.CallExpr) ast.Expr {
 		if fn.Signature().Recv() == nil && len(call.Args) > 0 {
 			return call.Args[0]
 		}
+	default:
 	}
 	return nil
 }
