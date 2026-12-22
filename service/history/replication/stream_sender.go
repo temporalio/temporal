@@ -655,9 +655,14 @@ Loop:
 				}
 				metrics.ReplicationRateLimitLatency.With(s.metrics).Record(time.Since(rlStartTime), metrics.OperationTag(TaskOperationTag(task)))
 			}
-			err = replicationSend.Do(ctx, s.failpointRegistry, item, s.clientClusterName, func() error {
+			send := func() error {
 				return s.sendReplicationTask(task, item, priority)
-			})
+			}
+			if s.failpointRegistry != nil {
+				err = replicationSend.Do(ctx, s.failpointRegistry, item, s.clientClusterName, send)
+			} else {
+				err = send()
+			}
 			if err != nil {
 				return s.recordRetry(item, task.GetTaskType(), priority, attempt, wideevents.ReplOperationStreamSend, fmt.Errorf("send: %w", err))
 			}
