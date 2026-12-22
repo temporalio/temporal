@@ -61,12 +61,14 @@ func (e *activeStandbyExecutor) Execute(
 	executable Executable,
 ) ExecuteResponse {
 	namespaceID := namespace.ID(executable.GetNamespaceID())
-	if testHook, ok := HistoryPassiveReplicationTest.Execute(ctx, e.failpointRegistry, failpointscope.NamespaceID.Is(namespaceID)); ok && testHook.ShouldExecuteTaskAsPassive(executable.GetTask()) {
-		metrics.HistoryPassiveReplicationTestHookCounter.With(e.metricsHandler).Record(
-			1,
-			metrics.OperationTag("ActiveStandbyExecutor"),
-		)
-		return e.executeForPassiveReplicationTest(ctx, executable)
+	if testonlyfailpoint.Enabled {
+		if testHook, ok := HistoryPassiveReplicationTest.Execute(ctx, e.failpointRegistry, failpointscope.NamespaceID.Is(namespaceID)); ok && testHook.ShouldExecuteTaskAsPassive(executable.GetTask()) {
+			metrics.HistoryPassiveReplicationTestHookCounter.With(e.metricsHandler).Record(
+				1,
+				metrics.OperationTag("ActiveStandbyExecutor"),
+			)
+			return e.executeForPassiveReplicationTest(ctx, executable)
+		}
 	}
 	return e.executeNormally(ctx, executable, namespaceID)
 }
