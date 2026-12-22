@@ -11,6 +11,7 @@ import (
 	protometapb "go.temporal.io/api/protometa/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/cmd/tools/codegen"
+	_ "go.temporal.io/server/common/draft/requiretag"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )

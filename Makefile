@@ -47,7 +47,7 @@ VISIBILITY_DB ?= temporal_visibility
 # The `disable_grpc_modules` build tag excludes gRPC dependencies from cloud.google.com/go/storage,
 # reducing binary size since we only use the REST client (storage.NewClient), not the
 # gRPC client (storage.NewGRPCClient). Related issue: https://github.com/googleapis/google-cloud-go/issues/12343
-ALL_BUILD_TAGS := disable_grpc_modules,$(BUILD_TAG)
+ALL_BUILD_TAGS := disable_grpc_modules,temporal_draft_unstable,$(BUILD_TAG)
 ALL_TEST_TAGS := $(ALL_BUILD_TAGS),test_dep,$(TEST_TAG)
 MINIMAL_TEST_TAGS = $(ALL_TEST_TAGS),temporal_minimal
 BUILD_TAG_FLAG := -tags $(ALL_BUILD_TAGS)
@@ -245,15 +245,15 @@ protoc: $(API_BINPB)
 
 proto-codegen: $(API_BINPB)
 	@printf $(COLOR) "Generate service clients..."
-	@go generate -run genrpcwrappers ./client/...
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" go generate -run genrpcwrappers ./client/...
 	@printf $(COLOR) "Generate server interceptors..."
-	@go generate ./common/rpc/interceptor/logtags/...
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" go generate ./common/rpc/interceptor/logtags/...
 	@printf $(COLOR) "Generate routing key extractor..."
-	@go generate -run genroutingkeyextractor ./common/rpc/interceptor/...
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" go generate -run genroutingkeyextractor ./common/rpc/interceptor/...
 	@printf $(COLOR) "Generate search attributes helpers..."
-	@go generate -run gensearchattributehelpers ./common/searchattribute/...
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" go generate -run gensearchattributehelpers ./common/searchattribute/...
 	@printf $(COLOR) "Generate draft omission fixtures..."
-	@API_BINPB=$(abspath $(API_BINPB)) PROTOC_GEN_GO=$(abspath $(PROTOC_GEN_GO)) go generate ./common/draft/testfixture
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" API_BINPB=$(abspath $(API_BINPB)) PROTOC_GEN_GO=$(abspath $(PROTOC_GEN_GO)) go generate ./common/draft/testfixture
 
 update-go-api:
 	@printf $(COLOR) "Update go.temporal.io/api@master..."
@@ -371,7 +371,7 @@ lint-yaml:
 NILAWAY_SCOPE ?= chasm/lib/scheduler
 lint-nilaway:
 	@printf $(COLOR) "Running nilaway..."
-	@$(NILAWAY) \
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" $(NILAWAY) \
 		-include-pkgs $(MODULE_ROOT)/$(NILAWAY_SCOPE) \
 		-include-errors-in-files $(ROOT)/$(NILAWAY_SCOPE) \
 		-exclude-test-files \
@@ -403,7 +403,7 @@ GOFIX_MAX_ITERATIONS ?= 5
 fmt-gofix:
 	@printf $(COLOR) "Run go fix..."
 	@n=0; while [ $$n -lt $(GOFIX_MAX_ITERATIONS) ]; do \
-		output=$$(go fix $(GOFIX_FLAGS) ./... 2>&1); \
+		output=$$(go fix $(TEST_TAG_FLAG) $(GOFIX_FLAGS) ./... 2>&1); \
 		echo "$$output"; \
 		if ! echo "$$output" | grep -q "files updated"; then break; fi; \
 		n=$$((n + 1)); \
@@ -443,7 +443,7 @@ workflowcheck:
 	@printf $(COLOR) "Run workflowcheck for system workflows..."
 	for dir in $(SYSTEM_WORKFLOWS_ROOT)/*/ ; do \
 		echo "Running workflowcheck on $$dir" ; \
-		$(WORKFLOWCHECK) "$$dir" ; \
+		GOFLAGS="-tags=$(ALL_BUILD_TAGS)" $(WORKFLOWCHECK) "$$dir" ; \
 	done
 
 comma := ,
@@ -773,7 +773,7 @@ update-dependencies-major:
 
 go-generate:
 	@printf $(COLOR) "Process go:generate directives..."
-	@mise exec -- go generate ./...
+	@GOFLAGS="-tags=$(ALL_BUILD_TAGS)" mise exec -- go generate ./...
 
 ensure-no-changes:
 	@printf $(COLOR) "Check for local changes..."

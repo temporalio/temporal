@@ -34,6 +34,7 @@ builds:
       # reducing binary size since we only use the REST client (storage.NewClient), not the
       # gRPC client (storage.NewGRPCClient). Related issue: https://github.com/googleapis/google-cloud-go/issues/12343
       - disable_grpc_modules
+      - temporal_draft_unstable
     goos:
       - linux
       - darwin
@@ -46,6 +47,8 @@ builds:
     binary: temporal-cassandra-tool
     env:
       - CGO_ENABLED=0
+    tags:
+      - temporal_draft_unstable
     goos:
       - linux
       - darwin
@@ -58,6 +61,8 @@ builds:
     binary: temporal-sql-tool
     env:
       - CGO_ENABLED=0
+    tags:
+      - temporal_draft_unstable
     goos:
       - linux
       - darwin
@@ -70,6 +75,8 @@ builds:
     binary: temporal-elasticsearch-tool
     env:
       - CGO_ENABLED=0
+    tags:
+      - temporal_draft_unstable
     goos:
       - linux
       - darwin
@@ -82,6 +89,8 @@ builds:
     binary: tdbg
     env:
       - CGO_ENABLED=0
+    tags:
+      - temporal_draft_unstable
     goos:
       - linux
       - darwin

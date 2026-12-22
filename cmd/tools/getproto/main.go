@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	_ "go.temporal.io/server/common/draft/requiretag"
 	expmaps "golang.org/x/exp/maps"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"

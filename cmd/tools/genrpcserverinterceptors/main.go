@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/cmd/tools/codegen"
+	_ "go.temporal.io/server/common/draft/requiretag"
 )
 
 const maxMessageDepth = 5

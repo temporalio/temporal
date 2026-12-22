@@ -101,10 +101,12 @@ func TestDraftAPIVetDependencies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeVetFixture(t, dir, tc.mutate)
+			fixtureEnv := append(os.Environ(), "GOWORK=off")
 			for _, target := range []string{"./direct", "./transitive"} {
 				for range 2 {
 					cmd := exec.CommandContext(t.Context(), "go", "vet", "-tags", "test_dep", "-vettool="+tool, target)
 					cmd.Dir = dir
+					cmd.Env = fixtureEnv
 					output, err := cmd.CombinedOutput()
 					if tc.want == "" {
 						require.NoError(t, err, "%s", output)
@@ -119,6 +121,7 @@ func TestDraftAPIVetDependencies(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "make", "-f", filepath.Join(serverRoot, "Makefile"), "-o", tool,
 				"ROOT="+serverRoot, "DRAFTAPI="+tool, "LINT_CODE_TARGETS=./transitive", "lint-draft-api")
 			cmd.Dir = dir
+			cmd.Env = fixtureEnv
 			output, err := cmd.CombinedOutput()
 			if tc.want == "" {
 				require.NoError(t, err, "%s", output)

@@ -8,7 +8,7 @@ rm -f cmd/tools/getproto/files.go
 
 # Run getproto (go) in a loop until it successfully resolves all imports
 while :; do
-	out=$(go run ./cmd/tools/getproto "$@")
+	out=$(go run -tags temporal_draft_unstable ./cmd/tools/getproto "$@")
 	ret=$?
 	if [ "$out" != "<rerun>" ]; then
 		exit $ret

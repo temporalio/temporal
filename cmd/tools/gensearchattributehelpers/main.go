@@ -8,6 +8,7 @@ import (
 
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/cmd/tools/codegen"
+	_ "go.temporal.io/server/common/draft/requiretag"
 )
 
 type (

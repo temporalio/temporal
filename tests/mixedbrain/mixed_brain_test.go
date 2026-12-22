@@ -161,7 +161,9 @@ func TestMixedBrain(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	t.Run("start release server", func(_ *testing.T) {
+	t.Run("start release server", func(st *testing.T) {
+		// Build the released server with the dependencies from its own checkout.
+		st.Setenv("GOWORK", "off")
 		releaseDynamicConfig := map[string]any{
 			// TODO: remove this override once the release server defaults to standalone activities on. Currently the downgrade version of 1.31 has SAA defaulted to off.
 			"activity.enableStandalone": true,
@@ -271,7 +273,7 @@ func runOmes(t *testing.T, binary, serverAddr, logPath string, duration time.Dur
 
 		var buf bytes.Buffer
 		cmd := exec.CommandContext(t.Context(), binary, args...)
-		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=auto") // Omes workers may require a newer toolchain
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=auto")
 		cmd.Stdout = logFile
 		cmd.Stderr = io.MultiWriter(logFile, &buf)
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

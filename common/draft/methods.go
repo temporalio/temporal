@@ -8,6 +8,7 @@ import (
 	_ "go.temporal.io/api/operatorservice/v1"
 	protometapb "go.temporal.io/api/protometa/v1"
 	_ "go.temporal.io/api/workflowservice/v1"
+	_ "go.temporal.io/server/common/draft/requiretag"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"

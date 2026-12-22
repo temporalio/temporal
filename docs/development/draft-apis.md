@@ -1,8 +1,11 @@
 # Using draft APIs
 
 Draft annotations drive stable proto projection, explicit usage acknowledgments,
-and generated request/response omission. SDKs consume the stable API; the server
-builds against `../api-go/api_next` through its module replacement.
+and generated request/response omission. The root `go.temporal.io/api` module
+contains stable (`//go:build !temporal_draft_unstable`) and draft
+(`//go:build temporal_draft_unstable`) generated bindings. SDKs and external
+consumers build untagged against the stable API. The server and downstream
+embedders build with `-tags temporal_draft_unstable`.
 
 ## Annotating fields, messages, and methods
 
@@ -66,10 +69,13 @@ The `draftapi` analyzer reports direct references to draft fields, getters, type
 contained declarations, oneof branches, and draft RPC symbols (client calls,
 server interface/unimplemented calls, and `*_FullMethodName` constants), including
 otherwise unannotated fields/getters whose type is draft. It reads the descriptors
-in the API module selected by `go.mod`; no separate API inventory needs updating.
-Invalid API annotation, descriptor and generated-symbol mapping errors propagate
-through package facts, including intervening imports, so dependency-mode `go vet`
-fails closed instead of silently losing usage diagnostics.
+in the API module selected by `go.mod` under `-tags temporal_draft_unstable`; no
+separate API inventory needs updating. Invalid API annotation, descriptor and
+generated-symbol mapping errors propagate through package facts, including
+intervening imports, so dependency-mode `go vet` fails closed instead of silently
+losing usage diagnostics. If run untagged, `draftapi` also fails closed by
+rejecting `"temporal/api/"` stable descriptors and zero-option
+`temporal.api.protometa.v1`.
 
 Use an exact feature acknowledgment:
 
@@ -218,6 +224,113 @@ may retain previously stored draft values after exposure is disabled. Structured
 HistoryEvent-reachable fields are supported. Older frontends cannot classify
 unknown fields from newer binaries.
 
+## Build tags, `go.mod`, and local editor setup
+
+`go.temporal.io/server` requires `-tags temporal_draft_unstable`. Core API choke
+points (`common/draft/methods.go`, `cmd/tools/getproto/main.go`, and the four
+API-reflecting `cmd/tools/gen*` tools) blank-import
+`go.temporal.io/server/common/draft/requiretag`, so bare `go build` or `go test`
+invocations fail closed at compile time with
+`"go.temporal.io/server must be built with -tags temporal_draft_unstable"`.
+`-tags temporal_draft_unstable` is unsupported for external API consumers and
+carries no Go SemVer guarantee.
+
+### Local `Makefile` workflow
+
+The Temporal `Makefile` passes `temporal_draft_unstable` to build, test,
+codegen, and lint targets through `ALL_BUILD_TAGS` and `ALL_TEST_TAGS`.
+For direct invocations, use `go build -tags temporal_draft_unstable` or
+`go test -tags disable_grpc_modules,temporal_draft_unstable,test_dep`.
+
+In `api-go/`, use `make proto-go` to regenerate both stable and draft Go files,
+proxies, and mocks without Node/`pnpm` Nexus tooling (or `make proto` when Nexus
+schemas also changed), `make check test` for untagged stable verification
+(including `cmd/prototag verify` and `proxy/draft_isolation_test.go`), and
+`make test BUILD_TAGS=protolegacy,temporal_draft_unstable` for tagged tests.
+
+### `go.mod` rules and Go MVS contract
+
+- Do **not** commit a `replace go.temporal.io/api => ...` directive in
+  `temporal/go.mod` or downstream embedders (`temporalio/cli`, `saas-temporal`,
+  `saas-control-plane`).
+- Once the `api-go` change is published, update `go.temporal.io/api` to the same
+  version in `temporal/go.mod` and `temporal/tests/mixedbrain/go.mod`.
+- **Go MVS contract for tagged embedders:** Without a `replace` directive, Go
+  Minimal Version Selection (MVS) chooses the highest required version of
+  `go.temporal.io/api` across `go.temporal.io/server` and `go.temporal.io/sdk`.
+  Because draft symbols exposed under `-tags temporal_draft_unstable` have no Go
+  SemVer guarantee, tagged embedders must keep `go.temporal.io/server`'s
+  `go.temporal.io/api` requirement `>=` `go.temporal.io/sdk`'s (upgrade
+  `go.temporal.io/server` alongside or ahead of `go.temporal.io/sdk`, or pin an
+  SDK patch release whose `go.temporal.io/api` requirement does not exceed the
+  server's).
+
+Before the `api-go` change is published, point Temporal at the local API-Go
+checkout with a temporary workspace. Run this from `temporal/` with `api-go/`
+next to it.
+
+```sh
+draft_workspace=$(mktemp -d)
+(
+  set -e
+  trap 'rm -rf "$draft_workspace"' EXIT
+  "$(go env GOROOT)/bin/go" -C "$draft_workspace" work init "$PWD" "$PWD/../api-go"
+  GOWORK="$draft_workspace/go.work" make proto build-tests lint-draft-api
+)
+```
+
+For `make mixed-brain-test`, use a separate workspace that also includes
+`$PWD/tests/mixedbrain`. In that workspace, override the nested module's SDK
+replacement with the server's SDK version so the test can build the current
+server. From `temporal/`, run:
+
+```sh
+mixed_workspace=$(mktemp -d)
+(
+  set -e
+  trap 'rm -rf "$mixed_workspace"' EXIT
+  sdk_version=$(GOWORK=off go list -m -f '{{.Version}}' go.temporal.io/sdk)
+  "$(go env GOROOT)/bin/go" -C "$mixed_workspace" work init "$PWD" "$PWD/../api-go" "$PWD/tests/mixedbrain"
+  go work edit -replace "go.temporal.io/sdk=go.temporal.io/sdk@$sdk_version" "$mixed_workspace/go.work"
+  GOWORK="$mixed_workspace/go.work" make mixed-brain-test
+)
+```
+
+Use `GOWORK=off` for independent API-Go generation and tests.
+
+### User-local editor settings
+
+Configure build tags per repository in user-local, uncommitted editor settings:
+
+- **VS Code / Cursor** (uncommitted `.vscode/settings.json` inside `temporal/`):
+
+  ```json
+  {
+    "gopls": {
+      "buildFlags": ["-tags=temporal_draft_unstable"]
+    },
+    "go.buildFlags": ["-tags=temporal_draft_unstable"],
+    "go.testFlags": ["-tags=disable_grpc_modules,temporal_draft_unstable,test_dep"]
+  }
+  ```
+
+- **GoLand:** Set `temporal_draft_unstable` (and `test_dep` if needed) in
+  GoLand's native Go Build Tags setting
+  (**Settings -> Go -> Build Tags & Vendoring -> Custom tags**).
+
+**Important warnings:**
+
+- Do **not** add `GOFLAGS=-tags=temporal_draft_unstable` to `mise.toml` or shell
+  profiles (`~/.zshrc`, `~/.bashrc`). Any explicit CLI `-tags` flag (such as
+  `test_dep`, `temporal_minimal`, or `protolegacy`) replaces `-tags` from
+  `GOFLAGS` instead of merging with it, and a global `GOFLAGS` leaks into
+  sibling repositories (`api-go`, `sdk-go`) where untagged builds are required.
+- Do **not** set workspace-wide `gopls` `buildFlags` in a multi-repo `go.work`
+  workspace containing `sdk-go` or `api-go`: doing so causes `gopls` to
+  typecheck `sdk-go` against draft symbols and conflicts with untagged `api-go`
+  checks. Open `sdk-go` and `api-go` in separate editor windows (or keep `gopls`
+  `buildFlags` scoped strictly to `temporal/`).
+
 ## Regeneration, retirement and promotion
 
 Run commands in dependency order from the indicated repositories:
@@ -226,23 +339,29 @@ Run commands in dependency order from the indicated repositories:
 # api/
 make stable-api-test stable-api
 # api-go/: use matching local schemas, without updating remote submodule refs.
-go install ./cmd/protoc-gen-go-helpers
+make go-plugins-install mockgen-install goimports-install
 make helper-test-protos
-make api-next PROTO_ROOT=../api
-make check test
-go -C api_next build -tags protolegacy ./...
+make proto-go PROTO_ROOT=../api   # or `make proto PROTO_ROOT=../api` if Nexus schemas changed
+make check test PROTO_ROOT=../api
+make test BUILD_TAGS=protolegacy,temporal_draft_unstable PROTO_ROOT=../api
 # temporal/
 make proto
 make lint-draft-api
+make build-tests
 ```
 
-Install generator prerequisites with `make grpc-install` in API-Go if needed.
-Refresh the local helper when switching sources/tool locations; an old installed
-helper may otherwise be selected through PATH despite an existing install stamp.
-The `draft_omission=true` helper parameter is enabled only for `api_next` and
-compiled fixtures. Stable/internal generated types receive no omission methods.
-The draft module also regenerates proxy visitors, services and request headers
-against its descriptors and Go types; copying stable proxy output misses draft
+Install `nexus-rpc-gen` with `make nexus-rpc-gen-install` when regenerating Nexus
+schemas. Use the temporary workspace above for the server commands before the
+matching API-Go version is published.
+The `draft_omission=true` helper parameter is enabled only for
+`temporal/api_next` codegen and compiled fixtures. `cmd/prototag` merges stable
+(`//go:build !temporal_draft_unstable`) and draft
+(`//go:build temporal_draft_unstable`, `*_draft.*` twins, `*.draft.pb.go`, and
+`protometa/v1/draft.pb.go`) outputs into the single root `go.temporal.io/api`
+module so untagged builds compile zero draft symbols or omission methods.
+Both proxy visitors, services, and request headers (`proxy/*_draft.go`) and
+service mocks (`*_draft.pb.mock.go`) are regenerated against `temporal/api_next`
+descriptors and tagged Go types; copying stable proxy output misses draft
 payload-bearing subtrees.
 CI regeneration detects stale fixtures/companions; independent registry coverage
 requires methods on affected linked types, rejects stale methods, and rejects
@@ -266,7 +385,7 @@ actual generator output.
 
 ## Omission benchmark
 
-`go test -tags test_dep ./common/draft -run '^$' -bench BenchmarkOmit -benchmem`
+`go test -tags disable_grpc_modules,temporal_draft_unstable,test_dep ./common/draft -run '^$' -bench BenchmarkOmit -benchmem`
 measures interface dispatch and omission, not end-to-end frontend latency.
 The earlier implementation baseline on Apple M5 Pro measured 1.821 ns/op with
 zero allocations for an unaffected message, 84.47 ns/op and one 16-byte allocation

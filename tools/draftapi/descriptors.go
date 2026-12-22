@@ -57,9 +57,24 @@ func exportAPIs(pass *analysis.Pass, imported []option, metadata *optionsFact) {
 		metadata.Errors = append(metadata.Errors, fmt.Sprintf("%s: %v", pass.Pkg.Path(), err))
 	}
 	files, err := readDescriptors(pass)
-	if err == nil {
-		metadata.Options, err = draftOptions(files)
+	if err != nil {
+		fail(err)
+		return
 	}
+	var stableFiles []string
+	for _, fd := range files {
+		if strings.HasPrefix(fd.GetName(), "temporal/api/") {
+			stableFiles = append(stableFiles, fd.GetName())
+		}
+	}
+	if len(stableFiles) > 0 {
+		slices.Sort(stableFiles)
+		for _, name := range stableFiles {
+			fail(fmt.Errorf("%s: stable temporal/api descriptor analyzed without -tags temporal_draft_unstable", name))
+		}
+		return
+	}
+	metadata.Options, err = draftOptions(files)
 	if err != nil {
 		fail(err)
 		return
@@ -143,10 +158,12 @@ func readDescriptors(pass *analysis.Pass) (map[string]*descriptorpb.FileDescript
 
 func draftOptions(files map[string]*descriptorpb.FileDescriptorProto) ([]option, error) {
 	var options []option
+	sawProtometa := false
 	for _, fd := range files {
 		if fd.GetPackage() != "temporal.api.protometa.v1" {
 			continue
 		}
+		sawProtometa = true
 		for _, ext := range fd.Extension {
 			extendee, ok := draftOptionExtendees[ext.GetName()]
 			if !ok {
@@ -161,6 +178,9 @@ func draftOptions(files map[string]*descriptorpb.FileDescriptorProto) ([]option,
 			}
 			options = append(options, option{extendee, ext.GetNumber(), fd.GetName()})
 		}
+	}
+	if sawProtometa && len(options) == 0 {
+		return nil, errors.New("temporal.api.protometa.v1 declares zero draft options; build with -tags temporal_draft_unstable")
 	}
 	return options, nil
 }

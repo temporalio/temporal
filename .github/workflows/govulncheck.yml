@@ -14,3 +14,5 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: temporalio/public-actions/golang/govulncheck@main
+        env:
+          GOFLAGS: -tags=temporal_draft_unstable
