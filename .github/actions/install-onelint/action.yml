@@ -3,7 +3,7 @@ description: Install the repository's pinned onelint version after Go and mise a
 
 inputs:
   module-read-token:
-    description: Read-only access to the onelint repository while it is internal.
+    description: Read-only module access while onelint is not public yet.
     required: false
 
 runs:
