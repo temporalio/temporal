@@ -59,8 +59,8 @@ type Rule struct {
 	// FireProbability is the probability, in [0, 1], that an execution of an activated key fires.
 	// It is decided on every execution.
 	FireProbability float64
-	// Faults are what the rule does to a fired execution. A rule has at least one fault, and the
-	// same draw that decides whether the execution fires selects one in proportion to its weight.
+	// Faults are what the rule does to a fired execution. A rule has at least one fault, and
+	// a separate draw selects one in proportion to its weight.
 	Faults []Fault
 }
 

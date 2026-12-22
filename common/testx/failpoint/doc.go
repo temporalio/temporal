@@ -43,24 +43,25 @@
 //
 // Beyond returning a fixed error, a fault key can control timing or run custom logic.
 //
-// Use [Failpoint.Block] to pause an execution at a precise point—useful for testing races and
-// in-flight state—then release it with [Failpoint.Disable]:
+// Use [Failpoint.Block] to hold an execution at a precise point, which is useful for testing races and
+// in-flight state. A test waits until one is held, then lets it go on with [Gate.UnblockOne], or lets all of
+// them go on with [Failpoint.Disable]:
 //
 //	fp := failpointtest.Inject(t, registry, BeforeLoad)
-//	waitBlocked := fp.Block()
+//	gate := fp.Block()
 //
 //	go svc.Load(ctx, "acct-1")
-//	require.NoError(t, waitBlocked(ctx)) // Load is now paused at BeforeLoad
+//	require.NoError(t, gate.WaitBlocked(ctx)) // Load is now paused at BeforeLoad
 //
 //	// Inspect in-flight state or trigger a concurrent operation here.
 //
-//	fp.Disable() // release the blocked call
+//	gate.UnblockOne(nil) // Load carries on
 //
 // Use [Failpoint.Pause] to inject a fixed delay on each execution:
 //
 //	failpointtest.Inject(t, registry, BeforeLoad).Pause(200 * time.Millisecond)
 //
-// Disabling or reconfiguring a failpoint releases any executions currently held by Block or Pause.
+// Disabling or reconfiguring a failpoint releases any executions that a Block or a Pause holds.
 //
 // For conditional behavior, pass an argument from the call site with [FaultKey.FailWith] and handle
 // it in the test with [Failpoint.CallWith] (or [Failpoint.Call] when no argument is needed):

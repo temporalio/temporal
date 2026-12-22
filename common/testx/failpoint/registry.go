@@ -148,6 +148,7 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
+// Set panics if fp is already registered in r for a different matcher.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	e := fp.asEntry()
 	if e == nil {
@@ -167,6 +168,12 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
 		return func() { r.compareAndDelete(key, matcher, registered) }
+	}
+	for _, reg := range regs {
+		if reg.entry == e {
+			//nolint:forbidigo // registering the same handle for two matchers is a programming error
+			panic("failpoint: a handle can only be registered for one matcher")
+		}
 	}
 	registered := &registration{matcher: matcher, entry: e, handle: fp}
 	next.registrations = maps.Clone(next.registrations)

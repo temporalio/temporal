@@ -1,5 +1,7 @@
 package failpoint
 
+import "context"
+
 // Exports of internals for the black-box tests in package failpoint_test.
 
 // IsOn reports whether the switch is configured to trip.
@@ -33,6 +35,6 @@ func ClaimAfter[T any](f *Failpoint[T], arg any, between func()) (done bool) {
 	options, revision := f.predicates()
 	matches := options.matches(arg)
 	between()
-	_, _, done = f.claim(revision, matches)
+	_, _, _, done, _ = f.claim(context.Background(), revision, matches)
 	return done
 }
