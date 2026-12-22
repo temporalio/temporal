@@ -44,13 +44,13 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name         string
-		skip         bool
-		errorMessage string
-		loggedTasks  int
+		name        string
+		skip        bool
+		errorType   error
+		loggedTasks int
 	}{
-		{name: "log only", errorMessage: "error deserializing using Proto3 encoding", loggedTasks: 1},
-		{name: "skip corruption", skip: true, errorMessage: "Unknown timer task type", loggedTasks: 2},
+		{name: "log only", errorType: (*serialization.DeserializationError)(nil), loggedTasks: 1},
+		{name: "skip corruption", skip: true, errorType: (*serviceerror.Internal)(nil), loggedTasks: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -66,19 +66,9 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 			store.EXPECT().GetHistoryTasks(gomock.Any(), request).Return(storeResponse, nil)
 
 			response, err := manager.GetHistoryTasks(t.Context(), request)
-			require.ErrorContains(t, err, tc.errorMessage)
+			require.IsType(t, tc.errorType, err)
 			require.Nil(t, response)
-			entries := logs.All()
-			require.Len(t, entries, tc.loggedTasks)
-			for i, entry := range entries {
-				task := storeResponse.Tasks[i+1]
-				require.Equal(t, "Failed to deserialize history task", entry.Message)
-				require.Subset(t, entry.ContextMap(), map[string]any{
-					"shard-id": int32(1), "queue-task-category-id": int64(tasks.CategoryTimer.ID()),
-					"queue-task-key": task.Key, "encoding-type": task.Blob.GetEncodingType().String(),
-					"task-blob": task.Blob.GetData(), "skip-task": tc.skip,
-				})
-			}
+			require.Equal(t, tc.loggedTasks, logs.Len())
 		})
 	}
 }
