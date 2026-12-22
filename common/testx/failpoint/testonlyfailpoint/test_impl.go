@@ -47,10 +47,10 @@ func Get[T any, S any](registry *failpoint.Registry, key Key[T, S], scope S) (T,
 	return zero, false
 }
 
-// Call invokes the callback registered for a legacy test-only failpoint, if present.
+// CallLegacy invokes the callback registered for a legacy test-only failpoint, if present.
 //
 // Use test-only failpoints sparingly. See the package documentation.
-func Call[S any](registry *failpoint.Registry, key Key[func(), S], scope S) {
+func CallLegacy[S any](registry *failpoint.Registry, key Key[func(), S], scope S) {
 	if hook, ok := Get(registry, key, scope); ok {
 		hook()
 	}

@@ -42,9 +42,11 @@ func (ValueKey[T]) Execute(context.Context, *Registry, ...ScopeValue) (T, bool) 
 	return zero, false
 }
 
+func Call(context.Context, ValueKey[func()], *Registry, ...ScopeValue) {}
+
 type Key[T any, S any] struct{}
 
-func Call[S any](*Registry, Key[func(), S], S) {}
+func CallLegacy[S any](*Registry, Key[func(), S], S) {}
 
 type Switch struct{}
 

@@ -147,6 +147,18 @@ func (k ValueKey[T]) Execute(ctx context.Context, registry *Registry, scope ...S
 	return k.coreValueKey.Execute(ctx, registry, scope...)
 }
 
+// Call invokes the callback a test injected on key, if any. A nil callback does nothing.
+// It does nothing without test_dep.
+// Guard any work to construct scope arguments with [Enabled].
+func Call(ctx context.Context, key ValueKey[func()], registry *Registry, scope ...ScopeValue) {
+	if !Enabled {
+		return
+	}
+	if fn, ok := key.Execute(ctx, registry, scope...); ok && fn != nil {
+		fn()
+	}
+}
+
 type coreSwitch = failpoint.Switch
 
 // Switch is a [failpoint.Switch] whose execution methods require test_dep.

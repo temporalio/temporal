@@ -17,6 +17,7 @@ import (
 var (
 	faultKey    = testonlyfailpoint.NewFaultKey("testonly.fault", "Inject a test error.", testonlyfailpoint.ExactOnly)
 	valueKey    = testonlyfailpoint.NewValueKey[int]("testonly.value", "Inject a test value.")
+	callKey     = testonlyfailpoint.NewValueKey[func()]("testonly.call", "Inject a test callback.")
 	switchKey   = testonlyfailpoint.NewSwitch("testonly.switch", "Enable a test branch.")
 	tenant      = testonlyfailpoint.NewDimension("tenant")
 	originalErr = errors.New("declared test error")
@@ -29,6 +30,28 @@ type failpointSuite struct {
 
 func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
+}
+
+func (s *failpointSuite) TestCall() {
+	registry := failpointtest.NewRegistry(s.T())
+	fp := failpoint.New(callKey)
+	registry.Set(fp, tenant.Matches("selected"))
+	ctx := s.Context()
+	calls := 0
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	s.Zero(calls)
+
+	fp.Return(func() { calls++ }, testonlyfailpoint.Once)
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("other"))
+	s.Zero(calls)
+
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	s.Equal(1, calls)
+
+	fp.Return(nil)
+	testonlyfailpoint.Call(ctx, callKey, registry, tenant.Is("selected"))
+	s.EqualValues(2, fp.TotalFires())
 }
 
 func (s *failpointSuite) TestDeclarationsEnabled() {
@@ -125,6 +148,32 @@ func (s *failpointSuite) TestGuardedValueKeyAndSwitch() {
 	s.Equal(42, got)
 	s.False(switchKey.Trip(s.Context(), registry, tenant.Is("other")))
 	s.True(switchKey.Trip(s.Context(), registry, tenant.Is("selected")))
+}
+
+func (s *failpointSuite) TestZeroKeysDoNothing() {
+	registry := failpointtest.NewRegistry(s.T())
+	ctx := s.Context()
+
+	var fault testonlyfailpoint.FaultKey
+	s.NoError(fault.Fail(ctx, registry))
+	s.NoError(fault.FailWith(ctx, registry, "argument"))
+	err, injected := fault.Execute(ctx, registry)
+	s.NoError(err)
+	s.False(injected)
+	err, injected = fault.ExecuteWith(ctx, registry, "argument")
+	s.NoError(err)
+	s.False(injected)
+
+	var value testonlyfailpoint.ValueKey[int]
+	got, injected := value.Execute(ctx, registry)
+	s.Zero(got)
+	s.False(injected)
+
+	var sw testonlyfailpoint.Switch
+	s.False(sw.Trip(ctx, registry))
+
+	var callback testonlyfailpoint.ValueKey[func()]
+	testonlyfailpoint.Call(ctx, callback, registry)
 }
 
 func (s *failpointSuite) TestGuardedFailpointsFromCtx() {

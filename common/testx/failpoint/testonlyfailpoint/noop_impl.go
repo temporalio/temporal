@@ -16,10 +16,10 @@ func Get[T any, S any](_ *failpoint.Registry, _ Key[T, S], _ S) (T, bool) {
 	return zero, false
 }
 
-// Call does nothing without test_dep. With the tag it invokes the registered callback, if present.
+// CallLegacy does nothing without test_dep. With the tag it invokes the registered callback, if present.
 //
 // Use test-only failpoints sparingly. See the package documentation.
-func Call[S any](_ *failpoint.Registry, _ Key[func(), S], _ S) {}
+func CallLegacy[S any](_ *failpoint.Registry, _ Key[func(), S], _ S) {}
 
 // Set requires the test_dep build tag to register a legacy test-only failpoint.
 func Set[T any, S any](_ *failpoint.Registry, _ Key[T, S], _ T, _ S) func() {
