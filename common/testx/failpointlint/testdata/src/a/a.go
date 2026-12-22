@@ -90,6 +90,13 @@ func earlyExitNilOnLeft(s *server) {
 	sw.Trip(context.Background(), s.reg)
 }
 
+func earlyExitParenthesizedPanic(ctx context.Context, r *failpoint.Registry) {
+	if r == nil {
+		(panic)("no registry")
+	}
+	sw.Trip(ctx, r)
+}
+
 func earlyExitInLoop(s *server, n int) {
 	for i := 0; i < n; i++ {
 		if s.reg == nil {
@@ -212,6 +219,14 @@ func nonTerminatingNilCheck(r *failpoint.Registry) {
 	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
+func shadowedPanic(ctx context.Context, r *failpoint.Registry) {
+	panic := func(string) {}
+	if r == nil {
+		panic("no registry")
+	}
+	sw.Trip(ctx, r) // want `must be guarded`
+}
+
 func orExitWithoutRegistry(r *failpoint.Registry, other bool) {
 	if r != nil || other {
 		return
@@ -280,6 +295,48 @@ func reassignedInCondition(r, other *failpoint.Registry) {
 		r = other
 		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
+}
+
+func reassignedAfterConditionCheck(ctx context.Context, r *failpoint.Registry) {
+	if r != nil && resetAndContinue(&r) {
+		sw.Trip(ctx, r) // want `must be guarded`
+	}
+}
+
+func reassignedInAndChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r != nil && resetAndContinue(&r) && sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedInOrChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r == nil || !resetAndContinue(&r) || sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedOnShortCircuitPath(ctx context.Context, r *failpoint.Registry) {
+	if (r != nil && resetAndContinue(&r)) || r != nil {
+		sw.Trip(ctx, r) // want `must be guarded`
+	}
+}
+
+func reassignedBeforeEarlyExit(ctx context.Context, r *failpoint.Registry) {
+	if r == nil || !resetAndContinue(&r) {
+		return
+	}
+	sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedBeforeConditionCheck(ctx context.Context, r *failpoint.Registry) {
+	if resetAndContinue(&r) && r != nil {
+		sw.Trip(ctx, r)
+	}
+}
+
+func recheckedInAndChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r != nil && resetAndContinue(&r) && r != nil && sw.Trip(ctx, r)
+}
+
+func resetAndContinue(r **failpoint.Registry) bool {
+	*r = nil
+	return true
 }
 
 func addressTaken(r *failpoint.Registry) {
