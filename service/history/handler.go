@@ -2196,8 +2196,10 @@ func (h *Handler) DeleteDLQTasks(
 	ctx context.Context,
 	request *historyservice.DeleteDLQTasksRequest,
 ) (*historyservice.DeleteDLQTasksResponse, error) {
-	if hook, ok := HistoryDLQTaskDeleteInterceptor.Execute(ctx, h.failpointRegistry); ok {
-		return hook(ctx, request, h.deleteDLQTasks)
+	if testonlyfailpoint.Enabled {
+		if hook, ok := HistoryDLQTaskDeleteInterceptor.Execute(ctx, h.failpointRegistry); ok {
+			return hook(ctx, request, h.deleteDLQTasks)
+		}
 	}
 	return h.deleteDLQTasks(ctx, request)
 }

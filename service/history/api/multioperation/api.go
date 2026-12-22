@@ -150,7 +150,9 @@ func Invoke(
 			return nil, err
 		}
 
-		testonlyfailpoint.Call(ctx, UpdateWithStartOnClosingWorkflowRetry, uws.failpointRegistry, failpointscope.NamespaceID.Is(uws.namespaceId))
+		if testonlyfailpoint.Enabled {
+			testonlyfailpoint.Call(ctx, UpdateWithStartOnClosingWorkflowRetry, uws.failpointRegistry, failpointscope.NamespaceID.Is(uws.namespaceId))
+		}
 
 		res, err = uws.Invoke(ctx)
 		if err != nil {
@@ -251,7 +253,9 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 		workflowLease.GetReleaseFn()(nil)
 	}
 
-	testonlyfailpoint.Call(ctx, UpdateWithStartInBetweenLockAndStart, uws.failpointRegistry, failpointscope.NamespaceID.Is(uws.namespaceId))
+	if testonlyfailpoint.Enabled {
+		testonlyfailpoint.Call(ctx, UpdateWithStartInBetweenLockAndStart, uws.failpointRegistry, failpointscope.NamespaceID.Is(uws.namespaceId))
+	}
 
 	// Workflow does not exist or requires a new run - start and update it!
 	return uws.startAndUpdateWorkflow(ctx)
