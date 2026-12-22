@@ -278,9 +278,7 @@ func helpfulSubcommandFlagError(cCtx *cli.Context, err error, isSubcommand bool)
 		out = rewritten
 	}
 	// Mirror urfave/cli's default "Incorrect Usage: ..." behavior, which is
-	// otherwise suppressed when OnUsageError is set. The production `main`
-	// discards the returned error, so without this print the user would see
-	// nothing.
+	// otherwise suppressed when OnUsageError is set.
 	if cCtx != nil && cCtx.App != nil && cCtx.App.Writer != nil {
 		_, _ = fmt.Fprintf(cCtx.App.Writer, "Incorrect Usage: %s\n", out.Error())
 	}
