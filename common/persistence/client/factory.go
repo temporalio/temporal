@@ -61,6 +61,7 @@ type (
 		healthSignals                               persistence.HealthSignalAggregator
 		enableDataLossMetrics                       dynamicconfig.BoolPropertyFn
 		enableBestEffortDeleteTasksOnWorkflowUpdate dynamicconfig.BoolPropertyFn
+		skipHistoryTaskDeserializationErrors        dynamicconfig.BoolPropertyFn
 	}
 )
 
@@ -85,6 +86,7 @@ func NewFactory(
 	healthSignals persistence.HealthSignalAggregator,
 	enableDataLossMetrics EnableDataLossMetrics,
 	enableBestEffortDeleteTasksOnWorkflowUpdate EnableBestEffortDeleteTasksOnWorkflowUpdate,
+	skipHistoryTaskDeserializationErrors SkipHistoryTaskDeserializationErrors,
 ) Factory {
 	factory := &factoryImpl{
 		dataStoreFactory:      dataStoreFactory,
@@ -100,6 +102,7 @@ func NewFactory(
 		healthSignals:         healthSignals,
 		enableDataLossMetrics: dynamicconfig.BoolPropertyFn(enableDataLossMetrics),
 		enableBestEffortDeleteTasksOnWorkflowUpdate: dynamicconfig.BoolPropertyFn(enableBestEffortDeleteTasksOnWorkflowUpdate),
+		skipHistoryTaskDeserializationErrors:        dynamicconfig.BoolPropertyFn(skipHistoryTaskDeserializationErrors),
 	}
 	factory.initDependencies()
 	return factory
@@ -207,6 +210,7 @@ func (f *factoryImpl) NewExecutionManager() (persistence.ExecutionManager, error
 		f.logger,
 		f.config.TransactionSizeLimit,
 		f.enableBestEffortDeleteTasksOnWorkflowUpdate,
+		f.skipHistoryTaskDeserializationErrors,
 	)
 	if f.systemRateLimiter != nil && f.namespaceRateLimiter != nil {
 		result = persistence.NewExecutionPersistenceRateLimitedClient(result, f.systemRateLimiter, f.namespaceRateLimiter, f.shardRateLimiter, f.logger)

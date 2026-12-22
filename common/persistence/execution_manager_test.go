@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -21,7 +22,82 @@ import (
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
+	t.Parallel()
+
+	serializer := serialization.NewSerializer()
+	fireTime := time.Unix(100, 0).UTC()
+	validBlob, err := serializer.SerializeTask(&tasks.UserTimerTask{TaskID: 1, VisibilityTimestamp: fireTime})
+	require.NoError(t, err)
+	historyTasks := []p.InternalHistoryTask{
+		{Key: tasks.NewKey(fireTime, 1), Blob: validBlob},
+		{Key: tasks.NewKey(fireTime, 2), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{0xff}}},
+		{Key: tasks.NewKey(fireTime, 3), Blob: validBlob},
+		{Key: tasks.NewKey(fireTime, 4), Blob: &commonpb.DataBlob{EncodingType: enumspb.EncodingType(123), Data: []byte{0x80}}},
+		{Key: tasks.NewKey(fireTime, 5), Blob: validBlob},
+	}
+	validTasks := []tasks.Task{
+		&tasks.UserTimerTask{TaskID: 1, VisibilityTimestamp: fireTime},
+		&tasks.UserTimerTask{TaskID: 3, VisibilityTimestamp: fireTime},
+		&tasks.UserTimerTask{TaskID: 5, VisibilityTimestamp: fireTime},
+	}
+	pageToken := []byte("next-page")
+
+	for _, tc := range []struct {
+		name        string
+		skip        bool
+		storeTasks  []p.InternalHistoryTask
+		errorTarget any
+		response    *p.GetHistoryTasksResponse
+		loggedTasks int
+	}{
+		{
+			name: "log only", storeTasks: historyTasks,
+			errorTarget: new(*serialization.DeserializationError), loggedTasks: 1,
+		},
+		{
+			name: "return valid tasks", skip: true, storeTasks: historyTasks,
+			response: &p.GetHistoryTasksResponse{Tasks: validTasks, NextPageToken: pageToken}, loggedTasks: 2,
+		},
+		{
+			name: "return unrelated error", skip: true,
+			// A valid protobuf with an unknown task type produces an unrelated error.
+			storeTasks: append(historyTasks, p.InternalHistoryTask{
+				Key: tasks.NewKey(fireTime, 6), Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3},
+			}),
+			errorTarget: new(*serviceerror.Internal), loggedTasks: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := mockp.NewMockExecutionStore(gomock.NewController(t))
+			core, logs := observer.New(zap.ErrorLevel)
+			manager := p.NewExecutionManager(store, serializer, nil, log.NewZapLogger(zap.New(core)),
+				dynamicconfig.GetIntPropertyFn(1024*1024), dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetBoolPropertyFn(tc.skip))
+			request := &p.GetHistoryTasksRequest{
+				ShardID: 1, TaskCategory: tasks.CategoryTimer,
+				ExclusiveMaxTaskKey: tasks.NewKey(fireTime.Add(time.Second), 0),
+			}
+			store.EXPECT().GetHistoryTasks(gomock.Any(), request).Return(&p.InternalGetHistoryTasksResponse{
+				Tasks: tc.storeTasks, NextPageToken: pageToken,
+			}, nil)
+
+			response, err := manager.GetHistoryTasks(t.Context(), request)
+			if tc.errorTarget != nil {
+				require.ErrorAs(t, err, tc.errorTarget)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.response, response)
+			require.Equal(t, tc.loggedTasks, logs.Len())
+		})
+	}
+}
 
 func newTestUpdateRequest(keys []tasks.Key) *p.UpdateWorkflowExecutionRequest {
 	toDelete := map[tasks.Category][]tasks.Key{
@@ -74,6 +150,7 @@ func TestExecutionManager_DeletesTasksWhenEnabled(t *testing.T) {
 		log.NewNoopLogger(),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
 		dynamicconfig.GetBoolPropertyFn(true),
+		dynamicconfig.GetBoolPropertyFn(false),
 	)
 
 	_, err := em.UpdateWorkflowExecution(context.Background(), newTestUpdateRequest(expectedKeys))
@@ -98,6 +175,7 @@ func TestExecutionManager_DoesNotDeleteTasksWhenDisabled(t *testing.T) {
 		nil,
 		log.NewNoopLogger(),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
+		dynamicconfig.GetBoolPropertyFn(false),
 		dynamicconfig.GetBoolPropertyFn(false),
 	)
 
@@ -135,6 +213,7 @@ func TestExecutionManager_DeleteTasksError_DoesNotFailUpdate(t *testing.T) {
 		log.NewNoopLogger(),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
 		dynamicconfig.GetBoolPropertyFn(true),
+		dynamicconfig.GetBoolPropertyFn(false),
 	)
 
 	// UpdateWorkflowExecution should succeed even though CompleteHistoryTask failed
@@ -163,6 +242,7 @@ func TestExecutionManager_TrimHistoryBranchSkipped_NonWorkflow(t *testing.T) {
 		// Capture error logs to verify no unexpected errors.
 		testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
+		dynamicconfig.GetBoolPropertyFn(false),
 		dynamicconfig.GetBoolPropertyFn(false),
 	)
 
@@ -227,6 +307,7 @@ func TestExecutionManager_TrimHistoryBranchSkipped_EmptyBranchToken(t *testing.T
 		testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
 		dynamicconfig.GetBoolPropertyFn(false),
+		dynamicconfig.GetBoolPropertyFn(false),
 	)
 
 	_, err = em.UpdateWorkflowExecution(context.Background(), newTestUpdateRequest(nil))
@@ -275,6 +356,7 @@ func newCheckRunAlreadyExistsManager(store p.ExecutionStore) p.ExecutionManager 
 		nil,
 		log.NewNoopLogger(),
 		dynamicconfig.GetIntPropertyFn(1024*1024),
+		dynamicconfig.GetBoolPropertyFn(false),
 		dynamicconfig.GetBoolPropertyFn(false),
 	)
 }

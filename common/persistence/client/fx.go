@@ -34,6 +34,7 @@ type (
 
 	EnableDataLossMetrics                       dynamicconfig.BoolPropertyFn
 	EnableBestEffortDeleteTasksOnWorkflowUpdate dynamicconfig.BoolPropertyFn
+	SkipHistoryTaskDeserializationErrors        dynamicconfig.BoolPropertyFn
 
 	ClusterName string
 
@@ -56,6 +57,7 @@ type (
 		DynamicRateLimitingParams                   DynamicRateLimitingParams
 		EnableDataLossMetrics                       EnableDataLossMetrics
 		EnableBestEffortDeleteTasksOnWorkflowUpdate EnableBestEffortDeleteTasksOnWorkflowUpdate
+		SkipHistoryTaskDeserializationErrors        SkipHistoryTaskDeserializationErrors
 		Serializer                                  serialization.Serializer
 	}
 
@@ -81,6 +83,7 @@ var Module = fx.Options(
 	fx.Provide(EventBlobCacheProvider),
 	fx.Provide(EnableDataLossMetricsProvider),
 	fx.Provide(EnableBestEffortDeleteTasksOnWorkflowUpdateProvider),
+	fx.Provide(SkipHistoryTaskDeserializationErrorsProvider),
 )
 
 func ClusterNameProvider(config *cluster.Config) ClusterName {
@@ -109,6 +112,12 @@ func EnableBestEffortDeleteTasksOnWorkflowUpdateProvider(
 	dc *dynamicconfig.Collection,
 ) EnableBestEffortDeleteTasksOnWorkflowUpdate {
 	return EnableBestEffortDeleteTasksOnWorkflowUpdate(dynamicconfig.EnableBestEffortDeleteTasksOnWorkflowUpdate.Get(dc))
+}
+
+func SkipHistoryTaskDeserializationErrorsProvider(
+	dc *dynamicconfig.Collection,
+) SkipHistoryTaskDeserializationErrors {
+	return SkipHistoryTaskDeserializationErrors(dynamicconfig.SkipHistoryTaskDeserializationErrors.Get(dc))
 }
 
 func FactoryProvider(
@@ -156,6 +165,7 @@ func FactoryProvider(
 		params.HealthSignals,
 		params.EnableDataLossMetrics,
 		params.EnableBestEffortDeleteTasksOnWorkflowUpdate,
+		params.SkipHistoryTaskDeserializationErrors,
 	)
 }
 

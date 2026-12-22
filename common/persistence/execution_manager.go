@@ -35,6 +35,7 @@ type (
 		pagingTokenSerializer                       *jsonHistoryTokenSerializer
 		transactionSizeLimit                        dynamicconfig.IntPropertyFn
 		enableBestEffortDeleteTasksOnWorkflowUpdate dynamicconfig.BoolPropertyFn
+		skipHistoryTaskDeserializationErrors        dynamicconfig.BoolPropertyFn
 		storeChecksRunAlreadyExists                 bool
 	}
 )
@@ -49,6 +50,7 @@ func NewExecutionManager(
 	logger log.Logger,
 	transactionSizeLimit dynamicconfig.IntPropertyFn,
 	enableBestEffortDeleteTasksOnWorkflowUpdate dynamicconfig.BoolPropertyFn,
+	skipHistoryTaskDeserializationErrors dynamicconfig.BoolPropertyFn,
 ) ExecutionManager {
 	checker, ok := persistence.(RunAlreadyExistsChecker)
 	return &executionManagerImpl{
@@ -59,6 +61,7 @@ func NewExecutionManager(
 		pagingTokenSerializer: newJSONHistoryTokenSerializer(),
 		transactionSizeLimit:  transactionSizeLimit,
 		enableBestEffortDeleteTasksOnWorkflowUpdate: enableBestEffortDeleteTasksOnWorkflowUpdate,
+		skipHistoryTaskDeserializationErrors:        skipHistoryTaskDeserializationErrors,
 		storeChecksRunAlreadyExists:                 ok && checker.SupportsCheckRunAlreadyExists(),
 	}
 }
@@ -1028,6 +1031,23 @@ func (m *executionManagerImpl) GetHistoryTasks(
 	for _, internalTask := range resp.Tasks {
 		task, err := m.serializer.DeserializeTask(request.TaskCategory, internalTask.Blob)
 		if err != nil {
+			_, deserializationError := errors.AsType[*serialization.DeserializationError](err)
+			_, unknownEncodingError := errors.AsType[*serialization.UnknownEncodingTypeError](err)
+			if deserializationError || unknownEncodingError {
+				skipTask := m.skipHistoryTaskDeserializationErrors()
+				m.logger.Error("Failed to deserialize history task",
+					tag.Error(err),
+					tag.ShardID(request.ShardID),
+					tag.TaskCategoryID(request.TaskCategory.ID()),
+					tag.TaskKey(internalTask.Key),
+					tag.NewStringTag("encoding-type", internalTask.Blob.GetEncodingType().String()),
+					tag.NewBinaryTag("task-blob", internalTask.Blob.GetData()),
+					tag.NewBoolTag("skip-task", skipTask),
+				)
+				if skipTask {
+					continue
+				}
+			}
 			return nil, err
 		}
 

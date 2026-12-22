@@ -115,6 +115,7 @@ func TestHistoryManager_InvalidBranchToken_ReturnsInvalidArgument(t *testing.T) 
 				log.NewNoopLogger(),
 				dynamicconfig.GetIntPropertyFn(1024*1024),
 				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetBoolPropertyFn(false),
 			)
 
 			tc.testFunc(t, em, invalidBranchToken)
