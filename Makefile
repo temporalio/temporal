@@ -307,7 +307,7 @@ lint: lint-code lint-actions lint-api lint-protos lint-yaml
 
 lint-actions:
 	@printf $(COLOR) "Linting GitHub actions..."
-	@PATH="$(dir $(ACTIONLINT)):$(dir $(SHELLCHECK)):$$PATH" $(ONELINT) check --timeout 10m --only actionlint
+	@PATH="$(dir $(ACTIONLINT)):$(dir $(SHELLCHECK)):$$PATH" $(ONELINT) check --timeout 10m --no-new-only --only actionlint
 
 .PHONY: lint-code lint-code-fast
 # new-only filters reported issues after analysis. --changed also limits package inputs.
@@ -360,7 +360,7 @@ fmt: fmt-gofix fmt-imports fmt-protos fmt-yaml
 
 fmt-gofix:
 	@printf $(COLOR) "Run go fix..."
-	@$(ONELINT) fix --timeout 10m --target untagged --only gofix $(ONELINT_FORMAT_PATHS)
+	@$(ONELINT) fix --timeout 10m --no-new-only --target untagged --only gofix $(ONELINT_FORMAT_PATHS)
 
 fmt-imports:
 	@printf $(COLOR) "Formatting Go code and imports..."
