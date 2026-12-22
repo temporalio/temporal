@@ -311,6 +311,22 @@ lint-actions:
 
 .PHONY: lint-code lint-code-fast
 # new-only filters reported issues after analysis. --changed also limits package inputs.
+#
+# Revive rule policy
+# Revive now uses canon's curated rules in place of enable-all-rules with explicit disables.
+# The previous configuration enforced these rules, which the current configuration omits:
+#   comments-density, context-as-argument, defer, enforce-map-style,
+#   enforce-repeated-arg-type-style, enforce-slice-style, file-length-limit,
+#   filename-format, forbidden-call-in-wg-go, identical-ifelseif-branches,
+#   if-return, indent-error-flow, modifies-parameter, optimize-operands-order,
+#   package-directory-mismatch, receiver-naming, redefines-builtin-id,
+#   redundant-import-alias, superfluous-else, unchecked-type-assertion,
+#   unnecessary-format, use-slices-sort, use-waitgroup-go, useless-fallthrough,
+#   comment-spacings, import-alias-naming, import-shadowing, multiline-if-init,
+#   package-naming.
+# To re-enable an individual rule, add a `- name: <rule>` entry under
+# linters.golangci-lint.checks.revive.settings.rules in .onelint.yaml.
+# The curated list also enables bare-return and empty-block for the first time.
 lint-code-fast: ONELINT_LINT_SCOPE = --changed $(if $(CI),,--fast)
 lint-code-fast: lint-code
 
