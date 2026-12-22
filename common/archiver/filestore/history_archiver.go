@@ -219,6 +219,9 @@ func (h *historyArchiver) Get(
 	} else {
 		highestVersion, err := getHighestVersion(dirPath, request)
 		if err != nil {
+			if errors.Is(err, archiver.ErrHistoryNotExist) {
+				return nil, serviceerror.NewNotFound(err.Error())
+			}
 			return nil, serviceerror.NewInternal(err.Error())
 		}
 		token = &getHistoryToken{
