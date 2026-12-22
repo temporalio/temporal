@@ -40,7 +40,6 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/tasktoken"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/history/api"
@@ -61,10 +60,14 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
+
+var HistoryChasmRuntimeProvider = testonlyfailpoint.NewValueKey[func(chasm.Engine, chasm.VisibilityManager, *chasm.Registry)]("history.chasm.runtime_provider", "Capture the CHASM runtime during history service startup.")
 
 var Module = fx.Options(
 	resource.Module,
@@ -124,13 +127,9 @@ var Module = fx.Options(
 		chasmEngine chasm.Engine,
 		chasmVisibilityManager chasm.VisibilityManager,
 		chasmRegistry *chasm.Registry,
-		testHooks testhooks.TestHooks,
+		failpointRegistry *failpoint.Registry,
 	) {
-		if hook, ok := testhooks.Get(
-			testHooks,
-			testhooks.HistoryChasmRuntimeProvider,
-			testhooks.GlobalScope,
-		); ok {
+		if hook, ok := HistoryChasmRuntimeProvider.Execute(context.Background(), failpointRegistry); ok {
 			hook(chasmEngine, chasmVisibilityManager, chasmRegistry)
 		}
 	}),
@@ -261,7 +260,7 @@ func HandlerProvider(args NewHandlerArgs, lc fx.Lifecycle) (*Handler, error) {
 		dlqMetricsEmitter:            args.DLQMetricsEmitter,
 		chasmEngine:                  args.ChasmEngine,
 		chasmRegistry:                args.ChasmRegistry,
-		testHooks:                    args.TestHooks,
+		failpointRegistry:            args.FailpointRegistry,
 
 		replicationTaskFetcherFactory:    args.ReplicationTaskFetcherFactory,
 		replicationTaskConverterProvider: args.ReplicationTaskConverterFactory,

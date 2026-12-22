@@ -13,9 +13,9 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/transitionhistory"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 )
@@ -26,7 +26,7 @@ type replicationApplyContextKey struct{}
 
 type replicationApplyContext struct{}
 
-var _ testhooks.HistoryPassiveReplicationTestHook = (*Harness)(nil)
+var _ historytasks.HistoryPassiveReplicationTestHook = (*Harness)(nil)
 
 // InterceptUpdate diverts supported active updates into a replication artifact and
 // applies it synchronously while the caller's workflow cache lease remains held.

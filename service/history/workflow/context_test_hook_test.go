@@ -17,6 +17,7 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint/failpointtest"
 )
 
 type workflowContextPassiveReplicationTestHook struct {
@@ -40,10 +41,10 @@ func (workflowContextPassiveReplicationTestHook) ShouldExecuteTaskAsPassive(hist
 }
 
 func TestContextImpl_PassiveReplicationHookRecordsMetric(t *testing.T) {
-	testHooks := testhooks.NewTestHooks()
+	failpointRegistry := failpointtest.NewRegistry(t)
 	hookErr := errors.New("hook called")
 	t.Cleanup(testhooks.Set[testhooks.HistoryPassiveReplicationTestHook](
-		testHooks,
+		testhooks.NewTestHooksOn(failpointRegistry),
 		testhooks.HistoryPassiveReplicationTest,
 		workflowContextPassiveReplicationTestHook{err: hookErr},
 		tests.NamespaceID,
@@ -59,7 +60,7 @@ func TestContextImpl_PassiveReplicationHookRecordsMetric(t *testing.T) {
 		log.NewNoopLogger(),
 		metricsHandler,
 		nil,
-		testHooks,
+		failpointRegistry,
 	)
 
 	err := workflowContext.UpdateWorkflowExecutionWithNew(

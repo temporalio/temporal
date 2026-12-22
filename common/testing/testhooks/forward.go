@@ -20,20 +20,10 @@ type Key[T any, S any] = testxhooks.Key[T, S]
 
 var GlobalScope = testxhooks.GlobalScope
 
-type Hook struct {
-	hook testxhooks.Hook
-}
-
-func (h Hook) ScopeOf() any {
-	return h.hook.ScopeOf()
-}
-
-func (h Hook) Apply(th TestHooks, scope any) func() {
-	return h.hook.Apply(th.registry, scope)
-}
+type Hook = testxhooks.Hook
 
 func NewHook[T any, S any](key Key[T, S], value T) Hook {
-	return Hook{hook: testxhooks.NewHook(key, value)}
+	return testxhooks.NewHook(key, value)
 }
 
 func NewTestHooks() TestHooks {

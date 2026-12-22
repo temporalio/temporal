@@ -46,7 +46,8 @@ import (
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/testhooks"
+	autoscaledworkerhooks "go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -112,7 +113,7 @@ var Module = fx.Options(
 	fx.Provide(namespace.NewDefaultReplicationResolverFactory),
 	deadlock.Module,
 	config.Module,
-	testhooks.Module,
+	autoscaledworkerhooks.Module,
 	fx.Provide(commonnexus.NewLoggedHTTPClientTraceProvider),
 )
 
@@ -254,7 +255,7 @@ func ClientFactoryProvider(
 	membershipMonitor membership.Monitor,
 	metricsHandler metrics.Handler,
 	dynamicCollection *dynamicconfig.Collection,
-	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	persistenceConfig *config.Persistence,
 	logger log.SnTaggedLogger,
 	throttledLogger log.ThrottledLogger,
@@ -264,7 +265,7 @@ func ClientFactoryProvider(
 		membershipMonitor,
 		metricsHandler,
 		dynamicCollection,
-		testHooks,
+		failpointRegistry,
 		persistenceConfig.NumHistoryShards,
 		logger,
 		throttledLogger,
