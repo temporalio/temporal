@@ -1,6 +1,11 @@
 package failpoint_test
 
-import "go.temporal.io/testx/failpoint"
+import (
+	"testing"
+
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
+)
 
 // Declarations shared by the tests in this package. NewSwitch rejects duplicate names, so each
 // key is declared once.
@@ -17,8 +22,8 @@ var (
 
 // registryWithFailpoint returns a new registry with a new failpoint for key, registered for every
 // scope.
-func registryWithFailpoint[F failpoint.Handle](key failpoint.KeyOf[F]) (*failpoint.Registry, F) {
-	registry := failpoint.NewRegistry()
+func registryWithFailpoint[F failpoint.Handle](t testing.TB, key failpoint.KeyOf[F]) (*failpoint.Registry, F) {
+	registry := failpointtest.NewRegistry(t)
 	fp := failpoint.New(key)
 	registry.Set(fp, failpoint.AnyScope)
 	return registry, fp

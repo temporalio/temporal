@@ -263,7 +263,7 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 
 	s.Run("another execution spends the action during the predicate", func(s *registrySuite) {
 		s.Synctest(func(s *registrySuite) {
-			registry, general := registryWithFailpoint(testFault)
+			registry, general := registryWithFailpoint(s.T(), testFault)
 			general.Return(errBang)
 			scoped := failpoint.New(testFault)
 			registry.Set(scoped, tenant.Matches("acme"))
@@ -290,7 +290,7 @@ func (s *registrySuite) TestRegistrationFallsThrough() {
 	})
 
 	s.Run("a When rejection", func(s *registrySuite) {
-		registry, general := registryWithFailpoint(testFault)
+		registry, general := registryWithFailpoint(s.T(), testFault)
 		general.Return(errBang)
 		scoped := failpoint.New(testFault)
 		registry.Set(scoped, tenant.Matches("acme"))
