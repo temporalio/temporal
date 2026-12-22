@@ -29,7 +29,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/worker/batcher"
@@ -41,6 +40,7 @@ import (
 	"go.temporal.io/server/service/worker/restorenamespace"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 )
@@ -100,7 +100,7 @@ var Module = fx.Options(
 		metricsHandler metrics.Handler,
 		eventLogger otellog.Logger,
 		serviceConfig *Config,
-		testHooks testhooks.TestHooks,
+		failpointRegistry *failpoint.Registry,
 	) nsreplication.TaskExecutor {
 		return nsreplication.NewTaskExecutor(
 			clusterMetadata.GetCurrentClusterName(),
@@ -108,7 +108,7 @@ var Module = fx.Options(
 			dataMerger,
 			admitter,
 			logger,
-			testHooks,
+			failpointRegistry,
 			nsreplication.WithNamespaceReplicationMetrics(metricsHandler),
 			nsreplication.WithNamespaceReplicationLifecycleEvents(
 				eventLogger,
