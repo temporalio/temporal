@@ -11,7 +11,11 @@ import (
 
 func TestValueHookRequiresTestDep(t *testing.T) { //nolint:parallelsuitelint // Matches the neighboring hook tests.
 	t.Parallel()
-	require.Panics(t, func() {
-		testonlyfailpoint.NewValueHook(valueKey, 42, testonlyfailpoint.GlobalMatcher)
-	})
+	require.PanicsWithValue(t,
+		"testonlyfailpoint.NewValueHook called but TestHooks are not enabled: use -tags=test_dep when running `go test`",
+		func() {
+			var key testonlyfailpoint.ValueKey[int]
+			testonlyfailpoint.NewValueHook(key, 42, testonlyfailpoint.GlobalMatcher)
+		},
+	)
 }
