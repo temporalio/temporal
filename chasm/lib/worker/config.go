@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -29,6 +30,7 @@ var WorkerGroupRetention = dynamicconfig.NewNamespaceDurationSetting(
 type Config struct {
 	MinHeartbeatTimeout dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	GroupRetention      dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	NumHistoryShards    int32
 }
 
 type configContextKey struct{}
@@ -38,8 +40,9 @@ func configFromContext(ctx chasm.Context) *Config {
 	return ctx.Value(configContextKey{}).(*Config)
 }
 
-func configProvider(dc *dynamicconfig.Collection) *Config {
+func configProvider(dc *dynamicconfig.Collection, persistenceConfig *config.Persistence) *Config {
 	return &Config{
+		NumHistoryShards:    persistenceConfig.NumHistoryShards,
 		MinHeartbeatTimeout: MinWorkerHeartbeatTimeout.Get(dc),
 		GroupRetention:      WorkerGroupRetention.Get(dc),
 	}

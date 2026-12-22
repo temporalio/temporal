@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
@@ -26,8 +27,8 @@ func TestWorkerGroupRetention(t *testing.T) {
 			Value:       time.Duration(0),
 		},
 	})
-	config := configProvider(dynamicconfig.NewCollection(client, log.NewNoopLogger()))
-	group := newLibrary(nil, config, nil).Components()[0]
+	cfg := configProvider(dynamicconfig.NewCollection(client, log.NewNoopLogger()), &config.Persistence{NumHistoryShards: 1})
+	group := newLibrary(nil, cfg, nil).Components()[0]
 	for _, tc := range []struct {
 		name       string
 		retention  time.Duration
