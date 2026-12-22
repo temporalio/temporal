@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -16,6 +17,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/chasm/lib/activity"
@@ -1031,6 +1033,87 @@ func (s *activityParityTestSuite) TestLegacyUpdateReplacesRetryPolicy() {
 			})
 		})
 	}
+}
+
+// Updating the options of a scheduled activity does not move the scheduled time of its current attempt.
+func (s *activityParityTestSuite) TestUpdateKeepsCurrentAttemptScheduledTime() {
+	env := newActivityParityEnv(s.T())
+	check := func(t *testing.T, cfg activityConfig) {
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
+		_, err := env.FrontendClient().UpdateActivityExecutionOptions(
+			a.testContext(),
+			&workflowservice.UpdateActivityExecutionOptionsRequest{
+				Namespace:       env.Namespace().String(),
+				WorkflowId:      a.workflowID,
+				RunId:           a.runID,
+				ActivityId:      a.activityID,
+				ActivityOptions: &activitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(time.Hour)},
+				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}},
+			},
+		)
+		require.NoError(t, err)
+		task := a.pollForTask(t, activityDriverTimeout)
+		require.NotNil(t, task)
+		protorequire.ProtoEqual(t, a.scheduledEventTime(t, a.runID), task.GetCurrentAttemptScheduledTime())
+	}
+	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 1})
+	})
+	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}})
+	})
+}
+
+// A workflow reset that recreates a scheduled activity keeps its original schedule time: workers see
+// the original scheduled time, and the ScheduleToClose deadline does not move.
+func (s *activityParityTestSuite) TestWorkflowResetKeepsActivityScheduleTime() {
+	env := newActivityParityEnv(s.T())
+	const scheduleToClose = time.Hour
+	check := func(t *testing.T, cfg activityConfig) {
+		client := env.FrontendClient()
+		ns := env.Namespace().String()
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
+		ctx := a.testContext()
+		execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+
+		// Complete a workflow task after the schedule so the reset recreates the scheduled activity.
+		_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, SignalName: "reset-point",
+		})
+		require.NoError(t, err)
+		workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+		})
+		require.NoError(t, err)
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: workflowTask.GetTaskToken(),
+		})
+		require.NoError(t, err)
+		reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, RequestId: uuid.NewString(),
+			WorkflowTaskFinishEventId: workflowTask.GetStartedEventId() + 1, Reason: "test",
+		})
+		require.NoError(t, err)
+
+		scheduledTime := a.scheduledEventTime(t, reset.GetRunId())
+		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+		})
+		require.NoError(t, err)
+		require.Len(t, description.GetPendingActivities(), 1)
+		require.Equal(t, scheduledTime.AsTime().Add(scheduleToClose), description.GetPendingActivities()[0].GetExpirationTime().AsTime())
+
+		task := a.pollForTask(t, activityDriverTimeout)
+		require.NotNil(t, task)
+		require.Equal(t, reset.GetRunId(), task.GetWorkflowExecution().GetRunId())
+		protorequire.ProtoEqual(t, scheduledTime, task.GetScheduledTime())
+	}
+	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: scheduleToClose})
+	})
+	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: scheduleToClose, HandoffOptions: &activitypb.HandoffOptions{}})
+	})
 }
 
 // When a worker fails an attempt it can send a final checkpoint payload to be stored as the last

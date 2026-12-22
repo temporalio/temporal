@@ -2225,7 +2225,7 @@ func (s *ActivityTestSuite) TestResetReconstructsEmbeddedActivityWithFeatureDisa
 	})
 	require.NoError(t, err, "a recovered Activity with handoff options can report handoff when admission is disabled")
 	require.False(t, originalScheduleTime.IsZero())
-	require.True(t, task.GetScheduledTime().AsTime().After(originalScheduleTime), "reset must rebase the scheduled activity time")
+	require.Equal(t, originalScheduleTime, task.GetScheduledTime().AsTime(), "reset must keep the original scheduled activity time, like a legacy workflow activity")
 	_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID,
 		ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},

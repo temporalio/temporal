@@ -861,7 +861,8 @@ func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 	valid, err = a.IsDispatchTaskValid(ctx, 8)
 	require.NoError(t, err)
 	require.True(t, valid, "the reissued dispatch stamp must remain valid")
-	require.Equal(t, resetTime, a.GetScheduleTime().AsTime())
+	require.Equal(t, resetTime.Add(-time.Hour), a.GetScheduleTime().AsTime(), "the schedule time must not move")
+	require.Equal(t, resetTime, attempt.GetDispatchTime().AsTime())
 	require.Equal(t, int32(8), attempt.GetStamp())
 	require.Equal(t, int32(5), a.GetScheduleToCloseStamp())
 	var dispatches, startTimeouts, closeTimeouts int
@@ -878,7 +879,8 @@ func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 		case *activitypb.ScheduleToCloseTimeoutTask:
 			closeTimeouts++
 			require.Equal(t, int32(5), payload.GetStamp())
-			require.Equal(t, resetTime.Add(10*time.Minute), task.Attributes.ScheduledTime)
+			require.Equal(t, resetTime.Add(-time.Hour+10*time.Minute), task.Attributes.ScheduledTime,
+				"ScheduleToClose must keep the original schedule time")
 		default:
 			t.Fatalf("unexpected task %T", task.Payload)
 		}

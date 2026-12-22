@@ -654,6 +654,25 @@ func (a *wfaHandle) terminalFailureInfo(t require.TestingT) activityFailureInfo 
 	}
 }
 
+// scheduledEventTime returns the time of the activity's ActivityTaskScheduled event in a run.
+func (a *wfaHandle) scheduledEventTime(t require.TestingT, runID string) *timestamppb.Timestamp {
+	response, err := a.d.env.FrontendClient().GetWorkflowExecutionHistory(
+		a.testContext(),
+		&workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: a.d.env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: runID},
+		},
+	)
+	require.NoError(t, err)
+	for _, event := range response.GetHistory().GetEvents() {
+		if event.GetActivityTaskScheduledEventAttributes().GetActivityId() == a.activityID {
+			return event.GetEventTime()
+		}
+	}
+	require.Fail(t, "activity has no ActivityTaskScheduled event")
+	return nil
+}
+
 // activityHistoryEvent is the part of an activity history event that legacy and CHASM-backed
 // workflow activities record identically.
 type activityHistoryEvent struct {

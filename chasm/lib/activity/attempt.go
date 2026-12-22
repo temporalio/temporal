@@ -393,9 +393,10 @@ func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	}
 }
 
-// RescheduleOnWorkflowReset applies workflow reset time to a reconstructed scheduled activity.
+// RescheduleOnWorkflowReset dispatches a reconstructed scheduled activity at the workflow reset time.
+// Like legacy workflow activities, it keeps the original schedule time, so the ScheduleToClose deadline
+// and the scheduled time reported to workers do not move.
 func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
-	a.ScheduleTime = timestamppb.New(resetTime)
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Stamp++
 	attempt.DispatchTime = timestamppb.New(resetTime)
@@ -434,6 +435,11 @@ func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) {
 	dispatchTime := a.reissueDispatch(ctx, attempt)
 	attempt.DispatchTime = timestamppb.New(dispatchTime)
+	a.addScheduleToStartTask(ctx, attempt, dispatchTime)
+}
+
+// addScheduleToStartTask issues the ScheduleToStart timeout for an attempt dispatched at dispatchTime.
+func (a *Activity) addScheduleToStartTask(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState, dispatchTime time.Time) {
 	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
 		ctx.AddTask(
 			a,
