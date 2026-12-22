@@ -793,11 +793,14 @@ func (ms *MutableStateImpl) RecordWorkflowActivityEvent(_ context.Context, event
 		// Later worker reports can change LastWorkerIdentity; history keeps the pickup identity.
 		if event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED {
 			ai.StartedIdentity = attempt.WorkerIdentity
+
+			// CHASM owns the heartbeat. Clear any duplicate left in ActivityInfo by an earlier pickup.
+			ai.LastHeartbeatDetails = nil
+			ai.LastHeartbeatUpdateTime = nil
 		}
+
 		ai.RetryLastWorkerIdentity = attempt.WorkerIdentity
 		ai.RetryLastFailure = attempt.LastFailure
-		ai.LastHeartbeatDetails = attempt.HeartbeatDetails
-		ai.LastHeartbeatUpdateTime = attempt.HeartbeatTime
 		return nil
 	})
 	if err != nil {

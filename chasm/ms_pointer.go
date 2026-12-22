@@ -110,8 +110,6 @@ type WorkflowActivityAttempt struct {
 	TaskQueue                   string
 	WorkerIdentity              string
 	LastFailure                 *failurepb.Failure
-	HeartbeatTime               *timestamppb.Timestamp
-	HeartbeatDetails            *commonpb.Payloads
 }
 
 // WorkflowActivityTaskInfo contains parent-owned data needed to issue a worker task token.

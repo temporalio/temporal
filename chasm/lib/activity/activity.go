@@ -894,19 +894,16 @@ func (a *Activity) PrepareRetry(chasm.MutableContext, *Activity) error { return 
 // WorkflowActivityAttempt returns execution values for workflow history and pause rules.
 func (a *Activity) WorkflowActivityAttempt(ctx chasm.Context) chasm.WorkflowActivityAttempt {
 	attempt := a.LastAttempt.Get(ctx)
-	heartbeat, _ := a.LastHeartbeat.TryGet(ctx)
 	result := chasm.WorkflowActivityAttempt{
-		Attempt:          attempt.GetCount(),
-		RequestID:        attempt.GetStartRequestId(),
-		StartedTime:      attempt.GetStartedTime(),
-		TaskStartedTime:  attempt.GetStartedTime(),
-		ScheduledTime:    attempt.GetDispatchTime(),
-		CompleteTime:     attempt.GetCompleteTime(),
-		TaskQueue:        a.GetTaskQueue().GetName(),
-		WorkerIdentity:   attempt.GetLastWorkerIdentity(),
-		LastFailure:      attempt.GetLastFailureDetails().GetFailure(),
-		HeartbeatTime:    heartbeat.GetRecordedTime(),
-		HeartbeatDetails: heartbeat.GetDetails(),
+		Attempt:         attempt.GetCount(),
+		RequestID:       attempt.GetStartRequestId(),
+		StartedTime:     attempt.GetStartedTime(),
+		TaskStartedTime: attempt.GetStartedTime(),
+		ScheduledTime:   attempt.GetDispatchTime(),
+		CompleteTime:    attempt.GetCompleteTime(),
+		TaskQueue:       a.GetTaskQueue().GetName(),
+		WorkerIdentity:  attempt.GetLastWorkerIdentity(),
+		LastFailure:     attempt.GetLastFailureDetails().GetFailure(),
 	}
 
 	// Clear the returned start time when no task is active and no handoff retry is pending.

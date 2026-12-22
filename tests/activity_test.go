@@ -3913,7 +3913,14 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			retryTask := func(afterHandoff bool) {
 				t.Helper()
 				staleToken := activityTask.GetTaskToken()
-				_, err := client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+				_, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: staleToken,
+					Details:   activityRecordedHeartbeatDetails,
+				})
+				require.NoError(t, err)
+
+				_, err = client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
 					Namespace: env.Namespace().String(),
 					TaskToken: staleToken,
 					Failure: &failurepb.Failure{
@@ -3930,6 +3937,15 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 				})
 				require.NoError(t, err)
 				assertActivityTask(activityTask)
+				protorequire.ProtoEqual(t, activityRecordedHeartbeatDetails, activityTask.GetHeartbeatDetails())
+
+				// A second copy of the heartbeat can push the workflow over its mutable state size limit.
+				infos := reloadWorkflow().GetDatabaseMutableState().GetActivityInfos()
+				require.Len(t, infos, 1)
+				for _, info := range infos {
+					require.Nil(t, info.GetLastHeartbeatDetails())
+					require.Nil(t, info.GetLastHeartbeatUpdateTime())
+				}
 
 				if afterHandoff {
 					require.EqualValues(t, 2, activityTask.GetAttempt())
