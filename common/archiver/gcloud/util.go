@@ -39,6 +39,9 @@ func constructVisibilityFilenamePrefix(namespaceID, tag string) string {
 }
 
 func constructTimeBasedSearchKey(namespaceID, tag string, t time.Time, precision string) string {
+	// Archived records are keyed by their UTC time, so a query time with another
+	// offset must be converted before it is formatted into the search prefix.
+	t = t.UTC()
 	var timeFormat = ""
 	switch precision {
 	case PrecisionSecond:

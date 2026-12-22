@@ -118,6 +118,28 @@ func (s *utilSuite) TestConstructTimeBasedSearchKey() {
 	s.Equal("namespaceID/startTimeout_2019-10-04T", constructTimeBasedSearchKey("namespaceID", indexKeyStartTimeout, t, "Day"))
 }
 
+func (s *utilSuite) TestConstructTimeBasedSearchKey_ConvertsOffsetToUTC() {
+	utc, err := time.Parse(time.RFC3339, "2026-12-22T08:44:38Z")
+	s.NoError(err)
+	sameInstant, err := time.Parse(time.RFC3339, "2026-12-22T17:44:38+09:00")
+	s.NoError(err)
+	nineHoursEarlier, err := time.Parse(time.RFC3339, "2026-12-22T08:44:38+09:00")
+	s.NoError(err)
+
+	for _, precision := range []string{"Day", "Hour", "Minute", "Second"} {
+		want := constructTimeBasedSearchKey("namespaceID", indexKeyCloseTimeout, utc, precision)
+		s.Equal(want, constructTimeBasedSearchKey("namespaceID", indexKeyCloseTimeout, sameInstant, precision), precision)
+		if precision != "Day" {
+			s.NotEqual(want, constructTimeBasedSearchKey("namespaceID", indexKeyCloseTimeout, nineHoursEarlier, precision), precision)
+		}
+	}
+	s.Equal("namespaceID/closeTimeout_2026-12-22T08:44:38", constructTimeBasedSearchKey("namespaceID", indexKeyCloseTimeout, sameInstant, "Second"))
+	// A day boundary in the query's zone is a different UTC day.
+	midnightTokyo, err := time.Parse(time.RFC3339, "2026-12-22T00:00:00+09:00")
+	s.NoError(err)
+	s.Equal("namespaceID/closeTimeout_2026-12-21T", constructTimeBasedSearchKey("namespaceID", indexKeyCloseTimeout, midnightTokyo, "Day"))
+}
+
 func (s *utilSuite) TestConstructVisibilityFilename() {
 	s.Equal("namespaceID/startTimeout_1970-01-01T00:24:32Z_4346151385925082125_8344541402884576509_131521284625246243.visibility", constructVisibilityFilename("namespaceID", "workflowTypeName", "workflowID", "runID", indexKeyStartTimeout, time.Date(1970, 01, 01, 0, 24, 32, 0, time.UTC)))
 }
