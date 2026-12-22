@@ -145,7 +145,7 @@ func (f *transferQueueFactory) CreateQueue(
 		f.VisibilityManager,
 		f.ChasmEngine,
 		f.VersionMembershipCache,
-		f.TestHooks,
+		f.FailpointRegistry,
 	)
 
 	standbyExecutor := newTransferQueueStandbyTaskExecutor(
@@ -168,7 +168,7 @@ func (f *transferQueueFactory) CreateQueue(
 		standbyExecutor,
 		logger,
 		metricsHandler,
-		f.TestHooks,
+		f.FailpointRegistry,
 	)
 	if f.ExecutorWrapper != nil {
 		executor = f.ExecutorWrapper.Wrap(executor)
