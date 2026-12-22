@@ -46,11 +46,11 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		skip        bool
-		errorType   error
+		errorTarget any
 		loggedTasks int
 	}{
-		{name: "log only", errorType: (*serialization.DeserializationError)(nil), loggedTasks: 1},
-		{name: "skip corruption", skip: true, errorType: (*serviceerror.Internal)(nil), loggedTasks: 2},
+		{name: "log only", errorTarget: new(*serialization.DeserializationError), loggedTasks: 1},
+		{name: "skip corruption", skip: true, errorTarget: new(*serviceerror.Internal), loggedTasks: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -66,7 +66,7 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 			store.EXPECT().GetHistoryTasks(gomock.Any(), request).Return(storeResponse, nil)
 
 			response, err := manager.GetHistoryTasks(t.Context(), request)
-			require.IsType(t, tc.errorType, err)
+			require.ErrorAs(t, err, tc.errorTarget)
 			require.Nil(t, response)
 			require.Equal(t, tc.loggedTasks, logs.Len())
 		})
