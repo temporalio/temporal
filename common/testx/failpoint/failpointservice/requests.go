@@ -35,7 +35,7 @@ func (h *Service) injectionError(target *failpointservicev1.Target, kind failpoi
 	return wireErr
 }
 
-func parseReturnError(request *failpointservicev1.InjectReturnRequest) (error, error) {
+func parseReturnError(request *failpointservicev1.InjectReturnRequest) (injectedErr, invalidArgumentErr error) {
 	name, message := request.GetErrorName(), request.GetErrorMessage()
 	if len(name) > maxMessageBytes || len(message) > maxMessageBytes {
 		return nil, controlstatus.InvalidArgument(fmt.Sprintf("an error name or message exceeds %d bytes", maxMessageBytes))

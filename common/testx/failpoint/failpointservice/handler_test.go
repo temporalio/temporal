@@ -364,7 +364,7 @@ func (s *handlerSuite) TestSharedRuleController() {
 	service.Close()
 	service.Close()
 	s.True(configuredSwitch.Trip(ctx, registry), "closing the service leaves configured rules in place")
-	rules.ReleaseConfig()
+	s.NoError(rules.ReleaseConfig())
 	_, err = service.ApplyRules(ctx, request)
 	s.Equal(codes.Unavailable, status.Code(err))
 }
