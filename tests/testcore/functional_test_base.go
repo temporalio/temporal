@@ -15,7 +15,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -49,6 +48,8 @@ import (
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/softassert"
 )
 
 type (
@@ -107,6 +108,7 @@ type (
 		EnableArchival            bool
 		SpanExporter              sdktrace.SpanExporter
 		AdditionalServerOptions   []temporal.ServerOption
+		Failpoints                []func(*failpoint.Registry)
 	}
 	TestClusterOption func(params *testClusterParams)
 )
@@ -207,10 +209,6 @@ func (s *functionalTestBase) GetTestCluster() *TestCluster {
 	return s.testCluster
 }
 
-func (s *functionalTestBase) GetTestClusterConfig() *TestClusterConfig {
-	return s.testClusterConfig
-}
-
 func (s *functionalTestBase) FrontendClient() workflowservice.WorkflowServiceClient {
 	return s.testCluster.FrontendClient()
 }
@@ -307,7 +305,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		}
 		tl := testlogger.NewTestLogger(s.t, testlogger.FailOnExpectedErrorOnly)
 		// Fail tests when a soft assertion fires (see `softassert` package).
-		tl.Expect(testlogger.Error, ".*", tag.FailedAssertion)
+		tl.Expect(testlogger.Error, ".*", softassert.FailedAssertion)
 		s.Logger = tl
 	}
 
@@ -324,6 +322,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		EnableReplicationRecorder: params.EnableReplicationRecorder,
 		EnableArchival:            params.EnableArchival,
 		AdditionalServerOptions:   params.AdditionalServerOptions,
+		Failpoints:                params.Failpoints,
 		WorkerConfig:              WorkerConfig{DisableWorker: !params.EnableWorkerService},
 	}
 	if params.SpanExporter != nil {
@@ -352,6 +351,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 	s.Require().NoError(err)
 
 	// Setup test cluster namespaces.
+	testtelemetry.AttachTestName(s.T())
 	ctx := testcontext.For(s.T())
 	s.namespace = namespace.Name(RandomizeStr("namespace"))
 	s.namespaceID, err = s.RegisterNamespace(ctx, s.Namespace(), 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
@@ -383,12 +383,14 @@ func sharedClusterPersistence(defaults persistencetests.TestBaseOptions) persist
 // in each partition.
 func (s *functionalTestBase) SetupTest() {
 	s.checkTestShard()
+	testtelemetry.AttachTestName(s.T())
 	s.initAssertions()
 	s.setupSdk()
 	s.taskPoller = taskpoller.New(s.T(), s.FrontendClient(), s.Namespace().String())
 }
 
 func (s *functionalTestBase) SetupSubTest() {
+	testtelemetry.AttachTestName(s.T())
 	s.initAssertions()
 }
 
@@ -639,34 +641,6 @@ func (s *functionalTestBase) MarkNamespaceAsDeleted(
 	return err
 }
 
-func (s *functionalTestBase) GetHistoryFunc(nsName string, execution *commonpb.WorkflowExecution) func() []*historypb.HistoryEvent {
-	return func() []*historypb.HistoryEvent {
-		historyResponse, err := s.FrontendClient().GetWorkflowExecutionHistory(NewContext(), &workflowservice.GetWorkflowExecutionHistoryRequest{
-			Namespace:       nsName,
-			Execution:       execution,
-			MaximumPageSize: 5, // Use small page size to force pagination code path
-		})
-		s.Require().NoError(err)
-
-		events := historyResponse.History.Events
-		for historyResponse.NextPageToken != nil {
-			historyResponse, err = s.FrontendClient().GetWorkflowExecutionHistory(NewContext(), &workflowservice.GetWorkflowExecutionHistoryRequest{
-				Namespace:     nsName,
-				Execution:     execution,
-				NextPageToken: historyResponse.NextPageToken,
-			})
-			s.Require().NoError(err)
-			events = append(events, historyResponse.History.Events...)
-		}
-
-		return events
-	}
-}
-
-func (s *functionalTestBase) GetHistory(nsName string, execution *commonpb.WorkflowExecution) []*historypb.HistoryEvent {
-	return s.GetHistoryFunc(nsName, execution)()
-}
-
 func (s *functionalTestBase) DecodePayloadsInt(ps *commonpb.Payloads) int {
 	s.T().Helper()
 	var r int
@@ -681,13 +655,13 @@ func (s *functionalTestBase) OverrideDynamicConfig(setting dynamicconfig.Generic
 // InjectHook sets a test hook inside the cluster.
 func (s *functionalTestBase) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
-	switch hook.Scope() {
-	case testhooks.ScopeNamespace:
+	switch hook.ScopeOf() {
+	case namespace.ID(""):
 		scope = s.NamespaceID()
-	case testhooks.ScopeGlobal:
+	case testhooks.GlobalScope:
 		scope = testhooks.GlobalScope
 	default:
-		s.T().Fatalf("InjectHook: unknown scope %v", hook.Scope())
+		s.T().Fatalf("InjectHook: unsupported scope type %T", hook.ScopeOf())
 	}
 	return s.testCluster.host.injectHook(s.T(), hook, scope)
 }
@@ -728,20 +702,6 @@ func (s *functionalTestBase) RunTestWithMatchingBehavior(subtest func()) {
 			subtest()
 		})
 	}
-}
-
-// TODO (alex): change to nsName namespace.Name
-func (s *functionalTestBase) SendSignal(nsName string, execution *commonpb.WorkflowExecution, signalName string,
-	input *commonpb.Payloads, identity string) error {
-	_, err := s.FrontendClient().SignalWorkflowExecution(NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace:         nsName,
-		WorkflowExecution: execution,
-		SignalName:        signalName,
-		Input:             input,
-		Identity:          identity,
-	})
-
-	return err
 }
 
 // RegisterTest records t as currently using this cluster. At t's Cleanup it

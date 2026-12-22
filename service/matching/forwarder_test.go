@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -62,7 +63,8 @@ func (t *ForwarderTestSuite) TestForwardTaskError() {
 	task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
 		Data: &persistencespb.TaskInfo{},
 	}, nil)
-	t.Equal(tqid.ErrNoParent, t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Equal(tqid.ErrNoParent, err)
 }
 
 func (t *ForwarderTestSuite) TestForwardWorkflowTask() {
@@ -77,7 +79,8 @@ func (t *ForwarderTestSuite) TestForwardWorkflowTask() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -107,7 +110,8 @@ func (t *ForwarderTestSuite) TestForwardWorkflowTask_WithBuildId() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskForSyncMatch(taskInfo.Data, nil, 0, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -135,7 +139,8 @@ func (t *ForwarderTestSuite) TestForwardActivityTask() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -163,7 +168,8 @@ func (t *ForwarderTestSuite) TestForwardActivityTask_WithBuildId() {
 
 	taskInfo := randomTaskInfo()
 	task := newInternalTaskFromBacklog(taskInfo, nil)
-	t.NoError(t.fwdr.ForwardTask(context.Background(), task))
+	_, err := t.fwdr.ForwardTask(context.Background(), task)
+	t.Require().NoError(err)
 	t.NotNil(request)
 	t.Equal(mustParent(t.partition, 20).RpcName(), request.TaskQueue.GetName())
 	t.Equal(t.partition.Kind(), request.TaskQueue.GetKind())
@@ -252,7 +258,49 @@ func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueue() {
 	t.Nil(task.pollActivityTaskQueueResponse())
 }
 
-func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInstanceKey() {
+/*
+TestForwardPollWithTargetSource tests the source sent with forwarded polls:
+1. Forward ordinary and acquisition polls from sticky and normal partitions.
+2. Verify only sticky acquisition clears the source so the client can select a normal read partition.
+3. Verify every request names the target queue and returns the received workflow task.
+*/
+func (t *ForwarderTestSuite) TestForwardPollWithTargetSource() {
+	tq := t.partition.TaskQueue()
+	normal := tq.NormalPartition(1)
+	sticky := tq.StickyPartition("session")
+	for _, tc := range []struct {
+		name           string
+		source         tqid.Partition
+		acquisition    bool
+		expectedSource string
+	}{
+		{name: "ordinary sticky", source: sticky, expectedSource: sticky.RpcName()},
+		{name: "sticky acquisition", source: sticky, acquisition: true},
+		{name: "ordinary normal", source: normal, expectedSource: normal.RpcName()},
+		{name: "normal acquisition", source: normal, acquisition: true, expectedSource: normal.RpcName()},
+	} {
+		t.Run(tc.name, func() {
+			var request *matchingservice.PollWorkflowTaskQueueRequest
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			t.client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+				func(_ context.Context, req *matchingservice.PollWorkflowTaskQueueRequest, _ ...any) {
+					request = req
+				},
+			).Return(response, nil)
+			task, err := ForwardPollWithTarget(t.T().Context(), &pollMetadata{
+				singleSessionAcquisitionInProgress: tc.acquisition,
+			}, t.client, tc.source, tq.RootPartition())
+			t.Require().NoError(err)
+			t.Require().NotNil(task)
+			t.Require().NotNil(request)
+			t.Require().Equal(tc.expectedSource, request.GetForwardedSource())
+			t.Require().Equal(tq.RootPartition().RpcName(), request.GetPollRequest().GetTaskQueue().GetName())
+			t.Require().Same(response, task.pollWorkflowTaskQueueResponse())
+		})
+	}
+}
+
+func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInformation() {
 	t.usingTaskqueuePartition(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 
 	pollerID := uuid.NewString()
@@ -270,14 +318,23 @@ func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInst
 		},
 	).Return(resp, nil)
 
+	sessionOptions := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+		SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"},
+	}}
 	task, err := t.fwdr.ForwardPoll(ctx, &pollMetadata{
-		workerInstanceKey: workerInstanceKey,
+		workerInstanceKey:        workerInstanceKey,
+		workerControlTaskQueue:   "worker-control",
+		workflowTaskCapabilities: &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: true},
+		sessionOptions:           sessionOptions,
 	})
 	t.Require().NoError(err)
+	t.Require().Same(sessionOptions, request.GetPollRequest().GetSessionOptions())
 	t.NotNil(task)
 	t.NotNil(request)
 	t.Equal(workerInstanceKey, request.GetPollRequest().GetWorkerInstanceKey(),
 		"WorkerInstanceKey should be preserved when forwarding workflow poll")
+	t.Equal("worker-control", request.GetPollRequest().GetWorkerControlTaskQueue())
+	t.True(request.GetPollRequest().GetCapabilities().GetSupportsWorkflowHeartbeatNotification())
 }
 
 func (t *ForwarderTestSuite) TestForwardPollForActivity() {
@@ -328,10 +385,15 @@ func (t *ForwarderTestSuite) TestForwardPollForActivityPreservesWorkerInstanceKe
 		},
 	).Return(resp, nil)
 
+	sessionOptions := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+		SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"},
+	}}
 	task, err := t.fwdr.ForwardPoll(ctx, &pollMetadata{
 		workerInstanceKey: workerInstanceKey,
+		sessionOptions:    sessionOptions,
 	})
 	t.Require().NoError(err)
+	t.Require().Same(sessionOptions, request.GetPollRequest().GetSessionOptions())
 	t.NotNil(task)
 	t.NotNil(request)
 	t.Equal(workerInstanceKey, request.GetPollRequest().GetWorkerInstanceKey(),

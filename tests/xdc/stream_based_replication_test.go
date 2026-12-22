@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -19,6 +21,7 @@ import (
 	replicationpb "go.temporal.io/api/replication/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
@@ -29,6 +32,8 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/client/history"
@@ -38,13 +43,24 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/versionhistory"
 	test "go.temporal.io/server/common/testing"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/taskpoller"
+	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/testvars"
+	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/tasks"
+	workflowpkg "go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/tests/testcore"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type (
@@ -1441,4 +1457,240 @@ func (s *streamBasedReplicationTestSuite) dumpRecorders() {
 			s.T().Logf("Wrote cluster %d replication stream to %s", i, replicationFile)
 		}
 	}
+}
+
+func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
+	if !s.enableTransitionHistory {
+		s.T().Skip("requires state-based replication")
+	}
+
+	type runState struct {
+		state             enumsspb.WorkflowExecutionState
+		status            enumspb.WorkflowExecutionStatus
+		runID             string
+		successorRunID    string
+		firstRunID        string
+		nextEventID       int64
+		lastNodeID        int64
+		completionBatchID int64
+		historySize       int64
+		closed            bool
+	}
+	project := func(ms *persistencespb.WorkflowMutableState) runState {
+		info, state := ms.GetExecutionInfo(), ms.GetExecutionState()
+		return runState{
+			state: state.GetState(), status: state.GetStatus(), runID: state.GetRunId(),
+			successorRunID: info.GetSuccessorRunId(), firstRunID: info.GetFirstExecutionRunId(),
+			nextEventID: ms.GetNextEventId(), lastNodeID: info.GetLastFirstEventId(),
+			completionBatchID: info.GetCompletionEventBatchId(),
+			historySize:       info.GetExecutionStats().GetHistorySize(), closed: info.GetCloseTime() != nil,
+		}
+	}
+
+	testCases := []struct {
+		name    string
+		enabled bool
+		fetched bool
+	}{
+		{name: "standalone append", fetched: true},
+		{name: "batched from artifact", enabled: true},
+		{name: "batched from backfill", enabled: true, fetched: true},
+	}
+	passiveStates := make([][2]*persistencespb.WorkflowMutableState, len(testCases))
+	baseVars := testvars.New(s.T())
+	for i, testCase := range testCases {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			ctx := testcore.NewContext(t.Context())
+			// Keep workflow type and serialized identifier lengths equal across both cases.
+			tv := baseVars.WithWorkflowIDNumber(i + 1).WithTaskQueueNumber(i + 1)
+			active, passive := s.clusters[0], s.clusters[1]
+			t.Cleanup(passive.OverrideDynamicConfig(t, dynamicconfig.EnableReplicationContinueAsNewHistoryBatching, testCase.enabled))
+			observed := make(chan continuedAsNewTransaction, 1)
+			artifactHasHistory := make(chan bool, 1)
+			t.Cleanup(passive.InjectHook(t, testhooks.NewHook[testhooks.HistoryPassiveReplicationTestHook](
+				testhooks.HistoryPassiveReplicationTest, &continueAsNewTransactionObserver{
+					workflowID: tv.WorkflowID(), committed: observed,
+				},
+			), namespace.ID(s.namespaceID)))
+			t.Cleanup(active.InjectHook(t, testhooks.NewHook(
+				testhooks.HistoryReplicationTaskConversionInterceptor,
+				func(task tasks.Task, convert func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error) {
+					result, err := convert()
+					artifact := result.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
+					if task.GetWorkflowID() == tv.WorkflowID() && artifact.GetNewRunInfo() != nil {
+						if testCase.fetched {
+							// Make the passive fetch the closing batch using the normal history RPC.
+							artifact.EventBatches = nil
+						}
+						select {
+						case artifactHasHistory <- len(artifact.GetEventBatches()) > 0:
+						default:
+						}
+					}
+					return result, err
+				},
+			), namespace.ID(s.namespaceID)))
+
+			describeRequest := func(runID string) *adminservice.DescribeMutableStateRequest {
+				return &adminservice.DescribeMutableStateRequest{
+					Namespace: s.namespaceName, Archetype: chasm.WorkflowArchetype,
+					Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID},
+				}
+			}
+			start, err := active.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: s.namespaceName, RequestId: tv.RequestID(), WorkflowId: tv.WorkflowID(),
+				WorkflowType: tv.WorkflowType(), TaskQueue: tv.TaskQueue(),
+				WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+			})
+			require.NoError(t, err)
+			oldRunID := start.GetRunId()
+			await.Require(t.Context(), t, func(t *await.T) {
+				resp, err := passive.AdminClient().DescribeMutableState(t.Context(), describeRequest(oldRunID))
+				t.Require().NoError(err)
+				t.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, resp.GetDatabaseMutableState().GetExecutionState().GetStatus())
+			}, replicationAwait)
+
+			input := payloads.EncodeString("continue-as-new input")
+			poller := taskpoller.New(t, active.FrontendClient(), s.namespaceName)
+			_, err = poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+				TaskQueue: tv.TaskQueue(),
+			}).HandleTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+						Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+							ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+								WorkflowType: tv.WorkflowType(), TaskQueue: tv.TaskQueue(), Input: input,
+							},
+						},
+					}},
+				}, nil
+			})
+			require.NoError(t, err)
+			transaction := await.Rcv(t, observed)
+			require.Equal(t, !testCase.fetched, await.Rcv(t, artifactHasHistory))
+			require.Equal(t, 1, transaction.newBatches)
+			expectedOldBatches := 0
+			if testCase.enabled {
+				expectedOldBatches = 1
+			}
+			require.Equal(t, expectedOldBatches, transaction.oldBatches)
+			newRunID := transaction.newRunID
+
+			for j, runID := range []string{oldRunID, newRunID} {
+				read := func(cluster *testcore.TestCluster) (*persistencespb.WorkflowMutableState, *persistence.ReadHistoryBranchByBatchResponse) {
+					t.Helper()
+					resp, err := cluster.AdminClient().DescribeMutableState(ctx, describeRequest(runID))
+					require.NoError(t, err)
+					ms := resp.GetDatabaseMutableState()
+					require.NotNil(t, ms)
+					branch, err := versionhistory.GetCurrentVersionHistory(ms.GetExecutionInfo().GetVersionHistories())
+					require.NoError(t, err)
+					shardID, err := strconv.ParseInt(resp.GetShardId(), 10, 32)
+					require.NoError(t, err)
+					history, err := cluster.ExecutionManager().ReadHistoryBranchByBatch(ctx, &persistence.ReadHistoryBranchRequest{
+						ShardID: int32(shardID), BranchToken: branch.GetBranchToken(),
+						MinEventID: 1, MaxEventID: ms.GetNextEventId(), PageSize: 100,
+					})
+					require.NoError(t, err)
+					require.Empty(t, history.NextPageToken)
+					return ms, history
+				}
+				activeMS, activeHistory := read(active)
+				passiveMS, passiveHistory := read(passive)
+				protorequire.ProtoSliceEqual(t, activeHistory.History, passiveHistory.History)
+				require.Equal(t, project(activeMS), project(passiveMS))
+				protorequire.ProtoEqual(t, activeMS.GetExecutionInfo().GetCloseTime(), passiveMS.GetExecutionInfo().GetCloseTime())
+				protorequire.ProtoSliceEqual(t, activeMS.GetExecutionInfo().GetTransitionHistory(), passiveMS.GetExecutionInfo().GetTransitionHistory())
+
+				txnIDs := passiveHistory.TransactionIDs
+				require.NotEmpty(t, txnIDs)
+				require.Equal(t, txnIDs[len(txnIDs)-1], passiveMS.GetExecutionInfo().GetLastFirstEventTxnId())
+				if j == 0 && testCase.enabled {
+					require.GreaterOrEqual(t, len(txnIDs), 2)
+					require.Equal(t, txnIDs[len(txnIDs)-2], transaction.oldPrevTxnID)
+					require.Equal(t, txnIDs[len(txnIDs)-1], transaction.oldTxnID)
+				}
+				passiveStates[i][j] = passiveMS
+			}
+			current, err := passive.AdminClient().DescribeMutableState(ctx, describeRequest(""))
+			require.NoError(t, err)
+			require.Equal(t, newRunID, current.GetDatabaseMutableState().GetExecutionState().GetRunId())
+		})
+	}
+	// The two workflow chains have different generated identifiers and timestamps.
+	// The active/passive comparison above verifies close time and byte accounting
+	// for each run against its own source.
+	for _, batchedStates := range passiveStates[1:] {
+		for run, state := range batchedStates {
+			protorequire.DeepEqual(s.T(), passiveStates[0][run], state,
+				protocmp.IgnoreMessages(&timestamppb.Timestamp{}),
+				protocmp.IgnoreFields(&persistencespb.WorkflowExecutionInfo{},
+					"workflow_id", "task_queue", "root_workflow_id", "root_run_id",
+					"first_execution_run_id", "original_execution_run_id", "successor_run_id", "new_execution_run_id",
+					"last_first_event_txn_id", "last_running_clock", "task_generation_shard_clock_timestamp",
+					"close_transfer_task_id", "close_visibility_task_id",
+				),
+				protocmp.IgnoreFields(&persistencespb.WorkflowExecutionState{},
+					"run_id", "first_execution_run_id", "create_request_id", "request_ids",
+				),
+				protocmp.IgnoreFields(&persistencespb.ExecutionStats{}, "history_size", "storage_usage"),
+				protocmp.IgnoreFields(&historyspb.VersionHistory{}, "branch_token"),
+				protocmp.IgnoreFields(&workflowpb.ResetPointInfo{}, "run_id"),
+			)
+		}
+	}
+}
+
+type continuedAsNewTransaction struct {
+	newRunID               string
+	oldBatches, newBatches int
+	oldPrevTxnID, oldTxnID int64
+}
+
+type continueAsNewTransactionObserver struct {
+	workflowID string
+	committed  chan<- continuedAsNewTransaction
+}
+
+func (o *continueAsNewTransactionObserver) InterceptUpdate(_ context.Context, payload any, next func() error) error {
+	request := payload.(*workflowpkg.TestHookUpdateExecutionRequest)
+	if request.UpdateExecutionTransactionPolicy != historyi.TransactionPolicyPassive ||
+		request.ExecutionContext.GetWorkflowKey().WorkflowID != o.workflowID ||
+		request.NewMutableState == nil {
+		return next()
+	}
+	if err := request.PrepareMutableStateTransaction(); err != nil {
+		return err
+	}
+	transaction, err := request.CloseMutableStateTransaction()
+	if err != nil {
+		return err
+	}
+	if err := request.ExecuteExecutionTransaction(transaction); err != nil {
+		return err
+	}
+	observed := continuedAsNewTransaction{
+		newRunID:   transaction.NewExecutionSnapshot.ExecutionState.GetRunId(),
+		oldBatches: len(transaction.ExecutionEvents),
+		newBatches: len(transaction.NewExecutionEvents),
+	}
+	if observed.oldBatches > 0 {
+		observed.oldPrevTxnID = transaction.ExecutionEvents[0].PrevTxnID
+		observed.oldTxnID = transaction.ExecutionEvents[0].TxnID
+	}
+	select {
+	case o.committed <- observed:
+	default:
+	}
+	return nil
+}
+
+func (*continueAsNewTransactionObserver) UseTransientWorkflowContextForReplication(context.Context) bool {
+	return false
+}
+
+func (*continueAsNewTransactionObserver) ShouldExecuteTaskAsPassive(tasks.Task) bool {
+	return false
 }

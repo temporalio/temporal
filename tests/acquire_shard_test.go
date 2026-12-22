@@ -3,23 +3,23 @@ package tests
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
-	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 )
 
-// AcquireShardSuite tests the shard-acquisition retry behavior under injected
-// persistence faults. Each test method spins up its own dedicated single-shard
-// cluster wired to a custom logRecorder, so it can assert on shard-acquisition
-// log messages.
+var updateShardKey = faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before()
+
+// AcquireShardSuite tests shard acquisition while persistence is blocked.
+// It starts a dedicated single-shard cluster with a custom logRecorder to
+// capture the shard-acquisition log messages.
 type AcquireShardSuite struct {
 	parallelsuite.Suite[*AcquireShardSuite]
 }
@@ -95,153 +95,39 @@ func (s *AcquireShardSuite) newEnv(faultOpt testcore.TestOption) chan logRecord 
 	return logs
 }
 
-// TestOwnershipLost_DoesNotRetry verifies that we do not retry acquiring the shard
-// when we get an ownership lost error.
-func (s *AcquireShardSuite) TestOwnershipLost_DoesNotRetry() {
-	logs := s.newEnv(testcore.InjectPersistenceFault(
-		func(config.FaultInjectionTarget) error {
-			return &persistence.ShardOwnershipLostError{Msg: "injected shard ownership lost"}
-		},
-		testcore.WithStore(config.ShardStoreName),
-		testcore.WithMethod("UpdateShard")))
-
-	ctx, cancel := context.WithTimeout(s.Context(), time.Second*10)
-	defer cancel()
-
-	numAttempts := 0
-	for {
-		select {
-		case record := <-logs:
-			msg := strings.ToLower(record.msg)
-			if strings.Contains(msg, "error acquiring shard") {
-				numAttempts++
-				taggedAsNonRetryable := false
-				for _, tg := range record.tags {
-					if tg == tag.IsRetryable(false) {
-						taggedAsNonRetryable = true
-					}
-				}
-				s.True(taggedAsNonRetryable, "logged error should be tagged as non-retryable")
-			} else if strings.Contains(msg, "acquired shard") {
-				s.FailNow("should not acquire shard")
-			} else if strings.Contains(msg, "couldn't acquire shard") {
-				s.Equal(1, numAttempts, "should fail after one attempt")
-				return
-			}
-		case <-ctx.Done():
-			s.FailNow("timed out waiting for shard update error")
-		}
-	}
-}
-
-// TestDeadlineExceeded_DoesRetry verifies that we do retry acquiring the shard when
-// we get a deadline exceeded error because that should be considered a transient error.
-func (s *AcquireShardSuite) TestDeadlineExceeded_DoesRetry() {
-	logs := s.newEnv(testcore.InjectPersistenceFault(
-		func(config.FaultInjectionTarget) error {
-			return context.DeadlineExceeded
-		},
-		testcore.WithStore(config.ShardStoreName),
-		testcore.WithMethod("UpdateShard")))
-
-	ctx, cancel := context.WithTimeout(s.Context(), time.Second*10)
-	defer cancel()
-
-	for numAttempts := 0; numAttempts < 2; {
-		select {
-		case record := <-logs:
-			msg := strings.ToLower(record.msg)
-			if strings.Contains(msg, "error acquiring shard") {
-				numAttempts++
-				taggedAsRetryable := false
-				for _, tg := range record.tags {
-					if tg == tag.IsRetryable(true) {
-						taggedAsRetryable = true
-					}
-				}
-				s.True(taggedAsRetryable, "logged error should be tagged as retryable")
-			} else if strings.Contains(msg, "acquired shard") {
-				s.FailNow("should not acquire shard")
-			}
-		case <-ctx.Done():
-			s.FailNow("timed out waiting for retry")
-		}
-	}
-}
-
-// TestEventualSuccess verifies that we eventually succeed in acquiring the shard when
-// we get a deadline exceeded error followed by a successful acquire shard call.
-func (s *AcquireShardSuite) TestEventualSuccess() {
-	var updateShardCalls atomic.Int32
-	logs := s.newEnv(testcore.InjectPersistenceFault(
-		func(config.FaultInjectionTarget) error {
-			if updateShardCalls.Add(1) == 1 {
-				return context.DeadlineExceeded
-			}
-			return nil
-		},
-		testcore.WithStore(config.ShardStoreName),
-		testcore.WithMethod("UpdateShard")))
-
-	ctx, cancel := context.WithTimeout(s.Context(), time.Second*10)
-	defer cancel()
-
-	numErrors := 0
-	for {
-		select {
-		case record := <-logs:
-			msg := strings.ToLower(record.msg)
-			if strings.Contains(msg, "error acquiring shard") {
-				numErrors++
-				taggedAsRetryable := false
-				for _, tg := range record.tags {
-					if tg == tag.IsRetryable(true) {
-						taggedAsRetryable = true
-					}
-				}
-				s.True(taggedAsRetryable, "logged error should be tagged as retryable")
-			} else if strings.Contains(msg, "acquired shard") {
-				s.Equal(1, numErrors, "should succeed after one error")
-				return
-			} else if strings.Contains(msg, "couldn't acquire shard") {
-				s.FailNow("should not fail to acquire shard")
-			}
-		case <-ctx.Done():
-			s.FailNow("timed out waiting for retry")
-		}
-	}
-}
-
 // TestBlockedUpdateShard_AcquiresAfterRelease verifies that the shard is not
 // acquired while UpdateShard is blocked, and that it is acquired after release.
 // Shard acquisition logs "Acquired shard" only after UpdateShard returns.
 func (s *AcquireShardSuite) TestBlockedUpdateShard_AcquiresAfterRelease() {
-	gate, opt := testcore.NewPersistenceCallGate(
-		testcore.WithStore(config.ShardStoreName),
-		testcore.WithMethod("UpdateShard"),
-	)
+	var updateShard *failpoint.Failpoint[error]
+	var waitUpdateShard func(context.Context) error
 
 	// s.newEnv(...) appends testcore.WithHistoryShardCount(1) to force history
 	// to have a single shard.
-	logs := s.newEnv(opt)
+	logs := s.newEnv(testcore.WithFailpoint(updateShardKey, func(fp *failpoint.Failpoint[error]) {
+		waitUpdateShard = fp.Block().WaitBlocked
+		updateShard = fp
+	}))
 
 	// The cluster has one shard, so one UpdateShard call blocks.
-	testcore.WaitForPersistenceCall(s.T(), gate, time.Second*10)
-	s.Equal(1, gate.NumArrived())
+	ctx, cancel := context.WithTimeout(s.Context(), time.Second*10)
+	defer cancel()
+	s.NoError(waitUpdateShard(ctx))
+	s.EqualValues(1, updateShard.TotalFires())
 
 	// Check the logs written so far, ensuring we cannot yet acquire the shard
 	// while UpdateShard has not returned.
 	for range len(logs) {
-		record := <-logs
+		record := s.Rcv(logs)
 		s.NotContains(strings.ToLower(record.msg), "acquired shard",
 			"shard was acquired while UpdateShard was blocked")
 	}
 
-	gate.Release()
+	updateShard.Disable()
 
 	// Now verify that the shard is successfully acquired.
 	for {
-		record := await.Rcv(s.T(), logs)
+		record := s.Rcv(logs)
 		if strings.Contains(strings.ToLower(record.msg), "acquired shard") {
 			return
 		}

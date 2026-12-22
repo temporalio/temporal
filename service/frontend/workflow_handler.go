@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/temporalio/sqlparser"
-	otellog "go.opentelemetry.io/otel/log"
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -26,6 +25,7 @@ import (
 	querypb "go.temporal.io/api/query/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -39,10 +39,10 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
-	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client/frontend"
 	matchingclient "go.temporal.io/server/client/matching"
@@ -51,7 +51,6 @@ import (
 	"go.temporal.io/server/common/archiver/provider"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/callbacks"
-	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/contextutil"
@@ -65,7 +64,6 @@ import (
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
@@ -83,6 +81,7 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/sqlquery"
+	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
@@ -143,6 +142,7 @@ type (
 		status int32
 
 		callbackValidator               callbacks.Validator
+		linkValidator                   commonlinks.Validator
 		tokenSerializer                 *tasktoken.Serializer
 		config                          *Config
 		versionChecker                  headers.VersionChecker
@@ -156,6 +156,7 @@ type (
 		clusterMetadata                 cluster.Metadata
 		historyClient                   historyservice.HistoryServiceClient
 		matchingClient                  matchingservice.MatchingServiceClient
+		workerClient                    workerstatepb.WorkerServiceClient
 		workerDeploymentClient          workerdeployment.Client
 		schedulerClient                 schedulerpb.SchedulerServiceClient
 		archiverProvider                provider.ArchiverProvider
@@ -322,17 +323,17 @@ func (wh *WorkflowHandler) ValidateWorkerDeploymentVersionComputeConfig(
 // NewWorkflowHandler creates a gRPC handler for workflowservice
 func NewWorkflowHandler(
 	callbackValidator callbacks.Validator,
+	linkValidator commonlinks.Validator,
 	config *Config,
-	namespaceReplicationQueue persistence.NamespaceReplicationQueue,
+	nsHandler *namespaceHandler,
 	visibilityMgr manager.VisibilityManager,
 	logger log.Logger,
-	eventLogger otellog.Logger,
 	throttledLogger log.Logger,
 	persistenceExecutionName string,
 	clusterMetadataManager persistence.ClusterMetadataManager,
-	persistenceMetadataManager persistence.MetadataManager,
 	historyClient historyservice.HistoryServiceClient,
 	matchingClient matchingservice.MatchingServiceClient,
+	workerClient workerstatepb.WorkerServiceClient,
 	workerDeploymentClient workerdeployment.Client,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	archiverProvider provider.ArchiverProvider,
@@ -344,7 +345,6 @@ func NewWorkflowHandler(
 	clusterMetadata cluster.Metadata,
 	archivalMetadata archiver.ArchivalMetadata,
 	healthServer *health.Server,
-	timeSource clock.TimeSource,
 	membershipMonitor membership.Monitor,
 	healthInterceptor *interceptor.HealthInterceptor,
 	scheduleSpecBuilder *scheduler.SpecBuilder,
@@ -354,37 +354,17 @@ func NewWorkflowHandler(
 	registry *chasm.Registry,
 	workerDeploymentReadRateLimiter quotas.RequestRateLimiter,
 	validator *workflow.RequestValidator,
-	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
-	metricsHandler metrics.Handler,
 ) *WorkflowHandler {
 	handler := &WorkflowHandler{
-		ActivityHandler:       activityHandler,
-		NexusOperationHandler: nexusOperationHandler,
-		status:                common.DaemonStatusInitialized,
-		callbackValidator:     callbackValidator,
-		config:                config,
-		tokenSerializer:       tasktoken.NewSerializer(),
-		versionChecker:        headers.NewDefaultVersionChecker(),
-		namespaceHandler: newNamespaceHandler(
-			logger,
-			eventLogger,
-			persistenceMetadataManager,
-			namespaceRegistry,
-			clusterMetadata,
-			nsreplication.NewReplicator(
-				namespaceReplicationQueue,
-				logger,
-				eventLogger,
-				config.EmitNamespaceLifecycleEvents,
-				clusterMetadata.GetCurrentClusterName(),
-			),
-			archivalMetadata,
-			archiverProvider,
-			timeSource,
-			config,
-			chasmNsReplClient,
-			metricsHandler,
-		),
+		ActivityHandler:                 activityHandler,
+		NexusOperationHandler:           nexusOperationHandler,
+		status:                          common.DaemonStatusInitialized,
+		callbackValidator:               callbackValidator,
+		linkValidator:                   linkValidator,
+		config:                          config,
+		tokenSerializer:                 tasktoken.NewSerializer(),
+		versionChecker:                  headers.NewDefaultVersionChecker(),
+		namespaceHandler:                nsHandler,
 		getDefaultWorkflowRetrySettings: config.DefaultWorkflowRetryPolicy,
 		visibilityMgr:                   visibilityMgr,
 		logger:                          logger,
@@ -394,6 +374,7 @@ func NewWorkflowHandler(
 		clusterMetadata:                 clusterMetadata,
 		historyClient:                   historyClient,
 		matchingClient:                  matchingClient,
+		workerClient:                    workerClient,
 		workerDeploymentClient:          workerDeploymentClient,
 		schedulerClient:                 schedulerClient,
 		archiverProvider:                archiverProvider,
@@ -434,23 +415,26 @@ func (wh *WorkflowHandler) Start() {
 			wh.logger.Info("Frontend is now healthy")
 		}()
 
-		wh.namespaceRegistry.RegisterStateChangeCallback(wh, func(ns *namespace.Namespace, deletedFromDb bool) {
-			if deletedFromDb {
-				return
-			}
+		wh.namespaceRegistry.RegisterStateChangeCallback(wh, wh.onNamespaceStateChange)
+	}
+}
 
-			if ns.IsGlobalNamespace() &&
-				ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster &&
-				//nolint:forbidigo // namespace state-change callback; cancels all pollers on ns deactivation
-				!ns.ActiveInCluster(wh.clusterMetadata.GetCurrentClusterName()) {
-				pollers, ok := wh.outstandingPollers.Get(ns.ID().String())
-				if ok {
-					for _, cancelFn := range pollers.PopAll() {
-						cancelFn()
-					}
-				}
+func (wh *WorkflowHandler) onNamespaceStateChange(ns *namespace.Namespace, deletedFromDB bool) {
+	if deletedFromDB {
+		return
+	}
+
+	deactivated := ns.IsGlobalNamespace() &&
+		ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster &&
+		//nolint:forbidigo // namespace state-change callback; cancels all pollers on ns deactivation
+		!ns.ActiveInCluster(wh.clusterMetadata.GetCurrentClusterName())
+	if deactivated || ns.State() == enumspb.NAMESPACE_STATE_SOFT_DELETED {
+		pollers, ok := wh.outstandingPollers.Get(ns.ID().String())
+		if ok {
+			for _, cancelFn := range pollers.PopAll() {
+				cancelFn()
 			}
-		})
+		}
 	}
 }
 
@@ -719,12 +703,7 @@ func (wh *WorkflowHandler) prepareStartWorkflowRequest(
 
 	request.Links = dedupLinksFromCallbacks(request.GetLinks(), request.GetCompletionCallbacks())
 
-	if err := commonlinks.ValidateWithCallbacks(
-		request.GetLinks(),
-		request.GetCompletionCallbacks(),
-		wh.config.MaxLinksPerRequest(namespaceName.String()),
-		wh.config.LinkMaxSize(namespaceName.String()),
-	); err != nil {
+	if err := wh.linkValidator.Validate(namespaceName.String(), request.GetLinks(), request.GetCompletionCallbacks()); err != nil {
 		return nil, err
 	}
 
@@ -1157,6 +1136,11 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		return nil, err
 	}
 
+	//nolint:staticcheck // SA1019: worker versioning v0.31
+	if err := wh.validateWorkerSessionOptions(request.GetNamespace(), request.GetSessionOptions(), request.GetTaskQueue(), request.GetWorkerInstanceKey(), request.GetDeploymentOptions(), request.GetWorkerVersionCapabilities()); err != nil {
+		return nil, err
+	}
+
 	callTime := time.Now().UTC()
 
 	namespaceEntry, err := wh.namespaceRegistry.GetNamespace(namespace.Name(request.GetNamespace()))
@@ -1205,6 +1189,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 			ctxTimeout = ctxDeadline.Sub(callTime).String()
 		}
 		wh.logger.Error("Unable to call matching.PollWorkflowTaskQueue.",
+			tag.WorkflowNamespace(namespaceEntry.Name().String()),
 			tag.TaskQueueName(request.GetTaskQueue().GetName()),
 			tag.Timeout(ctxTimeout),
 			tag.Error(err))
@@ -1411,6 +1396,11 @@ func (wh *WorkflowHandler) PollActivityTaskQueue(ctx context.Context, request *w
 	if err := tqid.NormalizeAndValidate(request.TaskQueue, "", wh.config.MaxIDLengthLimit()); err != nil {
 		return nil, err
 	}
+	//nolint:staticcheck // SA1019: worker versioning v0.31
+	if err := wh.validateWorkerSessionOptions(request.GetNamespace(), request.GetSessionOptions(), request.GetTaskQueue(), request.GetWorkerInstanceKey(), request.GetDeploymentOptions(), request.GetWorkerVersionCapabilities()); err != nil {
+		return nil, err
+	}
+
 	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
 		return nil, errIdentityTooLong
 	}
@@ -1459,6 +1449,7 @@ func (wh *WorkflowHandler) PollActivityTaskQueue(ctx context.Context, request *w
 			ctxTimeout = ctxDeadline.Sub(callTime).String()
 		}
 		wh.logger.Error("Unable to call matching.PollActivityTaskQueue.",
+			tag.WorkflowNamespace(namespaceName.String()),
 			tag.TaskQueueName(request.GetTaskQueue().GetName()),
 			tag.Timeout(ctxTimeout),
 			tag.Error(err))
@@ -2326,7 +2317,7 @@ func (wh *WorkflowHandler) RequestCancelWorkflowExecution(ctx context.Context, r
 		return nil, err
 	}
 
-	if err := commonlinks.Validate(request.GetLinks(), wh.config.MaxLinksPerRequest(request.GetNamespace()), wh.config.LinkMaxSize(request.GetNamespace())); err != nil {
+	if err := wh.linkValidator.Validate(request.GetNamespace(), request.GetLinks(), nil); err != nil {
 		return nil, err
 	}
 
@@ -2371,7 +2362,7 @@ func (wh *WorkflowHandler) SignalWorkflowExecution(ctx context.Context, request 
 		return nil, errRequestIDTooLong
 	}
 
-	if err := commonlinks.Validate(request.GetLinks(), wh.config.MaxLinksPerRequest(request.GetNamespace()), wh.config.LinkMaxSize(request.GetNamespace())); err != nil {
+	if err := wh.linkValidator.Validate(request.GetNamespace(), request.GetLinks(), nil); err != nil {
 		return nil, err
 	}
 
@@ -2430,12 +2421,7 @@ func (wh *WorkflowHandler) SignalWithStartWorkflowExecution(ctx context.Context,
 	if len(request.GetSearchAttributes().GetIndexedFields()) > 0 {
 		request = common.CloneProto(request)
 	}
-
 	if err := wh.validator.ValidateSignalWithStartRequest(request); err != nil {
-		return nil, err
-	}
-
-	if err := commonlinks.Validate(request.GetLinks(), wh.config.MaxLinksPerRequest(request.GetNamespace()), wh.config.LinkMaxSize(request.GetNamespace())); err != nil {
 		return nil, err
 	}
 
@@ -2526,7 +2512,7 @@ func (wh *WorkflowHandler) TerminateWorkflowExecution(ctx context.Context, reque
 		return nil, err
 	}
 
-	if err := commonlinks.Validate(request.GetLinks(), wh.config.MaxLinksPerRequest(request.GetNamespace()), wh.config.LinkMaxSize(request.GetNamespace())); err != nil {
+	if err := wh.linkValidator.Validate(request.GetNamespace(), request.GetLinks(), nil); err != nil {
 		return nil, err
 	}
 
@@ -3156,6 +3142,28 @@ func (wh *WorkflowHandler) ShutdownWorker(ctx context.Context, request *workflow
 		})
 	}
 
+	// A multi-session worker's queue, named after its instance key, is drained instead, so its sessions move to other
+	// workers; the drain unloads the queue once it is empty. The final heartbeat has removed the worker first.
+	// DrainSessionWorkerQueue returns once the drain has started, so a failure to start fails the shutdown like the
+	// unload below; the drain itself runs in Matching and is best effort.
+	heartbeat := request.GetWorkerHeartbeat()
+	if workerQueue := heartbeat.GetWorkerInstanceKey(); heartbeat.GetSessionOptions().GetMultiSession() != nil && workerQueue != "" {
+		waitGroup.Wait()
+		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			_, err := wh.matchingClient.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+				NamespaceId: namespaceID.String(),
+				TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+					TaskQueue: request.GetTaskQueue(), TaskQueueType: taskType,
+					PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: workerQueue},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &workflowservice.ShutdownWorkerResponse{}, nil
+	}
+
 	// Unload sticky task queue (required - error fails shutdown)
 	// TODO: update poller info to indicate poller was shut down (pass identity/reason along)
 	_, unloadError := wh.matchingClient.ForceUnloadTaskQueuePartition(ctx, &matchingservice.ForceUnloadTaskQueuePartitionRequest{
@@ -3221,7 +3229,9 @@ func (wh *WorkflowHandler) cancelOutstandingWorkerPolls(
 			})
 			if err != nil {
 				wh.logger.Warn("Failed to cancel outstanding polls for worker.",
+					tag.WorkflowNamespace(request.GetNamespace()),
 					tag.TaskQueueName(rootPartition.RpcName()),
+					tag.TaskQueueType(taskType),
 					tag.String("worker-instance-key", workerInstanceKey),
 					tag.Error(err))
 			} else {
@@ -3692,14 +3702,14 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 	})
 	if err != nil {
 		// The CHASM handler returns NotFound when the key is occupied by a
-		// sentinel (written by a V1-path node that raced us). Translate to
-		// WorkflowExecutionAlreadyStarted so the SDK can map it to
-		// ErrScheduleAlreadyRunning.
+		// sentinel: a V1-path create, possibly this request's own earlier
+		// attempt, is in progress or died after phase 1.
 		if isSchedulerErrorLegacyRoutable(err) {
-			wh.logger.Warn("CreateSchedule race detected: sentinel found at CHASM key",
-				tag.ScheduleID(request.ScheduleId))
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+			wh.logger.Warn("CreateSchedule: sentinel found at CHASM key",
+				tag.ScheduleID(request.ScheduleId),
+				tag.WorkflowNamespace(request.Namespace),
+				tag.RequestID(request.RequestId))
+			return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 		}
 		if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
@@ -3724,7 +3734,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// Phase 1: Write sentinel to CHASM key space to prevent a concurrent CHASM
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId); err != nil {
+		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId); err != nil {
 			// Translate AlreadyExists (from CHASM handler) to
 			// WorkflowExecutionAlreadyStarted for SDK compatibility.
 			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
@@ -3818,11 +3828,14 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 				return nil, checkErr
 			}
 			if !isReal {
-				// A dummy workflow exists — a CHASM-path node raced us.
-				wh.logger.Warn("CreateSchedule race detected: sentinel found at V1 key",
-					tag.ScheduleID(request.ScheduleId))
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+				// A dummy workflow holds the V1 key: a CHASM-path create, possibly
+				// this request's own earlier attempt, is in progress or died after
+				// phase 1.
+				wh.logger.Warn("CreateSchedule: sentinel found at V1 key",
+					tag.ScheduleID(request.ScheduleId),
+					tag.WorkflowNamespace(request.Namespace),
+					tag.RequestID(request.RequestId))
+				return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 			}
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
 				fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
@@ -3836,6 +3849,17 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	}, nil
 }
 
+// errScheduleCreationBlockedBySentinel is returned when the other create path's
+// sentinel holds the phase-2 key. It is retryable, not AlreadyStarted: the
+// sentinel may be from a create that died (or from this request's own earlier
+// attempt on the other path), in which case no schedule exists, and the SDK
+// would otherwise report ErrScheduleAlreadyRunning. Creates succeed once the
+// sentinel expires.
+func errScheduleCreationBlockedBySentinel(scheduleID string) error {
+	return serviceerror.NewUnavailablef(
+		"schedule %q: another creation is in progress or was interrupted, retry later", scheduleID)
+}
+
 // writeSchedulerWorkflowSentinel starts a dummy workflow to reserve the V1
 // workflow ID space for the given schedule ID. The dummy workflow sleeps for a
 // fixed duration and then completes, releasing the reservation.
@@ -3845,12 +3869,14 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 	request *workflowservice.CreateScheduleRequest,
 ) error {
 	startReq := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:                request.Namespace,
-		WorkflowId:               scheduler.WorkflowIDPrefix + request.ScheduleId,
-		WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
-		Identity:                 request.Identity,
-		RequestId:                request.RequestId,
+		Namespace:    request.Namespace,
+		WorkflowId:   scheduler.WorkflowIDPrefix + request.ScheduleId,
+		WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+		TaskQueue:    &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+		Identity:     request.Identity,
+		// Distinct from the request's own ID, or a V1-path retry of this request
+		// would dedup onto the dummy and report success with no scheduler.
+		RequestId:                chasmscheduler.SentinelRequestID(request.RequestId),
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		// Set TemporalNamespaceDivision so the dummy is hidden from
@@ -3874,12 +3900,13 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 // duration via the idle task mechanism.
 func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	ctx context.Context,
-	namespaceID, namespaceName, scheduleID string,
+	namespaceID, namespaceName, scheduleID, requestID string,
 ) error {
 	_, err := wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 		NamespaceId: namespaceID,
 		Namespace:   namespaceName,
 		ScheduleId:  scheduleID,
+		RequestId:   requestID,
 	})
 	return err
 }
@@ -3959,7 +3986,7 @@ func (wh *WorkflowHandler) CreateSchedule(
 	if err := wh.validateSchedulePatchTimestamps(request.InitialPatch, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -4164,7 +4191,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 		versionStr = worker_versioning.ExternalWorkerDeploymentVersionToStringV31(request.GetDeploymentVersion())
 	}
 
-	versionInfo, vtq, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.ReportTaskQueueStats)
+	versionInfo, vtq, loadedSingleSessionQueues, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.GetReportTaskQueueStats())
 	if err != nil {
 		return nil, err
 	}
@@ -4174,6 +4201,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
 		WorkerDeploymentVersionInfo: versionInfo,
 		VersionTaskQueues:           vtq,
+		LoadedSingleSessionQueues:   loadedSingleSessionQueues,
 	}, nil
 }
 
@@ -4780,7 +4808,7 @@ func (wh *WorkflowHandler) UpdateSchedule(
 	if err := wh.validateScheduleOverlapPolicies(request.Schedule, nil, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -5349,6 +5377,7 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 		return nil, err
 	}
 
+	stripV2ScheduleInfoMemo := wh.config.StripV2ScheduleInfoMemo(namespaceName.String())
 	schedules := make([]*schedulepb.ScheduleListEntry, len(resp.Executions))
 	for i, ex := range resp.Executions {
 		// Schedules returned may have either a Memo (V1) or a ChasmMemo (V2) containing
@@ -5362,6 +5391,10 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 			wh.cleanScheduleMemo(customMemo)
 		} else {
 			scheduler.CleanSpec(listInfo.Spec) // done as part of decodeScheduleListInfo for V1
+			// V2 schedules migrated before #11880 persisted V1's ScheduleInfo key in their custom memo.
+			if stripV2ScheduleInfoMemo {
+				wh.cleanScheduleMemo(customMemo)
+			}
 		}
 
 		scheduleID := ex.BusinessID
@@ -5638,11 +5671,10 @@ func (wh *WorkflowHandler) prepareUpdateWorkflowRequest(
 		request.GetRequest().GetCompletionCallbacks(),
 	)
 
-	return commonlinks.ValidateWithCallbacks(
+	return wh.linkValidator.Validate(
+		namespaceName.String(),
 		request.GetRequest().GetLinks(),
 		request.GetRequest().GetCompletionCallbacks(),
-		wh.config.MaxLinksPerRequest(namespaceName.String()),
-		wh.config.LinkMaxSize(namespaceName.String()),
 	)
 }
 
@@ -5921,12 +5953,28 @@ func (wh *WorkflowHandler) StartBatchOperation(
 			!wh.IsStandaloneActivityEnabled(request.Namespace) {
 			return nil, serviceerror.NewInvalidArgumentf("The operation type %T is not supported for this namespace", op)
 		}
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation:
+		if !wh.config.EnableBatchOperationsForStandaloneNexusOperations(request.Namespace) ||
+			!wh.config.EnableChasm(request.Namespace) ||
+			!wh.config.StandaloneNexusOperationsEnabled(request.Namespace) {
+			return nil, serviceerror.NewInvalidArgumentf("The operation type %T is not supported for this namespace", op)
+		}
 	default:
-		// Other operation types are not gated by the standalone-activity batch operators check.
+		// Other operation types are not gated by the standalone batch operation checks.
 	}
 
 	if err := batcher.ValidateBatchOperation(request); err != nil {
 		return nil, err
+	}
+
+	//nolint:staticcheck // SA1019: Executions is deprecated but still counts toward the limit
+	executionCount := len(request.GetExecutions()) + len(request.GetTargetExecutions())
+	if maxExecutionCount := wh.config.MaxExecutionCountBatchOperation(request.GetNamespace()); executionCount > maxExecutionCount {
+		return nil, serviceerror.NewInvalidArgumentf(
+			"batch operation lists %d executions, exceeding the limit of %d; use a visibility query for larger batches",
+			executionCount, maxExecutionCount)
 	}
 
 	// Validate visibility query syntax before starting the batch workflow.
@@ -5980,6 +6028,14 @@ func (wh *WorkflowHandler) StartBatchOperation(
 	case *workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
 		input.BatchType = enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
 		identity = op.CancelActivitiesOperation.GetIdentity()
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+		identity = op.TerminateNexusOperationsOperation.GetIdentity()
+	case *workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
+	case *workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+		identity = op.CancelNexusOperationsOperation.GetIdentity()
 	case *workflowservice.StartBatchOperationRequest_TerminationOperation:
 		input.BatchType = enumspb.BATCH_OPERATION_TYPE_TERMINATE
 		identity = op.TerminationOperation.GetIdentity()
@@ -6050,12 +6106,18 @@ func (wh *WorkflowHandler) StartBatchOperation(
 	if len(visibilityQuery) > 0 {
 		memo.Fields[batcher.BatchOperationVisibilityQueryMemo] = payload.EncodeString(visibilityQuery)
 	}
-	if executions := batchOperationExecutionsFromRequest(request); len(executions) > 0 {
-		executionsPayload, err := payload.Encode(executions)
+	// Memo has only count, because list can exceed the memo size limit. Describe reads workflow input.
+	if executionCount > 0 {
+		countPayload, err := payload.Encode(executionCount)
 		if err != nil {
 			return nil, err
 		}
-		memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+		memo.Fields[batcher.BatchOperationExecutionCountMemo] = countPayload
+		if !wh.config.OmitBatchOperationExecutionsInMemo() {
+			if err := wh.addBatchOperationExecutionsMemo(memo, request); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Add predefined search attributes
@@ -6134,8 +6196,9 @@ func buildUnpauseActivityVisibilityQuery(q string, activityType string) (string,
 // snakeCaseBatchType maps a batch operation type enum to the canonical string
 // stored in the batcher workflow memo (see batcher.BatchType* constants).
 // Workflow operation strings retain their legacy values so old frontends can
-// read batches created during a rolling upgrade. Activity operation strings are
-// execution-type explicit because they did not exist before this feature.
+// read batches created during a rolling upgrade. Activity and Nexus operation
+// strings are execution-type explicit because they did not exist before the
+// execution-type split.
 func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 	//nolint:staticcheck // SA1019: legacy (non-*_WORKFLOW) enum values are deprecated but still valid input
 	switch batchType {
@@ -6163,9 +6226,46 @@ func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 		return batcher.BatchTypeCancelActivities
 	case enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY:
 		return batcher.BatchTypeDeleteActivities
+	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION:
+		return batcher.BatchTypeTerminateNexusOperations
+	case enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION:
+		return batcher.BatchTypeCancelNexusOperations
+	case enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION:
+		return batcher.BatchTypeDeleteNexusOperations
 	default:
 		return ""
 	}
+}
+
+// batchMemoStatsHeadroom is the memo space left for the stats the batch workflow
+// upserts on completion; history terminates the workflow if that upsert exceeds
+// the memo size limit. The stats entry is at most about 120 bytes.
+const batchMemoStatsHeadroom = 256
+
+// addBatchOperationExecutionsMemo copies the explicit target list into the memo
+// for frontends that read it only from there. The list is skipped, not truncated,
+// when it doesn't fit, so those frontends never return a partial list.
+func (wh *WorkflowHandler) addBatchOperationExecutionsMemo(
+	memo *commonpb.Memo,
+	request *workflowservice.StartBatchOperationRequest,
+) error {
+	executionsPayload, err := payload.Encode(batchOperationExecutionsFromRequest(request))
+	if err != nil {
+		return err
+	}
+	memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+	memoSize := memo.Size()
+	if memoSizeLimit := wh.config.MemoSizeLimitError(request.GetNamespace()); memoSizeLimit > 0 && memoSize+batchMemoStatsHeadroom > memoSizeLimit {
+		delete(memo.Fields, batcher.BatchOperationExecutionsMemo)
+		wh.logger.Warn("Batch operation execution list is too large for memo; older frontends will describe it with no executions.",
+			tag.WorkflowNamespace(request.GetNamespace()),
+			tag.WorkflowID(request.GetJobId()),
+			tag.NewInt("execution-count", len(batchOperationExecutionsFromRequest(request))),
+			tag.NewInt("memo-size", memoSize),
+			tag.NewInt("memo-size-limit", memoSizeLimit),
+		)
+	}
+	return nil
 }
 
 // batchOperationExecutionsFromRequest normalizes the explicit target executions
@@ -6181,14 +6281,7 @@ func batchOperationExecutionsFromRequest(request *workflowservice.StartBatchOper
 	if len(executions) == 0 {
 		return nil
 	}
-	executionType := enumspb.EXECUTION_TYPE_WORKFLOW
-	switch request.GetOperation().(type) {
-	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
-		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
-		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
-		executionType = enumspb.EXECUTION_TYPE_ACTIVITY
-	default:
-	}
+	executionType := batcher.TargetExecutionTypeForRequest(request)
 	result := make([]*commonpb.Execution, 0, len(executions))
 	for _, execution := range executions {
 		result = append(result, &commonpb.Execution{
@@ -6198,6 +6291,54 @@ func batchOperationExecutionsFromRequest(request *workflowservice.StartBatchOper
 		})
 	}
 	return result
+}
+
+// batchOperationExecutionsFromInput reads the explicit target executions of a batch
+// operation from the input in its WorkflowExecutionStarted event.
+func (wh *WorkflowHandler) batchOperationExecutionsFromInput(
+	ctx context.Context,
+	nsName string,
+	execution *commonpb.WorkflowExecution,
+) ([]*commonpb.Execution, error) {
+	namespaceID, err := wh.namespaceRegistry.GetNamespaceID(namespace.Name(nsName))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := wh.historyClient.GetWorkflowExecutionHistory(ctx, &historyservice.GetWorkflowExecutionHistoryRequest{
+		NamespaceId: namespaceID.String(),
+		Request: &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:       nsName,
+			Execution:       execution,
+			MaximumPageSize: 1,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// With history.sendRawHistoryBetweenInternalServices, events arrive in the outer History;
+	// with frontend.sendRawWorkflowHistory, as serialized blobs in RawHistory.
+	events := resp.GetHistory().GetEvents()
+	if len(events) == 0 {
+		events = resp.GetResponse().GetHistory().GetEvents()
+	}
+	if rawHistory := resp.GetResponse().GetRawHistory(); len(events) == 0 && len(rawHistory) > 0 {
+		events, err = wh.payloadSerializer.DeserializeEvents(rawHistory[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(events) == 0 {
+		return nil, serviceerror.NewInternal("batch operation history has no events")
+	}
+	attributes := events[0].GetWorkflowExecutionStartedEventAttributes()
+	if attributes == nil {
+		return nil, serviceerror.NewInternalf("batch operation history starts with %v", events[0].GetEventType())
+	}
+	var input batchspb.BatchOperationInput
+	if err := payloads.Decode(attributes.GetInput(), &input); err != nil {
+		return nil, err
+	}
+	return batchOperationExecutionsFromRequest(input.GetRequest()), nil
 }
 
 func (wh *WorkflowHandler) StopBatchOperation(
@@ -6361,11 +6502,17 @@ func (wh *WorkflowHandler) DescribeBatchOperation(
 		}
 	}
 
-	// The explicit target executions are recorded in the memo at start time for
-	// batch operations started by execution list rather than visibility query.
+	// The explicit target executions were previously recorded in memo, but
+	// now only the count is recorded, and the list is in the workflow input.
+	// The memo list, when present, is complete: it is skipped rather than truncated.
 	var executions []*commonpb.Execution
 	if executionsPayload, ok := memo[batcher.BatchOperationExecutionsMemo]; ok {
 		if err = payload.Decode(executionsPayload, &executions); err != nil {
+			return nil, err
+		}
+	} else if _, ok := memo[batcher.BatchOperationExecutionCountMemo]; ok {
+		executions, err = wh.batchOperationExecutionsFromInput(ctx, request.GetNamespace(), executionInfo.GetExecution())
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -6526,6 +6673,7 @@ func (wh *WorkflowHandler) PollNexusTaskQueue(ctx context.Context, request *work
 			})
 			if err != nil {
 				wh.logger.Error("Failed to record worker heartbeat from nexus poll request.",
+					tag.NexusStageHandlerTaskDelivery,
 					tag.TaskQueueName(request.GetTaskQueue().GetName()),
 					tag.Error(err))
 			}
@@ -6570,6 +6718,8 @@ func (wh *WorkflowHandler) PollNexusTaskQueue(ctx context.Context, request *work
 			ctxTimeout = ctxDeadline.Sub(callTime).String()
 		}
 		wh.logger.Error("Unable to call matching.PollNexusTaskQueue.",
+			tag.NexusStageHandlerTaskDelivery,
+			tag.WorkflowNamespace(namespaceName.String()),
 			tag.TaskQueueName(request.GetTaskQueue().GetName()),
 			tag.Timeout(ctxTimeout),
 			tag.Error(err))
@@ -7049,7 +7199,11 @@ func (wh *WorkflowHandler) cancelOutstandingPoll(
 	)
 	// We can not do much if this call fails.  Just log the error and move on.
 	if err != nil {
-		wh.logger.Warn("Failed to cancel outstanding poller.",
+		logger := wh.logger
+		if taskQueueType == enumspb.TASK_QUEUE_TYPE_NEXUS {
+			logger = log.With(logger, tag.NexusStageHandlerTaskDelivery)
+		}
+		logger.Warn("Failed to cancel outstanding poller.",
 			tag.TaskQueueName(taskQueue.GetName()), tag.Error(err))
 	}
 
@@ -7189,6 +7343,17 @@ func validateScheduleTimestamps(spec *schedulepb.ScheduleSpec) error {
 	return validateTimestamp(spec.GetEndTime(), "end time")
 }
 
+// Exclude calendars aren't range-checked by NewCompiledSpec, and compiling an
+// unbounded range is expensive (per-year allocation, unbounded loops, panics).
+func validateScheduleExcludeCalendars(spec *schedulepb.ScheduleSpec) error {
+	for i, cal := range spec.GetExcludeStructuredCalendar() {
+		if err := scheduler.ValidateStructuredCalendar(cal); err != nil {
+			return fmt.Errorf("exclude calendar %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func validateTimestamp(value *timestamppb.Timestamp, field string) error {
 	if value != nil {
 		if err := value.CheckValid(); err != nil {
@@ -7286,7 +7451,7 @@ func (wh *WorkflowHandler) handleScheduleValidationError(err error, validation, 
 	return nil
 }
 
-func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string) error {
+func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string, scheduleID string) error {
 	if schedule.Spec == nil {
 		schedule.Spec = &schedulepb.ScheduleSpec{}
 	}
@@ -7311,9 +7476,23 @@ func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedul
 			return err
 		}
 	}
+	// Must run before NewCompiledSpec.
+	if err := validateScheduleExcludeCalendars(schedule.Spec); err != nil {
+		if err := wh.handleScheduleValidationError(err, scheduleValidationExcludeCalendar, namespaceName); err != nil {
+			return err
+		}
+	}
 	compiledSpec, err := wh.scheduleSpecBuilder.NewCompiledSpec(schedule.Spec)
 	if err != nil {
 		return serviceerror.NewInvalidArgumentf("Invalid schedule spec: %v", err)
+	}
+	if removed := compiledSpec.DuplicatesRemoved(); removed > 0 {
+		wh.throttledLogger.Warn(
+			"Removed duplicate schedule spec entries",
+			tag.WorkflowNamespace(namespaceName),
+			tag.ScheduleID(scheduleID),
+			tag.NewInt("removed-entries", removed),
+		)
 	}
 	// This mutates a part of the request message, but it's safe even in the presence of
 	// retries (reusing the same message) because canonicalization is idempotent.
@@ -7446,6 +7625,13 @@ func batchOperationTypeFromString(operationTypeString string) enumspb.BatchOpera
 		return enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
 	case batcher.BatchTypeDeleteActivities:
 		return enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY
+	// Nexus operation batch operations.
+	case batcher.BatchTypeTerminateNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+	case batcher.BatchTypeCancelNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+	case batcher.BatchTypeDeleteNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
 	default:
 		return enumspb.BATCH_OPERATION_TYPE_UNSPECIFIED
 	}
@@ -7747,8 +7933,10 @@ func (wh *WorkflowHandler) ListWorkflowRules(
 	return &workflowservice.ListWorkflowRulesResponse{Rules: workflowRules}, nil
 }
 
-// RecordWorkerHeartbeat receive heartbeat request from the worker
-// and forwards it to the corresponding matching service.
+// RecordWorkerHeartbeat updates the metadata registry and, when enabled,
+// forwards durable heartbeats to the worker state machine.
+// Both updates must succeed for the heartbeat to be acknowledged.
+// A failure in either update does not cancel the other.
 func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	ctx context.Context, request *workflowservice.RecordWorkerHeartbeatRequest,
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
@@ -7761,16 +7949,75 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 		return nil, err
 	}
 
+	var durableErr error
+	var wg sync.WaitGroup
+	if wh.config.EnableDurableWorkerHeartbeats(namespaceName.String()) {
+		// Renew the durable lease even if the in-memory registry update fails.
+		wg.Go(func() {
+			defer log.CapturePanic(wh.logger, &durableErr)
+			durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
+		})
+	}
+
 	_, err = wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
 		NamespaceId:       namespaceID.String(),
 		HeartbeartRequest: request,
 	})
-
+	wg.Wait()
 	if err != nil {
 		return nil, err
 	}
+	if durableErr != nil {
+		return nil, durableErr
+	}
 
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+}
+
+// recordDurableWorkerHeartbeats renews the shared lease for the workers in the request.
+func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, namespaceID string, request *workflowservice.RecordWorkerHeartbeatRequest) error {
+	heartbeats := request.GetWorkerHeartbeat()
+	if len(heartbeats) == 0 {
+		return nil
+	}
+	// TODO: Move the grouping key to the root of RecordWorkerHeartbeatRequest
+	// so workers in the same request cannot have different grouping keys.
+	groupingKey := heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
+	for _, heartbeat := range heartbeats[1:] {
+		if heartbeat.GetHostInfo().GetWorkerGroupingKey() != groupingKey {
+			return serviceerror.NewInvalidArgument("worker heartbeats must have the same grouping key")
+		}
+	}
+	// Handle older SDKs that don't set a grouping key.
+	if groupingKey == "" {
+		return nil
+	}
+	_, err := wh.workerClient.RecordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{
+		NamespaceId:       namespaceID,
+		FrontendRequest:   newLivenessHeartbeatRequest(request, groupingKey),
+		WorkerGroupingKey: groupingKey,
+	})
+	return err
+}
+
+// Only liveness is tracked for now. Omit worker metadata to reduce copying and RPC size.
+func newLivenessHeartbeatRequest(
+	request *workflowservice.RecordWorkerHeartbeatRequest,
+	groupingKey string,
+) *workflowservice.RecordWorkerHeartbeatRequest {
+	heartbeats := request.GetWorkerHeartbeat()
+	groupRequest := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:       request.GetNamespace(),
+		Identity:        request.GetIdentity(),
+		ResourceId:      groupingKey,
+		WorkerHeartbeat: make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+	}
+	for _, heartbeat := range heartbeats {
+		groupRequest.WorkerHeartbeat = append(groupRequest.WorkerHeartbeat, &workerpb.WorkerHeartbeat{
+			WorkerInstanceKey: heartbeat.GetWorkerInstanceKey(),
+		})
+	}
+	return groupRequest
 }
 
 // ListWorkers retrieves a list of workers in the specified namespace that match the provided filters.
@@ -7995,6 +8242,9 @@ func (wh *WorkflowHandler) PollWorkflowExecutionTimeSkipping(ctx context.Context
 	if request == nil {
 		return nil, errRequestNotSet
 	}
+	if request.GetWorkflowExecution().GetRunId() != "" {
+		return nil, serviceerror.NewInvalidArgument("polling workflow execution time skipping for a specific run ID is not supported")
+	}
 	if err := validateExecution(request.GetWorkflowExecution()); err != nil {
 		return nil, err
 	}
@@ -8023,4 +8273,69 @@ func (wh *WorkflowHandler) PollWorkflowExecutionTimeSkipping(ctx context.Context
 		return nil, err
 	}
 	return histResp.GetResponse(), nil
+}
+
+func (wh *WorkflowHandler) validateWorkerSessionOptions(
+	namespaceName string,
+	options *sessionpb.WorkerSessionOptions,
+	taskQueue *taskqueuepb.TaskQueue,
+	workerInstanceKey string,
+	deploymentOptions *deploymentpb.WorkerDeploymentOptions,
+	versionCapabilities *commonpb.WorkerVersionCapabilities,
+) error {
+	if options == nil {
+		return nil
+	}
+	sticky := taskQueue.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+	normalQueue := taskQueue.GetName()
+	if sticky {
+		normalQueue = taskQueue.GetNormalName()
+	}
+	if workerInstanceKey == "" {
+		// Matching looks a session worker up by its instance key in its heartbeat registry.
+		return serviceerror.NewInvalidArgument("session worker instance key is required")
+	}
+	switch options.GetAdmission().(type) {
+	case *sessionpb.WorkerSessionOptions_MultiSession:
+		if !wh.config.EnableMultiSessionWorkers(namespaceName) {
+			return errMultiSessionWorkersDisabled
+		}
+		// Sent on both normal and sticky polls. Only Worker Deployment versioning is supported, as for single-session
+		// workers.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
+			return serviceerror.NewInvalidArgument("multi-session workers do not support this worker versioning mode yet")
+		}
+	case *sessionpb.WorkerSessionOptions_SingleSession:
+		if !wh.config.EnableSingleSessionWorkers(namespaceName) {
+			return errSingleSessionWorkersDisabled
+		}
+		// Sent on sticky polls only.
+		if !sticky {
+			return serviceerror.NewInvalidArgument("Worker session options require a sticky task queue")
+		}
+		if options.GetSingleSession().GetStableIdentity() == "" {
+			return serviceerror.NewInvalidArgument("single-session stable identity is required")
+		}
+		// Only Worker Deployment versioning is supported. Go SDK workers using it also set the old use_versioning bit,
+		// so they are told apart by their versioning mode.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
+			return serviceerror.NewInvalidArgument("single-session workers do not support this worker versioning mode yet")
+		}
+	default:
+		// Without a mode, the server cannot tell which queue the worker's sticky queue is named after.
+		return serviceerror.NewInvalidArgument("session options require an admission mode")
+	}
+	workerStickyQueue := taskqueue.SessionWorkerStickyQueue(options, workerInstanceKey)
+	if workerStickyQueue == normalQueue {
+		return serviceerror.NewInvalidArgument("session worker's sticky queue must not be the normal task queue")
+	}
+	if sticky && taskQueue.GetName() != workerStickyQueue {
+		return serviceerror.NewInvalidArgument(
+			"session worker's sticky queue must be named after its instance key (multi-session) or stable identity (single-session)")
+	}
+	return nil
 }

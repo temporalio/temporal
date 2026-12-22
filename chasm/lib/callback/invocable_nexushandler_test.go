@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -153,9 +154,13 @@ func requireTerminalFailure(t *testing.T, cb *Callback, want string) {
 // mocked matching client, covering how each dispatch outcome maps onto the callback's state.
 func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 	cases := []struct {
-		name        string
+		name string
+		// Completion delivered by the callback. Defaults to a successful completion with no result.
+		completion  nexusrpc.CompleteOperationOptions
 		response    *matchingservice.DispatchNexusTaskResponse
 		responseErr error
+		// Set when the request must never reach matching.
+		noDispatch bool
 		// Outcome tag for the NexusHandler-specific metrics.
 		expectedOutcome outcomeTag
 		// Outcome tag for the aggregate InvocationEventCounter, InvocationAttemptsHistogram which
@@ -400,6 +405,25 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 				require.Contains(t, cb.LastAttemptFailure.GetMessage(), "SOMETHING_MADE_UP")
 			},
 		},
+		{
+			// Matching would reject the request for its size with a ResourceExhausted status, which
+			// would be retried forever and open the task queue's circuit breaker. Resending the same
+			// bytes cannot succeed, so it is never sent: the callback fails permanently with a message
+			// saying why, and nothing counts against the destination.
+			name: "request-too-large",
+			completion: nexusrpc.CompleteOperationOptions{
+				Result: &commonpb.Payload{Data: make([]byte, maxNexusHandlerDispatchRequestBytes)},
+			},
+			noDispatch:           true,
+			expectedOutcome:      outcomeRequestBuildError,
+			expectedEventOutcome: outcomeEventNonRetryableError,
+			assertOutcome: func(t *testing.T, cb *Callback, err error) {
+				require.NoError(t, err)
+				requireTerminalFailure(t, cb, "callback request is too large to deliver")
+				require.Contains(t, cb.LastAttemptFailure.GetMessage(),
+					fmt.Sprintf("exceeds the limit of %d bytes", maxNexusHandlerDispatchRequestBytes))
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -454,8 +478,10 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 
 			// Setup the mock Matching service to return the test's result.
 			matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
-			matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).
-				Return(tc.response, tc.responseErr)
+			if !tc.noDispatch {
+				matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).
+					Return(tc.response, tc.responseErr)
+			}
 
 			nsRegistry := namespace.NewMockRegistry(ctrl)
 			nsRegistry.EXPECT().GetNamespaceByID(gomock.Any()).Return(ns, nil)
@@ -472,10 +498,11 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 				metricsHandler:    metricsHandler,
 				logger:            log.NewTestLogger(),
 				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 			}
 
 			callback := newNexusHandlerCallback(t)
-			engineCtx, callbackRef := newInvocationTaskTest(t, handler, callback, nexusrpc.CompleteOperationOptions{})
+			engineCtx, callbackRef := newInvocationTaskTest(t, handler, callback, tc.completion)
 
 			executeErr := handler.Execute(
 				engineCtx,
@@ -645,6 +672,7 @@ func TestExecuteInvocationTaskNexusHandler_DispatchedRequest(t *testing.T) {
 				metricsHandler:    metrics.NoopMetricsHandler,
 				logger:            log.NewTestLogger(),
 				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 			}
 
 			callback := newNexusHandlerCallback(t)
@@ -713,6 +741,19 @@ func TestInvocableNexusHandlerCannotDispatch(t *testing.T) {
 			callback:    &callbackspb.Callback_NexusHandler{TaskQueueName: testNexusHandlerTaskQueue, Service: testNexusHandlerService},
 			completion:  nexusrpc.CompleteOperationOptions{Result: "not-a-payload"},
 			wantMessage: "invalid result, expected a payload",
+		},
+		{
+			// Each part is within its own limit, but together they exceed what matching accepts.
+			name: "with a request larger than matching accepts",
+			callback: &callbackspb.Callback_NexusHandler{
+				TaskQueueName: testNexusHandlerTaskQueue,
+				Service:       testNexusHandlerService,
+				SourceContext: &commonpb.Payload{Data: make([]byte, 1024*1024)},
+			},
+			completion: nexusrpc.CompleteOperationOptions{
+				Result: &commonpb.Payload{Data: make([]byte, maxNexusHandlerDispatchRequestBytes-1024*1024)},
+			},
+			wantMessage: fmt.Sprintf("exceeds the limit of %d bytes", maxNexusHandlerDispatchRequestBytes),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -826,6 +867,19 @@ func TestExecuteInvocationTaskNexusHandler_RecordsHandlerLinks(t *testing.T) {
 			wantLinks: nil,
 		},
 		{
+			// Links beyond the per-request limit (10 by default) are dropped rather than failing the
+			// delivery.
+			name: "links-beyond-limit-are-dropped",
+			response: startOperationResponse(&nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+					SyncSuccess: &nexuspb.StartOperationResponse_Sync{
+						Links: slices.Repeat([]*nexuspb.Link{responseLink}, 11),
+					},
+				},
+			}),
+			wantLinks: slices.Repeat([]*commonpb.Link{expectedLink}, 10),
+		},
+		{
 			// A failed delivery is not a completed one, so there is nothing to link to. The
 			// callback will be retried and the next attempt's response is what counts.
 			name:      "handler-failure-records-nothing",
@@ -856,6 +910,7 @@ func TestExecuteInvocationTaskNexusHandler_RecordsHandlerLinks(t *testing.T) {
 				metricsHandler:    metrics.NoopMetricsHandler,
 				logger:            log.NewTestLogger(),
 				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 			}
 
 			cb := newNexusHandlerCallback(t)

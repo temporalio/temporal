@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
 	"testing"
 
@@ -24,6 +26,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -118,6 +121,134 @@ func (s *authorizerInterceptorSuite) TestIsAuthorizedWithNamespace() {
 	res, err := s.interceptor.Intercept(ctx, startWorkflowExecutionRequest, startWorkflowExecutionInfo, s.handler)
 	s.True(res.(bool))
 	s.NoError(err)
+}
+
+func (s *authorizerInterceptorSuite) TestNotFoundAuthorizerErrors() {
+	markedNotFound := NewNotFoundError("endpoint not found")
+	unmarkedNotFound := serviceerror.NewNotFound("endpoint not found")
+	unavailable := serviceerror.NewUnavailable("registry unavailable")
+	for _, tc := range []struct {
+		name          string
+		method        string
+		request       any
+		authErr       error
+		expectedErr   error
+		expectedCount string
+	}{
+		{
+			name:          "standalone nexus preserves marked not found",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       markedNotFound,
+			expectedErr:   markedNotFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+		{
+			name:          "workflow task masks unmarked not found",
+			method:        workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName,
+			request:       &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: testNamespace},
+			authErr:       unmarkedNotFound,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			// An unmarked Unavailable follows the standard authorization error masking policy.
+			name:          "standalone nexus masks unmarked unavailable",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       unavailable,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			name:          "unrelated RPC preserves marked not found without surrounding context",
+			method:        startWorkflowExecutionInfo.FullMethod,
+			request:       startWorkflowExecutionRequest,
+			authErr:       fmt.Errorf("internal context: %w", markedNotFound),
+			expectedErr:   markedNotFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockAuthorizer.EXPECT().Authorize(ctx, nil, &CallTarget{
+				Namespace: testNamespace,
+				APIName:   tc.method,
+				Request:   tc.request,
+			}).Return(Result{Decision: DecisionDeny}, tc.authErr)
+			s.mockMetricsHandler.EXPECT().Counter(tc.expectedCount).Return(metrics.NoopCounterMetricFunc)
+
+			resp, err := s.interceptor.Intercept(ctx, tc.request, &grpc.UnaryServerInfo{FullMethod: tc.method}, s.handler)
+			s.Require().Nil(resp)
+			s.Require().Same(tc.expectedErr, err)
+		})
+	}
+}
+
+func (s *authorizerInterceptorSuite) TestAuthorizePreservesNotFoundError() {
+	markedNotFound := NewNotFoundError("endpoint not found")
+	wrapped := fmt.Errorf("internal context: %w", markedNotFound)
+
+	s.mockAuthorizer.EXPECT().Authorize(ctx, nil, startWorkflowExecutionTarget).
+		Return(Result{Decision: DecisionDeny}, wrapped)
+	s.mockMetricsHandler.EXPECT().Counter(metrics.ServiceErrUnauthorizedCounter.Name()).Return(metrics.NoopCounterMetricFunc)
+
+	principal, err := s.interceptor.Authorize(ctx, nil, startWorkflowExecutionTarget)
+	s.Require().Nil(principal)
+	s.Require().Error(err)
+	s.Require().Equal("endpoint not found", err.Error())
+	s.Require().Equal(metrics.ServiceErrorTypeTag(serviceerror.NewNotFound("endpoint not found")), metrics.ServiceErrorTypeTag(err))
+	s.Require().Equal(codes.NotFound, serviceerror.ToStatus(err).Code())
+	s.Require().Equal("endpoint not found", serviceerror.ToStatus(err).Message())
+
+	inner := NotFoundError(err)
+	s.Require().Same(NotFoundError(markedNotFound), inner)
+	s.Require().NoError(NotFoundError(serviceerror.NewNotFound("unmarked")))
+}
+
+func TestNexusResponseRequiresRequestedNamespaceAuthorization(t *testing.T) {
+	t.Parallel()
+	methods := []struct {
+		name    string
+		request any
+	}{
+		{"RespondNexusTaskCompleted", &workflowservice.RespondNexusTaskCompletedRequest{Namespace: "test-namespace"}},
+		{"RespondNexusTaskFailed", &workflowservice.RespondNexusTaskFailedRequest{Namespace: "test-namespace"}},
+	}
+	for _, method := range methods {
+		t.Run(method.name, func(t *testing.T) {
+			t.Parallel()
+			controller := gomock.NewController(t)
+			mockAuthorizer := NewMockAuthorizer(controller)
+			fullMethod := api.WorkflowServicePrefix + method.name
+			mockAuthorizer.EXPECT().Authorize(gomock.Any(), nil, &CallTarget{
+				Namespace: "test-namespace",
+				APIName:   fullMethod,
+				Request:   method.request,
+			}).Return(Result{Decision: DecisionDeny}, nil)
+			interceptor := NewInterceptor(
+				nil,
+				mockAuthorizer,
+				metrics.NoopMetricsHandler,
+				log.NewNoopLogger(),
+				mockNamespaceChecker("test-namespace"),
+				nil,
+				"",
+				"",
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetBoolPropertyFn(false),
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				dynamicconfig.GetBoolPropertyFn(false),
+			)
+			handlerCalled := false
+			_, err := interceptor.Intercept(context.Background(), method.request, &grpc.UnaryServerInfo{FullMethod: fullMethod},
+				func(context.Context, any) (any, error) {
+					handlerCalled = true
+					return struct{}{}, nil
+				})
+			require.ErrorIs(t, err, errUnauthorized)
+			require.False(t, handlerCalled)
+		})
+	}
 }
 
 func (s *authorizerInterceptorSuite) TestIsUnauthorized() {
@@ -538,7 +669,7 @@ func (s *authorizerInterceptorSuite) TestMultipleCommands_AuthDeduplication() {
 }
 
 func (s *authorizerInterceptorSuite) TestPrincipalHeader_Enabled() {
-	principal := &commonpb.Principal{Type: "user", Name: "alice"}
+	principal := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte("alice-id")}
 	s.mockAuthorizer.EXPECT().Authorize(gomock.Any(), nil, describeNamespaceTarget).
 		Return(Result{Decision: DecisionAllow, Principal: principal}, nil)
 
@@ -596,6 +727,7 @@ func (s *authorizerInterceptorSuite) TestPrincipalHeader_SpoofedHeadersStripped(
 	inCtx := metadata.NewIncomingContext(ctx, metadata.Pairs(
 		headers.PrincipalTypeHeaderName, "spoofed-type",
 		headers.PrincipalNameHeaderName, "spoofed-name",
+		headers.PrincipalAuthContextHeaderName, "spoofed-id",
 	))
 	var gotPrincipal *commonpb.Principal
 	handler := func(ctx context.Context, req any) (any, error) {
@@ -849,6 +981,43 @@ func (s *authorizerInterceptorSuite) TestInterceptStream_AudienceMapperSkippedWi
 	ss := &mockServerStream{ctx: inCtx}
 	err := interceptor.InterceptStream(nil, ss, streamInfo, streamHandler)
 	s.NoError(err)
+}
+
+func (s *authorizerInterceptorSuite) TestHTTPAudience() {
+	newInterceptor := func(audienceGetter JWTAudienceMapper) *Interceptor {
+		return NewInterceptor(
+			s.mockClaimMapper,
+			s.mockAuthorizer,
+			s.mockMetricsHandler,
+			log.NewNoopLogger(),
+			mockNamespaceChecker(testNamespace),
+			audienceGetter,
+			"",
+			"",
+			dynamicconfig.GetBoolPropertyFn(false),
+			dynamicconfig.GetBoolPropertyFn(false),
+			dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			dynamicconfig.GetBoolPropertyFn(false),
+		)
+	}
+	withToken := http.Header{}
+	withToken.Set("Authorization", "Bearer some-token")
+
+	s.Run("no audience mapper", func() {
+		var audienceGetter JWTAudienceMapper
+		s.Empty(newInterceptor(audienceGetter).HTTPAudience(ctx, withToken))
+	})
+	s.Run("no auth token skips mapper", func() {
+		// No EXPECT: the audienceGetter must not be called for tokenless (e.g. mTLS-only) requests.
+		audienceGetter := NewMockJWTAudienceMapper(s.controller)
+		s.Empty(newInterceptor(audienceGetter).HTTPAudience(ctx, http.Header{}))
+		s.Empty(newInterceptor(audienceGetter).HTTPAudience(ctx, nil))
+	})
+	s.Run("auth token returns mapper audience", func() {
+		audienceGetter := NewMockJWTAudienceMapper(s.controller)
+		audienceGetter.EXPECT().Audience(gomock.Any(), nil, nil).Return("http-audience")
+		s.Equal("http-audience", newInterceptor(audienceGetter).HTTPAudience(ctx, withToken))
+	})
 }
 
 func (s *authorizerInterceptorSuite) TestInterceptStream_ContextPropagated() {

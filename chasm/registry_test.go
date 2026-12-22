@@ -2,6 +2,7 @@ package chasm_test
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,11 +37,19 @@ type (
 		Visibility chasm.Field[*chasm.Visibility]
 	}
 
+	testIterComponent struct {
+		chasm.UnimplementedComponent
+	}
+
 	testComponentWithReservedFieldName struct {
 		chasm.UnimplementedComponent
 		RequestIDs chasm.Field[*chasm.MockComponent] `name:"__chasm_requestIDs"`
 	}
 )
+
+func (t *testIterComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	return chasm.LifecycleStateRunning
+}
 
 func (t *testComponentWithVisibility) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
@@ -77,10 +86,19 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_Success() {
 	rc1, ok := r.Component("TestLibrary.Component1")
 	require.True(s.T(), ok)
 	require.Equal(s.T(), "TestLibrary.Component1", rc1.FqType())
+	archetypeID := chasm.GenerateTypeID("TestLibrary.Component1")
+	displayName, ok := r.ArchetypeDisplayName(archetypeID)
+	s.Require().True(ok)
+	s.Require().Equal("Component1", displayName)
+	fqn, ok := r.ArchetypeFqnByID(archetypeID)
+	s.Require().True(ok)
+	s.Require().Equal("TestLibrary.Component1", fqn)
 
 	missingRC, ok := r.Component("TestLibrary.Component2")
 	require.False(s.T(), ok)
 	require.Nil(s.T(), missingRC)
+	_, ok = r.ArchetypeFqnByID(chasm.GenerateTypeID("TestLibrary.Component2"))
+	s.Require().False(ok)
 
 	cInstance1 := chasm.NewMockComponent(ctrl)
 	rc2, ok := r.ComponentFor(cInstance1)
@@ -120,6 +138,34 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithDetached() {
 	// Verify that a component without WithDetached() has IsDetached() return false
 	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
 	s.Require().False(normalRC.IsDetached())
+}
+
+func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithSpeculativeOptions() {
+	r := chasm.NewRegistry(s.logger)
+	ctrl := gomock.NewController(s.T())
+	lib := chasm.NewMockLibrary(ctrl)
+	lib.EXPECT().Name().Return("TestLibrary").AnyTimes()
+	lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+		chasm.NewRegistrableComponent[*chasm.MockComponent](
+			"SpeculativeComponent",
+			chasm.WithSpeculativeOptions(func(*namespace.Namespace) chasm.SpeculativeOptions {
+				return chasm.SpeculativeOptions{EnableTasks: true}
+			}),
+		),
+	})
+	lib.EXPECT().Tasks().Return(nil)
+	lib.EXPECT().NexusServices().Return(nil)
+	lib.EXPECT().NexusServiceProcessors().Return(nil)
+
+	err := r.Register(lib)
+	s.Require().NoError(err)
+
+	speculativeRC, ok := r.Component("TestLibrary.SpeculativeComponent")
+	s.Require().True(ok)
+	s.Require().True(speculativeRC.SpeculativeOptions(nil).EnableTasks)
+
+	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
+	s.Require().False(normalRC.SpeculativeOptions(nil).EnableTasks)
 }
 
 func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithRetention() {
@@ -167,6 +213,58 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithRetention() {
 	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
 	_, ok = normalRC.Retention(testNamespace)
 	s.Require().False(ok)
+}
+
+func (s *RegistryTestSuite) TestRegistry_ComponentsAndTasksIterateAll() {
+	r := chasm.NewRegistry(s.logger)
+	ctrl := gomock.NewController(s.T())
+	lib := chasm.NewMockLibrary(ctrl)
+	lib.EXPECT().Name().Return("TestLibrary").AnyTimes()
+	lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+		chasm.NewRegistrableComponent[*chasm.MockComponent]("Component1"),
+		chasm.NewRegistrableComponent[*testIterComponent]("Component2"),
+	})
+	lib.EXPECT().Tasks().Return([]*chasm.RegistrableTask{
+		chasm.NewRegistrableSideEffectTask(
+			"Task1",
+			chasm.NewMockSideEffectTaskHandler[*chasm.MockComponent, testTask1](ctrl),
+		),
+		chasm.NewRegistrablePureTask(
+			"Task2",
+			chasm.NewMockPureTaskHandler[testTaskComponentInterface, testTask2](ctrl),
+		),
+	})
+	lib.EXPECT().NexusServices().Return(nil)
+	lib.EXPECT().NexusServiceProcessors().Return(nil)
+	s.Require().NoError(r.Register(lib))
+
+	var componentIDs []uint32
+	componentFqns := map[uint32]string{}
+	for id, rc := range r.Components() {
+		s.Equal(id, rc.ID())
+		componentIDs = append(componentIDs, id)
+		componentFqns[id] = rc.FullyQualifiedName()
+	}
+	mockID, ok := r.ComponentIDFor(chasm.NewMockComponent(ctrl))
+	s.Require().True(ok)
+	iterID, ok := r.ComponentIDFor(&testIterComponent{})
+	s.Require().True(ok)
+	s.ElementsMatch([]uint32{mockID, iterID}, componentIDs)
+	s.True(slices.IsSorted(componentIDs))
+	s.Equal("TestLibrary.Component1", componentFqns[mockID])
+	s.Equal("TestLibrary.Component2", componentFqns[iterID])
+
+	var taskIDs []uint32
+	for id, rt := range r.Tasks() {
+		s.NotNil(rt)
+		taskIDs = append(taskIDs, id)
+	}
+	task1ID, ok := r.TaskIDFor(testTask1{})
+	s.Require().True(ok)
+	task2ID, ok := r.TaskIDFor(testTask2{})
+	s.Require().True(ok)
+	s.ElementsMatch([]uint32{task1ID, task2ID}, taskIDs)
+	s.True(slices.IsSorted(taskIDs))
 }
 
 func (s *RegistryTestSuite) TestRegistry_RegisterTasks_Success() {

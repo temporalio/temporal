@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.uber.org/fx"
@@ -112,7 +113,7 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		return err
 	}
 
-	endpoint, err := h.lookupEndpoint(ctx, ns.ID(), args.endpointID, args.endpointName)
+	endpoint, err := h.lookupEndpoint(ctx, ns, args.endpointID, args.endpointName)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			h.logger.Error("endpoint not found while processing cancellation invocation", tag.Error(err))
@@ -138,7 +139,13 @@ func (h *cancellationInvocationTaskHandler) Execute(
 		}
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
+	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 
 	traceCtx := invocationTraceContext{
@@ -171,6 +178,12 @@ func (h *cancellationInvocationTaskHandler) Execute(
 	failureSource := failureSourceFromContext(callCtx)
 
 	h.recordCallOutcome(endpoint, cancelCallOutcomeTag(callCtx, callErr), callErr, time.Since(startTime), failureSource, traceCtx)
+
+	if h.config.EnableOutboundTaskThrottleController() && h.config.TaskThrottleControllerSettings().Enabled {
+		if retryErr := commonnexus.CallerRPSLimitError(callErr); retryErr != nil {
+			return retryErr
+		}
+	}
 
 	saveErr := h.saveCancellationResult(ctx, cancelRef, callErr)
 

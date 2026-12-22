@@ -71,6 +71,21 @@ func (c *retryableClient) ApplyNamespaceMutation(
 	return resp, err
 }
 
+func (c *retryableClient) ApplyRemoteClusterNamespaceRepair(
+	ctx context.Context,
+	request *adminservice.ApplyRemoteClusterNamespaceRepairRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ApplyRemoteClusterNamespaceRepairResponse, error) {
+	var resp *adminservice.ApplyRemoteClusterNamespaceRepairResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.ApplyRemoteClusterNamespaceRepair(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) CancelDLQJob(
 	ctx context.Context,
 	request *adminservice.CancelDLQJobRequest,
@@ -80,6 +95,21 @@ func (c *retryableClient) CancelDLQJob(
 	op := func(ctx context.Context) error {
 		var err error
 		resp, err = c.client.CancelDLQJob(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
+func (c *retryableClient) CloseNamespaceRestore(
+	ctx context.Context,
+	request *adminservice.CloseNamespaceRestoreRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.CloseNamespaceRestoreResponse, error) {
+	var resp *adminservice.CloseNamespaceRestoreResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.CloseNamespaceRestore(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
@@ -320,6 +350,21 @@ func (c *retryableClient) GetNamespaceReplicationMessages(
 	op := func(ctx context.Context) error {
 		var err error
 		resp, err = c.client.GetNamespaceReplicationMessages(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
+func (c *retryableClient) GetRemoteClusterNamespace(
+	ctx context.Context,
+	request *adminservice.GetRemoteClusterNamespaceRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.GetRemoteClusterNamespaceResponse, error) {
+	var resp *adminservice.GetRemoteClusterNamespaceResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.GetRemoteClusterNamespace(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)

@@ -5,6 +5,7 @@ import (
 	"go.temporal.io/server/chasm"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 )
@@ -28,10 +29,14 @@ var OperationContextKey = operationContextKeyType{}
 // DestinationBlockedFn reports whether the outbound queue is blocking an endpoint.
 type DestinationBlockedFn func(namespaceID string, destination string) bool
 
+// DestinationThrottledFn reports whether the caller RPS budget is limiting a destination.
+type DestinationThrottledFn func(namespaceName namespace.Name, destination string) bool
+
 // OperationContext holds dependencies injected into the chasm.Context for use by Operation methods.
 type OperationContext struct {
-	DestinationBlocked DestinationBlockedFn
-	MetricTagConfig    dynamicconfig.TypedPropertyFn[NexusMetricTagConfig]
+	DestinationBlocked   DestinationBlockedFn
+	DestinationThrottled DestinationThrottledFn
+	MetricTagConfig      dynamicconfig.TypedPropertyFn[NexusMetricTagConfig]
 }
 
 // Library registers the Nexus operation components and tasks. The history service builds it with newLibrary, which
@@ -41,8 +46,10 @@ type OperationContext struct {
 type Library struct {
 	chasm.UnimplementedLibrary
 
-	destinationBlocked DestinationBlockedFn
-	metricTagConfig    dynamicconfig.TypedPropertyFn[NexusMetricTagConfig]
+	config               *Config
+	destinationBlocked   DestinationBlockedFn
+	destinationThrottled DestinationThrottledFn
+	metricTagConfig      dynamicconfig.TypedPropertyFn[NexusMetricTagConfig]
 
 	handler *handler
 
@@ -59,6 +66,7 @@ type Library struct {
 type libraryParams struct {
 	fx.In
 
+	Config                                     *Config
 	Handler                                    *handler
 	OperationBackoffTaskHandler                *operationBackoffTaskHandler
 	OperationInvocationTaskHandler             *operationInvocationTaskHandler
@@ -69,15 +77,18 @@ type libraryParams struct {
 	CancellationBackoffTaskHandler             *cancellationBackoffTaskHandler
 	DynamicConfig                              *dynamicconfig.Collection
 	DestinationBlocked                         DestinationBlockedFn
+	DestinationThrottled                       DestinationThrottledFn `optional:"true"`
 }
 
 func newLibrary(params libraryParams) *Library {
 	return &Library{
-		metricTagConfig:                            MetricTagConfiguration.Get(params.DynamicConfig),
-		destinationBlocked:                         params.DestinationBlocked,
-		handler:                                    params.Handler,
-		operationBackoffTaskHandler:                params.OperationBackoffTaskHandler,
-		operationInvocationTaskHandler:             params.OperationInvocationTaskHandler,
+		config:                         params.Config,
+		metricTagConfig:                MetricTagConfiguration.Get(params.DynamicConfig),
+		destinationBlocked:             params.DestinationBlocked,
+		destinationThrottled:           params.DestinationThrottled,
+		handler:                        params.Handler,
+		operationBackoffTaskHandler:    params.OperationBackoffTaskHandler,
+		operationInvocationTaskHandler: params.OperationInvocationTaskHandler,
 		operationScheduleToCloseTimeoutTaskHandler: params.OperationScheduleToCloseTimeoutTaskHandler,
 		operationScheduleToStartTimeoutTaskHandler: params.OperationScheduleToStartTimeoutTaskHandler,
 		operationStartToCloseTimeoutTaskHandler:    params.OperationStartToCloseTimeoutTaskHandler,
@@ -98,6 +109,9 @@ func (l *Library) Components() []*chasm.RegistrableComponent {
 		chasm.NewRegistrableComponent[*Operation](
 			componentName,
 			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_NEXUS_OPERATION),
+			chasm.WithRecordPrincipals(func(ns *namespace.Namespace) bool {
+				return l.config != nil && l.config.EnablePrincipalPropagation != nil && l.config.EnablePrincipalPropagation(ns.Name().String())
+			}),
 			chasm.WithSearchAttributes(
 				EndpointSearchAttribute,
 				ServiceSearchAttribute,
@@ -108,8 +122,9 @@ func (l *Library) Components() []*chasm.RegistrableComponent {
 			chasm.WithBusinessIDAlias("OperationId"),
 			chasm.WithContextValues(map[any]any{
 				OperationContextKey: &OperationContext{
-					MetricTagConfig:    l.metricTagConfig,
-					DestinationBlocked: l.destinationBlocked,
+					MetricTagConfig:      l.metricTagConfig,
+					DestinationBlocked:   l.destinationBlocked,
+					DestinationThrottled: l.destinationThrottled,
 				},
 			}),
 		),

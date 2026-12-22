@@ -157,6 +157,7 @@ func (f *archivalQueueFactory) newScheduledQueue(shard historyi.ShardContext, ex
 		shard.GetTimeSource(),
 		logger,
 		metricsHandler,
+		f.ThrottleState,
 	)
 
 	factory := queues.NewExecutableFactory(
@@ -176,7 +177,8 @@ func (f *archivalQueueFactory) newScheduledQueue(shard historyi.ShardContext, ex
 		f.Config.TaskDLQEnabled,
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
-		f.Config.TaskDLQErrorPattern,
+		f.DLQErrorRuleMatcher,
+		f.ThrottleState,
 	)
 	return queues.NewScheduledQueue(
 		shard,
@@ -206,6 +208,10 @@ func (f *archivalQueueFactory) newScheduledQueue(shard historyi.ShardContext, ex
 			MoveGroupTaskCountBase:              f.Config.QueueMoveGroupTaskCountBase,
 			MoveGroupTaskCountMultiplier:        f.Config.QueueMoveGroupTaskCountMultiplier,
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
+			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
+			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
+			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,
 		logger,

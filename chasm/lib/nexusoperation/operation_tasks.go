@@ -88,7 +88,7 @@ func (h *operationInvocationTaskHandler) Execute(
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			h.logger.Error("endpoint not found while processing invocation task", tag.Error(err))
 			handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
-			result, err := newInvocationResult(nil, handlerErr)
+			result, err := newInvocationResult(nil, nil, handlerErr)
 			if err != nil {
 				return fmt.Errorf("failed to construct invocation result: %w", err)
 			}
@@ -143,7 +143,13 @@ func (h *operationInvocationTaskHandler) Execute(
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(
+		ctx,
+		args.endpointName,
+		args.principal,
+		h.config.EnablePrincipalPropagation(ns.Name().String()),
+	)
+	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 
 	options := nexus.StartOperationOptions{
@@ -192,7 +198,19 @@ func (h *operationInvocationTaskHandler) Execute(
 
 	h.recordCallOutcome(endpoint, startCallOutcomeTag(callCtx, response, callErr), callErr, callDuration, failureSource, traceCtx)
 
-	result, err := newInvocationResult(response, callErr)
+	if h.config.EnableOutboundTaskThrottleController() && h.config.TaskThrottleControllerSettings().Enabled {
+		if retryErr := commonnexus.CallerRPSLimitError(callErr); retryErr != nil {
+			return retryErr
+		}
+	}
+
+	// Handler links are sanitized here, where they enter the system, rather than in saveInvocationResult:
+	// the transition also runs for workflow-scheduled operations via the workflow-backed store.
+	var handlerLinks []*commonpb.Link
+	if callErr == nil && response != nil {
+		handlerLinks = commonnexus.ConvertAndSanitizeHandlerLinks(response.Links, ns.Name().String(), h.linkValidator, h.logger)
+	}
+	result, err := newInvocationResult(response, handlerLinks, callErr)
 	if err != nil {
 		return fmt.Errorf("failed to construct invocation result: %w", err)
 	}
@@ -232,7 +250,7 @@ func (h *operationInvocationTaskHandler) resolveEndpoint(
 	if args.endpointID == "" {
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
 	}
-	return lookupEndpoint(ctx, h.endpointRegistry, ns.ID(), args.endpointID, args.endpointName)
+	return h.lookupEndpoint(ctx, ns, args.endpointID, args.endpointName)
 }
 
 func (h *operationInvocationTaskHandler) validateStartResult(

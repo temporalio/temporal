@@ -2,8 +2,11 @@ package session
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/auth"
 	"go.temporal.io/server/common/config"
@@ -149,20 +152,153 @@ func TestBuildDSN(t *testing.T) {
 	require.Equal(t, "disable", u.Query().Get("sslmode"))
 }
 
-func TestBuildDSN_PasswordEscaping(t *testing.T) {
+func TestBuildDSNUnixSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		addr       string
+		attributes map[string]string
+		wantHost   string
+	}{
+		{name: "SocketDirectory", addr: "/run/postgresql", wantHost: "/run/postgresql"},
+		{name: "CustomDirectory", addr: "/srv/postgres + sockets", wantHost: "/srv/postgres + sockets"},
+		{name: "OverrideDirectory", addr: "/run/postgresql", attributes: map[string]string{"host": "/srv/postgres"}, wantHost: "/srv/postgres"},
+		{name: "LegacyAtWithExplicitHost", addr: "@", attributes: map[string]string{"host": "/srv/postgres"}, wantHost: "/srv/postgres"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.SQL{
+				User:              "temporal",
+				DatabaseName:      "temporal",
+				ConnectProtocol:   "unix",
+				ConnectAddr:       tc.addr,
+				ConnectAttributes: tc.attributes,
+			}
+			dsn, err := buildDSN(cfg, &mockServiceResolver{addr: tc.addr})
+			require.NoError(t, err)
+			parsed, err := pgx.ParseConfig(dsn)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantHost, parsed.Host)
+			require.Equal(t, "temporal", parsed.Database)
+		})
+	}
+}
+
+func TestBuildDSNUnixSocketRequiresDirectory(t *testing.T) {
+	cfg := &config.SQL{ConnectProtocol: "unix", ConnectAddr: "@"}
+	_, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.ErrorContains(t, err, "set connectAddr to the absolute PostgreSQL socket directory, for example /run/postgresql")
+}
+
+func TestBuildDSNUnixSocketHostOverridePreservesPort(t *testing.T) {
+	cfg := &config.SQL{
+		User:              "temporal",
+		DatabaseName:      "temporal",
+		ConnectProtocol:   "unix",
+		ConnectAddr:       "localhost:5433",
+		ConnectAttributes: map[string]string{"host": "/srv/postgres"},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.Equal(t, "/srv/postgres", parsed.Host)
+	require.Equal(t, uint16(5433), parsed.Port)
+}
+
+func TestBuildDSNPreservesPGXPassword(t *testing.T) {
+	t.Parallel()
+
+	const password = "p@ss:w/rd& +special"
 	cfg := &config.SQL{
 		User:         "testuser",
-		Password:     "p@ss:w/rd&special",
+		Password:     password,
 		ConnectAddr:  "localhost:5432",
 		DatabaseName: "testdb",
 	}
-	mockResolver := &mockServiceResolver{addr: "localhost:5432"}
-	result, err := buildDSN(cfg, mockResolver)
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
 	require.NoError(t, err)
-	parsed, err := url.Parse(result)
+
+	parsed, err := pgx.ParseConfig(dsn)
 	require.NoError(t, err)
-	password, _ := parsed.User.Password()
-	require.Equal(t, "p@ss:w/rd&special", password, "password should be properly escaped and parsed")
+	require.Equal(t, password, parsed.Password)
+}
+
+func TestBuildDSNPreservesPGXDatabaseName(t *testing.T) {
+	t.Parallel()
+
+	const databaseName = " temporal db "
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "LiteralSpaces", input: databaseName},
+		{name: "PercentEncodedSpaces", input: "%20temporal%20db%20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.SQL{
+				User:         "testuser",
+				ConnectAddr:  "localhost:5432",
+				DatabaseName: tc.input,
+			}
+			dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+			require.NoError(t, err)
+
+			parsed, err := pgx.ParseConfig(dsn)
+			require.NoError(t, err)
+			require.Equal(t, databaseName, parsed.Database)
+		})
+	}
+}
+
+func TestBuildDSNPreservesPGXConnectAttributes(t *testing.T) {
+	t.Parallel()
+
+	const options = "-c statement_timeout=5000"
+	const applicationName = "Temporal + PostgreSQL"
+	cfg := &config.SQL{
+		User:         "testuser",
+		DatabaseName: "testdb",
+		ConnectAddr:  "localhost:5432",
+		ConnectAttributes: map[string]string{
+			"application_name": applicationName,
+			"options":          options,
+		},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.Equal(t, options, parsed.RuntimeParams["options"])
+	require.Equal(t, applicationName, parsed.RuntimeParams["application_name"])
+}
+
+func TestBuildDSNPreservesPGXTLSCAFile(t *testing.T) {
+	t.Parallel()
+
+	ca, err := os.ReadFile("../../../../../auth/testdata/ca.crt")
+	require.NoError(t, err)
+	caFile := filepath.Join(t.TempDir(), "root + ca.crt")
+	require.NoError(t, os.WriteFile(caFile, ca, 0600))
+
+	cfg := &config.SQL{
+		User:         "testuser",
+		ConnectAddr:  "localhost:5432",
+		DatabaseName: "testdb",
+		TLS: &auth.TLS{
+			Enabled:                true,
+			EnableHostVerification: true,
+			CaFile:                 caFile,
+		},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.NotNil(t, parsed.TLSConfig)
+	require.NotNil(t, parsed.TLSConfig.RootCAs)
 }
 
 func TestBuildDSNAttr_TLSKeyFileWithoutCertFile_ReturnsError(t *testing.T) {

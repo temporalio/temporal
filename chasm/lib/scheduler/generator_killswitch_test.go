@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/common/clock"
@@ -40,6 +41,7 @@ func TestGeneratorJitterFixKillswitch(t *testing.T) {
 			processor := scheduler.NewSpecProcessor(config, metrics.NoopMetricsHandler,
 				testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly), newLegacySpecBuilder(0, 0))
 			schedule := defaultSchedule()
+			schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL
 			schedule.Spec.Interval[0].Interval = durationpb.New(15 * time.Minute)
 			schedule.Spec.Jitter = durationpb.New(10 * time.Minute)
 			env := newSchedulerTestEngine(t, schedule, withEngineTimeSource(ts), withEngineSpecProcessor(processor))
@@ -82,8 +84,7 @@ func TestGeneratorJitterFixKillswitch(t *testing.T) {
 				}))
 			}
 
-			// CHASM validates and executes the original timer. Disabling the fix
-			// reproduces the old skip, while task completion still invalidates it.
+			// Disabling the fix reproduces the old skip, while task completion still invalidates the timer.
 			ts.Update(fire)
 			for range 2 {
 				_, err := env.engine.FirePureTasks(env.rootRef, fire)
@@ -95,8 +96,7 @@ func TestGeneratorJitterFixKillswitch(t *testing.T) {
 				}))
 			}
 
-			// Re-enable without rewriting state. The next eligible slot still
-			// fires once; a slot skipped while disabled cannot be recovered.
+			// A slot skipped while disabled cannot be recovered.
 			tweakables.EnableGeneratorJitterFix = true
 			ts.Update(followingFire)
 			for range 2 {

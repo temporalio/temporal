@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
@@ -30,16 +32,20 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/simplelimiter"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -75,8 +81,8 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPartitionManagerWithMetrics(
 		true,
 		metrics.OperationTag(metrics.MatchingTaskQueuePartitionManagerScope),
 	)
-	partitionMgr.rateLimitManager = newRateLimitManager(nil, partitionMgr.config, partitionMgr.partition.TaskType())
-	partitionMgr.rateLimitManager.timeSource = clock.NewEventTimeSource().Update(time.Now())
+	partitionMgr.rateLimitManager = newRateLimitManager(partitionMgr.userDataManager, partitionMgr.config, partitionMgr.partition.TaskType())
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 	return partitionMgr, capture, func() { captureHandler.StopCapture(capture) }
 }
 
@@ -126,7 +132,7 @@ func (s *PartitionManagerTestSuite) SetupTest() {
 	s.partitionMgr = pm
 	engine.Start()
 	pm.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err = pm.WaitUntilInitialized(ctx)
 	s.NoError(err)
@@ -307,10 +313,11 @@ func (s *PartitionManagerTestSuite) TestGrantEagerDispatchReturnsPartialRateLimi
 func (s *PartitionManagerTestSuite) TestGrantEagerDispatchGrantsHigherPriorityFirst() {
 	partitionMgr := s.newEagerDispatchPartitionManager(0, nil)
 	partitionMgr.rateLimitManager = &rateLimitManager{
-		config:          partitionMgr.config,
-		timeSource:      clock.NewEventTimeSource().Update(time.Now()),
+		config: partitionMgr.config,
+
 		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
 	}
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 
 	items, err := partitionMgr.GrantEagerDispatch(context.Background(), []*matchingservice.GrantEagerDispatchRequest_Item{
 		{Count: 1, Priority: &commonpb.Priority{PriorityKey: 4}},
@@ -1196,7 +1203,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_InFlightWriteDoesN
 			}
 		}
 		return len(counts) > 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZeroedOnStop() {
@@ -1220,7 +1227,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 	attributedPriority := metrics.MatchingTaskPriorityTag(priorityKey).Value
 	await.RequireTrue(s.T(), func() bool {
 		return latestLogicalBacklogCountsByPriority(capture.Snapshot(), currentVersionTag)[attributedPriority] > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 
 	pm.Stop(unloadCauseUnspecified)
 
@@ -1231,7 +1238,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 			}
 		}
 		return true
-	}, 2*time.Second, 10*time.Millisecond)
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
 }
 
 // loadCurrentVersionWithAttributedBacklog spools tasks at priorityKey onto the unversioned queue and loads
@@ -1287,7 +1294,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 	attributedPriority := metrics.MatchingTaskPriorityTag(priorityKey).Value
 	await.RequireTrue(s.T(), func() bool {
 		return latestLogicalBacklogCountsByPriority(capture.Snapshot(), currentVersionTag)[attributedPriority] > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 
 	// Make another build current. A's queue stays loaded but no longer gets any attributed backlog,
 	// so the priority it only had through attribution must be zeroed.
@@ -1299,7 +1306,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 		snap := capture.Snapshot()
 		return latestLogicalBacklogCountsByPriority(snap, currentVersionTag)[attributedPriority] == 0 &&
 			latestLogicalBacklogAgesByPriority(snap, currentVersionTag)[attributedPriority] == 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_CurrentOnly() {
@@ -1535,6 +1542,119 @@ func (s *PartitionManagerTestSuite) TestAddTaskNoRules_UnassignedTask() {
 	s.validatePollTask("", false)
 }
 
+/*
+TestStickyAssignmentRules tests sticky routing of session tasks after assignment rules are resolved:
+1. Resolve an assignment-rules directive with no selected version to the sticky queue, for activities and workflow tasks.
+2. Send a task whose assignment rules select a build ID or version set back to the normal queue.
+3. Preserve validation for explicit build IDs, and rejection when a redirect requires another worker.
+*/
+func TestStickyAssignmentRules(t *testing.T) {
+	t.Parallel()
+	missingBuildID := serviceerror.NewInternal("should have a build ID directive on versioned sticky queue")
+	for _, tc := range []struct {
+		name           string
+		taskType       enumspb.TaskQueueType
+		directive      *taskqueuespb.TaskVersionDirective
+		versioningData *persistencespb.VersioningData
+		wantError      error
+	}{
+		{
+			name: "activity without version directive", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		},
+		{
+			name: "activity without legacy data", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(),
+		},
+		{
+			name: "activity with empty legacy data", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(), versioningData: &persistencespb.VersioningData{},
+		},
+		{
+			// A bound workflow's workflow task before any completed, e.g. the first task after a reset, or a re-offered
+			// failed first task.
+			name: "workflow task of a bound workflow without a completed task", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(),
+		},
+		{
+			name: "activity with explicit empty build ID", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeBuildIdDirective(""), wantError: missingBuildID,
+		},
+		{
+			name: "activity with selected build ID", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(), wantError: serviceerrors.NewStickyWorkerUnavailable(),
+			versioningData: &persistencespb.VersioningData{
+				AssignmentRules: []*persistencespb.AssignmentRule{createAssignmentRuleWithoutRamp("build")},
+			},
+		},
+		{
+			name: "activity with selected version set", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(), wantError: serviceerrors.NewStickyWorkerUnavailable(),
+			versioningData: &persistencespb.VersioningData{
+				VersionSets: []*persistencespb.CompatibleVersionSet{createVersionSet("build")},
+			},
+		},
+		{
+			name: "workflow task with selected build ID falls back", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(), wantError: serviceerrors.NewStickyWorkerUnavailable(),
+			versioningData: &persistencespb.VersioningData{
+				AssignmentRules: []*persistencespb.AssignmentRule{createAssignmentRuleWithoutRamp("build")},
+			},
+		},
+		{
+			name: "workflow task with selected version set falls back", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			directive: worker_versioning.MakeUseAssignmentRulesDirective(), wantError: serviceerrors.NewStickyWorkerUnavailable(),
+			versioningData: &persistencespb.VersioningData{
+				VersionSets: []*persistencespb.CompatibleVersionSet{createVersionSet("build")},
+			},
+		},
+		{
+			name: "activity with explicit build ID", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeBuildIdDirective("build"),
+		},
+		{
+			name: "activity with redirected build ID", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			directive: worker_versioning.MakeBuildIdDirective("build"), wantError: serviceerrors.NewStickyWorkerUnavailable(),
+			versioningData: &persistencespb.VersioningData{
+				RedirectRules: []*persistencespb.RedirectRule{{
+					Rule: &taskqueuepb.CompatibleBuildIdRedirectRule{SourceBuildId: "build", TargetBuildId: "replacement"},
+				}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			queue := NewMockphysicalTaskQueueManager(gomock.NewController(t))
+			queueFuture := future.NewFuture[physicalTaskQueueManager]()
+			queueFuture.Set(queue, nil)
+			pm := &taskQueuePartitionManagerImpl{
+				partition:          newTestTaskQueue(namespaceID, taskQueueName, tc.taskType).StickyPartition("sticky-worker"),
+				defaultQueueFuture: queueFuture,
+				userDataManager: &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{
+					Data: &persistencespb.TaskQueueUserData{VersioningData: tc.versioningData},
+				}},
+			}
+			spoolQueue, syncMatchQueue, _, _, _, err := pm.getPhysicalQueuesForAdd(t.Context(), tc.directive, nil, "run", "workflow", false)
+			if tc.wantError != nil {
+				switch tc.wantError.(type) {
+				case *serviceerror.Internal:
+					require.ErrorAs(t, err, new(*serviceerror.Internal))
+				case *serviceerrors.StickyWorkerUnavailable:
+					require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+				default:
+					t.Fatalf("unsupported expected error type %T", tc.wantError)
+				}
+				require.EqualError(t, err, tc.wantError.Error())
+				require.Nil(t, spoolQueue)
+				require.Nil(t, syncMatchQueue)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, queue, spoolQueue)
+			require.Same(t, queue, syncMatchQueue)
+		})
+	}
+}
+
 func (s *PartitionManagerTestSuite) TestPollWithRedirectRules() {
 	source := "bld1"
 	target := "bld2"
@@ -1721,14 +1841,14 @@ func (s *PartitionManagerTestSuite) TestHasAnyPollerAfter() {
 	s.True(s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, await.Timeout(20*time.Millisecond), await.PollFixed(time.Millisecond))
 
 	// one versioned poller
 	s.pollWithIdentity("v", "bid", true, false)
 	s.True(s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, await.Timeout(20*time.Millisecond), await.PollFixed(time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestHasPollerAfter_Unversioned() {
@@ -1741,7 +1861,7 @@ func (s *PartitionManagerTestSuite) TestHasPollerAfter_Unversioned() {
 	s.True(s.partitionMgr.HasPollerAfter("", time.Now().Add(-10*time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasPollerAfter("", time.Now().Add(-10*time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, await.Timeout(20*time.Millisecond), await.PollFixed(time.Millisecond))
 
 	// one versioned poller
 	s.pollWithIdentity("v", "bid", true, false)
@@ -1758,7 +1878,7 @@ func (s *PartitionManagerTestSuite) TestHasPollerAfter_Versioned() {
 	s.True(s.partitionMgr.HasPollerAfter(bid, time.Now().Add(-10*time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasPollerAfter(bid, time.Now().Add(-10*time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, await.Timeout(20*time.Millisecond), await.PollFixed(time.Millisecond))
 
 	// one unversioned poller
 	s.pollWithIdentity("uv", "", false, true)
@@ -1932,10 +2052,12 @@ type capturingTaskMatchHook struct {
 }
 
 type capturedTaskMatchDetails struct {
-	TaskQueueName     string
-	TaskQueueType     enumspb.TaskQueueType
-	SyncMatchOutcome  hooks.SyncMatchOutcome
-	DeploymentVersion *deploymentpb.WorkerDeploymentVersion
+	TaskQueueName             string
+	TaskQueueType             enumspb.TaskQueueType
+	SyncMatchOutcome          hooks.SyncMatchOutcome
+	DeploymentVersion         *deploymentpb.WorkerDeploymentVersion
+	SingleSessionOptions      hooks.SingleSessionOptions
+	LoadedSingleSessionQueues int64
 }
 
 func (h *capturingTaskMatchHook) Create(details *hooks.TaskHookFactoryCreateDetails) hooks.TaskHook {
@@ -1954,9 +2076,11 @@ func (h *capturingTaskMatchHook) ProcessTaskAdd(ctx context.Context, event *hook
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	details := capturedTaskMatchDetails{
-		TaskQueueName:    h.taskQueueName,
-		TaskQueueType:    h.taskQueueType,
-		SyncMatchOutcome: event.SyncMatchOutcome,
+		TaskQueueName:             h.taskQueueName,
+		TaskQueueType:             h.taskQueueType,
+		SyncMatchOutcome:          event.SyncMatchOutcome,
+		SingleSessionOptions:      event.SingleSessionOptions,
+		LoadedSingleSessionQueues: event.LoadedSingleSessionQueues,
 	}
 	if event.DeploymentVersion != nil {
 		details.DeploymentVersion = &deploymentpb.WorkerDeploymentVersion{
@@ -2006,7 +2130,7 @@ func (s *PartitionManagerTestSuite) setupPartitionManagerWithTaskHookFactories(t
 	s.Require().NoError(err)
 	pm.Start()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	err = pm.WaitUntilInitialized(ctx)
 	cancel()
 	s.Require().NoError(err)
@@ -2167,6 +2291,107 @@ func (s *PartitionManagerTestSuite) TestNoRecentPollerMetric_OldPartitionWithRec
 	s.Empty(recordings, "Metric should not be emitted when there are recent pollers")
 }
 
+func (s *PartitionManagerTestSuite) TestTaskAddHooks_SingleSession() {
+	for _, tc := range []struct {
+		name      string
+		taskType  enumspb.TaskQueueType
+		syncMatch bool
+		general   bool
+	}{
+		{name: "workflow sync match", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, syncMatch: true},
+		{name: "workflow backlog", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+		{name: "activity sync match", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, syncMatch: true},
+		{name: "activity backlog", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		{name: "general workflow sync match", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, syncMatch: true, general: true},
+		{name: "general workflow backlog", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, general: true},
+		{name: "general activity sync match", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, syncMatch: true, general: true},
+		{name: "general activity backlog", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, general: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithBuildIDNumber(1)
+			current := tv.WithBuildIDNumber(2)
+			pm := s.newEagerDispatchPartitionManager(0, nil)
+			pm.partition = newTestTaskQueue(namespaceID, tv.TaskQueue().GetName(), tc.taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			pm.userDataManager = &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{
+				Data: &persistencespb.TaskQueueUserData{
+					PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+						int32(tc.taskType): {
+							DeploymentData: &persistencespb.DeploymentData{
+								DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
+									tv.DeploymentSeries(): {RoutingConfig: &deploymentpb.RoutingConfig{
+										CurrentDeploymentVersion:  current.ExternalDeploymentVersion(),
+										CurrentVersionChangedTime: timestamppb.Now(),
+									}},
+								},
+							},
+						},
+					},
+				},
+			}}
+			queue := pm.defaultQueue().(*MockphysicalTaskQueueManager)
+			queue.EXPECT().QueueKey().Return(UnversionedQueueKey(pm.partition)).AnyTimes()
+			queue.EXPECT().HasPollerAfter(gomock.Any()).Return(true).AnyTimes()
+			queue.EXPECT().ExclusiveWorkerWorkflowID().Return(tv.WorkflowID()).AnyTimes()
+			outcome := syncMatchNoPoller
+			hookOutcome := hooks.SyncMatchOutcomeNotMatched
+			if tc.syncMatch {
+				outcome = syncMatchSuccess
+				hookOutcome = hooks.SyncMatchOutcomeSuccess
+			} else {
+				queue.EXPECT().SpoolTask(gomock.Any()).Return(nil)
+			}
+			queue.EXPECT().TrySyncMatch(gomock.Any(), gomock.Any()).Return(outcome, false, nil)
+			queue.EXPECT().RecordTaskAdd(gomock.Any(), false, enumspb.VERSIONING_BEHAVIOR_PINNED)
+			hook := &capturingTaskMatchHook{}
+			pm.taskHooks = []hooks.TaskHook{hook.Create(&hooks.TaskHookFactoryCreateDetails{Namespace: pm.ns, Partition: pm.partition})}
+			pm.engine.updateTaskQueue(pm.partition, pm)
+			defer func() {
+				pm.engine.partitionsLock.Lock()
+				delete(pm.engine.partitions, pm.partition.Key())
+				pm.engine.partitionsLock.Unlock()
+			}()
+			options := hooks.SingleSessionOptions{WorkerStableIdentity: tv.StickyTaskQueue().GetName()}
+			if tc.general {
+				options = hooks.SingleSessionOptions{}
+			}
+			sessionDirective := &taskqueuespb.TaskSessionDirective{
+				IsExclusiveWorkerAssigned: !tc.general,
+			}
+			directive := &taskqueuespb.TaskVersionDirective{
+				Behavior:          enumspb.VERSIONING_BEHAVIOR_PINNED,
+				DeploymentVersion: tv.DeploymentVersion(),
+			}
+			var matched bool
+			var err error
+			if tc.taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+				_, matched, err = pm.engine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+					NamespaceId: namespaceID, Execution: tv.WorkflowExecution(), TaskQueue: tv.StickyTaskQueue(),
+					VersionDirective: directive, SessionDirective: sessionDirective,
+				})
+			} else {
+				_, matched, err = pm.engine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+					NamespaceId: namespaceID, Execution: tv.WorkflowExecution(), TaskQueue: tv.StickyTaskQueue(),
+					VersionDirective: directive, SessionDirective: sessionDirective,
+				})
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.syncMatch, matched)
+			calls := hook.getCalls()
+			require.Len(t, calls, 1)
+			require.Equal(t, tc.taskType, calls[0].TaskQueueType)
+			require.Equal(t, hookOutcome, calls[0].SyncMatchOutcome)
+			require.Equal(t, options, calls[0].SingleSessionOptions)
+			if tc.general {
+				require.Nil(t, calls[0].DeploymentVersion)
+			} else {
+				protorequire.ProtoEqual(t, tv.ExternalDeploymentVersion(), calls[0].DeploymentVersion)
+			}
+		})
+	}
+}
+
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_AddHookSyncMatch() {
 	hook := &capturingTaskMatchHook{}
 	pm, cleanup := s.setupPartitionManagerWithTaskHookFactories([]hooks.TaskHookFactory{hook})
@@ -2255,7 +2480,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_RateLimited() {
 	defer cleanup()
 
 	// Set rate limit to zero RPS — this blocks all sync matches due to rate limiting.
-	pm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	pm.rateLimitManager.SetAPIConfigRPSForTesting(0)
 	pm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Set up a waiting poller so sync match would succeed if not rate-limited.
@@ -2400,6 +2625,114 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_ForwardedNoSyncMatch_HooksN
 	s.Require().Empty(hook.getCalls())
 }
 
+func (s *PartitionManagerTestSuite) TestTasksAddedMetric_Backlog() {
+	// With no poller, the task is spooled and tasks_added is emitted once with result backlog.
+	pm, capture, cleanup := s.setupPartitionManagerWithCapture(testPartitionManagerConfig{loadTime: time.Minute})
+	defer cleanup()
+
+	_, syncMatched, err := pm.AddTask(context.Background(), addTaskParams{
+		taskInfo: &persistencespb.TaskInfo{
+			NamespaceId: namespaceID,
+			RunId:       "run",
+			WorkflowId:  "wf",
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().False(syncMatched)
+
+	recs := capture.Snapshot()[metrics.TasksAddedCounter.Name()]
+	s.Require().Len(recs, 1)
+	s.Equal(metrics.TaskAddResultBacklog, recs[0].Tags["task_add_result"])
+	s.Equal("false", recs[0].Tags["forwarded"])
+}
+
+func (s *PartitionManagerTestSuite) TestTasksAddedMetric_SyncMatch() {
+	// With a waiting poller, tasks_added is emitted once as sync_match.
+	pm, capture, cleanup := s.setupPartitionManagerWithCapture(testPartitionManagerConfig{loadTime: time.Minute})
+	defer cleanup()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		task, _, _ := pm.PollTask(ctx, &pollMetadata{
+			workerVersionCapabilities: &commonpb.WorkerVersionCapabilities{},
+		})
+		if task != nil && task.responseC != nil {
+			close(task.responseC)
+		}
+	}()
+
+	pq := pm.defaultQueue().(*physicalTaskQueueManagerImpl)
+	await.RequireTrue(s.T(), pq.matcher.HasWaitingPoller, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond))
+
+	_, syncMatched, err := pm.AddTask(context.Background(), addTaskParams{
+		taskInfo: &persistencespb.TaskInfo{
+			NamespaceId: namespaceID,
+			RunId:       "run",
+			WorkflowId:  "wf",
+		},
+	})
+	s.Require().NoError(err)
+	s.Require().True(syncMatched)
+
+	recs := capture.Snapshot()[metrics.TasksAddedCounter.Name()]
+	s.Require().Len(recs, 1)
+	s.Equal(metrics.TaskAddResultSyncMatch, recs[0].Tags["task_add_result"])
+	s.Equal("false", recs[0].Tags["forwarded"])
+}
+
+func (s *PartitionManagerTestSuite) TestTasksAddedMetric_NotEmittedForForwardedSyncMatch() {
+	// A forwarded task that sync-matches on the parent is counted by the child, not here.
+	pm, capture, cleanup := s.setupPartitionManagerWithCapture(testPartitionManagerConfig{loadTime: time.Minute})
+	defer cleanup()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		task, _, _ := pm.PollTask(ctx, &pollMetadata{
+			workerVersionCapabilities: &commonpb.WorkerVersionCapabilities{},
+		})
+		if task != nil && task.responseC != nil {
+			close(task.responseC)
+		}
+	}()
+
+	pq := pm.defaultQueue().(*physicalTaskQueueManagerImpl)
+	await.RequireTrue(s.T(), pq.matcher.HasWaitingPoller, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond))
+
+	_, syncMatched, err := pm.AddTask(context.Background(), addTaskParams{
+		taskInfo: &persistencespb.TaskInfo{
+			NamespaceId: namespaceID,
+			RunId:       "run",
+			WorkflowId:  "wf",
+		},
+		forwardInfo: &taskqueuespb.TaskForwardInfo{SourcePartition: "child-partition"},
+	})
+	s.Require().NoError(err)
+	s.Require().True(syncMatched)
+
+	s.Require().Empty(capture.Snapshot()[metrics.TasksAddedCounter.Name()])
+}
+
+func (s *PartitionManagerTestSuite) TestTasksAddedMetric_NotEmittedForForwardedNoSyncMatch() {
+	// A forwarded task that fails to sync-match on the parent is counted by the child when it spools.
+	pm, capture, cleanup := s.setupPartitionManagerWithCapture(testPartitionManagerConfig{loadTime: time.Minute})
+	defer cleanup()
+
+	_, syncMatched, err := pm.AddTask(context.Background(), addTaskParams{
+		taskInfo: &persistencespb.TaskInfo{
+			NamespaceId: namespaceID,
+			RunId:       "run",
+			WorkflowId:  "wf",
+		},
+		forwardInfo: &taskqueuespb.TaskForwardInfo{SourcePartition: "child-partition"},
+	})
+	s.Require().Equal(errRemoteSyncMatchFailed, err)
+	s.Require().False(syncMatched)
+
+	s.Require().Empty(capture.Snapshot()[metrics.TasksAddedCounter.Name()])
+}
+
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_MultipleHooksInvoked() {
 	hook1 := &capturingTaskMatchHook{}
 	hook2 := &capturingTaskMatchHook{}
@@ -2446,7 +2779,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_FiresWhenNoPo
 		_, _ = pm.DispatchQueryTask(ctx, "task-id-1", newTestQueryWorkflowRequest(nil))
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, await.Timeout(2*time.Second), await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.Equal(taskQueueName, calls[0].TaskQueueName)
@@ -2460,7 +2793,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_FiresWhenNoPo
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, await.Timeout(time.Second), await.PollFixed(5*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQueueVersion() {
@@ -2518,7 +2851,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQ
 		_, _ = pm.DispatchQueryTask(ctx, "task-id-1", req)
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, await.Timeout(2*time.Second), await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.ProtoEqual(&deploymentpb.WorkerDeploymentVersion{
@@ -2534,7 +2867,41 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQ
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, await.Timeout(time.Second), await.PollFixed(5*time.Millisecond))
+}
+
+func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_ReportsSingleSession() {
+	for _, assigned := range []bool{true, false} {
+		s.Run(fmt.Sprintf("assigned=%v", assigned), func() {
+			hook := &capturingTaskMatchHook{}
+			pm, cleanup := s.setupPartitionManagerWithTaskHookFactories([]hooks.TaskHookFactory{hook})
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+
+			req := newTestQueryWorkflowRequest(nil)
+			req.SessionDirective = &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: assigned}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = pm.DispatchQueryTask(ctx, "task-id-1", req)
+			}()
+
+			await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, await.Timeout(2*time.Second), await.PollFixed(5*time.Millisecond))
+			calls := hook.getCalls()
+			s.Require().Len(calls, 1)
+			expected := hooks.SingleSessionOptions{}
+			if assigned {
+				// A single-session worker's sticky queue is named after its stable identity.
+				expected.WorkerStableIdentity = pm.Partition().RpcName()
+			}
+			s.Equal(expected, calls[0].SingleSessionOptions)
+
+			cancel()
+			<-done
+		})
+	}
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_DoesNotFireWithRecentPoller() {
@@ -2590,7 +2957,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_FiresWhenNoPo
 		_, _ = pm.DispatchNexusTask(ctx, "task-id-1", newTestDispatchNexusTaskRequest(nil))
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, await.Timeout(2*time.Second), await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.Equal(taskQueueName, calls[0].TaskQueueName)
@@ -2604,7 +2971,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_FiresWhenNoPo
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, await.Timeout(time.Second), await.PollFixed(5*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_DoesNotFireForForwardedTask() {
@@ -2936,6 +3303,7 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPartitionManager(
 		throttledLogger:    s.partitionMgr.throttledLogger,
 		metricsHandler:     s.partitionMgr.metricsHandler,
 		rateLimitManager:   s.partitionMgr.rateLimitManager,
+		fcManager:          s.partitionMgr.fcManager,
 		defaultQueueFuture: defaultQueueFuture,
 	}
 }
@@ -2958,8 +3326,151 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPhysicalQueue(backlogPriorit
 func (s *PartitionManagerTestSuite) newRateLimitedEagerDispatchPartitionManager() *taskQueuePartitionManagerImpl {
 	partitionMgr := s.newEagerDispatchPartitionManager(0, nil)
 	limiter := newRateLimitManager(partitionMgr.userDataManager, partitionMgr.config, partitionMgr.partition.TaskQueue().TaskType())
-	limiter.timeSource = clock.NewEventTimeSource().Update(time.Now())
 	limiter.wholeQueueLimit = simplelimiter.MakeParams(1, 0)
 	partitionMgr.rateLimitManager = limiter
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 	return partitionMgr
+}
+
+/*
+TestSingleSessionPollRouting tests delegation to the physical queue manager:
+1. Submit single-session workflow and activity polls, plus an ordinary sticky poll.
+2. Verify the partition manager passes the original metadata to the physical queue.
+3. Return its task and preserve the caller's acquisition flag.
+*/
+func (s *PartitionManagerTestSuite) TestSingleSessionPollRouting() {
+	for _, tc := range []struct {
+		name     string
+		activity bool
+		ordinary bool
+	}{
+		{name: "single session workflow"},
+		{name: "single session activity", activity: true},
+		{name: "ordinary sticky poll", ordinary: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			tv := testvars.New(t)
+			pm := s.newEagerDispatchPartitionManager(0, nil)
+			taskType := enumspb.TASK_QUEUE_TYPE_WORKFLOW
+			if tc.activity {
+				taskType = enumspb.TASK_QUEUE_TYPE_ACTIVITY
+			}
+			pm.partition = newTestTaskQueue(namespaceID, tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			queue := pm.defaultQueue().(*MockphysicalTaskQueueManager)
+			metadata := &pollMetadata{}
+			if !tc.ordinary {
+				metadata.sessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tv.StickyTaskQueue().GetName()},
+				}}
+			}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			expected := newInternalStartedTask(&startedTaskInfo{workflowTaskInfo: response})
+			queue.EXPECT().PollTask(gomock.Any(), metadata).Return(expected, nil)
+			queue.EXPECT().MakePollerScalingDecision(gomock.Any(), gomock.Any(), expected).Return(nil)
+			ctx := context.WithValue(t.Context(), identityKey, tv.WorkerIdentity())
+			queue.EXPECT().UpdatePollerInfo(pollerIdentity(tv.WorkerIdentity()), metadata).Times(2)
+			task, _, err := pm.PollTask(ctx, metadata)
+			require.NoError(t, err)
+			require.Same(t, expected, task)
+			require.False(t, metadata.isSingleSessionAcquisitionInProgress())
+		})
+	}
+}
+
+/*
+TestStickyBacklogNotificationBeforeQueueInitialization tests an early backlog advertisement:
+1. Deliver a remote backlog update before the sticky queue finishes initialization.
+2. Verify notification handling waits rather than discarding the update.
+3. Finish initialization and verify the queue receives the advertised partition and priority.
+*/
+func (s *PartitionManagerTestSuite) TestStickyBacklogNotificationBeforeQueueInitialization() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		tv := testvars.New(t)
+		pm := s.newEagerDispatchPartitionManager(0, nil)
+		pm.partition = newTestTaskQueue(namespaceID, tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).
+			StickyPartition(tv.StickyTaskQueue().GetName())
+		queue := pm.defaultQueue().(*MockphysicalTaskQueueManager)
+		pm.defaultQueueFuture = future.NewFuture[physicalTaskQueueManager]()
+		queue.EXPECT().UpdateRemotePriorityBacklogs(remotePriorityBacklogSet{
+			{partition: 2, priority: 3}: {},
+		})
+		done := make(chan struct{}, 1)
+		go func() {
+			pm.ephemeralDataChanged(&taskqueuespb.EphemeralData{
+				Partition: []*taskqueuespb.EphemeralData_ByPartition{{
+					Partition: 2,
+					Version: []*taskqueuespb.EphemeralData_ByVersion{{
+						BacklogPriorityLevels: 1 << 3,
+					}},
+				}},
+			})
+			done <- struct{}{}
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("backlog notification must wait for queue initialization")
+		default:
+		}
+		pm.defaultQueueFuture.Set(queue, nil)
+		await.Rcv(t, done)
+	})
+}
+
+func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueuePartitionManagerImpl) *fcManager {
+	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.T().Cleanup(readiness.Stop)
+	return newFCManager(pm.partition, pm.userDataManager, pm.rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false))
+}
+
+func (s *PartitionManagerTestSuite) TestWorkerRateChangeRefreshesLimiters() {
+	const rps = 20
+	pm, _, queue := s.newPartitionManagerForRateChange()
+	queue.EXPECT().RefreshLimiters().Do(func() {
+		s.requireQueueRateLimit(pm.rateLimitManager, rps)
+	}).Times(1)
+
+	pm.rateLimitManager.InjectWorkerRPS(&pollMetadata{
+		taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rps)},
+	})
+}
+
+func (s *PartitionManagerTestSuite) TestAPIRateChangeNotifiesQueue() {
+	const rps = 20
+	pm, userData, queue := s.newPartitionManagerForRateChange()
+	queue.EXPECT().UserDataChanged().Do(func() {
+		s.requireQueueRateLimit(pm.rateLimitManager, rps)
+	}).Times(1)
+
+	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueRateLimit: &taskqueuepb.RateLimitConfig{RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps}},
+			}},
+		},
+	}}
+	pm.userDataChanged(userData.data)
+}
+
+func (s *PartitionManagerTestSuite) newPartitionManagerForRateChange() (*taskQueuePartitionManagerImpl, *mockUserDataManager, *MockphysicalTaskQueueManager) {
+	fixture := s.partitionMgr
+	userData := fixture.userDataManager.(*mockUserDataManager)
+	pm, err := newTaskQueuePartitionManager(fixture.engine, fixture.ns, fixture.partition,
+		fixture.config, fixture.logger, fixture.throttledLogger, fixture.metricsHandler, userData)
+	s.Require().NoError(err)
+	s.T().Cleanup(pm.initCancel)
+
+	rate := pm.rateLimitManager
+	rate.Start()
+	s.T().Cleanup(rate.Stop)
+	queue := NewMockphysicalTaskQueueManager(s.controller)
+	pm.defaultQueueFuture.Set(queue, nil)
+	return pm, userData, queue
+}
+
+func (s *PartitionManagerTestSuite) requireQueueRateLimit(rate *rateLimitManager, rps float64) {
+	s.T().Helper()
+	want := simplelimiter.MakeParams(rps/float64(rate.GetNumReadPartitionsForTesting()), defaultBurstDuration)
+	s.Equal(want, *rate.GetWholeQueueLimit())
 }

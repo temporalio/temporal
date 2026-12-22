@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -50,6 +49,10 @@ type (
 		GetPriority() ctasks.Priority
 		GetScheduledTime() time.Time
 		SetScheduledTime(time.Time)
+
+		// SetThrottleAdmitted records that the gate issued this dispatch. It is set before the
+		// scheduler handoff, which is what carries it to the worker that reads it.
+		SetThrottleAdmitted(admitted bool)
 	}
 
 	Executor interface {
@@ -152,6 +155,9 @@ type (
 		lastActiveness             bool
 		invalidTask                bool
 		resourceExhaustedCount     int // does NOT include consts.ErrResourceExhaustedBusyWorkflow
+		throttleState              *ThrottleState
+		throttleKey                ThrottleKey
+		throttleAdmitted           bool
 		dlqEnabled                 dynamicconfig.BoolPropertyFn
 		terminalFailureCause       error
 		unexpectedErrorAttempts    int
@@ -159,14 +165,15 @@ type (
 		alertableErrorCauseTag     metrics.Tag
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableParams struct {
+		ThrottleState              *ThrottleState
 		DLQEnabled                 dynamicconfig.BoolPropertyFn
 		DLQWriter                  *DLQWriter
 		MaxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		DLQInternalErrors          dynamicconfig.BoolPropertyFn
-		DLQErrorPattern            dynamicconfig.StringPropertyFn
+		DLQErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableOption func(*ExecutableParams)
 
@@ -222,9 +229,6 @@ func NewExecutable(
 		DLQInternalErrors: func() bool {
 			return false
 		},
-		DLQErrorPattern: func() string {
-			return ""
-		},
 	}
 	for _, opt := range opts {
 		opt(&params)
@@ -251,11 +255,12 @@ func NewExecutable(
 		),
 		baseMetricsHandler:         metricsHandler,
 		tracer:                     tracer,
+		throttleState:              params.ThrottleState,
 		dlqWriter:                  params.DLQWriter,
 		dlqEnabled:                 params.DLQEnabled,
 		maxUnexpectedErrorAttempts: params.MaxUnexpectedErrorAttempts,
 		dlqInternalErrors:          params.DLQInternalErrors,
-		dlqErrorPattern:            params.DLQErrorPattern,
+		dlqErrorRuleMatcher:        params.DLQErrorRuleMatcher,
 		alertableErrorCauseTag:     metrics.LastAttemptCauseTag("none"),
 	}
 	e.refreshMetricsHandlers(nil)
@@ -529,9 +534,11 @@ func (e *executableImpl) isExpectedRetryableError(err error) (isRetryable bool, 
 
 		metrics.TaskThrottledCounter.With(e.chasmMetricsHandler).Record(
 			1, metrics.ResourceExhaustedCauseTag(resourceExhaustedErr.Cause))
+		e.reportThrottle(resourceExhaustedErr.Cause, resourceExhaustedErr.Scope)
 		return true, err
 	}
 	e.resourceExhaustedCount = 0
+	e.clearThrottle()
 
 	if _, ok := err.(*serviceerror.NamespaceNotActive); ok {
 		// error is expected when there's namespace failover,
@@ -593,7 +600,8 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 		}
 	}()
 
-	if matchedErr := e.matchDLQErrorPattern(err); matchedErr != nil {
+	if matchedErr := e.matchDLQErrorRules(err); matchedErr != nil {
+		e.clearThrottle()
 		e.incAttempt()
 		return matchedErr
 	}
@@ -684,27 +692,20 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 	return err
 }
 
-func (e *executableImpl) matchDLQErrorPattern(err error) error {
-	if len(e.dlqErrorPattern()) <= 0 {
+func (e *executableImpl) matchDLQErrorRules(err error) error {
+	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(e, err)
+	if !ok {
 		return nil
 	}
-	match, mErr := regexp.MatchString(e.dlqErrorPattern(), err.Error())
-	if mErr != nil {
-		e.logger.Error(fmt.Sprintf("Failed to match task processing error with %s", dynamicconfig.HistoryTaskDLQErrorPattern.Key()))
-		return nil
-	}
-	if !match {
-		return nil
-	}
-
 	e.logger.Error(
-		fmt.Sprintf("Error matches with %s. Marking task as terminally failed, will send to DLQ",
-			dynamicconfig.HistoryTaskDLQErrorPattern.Key()),
+		"Error matches a DLQ error rule. Marking task as terminally failed, will send to DLQ",
 		append([]tag.Tag{
+			tag.String("dlq-error-rule", matchedRule),
 			tag.Error(err),
 			tag.ErrorType(err),
 		}, taskErrorLogTags(err)...)...)
 	e.terminalFailureCause = err
+	metrics.TaskDLQErrorRuleMatches.With(e.chasmMetricsHandler).Record(1)
 	metrics.TaskTerminalFailures.With(e.chasmMetricsHandler).Record(1)
 	return fmt.Errorf("%w: %v", ErrTerminalTaskFailure, err)
 }
@@ -801,7 +802,7 @@ func (e *executableImpl) Nack(err error) {
 			e.inMemoryNoUserLatency += backoffDuration
 		}
 
-		e.rescheduler.Add(e, e.timeSource.Now().Add(backoffDuration))
+		e.rescheduler.Add(e, e.timeSource.Now().Add(backoffDuration), e.throttleKey)
 	}
 }
 
@@ -811,7 +812,7 @@ func (e *executableImpl) Reschedule() {
 		return
 	}
 
-	e.rescheduler.Add(e, e.timeSource.Now().Add(e.backoffDuration(nil)))
+	e.rescheduler.Add(e, e.timeSource.Now().Add(e.backoffDuration(nil)), e.throttleKey)
 }
 
 func (e *executableImpl) State() ctasks.State {
@@ -865,10 +866,15 @@ func (e *executableImpl) shouldResubmitOnNack(err error) bool {
 		return false
 	}
 
-	if !errors.Is(err, consts.ErrResourceExhaustedBusyWorkflow) &&
-		common.IsResourceExhausted(err) &&
-		e.resourceExhaustedCount > resourceExhaustedResubmitMaxAttempts {
-		return false
+	if !errors.Is(err, consts.ErrResourceExhaustedBusyWorkflow) && common.IsResourceExhausted(err) {
+		// Resubmitting synchronously bypasses the rescheduler, and with it the gate, so every
+		// parked task would keep rediscovering the same constraint at full dispatch cost.
+		if e.throttleState.Enabled() && e.throttleKey != (ThrottleKey{}) {
+			return false
+		}
+		if e.resourceExhaustedCount > resourceExhaustedResubmitMaxAttempts {
+			return false
+		}
 	}
 
 	if shard.IsShardOwnershipLostError(err) {
@@ -882,6 +888,53 @@ func (e *executableImpl) shouldResubmitOnNack(err error) bool {
 	return err != consts.ErrTaskRetry &&
 		err != consts.ErrDependencyTaskNotCompleted &&
 		err != consts.ErrNamespaceHandover
+}
+
+// Classifies the failure, and reports it when the gate issued the dispatch.
+//
+// Classification only runs while the controller is on, so with it off a throttled task is
+// parked under its plain task channel and never touches the controller.
+func (e *executableImpl) reportThrottle(
+	cause enumspb.ResourceExhaustedCause,
+	scope enumspb.ResourceExhaustedScope,
+) {
+	// The issuing class is the one the task was parked under, until reclassified below.
+	issuer, metered := e.throttleKey, e.throttleAdmitted
+	e.throttleAdmitted = false
+	e.throttleKey = ThrottleKey{}
+
+	if !e.throttleState.Enabled() {
+		return
+	}
+	if !IsControllerInput(cause, scope) {
+		// Not a budget this controller paces, so the release stays counted as clean.
+		return
+	}
+	nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
+	if err != nil {
+		return
+	}
+	key := NewThrottleKey(cause, nsName)
+	if cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT {
+		key.Destination = e.GetDestination()
+	}
+	e.throttleKey = key
+
+	// A metered rejection belongs to the class that issued the release, whichever budget
+	// refused it; an unmetered one is recorded against the new class but must not move it.
+	if metered {
+		key = issuer
+	}
+	e.throttleState.ReportThrottled(key, metered)
+}
+
+func (e *executableImpl) clearThrottle() {
+	e.throttleKey = ThrottleKey{}
+	e.throttleAdmitted = false
+}
+
+func (e *executableImpl) SetThrottleAdmitted(admitted bool) {
+	e.throttleAdmitted = admitted
 }
 
 func (e *executableImpl) backoffDuration(
@@ -980,11 +1033,11 @@ func taskBaseMetricTagsWithoutArchetype(
 
 func getArchetypeTag(task tasks.Task, chasmRegistry *chasm.Registry) metrics.Tag {
 	if t, ok := task.(tasks.HasArchetypeID); ok {
-		if name, ok := chasmRegistry.ArchetypeDisplayName(t.GetArchetypeID()); ok {
+		if name, ok := chasmRegistry.ArchetypeFqnByID(t.GetArchetypeID()); ok {
 			return metrics.ArchetypeTag(name)
 		}
 	}
-	return metrics.ArchetypeTag(chasm.WorkflowComponentName)
+	return metrics.ArchetypeTag(chasm.WorkflowArchetype)
 }
 
 // CircuitBreakerExecutable wraps Executable with a circuit breaker.

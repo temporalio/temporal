@@ -53,12 +53,14 @@ type (
 		Logger               log.SnTaggedLogger
 		SchedulerRateLimiter queues.SchedulerRateLimiter
 		DLQWriter            *queues.DLQWriter
+		DLQErrorRuleMatcher  *queues.DLQErrorRuleMatcher
 		ExecutorWrapper      queues.ExecutorWrapper `optional:"true"`
 		Serializer           serialization.Serializer
 		RemoteHistoryFetcher eventhandler.HistoryPaginatedFetcher
 		ChasmEngine          chasm.Engine
 		ChasmRegistry        *chasm.Registry
 		TestHooks            testhooks.TestHooks
+		ThrottleState        *queues.ThrottleState
 	}
 
 	QueueFactoryBase struct {
@@ -80,6 +82,8 @@ var QueueModule = fx.Options(
 	circuitbreakerpool.Module,
 	fx.Provide(
 		QueueSchedulerRateLimiterProvider,
+		ThrottleStateProvider,
+		dlqErrorRuleMatcherProvider,
 		func(tqm persistence.HistoryTaskQueueManager) queues.QueueWriter {
 			return tqm
 		},
@@ -104,6 +108,33 @@ var QueueModule = fx.Options(
 	),
 	fx.Invoke(QueueFactoryLifetimeHooks),
 )
+
+func ThrottleStateProvider(
+	config *configs.Config,
+	timeSource clock.TimeSource,
+	metricsHandler metrics.Handler,
+) *queues.ThrottleState {
+	return queues.NewThrottleState(
+		config.TaskThrottleController,
+		timeSource,
+		metricsHandler,
+	)
+}
+
+func dlqErrorRuleMatcherProvider(
+	lc fx.Lifecycle,
+	dc *dynamicconfig.Collection,
+	logger log.SnTaggedLogger,
+	testHooks testhooks.TestHooks,
+) *queues.DLQErrorRuleMatcher {
+	matcher := &queues.DLQErrorRuleMatcher{}
+	var cancel func()
+	lc.Append(fx.StartStopHook(
+		func() { cancel = matcher.Subscribe(dc, logger, testHooks) },
+		func() { cancel() },
+	))
+	return matcher
+}
 
 // additionalQueueFactories is a container for a list of queue factories that are only added to the group if
 // they are enabled. This exists because there is no way to conditionally add to a group with a provider that returns

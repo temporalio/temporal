@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/clock"
@@ -290,7 +291,7 @@ func TestEmitMutableStateStatusArchetypeTag(t *testing.T) {
 	recordings := snapshot[metrics.MutableStateSize.Name()]
 	require.Len(t, recordings, 1)
 	require.Equal(t, int64(42), recordings[0].Value)
-	require.Equal(t, chasm.WorkflowComponentName, recordings[0].Tags[metrics.ArchetypeTagName])
+	require.Equal(t, chasm.WorkflowArchetype, recordings[0].Tags[metrics.ArchetypeTagName])
 
 	recordings = snapshot[metrics.HistorySize.Name()]
 	require.Len(t, recordings, 1)
@@ -313,7 +314,7 @@ func TestGetArchetypeMetricTag(t *testing.T) {
 
 	tag, ok = getArchetypeMetricTag(registry, chasm.WorkflowArchetypeID)
 	require.True(t, ok)
-	require.Equal(t, metrics.ArchetypeTag(chasm.WorkflowComponentName), tag)
+	require.Equal(t, metrics.ArchetypeTag(chasm.WorkflowArchetype), tag)
 
 	tag, ok = getArchetypeMetricTag(registry, chasm.ArchetypeID(9999))
 	require.True(t, ok)
@@ -555,5 +556,44 @@ func testActivityMetricTags(operation string) []metrics.Tag {
 		metrics.OperationTag(operation),
 		metrics.WorkflowTypeTag("test-workflow"),
 		metrics.ActivityTypeTag("test-activity"),
+	}
+}
+
+func TestEmitWorkflowHistoryStats(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		state                    enumsspb.WorkflowExecutionState
+		wroteEventsInTransaction bool
+		expectedOperations       []string
+	}{
+		{
+			name:                     "closing transaction",
+			state:                    enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			wroteEventsInTransaction: true,
+			expectedOperations:       []string{metrics.ExecutionStatsScope, metrics.WorkflowCompletionStatsScope},
+		},
+		{
+			name:                     "closed workflow updated without events",
+			state:                    enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			wroteEventsInTransaction: false,
+			expectedOperations:       []string{metrics.ExecutionStatsScope},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+
+			emitWorkflowHistoryStats(handler, "test-namespace", tc.state, tc.wroteEventsInTransaction, 1024, 12)
+
+			snapshot := capture.Snapshot()
+			for _, metricName := range []string{metrics.HistorySize.Name(), metrics.HistoryCount.Name()} {
+				var operations []string
+				for _, recording := range snapshot[metricName] {
+					operations = append(operations, recording.Tags[metrics.OperationTagName])
+				}
+				require.ElementsMatch(t, tc.expectedOperations, operations, metricName)
+			}
+		})
 	}
 }

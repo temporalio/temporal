@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/server/common/wideevents"
@@ -37,10 +38,10 @@ func (c *parentChildEventCapture) snapshot() []otellog.Record {
 	return records
 }
 
-func wideEventAttributes(record otellog.Record) map[string]otellog.Value {
-	attributes := make(map[string]otellog.Value, record.AttributesLen())
-	record.WalkAttributes(func(attribute otellog.KeyValue) bool {
-		attributes[attribute.Key] = attribute.Value
+func wideEventAttributes(record otellog.Record) map[string]attribute.Value {
+	attributes := make(map[string]attribute.Value, record.AttributesLen())
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		attributes[string(kv.Key)] = kv.Value
 		return true
 	})
 	return attributes

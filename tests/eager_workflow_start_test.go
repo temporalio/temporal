@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -263,7 +264,7 @@ func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_WorkflowRetry() {
 		)
 		s.NoError(err)
 		s.Equal(int64(2), resp.Count)
-	}, testcore.WaitForESToSettle, 200*time.Millisecond)
+	}, testcore.AwaitESToSettle)
 }
 
 func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_MatchingGrant() {
@@ -286,6 +287,10 @@ func (s *EagerWorkflowTestSuite) newBacklogEnv(opts ...testcore.TestOption) *tes
 		testcore.WithDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, time.Duration(0)),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		// The physical queue ID includes the encoded deployment and build IDs and must fit in 272 bytes.
+		testcore.WithTestVars(func(tv *testvars.TestVars) *testvars.TestVars {
+			return tv.WithDeploymentSeries("eager").WithBuildID("build")
+		}),
 	}, opts...)...)
 }
 
@@ -317,7 +322,7 @@ func (s *EagerWorkflowTestSuite) awaitBacklog(env *testcore.TestEnv) {
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(response.GetStats().GetApproximateBacklogCount(), int64(1))
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 }
 
 func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_FallsBackWhenBacklogExists() {
@@ -366,6 +371,11 @@ func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_FallsBackWhenWorkerVersi
 		EagerWorkerDeploymentOptions: tv.WorkerDeploymentOptions(true),
 	})
 	s.Nil(response.GetEagerWorkflowTask(), "StartWorkflowExecution response contained a workflow task")
+
+	// Without an override, the task goes to the default queue on fallback.
+	task := s.pollWorkflowTaskQueue(env.TestEnv)
+	s.Equal(response.GetRunId(), task.GetWorkflowExecution().GetRunId())
+	s.respondWorkflowTaskCompleted(env.TestEnv, task, "ok")
 }
 
 func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_FallsBackWhenWorkerVersionDiffersFromOverride() {
@@ -384,6 +394,11 @@ func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_FallsBackWhenWorkerVersi
 		}},
 	})
 	s.Nil(response.GetEagerWorkflowTask(), "StartWorkflowExecution response contained a workflow task")
+
+	// The pinned worker can pick up the task through Matching.
+	task := env.pollWorkflowTask(s, tv)
+	s.Equal(response.GetRunId(), task.GetWorkflowExecution().GetRunId())
+	env.completeWorkflowTask(s, tv, task, env.respondCompleteWorkflow(tv, vbPinned))
 }
 
 func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_RetryStartDoesNotReturnDispatchedTask() {

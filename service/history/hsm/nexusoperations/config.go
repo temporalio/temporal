@@ -97,6 +97,7 @@ var DisallowedOperationHeaders = dynamicconfig.NewGlobalTypedSettingWithConverte
 		headers.CallOriginHeaderName,
 		headers.PrincipalTypeHeaderName,
 		headers.PrincipalNameHeaderName,
+		headers.PrincipalAuthContextHeaderName,
 	},
 	`Case insensitive list of disallowed header keys for Nexus Operations.
 ScheduleNexusOperation commands with a "nexus_header" field that contains any of these disallowed keys will be
@@ -153,24 +154,28 @@ NexusOperationCancelRequestFailed events. Default true.`,
 )
 
 type Config struct {
-	NumHistoryShards                    int32
-	RequestTimeout                      dynamicconfig.DurationPropertyFnWithDestinationFilter
-	MinRequestTimeout                   dynamicconfig.DurationPropertyFnWithNamespaceFilter
-	MaxConcurrentOperations             dynamicconfig.IntPropertyFnWithNamespaceFilter
-	MaxServiceNameLength                dynamicconfig.IntPropertyFnWithNamespaceFilter
-	MaxOperationNameLength              dynamicconfig.IntPropertyFnWithNamespaceFilter
-	MaxOperationTokenLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
-	MaxOperationHeaderSize              dynamicconfig.IntPropertyFnWithNamespaceFilter
-	DisallowedOperationHeaders          dynamicconfig.TypedPropertyFn[[]string]
-	TrackedHeaderPrefixes               dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
-	RejectedHeaderPrefixes              dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
-	MaxOperationScheduleToCloseTimeout  dynamicconfig.DurationPropertyFnWithNamespaceFilter
-	PayloadSizeLimit                    dynamicconfig.IntPropertyFnWithNamespaceFilter
-	CallbackURLTemplate                 dynamicconfig.StringPropertyFn
-	UseNewFailureWireFormat             dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	RecordCancelRequestCompletionEvents dynamicconfig.BoolPropertyFn
-	MetricTagConfig                     dynamicconfig.TypedPropertyFn[chasmnexus.NexusMetricTagConfig]
-	RetryPolicy                         func() backoff.RetryPolicy
+	NumHistoryShards                     int32
+	RequestTimeout                       dynamicconfig.DurationPropertyFnWithDestinationFilter
+	MinRequestTimeout                    dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	MaxConcurrentOperations              dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxServiceNameLength                 dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxOperationNameLength               dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxOperationTokenLength              dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MaxOperationHeaderSize               dynamicconfig.IntPropertyFnWithNamespaceFilter
+	DisallowedOperationHeaders           dynamicconfig.TypedPropertyFn[[]string]
+	TrackedHeaderPrefixes                dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
+	RejectedHeaderPrefixes               dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
+	MaxOperationScheduleToCloseTimeout   dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	PayloadSizeLimit                     dynamicconfig.IntPropertyFnWithNamespaceFilter
+	CallbackURLTemplate                  dynamicconfig.StringPropertyFn
+	UseNewFailureWireFormat              dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableNexusEndpointNameFallback      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnablePrincipalPropagation           dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	RecordCancelRequestCompletionEvents  dynamicconfig.BoolPropertyFn
+	MetricTagConfig                      dynamicconfig.TypedPropertyFn[chasmnexus.NexusMetricTagConfig]
+	RetryPolicy                          func() backoff.RetryPolicy
+	EnableOutboundTaskThrottleController dynamicconfig.BoolPropertyFn
+	TaskThrottleControllerSettings       dynamicconfig.TypedPropertyFn[dynamicconfig.TaskThrottleControllerSettings]
 }
 
 func ConfigProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Config {
@@ -189,6 +194,8 @@ func ConfigProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		PayloadSizeLimit:                    dynamicconfig.BlobSizeLimitError.Get(dc),
 		CallbackURLTemplate:                 CallbackURLTemplate.Get(dc),
 		UseNewFailureWireFormat:             chasmnexus.UseNewFailureWireFormat.Get(dc),
+		EnableNexusEndpointNameFallback:     chasmnexus.EnableNexusEndpointNameFallback.Get(dc),
+		EnablePrincipalPropagation:          dynamicconfig.EnablePrincipalPropagation.Get(dc),
 		RecordCancelRequestCompletionEvents: RecordCancelRequestCompletionEvents.Get(dc),
 		MetricTagConfig:                     MetricTagConfiguration.Get(dc),
 		RetryPolicy: func() backoff.RetryPolicy {
@@ -200,7 +207,9 @@ func ConfigProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 				backoff.NoInterval,
 			)
 		},
-		NumHistoryShards: cfg.NumHistoryShards,
+		NumHistoryShards:                     cfg.NumHistoryShards,
+		EnableOutboundTaskThrottleController: dynamicconfig.EnableOutboundTaskThrottleController.Get(dc),
+		TaskThrottleControllerSettings:       dynamicconfig.TaskThrottleController.Get(dc),
 	}
 }
 
