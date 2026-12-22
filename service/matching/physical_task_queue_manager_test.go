@@ -33,14 +33,15 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
-	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1039,7 +1040,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTa
 
 // With the failpoint on, a task does not match a waiting poller. With it off, it does.
 func (s *PhysicalTaskQueueManagerTestSuite) TestSkipSyncMatchFailpoint() {
-	fpRegistry := failpoint.NewRegistry()
+	fpRegistry := failpointtest.NewRegistry(s.T())
 	s.tqMgr.partitionMgr.engine.failpointRegistry = fpRegistry
 	skip := failpointtest.Inject(s.T(), fpRegistry, SkipSyncMatch).On()
 
@@ -1447,8 +1448,17 @@ func setupVersionedTQManager(
 	deploymentClient := &fakeDeploymentClient{registerErr: registerErr}
 	engine := createTestMatchingEngine(logger, controller, config, nil, registry)
 	engine.workerDeploymentClient = deploymentClient
-	engine.testHooks = testhooks.NewTestHooks()
-	testhooks.Set(engine.testHooks, testhooks.MatchingDeploymentRegisterErrorBackoff, time.Duration(0), ns.ID())
+	if testonlyfailpoint.Enabled {
+		fpRegistry := failpointtest.NewRegistry(t)
+		engine.failpointRegistry = fpRegistry
+		legacy := testhooks.NewHook(testhooks.MatchingDeploymentRegisterErrorBackoff, time.Duration(0))
+		t.Cleanup(legacy.Apply(fpRegistry, ns.ID()))
+		handle := fpRegistry.Get(MatchingDeploymentRegisterErrorBackoff, failpointscope.NamespaceID.Matches(ns.ID()))
+		require.NotNil(t, handle)
+		t.Cleanup(func() {
+			require.Positive(t, handle.TotalFires())
+		})
+	}
 
 	queueKey := DeploymentQueueKey(
 		newTestTaskQueue(defaultNamespaceId, defaultRootTqID, enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(0),

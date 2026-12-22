@@ -38,9 +38,12 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
+
+var TaskQueuesInDeploymentSyncBatchSize = testonlyfailpoint.NewValueKey[int]("worker.deployment.task_queues_in_deployment_sync_batch_size", "Override the number of task queues in a deployment sync batch.")
 
 type Client interface {
 	RegisterTaskQueueWorker(
@@ -250,7 +253,7 @@ type ClientImpl struct {
 	visibilityMaxPageSize            dynamicconfig.IntPropertyFnWithNamespaceFilter
 	maxTaskQueuesInDeploymentVersion dynamicconfig.IntPropertyFnWithNamespaceFilter
 	maxDeployments                   dynamicconfig.IntPropertyFnWithNamespaceFilter
-	testHooks                        testhooks.TestHooks
+	failpointRegistry                *failpoint.Registry
 	metricsHandler                   metrics.Handler
 
 	// highestRevSignaledToVersionWf is a per-pod LRU that holds, for each target version
@@ -2156,9 +2159,11 @@ func (d *ClientImpl) SignalVersionReactivation(
 
 func (d *ClientImpl) getSyncBatchSize() int32 {
 	syncBatchSize := int32(25)
-	if n, ok := testhooks.Get(d.testHooks, testhooks.TaskQueuesInDeploymentSyncBatchSize, testhooks.GlobalScope); ok && n > 0 {
-		// In production, the testhook would be set to 0 and never reach here!
-		syncBatchSize = int32(n)
+	// Only test builds can override the default batch size.
+	if testonlyfailpoint.Enabled {
+		if n, ok := TaskQueuesInDeploymentSyncBatchSize.Execute(context.Background(), d.failpointRegistry); ok && n > 0 {
+			syncBatchSize = int32(n)
+		}
 	}
 	return syncBatchSize
 }
