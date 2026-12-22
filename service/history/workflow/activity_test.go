@@ -97,8 +97,18 @@ func (s *activitySuite) SetupTest() {
 	s.NoError(err)
 	s.mockShard.SetStateMachineRegistry(reg)
 
+	s.setupMutableState()
+}
+
+func (s *activitySuite) setupMutableState() {
 	s.mutableState = NewMutableState(
-		s.mockShard, s.mockShard.MockEventsCache, s.mockShard.GetLogger(), tests.GlobalNamespaceEntry, tests.WorkflowID, tests.RunID, time.Now().UTC(),
+		s.mockShard,
+		s.mockShard.MockEventsCache,
+		s.mockShard.GetLogger(),
+		tests.GlobalNamespaceEntry,
+		tests.WorkflowID,
+		tests.RunID,
+		time.Now().UTC(),
 	)
 }
 
@@ -398,6 +408,9 @@ func (s *activitySuite) setupChasmActivity() (*persistencespb.ActivityInfo, *cha
 	})
 	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	child.LastAttempt.Get(ctx).HandoffState = &chasmactivitypb.ActivityAttemptState_HandoffState{Count: 1}
+	parentData, err := anypb.New(&chasmworkflowpb.ActivityParentData{ScheduledEventId: ai.GetScheduledEventId()})
+	s.Require().NoError(err)
+	child.ParentData = chasm.NewDataField(ctx, parentData)
 	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
 	s.Require().NoError(tree.SetRootComponent(wf))
 	return ai, wf, child, ctx
@@ -416,12 +429,93 @@ func (s *activitySuite) TestUnpauseChasmActivity() {
 }
 
 func (s *activitySuite) TestResetChasmActivity() {
-	ai, _, child, ctx := s.setupChasmActivity()
-	child.LastAttempt.Get(ctx).Count = 5
-	s.Require().NoError(ResetActivity(s.T().Context(), s.mutableState, ai.GetActivityId(), false, true, false, 0, "operator", "reset-request"))
-	s.Equal(int32(1), child.LastAttempt.Get(ctx).GetCount())
-	s.True(child.IsPaused())
-	s.True(ai.GetPaused())
+	s.Run("WhilePaused", func() {
+		ai, _, child, ctx := s.setupChasmActivity()
+		child.LastAttempt.Get(ctx).Count = 5
+
+		s.Require().NoError(ResetActivity(
+			s.T().Context(),
+			s.mutableState,
+			ai.GetActivityId(),
+			false,
+			true,
+			false,
+			0,
+			"operator",
+			"reset-request",
+		))
+		s.Require().Equal(int32(1), child.LastAttempt.Get(ctx).GetCount())
+		s.Require().True(child.IsPaused())
+		s.Require().True(ai.GetPaused())
+	})
+
+	for _, tc := range []struct {
+		name       string
+		keepPaused bool
+		wantStatus chasmactivitypb.ActivityExecutionStatus
+	}{
+		{name: "Reschedule", wantStatus: chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+		{name: "KeepPaused", keepPaused: true, wantStatus: chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED},
+	} {
+		s.Run("MissingEventRetry/"+tc.name, func() {
+			s.setupMutableState()
+			ai, wf, child, ctx := s.setupChasmActivity()
+			id := ai.GetScheduledEventId()
+			ai.Paused = tc.keepPaused
+			child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_STARTED
+			child.LastAttempt.Get(ctx).Count = 2
+			child.TaskQueue = &taskqueuepb.TaskQueue{Name: "current"}
+
+			original := &historypb.ActivityTaskScheduledEventAttributes{
+				TaskQueue:           &taskqueuepb.TaskQueue{Name: "original"},
+				StartToCloseTimeout: durationpb.New(time.Minute),
+				HandoffOptions:      &activitypb.HandoffOptions{},
+			}
+			var lookupErr error
+			wf.MSPointer = chasm.NewMSPointer(&chasm.MockNodeBackend{
+				HandleLoadHistoryEvent: func(context.Context, []byte) (*historypb.HistoryEvent, error) {
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					return &historypb.HistoryEvent{
+						Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+							ActivityTaskScheduledEventAttributes: original,
+						},
+					}, nil
+				},
+			})
+
+			if tc.keepPaused {
+				s.Require().NoError(wf.PauseActivity(ctx, id, "pause"))
+			}
+			s.Require().NoError(wf.ResetActivity(ctx, id, &workflowservice.ResetActivityExecutionRequest{
+				RestoreOriginalOptions: true,
+				KeepPaused:             tc.keepPaused,
+			}))
+
+			// Worker failures and timeouts apply the same deferred reset after admission.
+			failAttempt := func() error {
+				return wf.FailActivityByID(ctx, id, &tokenspb.Task{}, &historyservice.RespondActivityTaskFailedRequest{
+					NamespaceId: ctx.ExecutionKey().NamespaceID,
+				})
+			}
+
+			lookupErr = serviceerror.NewNotFound("missing scheduled event")
+			err := failAttempt()
+			s.Require().ErrorAs(err, new(*serviceerror.Internal))
+			s.Require().NotErrorAs(err, new(*serviceerror.NotFound))
+			s.Require().Equal(chasmactivitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED, child.GetStatus())
+			s.Require().True(child.GetResetRestoreOptions())
+			s.Require().Equal("current", child.GetTaskQueue().GetName())
+
+			lookupErr = nil
+			s.Require().NoError(failAttempt())
+			s.Require().Equal(tc.wantStatus, child.GetStatus())
+			s.Require().False(child.GetResetRestoreOptions())
+			s.Require().Equal("original", child.GetTaskQueue().GetName())
+			s.Require().EqualValues(1, child.LastAttempt.Get(ctx).GetCount())
+		})
+	}
 }
 
 func (s *activitySuite) TestUpdateChasmActivityOptions() {
@@ -457,9 +551,6 @@ func (s *activitySuite) TestWorkflowRulePausesChasmActivityOnStart() {
 			}},
 		}}, cluster.TestCurrentClusterName,
 	)
-	parentData, err := anypb.New(&chasmworkflowpb.ActivityParentData{ScheduledEventId: ai.GetScheduledEventId()})
-	s.Require().NoError(err)
-	child.ParentData = chasm.NewDataField(ctx, parentData)
 	started, err := child.HandleStarted(ctx, &historyservice.RecordActivityTaskStartedRequest{Stamp: child.LastAttempt.Get(ctx).GetStamp()})
 	s.Require().NoError(err)
 	s.Nil(started, "a rule-paused activity must reject pickup")

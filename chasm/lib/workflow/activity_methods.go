@@ -272,6 +272,11 @@ func (w *Workflow) LoadOriginalOptions(ctx chasm.Context, child *activity.Activi
 	}
 
 	attributes, err := w.activityScheduledAttributes(ctx, parentData)
+	if common.IsNotFoundError(err) {
+		// History would discard the timer applying a deferred reset if it returned NotFound.
+		return nil, serviceerror.NewInternal("unable to get activity scheduled event")
+	}
+
 	if err != nil {
 		return nil, err
 	}
