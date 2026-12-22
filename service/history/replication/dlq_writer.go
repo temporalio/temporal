@@ -5,9 +5,10 @@ import (
 
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/queues"
+	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 )
 
@@ -50,7 +51,7 @@ type (
 		Config                    *configs.Config
 		ExecutionManagerDLQWriter *executionManagerDLQWriter
 		DLQWriterAdapter          *DLQWriterAdapter
-		TestHooks                 testhooks.TestHooks
+		FailpointRegistry         *failpoint.Registry
 	}
 	dlqWriterToggle struct {
 		*dlqWriterToggleParams
@@ -96,12 +97,10 @@ func (d *dlqWriterToggle) WriteTaskToDLQ(ctx context.Context, request DLQWriteRe
 		}
 		return d.ExecutionManagerDLQWriter.WriteTaskToDLQ(ctx, request)
 	}
-	if hook, ok := testhooks.Get(
-		d.TestHooks,
-		testhooks.HistoryReplicationDLQWriteInterceptor,
-		testhooks.GlobalScope,
-	); ok {
-		return hook(request.ReplicationTaskInfo, write)
+	if testonlyfailpoint.Enabled {
+		if hook, ok := HistoryReplicationDLQWriteInterceptor.Execute(ctx, d.FailpointRegistry); ok {
+			return hook(request.ReplicationTaskInfo, write)
+		}
 	}
 	return write()
 }

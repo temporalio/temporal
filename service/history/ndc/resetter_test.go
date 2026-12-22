@@ -18,11 +18,11 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
-	"go.temporal.io/server/common/testing/testhooks"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 )
 
@@ -95,7 +95,7 @@ func (s *resetterSuite) SetupTest() {
 		s.mockShard.GetThrottledLogger(),
 		s.mockShard.GetMetricsHandler(),
 		nil,
-		testhooks.TestHooks{},
+		(*failpoint.Registry)(nil),
 	)
 	s.newRunID = uuid.NewString()
 

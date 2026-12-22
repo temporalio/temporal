@@ -40,7 +40,6 @@ import (
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protorequire"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
@@ -51,6 +50,8 @@ import (
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 )
@@ -80,6 +81,7 @@ type (
 		now        time.Time
 
 		workflowStateReplicator *WorkflowStateReplicatorImpl
+		failpointRegistry       *failpoint.Registry
 	}
 )
 
@@ -132,6 +134,7 @@ func (s *workflowReplicatorSuite) SetupTest() {
 	s.runID = uuid.NewString()
 	s.now = time.Now().UTC()
 	s.serializer = serialization.NewSerializer()
+	s.failpointRegistry = failpointtest.NewRegistry(s.T())
 	s.workflowStateReplicator = NewWorkflowStateReplicator(
 		s.mockShard,
 		s.mockWorkflowCache,
@@ -140,7 +143,7 @@ func (s *workflowReplicatorSuite) SetupTest() {
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		s.failpointRegistry,
 	)
 }
 
@@ -910,7 +913,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1004,7 +1007,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_DifferentBra
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1092,7 +1095,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1191,7 +1194,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_FirstTask_Ca
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		eventCapture,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1279,7 +1282,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_MutationProv
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2072,7 +2075,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithSnapshot_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2153,7 +2156,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithMutation_S
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2229,7 +2232,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_InvalidArtifac
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 
 	versionedTransitionArtifact := &replicationspb.VersionedTransitionArtifact{}
@@ -2257,7 +2260,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_CreateWorkflow
 		quotas.NoopRequestRateLimiter,
 		s.logger,
 		nil,
-		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2346,7 +2349,7 @@ func (s *workflowReplicatorSuite) TestHandleFirstReplicationTaskDuplicateDeletes
 				quotas.NoopRequestRateLimiter,
 				s.logger,
 				eventCapture,
-				testhooks.NewTestHooks(),
+				nil,
 			)
 			mockTransactionManager := NewMockTransactionManager(s.controller)
 			mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
