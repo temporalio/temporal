@@ -237,10 +237,11 @@ type WorkerDeploymentLimitType string
 const (
 	workerDeploymentLimitTypeTagName = "limit_type"
 
-	WorkerDeploymentLimitTaskQueuesPerVersion    WorkerDeploymentLimitType = "task_queues"
-	WorkerDeploymentLimitVersionsPerDeployment   WorkerDeploymentLimitType = "versions"
-	WorkerDeploymentLimitVersionsPerTaskQueue    WorkerDeploymentLimitType = "versions_per_task_queue"
-	WorkerDeploymentLimitDeploymentsPerNamespace WorkerDeploymentLimitType = "deployments"
+	WorkerDeploymentLimitTaskQueuesPerVersion      WorkerDeploymentLimitType = "task_queues"
+	WorkerDeploymentLimitVersionsPerDeployment     WorkerDeploymentLimitType = "versions"
+	WorkerDeploymentLimitVersionsPerTaskQueue      WorkerDeploymentLimitType = "versions_per_task_queue"
+	WorkerDeploymentLimitDeploymentsPerNamespace   WorkerDeploymentLimitType = "deployments"
+	WorkerDeploymentLimitWorkerControllerInstances WorkerDeploymentLimitType = "worker_controller_instances"
 )
 
 func WorkerDeploymentLimitTypeTag(limitType WorkerDeploymentLimitType) Tag {
@@ -434,6 +435,10 @@ func MatchingTaskPriorityTag(value int32) Tag {
 
 func QueueReaderIDTag(readerID int64) Tag {
 	return Tag{Key: QueueReaderIDTagName, Value: strconv.Itoa(int(readerID))}
+}
+
+func FailpointActionTag(value string) Tag {
+	return Tag{Key: FailpointActionTagName, Value: value}
 }
 
 func QueueActionTag(value string) Tag {

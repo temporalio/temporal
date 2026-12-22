@@ -1,12 +1,14 @@
 package configs
 
 import (
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/streambatcher"
 )
 
 // EnableUpdateCallbackRequestIDMirroring controls mirroring CHASM-owned Update callback references to the legacy request-ID map.
@@ -132,23 +134,23 @@ type Config struct {
 	StandbyTaskMissingEventsDiscardDelay dynamicconfig.DurationPropertyFnWithTaskTypeFilter
 	ChasmStandbyTaskDiscardDelay         dynamicconfig.DurationPropertyFnWithChasmTaskTypeFilter
 
-	QueuePendingTaskCriticalCount      dynamicconfig.IntPropertyFn
-	QueueReaderStuckCriticalAttempts   dynamicconfig.IntPropertyFn
-	QueueReaderStuckShadowMode         dynamicconfig.BoolPropertyFn
-	QueueCriticalSlicesCount           dynamicconfig.IntPropertyFn
-	QueuePendingTaskMaxCount           dynamicconfig.IntPropertyFn
-	QueueMaxPredicateSize              dynamicconfig.IntPropertyFn
-	QueueShrinkPredicateMaxPendingKeys dynamicconfig.IntPropertyFn
-	QueueRangeCompleteBatchSize        dynamicconfig.IntPropertyFn
-	QueueRangeCompleteTimeout          dynamicconfig.DurationPropertyFn
-	EnableQueueStateCompaction         dynamicconfig.BoolPropertyFn
-	QueueMoveGroupTaskCountBase        dynamicconfig.IntPropertyFn
-	QueueMoveGroupTaskCountMultiplier  dynamicconfig.FloatPropertyFn
+	QueuePendingTaskCriticalCount         dynamicconfig.IntPropertyFn
+	QueueReaderStuckCriticalAttempts      dynamicconfig.IntPropertyFn
+	QueueReaderStuckShadowMode            dynamicconfig.BoolPropertyFn
+	QueueCriticalSlicesCount              dynamicconfig.IntPropertyFn
+	QueuePendingTaskMaxCount              dynamicconfig.IntPropertyFn
+	QueueMaxPredicateSize                 dynamicconfig.IntPropertyFn
+	QueueShrinkPredicateMaxPendingKeys    dynamicconfig.IntPropertyFn
+	QueueRangeCompleteBatchSize           dynamicconfig.IntPropertyFn
+	QueueRangeCompleteTimeout             dynamicconfig.DurationPropertyFn
+	QueueRangeCompleteBelowPersistedState dynamicconfig.BoolPropertyFn
+	EnableQueueStateCompaction            dynamicconfig.BoolPropertyFn
+	QueueMoveGroupTaskCountBase           dynamicconfig.IntPropertyFn
+	QueueMoveGroupTaskCountMultiplier     dynamicconfig.FloatPropertyFn
 
 	TaskDLQEnabled                 dynamicconfig.BoolPropertyFn
 	TaskDLQUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 	TaskDLQInternalErrors          dynamicconfig.BoolPropertyFn
-	TaskDLQErrorPattern            dynamicconfig.StringPropertyFn
 
 	TaskThrottleController dynamicconfig.TypedPropertyFn[dynamicconfig.TaskThrottleControllerSettings]
 
@@ -204,6 +206,8 @@ type Config struct {
 	TransferProcessorPollBackoffInterval                dynamicconfig.DurationPropertyFn
 	TransferProcessorEnsureCloseBeforeDelete            dynamicconfig.BoolPropertyFn
 	TransferQueueMaxReaderCount                         dynamicconfig.IntPropertyFn
+
+	FlowControlClientBatcherOptions dynamicconfig.TypedPropertyFn[streambatcher.BatcherOptions]
 
 	// OutboundQueueProcessor settings
 	OutboundTaskBatchSize                               dynamicconfig.IntPropertyFn
@@ -360,6 +364,7 @@ type Config struct {
 	ReplicationProcessorSchedulerWorkerCount            dynamicconfig.TypedSubscribable[int]
 	ReplicationLowPriorityProcessorSchedulerWorkerCount dynamicconfig.TypedSubscribable[int]
 	ReplicationLowPriorityTaskParallelism               dynamicconfig.IntPropertyFn
+	EnableReplicationContinueAsNewHistoryBatching       dynamicconfig.BoolPropertyFn
 	EnableReplicationTaskBatching                       dynamicconfig.BoolPropertyFn
 	EnableReplicationTaskTieredProcessing               dynamicconfig.BoolPropertyFn
 	EnableReplicationReaderGroup                        dynamicconfig.BoolPropertyFn
@@ -622,23 +627,23 @@ func NewConfig(
 		StandbyTaskMissingEventsDiscardDelay: dynamicconfig.StandbyTaskMissingEventsDiscardDelay.Get(dc),
 		ChasmStandbyTaskDiscardDelay:         dynamicconfig.ChasmStandbyTaskDiscardDelay.Get(dc),
 
-		QueuePendingTaskCriticalCount:      dynamicconfig.QueuePendingTaskCriticalCount.Get(dc),
-		QueueReaderStuckCriticalAttempts:   dynamicconfig.QueueReaderStuckCriticalAttempts.Get(dc),
-		QueueReaderStuckShadowMode:         dynamicconfig.QueueReaderStuckShadowMode.Get(dc),
-		QueueCriticalSlicesCount:           dynamicconfig.QueueCriticalSlicesCount.Get(dc),
-		QueuePendingTaskMaxCount:           dynamicconfig.QueuePendingTaskMaxCount.Get(dc),
-		QueueMaxPredicateSize:              dynamicconfig.QueueMaxPredicateSize.Get(dc),
-		QueueShrinkPredicateMaxPendingKeys: dynamicconfig.QueueShrinkPredicateMaxPendingKeys.Get(dc),
-		QueueRangeCompleteBatchSize:        dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
-		QueueRangeCompleteTimeout:          dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
-		EnableQueueStateCompaction:         dynamicconfig.EnableQueueStateCompaction.Get(dc),
-		QueueMoveGroupTaskCountBase:        dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
-		QueueMoveGroupTaskCountMultiplier:  dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
+		QueuePendingTaskCriticalCount:         dynamicconfig.QueuePendingTaskCriticalCount.Get(dc),
+		QueueReaderStuckCriticalAttempts:      dynamicconfig.QueueReaderStuckCriticalAttempts.Get(dc),
+		QueueReaderStuckShadowMode:            dynamicconfig.QueueReaderStuckShadowMode.Get(dc),
+		QueueCriticalSlicesCount:              dynamicconfig.QueueCriticalSlicesCount.Get(dc),
+		QueuePendingTaskMaxCount:              dynamicconfig.QueuePendingTaskMaxCount.Get(dc),
+		QueueMaxPredicateSize:                 dynamicconfig.QueueMaxPredicateSize.Get(dc),
+		QueueShrinkPredicateMaxPendingKeys:    dynamicconfig.QueueShrinkPredicateMaxPendingKeys.Get(dc),
+		QueueRangeCompleteBatchSize:           dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
+		QueueRangeCompleteTimeout:             dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
+		QueueRangeCompleteBelowPersistedState: dynamicconfig.QueueRangeCompleteBelowPersistedState.Get(dc),
+		EnableQueueStateCompaction:            dynamicconfig.EnableQueueStateCompaction.Get(dc),
+		QueueMoveGroupTaskCountBase:           dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
+		QueueMoveGroupTaskCountMultiplier:     dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
 
 		TaskDLQEnabled:                 dynamicconfig.HistoryTaskDLQEnabled.Get(dc),
 		TaskDLQUnexpectedErrorAttempts: dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts.Get(dc),
 		TaskDLQInternalErrors:          dynamicconfig.HistoryTaskDLQInternalErrors.Get(dc),
-		TaskDLQErrorPattern:            dynamicconfig.HistoryTaskDLQErrorPattern.Get(dc),
 
 		TaskThrottleController:                               dynamicconfig.TaskThrottleController.Get(dc),
 		TaskSchedulerEnableRateLimiter:                       dynamicconfig.TaskSchedulerEnableRateLimiter.Get(dc),
@@ -688,6 +693,8 @@ func NewConfig(
 		TransferProcessorEnsureCloseBeforeDelete:            dynamicconfig.TransferProcessorEnsureCloseBeforeDelete.Get(dc),
 		TimerQueueMaxReaderCount:                            dynamicconfig.TimerQueueMaxReaderCount.Get(dc),
 
+		FlowControlClientBatcherOptions: concurrency.HistoryClientBatcherOptions.Get(dc),
+
 		OutboundTaskBatchSize:                               dynamicconfig.OutboundTaskBatchSize.Get(dc),
 		OutboundProcessorMaxPollRPS:                         dynamicconfig.OutboundProcessorMaxPollRPS.Get(dc),
 		OutboundProcessorMaxPollHostRPS:                     dynamicconfig.OutboundProcessorMaxPollHostRPS.Get(dc),
@@ -722,6 +729,7 @@ func NewConfig(
 		ReplicationProcessorSchedulerWorkerCount:            dynamicconfig.ReplicationProcessorSchedulerWorkerCount.Subscribe(dc),
 		ReplicationLowPriorityProcessorSchedulerWorkerCount: dynamicconfig.ReplicationLowPriorityProcessorSchedulerWorkerCount.Subscribe(dc),
 		ReplicationLowPriorityTaskParallelism:               dynamicconfig.ReplicationLowPriorityTaskParallelism.Get(dc),
+		EnableReplicationContinueAsNewHistoryBatching:       dynamicconfig.EnableReplicationContinueAsNewHistoryBatching.Get(dc),
 		EnableReplicationTaskBatching:                       dynamicconfig.EnableReplicationTaskBatching.Get(dc),
 		EnableReplicationTaskTieredProcessing:               dynamicconfig.EnableReplicationTaskTieredProcessing.Get(dc),
 		EnableReplicationReaderGroup:                        dynamicconfig.EnableReplicationReaderGroup.Get(dc),

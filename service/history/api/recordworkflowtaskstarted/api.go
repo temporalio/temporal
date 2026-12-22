@@ -87,15 +87,11 @@ func Invoke(
 			if workflowIsExclusivelyBound && (workerStableIdentity == "" || workerStableIdentity != mutableState.SessionWorkerQueue()) {
 				return nil, serviceerrors.NewObsoleteMatchingTask("workflow is bound to another single-session destination")
 			}
-			// Sessions only support a pinned override, and only on a single-session worker. Refuse any other override
-			// before binding, so Matching keeps the task for a worker that can run it.
-			if override := mutableState.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride(); override != nil {
-				switch {
-				case workerIsSingleSession != nil && !worker_versioning.OverrideIsPinned(override):
-					return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override that is not pinned cannot run on a single-session worker")
-				case req.PollRequest.GetSessionOptions().GetMultiSession() != nil:
-					return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override cannot run on a multi-session worker")
-				}
+			// A single-session worker only supports a pinned override. Refuse any other override before binding, so
+			// Matching keeps the task for a worker that can run it.
+			if override := mutableState.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride(); override != nil &&
+				workerIsSingleSession != nil && !worker_versioning.OverrideIsPinned(override) {
+				return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override that is not pinned cannot run on a single-session worker")
 			}
 			// Session activities wait for a session worker to bind the workflow, and only a session worker starting a
 			// workflow task binds it. Refuse a worker without sessions, so Matching keeps the task for a session worker.
@@ -222,7 +218,7 @@ func Invoke(
 				workerControlQueue = req.PollRequest.GetWorkerControlTaskQueue()
 			}
 			// The worker this workflow is bound to once this task starts, recorded on the started event. Mutable state
-			// is only updated further below, by BindExclusiveWorker and UpdateNonExclusiveWorkerBinding.
+			// is only updated further below, by BindExclusiveWorker and UpdateWorkerBinding.
 			var sessionInfo *sessionpb.SessionInfo
 			if workerQueue := taskqueue.SessionWorkerStickyQueue(req.PollRequest.GetSessionOptions(), req.PollRequest.GetWorkerInstanceKey()); workerQueue != "" {
 				sessionInfo = &sessionpb.SessionInfo{ExclusiveWorker: workerIsSingleSession != nil, WorkerQueue: workerQueue}
@@ -306,9 +302,12 @@ func Invoke(
 			)
 
 			// Runs after the deployment transition, which clears stickiness, so the session follows this worker.
+			// TODO (Shivam): A speculative workflow task starts no transition, so a worker on another version binds the
+			// workflow before the version changes. If the task fails, the next workflow task is sent to this worker with
+			// the old version, and Matching unbinds the workflow again: one extra move.
 			var bindingUpdated bool
 			if workerIsSingleSession == nil {
-				bindingUpdated, err = mutableState.UpdateNonExclusiveWorkerBinding(
+				bindingUpdated, err = mutableState.UpdateWorkerBinding(
 					req.PollRequest.GetSessionOptions(),
 					req.PollRequest.GetWorkerInstanceKey(),
 				)

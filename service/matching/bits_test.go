@@ -6,6 +6,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBitSetUnion(t *testing.T) {
+	a := bitSet{0b0101}
+	b := bitSet{0b0011, 1}
+	require.Equal(t, bitSet{0b0111, 1}, a.union(b))
+	require.Equal(t, bitSet{0b0111, 1}, b.union(a))
+	require.Equal(t, bitSet{0b0101}, a, "must not modify input")
+	require.Equal(t, bitSet{0b0011, 1}, b, "must not modify input")
+
+	require.Equal(t, a, a.union(nil))
+	require.Equal(t, a, bitSet(nil).union(a))
+	require.Empty(t, bitSet(nil).union(nil))
+}
+
 func TestBitSet(t *testing.T) {
 	var bs bitSet
 

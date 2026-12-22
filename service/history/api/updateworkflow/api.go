@@ -2,6 +2,7 @@ package updateworkflow
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -106,9 +107,7 @@ func (u *Updater) Invoke(
 		nil,
 		wfKey,
 		func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
-			ms := lease.GetMutableState()
-			updateReg := lease.GetContext().UpdateRegistry(ctx)
-			return u.ApplyRequest(ctx, updateReg, ms)
+			return u.ApplyRequestWithLease(ctx, lease)
 		},
 		nil,
 		u.shardCtx,
@@ -166,6 +165,23 @@ func (u *Updater) prepareWorkflowHeartbeatNotification(ms historyi.MutableState)
 		return
 	}
 	u.whnSnapshot = notification
+}
+
+// ApplyRequestWithLease applies an Update to an existing workflow and may
+// release the lease early when an in-flight limit rejects admission.
+func (u *Updater) ApplyRequestWithLease(
+	ctx context.Context,
+	lease api.WorkflowLease,
+) (*api.UpdateWorkflowAction, error) {
+	action, err := u.ApplyRequest(ctx, lease.GetContext().UpdateRegistry(ctx), lease.GetMutableState())
+	if limitErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err); ok &&
+		limitErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT &&
+		!lease.GetContext().IsDirty() {
+		// Releasing with the admission error would clear the registry and abort
+		// pending Updates.
+		lease.GetReleaseFn()(nil)
+	}
+	return action, err
 }
 
 func (u *Updater) ApplyRequest(
@@ -468,11 +484,8 @@ func (u *Updater) OnSuccess(
 
 		if common.IsStickyWorkerUnavailable(err) {
 			switch sessionDirective := workflow.TaskSessionDirective(u.sessionState, u.taskQueue); {
-			case workflow.IsSingleSessionDirective(sessionDirective):
-				// A single-session workflow never leaves its worker: the task's schedule-to-start timeout reschedules it
-				// there (see the error handling below).
-			case workflow.IsMultiSessionDirective(sessionDirective):
-				// The bound multi-session worker is dead: unbind now, as for any other task. That write turns this
+			case workflow.IsSingleSessionDirective(sessionDirective), workflow.IsMultiSessionDirective(sessionDirective):
+				// The bound worker can't take the task: unbind now, as for any other task. That write turns this
 				// speculative task into a normal one, so it stays in history even if the update is rejected; it then
 				// goes to the normal queue, where a session worker binds the workflow.
 				err = unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{

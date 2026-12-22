@@ -2398,11 +2398,7 @@ func (h *Handler) applyChasmNexusCompletion(
 func (h *Handler) convertError(err error) error {
 	switch err := err.(type) {
 	case *persistence.ShardOwnershipLostError:
-		hostInfo := h.hostInfoProvider.HostInfo()
-		if ownerInfo, err := h.historyServiceResolver.Lookup(convert.Int32ToString(err.ShardID)); err == nil {
-			return serviceerrors.NewShardOwnershipLost(ownerInfo.GetAddress(), hostInfo.GetAddress())
-		}
-		return serviceerrors.NewShardOwnershipLost("", hostInfo.GetAddress())
+		return shardOwnershipLostError(err.ShardID, h.historyServiceResolver, h.hostInfoProvider.HostInfo())
 	case *persistence.AppendHistoryTimeoutError:
 		return serviceerror.NewUnavailable(err.Msg)
 	case *persistence.WorkflowConditionFailedError:
@@ -2416,6 +2412,19 @@ func (h *Handler) convertError(err error) error {
 	}
 
 	return err
+}
+
+// shardOwnershipLostError names the host that owns shardID as the owner.
+func shardOwnershipLostError(shardID int32, resolver membership.ServiceResolver, currentHost membership.HostInfo) error {
+	// Shard IDs start at 1, so 0 means that the request has no shard ID, as with an error that a
+	// failpoint injects. There is no owner to look up then, and a lookup would name a host for a
+	// shard that does not exist.
+	if shardID > 0 {
+		if owner, err := resolver.Lookup(convert.Int32ToString(shardID)); err == nil {
+			return serviceerrors.NewShardOwnershipLost(owner.GetAddress(), currentHost.GetAddress())
+		}
+	}
+	return serviceerrors.NewShardOwnershipLost("", currentHost.GetAddress())
 }
 
 func validateTaskToken(taskToken *tokenspb.Task) error {
