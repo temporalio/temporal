@@ -24,7 +24,7 @@ type registration struct {
 type registrySnapshot struct {
 	// registrations holds the registrations of each key. A key has few registrations, so lookup walks them.
 	registrations map[registryKey][]*registration
-	// rules holds the rules that SetRules set, nil when there are none.
+	// rules holds the installed rules, nil when there are none.
 	rules *ruleList
 }
 
@@ -36,6 +36,8 @@ type Registry struct {
 	ctxSource bool
 
 	writeMu sync.Mutex
+	// rulesVersion identifies the current rules installation and is guarded by writeMu.
+	rulesVersion uint64
 	// state is nil when empty. Executions read it without a lock.
 	state atomic.Pointer[registrySnapshot]
 
@@ -164,13 +166,13 @@ func (r *Registry) RegistrationsForKeys(keys []KeyInfo) []KeyRegistrations {
 
 // lookup returns the most specific unspent match that is not in skip, breaking ties by registration
 // order, even if it is off.
-func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registration {
+func (r *Registry) lookup(key registryKey, scope Scope, skip []*registration) *registration {
 	regs := r.snapshot().registrations[key]
 	var best *registration
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
-			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
+			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg) {
 			best, bestSpecificity = reg, specificity
 		}
 	}
@@ -183,13 +185,28 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) *registrat
 	return best
 }
 
+func (r *Registry) isCurrent(key registryKey, reg *registration) bool {
+	return slices.Contains(r.snapshot().registrations[key], reg)
+}
+
 // Set registers fp for its key and matcher, replacing the failpoint registered for the same key
 // and matcher, if any. It disables a replaced failpoint and panics if fp is nil or its key has an
 // empty name. The returned function removes and disables this registration if it is still current.
 // Setting the same failpoint for the same matcher keeps the existing registration.
-// Set panics if r is FromCtx.
-// Set panics if fp is already registered in r for a different matcher.
+// Set panics if r is FromCtx or fp is already registered in r for a different matcher.
 func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
+	remove, _ = r.set(fp, matcher, nil, false)
+	return remove
+}
+
+// CompareAndSet is Set conditional on the current handle for the same key and matcher being expected.
+// A nil expected requires an empty slot. The check and registration are atomic.
+// It reports false and registers nothing if the check fails.
+func (r *Registry) CompareAndSet[F Handle](fp F, matcher Matcher, expected Handle) (remove func(), ok bool) {
+	return r.set(fp, matcher, expected, true)
+}
+
+func (r *Registry) set[F Handle](fp F, matcher Matcher, expected Handle, compare bool) (remove func(), ok bool) {
 	if r.ctxSource {
 		//nolint:forbidigo // configuring the marker instead of a registry is a programming error
 		panic("failpoint: cannot register a failpoint on FromCtx")
@@ -209,9 +226,18 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	next := r.snapshot()
 	regs := next.registrations[key]
 	i := indexByMatcher(regs, matcher)
+	if compare {
+		var existing Handle
+		if i >= 0 {
+			existing = regs[i].handle
+		}
+		if existing != expected {
+			return nil, false
+		}
+	}
 	if i >= 0 && regs[i].entry == e {
 		registered := regs[i]
-		return func() { r.compareAndDelete(key, matcher, registered) }
+		return func() { r.compareAndDelete(key, matcher, registered) }, true
 	}
 	for _, reg := range regs {
 		if reg.entry == e {
@@ -237,7 +263,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 	if replaced != nil {
 		replaced.Disable()
 	}
-	return func() { r.compareAndDelete(key, matcher, registered) }
+	return func() { r.compareAndDelete(key, matcher, registered) }, true
 }
 
 // Delete removes and disables the failpoint registered for key and matcher.
@@ -310,40 +336,47 @@ func indexByMatcher(regs []*registration, matcher Matcher) int {
 // Replacing or removing a rule state releases its in-flight delays.
 // SetRules returns an error if r is FromCtx.
 func (r *Registry) SetRules(set RuleSet) error {
-	if r.ctxSource {
-		return errors.New("failpoint: cannot set rules on FromCtx")
-	}
-	if err := set.validate(); err != nil {
-		return err
-	}
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	snapshot := r.snapshot()
-	switch {
-	case len(set.Rules) == 0:
-		r.replaceRules(snapshot, nil)
-	case !snapshot.rules.sameAs(set):
-		r.replaceRules(snapshot, newRuleList(set, snapshot.rules, r.handlers.snapshot))
-	default:
-	}
-	return nil
+	_, err := r.InstallRules(set)
+	return err
 }
 
-// ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
-// of rules uses it to remove its own, and leaves the rules that someone replaced them with.
-func (r *Registry) ClearRules(set RuleSet) bool {
+// InstallRules sets rules as SetRules does and returns a function that removes only this installation.
+// Installing identical rules transfers ownership and preserves the rules' state.
+func (r *Registry) InstallRules(set RuleSet) (remove func(), err error) {
+	if r.ctxSource {
+		return nil, errors.New("failpoint: cannot set rules on FromCtx")
+	}
+	// The registry keeps the rules, so it keeps its own copy: the caller may edit its slices afterwards.
+	set = set.clone()
+	if err := set.validate(); err != nil {
+		return nil, err
+	}
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	snapshot := r.snapshot()
-	if !snapshot.rules.sameAs(set) {
-		return false
+	next := snapshot.rules
+	if len(set.Rules) == 0 {
+		next = nil
+	} else if !next.sameAs(set) {
+		next = newRuleList(set, next, r.handlers.snapshot)
 	}
-	r.replaceRules(snapshot, nil)
-	return true
+	r.replaceRules(snapshot, next)
+	version := r.rulesVersion
+	return func() { r.removeRules(version) }, nil
+}
+
+// removeRules removes the rules if the installation is still current.
+func (r *Registry) removeRules(version uint64) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	if r.rulesVersion == version {
+		r.replaceRules(r.snapshot(), nil)
+	}
 }
 
 // replaceRules publishes next and releases retired rules while the caller holds writeMu.
 func (r *Registry) replaceRules(snapshot registrySnapshot, next *ruleList) {
+	r.rulesVersion++
 	prev := snapshot.rules
 	snapshot.rules = next
 	r.publish(snapshot)

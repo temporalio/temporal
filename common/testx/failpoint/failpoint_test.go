@@ -435,7 +435,7 @@ func (s *failpointSuite) TestWhenOfActionConfiguredDuringExecution() {
 	fp.Return(errBoom, failpoint.Once)
 
 	// An execution that saw an action without predicates cannot claim a replacement that has them.
-	s.False(failpoint.ClaimAfter(fp, 1, func() {
+	s.False(failpoint.ClaimAfter(registry, fp, 1, func() {
 		fp.Return(errBoom, failpoint.When(func(n int) bool { return n == 42 }), failpoint.Once)
 	}))
 	s.NoError(testFault.FailWith(s.Context(), registry, 1))
@@ -1218,13 +1218,13 @@ func (s *failpointSuite) TestGate() {
 				s.FailNow("Blocked was closed by an execution that was never held")
 			default:
 			}
-			gate.UnblockOne(errBoom)
+			s.False(gate.UnblockOne(errBoom))
 
 			done := make(chan error, 1)
 			ctx := s.Context()
 			go func() { done <- testFault.Fail(ctx, registry) }()
 			s.NoError(gate.WaitBlocked(ctx))
-			gate.UnblockOne(errBoom)
+			s.True(gate.UnblockOne(errBoom))
 			s.ErrorIs(s.Rcv(done), errBoom)
 			s.EqualValues(1, fp.TotalFires())
 		})
