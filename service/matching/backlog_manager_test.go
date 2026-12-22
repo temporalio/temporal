@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	testutil "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -1530,4 +1531,49 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tv.WorkflowID(), reloaded.ExclusiveWorkerWorkflowID())
 	require.NoError(t, reloaded.SyncState(t.Context()))
+}
+
+// TestSessionWorkerQueueCloseAfterLateWrite tests that a dead multi-session worker's queue is not closed when a task was
+// written after the drain looked at how far its readers had read, so the drain reads that task first; and that once
+// closed, the queue refuses tasks, also after it reloads.
+func TestSessionWorkerQueueCloseAfterLateWrite(t *testing.T) {
+	t.Parallel()
+	tv := testvars.New(t)
+	logger := log.NewTestLogger()
+	store := newTestTaskManager(logger)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY).StickyPartition(tv.StickyTaskQueue().GetName())
+	queue := UnversionedQueueKey(partition)
+	cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewNoopCollection()), tv.NamespaceName())
+	db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err := db.RenewLease(t.Context())
+	require.NoError(t, err)
+	nextID := rangeIDToTaskIDBlock(db.RangeID(), cfg.RangeSize).start
+	writeTask := func(db *taskQueueDB) error {
+		req := &writeTaskRequest{taskInfo: &persistencespb.TaskInfo{
+			NamespaceId: tv.NamespaceID().String(), WorkflowId: tv.WorkflowID(), RunId: tv.RunID(),
+			CreateTime: timestamppb.Now(),
+		}}
+		req.id = nextID
+		nextID++
+		_, err := db.CreateTasks(t.Context(), []*writeTaskRequest{req})
+		return err
+	}
+
+	// The drain looks at the readers, then a task is written before it closes the queue.
+	readLevels := []int64{db.GetMaxReadLevel(subqueueZero)}
+	require.NoError(t, writeTask(db))
+	closed, err := db.closeSessionWorkerQueue(t.Context(), readLevels)
+	require.NoError(t, err)
+	require.False(t, closed, "a task written after the look keeps the queue open")
+
+	// Once the drain has read it, the queue closes and refuses tasks.
+	closed, err = db.closeSessionWorkerQueue(t.Context(), []int64{db.GetMaxReadLevel(subqueueZero)})
+	require.NoError(t, err)
+	require.True(t, closed)
+	require.ErrorAs(t, writeTask(db), new(*serviceerrors.StickyWorkerUnavailable))
+
+	reloaded := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err = reloaded.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.ErrorAs(t, writeTask(reloaded), new(*serviceerrors.StickyWorkerUnavailable))
 }
