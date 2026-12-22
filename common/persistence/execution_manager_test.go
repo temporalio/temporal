@@ -60,7 +60,7 @@ func TestGetHistoryTasksDeserializationErrors(t *testing.T) {
 			errorTarget: new(*serialization.DeserializationError), loggedTasks: 1,
 		},
 		{
-			name: "return valid tasks between and after corrupt tasks", skip: true, storeTasks: historyTasks,
+			name: "return valid tasks", skip: true, storeTasks: historyTasks,
 			response: &p.GetHistoryTasksResponse{Tasks: validTasks, NextPageToken: pageToken}, loggedTasks: 2,
 		},
 		{
