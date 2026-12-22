@@ -51,10 +51,10 @@ import (
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	historysvc "go.temporal.io/server/service/history"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/tasks"
 	workflowpkg "go.temporal.io/server/service/history/workflow"
@@ -1511,10 +1511,11 @@ func (s *streamBasedReplicationTestSuite) TestContinueAsNewHistoryBatching() {
 			t.Cleanup(passive.OverrideDynamicConfig(t, dynamicconfig.EnableReplicationContinueAsNewHistoryBatching, testCase.enabled))
 			observed := make(chan continuedAsNewTransaction, 1)
 			artifactHasHistory := make(chan bool, 1)
-			t.Cleanup(passive.InjectHook(t, testhooks.NewHook[testhooks.HistoryPassiveReplicationTestHook](
-				testhooks.HistoryPassiveReplicationTest, &continueAsNewTransactionObserver{
+			t.Cleanup(passive.InjectHook(t, testonlyfailpoint.NewValueHook[tasks.HistoryPassiveReplicationTestHook](
+				queues.HistoryPassiveReplicationTest, &continueAsNewTransactionObserver{
 					workflowID: tv.WorkflowID(), committed: observed,
 				},
+				failpointscope.NamespaceID.Matches[namespace.ID],
 			), namespace.ID(s.namespaceID)))
 			t.Cleanup(active.InjectHook(t, testonlyfailpoint.NewValueHook(
 				historysvc.HistoryReplicationTaskConversionInterceptor,

@@ -23,7 +23,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/softassert"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -99,20 +98,7 @@ const (
 	workflowLockTimeoutTailTime = 500 * time.Millisecond
 )
 
-func NewHostLevelCache[R testhooks.RegistryInput](
-	config *configs.Config,
-	logger log.Logger,
-	handler metrics.Handler,
-	registryInput R,
-) Cache {
-	var failpointRegistry *failpoint.Registry
-	if testhooks.Enabled {
-		failpointRegistry = testhooks.RegistryOf(registryInput)
-	}
-	return newHostLevelCache(config, logger, handler, failpointRegistry)
-}
-
-func newHostLevelCache(
+func NewHostLevelCache(
 	config *configs.Config,
 	logger log.Logger,
 	handler metrics.Handler,

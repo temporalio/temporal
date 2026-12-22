@@ -18,7 +18,8 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history/replication"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -68,13 +69,13 @@ func (s *FunctionalClustersTestSuite) resetAfterConflictPreservesWinningHistory(
 	if coldSnapshot {
 		// Resync preserves source branch IDs, so the source ancestor can later
 		// refer to a losing history on the destination.
-		removeInitialHook = s.clusters[1].InjectHook(s.T(), testhooks.NewHook(testhooks.HistoryReplicationTaskInterceptor,
+		removeInitialHook = s.clusters[1].InjectHook(s.T(), testonlyfailpoint.NewValueHook(replication.HistoryReplicationTaskInterceptor,
 			func(task *replicationspb.ReplicationTask, execute func() error) error {
 				if err := coldSnapshotFrom(0, task); err != nil {
 					return err
 				}
 				return execute()
-			}), testhooks.GlobalScope)
+			}, testonlyfailpoint.GlobalMatcher), testonlyfailpoint.GlobalScope)
 	}
 	execution := s.startBufferedEventsWorkflow(ctx, startBufferedEventsWorkflowArgs{
 		Namespace: ns.Name, WorkflowID: queue.Name, TaskQueue: queue,

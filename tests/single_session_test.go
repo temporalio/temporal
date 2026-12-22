@@ -22,18 +22,21 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	matchingclient "go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/tests/testcore"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -591,8 +594,8 @@ func TestSingleSessionAcquisitionUsesNormalPolling(t *testing.T) {
 				testcore.WithDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingTasks, 0),
 				testcore.WithDynamicConfig(dynamicconfig.MatchingPriorityBacklogForwarding, false),
 			)
-			env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, tc.readPartition))
-			env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, tc.writePartition))
+			env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceReadPartition, tc.readPartition, failpointscope.NamespaceID.Matches[namespace.ID]))
+			env.InjectHook(testonlyfailpoint.NewValueHook(matchingclient.MatchingLBForceWritePartition, tc.writePartition, failpointscope.NamespaceID.Matches[namespace.ID]))
 			tv := env.Tv()
 			client := env.FrontendClient()
 			matching := env.GetTestCluster().MatchingClient()
@@ -771,7 +774,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	// Install the observer before this test's queue partitions load, and force spooling for a deterministic backlog outcome.
 	events := make(chan singleSessionTaskHookEvent, 16)
 	var factory hooks.TaskHookFactory = &singleSessionTaskHookFactory{taskQueue: tv.TaskQueue().GetName(), events: events}
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingTaskHookFactory, factory))
+	env.InjectHook(testonlyfailpoint.NewValueHook(matching.MatchingTaskHookFactory, factory, failpointscope.NamespaceID.Matches[namespace.ID]))
 	env.InjectFailpoint(matching.SkipSyncMatch).On()
 	client := env.FrontendClient()
 
@@ -1242,12 +1245,12 @@ func (e *singleSessionEnv) pollWorkflowTaskOnS(
 // failAssignmentOnce fails the first write of S's assignment to the workflow, and reports whether it failed.
 func (e *singleSessionEnv) failAssignmentOnce() *atomic.Bool {
 	var failed atomic.Bool
-	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+	e.env.InjectHook(testonlyfailpoint.NewValueHook(matching.MatchingSingleSessionAssignmentError, func(workflowID string) error {
 		if workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true) {
 			return serviceerror.NewUnavailable("injected assignment write failure")
 		}
 		return nil
-	}))
+	}, failpointscope.NamespaceID.Matches[namespace.ID]))
 	return &failed
 }
 
@@ -1447,7 +1450,7 @@ func (s *SingleSessionLostAssignmentSuite) TestRetryAssignmentWinsOverAcquisitio
 	b := e.tv.WithWorkflowIDNumber(2)
 	var failed, holdingB atomic.Bool
 	release := make(chan struct{})
-	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+	e.env.InjectHook(testonlyfailpoint.NewValueHook(matching.MatchingSingleSessionAssignmentError, func(workflowID string) error {
 		switch {
 		case workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true):
 			return serviceerror.NewUnavailable("injected assignment write failure")
@@ -1460,7 +1463,7 @@ func (s *SingleSessionLostAssignmentSuite) TestRetryAssignmentWinsOverAcquisitio
 		default:
 		}
 		return nil
-	}))
+	}, failpointscope.NamespaceID.Matches[namespace.ID]))
 	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 		require.FailNow(t, "S must not be handed a workflow it is not assigned to")
 		return nil, nil
