@@ -382,6 +382,16 @@ var TransitionStartToCloseExpiredWhileScheduled = chasm.NewTransition(
 	},
 )
 
+// TransitionAttemptFailedWhilePaused records the timeout and advances the activity
+// attempt without dispatching it. A workflow rule already paused the queued handoff retry.
+var TransitionAttemptFailedWhilePaused = chasm.NewTransition(
+	[]activitypb.ActivityExecutionStatus{activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED},
+	activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED,
+	func(a *Activity, ctx chasm.MutableContext, event rescheduleEvent) error {
+		return a.applyFailedAttempt(ctx, event)
+	},
+)
+
 // The methods below are transition bodies, invoked from the transitions above once the
 // source state has been validated. Do not call them from outside this file.
 
