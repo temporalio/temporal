@@ -10,6 +10,7 @@ import (
 
 type leaseExpiryTaskExecutor struct {
 	chasm.PureTaskHandlerBase
+	numShards int32
 }
 
 func (e *leaseExpiryTaskExecutor) Validate(
@@ -27,7 +28,7 @@ func (e *leaseExpiryTaskExecutor) Execute(
 	_ chasm.TaskAttributes,
 	_ *workerpb.LeaseExpiryTask,
 ) error {
-	return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{})
+	return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: e.numShards})
 }
 
 type recoverActivitiesTaskExecutor struct {
@@ -58,6 +59,7 @@ func (e *recoverActivitiesTaskExecutor) Execute(
 	// History uses the attempt tokens to make those replays safe.
 	_, err = e.historyClient.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
 		NamespaceId: ref.NamespaceID,
+		ShardId:     batch.GetShardId(),
 		TaskTokens:  batch.GetTaskTokens(),
 	})
 	if err != nil {

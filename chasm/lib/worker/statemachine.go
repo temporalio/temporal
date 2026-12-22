@@ -24,14 +24,16 @@ var transitionActiveHeartbeat = chasm.NewTransition(
 	},
 )
 
-type eventLeaseExpired struct{}
+type eventLeaseExpired struct {
+	numShards int32
+}
 
 // Lease expiry ends the current run for the group. A later heartbeat must start a new run.
 var transitionLeaseExpired = chasm.NewTransition(
 	[]workerstatepb.WorkerGroupStatus{workerstatepb.WORKER_GROUP_STATUS_ACTIVE},
 	workerstatepb.WORKER_GROUP_STATUS_INACTIVE,
-	func(g *WorkerGroup, ctx chasm.MutableContext, _ eventLeaseExpired) error {
-		return g.scheduleActivityRecovery(ctx)
+	func(g *WorkerGroup, ctx chasm.MutableContext, event eventLeaseExpired) error {
+		return g.scheduleActivityRecovery(ctx, event.numShards)
 	},
 )
 

@@ -80,6 +80,7 @@ func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
 	historyClient := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
 	expected := &historyservice.ForceRescheduleActivitiesRequest{
 		NamespaceId: group.key.NamespaceID,
+		ShardId:     1,
 		TaskTokens:  [][]byte{token},
 	}
 	transportErr := serviceerror.NewUnavailable("response lost")

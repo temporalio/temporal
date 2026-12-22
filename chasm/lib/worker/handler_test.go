@@ -232,6 +232,7 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 	config := &Config{
 		MinHeartbeatTimeout: dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
 		GroupRetention:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
+		NumHistoryShards:    1,
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
