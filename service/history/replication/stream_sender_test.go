@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -35,6 +36,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -42,6 +44,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1861,4 +1864,38 @@ func (c *eventCaptureLogger) Emit(_ context.Context, r otellog.Record) {
 }
 func (c *eventCaptureLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
 	return true
+}
+
+func TestReplicationSendRuleDelaysOnlyItsNamespaceAndCluster(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	// The rule as the testing.failpointRules dynamic config setting gives it.
+	var raw any
+	require.NoError(t, json.Unmarshal([]byte(`{"rules": [{
+		"key": "replication.send.before",
+		"scope": {"namespaceID": "slow-ns", "remoteCluster": "standby"},
+		"activationProbability": 1,
+		"fireProbability": 1,
+		"delay": {"min": "100ms", "max": "100ms"}
+	}]}`), &raw))
+	spec, err := failpoint.DecodeRules(raw)
+	require.NoError(t, err)
+	rules, err := spec.Resolve(failpointscope.RuleDimensions, 1)
+	require.NoError(t, err)
+	registry := failpoint.NewRegistry()
+	require.NoError(t, registry.SetRules(rules))
+
+	send := func(namespaceID, remoteCluster string) time.Duration {
+		item := &tasks.HistoryReplicationTask{WorkflowKey: definition.NewWorkflowKey(namespaceID, "workflow", "run")}
+		sent := false
+		start := time.Now()
+		require.NoError(t, replicationSend.Do(context.Background(), registry, item, remoteCluster, func() error {
+			sent = true
+			return nil
+		}))
+		require.True(t, sent)
+		return time.Since(start)
+	}
+	require.GreaterOrEqual(t, send("slow-ns", "standby"), delay)
+	require.Less(t, send("other-ns", "standby"), delay, "the rule delays only the namespace it names")
+	require.Less(t, send("slow-ns", "other-cluster"), delay, "the rule delays only the remote cluster it names")
 }
