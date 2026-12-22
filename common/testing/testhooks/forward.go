@@ -52,9 +52,9 @@ func Get[T any, S any](th TestHooks, key Key[T, S], scope S) (T, bool) {
 	return testxhooks.Get(th.registry, key, scope)
 }
 
-// Call calls a func() hook if present.
-func Call[S any](th TestHooks, key Key[func(), S], scope S) {
-	testxhooks.Call(th.registry, key, scope)
+// CallLegacy calls a func() hook if present.
+func CallLegacy[S any](th TestHooks, key Key[func(), S], scope S) {
+	testxhooks.CallLegacy(th.registry, key, scope)
 }
 
 // Set sets a test hook to a value with the given scope and returns a cleanup function to unset it.
