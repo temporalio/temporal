@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"slices"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -288,36 +289,41 @@ func (g *WorkerGroup) applyActivityBindings(
 }
 
 // scheduleActivityRecovery moves eligible bindings into durable recovery batches as the group closes.
-func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext) error {
-	var tokens [][]byte
+// Each batch holds tokens for one History shard, so its request goes to a single shard.
+func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShards int32) error {
 	namespaceID := ctx.ExecutionKey().NamespaceID
 	serializer := tasktoken.NewSerializer()
+	tokensByShard := make(map[int32][][]byte)
 	for _, field := range g.ActivitySets {
 		bindings, err := field.Get(ctx).Read(ctx)
 		if err != nil {
 			return err
 		}
-		for _, rawToken := range bindings {
-			// History validates the entire batch. Keep unsupported or malformed bindings
-			// out of the request so valid workflow activity attempts can still recover.
-			token := []byte(rawToken)
-			if _, err := serializer.DeserializeForceRescheduleActivityTokens(namespaceID, [][]byte{token}); err == nil {
-				tokens = append(tokens, token)
+		for _, binding := range bindings {
+			// History rejects a batch with any token it can't use, such as a standalone activity's token.
+			token, err := serializer.DeserializeForceRescheduleActivityToken(namespaceID, []byte(binding))
+			if err != nil {
+				continue
 			}
+			shardID := common.WorkflowIDToHistoryShard(namespaceID, token.GetWorkflowId(), numShards)
+			tokensByShard[shardID] = append(tokensByShard[shardID], []byte(binding))
 		}
 	}
 	// After expiry the batches own recovery. Release the source nodes in this transaction.
 	g.ActivitySets = nil
-	slices.SortFunc(tokens, bytes.Compare)
-	tokens = slices.CompactFunc(tokens, bytes.Equal)
-	if len(tokens) == 0 {
+	if len(tokensByShard) == 0 {
 		return nil
 	}
 	g.RecoveryBatches = make(chasm.Map[int, *recoveryBatch])
-	for chunk := range slices.Chunk(tokens, tasktoken.MaxForceRescheduleActivityTokens) {
-		batch := &recoveryBatch{State: &workerstatepb.RecoveryBatchState{TaskTokens: chunk}}
-		g.RecoveryBatches[len(g.RecoveryBatches)] = chasm.NewComponentField(ctx, batch)
-		ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RecoverActivitiesTask{})
+	for _, shardID := range slices.Sorted(maps.Keys(tokensByShard)) {
+		tokens := tokensByShard[shardID]
+		slices.SortFunc(tokens, bytes.Compare)
+		tokens = slices.CompactFunc(tokens, bytes.Equal)
+		for chunk := range slices.Chunk(tokens, tasktoken.MaxForceRescheduleActivityTokens) {
+			batch := &recoveryBatch{State: &workerstatepb.RecoveryBatchState{ShardId: shardID, TaskTokens: chunk}}
+			g.RecoveryBatches[len(g.RecoveryBatches)] = chasm.NewComponentField(ctx, batch)
+			ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RecoverActivitiesTask{})
+		}
 	}
 	return nil
 }

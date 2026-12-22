@@ -4,10 +4,12 @@ package temporal.server.chasm.lib.worker.proto.v1;
 
 option go_package = "go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerpb";
 
-// RecoveryBatchState holds the pending request for one batch of activity attempts.
+// RecoveryBatchState holds the pending request for one batch of activity attempts on one History shard.
 message RecoveryBatchState {
   // Tokens acknowledged by the expired lease. An empty batch has completed.
   repeated bytes task_tokens = 1;
+  // History shard that owns every workflow in task_tokens.
+  int32 shard_id = 2;
 }
 
 // RecoverActivitiesTask submits a recovery batch to History.

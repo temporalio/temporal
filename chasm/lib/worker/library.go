@@ -28,7 +28,7 @@ func newLibrary(handler *handler, config *Config, historyClient resource.History
 	return &Library{
 		config:                        config,
 		handler:                       handler,
-		leaseExpiryTaskExecutor:       &leaseExpiryTaskExecutor{},
+		leaseExpiryTaskExecutor:       &leaseExpiryTaskExecutor{numShards: config.NumHistoryShards},
 		recoverActivitiesTaskExecutor: &recoverActivitiesTaskExecutor{historyClient: historyClient},
 	}
 }

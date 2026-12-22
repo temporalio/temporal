@@ -1,13 +1,16 @@
 package worker
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/tasks"
 )
@@ -32,7 +35,7 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 		{
 			name: "expiry",
 			close: func(ctx chasm.MutableContext, group *WorkerGroup) error {
-				return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{})
+				return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: 1})
 			},
 			wantSizes: []int{recoveryBatchSize, 1},
 		},
@@ -106,6 +109,7 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			for i, size := range tc.wantSizes {
 				batch := group.RecoveryBatches[i].Get(readCtx)
 				require.Len(t, batch.State.GetTaskTokens(), size)
+				require.Equal(t, int32(1), batch.State.GetShardId())
 				actualTokens = append(actualTokens, batch.State.GetTaskTokens()...)
 			}
 			if len(tc.wantSizes) > 0 {
@@ -113,4 +117,61 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLeaseExpiryGroupsRecoveryByShard(t *testing.T) {
+	t.Parallel()
+	const (
+		namespaceID = "ns-id"
+		numShards   = 4
+	)
+	tree := newTestTree(t)
+	serializer := tasktoken.NewSerializer()
+	wantByShard := make(map[int32][][]byte)
+	var tokens []string
+	for i := range 20 {
+		workflowID := fmt.Sprintf("workflow-%02d", i)
+		token, err := serializer.Serialize(&tokenspb.Task{
+			NamespaceId:      namespaceID,
+			WorkflowId:       workflowID,
+			RunId:            "run-id",
+			ActivityId:       "activity-id",
+			Attempt:          1,
+			ScheduledEventId: 5,
+		})
+		require.NoError(t, err)
+		tokens = append(tokens, string(token))
+		shardID := common.WorkflowIDToHistoryShard(namespaceID, workflowID, numShards)
+		wantByShard[shardID] = append(wantByShard[shardID], token)
+	}
+	require.Greater(t, len(wantByShard), 1)
+	tree.update(map[string]set.Mutation[string]{
+		"worker-1": {Add: tokens[:10]},
+		"worker-2": {Add: tokens[10:]},
+	})
+	tree.reload()
+	ctx := chasm.NewMutableContext(t.Context(), tree.root)
+	component, err := tree.root.Component(ctx, chasm.ComponentRef{})
+	require.NoError(t, err)
+	group := component.(*WorkerGroup)
+	require.NoError(t, transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: numShards}))
+	tree.closeTransaction()
+	require.Len(t, tree.backend.TasksByCategory[tasks.CategoryTransfer], len(wantByShard))
+
+	tree.reload()
+	readCtx := chasm.NewContext(t.Context(), tree.root)
+	component, err = tree.root.Component(readCtx, chasm.ComponentRef{})
+	require.NoError(t, err)
+	group = component.(*WorkerGroup)
+	gotByShard := make(map[int32][][]byte)
+	for _, field := range group.RecoveryBatches {
+		state := field.Get(readCtx).State
+		require.NotContains(t, gotByShard, state.GetShardId())
+		gotByShard[state.GetShardId()] = state.GetTaskTokens()
+	}
+	for shardID, want := range wantByShard {
+		slices.SortFunc(want, bytes.Compare)
+		require.Equal(t, want, gotByShard[shardID], "shard %d", shardID)
+	}
+	require.Len(t, gotByShard, len(wantByShard))
 }
