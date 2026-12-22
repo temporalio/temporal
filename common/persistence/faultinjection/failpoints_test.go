@@ -79,7 +79,7 @@ func (s *injectorSuite) TestBeforeHookMatchesRequestNamespaceAndShard() {
 		{name: "nil request", request: nil},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
-			registry := failpoint.NewRegistry()
+			registry := failpointtest.NewRegistry(s.T())
 			fp := failpoint.New(wrapper.Before())
 			fp.CallWith(func(_ context.Context, request *persistence.GetWorkflowExecutionRequest) error {
 				if request == matching {
@@ -142,7 +142,7 @@ func (s *injectorSuite) TestRequestShardScope() {
 		},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
-			registry := failpoint.NewRegistry()
+			registry := failpointtest.NewRegistry(s.T())
 			s.NoError(registry.SetRules(rules))
 			store, baseStore := s.executionStore(registry)
 			if tc.want == nil {
@@ -172,7 +172,7 @@ func (s *injectorSuite) TestAfterHookPreservesOrReplacesStoreResult() {
 		{name: "keeps the error of the store when nothing is injected", storeErr: errStore, wantErr: errStore, wantResp: response},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
-			registry := failpoint.NewRegistry()
+			registry := failpointtest.NewRegistry(s.T())
 			var got failpoint.Result[any]
 			var gotCtx context.Context
 			ctx := s.Context()
@@ -193,7 +193,7 @@ func (s *injectorSuite) TestAfterHookPreservesOrReplacesStoreResult() {
 }
 
 func (s *injectorSuite) TestGetMetadataBeforeRuleAndNilHookArgument() {
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	errInjected := errors.New("injected")
 	s.NoError(registry.SetRules(errorRules("persistence.metadata_store.get_metadata.before", failpoint.AnyScope, errInjected)))
 	factory, baseFactory, ctrl := s.newFactory(registry)
@@ -213,7 +213,7 @@ func (s *injectorSuite) TestGetMetadataBeforeRuleAndNilHookArgument() {
 }
 
 func (s *injectorSuite) TestAfterMultipleResponses() {
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	key := faultinjection.FailpointWrapper(config.QueueName, "ReadMessagesFromDLQ").After()
 	messages := []*persistence.QueueMessage{{ID: 42}}
 	token := []byte("next page")
@@ -228,7 +228,7 @@ func (s *injectorSuite) TestAfterMultipleResponses() {
 	baseQueue.EXPECT().ReadMessagesFromDLQ(gomock.Any(), int64(0), int64(100), 1, nil).Return(messages, token, nil)
 
 	gotMessages, gotToken, err := queue.ReadMessagesFromDLQ(s.Context(), 0, 100, 1, nil)
-	s.Equal(failpoint.Result[any]{Request: int64(0), Response: []any{messages, token}}, got)
+	s.Equal(failpoint.Result[any]{Request: nil, Response: []any{messages, token}}, got)
 	s.ErrorIs(err, errInjected)
 	s.Nil(gotMessages)
 	s.Nil(gotToken)
@@ -248,7 +248,7 @@ func (s *injectorSuite) TestShardOwnershipLostRule() {
 		{name: "missing request", key: wrapper.Before()},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
-			registry := failpoint.NewRegistry()
+			registry := failpointtest.NewRegistry(s.T())
 			s.NoError(registry.SetRules(errorRules(tc.key.Name(), failpoint.AnyScope, faultinjection.ErrRuleShardOwnershipLost)))
 			store, baseStore := s.executionStore(registry)
 			if tc.key == wrapper.After() {
@@ -267,7 +267,7 @@ func (s *injectorSuite) TestShardOwnershipLostRule() {
 func (s *injectorSuite) TestBeforeHookReceivesQueueMessageID() {
 	const messageID int64 = 42
 	errInjected := errors.New("injected")
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	wrapper := faultinjection.FailpointWrapper(config.QueueName, "DeleteMessageFromDLQ")
 	failpointtest.Inject(s.T(), registry, wrapper.Before()).CallWith(func(_ context.Context, id int64) error {
 		s.Equal(messageID, id)

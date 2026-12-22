@@ -49,6 +49,7 @@ func declareFailpointWrappers() map[config.DataStoreName]map[string]failpoint.Wr
 // FailpointWrapper returns the wrapper of a store method. Its before key fires before the method
 // runs and its after key fires after the method returned. It panics if the store method has no
 // fault injection wrapper.
+// Methods with multiple arguments after the context pass a nil request. Global failpoints still apply.
 // After callbacks receive a failpoint.Result[any]. Methods with multiple response values put them
 // in a []any in return order.
 func FailpointWrapper(store config.DataStoreName, method string) failpoint.Wrapper {

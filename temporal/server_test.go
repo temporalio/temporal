@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/freeport"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -372,14 +373,14 @@ func TestServerOptionsFailpointRegistry(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name         string
-		enabled      bool
-		option       *failpoint.Registry
-		wantRegistry bool
+		name           string
+		enabled        bool
+		supplyRegistry bool
+		wantRegistry   bool
 	}{
 		{name: "disabled"},
 		{name: "enabled by the config", enabled: true, wantRegistry: true},
-		{name: "supplied by a server option", option: failpoint.NewRegistry(), wantRegistry: true},
+		{name: "supplied by a server option", supplyRegistry: true, wantRegistry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -393,8 +394,10 @@ func TestServerOptionsFailpointRegistry(t *testing.T) {
 				temporal.WithLogger(logger),
 				temporal.WithCustomMetricsHandler(metrics.NoopMetricsHandler),
 			}
-			if tc.option != nil {
-				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
+			var registry *failpoint.Registry
+			if tc.supplyRegistry {
+				registry = failpointtest.NewRegistry(t)
+				opts = append(opts, temporal.WithFailpointRegistry(registry))
 			}
 
 			provided, err := temporal.ServerOptionsProvider(opts)
@@ -402,8 +405,8 @@ func TestServerOptionsFailpointRegistry(t *testing.T) {
 
 			// The server has a registry only when the case expects one, and it is the supplied one if there is one.
 			require.Equal(t, tc.wantRegistry, provided.FailpointRegistry != nil)
-			if tc.option != nil {
-				require.Same(t, tc.option, provided.FailpointRegistry)
+			if registry != nil {
+				require.Same(t, registry, provided.FailpointRegistry)
 			}
 
 			// The startup warning is logged if and only if the server has a registry.

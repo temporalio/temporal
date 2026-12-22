@@ -35,7 +35,8 @@ var {{downFirst .Interface.Name}}Methods = []string{
             {{- $ctx := index $method.Params 0 }}
             {{- $responses := slice $method.Results 0 (sub (len $method.Results) 1) }}
             {{- $requestArg := "nil" }}
-            {{- if gt (len $method.Params) 1 }}
+            {{- /* Methods with multiple parameters after ctx have no request-level matching. Global faults still apply. */}}
+            {{- if eq (len $method.Params) 2 }}
                 {{- $request := index $method.Params 1 }}
                 {{- $requestArg = $request.Name }}
                 {{- /* Enforce scope coverage for persistence request types at compile time. */}}
