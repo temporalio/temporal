@@ -137,10 +137,17 @@ func (task *UpdateTask) execStmts(ver string, stmts []string) error {
 		if err != nil {
 			// To make schema update idempotent, we need to handle error when retry on previous partially succeeded update attempt.
 			// There are 2 major cases that will be handled:
-			// 1) Add table or column that already exists (message contains 'already existing' for table or 'already exists' for column)
-			// 2) Drop column that is not found (message contains 'not found')
-			alreadyExists := strings.Contains(err.Error(), "already exist")
-			notFound := strings.Contains(err.Error(), "not found")
+			// 1) Add table, column or index that already exists (message contains 'already existing' for table or 'already exists' for column).
+			//    MySQL reports 'Duplicate column name' (1060) for column and 'Duplicate key name' (1061) for index.
+			// 2) Drop column that is not found (message contains 'not found').
+			//    MySQL reports 'Unknown table' (1051) for table and 'check that column/key exists' (1091) for column or index.
+			errMsg := err.Error()
+			alreadyExists := strings.Contains(errMsg, "already exist") ||
+				strings.Contains(errMsg, "Duplicate column name") ||
+				strings.Contains(errMsg, "Duplicate key name")
+			notFound := strings.Contains(errMsg, "not found") ||
+				strings.Contains(errMsg, "Unknown table") ||
+				strings.Contains(errMsg, "check that column/key exists")
 			if alreadyExists || notFound {
 				task.logger.Warn("Duplicate update, most likely due to previous partially succeeded update attempt. Ignoring it and continue.", tag.Error(err))
 				continue

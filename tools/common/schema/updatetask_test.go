@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"errors"
 	"os"
 	"testing"
 
@@ -219,4 +220,49 @@ func (s *UpdateTaskTestSuite) runReadManifestTest(
 	s.Equal(desc, m.Description)
 	s.True(len(m.md5) > 0)
 	s.Equal(files, m.SchemaUpdateCqlFiles)
+}
+
+type execErrorDB struct {
+	mockSQLDB
+	errs  map[string]error
+	stmts []string
+}
+
+func (db *execErrorDB) Exec(stmt string, _ ...any) error {
+	db.stmts = append(db.stmts, stmt)
+	return db.errs[stmt]
+}
+
+func (s *UpdateTaskTestSuite) TestExecStmtsAfterPartialUpdate() {
+	testCases := []struct {
+		name    string
+		err     string
+		ignored bool
+	}{
+		{name: "table already exists", err: "Error 1050 (42S01): Table 't' already exists", ignored: true},
+		{name: "MySQL column already exists", err: "Error 1060 (42S21): Duplicate column name 'c'", ignored: true},
+		{name: "MySQL index already exists", err: "Error 1061 (42000): Duplicate key name 'i'", ignored: true},
+		{name: "column not found", err: "Column c was not found in table t", ignored: true},
+		{name: "MySQL dropped table not found", err: "Error 1051 (42S02): Unknown table 'db.t'", ignored: true},
+		{name: "MySQL dropped column or index not found", err: "Error 1091 (42000): Can't DROP 'i'; check that column/key exists", ignored: true},
+		{name: "MySQL altered table does not exist", err: "Error 1146 (42S02): Table 'db.t' doesn't exist"},
+		{name: "MySQL duplicate row", err: "Error 1062 (23000): Duplicate entry '1' for key 't.PRIMARY'"},
+		{name: "MySQL syntax error", err: "Error 1064 (42000): You have an error in your SQL syntax"},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			db := &execErrorDB{errs: map[string]error{"first": errors.New(tc.err)}}
+			task := NewUpdateSchemaTask(db, &UpdateConfig{}, s.logger)
+
+			err := task.execStmts("1.0", []string{"first", "second"})
+
+			if tc.ignored {
+				s.Require().NoError(err)
+				s.Require().Equal([]string{"first", "second"}, db.stmts)
+				return
+			}
+			s.Require().ErrorContains(err, tc.err)
+			s.Require().Equal([]string{"first"}, db.stmts)
+		})
+	}
 }
