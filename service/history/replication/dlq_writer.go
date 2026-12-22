@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"go.uber.org/fx"
 )
 
@@ -96,8 +97,10 @@ func (d *dlqWriterToggle) WriteTaskToDLQ(ctx context.Context, request DLQWriteRe
 		}
 		return d.ExecutionManagerDLQWriter.WriteTaskToDLQ(ctx, request)
 	}
-	if hook, ok := HistoryReplicationDLQWriteInterceptor.Execute(ctx, d.FailpointRegistry); ok {
-		return hook(request.ReplicationTaskInfo, write)
+	if testonlyfailpoint.Enabled {
+		if hook, ok := HistoryReplicationDLQWriteInterceptor.Execute(ctx, d.FailpointRegistry); ok {
+			return hook(request.ReplicationTaskInfo, write)
+		}
 	}
 	return write()
 }

@@ -33,6 +33,7 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/testx/failpoint"
+	testonlyfailpoint "go.temporal.io/testx/failpoint/testonlyfailpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -318,9 +319,14 @@ func (p *taskProcessorImpl) handleReplicationTask(
 	operationTagValue := p.getOperationTagValue(replicationTask)
 
 	operation := func() error {
-		var err error
+		var hook func(*replicationspb.ReplicationTask, func() error) error
+		var intercepted bool
 		// Tests use this hook to pause replication tasks before they are applied.
-		if hook, ok := HistoryReplicationTaskInterceptor.Execute(ctx, p.failpointRegistry); ok {
+		if testonlyfailpoint.Enabled {
+			hook, intercepted = HistoryReplicationTaskInterceptor.Execute(ctx, p.failpointRegistry)
+		}
+		var err error
+		if intercepted {
 			err = hook(replicationTask, func() error {
 				return p.replicationTaskExecutor.Execute(ctx, replicationTask, false)
 			})
