@@ -93,7 +93,7 @@ func (s *applierSuite) TestApplyOfAValueWithoutRules() {
 		s.NoError(err)
 		s.Equal(ApplyResult{}, result)
 		s.True(applierSwitch.Trip(s.Context(), registry))
-		applier.Release()
+		s.NoError(applier.Release())
 		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }
@@ -134,9 +134,9 @@ func (s *applierSuite) TestRelease() {
 		_, err := applier.Apply(applierValue(1, applierSwitch.Name(), 1))
 		s.NoError(err)
 
-		applier.Release()
+		s.NoError(applier.Release())
 		s.False(applierSwitch.Trip(s.Context(), registry))
-		applier.Release()
+		s.NoError(applier.Release())
 	})
 
 	s.Run("leaves rules that replaced the rules of the applier", func(s *applierSuite) {
@@ -149,7 +149,7 @@ func (s *applierSuite) TestRelease() {
 		s.NoError(err)
 		s.NoError(registry.SetRules(other))
 
-		applier.Release()
+		s.NoError(applier.Release())
 		s.True(applierSwitch.Trip(s.Context(), registry))
 	})
 }

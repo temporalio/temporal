@@ -59,7 +59,9 @@ func (a *RuleSetApplier) Apply(raw any) (ApplyResult, error) {
 		return ApplyResult{}, nil
 	}
 	if len(set.Rules) == 0 {
-		a.Release()
+		if err := a.Release(); err != nil {
+			return ApplyResult{}, err
+		}
 	} else {
 		remove, err := a.registry.InstallRules(set)
 		if err != nil {

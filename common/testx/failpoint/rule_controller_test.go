@@ -123,7 +123,7 @@ func (s *ruleControllerSuite) TestConfigurationOwnsTheRules() {
 	s.NoError(controller.ApplyControl(s.setOf(1)))
 	s.True(testSwitch.Trip(s.Context(), registry))
 
-	controller.ReleaseConfig()
+	s.NoError(controller.ReleaseConfig())
 	s.True(testSwitch.Trip(s.Context(), registry), "releasing the configuration leaves the rules of control")
 }
 
@@ -140,6 +140,6 @@ func (s *ruleControllerSuite) TestReleaseConfigLeavesEqualRulesReinstalledByAnot
 	s.NoError(registry.SetRules(s.setOf(0)))
 	s.NoError(registry.SetRules(s.setOf(1)))
 
-	controller.ReleaseConfig()
+	s.NoError(controller.ReleaseConfig())
 	s.True(testSwitch.Trip(s.Context(), registry))
 }
