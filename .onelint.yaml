@@ -1,10 +1,14 @@
-version: 0.39.0
+version: 0.42.0
 
 allow:
   programs: [actionlint]
+  sources:
+    - fillmore-labs.com/errortype
+    - github.com/temporalio/canon
+    - go.temporal.io/sdk/contrib/tools/workflowcheck
 
 sources:
-  canon: github.com/temporalio/canon@v1.14.0#h1:iVhXo3TqmRP8CwS1Ins9lAS27JzOPQdl8FLy+Qhqvxo=
+  canon: github.com/temporalio/canon@v1.16.0#h1:ie1o78IDhSZs3bue9Nu9VfLKo6O5/mQBmrAGgOK7DbA=
   failpointlint: ./common/testx/failpointlint
   parallelsuitelint: ./common/testx/parallelsuitelint
 
@@ -54,10 +58,6 @@ linters:
             enforced: true
             exclude:
               - /common/testx/**
-      failpointlint/golangci:
-        analyzers:
-          failpointlint: true
-        plugin: true
       forbidigo:
         # Temporal forbids assert.AnError along with the other assert usages.
         exclude: # onelint:replace
@@ -158,9 +158,14 @@ linters:
       ineffassign: false # onelint:override
       # Temporal has no nilerr check.
       nilerr: false # onelint:override
-      parallelsuitelint/golangci:
+      parallelsuitelint/.:
         analyzers:
+          # Enable the local analyzer with Temporal's existing package exceptions.
           parallelsuitelint:
+            exclude:
+              # The suite implementation wraps testify to preserve its assertion API.
+              - path: /common/testx/parallelsuite/testify.go
+                text: "use parallelsuite.Suite instead of testify/suite.Suite"
             settings:
               allow-non-parallelsuite-tests:
                 - go.temporal.io/server/chasm/...
@@ -179,7 +184,8 @@ linters:
                 - go.temporal.io/server/tests/testcore/...
                 - go.temporal.io/server/tests/testutils/...
                 - go.temporal.io/server/tools/...
-        plugin: true
+                # Testx includes ordinary tests for its standalone helpers.
+                - go.temporal.io/testx/...
       revive:
         exclude:
           - path: /common/testing/**

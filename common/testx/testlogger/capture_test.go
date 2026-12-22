@@ -172,7 +172,7 @@ func (s *captureSuite) TestCaptureRecordsConcurrentDerivedLoggers() {
 			}
 		})
 	}
-	wg.Wait()
+	s.Join(&wg)
 
 	s.Len(capture.Snapshot(), loggerCount*recordsPerLog)
 }
