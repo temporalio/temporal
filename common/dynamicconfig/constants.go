@@ -1961,6 +1961,13 @@ See DynamicRateLimitingParams comments for more details.`,
 		`Enable deletion of requested history tasks (e.g., WFT timeout tasks) right after a successful UpdateWorkflowExecution.
 		WARNING: Turning on this config can create a large number of tombstones in cassandra and degrade performance, use with caution.`,
 	)
+	SkipHistoryTaskDeserializationErrors = NewGlobalBoolSetting(
+		"history.skipHistoryTaskDeserializationErrors",
+		false,
+		`Skip history tasks that fail deserialization with DeserializationError or UnknownEncodingTypeError.
+		The task blob is logged regardless of this setting. When false, the error is returned.
+		WARNING: Skipped tasks can be permanently deleted as the queue advances and affected workflows may get stuck.`,
+	)
 	EnableHistoryNodeTransactionIDValidation = NewGlobalBoolSetting(
 		"history.enableHistoryNodeTransactionIDValidation",
 		false,

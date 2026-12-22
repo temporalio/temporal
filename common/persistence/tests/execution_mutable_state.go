@@ -80,6 +80,7 @@ func NewExecutionMutableStateSuite(
 			logger,
 			dynamicconfig.GetIntPropertyFn(4*1024*1024),
 			dynamicconfig.GetBoolPropertyFn(false),
+			dynamicconfig.GetBoolPropertyFn(false),
 		),
 		HistoryBranchUtil: p.NewHistoryBranchUtil(serializer),
 		Logger:            logger,
