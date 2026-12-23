@@ -416,6 +416,7 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 // ForceRescheduleActivities reschedules workflow activity attempts after their worker's lease expires.
 // Each attempt is failed with a retryable failure, as if its worker had called RespondActivityTaskFailed.
 // Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
+// Attempts that fail to reschedule are returned in the response so that the caller can retry them.
 func (h *Handler) ForceRescheduleActivities(
 	ctx context.Context,
 	request *historyservice.ForceRescheduleActivitiesRequest,
@@ -444,7 +445,8 @@ func (h *Handler) ForceRescheduleActivities(
 	if err != nil {
 		return nil, h.convertError(err)
 	}
-	for _, taskToken := range request.GetTaskTokens() {
+	response := &historyservice.ForceRescheduleActivitiesResponse{}
+	for i, taskToken := range request.GetTaskTokens() {
 		_, err = engine.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
 			NamespaceId: namespaceID,
 			FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
@@ -453,15 +455,47 @@ func (h *Handler) ForceRescheduleActivities(
 				Identity:  consts.IdentityHistoryService,
 			},
 		})
-		// The attempt already ended, or its workflow is gone.
-		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			continue
+		failed, requestErr := forceRescheduleResult(ctx, err)
+		if requestErr != nil {
+			return nil, h.convertError(requestErr)
 		}
-		if err != nil {
-			return nil, h.convertError(err)
+		if failed {
+			h.throttledLogger.Warn("Failed to force-reschedule activity",
+				tag.WorkflowNamespaceID(namespaceID),
+				tag.WorkflowID(tokens[i].GetWorkflowId()),
+				tag.WorkflowRunID(tokens[i].GetRunId()),
+				tag.WorkflowScheduledEventID(tokens[i].GetScheduledEventId()),
+				tag.Error(err))
+			response.FailedTaskTokens = append(response.FailedTaskTokens, taskToken)
 		}
 	}
-	return &historyservice.ForceRescheduleActivitiesResponse{}, nil
+	return response, nil
+}
+
+// forceRescheduleResult classifies the error from rescheduling one activity attempt. The attempt is skipped if it
+// already ended, and reported as failed so that the caller can retry it if the error may be transient. requestErr is
+// set when the remaining attempts would fail the same way, such as when this host no longer owns the shard.
+func forceRescheduleResult(ctx context.Context, err error) (failed bool, requestErr error) {
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, err
+	}
+	if _, ok := errors.AsType[*persistence.ShardOwnershipLostError](err); ok {
+		return false, err
+	}
+	if _, ok := errors.AsType[*serviceerrors.ShardOwnershipLost](err); ok {
+		return false, err
+	}
+	// The attempt already ended, or its workflow or namespace is gone.
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return false, nil
+	}
+	if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+		return false, nil
+	}
+	return true, nil
 }
 
 // RespondActivityTaskCompleted - records completion of an activity task

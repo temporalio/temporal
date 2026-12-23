@@ -1515,4 +1515,8 @@ message ForceRescheduleActivitiesRequest {
   int32 shard_id = 3;
 }
 
-message ForceRescheduleActivitiesResponse {}
+message ForceRescheduleActivitiesResponse {
+  // Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
+  // busy workflow. The caller can retry them.
+  repeated bytes failed_task_tokens = 1;
+}
