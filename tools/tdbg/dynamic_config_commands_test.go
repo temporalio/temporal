@@ -242,9 +242,9 @@ func TestGetDynamicConfigValueVerboseWithoutConstraints(t *testing.T) {
 func TestFormatVerboseDynamicConfigValue(t *testing.T) {
 	effectiveValue, err := yaml.Marshal("line\n\n")
 	require.NoError(t, err)
-	output := formatVerboseDynamicConfigValue(
+	output, err := formatVerboseDynamicConfigValue(
 		"test.string",
-		"namespace: namespace-a\ntaskQueueName: queue-a",
+		`{"namespace":"namespace-a","taskQueueName":"queue-a"}`,
 		&adminservice.GetDynamicConfigValueResponse{
 			Value:                 effectiveValue,
 			ConstraintDescription: "[]Constraints{{Namespace: namespace}, {}}",
@@ -252,6 +252,7 @@ func TestFormatVerboseDynamicConfigValue(t *testing.T) {
 		},
 	)
 
+	require.NoError(t, err)
 	require.Equal(t, `key: test.string
 queryConstraints:
   namespace: namespace-a
@@ -269,6 +270,22 @@ effectiveValue:
 	require.Equal(t, "line\n\n", decoded.EffectiveValue)
 }
 
+func TestFormatVerboseDynamicConfigValueJSONConstraints(t *testing.T) {
+	t.Parallel()
+
+	output, err := formatVerboseDynamicConfigValue("test.key", `{"namespace":"\uD83D\uDE00","shardId":2147483647}`, &adminservice.GetDynamicConfigValueResponse{
+		Value:             []byte("true\n"),
+		ConstrainedValues: []byte("[]\n"),
+	})
+	require.NoError(t, err)
+
+	var decoded struct {
+		QueryConstraints map[string]any `yaml:"queryConstraints"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+	require.Equal(t, map[string]any{"namespace": "😀", "shardId": 2147483647}, decoded.QueryConstraints)
+}
+
 func TestFormatVerboseDynamicConfigValueSingleEntryCollections(t *testing.T) {
 	t.Parallel()
 
@@ -283,10 +300,11 @@ func TestFormatVerboseDynamicConfigValueSingleEntryCollections(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			output := formatVerboseDynamicConfigValue("test.key", "{}", &adminservice.GetDynamicConfigValueResponse{
+			output, err := formatVerboseDynamicConfigValue("test.key", "{}", &adminservice.GetDynamicConfigValueResponse{
 				Value:             []byte(tt.value),
 				ConstrainedValues: []byte("[]\n"),
 			})
+			require.NoError(t, err)
 			var decoded struct {
 				EffectiveValue any `yaml:"effectiveValue"`
 			}

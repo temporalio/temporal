@@ -1,6 +1,7 @@
 package tdbg
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -147,11 +148,14 @@ func getDynamicConfigValue(c *cli.Context, clientFactory ClientFactory) error {
 		return fmt.Errorf("unable to get dynamic config value: %w", err)
 	}
 	if c.Bool(FlagVerbose) {
-		output := formatVerboseDynamicConfigValue(
+		output, err := formatVerboseDynamicConfigValue(
 			c.String(FlagDynamicConfigKey),
 			constraintsJSON,
 			response,
 		)
+		if err != nil {
+			return err
+		}
 		notes := []string{dynamicConfigConstraintAliasNote, dynamicConfigResolutionNote}
 		if strings.TrimSpace(constraintsJSON) != "" {
 			notes = append(notes, dynamicConfigGetNote)
@@ -186,14 +190,32 @@ func formatVerboseDynamicConfigValue(
 	key string,
 	constraintsJSON string,
 	response *adminservice.GetDynamicConfigValueResponse,
-) string {
-	if strings.TrimSpace(constraintsJSON) == "" {
-		constraintsJSON = "{}"
+) (string, error) {
+	var constraints map[string]any
+	if strings.TrimSpace(constraintsJSON) != "" {
+		decoder := json.NewDecoder(strings.NewReader(constraintsJSON))
+		decoder.UseNumber()
+		if err := decoder.Decode(&constraints); err != nil {
+			return "", fmt.Errorf("unable to decode query constraints: %w", err)
+		}
+		for key, value := range constraints {
+			if number, ok := value.(json.Number); ok {
+				integer, err := number.Int64()
+				if err != nil {
+					return "", fmt.Errorf("invalid numeric query constraint %q: %w", key, err)
+				}
+				constraints[key] = integer
+			}
+		}
+	}
+	constraintsYAML, err := yaml.Marshal(constraints)
+	if err != nil {
+		return "", fmt.Errorf("unable to encode query constraints: %w", err)
 	}
 
 	var output strings.Builder
 	fmt.Fprintf(&output, "key: %s\n", key)
-	writeDynamicConfigYAMLField(&output, "queryConstraints", constraintsJSON)
+	writeDynamicConfigYAMLField(&output, "queryConstraints", string(constraintsYAML))
 	fmt.Fprintf(
 		&output,
 		"constraintDescription: '%s'\n",
@@ -201,7 +223,7 @@ func formatVerboseDynamicConfigValue(
 	)
 	writeDynamicConfigYAMLField(&output, "effectiveValue", string(response.GetValue()))
 	writeDynamicConfigYAMLField(&output, "constrainedValues", string(response.GetConstrainedValues()))
-	return output.String()
+	return output.String(), nil
 }
 
 func writeDynamicConfigYAMLField(output *strings.Builder, name string, value string) {
