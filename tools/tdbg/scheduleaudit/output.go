@@ -11,8 +11,9 @@ import (
 // row carries its namespace, the audit window, every input the classification used (overlap policy, scheduled times,
 // observed executions), and the classification itself -- enough to replay the verdict offline.
 //
-// Every field is always emitted. Timestamps are time.Time so encoding/json emits RFC3339; optional ones are
-// *time.Time so they render as null when unset. Durations are Go duration strings (e.g. "5m0s") rather than raw
+// Every field is always emitted, so rows have one shape whether they describe an open or a closed schedule, and tools
+// that infer a schema from the first rows (e.g. DuckDB's read_json) see every column. Timestamps are time.Time so
+// encoding/json emits RFC3339; optional ones are *time.Time so they render as null when unset. Durations are Go duration strings (e.g. "5m0s") rather than raw
 // time.Duration, which encoding/json would emit as nanoseconds.
 type row struct {
 	Namespace    string `json:"namespace"`
@@ -34,6 +35,14 @@ type row struct {
 	CreateTime    *time.Time `json:"create_time"`
 	UpdateTime    *time.Time `json:"update_time"`
 
+	// Closed-schedule columns, set on closed schedules (--closed) and zero on the others.
+	Closed        bool       `json:"closed"`
+	RunID         string     `json:"run_id"`
+	CloseTime     *time.Time `json:"close_time"`
+	ClosedBy      string     `json:"closed_by"`
+	ArmedLate     bool       `json:"armed_late"`
+	IdleCloseTime *time.Time `json:"idle_close_time"`
+
 	Expected int `json:"expected"`
 	Actual   int `json:"actual"`
 	Matched  int `json:"matched"`
@@ -49,6 +58,9 @@ type row struct {
 		AwaitingStart       int `json:"awaiting_start"`
 		InconclusiveOverlap int `json:"inconclusive_overlap"`
 		Paused              int `json:"paused"`
+		IdleDropped         int `json:"idle_dropped"`
+		DroppedOnClose      int `json:"dropped_on_close"`
+		UnverifiedOnClose   int `json:"unverified_on_close"`
 	} `json:"counts"`
 
 	Misses         []missRow          `json:"misses"`
@@ -147,6 +159,14 @@ func toRow(r Result) row {
 	out.Paused = r.Paused
 	out.CreateTime = utcPtr(r.CreateTime)
 	out.UpdateTime = utcPtr(r.UpdateTime)
+	if c := r.Closed; c != nil {
+		out.Closed = true
+		out.RunID = c.RunID
+		out.CloseTime = utcPtr(c.CloseTime)
+		out.ClosedBy = c.ClosedBy
+		out.ArmedLate = c.ArmedLate
+		out.IdleCloseTime = utcPtr(c.IdleCloseTime)
+	}
 
 	out.Expected = r.Expected
 	out.Actual = r.Actual
@@ -159,6 +179,9 @@ func toRow(r Result) row {
 	out.Counts.AwaitingStart = r.Count(categoryAwaitingStart)
 	out.Counts.InconclusiveOverlap = r.Count(categoryInconclusiveOverlap)
 	out.Counts.Paused = r.Count(categoryPaused)
+	out.Counts.IdleDropped = r.Count(categoryIdleDropped)
+	out.Counts.DroppedOnClose = r.Count(categoryDroppedOnClose)
+	out.Counts.UnverifiedOnClose = r.Count(categoryUnverifiedOnClose)
 	out.Counts.OnTime = r.CountDelay(categoryOnTime)
 	out.Counts.Late = r.CountDelay(categoryLate)
 	out.Counts.DelayedOverlap = r.CountDelay(categoryDelayedOverlap)
