@@ -42,5 +42,6 @@ type (
 		HistoryEventsHandler     eventhandler.HistoryEventsHandler
 		WorkflowCache            wcache.Cache
 		RemoteHistoryFetcher     eventhandler.HistoryPaginatedFetcher
+		PayloadObserver          PayloadObserver `optional:"true"`
 	}
 )
