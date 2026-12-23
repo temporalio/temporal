@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"slices"
 	"sort"
 	"sync"
@@ -315,6 +316,9 @@ func (r *WorkflowStateReplicatorImpl) ReplicateVersionedTransition(
 		workflowStatus:     executionState.GetStatus(),
 		sourceClusterName:  sourceClusterName,
 	})
+	// Sync replication provenance of the source run (SURF-C-ICG1): if its events end up backfilled to a
+	// non-current branch and reapplied here, the reapply knows whether they may be replicated writes.
+	ctx = commonsyncreplication.WithReapplyProvenance(ctx, commonsyncreplication.ProvenanceOfInfo(executionInfo))
 
 	namespaceID := namespace.ID(executionInfo.GetNamespaceId())
 	wid := executionInfo.GetWorkflowId()
@@ -766,7 +770,9 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 		),
 	)
 	if errors.Is(err, consts.ErrDuplicate) {
-		// CreateWorkflow returns ErrDuplicate when the run is already current, before it persists anything.
+		// CreateWorkflow returns ErrDuplicate when the run already exists here (current, or non-current, e.g.
+		// a late first-sync task for a run that the sync replication pull already applied and that has since
+		// been reset), before it persists or reapplies anything (INV-CHAOS1). Continue with the existing-run path.
 		// The existing run references the branch of an earlier attempt. The branch created above has a new
 		// branch ID, so no execution references it.
 		r.deleteDuplicateFirstSyncBranch(ctx, executionInfo, executionState, newBranchToken)

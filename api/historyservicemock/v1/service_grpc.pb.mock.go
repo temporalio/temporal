@@ -303,6 +303,26 @@ func (mr *MockHistoryServiceClientMockRecorder) DescribeWorkflowExecution(ctx, i
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeWorkflowExecution", reflect.TypeOf((*MockHistoryServiceClient)(nil).DescribeWorkflowExecution), varargs...)
 }
 
+// EnsureReplicated mocks base method.
+func (m *MockHistoryServiceClient) EnsureReplicated(ctx context.Context, in *historyservice.EnsureReplicatedRequest, opts ...grpc.CallOption) (*historyservice.EnsureReplicatedResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "EnsureReplicated", varargs...)
+	ret0, _ := ret[0].(*historyservice.EnsureReplicatedResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EnsureReplicated indicates an expected call of EnsureReplicated.
+func (mr *MockHistoryServiceClientMockRecorder) EnsureReplicated(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureReplicated", reflect.TypeOf((*MockHistoryServiceClient)(nil).EnsureReplicated), varargs...)
+}
+
 // ExecuteMultiOperation mocks base method.
 func (m *MockHistoryServiceClient) ExecuteMultiOperation(ctx context.Context, in *historyservice.ExecuteMultiOperationRequest, opts ...grpc.CallOption) (*historyservice.ExecuteMultiOperationResponse, error) {
 	m.ctrl.T.Helper()
@@ -1978,6 +1998,21 @@ func (m *MockHistoryServiceServer) DescribeWorkflowExecution(arg0 context.Contex
 func (mr *MockHistoryServiceServerMockRecorder) DescribeWorkflowExecution(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeWorkflowExecution", reflect.TypeOf((*MockHistoryServiceServer)(nil).DescribeWorkflowExecution), arg0, arg1)
+}
+
+// EnsureReplicated mocks base method.
+func (m *MockHistoryServiceServer) EnsureReplicated(arg0 context.Context, arg1 *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureReplicated", arg0, arg1)
+	ret0, _ := ret[0].(*historyservice.EnsureReplicatedResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EnsureReplicated indicates an expected call of EnsureReplicated.
+func (mr *MockHistoryServiceServerMockRecorder) EnsureReplicated(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureReplicated", reflect.TypeOf((*MockHistoryServiceServer)(nil).EnsureReplicated), arg0, arg1)
 }
 
 // ExecuteMultiOperation mocks base method.

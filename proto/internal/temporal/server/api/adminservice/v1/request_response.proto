@@ -19,6 +19,7 @@ import "temporal/server/api/cluster/v1/message.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 import "temporal/server/api/enums/v1/cluster.proto";
 import "temporal/server/api/enums/v1/common.proto";
+import "temporal/server/api/enums/v1/replication.proto";
 import "temporal/server/api/enums/v1/dlq.proto";
 import "temporal/server/api/enums/v1/task.proto";
 import "temporal/server/api/health/v1/message.proto";
@@ -293,6 +294,11 @@ message ReapplyEventsRequest {
   string namespace_id = 4;
   temporal.api.common.v1.WorkflowExecution workflow_execution = 2;
   temporal.api.common.v1.DataBlob events = 3;
+  // Sync replication provenance of the losing run whose events are reapplied (SURF-C-ICG1), set by
+  // the sender from the losing run's mutable state: CONFIRMED = the losing run was sync-replicated
+  // (its client writes may be replicated writes), ASYNC_FALLBACK = it was not, UNSPECIFIED = unknown
+  // (an older sender).
+  temporal.server.api.enums.v1.SyncReplicationStatus source_replication = 5;
 }
 
 message ReapplyEventsResponse {}
@@ -911,3 +917,25 @@ message CloseNamespaceRestoreRequest {
 }
 
 message CloseNamespaceRestoreResponse {}
+
+message EnsureReplicatedRequest {
+  string namespace_id = 1;
+  temporal.api.common.v1.WorkflowExecution execution = 2;
+  // (-- api-linter: core::0141::forbidden-types=disabled --)
+  uint32 archetype_id = 3;
+  temporal.server.api.persistence.v1.VersionedTransition versioned_transition = 4;
+  string requester_cluster = 5;
+  string requester_current_run_id = 6;
+  // Liveness re-mark (TLA L_cmark_reconfig_3c): sent by a NON-active member whose local readers are
+  // blocked because the transition's durable confirmed_clusters no longer covers the current replica
+  // set (a member was added). The receiver, only if it is the active, runs its own full release verdict
+  // for the transition against the members still missing and rewrites confirmed_clusters. It never
+  // pulls and never changes anything else (G5 is unaffected).
+  bool remark = 7;
+}
+
+message EnsureReplicatedResponse {
+  temporal.server.api.enums.v1.EnsureReplicatedResult result = 1;
+  temporal.server.api.persistence.v1.VersionedTransition local_versioned_transition = 2;
+  string message = 3;
+}

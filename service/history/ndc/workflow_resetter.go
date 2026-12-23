@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api/updateworkflowoptions"
 	"go.temporal.io/server/service/history/consts"
@@ -173,6 +174,10 @@ func (r *workflowResetterImpl) ResetWorkflow(
 		}
 	} else if currentMutableState := currentWorkflow.GetMutableState(); currentMutableState.IsWorkflowExecutionRunning() {
 		currentMutableState.GetExecutionInfo().WorkflowWasReset = true
+		if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+			// Replicated reset (SURF-C-3): the termination of the current run is a replicated close (G20).
+			commonsyncreplication.TagCloseBarrier(currentMutableState, *spec, r.shardContext.GetTimeSource().Now())
+		}
 		if err := r.terminateWorkflow(
 			currentMutableState,
 			resetReason,
@@ -273,6 +278,11 @@ func (r *workflowResetterImpl) ResetWorkflow(
 
 	if err := workflow.ScheduleWorkflowTask(resetMS); err != nil {
 		return err
+	}
+	if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+		// Replicated reset (SURF-C-3): the reset run is a sync-started run; its first workflow task
+		// is held until the passive confirms the reset (start barrier, as for a sync start).
+		commonsyncreplication.AddBarrier(resetMS, commonsyncreplication.KeyStart, *spec, r.shardContext.GetTimeSource().Now())
 	}
 
 	if err = r.persistToDB(
@@ -1058,6 +1068,9 @@ func reapplyEvents(
 			if targetBranchUpdateRegistry != nil && targetBranchUpdateRegistry.Find(ctx, attr.Request.Meta.UpdateId) != nil {
 				continue
 			}
+			if updateIDAlreadyPresent(mutableState, attr.GetRequest().GetMeta().GetUpdateId(), logger) {
+				continue
+			}
 			if _, err := mutableState.AddWorkflowExecutionUpdateAdmittedEvent(
 				attr.GetRequest(),
 				attr.Origin,
@@ -1074,6 +1087,9 @@ func reapplyEvents(
 			// If the Update with the same UpdateId is already present in the target branch (Find returns non-nil),
 			// it is skipped and not reapplied.
 			if targetBranchUpdateRegistry != nil && targetBranchUpdateRegistry.Find(ctx, attr.ProtocolInstanceId) != nil {
+				continue
+			}
+			if updateIDAlreadyPresent(mutableState, attr.GetProtocolInstanceId(), logger) {
 				continue
 			}
 			request := attr.GetAcceptedRequest()
@@ -1212,9 +1228,16 @@ func reapplyEvents(
 			if isDuplicate(event) {
 				continue
 			}
+			nextEventID := mutableState.GetNextEventID()
 			err := reapplyChildEvents(mutableState, event)
 			if err != nil {
 				return nil, err
+			}
+			if mutableState.GetNextEventID() != nextEventID {
+				// A child event was added: report it, so a caller that schedules a workflow task for
+				// reapplied events (EventsReapplierImpl) does so (INV-CHAOS4: a reapplied
+				// ChildWorkflowExecutionStarted with no workflow task left the parent stuck forever).
+				reappliedEvents = append(reappliedEvents, event)
 			}
 		default:
 			// Nexus operations (and other state-machine-backed components) can be backed by either the HSM tree or the
@@ -1525,4 +1548,44 @@ func (r *workflowResetterImpl) performPostResetOperations(ctx context.Context, r
 		}
 	}
 	return nil
+}
+
+// updateIDAlreadyPresent reports whether the target mutable state already has an Update with this ID
+// (accepted/completed, or admitted from an earlier reapply). Reapplying it again would fail with
+// "Update ID ... is already present in mutable state" -- notably on the reset path used for a CLOSED
+// winner, which passes no registry -- and wedge the reapply (and the replication task behind it).
+// Dedupe by Update ID instead: an Update is applied at most once on the final branch (decision UPD-5).
+func updateIDAlreadyPresent(mutableState historyi.MutableState, updateID string, logger log.Logger) bool {
+	if _, ok := mutableState.GetExecutionInfo().GetUpdateInfos()[updateID]; !ok {
+		return false
+	}
+	logger.Info("Skipping reapply of an Update whose ID is already present on the target branch.",
+		tag.NewStringTag("update-id", updateID),
+		tag.WorkflowID(mutableState.GetExecutionInfo().GetWorkflowId()),
+		tag.WorkflowRunID(mutableState.GetExecutionState().GetRunId()))
+	return true
+}
+
+// DropUpdateEventsAlreadyPresent removes UPDATE_ADMITTED / UPDATE_ACCEPTED events whose Update ID the
+// target mutable state already has (UPD-5). Other events are kept in order.
+func DropUpdateEventsAlreadyPresent(mutableState historyi.MutableState, events []*historypb.HistoryEvent) []*historypb.HistoryEvent {
+	present := mutableState.GetExecutionInfo().GetUpdateInfos()
+	if len(present) == 0 {
+		return events
+	}
+	out := events[:0:0]
+	for _, e := range events {
+		var id string
+		switch e.GetEventType() {
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+			id = e.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetMeta().GetUpdateId()
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
+			id = e.GetWorkflowExecutionUpdateAcceptedEventAttributes().GetProtocolInstanceId()
+		}
+		if _, ok := present[id]; ok && id != "" {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }

@@ -33,6 +33,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/syncreplication"
 	"go.temporal.io/server/service/history/workflow"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -73,6 +74,14 @@ type Starter struct {
 	revisionNumber             int64
 	derivedRunID               bool
 	orphanedChildEvent         *wideevents.ReplicationLifecyclePayload
+	// syncReplication, when set, records a start barrier on the new run so its first workflow
+	// task (and the caller's response) is held until the passive confirms the start.
+	syncReplication *syncreplication.Spec
+}
+
+// SetSyncReplication makes the start a sync replication start (see package syncreplication).
+func (s *Starter) SetSyncReplication(spec *syncreplication.Spec) {
+	s.syncReplication = spec
 }
 
 // creationParams is a container for all information obtained from creating the uncommitted execution.
@@ -161,6 +170,11 @@ func (s *Starter) prepare(ctx context.Context) error {
 		return err
 	}
 
+	if request.RequestEagerExecution && s.syncReplication != nil {
+		// The first workflow task of a sync start is held until the passive confirms the start;
+		// it cannot be handed out inline.
+		request.RequestEagerExecution = false
+	}
 	if request.RequestEagerExecution {
 		metricsHandler := s.getMetricsHandler()
 		metrics.WorkflowEagerExecutionCounter.With(metricsHandler).Record(1)
@@ -402,6 +416,13 @@ func (s *Starter) prepareNewWorkflow(ctx context.Context, workflowID string) (*c
 
 	// A derived run ID is not unique by construction, so the store must verify it.
 	workflowLease.GetContext().SetCheckRunAlreadyExists(s.derivedRunID)
+
+	if s.syncReplication != nil {
+		syncreplication.AddBarrier(mutableState, syncreplication.KeyStart, *s.syncReplication, s.shardContext.GetTimeSource().Now())
+	} else if spec := syncreplication.StartSpecFrom(ctx); spec != nil {
+		// Update-with-Start: the multi-operation builds its Starter internally; the spec rides on ctx.
+		syncreplication.AddBarrier(mutableState, syncreplication.KeyStart, *spec, s.shardContext.GetTimeSource().Now())
+	}
 
 	workflowTaskInfo := mutableState.GetStartedWorkflowTask()
 	if s.requestEagerStart() && workflowTaskInfo == nil {

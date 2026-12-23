@@ -316,6 +316,7 @@ func (i *Redirection) handleRedirectAPIInvocation(
 	var resp any
 	var targetClusterName = i.currentClusterName
 	var err error
+	serverCtx := ctx
 
 	scope, startTime := i.BeforeCall(dcRedirectionMetricsPrefix + methodName)
 	i.recordForwardedRequestOnPassiveCluster(ctx, methodName, namespaceName)
@@ -337,15 +338,25 @@ func (i *Redirection) handleRedirectAPIInvocation(
 			resp = respCtorFn()
 			ctx = metadata.AppendToOutgoingContext(ctx, DCRedirectionAPIHeaderName, "true")
 			ctx = metadata.AppendToOutgoingContext(ctx, DCRedirectionSourceCellHeaderName, i.currentClusterName)
-			err = remoteClient.Invoke(ctx, info.FullMethod, req, resp)
+			var respHeader metadata.MD
+			err = remoteClient.Invoke(ctx, info.FullMethod, req, resp, grpc.Header(&respHeader))
 			if err != nil {
 				return err
+			}
+			// Sync replication reports its outcome in a response header; a forwarded call must carry
+			// it back, otherwise a FAIL-mode caller sees success without "confirmed" (ambiguous).
+			if v := respHeader.Get(SyncReplicationStatusHeader); len(v) > 0 {
+				_ = grpc.SetHeader(serverCtx, metadata.Pairs(SyncReplicationStatusHeader, v[0]))
 			}
 		}
 		return err
 	})
 	return resp, err
 }
+
+// SyncReplicationStatusHeader is the response header of a sync replication start
+// (common/syncreplication.ResponseStatusHeader), forwarded across DC redirection.
+const SyncReplicationStatusHeader = "temporal-replication-status"
 
 func (i *Redirection) recordForwardedRequestOnPassiveCluster(
 	ctx context.Context,

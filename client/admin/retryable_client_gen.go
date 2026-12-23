@@ -251,6 +251,21 @@ func (c *retryableClient) DescribeTaskQueuePartition(
 	return resp, err
 }
 
+func (c *retryableClient) EnsureReplicated(
+	ctx context.Context,
+	request *adminservice.EnsureReplicatedRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.EnsureReplicatedResponse, error) {
+	var resp *adminservice.EnsureReplicatedResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.EnsureReplicated(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) ForceUnloadTaskQueuePartition(
 	ctx context.Context,
 	request *adminservice.ForceUnloadTaskQueuePartitionRequest,

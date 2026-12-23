@@ -350,6 +350,9 @@ func (s *executableTaskSuite) TestResend_NotFound() {
 		resendErr.WorkflowId,
 	).Return(shardContext, nil).AnyTimes()
 	shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil).AnyTimes()
+	engine.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Return(&historyservice.DescribeMutableStateResponse{
+		DatabaseMutableState: &persistencespb.WorkflowMutableState{ExecutionInfo: &persistencespb.WorkflowExecutionInfo{}},
+	}, nil)
 	engine.EXPECT().DeleteWorkflowExecution(gomock.Any(), &historyservice.DeleteWorkflowExecutionRequest{
 		NamespaceId: resendErr.NamespaceId,
 		WorkflowExecution: &commonpb.WorkflowExecution{
@@ -1496,6 +1499,9 @@ func (s *executableTaskSuite) TestSyncState_NotFound() {
 		syncStateErr.WorkflowId,
 	).Return(shardContext, nil).AnyTimes()
 	shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil).AnyTimes()
+	engine.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Return(&historyservice.DescribeMutableStateResponse{
+		DatabaseMutableState: &persistencespb.WorkflowMutableState{ExecutionInfo: &persistencespb.WorkflowExecutionInfo{}},
+	}, nil)
 	engine.EXPECT().DeleteWorkflowExecution(gomock.Any(), &historyservice.DeleteWorkflowExecutionRequest{
 		NamespaceId: syncStateErr.NamespaceId,
 		WorkflowExecution: &commonpb.WorkflowExecution{
@@ -1504,6 +1510,36 @@ func (s *executableTaskSuite) TestSyncState_NotFound() {
 		},
 		ClosedWorkflowOnly: false,
 	}).Return(&historyservice.DeleteWorkflowExecutionResponse{}, nil)
+
+	doContinue, err := s.task.SyncState(context.Background(), syncStateErr, ResendAttempt)
+	s.NoError(err)
+	s.False(doContinue)
+}
+
+// Sync replication: a background NotFound from the source never deletes a run that carries
+// replication barriers (it may be one of the two durable copies of a CONFIRMED sync start).
+func (s *executableTaskSuite) TestSyncState_NotFound_KeepsSyncReplicatedRun() {
+	syncStateErr := &serviceerrors.SyncState{
+		NamespaceId: uuid.NewString(),
+		WorkflowId:  uuid.NewString(),
+		RunId:       uuid.NewString(),
+		ArchetypeId: chasm.WorkflowArchetypeID,
+		VersionedTransition: &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 3},
+	}
+	mockRemoteAdminClient := adminservicemock.NewMockAdminServiceClient(s.controller)
+	s.clientBean.EXPECT().GetRemoteAdminClient(s.sourceCluster).Return(mockRemoteAdminClient, nil).AnyTimes()
+	mockRemoteAdminClient.EXPECT().SyncWorkflowState(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("workflow not found")).Times(1)
+
+	shardContext := historyi.NewMockShardContext(s.controller)
+	engine := historyi.NewMockEngine(s.controller)
+	s.shardController.EXPECT().GetShardByNamespaceWorkflow(namespace.ID(syncStateErr.NamespaceId), syncStateErr.WorkflowId).Return(shardContext, nil).AnyTimes()
+	shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil).AnyTimes()
+	engine.EXPECT().DescribeMutableState(gomock.Any(), gomock.Any()).Return(&historyservice.DescribeMutableStateResponse{
+		DatabaseMutableState: &persistencespb.WorkflowMutableState{ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+			ReplicationBarriers: map[string]*persistencespb.ReplicationBarrier{"start": {Confirmed: true}},
+		}},
+	}, nil)
+	engine.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).Times(0)
 
 	doContinue, err := s.task.SyncState(context.Background(), syncStateErr, ResendAttempt)
 	s.NoError(err)

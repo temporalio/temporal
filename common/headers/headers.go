@@ -27,6 +27,11 @@ const (
 	PrincipalAuthContextHeaderName = "temporal-principal-auth-context-bin"
 
 	ExperimentHeaderName = "temporal-experiment"
+
+	// ReplicationHeaderName asks for sync replication of a client write whose request has no
+	// Header (prototype transport; value: JSON options). Same value as
+	// common/syncreplication.RequestHeaderName.
+	ReplicationHeaderName = "temporal-replication"
 )
 
 var (
@@ -42,6 +47,7 @@ var (
 		PrincipalTypeHeaderName,
 		PrincipalNameHeaderName,
 		PrincipalAuthContextHeaderName,
+		ReplicationHeaderName,
 	}
 
 	// principalHeaders together describe one principal, so they are always set, stripped, and propagated as a unit.

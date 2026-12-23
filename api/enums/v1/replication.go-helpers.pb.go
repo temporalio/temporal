@@ -72,3 +72,63 @@ func ReplicationFlowControlCommandFromString(s string) (ReplicationFlowControlCo
 	}
 	return ReplicationFlowControlCommand(0), fmt.Errorf("%s is not a valid ReplicationFlowControlCommand", s)
 }
+
+var (
+	SyncReplicationOnUnavailable_shorthandValue = map[string]int32{
+		"Unspecified": 0,
+		"Fail":        1,
+		"Async":       2,
+	}
+)
+
+// SyncReplicationOnUnavailableFromString parses a SyncReplicationOnUnavailable value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to SyncReplicationOnUnavailable
+func SyncReplicationOnUnavailableFromString(s string) (SyncReplicationOnUnavailable, error) {
+	if v, ok := SyncReplicationOnUnavailable_value[s]; ok {
+		return SyncReplicationOnUnavailable(v), nil
+	} else if v, ok := SyncReplicationOnUnavailable_shorthandValue[s]; ok {
+		return SyncReplicationOnUnavailable(v), nil
+	}
+	return SyncReplicationOnUnavailable(0), fmt.Errorf("%s is not a valid SyncReplicationOnUnavailable", s)
+}
+
+var (
+	SyncReplicationStatus_shorthandValue = map[string]int32{
+		"Unspecified":   0,
+		"Confirmed":     1,
+		"AsyncFallback": 2,
+	}
+)
+
+// SyncReplicationStatusFromString parses a SyncReplicationStatus value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to SyncReplicationStatus
+func SyncReplicationStatusFromString(s string) (SyncReplicationStatus, error) {
+	if v, ok := SyncReplicationStatus_value[s]; ok {
+		return SyncReplicationStatus(v), nil
+	} else if v, ok := SyncReplicationStatus_shorthandValue[s]; ok {
+		return SyncReplicationStatus(v), nil
+	}
+	return SyncReplicationStatus(0), fmt.Errorf("%s is not a valid SyncReplicationStatus", s)
+}
+
+var (
+	EnsureReplicatedResult_shorthandValue = map[string]int32{
+		"Unspecified": 0,
+		"Ok":          1,
+		"NotActive":   2,
+		"NotReady":    3,
+		"Zombie":      4,
+		"Error":       5,
+	}
+)
+
+// EnsureReplicatedResultFromString parses a EnsureReplicatedResult value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to EnsureReplicatedResult
+func EnsureReplicatedResultFromString(s string) (EnsureReplicatedResult, error) {
+	if v, ok := EnsureReplicatedResult_value[s]; ok {
+		return EnsureReplicatedResult(v), nil
+	} else if v, ok := EnsureReplicatedResult_shorthandValue[s]; ok {
+		return EnsureReplicatedResult(v), nil
+	}
+	return EnsureReplicatedResult(0), fmt.Errorf("%s is not a valid EnsureReplicatedResult", s)
+}

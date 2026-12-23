@@ -327,6 +327,60 @@ func (s *hrsuTestSuite) TestConflictResolutionReappliesUpdates() {
   `, cluster2UpdateId, cluster1UpdateId, cluster2UpdateId), t.cluster2.getHistory(ctx))
 }
 
+// TestConflictResolutionReappliedUpdateIsReachable checks that an Update reapplied by conflict resolution is
+// reachable through the winner's update registry: polling it, or retrying it with the same Update ID, finds
+// the reapplied (Admitted) Update. The reapply writes UpdateAdmitted to mutable state directly, after the
+// workflow context's registry was built (the transaction manager builds it to dedupe), so a registry that
+// only learns about Updates through its own API reports the Update as "completed" with
+// Internal "update has not completed" until the context is reloaded.
+func (s *hrsuTestSuite) TestConflictResolutionReappliedUpdateIsReachable() {
+	t, ctx, cancel := s.startHrsuTest()
+	defer cancel()
+	t.cluster1.startWorkflow(ctx, func(workflow.Context) error { return nil })
+
+	cluster1UpdateId := "cluster1-update-id"
+	cluster2UpdateId := "cluster2-update-id"
+
+	t.enterSplitBrainStateAndAcceptUpdatesInBothClusters(ctx, cluster1UpdateId, cluster2UpdateId)
+	t.cluster1.executeHistoryReplicationTasksUntil(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
+	t.cluster2.executeHistoryReplicationTasksUntil(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
+
+	// cluster2 reapplied cluster1's update as UpdateAdmitted (event 6).
+	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, t.cluster2.getHistory(ctx)[5].GetEventType())
+
+	pollResp, err := t.cluster2.testCluster.FrontendClient().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace:  t.tv.NamespaceName().String(),
+		UpdateRef:  &updatepb.UpdateRef{WorkflowExecution: t.tv.WorkflowExecution(), UpdateId: cluster1UpdateId},
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+	})
+	s.NoError(err, "poll of the reapplied update")
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED, pollResp.GetStage())
+
+	// A retry with the same Update ID attaches to the reapplied Update: it waits for the Update (no worker
+	// here, so it is still waiting after 3s) rather than failing.
+	retryCtx, retryCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer retryCancel()
+	retryErr := make(chan error, 1)
+	go func() {
+		_, err := t.cluster2.testCluster.FrontendClient().UpdateWorkflowExecution(retryCtx, &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         t.tv.NamespaceName().String(),
+			WorkflowExecution: t.tv.WorkflowExecution(),
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+			Request: &updatepb.Request{
+				Meta:  &updatepb.Meta{UpdateId: cluster1UpdateId},
+				Input: &updatepb.Input{Name: t.tv.Any().String()},
+			},
+		})
+		retryErr <- err
+	}()
+	select {
+	case err := <-retryErr:
+		s.Failf("same-id retry of the reapplied update returned early", "error: %v", err)
+	case <-time.After(3 * time.Second): //nolint:forbidigo // attached and waiting
+	}
+	s.Len(t.cluster2.getHistory(ctx), 7, "the retry attached: no second UpdateAdmitted")
+}
+
 // TestConflictResolutionDoesNotReapplyAcceptedUpdateWithConflictingId creates a split-brain scenario in which both
 // clusters believe they are active. Both clusters then accept an update and write it to their own history, but those
 // updates have the same update ID. The test confirms that when the conflict is resolved, we do not reapply the

@@ -2483,6 +2483,35 @@ func (adh *AdminHandler) SyncWorkflowState(ctx context.Context, request *adminse
 	}, nil
 }
 
+// EnsureReplicated is the cross-cluster entry of the sync replication barrier.
+func (adh *AdminHandler) EnsureReplicated(ctx context.Context, request *adminservice.EnsureReplicatedRequest) (_ *adminservice.EnsureReplicatedResponse, retError error) {
+	defer log.CapturePanic(adh.logger, &retError)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if err := validateExecution(request.Execution); err != nil {
+		return nil, err
+	}
+	res, err := adh.historyClient.EnsureReplicated(ctx, &historyservice.EnsureReplicatedRequest{
+		NamespaceId:           request.GetNamespaceId(),
+		Execution:             request.GetExecution(),
+		ArchetypeId:           request.GetArchetypeId(),
+		VersionedTransition:   request.GetVersionedTransition(),
+		RequesterCluster:      request.GetRequesterCluster(),
+		RequesterCurrentRunId: request.GetRequesterCurrentRunId(),
+		Remark:                request.GetRemark(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &adminservice.EnsureReplicatedResponse{
+		Result:                   res.GetResult(),
+		LocalVersionedTransition: res.GetLocalVersionedTransition(),
+		Message:                  res.GetMessage(),
+	}, nil
+}
+
 func (adh *AdminHandler) GenerateLastHistoryReplicationTasks(
 	ctx context.Context,
 	request *adminservice.GenerateLastHistoryReplicationTasksRequest,

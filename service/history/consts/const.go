@@ -3,6 +3,7 @@ package consts
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -159,3 +160,17 @@ func (staleStateError) Error() string {
 func (staleStateError) IsTerminalTaskError() bool {
 	return true
 }
+
+// TaskRetryAfterError is ErrTaskRetry whose next reschedule delay is capped at After (PERF-Q4a). Only
+// sync replication held tasks return it, when their own deadline (an activity's FailDispatchAfter) comes
+// before the queue's next ErrTaskRetry backoff. Otherwise it is handled exactly like ErrTaskRetry
+// (expected, non-counting, never DLQ'd); errors.Is(err, ErrTaskRetry) is true.
+type TaskRetryAfterError struct {
+	After time.Duration
+}
+
+func (e *TaskRetryAfterError) Error() string { return ErrTaskRetry.Error() }
+
+// Unwrap makes errors.Is(err, ErrTaskRetry) true.
+func (e *TaskRetryAfterError) Unwrap() error { return ErrTaskRetry }
+

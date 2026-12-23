@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"go.temporal.io/server/service/history/syncreplication"
+
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -45,6 +47,35 @@ func Invoke(
 	persistenceVisibilityMgr manager.VisibilityManager,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 ) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
+	resp, err := invokeOnce(ctx, req, shardContext, config, eventNotifier, persistenceVisibilityMgr, workflowConsistencyChecker)
+	if held, ok := errors.AsType[*syncreplication.HeldError](err); ok {
+		// Sync replication: run the barrier with the workflow lock released (the passive pulls from
+		// this cluster), then retry once. While unconfirmed, Matching keeps the task (BUSY_WORKFLOW).
+		if awaitErr := syncreplication.AwaitHeldWorkflowTask(ctx, shardContext, workflowConsistencyChecker, held); awaitErr != nil {
+			return nil, awaitErr
+		}
+		// Check-then-act window: confirmed out of lock, not yet re-checked in the transaction.
+		if fpErr := syncreplication.WFTBetweenPreGateAndRecordFault(ctx, shardContext.GetClusterMetadata().GetCurrentClusterName(),
+			req.GetNamespaceId(), held.Key); fpErr != nil {
+			return nil, fpErr
+		}
+		resp, err = invokeOnce(ctx, req, shardContext, config, eventNotifier, persistenceVisibilityMgr, workflowConsistencyChecker)
+		if _, stillHeld := errors.AsType[*syncreplication.HeldError](err); stillHeld {
+			return nil, syncreplication.ErrWorkflowTaskHeld
+		}
+	}
+	return resp, err
+}
+
+func invokeOnce(
+	ctx context.Context,
+	req *historyservice.RecordWorkflowTaskStartedRequest,
+	shardContext historyi.ShardContext,
+	config *configs.Config,
+	eventNotifier events.Notifier,
+	persistenceVisibilityMgr manager.VisibilityManager,
+	workflowConsistencyChecker api.WorkflowConsistencyChecker,
+) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
 	var namespaceEntry *namespace.Namespace
 	scheduledEventID := req.GetScheduledEventId()
 	requestID := req.GetRequestId()
@@ -52,6 +83,9 @@ func Invoke(
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
 	var sessionWorkerHasNoCache bool
+
+	syncKey := definition.NewWorkflowKey(req.NamespaceId, req.WorkflowExecution.WorkflowId, req.WorkflowExecution.RunId)
+	var held *syncreplication.HeldError
 
 	err := api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -223,6 +257,20 @@ func Invoke(
 			if workerQueue := taskqueue.SessionWorkerStickyQueue(req.PollRequest.GetSessionOptions(), req.PollRequest.GetWorkerInstanceKey()); workerQueue != "" {
 				sessionInfo = &sessionpb.SessionInfo{ExclusiveWorker: workerIsSingleSession != nil, WorkerQueue: workerQueue}
 			}
+			// Sync replication: the workflow task stays held until its barriers are confirmed.
+			if workflowTask.StartedEventID == common.EmptyEventID {
+				if err := syncreplication.OnWorkflowTaskStarted(shardContext, mutableState, syncKey); err != nil {
+					if h, ok := errors.AsType[*syncreplication.HeldError](err); ok {
+						// Report "held" WITHOUT failing the transaction: an error here would release the
+						// lease with an error, which clears the cached mutable state -- dropping in-memory
+						// state such as a SPECULATIVE workflow task and the admitted Updates it carries
+						// (they would be aborted). Nothing has been mutated yet, so a no-op is exact.
+						held = h
+						return &api.UpdateWorkflowAction{Noop: true}, nil
+					}
+					return nil, err
+				}
+			}
 			_, workflowTask, err = mutableState.AddWorkflowTaskStartedEvent(
 				scheduledEventID,
 				requestID,
@@ -345,6 +393,9 @@ func Invoke(
 		workflowConsistencyChecker,
 	)
 
+	if err == nil && held != nil {
+		return nil, held
+	}
 	if err != nil {
 		return nil, err
 	}

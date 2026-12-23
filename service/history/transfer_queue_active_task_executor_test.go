@@ -4031,7 +4031,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestPendingCloseExecutionTasks() 
 			mockWorkflowContext := historyi.NewMockWorkflowContext(ctrl)
 			mockShard := historyi.NewMockShardContext(ctrl)
 			mockWorkflowContext.EXPECT().GetWorkflowKey().Return(workflowKey).AnyTimes()
-			mockWorkflowContext.EXPECT().LoadMutableState(gomock.Any(), mockShard).Return(mockMutableState, nil)
+			mockWorkflowContext.EXPECT().LoadMutableState(gomock.Any(), mockShard).Return(mockMutableState, nil).AnyTimes() // + sync replication close gate
 
 			mockWorkflowCache := wcache.NewMockCache(ctrl)
 
@@ -4043,6 +4043,8 @@ func (s *transferQueueActiveTaskExecutorSuite) TestPendingCloseExecutionTasks() 
 			mockClusterMetadata := cluster.NewMockMetadata(ctrl)
 			mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(false).AnyTimes()
 			mockClusterMetadata.EXPECT().GetClusterID().Return(cluster.TestCurrentClusterInitialFailoverVersion).AnyTimes()
+			// RT-2: a close task leaving the queue untracks its held consumers (reads the current cluster name).
+			mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
 
 			mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 			mockShard.EXPECT().CurrentVectorClock().Return(
@@ -4056,8 +4058,8 @@ func (s *transferQueueActiveTaskExecutorSuite) TestPendingCloseExecutionTasks() 
 			mockShard.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
 			mockMutableState.EXPECT().GetCloseVersion().Return(tests.Version, nil).AnyTimes()
 			mockNamespaceRegistry := namespace.NewMockRegistry(ctrl)
-			mockNamespaceRegistry.EXPECT().GetNamespaceByID(gomock.Any()).Return(namespaceEntry, nil)
-			mockShard.EXPECT().GetNamespaceRegistry().Return(mockNamespaceRegistry)
+			mockNamespaceRegistry.EXPECT().GetNamespaceByID(gomock.Any()).Return(namespaceEntry, nil).AnyTimes() // + sync replication close gate
+			mockShard.EXPECT().GetNamespaceRegistry().Return(mockNamespaceRegistry).AnyTimes()
 			mockShard.EXPECT().ChasmRegistry().Return(chasm.NewRegistry(log.NewTestLogger())).AnyTimes()
 
 			var highWatermarkTaskId int64

@@ -100,6 +100,16 @@ func (e *outboundQueueActiveTaskExecutor) Execute(
 		return respond(err)
 	}
 
+	switch task.(type) {
+	case *tasks.StateMachineOutboundTask, *tasks.ChasmTask:
+		// Sync replication (G20): callbacks / Nexus completions of a replicated run that has closed are
+		// not delivered before the passive confirms the close.
+		if gateErr := syncReplicationCloseGate(ctx, e.shardContext, e.cache, task); gateErr != nil {
+			return respond(gateErr)
+		}
+	default:
+	}
+
 	switch task := task.(type) {
 	case *tasks.StateMachineOutboundTask:
 		return respond(e.executeStateMachineTask(ctx, task))

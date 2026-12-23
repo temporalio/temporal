@@ -3613,6 +3613,128 @@ behavior, and will be removed in the future.`,
 current run returns that run instead of starting a second one, and reports Started=true when that
 request ID created the run (matching StartWorkflowExecution).`,
 	)
+	EnableSyncReplication = NewNamespaceBoolSetting(
+		"history.enableSyncReplication",
+		false,
+		`EnableSyncReplication enables synchronous ("sync + hold") replication for requests that ask for it
+through the __temporal_replication header: the consumers of a tagged transition (client response, task
+dispatch) are held until the passive cluster confirms it has the transition. Requires transition history.`,
+	)
+	SyncReplicationPassiveHealthy = NewNamespaceBoolSetting(
+		"history.syncReplicationPassiveHealthy",
+		true,
+		`SyncReplicationPassiveHealthy is the control plane's view of the passive replica's health for sync
+replication. When false, new sync starts are rejected before commit (OnUnavailable=FAIL) or started with
+asynchronous replication (OnUnavailable=ASYNC). Request-id dedupe still happens first.`,
+	)
+	SyncReplicationDefaultTimeout = NewNamespaceDurationSetting(
+		"history.syncReplicationDefaultTimeout",
+		2*time.Second,
+		`SyncReplicationDefaultTimeout is the barrier deadline used when a sync replication request does not set one.`,
+	)
+	EnableSyncReplicationUpdates = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationUpdates",
+		false,
+		`EnableSyncReplicationUpdates makes UpdateWorkflowExecution / PollWorkflowExecutionUpdate /
+UpdateWithStart honor the __temporal_replication header in the update's input: the update's acceptance
+and completion are tagged, and the response is held until the passive confirms the stage it reports.
+Requires history.enableSyncReplication.`,
+	)
+	SyncReplicationUpdateHoldsWorkflowTask = NewNamespaceBoolSetting(
+		"history.syncReplicationUpdateHoldsWorkflowTask",
+		true,
+		`SyncReplicationUpdateHoldsWorkflowTask: when true, the next workflow task of a run is held until the
+latest accept/complete transition of each replicated update is confirmed (like activity completions).`,
+	)
+	SyncReplicationReleaseHeldAsAsync = NewNamespaceBoolSetting(
+		"history.syncReplicationReleaseHeldAsAsync",
+		false,
+		`SyncReplicationReleaseHeldAsAsync is the OPERATOR escape hatch for a permanently lost passive in FAIL mode: when
+true, every held sync replication barrier of the namespace (start, activity/child/signal/update/close holds and their
+pending replies) is released DURABLY as async: the active writes the barrier's async_released marker (monotonic: turning
+the switch off again never re-holds a released barrier), emits sync_replication_operator_async_release and logs
+operator.async_release. Replies report async_fallback.`,
+	)
+	SyncReplicationUpdateReapplyOntoClosed = NewNamespaceStringSetting(
+		"history.syncReplicationUpdateReapplyOntoClosed",
+		"drop",
+		`SyncReplicationUpdateReapplyOntoClosed (decision UPD-6): what conflict-resolution reapply does with an
+UNCONFIRMED replicated update from the losing branch. Onto a RUNNING winner it is always reapplied (dedupe by update id,
+UPD-5). Onto a CLOSED winner: "drop" (default, option C) skips it (metric sync_replication_update_reapply_dropped) and
+never resets/reopens the closed run; "reapply" keeps vanilla behaviour (resets the closed winner to run it, option A).`,
+	)
+	SyncReplicationEnsureRPCTimeout = NewNamespaceDurationSetting(
+		"history.syncReplicationEnsureRPCTimeout",
+		2*time.Second,
+		`SyncReplicationEnsureRPCTimeout bounds one EnsureReplicated call from a task executor gate.`,
+	)
+	SyncReplicationServerCompletesBarrier = NewNamespaceBoolSetting(
+		"history.syncReplicationServerCompletesBarrier",
+		true,
+		`SyncReplicationServerCompletesBarrier (SDK-5): the server completes the AwaitReplicated barrier activity
+("__temporal_replication_barrier") itself once its scheduling is confirmed, instead of dispatching a no-op to a
+worker. No activity poller is needed and no worker round trip is paid; the reacting workflow task is not held a
+second time (everything before the barrier is already confirmed).`,
+	)
+	SyncReplicationPassiveReleaseFromMark = NewNamespaceBoolSetting(
+		"history.syncReplicationPassiveReleaseFromMark",
+		true,
+		`SyncReplicationPassiveReleaseFromMark lets a NON-active member release its local readers (close visibility,
+long-poll masking) from the active's durable per-member mark (ReplicationBarrier.confirmed_clusters), and send re-mark
+hints when the mark does not cover its view. Default true (the P_mark_f trace was the SRV-7 precondition, not the mark).
+Safe only under SRV-7: every history host of EVERY member cluster has applied a membership change before catch-up,
+failover eligibility, or teardown. Set false to make non-active members never release from the mark (with three or
+more members their local readers then stay held; with two, the receiving-side rule applies). The active's own gates
+and replies are unaffected.`,
+	)
+	SyncReplicationChildInheritsParent = NewNamespaceBoolSetting(
+		"history.syncReplicationChildInheritsParent",
+		true,
+		`SyncReplicationChildInheritsParent (decision PC-1): a StartChildWorkflow command of a sync-replicated
+parent that does not mention replication in its header is replicated with the parent's mode (the child's
+start is a sync start, its close is held, the parent's reaction is held). A header with mode "async" opts out.`,
+	)
+	EnableSyncReplicationSignals = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationSignals",
+		false,
+		`EnableSyncReplicationSignals makes signals that carry the __temporal_replication header replicated (phase 2,
+also requires history.enableSyncReplication): SignalWorkflowExecution, the signal of a SignalWithStart that signals an
+existing run, SignalExternalWorkflowExecution commands with the header, and RequestCancelExternal issued by a sync-started
+run. The response (and the workflow task that delivers the signal) is held until the passive confirms the signal.
+It also makes losing-branch signal reapply dedupe by signal request id.`,
+	)
+	SyncReplicationSignalPauseAdmit = NewNamespaceBoolSetting(
+		"history.syncReplicationSignalPauseAdmit",
+		true,
+		`SyncReplicationSignalPauseAdmit (TLA rule pauseAdmit + fifoAdmit, SURF-W-PAUSEADMIT): a replicated signal that
+arrives while the run has a scheduled workflow task whose dispatch is held by the signal barrier waits, uncommitted and
+without the workflow lock, in a per-workflow FIFO until that task is dispatched (or the hold is released otherwise), so a
+continuous stream of replicated signals cannot keep moving the held task's barrier target. Bounded by the signal's own
+timeout; on expiry the signal is rejected before commit with ReplicationBusy (retryable, not written).`,
+	)
+	SyncReplicationSignalPauseFastReschedule = NewNamespaceBoolSetting(
+		"history.syncReplicationSignalPauseFastReschedule",
+		true,
+		`SyncReplicationSignalPauseFastReschedule (SURF-W-PAUSE-PERF): when a barrier of a workflow with replicated signals
+queued by pauseAdmit is confirmed, re-drive the namespace's held tasks immediately (at most every 25ms) instead of
+waiting for the 1s-debounced namespace rescheduler.`,
+	)
+	EnableSyncReplicationClientOps = NewNamespaceBoolSetting(
+		"history.enableSyncReplicationClientOps",
+		true,
+		`EnableSyncReplicationClientOps (surface-client) makes client writes that carry the temporal-replication request
+header replicated (also requires history.enableSyncReplication): RequestCancelWorkflowExecution, TerminateWorkflowExecution,
+ResetWorkflowExecution, UpdateWorkflowExecutionOptions, RespondActivityTask{Completed,Failed,Canceled}[ById], and the
+replication-consistent DescribeWorkflowExecution. The reply is held until the passive confirms the write. Default true: the
+behavior is opted into per call by the header; this is a kill switch (false: the header is ignored, status none).`,
+	)
+	SyncReplicationSignalInFlightPolicy = NewNamespaceStringSetting(
+		"history.syncReplicationSignalInFlightPolicy",
+		"wait",
+		`SyncReplicationSignalInFlightPolicy selects what a replicated signal does when a workflow task is in flight (the
+signal is buffered and the workflow cannot replicate until that task finishes): "wait" (default) commits it and waits for
+the flush, then confirms; "reject" rejects it before commit with a retryable ResourceExhausted (ReplicationBusy:).`,
+	)
 	EnableCrossRunRequestIDDedup = NewNamespaceBoolSetting(
 		"history.enableCrossRunRequestIDDedup",
 		false,

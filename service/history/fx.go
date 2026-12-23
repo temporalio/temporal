@@ -4,6 +4,11 @@ import (
 	"context"
 	"time"
 
+	"go.temporal.io/server/common/namespace/nsregistry"
+
+	"go.temporal.io/server/service/history/syncreplication"
+	"go.temporal.io/testx/failpoint"
+
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/sony/gobreaker"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -23,6 +28,7 @@ import (
 	commoncache "go.temporal.io/server/common/cache"
 	commoncallbacks "go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/links"
@@ -119,6 +125,15 @@ var Module = fx.Options(
 	workerdeployment.ClientModule,
 	fx.Provide(RoutingInfoCacheProvider),
 	fx.Invoke(ServiceLifetimeHooks),
+	// Sync replication failpoints are looked up per cluster (in-process multi-cluster tests run
+	// several clusters in one process). The registry is nil unless failpoints are enabled.
+	fx.Invoke(func(registry *failpoint.Registry, clusterMetadata cluster.Metadata) {
+		if registry == nil {
+			return // never clobber a registry an embedder registered directly (e.g. a CDS test node)
+		}
+		syncreplication.SetFailpointRegistry(clusterMetadata.GetCurrentClusterName(), registry)
+		nsregistry.SetFailpointRegistry(clusterMetadata.GetCurrentClusterName(), registry)
+	}),
 	fx.Invoke(RegisterPreallocatedSearchAttributeMappings),
 	fx.Invoke(func(
 		chasmEngine chasm.Engine,

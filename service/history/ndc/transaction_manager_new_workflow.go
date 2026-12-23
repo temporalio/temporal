@@ -94,6 +94,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) dispatchForNewWorkflow(
 			targetState == enumsspb.WORKFLOW_EXECUTION_STATE_CORRUPTED && targetHasSuccessor:
 			return r.executeTransaction(
 				ctx,
+				archetypeID,
 				nDCTransactionPolicyCreateBypassCurrent,
 				nil, // no current workflow: the current record was deleted
 				targetWorkflow,
@@ -102,6 +103,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) dispatchForNewWorkflow(
 		// current record does not exist, create as brand new
 		return r.executeTransaction(
 			ctx,
+			archetypeID,
 			nDCTransactionPolicyCreateAsCurrent,
 			nil,
 			targetWorkflow,
@@ -129,6 +131,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) dispatchForNewWorkflow(
 		// target workflow is older than current workflow, need to suppress the target workflow
 		return r.executeTransaction(
 			ctx,
+			archetypeID,
 			nDCTransactionPolicyCreateAsZombie,
 			currentWorkflow,
 			targetWorkflow,
@@ -141,6 +144,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) dispatchForNewWorkflow(
 		// proceed to create workflow
 		return r.executeTransaction(
 			ctx,
+			archetypeID,
 			nDCTransactionPolicyCreateAsCurrent,
 			currentWorkflow,
 			targetWorkflow,
@@ -150,6 +154,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) dispatchForNewWorkflow(
 	// current workflow is still running, need to suppress the current workflow
 	return r.executeTransaction(
 		ctx,
+		archetypeID,
 		nDCTransactionPolicySuppressCurrentAndCreateAsCurrent,
 		currentWorkflow,
 		targetWorkflow,
@@ -211,6 +216,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsCurrent(
 
 func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	ctx context.Context,
+	archetypeID chasm.ArchetypeID,
 	currentWorkflow Workflow,
 	targetWorkflow Workflow,
 ) error {
@@ -230,7 +236,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 	// and events maybe reapplied to current workflow
 	currentWorkflow.GetReleaseFn()(nil)
 
-	return r.persistBypassCurrent(ctx, targetWorkflow, targetWorkflowPolicy)
+	return r.persistBypassCurrent(ctx, archetypeID, targetWorkflow, targetWorkflowPolicy)
 }
 
 // createBypassCurrent persists the incoming execution state as-is without creating or updating the
@@ -238,18 +244,42 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) createAsZombie(
 // workflow state transition.
 func (r *nDCTransactionMgrForNewWorkflowImpl) createBypassCurrent(
 	ctx context.Context,
+	archetypeID chasm.ArchetypeID,
 	targetWorkflow Workflow,
 ) error {
-	return r.persistBypassCurrent(ctx, targetWorkflow, historyi.TransactionPolicyPassive)
+	return r.persistBypassCurrent(ctx, archetypeID, targetWorkflow, historyi.TransactionPolicyPassive)
 }
 
 func (r *nDCTransactionMgrForNewWorkflowImpl) persistBypassCurrent(
 	ctx context.Context,
+	archetypeID chasm.ArchetypeID,
 	targetWorkflow Workflow,
 	targetWorkflowPolicy historyi.TransactionPolicy,
 ) error {
 
 	ms := targetWorkflow.GetMutableState()
+
+	// A replication task can create a run that this cluster already has as a non-current run: a
+	// redelivered or late first SyncVersionedTransition task (IsFirstSync rebuilds the run from event 1),
+	// or a start-events task for a run that reached this cluster another way (e.g. a sync replication
+	// pull). Every event of such a run is already applied here, and the current run may share its
+	// prefix (a reset or a retry of it), so reapplying the rebuilt run's events would deliver its
+	// signals (and other reapplicable events) a second time (INV-CHAOS1). The persist below would fail
+	// with WorkflowConditionFailedError anyway, but only after the reapply. Check first, and report a
+	// duplicate so callers fall through to their existing-run handling.
+	exists, err := r.transactionMgr.CheckWorkflowExists(
+		ctx,
+		namespace.ID(ms.GetExecutionInfo().GetNamespaceId()),
+		ms.GetExecutionInfo().GetWorkflowId(),
+		ms.GetExecutionState().GetRunId(),
+		archetypeID,
+	)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return consts.ErrDuplicate
+	}
 
 	// Skip reapplication when the run was sent by the workflow's active cluster: that cluster
 	// already has every event in the run, so reapplying would only send its own events back to it.
@@ -380,6 +410,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) suppressCurrentAndCreateAsCurrent(
 
 func (r *nDCTransactionMgrForNewWorkflowImpl) executeTransaction(
 	ctx context.Context,
+	archetypeID chasm.ArchetypeID,
 	transactionPolicy nDCTransactionPolicy,
 	currentWorkflow Workflow,
 	targetWorkflow Workflow,
@@ -405,6 +436,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) executeTransaction(
 	case nDCTransactionPolicyCreateAsZombie:
 		return r.createAsZombie(
 			ctx,
+			archetypeID,
 			currentWorkflow,
 			targetWorkflow,
 		)
@@ -412,6 +444,7 @@ func (r *nDCTransactionMgrForNewWorkflowImpl) executeTransaction(
 	case nDCTransactionPolicyCreateBypassCurrent:
 		return r.createBypassCurrent(
 			ctx,
+			archetypeID,
 			targetWorkflow,
 		)
 

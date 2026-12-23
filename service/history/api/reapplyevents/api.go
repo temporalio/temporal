@@ -74,6 +74,10 @@ func Invoke(
 
 				toReapplyEvents = append(toReapplyEvents, event)
 			}
+			// An Update whose ID the target already has is never reapplied (decision UPD-5): drop it
+			// BEFORE deciding to reset a closed target, or a losing branch's duplicate of an Update that
+			// already ran here would reopen (reset) the closed run for nothing.
+			toReapplyEvents = ndc.DropUpdateEventsAlreadyPresent(mutableState, toReapplyEvents)
 			if len(toReapplyEvents) == 0 {
 				return &api.UpdateWorkflowAction{
 					Noop:               true,
@@ -82,6 +86,19 @@ func Invoke(
 			}
 
 			if !mutableState.IsWorkflowExecutionRunning() {
+				// Sync replication, decision UPD-6 (C): never reset a closed winner to run an unconfirmed
+				// replicated update (or any update on a closed replicated run).
+				if cfg := shardContext.GetConfig(); cfg.EnableSyncReplication(namespaceEntry.Name().String()) &&
+					cfg.EnableSyncReplicationSignals(namespaceEntry.Name().String()) {
+					// SIG-4 on the closed-winner (reset) path too: a signal whose request id the winner already
+					// recorded (the client's retry there) is never reapplied, so the reset run cannot get it twice.
+					toReapplyEvents = ndc.DropSignalsWithRecordedRequestID(mutableState, toReapplyEvents)
+				}
+				if shardContext.GetConfig().EnableSyncReplication(namespaceEntry.Name().String()) {
+					toReapplyEvents = ndc.DropUpdatesOntoClosedWinner(mutableState, toReapplyEvents,
+						shardContext.GetConfig().SyncReplicationUpdateReapplyOntoClosed(namespaceEntry.Name().String()),
+						shardContext.GetMetricsHandler(), shardContext.GetLogger())
+				}
 				if !slices.ContainsFunc(toReapplyEvents, func(event *historypb.HistoryEvent) bool {
 					return ndc.CanReapplyOnReset(shardContext.StateMachineRegistry(), event)
 				}) {

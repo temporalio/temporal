@@ -681,6 +681,86 @@ const (
 )
 
 var (
+	SyncReplicationProtectedDeleteSkipped = NewCounterDef(
+		"sync_replication_protected_delete_skipped",
+		WithDescription("Background replication NotFound cleanups skipped because the local run carries sync replication barriers."),
+	)
+	SyncReplicationBarrierOriginMismatch = NewCounterDef(
+		"sync_replication_barrier_origin_mismatch",
+		WithDescription("Barriers whose stored origin differs from the author derived from their versioned transition (the derived author is used)."),
+	)
+	SyncReplicationHeldConsumers = NewGaugeDef(
+		"sync_replication_held_tasks",
+		WithDescription("Distinct (run, barrier) consumers currently held by an unconfirmed sync replication barrier on this host."),
+	)
+	SyncReplicationHeldSwept = NewCounterDef(
+		"sync_replication_held_swept",
+		WithDescription("Held-consumer entries removed by the TTL sweep because their task left the queue without being untracked (should stay 0; non-zero means a missed untrack path)."),
+	)
+	SyncReplicationConfirmedCacheSize = NewGaugeDef(
+		"sync_replication_confirmed_cache_size",
+		WithDescription("Entries in the in-memory sync replication confirmation cache on this host."),
+	)
+	SyncReplicationBarrierRequests = NewCounterDef(
+		"sync_replication_barrier_requests",
+		WithDescription("EnsureReplicated barrier requests sent by the active cluster."),
+	)
+	SyncReplicationBarrierSkippedNotActive = NewCounterDef(
+		"sync_replication_barrier_skipped_not_active",
+		WithDescription("Barrier triggers suppressed because this cluster is not active in its own namespace view (only the active issues EnsureReplicated)."),
+	)
+	SyncReplicationOperatorAsyncRelease = NewCounterDef(
+		"sync_replication_operator_async_release",
+		WithDescription("Held barriers released durably as async by the operator switch history.syncReplicationReleaseHeldAsAsync."),
+	)
+	SyncReplicationDurableMarkWritten = NewCounterDef(
+		"sync_replication_durable_mark_written",
+		WithDescription("Barriers whose durable per-member confirmation (confirmed_clusters) the active wrote or extended."),
+	)
+	SyncReplicationRemarkHints = NewCounterDef(
+		"sync_replication_remark_hints",
+		WithDescription("Re-mark hints a non-active member sent to the active for local readers blocked on the durable mark."),
+	)
+	SyncReplicationOverload = NewCounterDef(
+		"sync_replication_overload",
+		WithDescription("Sync replication overload protection decisions (reason: waiter-budget, member-unreachable)."),
+	)
+	SyncReplicationUpdateReapplyDropped = NewCounterDef(
+		"sync_replication_update_reapply_dropped",
+		WithDescription("Unconfirmed replicated updates from a losing branch not reapplied because the winning run is closed (decision UPD-6 C)."),
+	)
+	SyncReplicationBarrierLatency = NewTimerDef(
+		"sync_replication_barrier_latency",
+		WithDescription("Latency of an EnsureReplicated barrier round trip, as seen by the active cluster."),
+	)
+	SyncReplicationBarrierResult = NewCounterDef(
+		"sync_replication_barrier_result",
+		WithDescription("EnsureReplicated results by result tag."),
+	)
+	SyncReplicationGateHeld = NewCounterDef(
+		"sync_replication_gate_held",
+		WithDescription("Consumers (task dispatch, workflow task start) held by an unconfirmed sync replication barrier."),
+	)
+	SyncReplicationGateReleased = NewCounterDef(
+		"sync_replication_gate_released",
+		WithDescription("Sync replication barriers released, by reason tag."),
+	)
+	SyncReplicationAsyncFallback = NewCounterDef(
+		"sync_replication_async_fallback",
+		WithDescription("Sync replication requests that fell back to asynchronous replication."),
+	)
+	SyncReplicationRejected = NewCounterDef(
+		"sync_replication_rejected",
+		WithDescription("Sync replication starts rejected before commit because the passive is degraded."),
+	)
+	SyncReplicationSignalPauseLatency = NewTimerDef(
+		"sync_replication_signal_pause_latency",
+		WithDescription("Time a replicated signal waited before admission because the run's next workflow task was held by the signal barrier (pauseAdmit)."),
+	)
+	SyncReplicationUnconfirmed = NewCounterDef(
+		"sync_replication_unconfirmed",
+		WithDescription("Sync replication requests that returned ReplicationUnconfirmed (outcome unknown)."),
+	)
 	PrometheusMetricDefinitionConflicts = NewCounterDef(
 		"prometheus_metric_definition_conflicts",
 		WithDescription("Number of Prometheus metric registrations rejected due to conflicting label names or help text."),

@@ -64,6 +64,7 @@ const (
 	AdminService_ListQueues_FullMethodName                          = "/temporal.server.api.adminservice.v1.AdminService/ListQueues"
 	AdminService_DeepHealthCheck_FullMethodName                     = "/temporal.server.api.adminservice.v1.AdminService/DeepHealthCheck"
 	AdminService_SyncWorkflowState_FullMethodName                   = "/temporal.server.api.adminservice.v1.AdminService/SyncWorkflowState"
+	AdminService_EnsureReplicated_FullMethodName                    = "/temporal.server.api.adminservice.v1.AdminService/EnsureReplicated"
 	AdminService_GenerateLastHistoryReplicationTasks_FullMethodName = "/temporal.server.api.adminservice.v1.AdminService/GenerateLastHistoryReplicationTasks"
 	AdminService_DescribeTaskQueuePartition_FullMethodName          = "/temporal.server.api.adminservice.v1.AdminService/DescribeTaskQueuePartition"
 	AdminService_ForceUnloadTaskQueuePartition_FullMethodName       = "/temporal.server.api.adminservice.v1.AdminService/ForceUnloadTaskQueuePartition"
@@ -178,6 +179,8 @@ type AdminServiceClient interface {
 	ListQueues(ctx context.Context, in *ListQueuesRequest, opts ...grpc.CallOption) (*ListQueuesResponse, error)
 	DeepHealthCheck(ctx context.Context, in *DeepHealthCheckRequest, opts ...grpc.CallOption) (*DeepHealthCheckResponse, error)
 	SyncWorkflowState(ctx context.Context, in *SyncWorkflowStateRequest, opts ...grpc.CallOption) (*SyncWorkflowStateResponse, error)
+	// EnsureReplicated is the cross-cluster entry of the sync-replication barrier.
+	EnsureReplicated(ctx context.Context, in *EnsureReplicatedRequest, opts ...grpc.CallOption) (*EnsureReplicatedResponse, error)
 	GenerateLastHistoryReplicationTasks(ctx context.Context, in *GenerateLastHistoryReplicationTasksRequest, opts ...grpc.CallOption) (*GenerateLastHistoryReplicationTasksResponse, error)
 	DescribeTaskQueuePartition(ctx context.Context, in *DescribeTaskQueuePartitionRequest, opts ...grpc.CallOption) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(ctx context.Context, in *ForceUnloadTaskQueuePartitionRequest, opts ...grpc.CallOption) (*ForceUnloadTaskQueuePartitionResponse, error)
@@ -619,6 +622,15 @@ func (c *adminServiceClient) SyncWorkflowState(ctx context.Context, in *SyncWork
 	return out, nil
 }
 
+func (c *adminServiceClient) EnsureReplicated(ctx context.Context, in *EnsureReplicatedRequest, opts ...grpc.CallOption) (*EnsureReplicatedResponse, error) {
+	out := new(EnsureReplicatedResponse)
+	err := c.cc.Invoke(ctx, AdminService_EnsureReplicated_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *adminServiceClient) GenerateLastHistoryReplicationTasks(ctx context.Context, in *GenerateLastHistoryReplicationTasksRequest, opts ...grpc.CallOption) (*GenerateLastHistoryReplicationTasksResponse, error) {
 	out := new(GenerateLastHistoryReplicationTasksResponse)
 	err := c.cc.Invoke(ctx, AdminService_GenerateLastHistoryReplicationTasks_FullMethodName, in, out, opts...)
@@ -795,6 +807,8 @@ type AdminServiceServer interface {
 	ListQueues(context.Context, *ListQueuesRequest) (*ListQueuesResponse, error)
 	DeepHealthCheck(context.Context, *DeepHealthCheckRequest) (*DeepHealthCheckResponse, error)
 	SyncWorkflowState(context.Context, *SyncWorkflowStateRequest) (*SyncWorkflowStateResponse, error)
+	// EnsureReplicated is the cross-cluster entry of the sync-replication barrier.
+	EnsureReplicated(context.Context, *EnsureReplicatedRequest) (*EnsureReplicatedResponse, error)
 	GenerateLastHistoryReplicationTasks(context.Context, *GenerateLastHistoryReplicationTasksRequest) (*GenerateLastHistoryReplicationTasksResponse, error)
 	DescribeTaskQueuePartition(context.Context, *DescribeTaskQueuePartitionRequest) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error)
@@ -946,6 +960,9 @@ func (UnimplementedAdminServiceServer) DeepHealthCheck(context.Context, *DeepHea
 }
 func (UnimplementedAdminServiceServer) SyncWorkflowState(context.Context, *SyncWorkflowStateRequest) (*SyncWorkflowStateResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SyncWorkflowState not implemented")
+}
+func (UnimplementedAdminServiceServer) EnsureReplicated(context.Context, *EnsureReplicatedRequest) (*EnsureReplicatedResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EnsureReplicated not implemented")
 }
 func (UnimplementedAdminServiceServer) GenerateLastHistoryReplicationTasks(context.Context, *GenerateLastHistoryReplicationTasksRequest) (*GenerateLastHistoryReplicationTasksResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GenerateLastHistoryReplicationTasks not implemented")
@@ -1784,6 +1801,24 @@ func _AdminService_SyncWorkflowState_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_EnsureReplicated_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnsureReplicatedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).EnsureReplicated(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_EnsureReplicated_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).EnsureReplicated(ctx, req.(*EnsureReplicatedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AdminService_GenerateLastHistoryReplicationTasks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GenerateLastHistoryReplicationTasksRequest)
 	if err := dec(in); err != nil {
@@ -2106,6 +2141,10 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SyncWorkflowState",
 			Handler:    _AdminService_SyncWorkflowState_Handler,
+		},
+		{
+			MethodName: "EnsureReplicated",
+			Handler:    _AdminService_EnsureReplicated_Handler,
 		},
 		{
 			MethodName: "GenerateLastHistoryReplicationTasks",

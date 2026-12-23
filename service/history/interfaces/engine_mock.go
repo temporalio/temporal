@@ -145,6 +145,21 @@ func (mr *MockEngineMockRecorder) DescribeWorkflowExecution(ctx, request any) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeWorkflowExecution", reflect.TypeOf((*MockEngine)(nil).DescribeWorkflowExecution), ctx, request)
 }
 
+// EnsureReplicated mocks base method.
+func (m *MockEngine) EnsureReplicated(ctx context.Context, request *historyservice.EnsureReplicatedRequest) (*historyservice.EnsureReplicatedResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnsureReplicated", ctx, request)
+	ret0, _ := ret[0].(*historyservice.EnsureReplicatedResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EnsureReplicated indicates an expected call of EnsureReplicated.
+func (mr *MockEngineMockRecorder) EnsureReplicated(ctx, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnsureReplicated", reflect.TypeOf((*MockEngine)(nil).EnsureReplicated), ctx, request)
+}
+
 // ExecuteMultiOperation mocks base method.
 func (m *MockEngine) ExecuteMultiOperation(ctx context.Context, request *historyservice.ExecuteMultiOperationRequest) (*historyservice.ExecuteMultiOperationResponse, error) {
 	m.ctrl.T.Helper()

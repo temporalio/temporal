@@ -4,6 +4,9 @@ import (
 	"context"
 	"time"
 
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+	"go.temporal.io/server/service/history/syncreplication"
+
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -111,6 +114,11 @@ func startAndSignalWorkflow(
 	)
 	if err != nil {
 		return startOutcome{}, err
+	}
+	// Sync replication: the new run's first workflow task (and the caller's reply) is held until the
+	// passive confirms the start.
+	if spec := commonsyncreplication.StartSpecFrom(ctx); spec != nil {
+		commonsyncreplication.AddBarrier(newMutableState, commonsyncreplication.KeyStart, *spec, shard.GetTimeSource().Now())
 	}
 
 	newWorkflowLease, err := api.NewWorkflowLeaseAndContext(nil, shard, newMutableState)
@@ -453,6 +461,7 @@ func signalWorkflow(
 	request *workflowservice.SignalWithStartWorkflowExecutionRequest,
 ) error {
 	mutableState := workflowLease.GetMutableState()
+	syncCall := syncreplication.SignalCallFrom(ctx) // replicated signal part (nil: plain)
 	if err := api.ValidateSignal(
 		ctx,
 		shardContext,
@@ -467,6 +476,7 @@ func signalWorkflow(
 	}
 
 	if request.GetRequestId() != "" && mutableState.IsSignalRequested(request.GetRequestId()) {
+		syncCall.OnDedupe(mutableState)
 		if len(request.GetLinks()) > 0 {
 			shardContext.GetThrottledLogger().Info("Signal deduplicated by request ID, links on this request not attached.",
 				tag.WorkflowNamespace(request.GetNamespace()),
@@ -476,6 +486,10 @@ func signalWorkflow(
 				tag.Int("link-count", len(request.GetLinks())))
 		}
 		return nil
+	}
+	if err := syncCall.Admit(mutableState); err != nil {
+		workflowLease.GetReleaseFn()(nil)
+		return err
 	}
 	if request.GetRequestId() != "" {
 		mutableState.AddSignalRequested(request.GetRequestId())
@@ -490,6 +504,7 @@ func signalWorkflow(
 	); err != nil {
 		return err
 	}
+	syncCall.Tag(mutableState, shardContext.GetTimeSource().Now())
 
 	// Create a transfer task to schedule a workflow task.
 	if !mutableState.HasPendingWorkflowTask() && !mutableState.IsWorkflowExecutionStatusPaused() {

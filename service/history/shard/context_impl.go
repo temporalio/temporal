@@ -1986,7 +1986,7 @@ func (s *ContextImpl) updateHandoverNamespacePendingTaskID() {
 		return
 	}
 
-	maxReplicationTaskID := s.getMaxReplicationTaskID()
+	maxReplicationTaskID := s.getMaxAssignedReplicationTaskID()
 	s.handoverTracker.ResolvePendingTaskIDs(maxReplicationTaskID)
 	s.wUnlock()
 
@@ -1995,6 +1995,17 @@ func (s *ContextImpl) updateHandoverNamespacePendingTaskID() {
 
 func (s *ContextImpl) getMaxReplicationTaskID() int64 {
 	return s.taskKeyManager.getExclusiveReaderHighWatermark(tasks.CategoryReplication).TaskID - 1
+}
+
+// getMaxAssignedReplicationTaskID is the last task ID assigned so far, INCLUDING writes that are still
+// in flight (keys assigned under the shard lock, not yet persisted). The handover watermark must use
+// it: getMaxReplicationTaskID stops below the oldest in-flight write, so a write that passed the
+// handover check before registration but persists after it would not be covered, and the handover
+// could pass its point of no return before the target has that acknowledged write. Registration runs
+// under the shard lock and blocks new writes, so every write with assigned keys is covered; the remote
+// ack can only pass an in-flight key after that write finished.
+func (s *ContextImpl) getMaxAssignedReplicationTaskID() int64 {
+	return s.taskKeyManager.peekTaskKey(tasks.CategoryReplication).TaskID - 1
 }
 
 func (s *ContextImpl) notifyReplicationQueueProcessor(taskID int64) {
@@ -2377,7 +2388,7 @@ func newContext(
 	shardContext.handoverTracker = handoverTrackerFactory(HandoverTrackerParams{
 		ShardID:                      shardID,
 		ClusterMetadata:              clusterMetadata,
-		GetMaxReplicationTaskID:      shardContext.getMaxReplicationTaskID,
+		GetMaxReplicationTaskID:      shardContext.getMaxAssignedReplicationTaskID,
 		ErrorByStateFn:               shardContext.errorByState,
 		NotifyReplicationFn:          shardContext.notifyReplicationQueueProcessor,
 		NamespaceRegistry:            namespaceRegistry,

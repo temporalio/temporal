@@ -3,8 +3,13 @@ package history
 import (
 	"context"
 	"errors"
+
 	"fmt"
 	"sync"
+
+	commonsyncreplication "go.temporal.io/server/common/syncreplication"
+
+	"go.temporal.io/server/service/history/syncreplication"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -165,6 +170,16 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	}
 
 	var err error
+	switch task.(type) {
+	case *tasks.CloseExecutionTask, *tasks.DeleteExecutionTask:
+		// Sync replication (G20): the close of a replicated run is not acted on before it is confirmed.
+		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
+			// Decision PC-2 (settled by TLA-PC2-1): the parent close policy is part of the held close task;
+			// it is applied only after the parent's close is confirmed (no "immediate" mode).
+			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
+		}
+	default:
+	}
 	switch task := task.(type) {
 	case *tasks.ActivityTask:
 		err = t.processActivityTask(ctx, task)
@@ -190,6 +205,7 @@ func (t *transferQueueActiveTaskExecutor) execute(
 	default:
 		err = errUnknownTransferTask
 	}
+	syncReplicationUntrackOnExit(t.shardContext, task, err, false)
 
 	return queues.ExecuteResponse{
 		ExecutionMetricTags: metricsTags,
@@ -323,11 +339,45 @@ func (t *transferQueueActiveTaskExecutor) processActivityTask(
 	timeout := timestamp.DurationValue(ai.ScheduleToStartTimeout)
 	directive := MakeDirectiveForActivityTask(mutableState, ai)
 	priority := priorities.Merge(mutableState.GetExecutionInfo().Priority, ai.Priority)
+	syncKey := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+	syncNamespace := mutableState.GetNamespaceEntry()
+	syncPending := syncreplication.ActivityTaskBarriers(mutableState.GetExecutionInfo(), task.ScheduledEventID)
+	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+		syncPending, t.shardContext.GetTimeSource().Now())
+	serverBarrier := syncreplication.ServerCompletesBarrier(t.shardContext, syncNamespace.Name().String(),
+		ai.GetActivityType().GetName(), len(syncPending) > 0)
 
 	// NOTE: do not access anything related mutable state after this lock release
 	// release the context lock since we no longer need mutable state and
 	// the rest of logic is making RPC call, which takes time.
 	release(nil)
+
+	// Sync replication: hold the dispatch until the passive confirms the scheduling transition.
+	// Must run without the workflow lock (the passive pulls from this cluster).
+	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+		if syncreplication.FailDispatchDue(syncHeld, t.shardContext.GetTimeSource().Now()) {
+			// Opt-in fail-fast (failDispatchAfterMs) is due: the activity is failed (never dispatched).
+			// Default: keep holding (ErrTaskRetry) until confirmation or the activity's own timeouts.
+			return syncreplication.FailUnconfirmedActivity(ctx, t.shardContext,
+				api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
+		}
+		if after, ok := syncreplication.FailDispatchRetryAfter(syncHeld, t.shardContext.GetTimeSource().Now()); ok && errors.Is(err, consts.ErrTaskRetry) {
+			// PERF-Q4a: retry no later than the fail-dispatch deadline, so the activity fails on time.
+			return &consts.TaskRetryAfterError{After: after}
+		}
+		return err
+	}
+	if len(syncPending) > 0 {
+		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), task.NamespaceID, syncKey); err != nil {
+			return err
+		}
+	}
+	if serverBarrier {
+		// SDK-5: the AwaitReplicated barrier is completed by the server once confirmed (no worker round trip,
+		// no activity poller needed).
+		return syncreplication.CompleteBarrierActivity(ctx, t.shardContext,
+			api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), syncKey, task.ScheduledEventID)
+	}
 
 	return t.pushActivity(ctx, task, taskQueue, sessionState, timeout, directive, priority, historyi.TransactionPolicyActive)
 }
@@ -383,11 +433,26 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 
 	directive := MakeDirectiveForWorkflowTask(mutableState)
 	priority := mutableState.GetExecutionInfo().Priority
+	syncKey := definition.NewWorkflowKey(transferTask.NamespaceID, transferTask.WorkflowID, transferTask.RunID)
+	syncNamespace := mutableState.GetNamespaceEntry()
+	syncPending := syncreplication.WorkflowTaskBarriers(mutableState.GetExecutionInfo())
+	syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+		syncPending, t.shardContext.GetTimeSource().Now())
 
 	// NOTE: Do not access mutableState after this lock is released.
 	// It is important to release the workflow lock here, because pushWorkflowTask will call matching,
 	// which will call history back (with RecordWorkflowTaskStarted), and it will try to get workflow lock again.
 	release(nil)
+
+	// Sync replication: hold the workflow task until the passive confirms the transitions it reacts to.
+	if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+		return err
+	}
+	if len(syncPending) > 0 {
+		if err := syncreplication.GateBeforeDispatchFault(ctx, t.shardContext.GetClusterMetadata().GetCurrentClusterName(), transferTask.NamespaceID, syncKey); err != nil {
+			return err
+		}
+	}
 
 	err = t.pushWorkflowTask(
 		ctx,
@@ -489,7 +554,8 @@ func (t *transferQueueActiveTaskExecutor) processCloseExecution(
 		if err != nil {
 			return err
 		}
-		replyToParentWorkflow = replyToParentWorkflow && !ndc.IsTerminatedByResetter(completionEvent)
+		replyToParentWorkflow = replyToParentWorkflow && !ndc.IsTerminatedByResetter(completionEvent) &&
+			!syncReplicationUnconfirmedLoser(executionInfo, completionEvent)
 	}
 	parentNamespaceID := executionInfo.ParentNamespaceId
 	parentWorkflowID := executionInfo.ParentWorkflowId
@@ -614,6 +680,30 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 	}
 	attributes := initiatedEvent.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes()
 
+	// Sync replication (SIG-3): a replicated cancel request is not sent until the passive has the
+	// initiation; the target's cancel request is itself replicated (internal metadata).
+	cancelReplicated := len(commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)) > 0
+	if syncHeld := t.syncHeldExternal(mutableState, task.NamespaceID, task.WorkflowID, task.RunID, false, task.InitiatedEventID); len(syncHeld) > 0 {
+		release(nil)
+		if err := t.awaitSyncReplication(ctx, mutableState.GetNamespaceEntry(),
+			definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID), syncHeld); err != nil {
+			return err
+		}
+		return t.processCancelExecution(ctx, task)
+	}
+	// The target's cancel request is replicated too: the options travel in the internal request
+	// (SRV-XPORT; previously gRPC metadata).
+	var syncReplication *historyservice.SyncReplicationOptions
+	if cancelReplicated {
+		// The target's cancel request uses the dispatch barrier's own mode (SURF-W-CANCEL: the run may be
+		// replicated without a start barrier).
+		dispatch := commonsyncreplication.ExternalRequestBarriers(mutableState.GetExecutionInfo(), false, task.InitiatedEventID)
+		syncReplication = &historyservice.SyncReplicationOptions{OnUnavailable: enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_FAIL}
+		if len(dispatch) > 0 && dispatch[0].Barrier.GetOnUnavailable() == enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC {
+			syncReplication.OnUnavailable = enumsspb.SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC
+		}
+	}
+
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
 	targetNamespaceEntry, err := t.targetNamespaceEntryHelper(
@@ -661,8 +751,12 @@ func (t *transferQueueActiveTaskExecutor) processCancelExecution(
 		targetNamespaceID,
 		requestCancelInfo,
 		attributes,
+		syncReplication,
 	); err != nil {
 		t.logger.Debug("Failed to cancel external workflow execution", tag.Error(err))
+		if isSyncReplicationRetry(err) {
+			return err
+		}
 
 		// Check to see if the error is non-transient, in which case add RequestCancelFailed
 		// event and complete transfer task by returning nil error.
@@ -749,6 +843,17 @@ func (t *transferQueueActiveTaskExecutor) processSignalExecution(
 	}
 	attributes := initiatedEvent.GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
 
+	// Sync replication: a replicated external signal is not sent until the passive has the initiation.
+	// The barrier's pull takes this workflow's lock, so run it with the lock released, then re-execute.
+	if syncHeld := t.syncHeldExternal(mutableState, task.NamespaceID, task.WorkflowID, task.RunID, true, task.InitiatedEventID); len(syncHeld) > 0 {
+		release(nil)
+		if err := t.awaitSyncReplication(ctx, mutableState.GetNamespaceEntry(),
+			definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID), syncHeld); err != nil {
+			return err
+		}
+		return t.processSignalExecution(ctx, task)
+	}
+
 	var targetNamespaceName namespace.Name
 	var targetNamespaceID namespace.ID
 	targetNamespaceEntry, err := t.targetNamespaceEntryHelper(
@@ -811,6 +916,11 @@ func (t *transferQueueActiveTaskExecutor) processSignalExecution(
 		attributes,
 	); err != nil {
 		t.logger.Debug("Failed to signal external workflow execution", tag.Error(err))
+		if isSyncReplicationRetry(err) {
+			// Replicated signal not confirmed on the target yet / target degraded / busy: keep retrying;
+			// the same request id dedupes on the target and re-runs its barrier.
+			return err
+		}
 
 		// Check to see if the error is non-transient, in which case add SignalFailed
 		// event and complete transfer task by returning nil error.
@@ -913,6 +1023,28 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 	}
 	err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), childInfo.Version, task.Version, task)
 	if err != nil {
+		return err
+	}
+
+	// Sync replication: the child is not created until the passive has the parent's initiation.
+	// This path holds the parent lock across the child start RPC, so the barrier (whose pull takes
+	// the parent lock on this cluster) runs with the lock released, then the task is re-executed.
+	if childStartedOrClosed := childInfo.StartedEventId != common.EmptyEventID; !childStartedOrClosed {
+		syncKey := definition.NewWorkflowKey(task.NamespaceID, task.WorkflowID, task.RunID)
+		syncNamespace := mutableState.GetNamespaceEntry()
+		if syncHeld := syncreplication.Unreleased(t.shardContext, syncNamespace, syncKey, mutableState.GetExecutionInfo(),
+			syncreplication.ChildTaskBarriers(mutableState.GetExecutionInfo(), task.InitiatedEventID), t.shardContext.GetTimeSource().Now()); len(syncHeld) > 0 {
+			release(nil)
+			if err := t.awaitSyncReplication(ctx, syncNamespace, syncKey, syncHeld); err != nil {
+				return err
+			}
+			return t.processStartChildExecution(ctx, task)
+		}
+	}
+	// dispatchVersionCheck (TLA): a released replicated child start (or its first-WFT scheduling /
+	// completion recovery below) fires only where this cluster is active at the parent's last write
+	// version; a stale ex-active never acts on the new active's transitions.
+	if err := t.syncReplicationChildVersionCheck(mutableState, task); err != nil {
 		return err
 	}
 
@@ -1206,6 +1338,20 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 		)
 	}
 
+	// Sync replication: a replicated child's start is a sync start whose barrier can take up to its
+	// timeout. Never hold the parent's workflow lock across it: pre-start the child with the lock
+	// released (the child's own barrier runs), then re-execute; the second start dedupes and is
+	// confirmed from memory, and the started event is recorded under the lock as usual.
+	if _, isSync, _ := commonsyncreplication.FromHeader(attributes.GetHeader()); isSync && ctx.Value(childPrestartedKey{}) == nil {
+		release(nil)
+		if _, _, preErr := t.startChildWorkflow(ctx, startParams); preErr != nil &&
+			(commonsyncreplication.IsUnconfirmedError(preErr) || commonsyncreplication.IsUnavailableError(preErr) ||
+				common.IsServiceTransientError(preErr) || common.IsContextDeadlineExceededErr(preErr)) {
+			return preErr // retry later; never wait on the child's barrier under the parent lock
+		}
+		return t.processStartChildExecution(context.WithValue(ctx, childPrestartedKey{}, true), task)
+	}
+
 	childRunID, childClock, err := t.startChildWorkflow(ctx, startParams)
 	if err != nil {
 		t.logger.Debug("Failed to start child workflow execution", tag.Error(err))
@@ -1216,6 +1362,11 @@ func (t *transferQueueActiveTaskExecutor) processStartChildExecution(
 		} else {
 			if common.IsServiceTransientError(err) || common.IsContextDeadlineExceededErr(err) {
 				// for retryable error just return
+				return err
+			}
+			if commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) {
+				// Replicated child start not confirmed yet / passive degraded (FAIL): keep the start
+				// held and retry; the child's request id dedupes and re-runs its barrier.
 				return err
 			}
 			switch err.(type) {
@@ -1883,9 +2034,11 @@ func (t *transferQueueActiveTaskExecutor) requestCancelExternalExecution(
 	targetNamespaceID namespace.ID,
 	requestCancelInfo *persistencespb.RequestCancelInfo,
 	attributes *historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes,
+	syncReplication *historyservice.SyncReplicationOptions,
 ) error {
 	request := &historyservice.RequestCancelWorkflowExecutionRequest{
-		NamespaceId: targetNamespaceID.String(),
+		SyncReplication: syncReplication,
+		NamespaceId:     targetNamespaceID.String(),
 		CancelRequest: &workflowservice.RequestCancelWorkflowExecutionRequest{
 			Namespace:         targetNamespace.String(),
 			WorkflowExecution: attributes.GetWorkflowExecution(),
@@ -2327,4 +2480,55 @@ func copyChildWorkflowInfos(
 		result[k] = common.CloneProto(v)
 	}
 	return result
+}
+
+// awaitSyncReplication runs the sync replication barrier for held barriers (workflow lock released).
+// It returns consts.ErrTaskRetry while the passive has not confirmed, so the task is retried with
+// backoff and its consumer stays held.
+func (t *transferQueueActiveTaskExecutor) awaitSyncReplication(
+	ctx context.Context,
+	nsEntry *namespace.Namespace,
+	key definition.WorkflowKey,
+	held []syncreplication.Pending,
+) error {
+	if len(held) == 0 {
+		return nil
+	}
+	if syncreplication.MembersUnreachable(t.shardContext, nsEntry, key.WorkflowID) {
+		// Nothing can confirm now: no current-run lookup (a persistence read) per held-task retry.
+		return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, "", held)
+	}
+	currentRunID, err := api.NewWorkflowConsistencyChecker(t.shardContext, t.cache).GetCurrentWorkflowRunID(
+		ctx, key.NamespaceID, key.WorkflowID, locks.PriorityLow)
+	if err != nil {
+		currentRunID = ""
+	}
+	return syncreplication.AwaitReleased(ctx, t.shardContext, nsEntry, key, currentRunID, held)
+}
+
+// childPrestartedKey marks the second pass of a replicated child start (see processStartChildExecution).
+type childPrestartedKey struct{}
+
+// syncHeldExternal returns the still-held dispatch barrier of a replicated external signal
+// (signal=true) or cancel request.
+func (t *transferQueueActiveTaskExecutor) syncHeldExternal(
+	mutableState historyi.MutableState,
+	namespaceID, workflowID, runID string,
+	signal bool,
+	initiatedEventID int64,
+) []syncreplication.Pending {
+	info := mutableState.GetExecutionInfo()
+	pending := commonsyncreplication.ExternalRequestBarriers(info, signal, initiatedEventID)
+	if len(pending) == 0 {
+		return nil
+	}
+	return syncreplication.Unreleased(t.shardContext, mutableState.GetNamespaceEntry(),
+		definition.NewWorkflowKey(namespaceID, workflowID, runID), info, pending, t.shardContext.GetTimeSource().Now())
+}
+
+// isSyncReplicationRetry reports errors of a replicated request that must be retried (never recorded
+// as a failure of the external request): unconfirmed, degraded (FAIL), or busy (in-flight policy reject).
+func isSyncReplicationRetry(err error) bool {
+	return commonsyncreplication.IsUnconfirmedError(err) || commonsyncreplication.IsUnavailableError(err) ||
+		commonsyncreplication.IsBusyError(err)
 }

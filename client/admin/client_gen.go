@@ -169,6 +169,16 @@ func (c *clientImpl) DescribeTaskQueuePartition(
 	return c.client.DescribeTaskQueuePartition(ctx, request, opts...)
 }
 
+func (c *clientImpl) EnsureReplicated(
+	ctx context.Context,
+	request *adminservice.EnsureReplicatedRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.EnsureReplicatedResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.EnsureReplicated(ctx, request, opts...)
+}
+
 func (c *clientImpl) ForceUnloadTaskQueuePartition(
 	ctx context.Context,
 	request *adminservice.ForceUnloadTaskQueuePartitionRequest,

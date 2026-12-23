@@ -32,3 +32,38 @@ enum ReplicationFlowControlCommand {
   REPLICATION_FLOW_CONTROL_COMMAND_RESUME = 1;
   REPLICATION_FLOW_CONTROL_COMMAND_PAUSE = 2;
 }
+
+// SyncReplicationOnUnavailable is the per-request OnUnavailable policy of sync replication:
+// what to do when the passive cannot confirm a replicated transition.
+enum SyncReplicationOnUnavailable {
+  SYNC_REPLICATION_ON_UNAVAILABLE_UNSPECIFIED = 0;
+  // Reject before commit when the passive is known degraded; return an "unconfirmed" error
+  // after commit when the barrier deadline passes. Held consumers stay held.
+  SYNC_REPLICATION_ON_UNAVAILABLE_FAIL = 1;
+  // Fall back to asynchronous replication (durably recorded) and tell the caller.
+  SYNC_REPLICATION_ON_UNAVAILABLE_ASYNC = 2;
+}
+
+// SyncReplicationStatus is the replication outcome reported to a sync-replication caller.
+enum SyncReplicationStatus {
+  SYNC_REPLICATION_STATUS_UNSPECIFIED = 0;
+  // The passive confirmed it has the transition.
+  SYNC_REPLICATION_STATUS_CONFIRMED = 1;
+  // The request fell back to asynchronous replication.
+  SYNC_REPLICATION_STATUS_ASYNC_FALLBACK = 2;
+}
+
+// EnsureReplicatedResult is the passive's answer to an EnsureReplicated barrier request.
+enum EnsureReplicatedResult {
+  ENSURE_REPLICATED_RESULT_UNSPECIFIED = 0;
+  // The passive has the requested versioned transition and the run is its current, non-zombie run.
+  ENSURE_REPLICATED_RESULT_OK = 1;
+  // The receiver is active for the namespace and does not have the transition; it never pulls.
+  ENSURE_REPLICATED_RESULT_NOT_ACTIVE = 2;
+  // The source could not produce a sync artifact yet (e.g. buffered events).
+  ENSURE_REPLICATED_RESULT_NOT_READY = 3;
+  // The run exists on the receiver but is a zombie (another run is current).
+  ENSURE_REPLICATED_RESULT_ZOMBIE = 4;
+  // Any other failure (including NotFound on the source). The receiver never deletes local state.
+  ENSURE_REPLICATED_RESULT_ERROR = 5;
+}

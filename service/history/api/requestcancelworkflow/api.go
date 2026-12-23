@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/syncreplication"
 )
 
 func Invoke(
@@ -26,6 +27,7 @@ func Invoke(
 	request := req.CancelRequest
 	parentExecution := req.ExternalWorkflowExecution
 	childWorkflowOnly := req.GetChildWorkflowOnly()
+	syncCall := syncreplication.SignalCallFrom(ctx) // replicated cancel request (SIG-3; nil: plain)
 	workflowID := request.WorkflowExecution.WorkflowId
 	runID := request.WorkflowExecution.RunId
 	firstExecutionRunID := request.FirstExecutionRunId
@@ -46,6 +48,7 @@ func Invoke(
 			if !mutableState.IsWorkflowExecutionRunning() {
 				// the request to cancel this workflow is a success even
 				// if the target workflow has already finished
+				syncCall.OnDedupe(mutableState)
 				return &api.UpdateWorkflowAction{
 					Noop:               true,
 					CreateWorkflowTask: false,
@@ -73,15 +76,20 @@ func Invoke(
 			isCancelRequested := mutableState.IsCancelRequested()
 			if isCancelRequested {
 				// since cancellation is idempotent
+				syncCall.OnDedupe(mutableState)
 				return &api.UpdateWorkflowAction{
 					Noop:               true,
 					CreateWorkflowTask: false,
 				}, nil
 			}
 
+			if err := syncCall.Admit(mutableState); err != nil {
+				return nil, err
+			}
 			if _, err := mutableState.AddWorkflowExecutionCancelRequestedEvent(req); err != nil {
 				return nil, err
 			}
+			syncCall.Tag(mutableState, shard.GetTimeSource().Now())
 
 			return api.UpdateWorkflowWithNewWorkflowTask, nil
 		},

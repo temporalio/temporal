@@ -410,6 +410,11 @@ type (
 		IsDirty() bool
 		ValidateChasmSpeculativeTransition() error
 		IsTransitionHistoryEnabled() bool
+		// MarkSyncReplicationStateUpdated records an in-place change to sync replication bookkeeping
+		// (ExecutionInfo.ReplicationBarriers markers such as async_released) so the transaction counts as a
+		// state change: it gets a new versioned transition and a replication task (otherwise receivers that
+		// already have the previous transition would never see the marker).
+		MarkSyncReplicationStateUpdated()
 		// StartTransaction sets up the mutable state for transacting.
 		StartTransaction(entry *namespace.Namespace) (bool, error)
 		// CloseTransactionAsMutation closes the mutable state transaction (different from DB transaction) and prepares the whole state mutation to be persisted and bumps the DBRecordVersion.

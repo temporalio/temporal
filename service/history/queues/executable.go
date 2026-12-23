@@ -166,6 +166,8 @@ type (
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
 		dlqErrorRuleMatcher        *DLQErrorRuleMatcher
+		// retryAfter caps the next ErrTaskRetry backoff (consts.TaskRetryAfterError; sync replication only).
+		retryAfter time.Duration
 	}
 	ExecutableParams struct {
 		ThrottleState              *ThrottleState
@@ -419,6 +421,13 @@ func (e *executableImpl) Execute() (retErr error) {
 	}
 	e.lastActiveness = resp.ExecutedAsActive
 
+	// A TaskRetryAfterError is an ErrTaskRetry whose next backoff is capped (PERF-Q4a): remember the cap
+	// and hand the plain sentinel to the rest of the error handling, which compares by identity.
+	if ra, ok := errors.AsType[*consts.TaskRetryAfterError](resp.ExecutionErr); ok {
+		e.retryAfter = ra.After
+		return consts.ErrTaskRetry
+	}
+	e.retryAfter = 0
 	return resp.ExecutionErr
 }
 
@@ -948,7 +957,11 @@ func (e *executableImpl) backoffDuration(
 		common.IsInternalError(err) {
 		// using a different reschedule policy to slow down retry
 		// as immediate retry typically won't resolve the issue.
-		return taskNotReadyReschedulePolicy.ComputeNextDelay(0, int(e.attempt.Load()), err)
+		d := taskNotReadyReschedulePolicy.ComputeNextDelay(0, int(e.attempt.Load()), err)
+		if err == consts.ErrTaskRetry && e.retryAfter > 0 {
+			d = min(d, e.retryAfter) // PERF-Q4a: the held task's own deadline comes first
+		}
+		return d
 	}
 
 	if err == consts.ErrDependencyTaskNotCompleted {

@@ -23,6 +23,7 @@ import "temporal/server/api/clock/v1/message.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 import "temporal/server/api/enums/v1/cluster.proto";
 import "temporal/server/api/enums/v1/common.proto";
+import "temporal/server/api/enums/v1/replication.proto";
 import "temporal/server/api/enums/v1/workflow.proto";
 import "temporal/server/api/health/v1/message.proto";
 import "temporal/server/api/history/v1/message.proto";
@@ -131,6 +132,8 @@ message StartWorkflowExecutionResponse {
   // continuation (continue-as-new, retry, cron, or reset) inherits the original run's ID. May be
   // empty when the server could not determine it.
   string first_execution_run_id = 7;
+  // Set for sync-replication starts: CONFIRMED or ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 8;
 }
 
 message GetMutableStateRequest {
@@ -255,6 +258,9 @@ message ExecuteMultiOperationRequest {
 
 message ExecuteMultiOperationResponse {
   repeated Response responses = 1;
+  // Set for a sync-replication Update-with-Start (header on either operation): CONFIRMED when the
+  // run's state at reply time (start + the update's reported stage) is on every replica, else ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 
   message Response {
     oneof response {
@@ -484,7 +490,10 @@ message RespondActivityTaskCompletedRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest complete_request = 2;
 }
 
-message RespondActivityTaskCompletedResponse {}
+message RespondActivityTaskCompletedResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message RespondActivityTaskFailedRequest {
   option (routing).task_token = "failed_request.task_token";
@@ -493,7 +502,10 @@ message RespondActivityTaskFailedRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest failed_request = 2;
 }
 
-message RespondActivityTaskFailedResponse {}
+message RespondActivityTaskFailedResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message RespondActivityTaskCanceledRequest {
   option (routing).task_token = "cancel_request.task_token";
@@ -502,7 +514,10 @@ message RespondActivityTaskCanceledRequest {
   temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest cancel_request = 2;
 }
 
-message RespondActivityTaskCanceledResponse {}
+message RespondActivityTaskCanceledResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message IsActivityTaskValidRequest {
   option (routing) = {
@@ -537,6 +552,9 @@ message SignalWorkflowExecutionRequest {
 
 message SignalWorkflowExecutionResponse {
   temporal.api.common.v1.Link link = 1;
+  // Set for a sync-replication (replicated) signal: CONFIRMED once the passive has the signal,
+  // ASYNC_FALLBACK when OnUnavailable=ASYNC and it could not confirm.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message SignalWithStartWorkflowExecutionRequest {
@@ -556,6 +574,10 @@ message SignalWithStartWorkflowExecutionResponse {
   // continuation (continue-as-new, retry, cron, or reset) inherits the original run's ID. May be
   // empty when the server could not determine it.
   string first_execution_run_id = 4;
+  // Set for sync-replication SignalWithStart: CONFIRMED / ASYNC_FALLBACK for a run it started;
+  // when it only signaled an existing run: the replicated-signal status (history.enableSyncReplicationSignals),
+  // else ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 5;
 }
 
 message RemoveSignalMutableStateRequest {
@@ -577,7 +599,10 @@ message TerminateWorkflowExecutionRequest {
   bool child_workflow_only = 4;
 }
 
-message TerminateWorkflowExecutionResponse {}
+message TerminateWorkflowExecutionResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message DeleteWorkflowExecutionRequest {
   option (routing).workflow_id = "workflow_execution.workflow_id";
@@ -599,6 +624,8 @@ message ResetWorkflowExecutionRequest {
 
 message ResetWorkflowExecutionResponse {
   string run_id = 1;
+  // Sync replication outcome of a replicated reset (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message RequestCancelWorkflowExecutionRequest {
@@ -609,9 +636,21 @@ message RequestCancelWorkflowExecutionRequest {
   int64 external_initiated_event_id = 3;
   temporal.api.common.v1.WorkflowExecution external_workflow_execution = 4;
   bool child_workflow_only = 5;
+  // Set by a sync-replicated run's RequestCancelExternal transfer task: the target's cancel request is
+  // itself replicated (the public request has no header to carry it).
+  SyncReplicationOptions sync_replication = 6;
 }
 
-message RequestCancelWorkflowExecutionResponse {}
+// SyncReplicationOptions are the sync replication options of a history-to-history request.
+message SyncReplicationOptions {
+  temporal.server.api.enums.v1.SyncReplicationOnUnavailable on_unavailable = 1;
+  google.protobuf.Duration timeout = 2;
+}
+
+message RequestCancelWorkflowExecutionResponse {
+  // Sync replication outcome of a replicated client write (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 1;
+}
 
 message ScheduleWorkflowTaskRequest {
   option (routing).workflow_id = "workflow_execution.workflow_id";
@@ -688,6 +727,8 @@ message DescribeWorkflowExecutionResponse {
   repeated temporal.api.workflow.v1.CallbackInfo callbacks = 6;
   repeated temporal.api.workflow.v1.PendingNexusOperationInfo pending_nexus_operations = 7;
   temporal.api.workflow.v1.WorkflowExecutionExtendedInfo workflow_extended_info = 8;
+  // Sync replication outcome of a replication-consistent describe (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 9;
 }
 
 message ReplicateEventsV2Request {
@@ -1072,6 +1113,9 @@ message UpdateWorkflowExecutionRequest {
 
 message UpdateWorkflowExecutionResponse {
   temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse response = 1;
+  // Set for a sync-replication update (replication header in the update input): CONFIRMED when the
+  // reported stage (and the run state it depends on) is on every replica, else ASYNC_FALLBACK.
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message StreamWorkflowReplicationMessagesRequest {
@@ -1097,6 +1141,8 @@ message PollWorkflowExecutionUpdateRequest {
 
 message PollWorkflowExecutionUpdateResponse {
   temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse response = 1;
+  // Set when the polled update was a sync-replication update (see UpdateWorkflowExecutionResponse).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 2;
 }
 
 message GetWorkflowExecutionHistoryRequest {
@@ -1436,6 +1482,8 @@ message UpdateWorkflowExecutionOptionsResponse {
   // Time of the workflow execution at the moment the options were applied.
   // If time skipping happened in this execution, it will return virtual time.
   google.protobuf.Timestamp update_time = 2;
+  // Sync replication outcome of a replicated options update (surface-client; prototype).
+  temporal.server.api.enums.v1.SyncReplicationStatus replication_status = 3;
 }
 
 message PauseWorkflowExecutionRequest {
@@ -1501,4 +1549,34 @@ message PollWorkflowExecutionTimeSkippingResponse {
 // because the existing parent coordinates are also immutable WorkflowExecutionStarted history.
 message OrphanedChildReplacementInfo {
   repeated temporal.server.api.history.v1.VersionHistoryItem parent_current_version_history_items = 1;
+}
+
+message EnsureReplicatedRequest {
+  option (routing).workflow_id = "execution.workflow_id";
+
+  string namespace_id = 1;
+  temporal.api.common.v1.WorkflowExecution execution = 2;
+  // (-- api-linter: core::0141::forbidden-types=disabled --)
+  uint32 archetype_id = 3;
+  // The transition that must be present on this (passive) cluster.
+  temporal.server.api.persistence.v1.VersionedTransition versioned_transition = 4;
+  // Cluster that asks (the source to pull from).
+  string requester_cluster = 5;
+  // The requester's current run for the workflow id, when different from execution.run_id.
+  // The passive syncs it too, so it never answers OK while a run it doesn't know about is
+  // current on the requester (G15).
+  string requester_current_run_id = 6;
+  // Liveness re-mark (TLA L_cmark_reconfig_3c): sent by a NON-active member whose local readers are
+  // blocked because the transition's durable confirmed_clusters no longer covers the current replica
+  // set (a member was added). The receiver, only if it is the active, runs its own full release verdict
+  // for the transition against the members still missing and rewrites confirmed_clusters. It never
+  // pulls and never changes anything else (G5 is unaffected).
+  bool remark = 7;
+}
+
+message EnsureReplicatedResponse {
+  temporal.server.api.enums.v1.EnsureReplicatedResult result = 1;
+  // The receiver's versioned transition for the run after the check/sync.
+  temporal.server.api.persistence.v1.VersionedTransition local_versioned_transition = 2;
+  string message = 3;
 }

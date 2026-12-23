@@ -104,6 +104,15 @@ func (t *visibilityQueueTaskExecutor) Execute(
 	}
 
 	var err error
+	switch task.(type) {
+	case *tasks.CloseExecutionVisibilityTask, *tasks.DeleteExecutionVisibilityTask:
+		// Sync replication (G20): a replicated run must not show as Closed (or be removed) in visibility
+		// before its close is confirmed by the passive.
+		if gateErr := syncReplicationCloseGate(ctx, t.shardContext, t.cache, task); gateErr != nil {
+			return queues.ExecuteResponse{ExecutionMetricTags: metricsTags, ExecutedAsActive: true, ExecutionErr: gateErr}
+		}
+	default:
+	}
 	switch task := task.(type) {
 	case *tasks.StartExecutionVisibilityTask:
 		err = t.processStartExecution(ctx, task)

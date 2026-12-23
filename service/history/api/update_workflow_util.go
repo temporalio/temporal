@@ -72,7 +72,11 @@ func UpdateWorkflowWithNew(
 	if err != nil {
 		return err
 	}
+	hook := TransactionHookFrom(ctx)
 	if postActions.Noop {
+		if hook != nil {
+			hook.OnNoop(workflowLease.GetMutableState())
+		}
 		return nil
 	}
 
@@ -87,6 +91,11 @@ func UpdateWorkflowWithNew(
 				return err
 			}
 		}
+	}
+
+	if hook != nil {
+		// Runs last inside the transaction, so it sees every change the action made.
+		hook.BeforeCommit(mutableState)
 	}
 
 	var updateErr error
