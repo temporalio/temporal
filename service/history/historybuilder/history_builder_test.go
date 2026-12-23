@@ -1726,8 +1726,7 @@ func (s *historyBuilderSuite) testAppendFlushFinishEventWithoutBufferSingleBatch
 		DBBufferBatch:   nil,
 		MemBufferBatch:  nil,
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1808,8 +1807,7 @@ func (s *historyBuilderSuite) testAppendFlushFinishEventWithoutBufferMultiBatch(
 		DBBufferBatch:  nil,
 		MemBufferBatch: nil,
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1843,8 +1841,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithoutDBBuf
 		DBBufferBatch:   []*historypb.HistoryEvent{event1, event2},
 		MemBufferBatch:  []*historypb.HistoryEvent{event1, event2},
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1878,8 +1875,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithoutDBBuf
 		DBBufferBatch:   nil,
 		MemBufferBatch:  nil,
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1911,8 +1907,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithoutBuffer_WithDBBuf
 		DBBufferBatch:   nil,
 		MemBufferBatch:  []*historypb.HistoryEvent{event1, event2},
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1944,8 +1939,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithoutBuffer_WithDBBuf
 		DBBufferBatch:   nil,
 		MemBufferBatch:  nil,
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -1984,8 +1978,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithDBBuffer
 		DBBufferBatch:   []*historypb.HistoryEvent{event1, event2},
 		MemBufferBatch:  []*historypb.HistoryEvent{event0, event1, event2},
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
@@ -2024,8 +2017,7 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithDBBuffer
 		DBBufferBatch:   nil,
 		MemBufferBatch:  nil,
 		BufferedEventIDs: BufferedEventIDs{
-			ScheduledIDToStartedID:   make(map[int64]int64),
-			LegacyRequestIDToEventID: make(map[string]int64),
+			ScheduledIDToStartedID: make(map[int64]int64),
 		},
 	}, historyMutation)
 }
