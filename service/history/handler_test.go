@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
-	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -42,75 +41,105 @@ func TestForceRescheduleActivities(t *testing.T) {
 	t.Parallel()
 
 	const namespaceID = "test-namespace-id"
-	newToken := func(workflowID string) []byte {
-		data, err := (&tokenspb.Task{
+	newTask := func(workflowID string, scheduledEventID int64) *tokenspb.Task {
+		return &tokenspb.Task{
 			NamespaceId:      namespaceID,
 			WorkflowId:       workflowID,
 			RunId:            "2292b82b-181a-41b8-b77f-257e75cf6077",
-			ScheduledEventId: 2,
+			ScheduledEventId: scheduledEventID,
 			ActivityId:       "activity",
 			Attempt:          1,
-		}).Marshal()
+		}
+	}
+	marshal := func(token *tokenspb.Task) []byte {
+		data, err := token.Marshal()
 		require.NoError(t, err)
 		return data
 	}
-	tokenA := newToken("workflow-a")
-	tokenB := newToken("workflow-b")
-	foreignToken, err := (&tokenspb.Task{
-		NamespaceId: "other-namespace",
-		WorkflowId:  "workflow-a",
+	taskA, taskA2, taskB := newTask("workflow-a", 2), newTask("workflow-a", 4), newTask("workflow-b", 2)
+	tokenA, tokenA2, tokenB := marshal(taskA), marshal(taskA2), marshal(taskB)
+	standaloneRef, err := (&persistencespb.ChasmComponentRef{
+		NamespaceId: namespaceID,
+		BusinessId:  "standalone-activity",
+		RunId:       "c0f0b2b6-0b5c-4e4a-9a59-2f3f1d6c8f11",
 	}).Marshal()
 	require.NoError(t, err)
+	standaloneToken := marshal(&tokenspb.Task{NamespaceId: namespaceID, Attempt: 1, ComponentRef: standaloneRef})
+	badRefToken := marshal(&tokenspb.Task{NamespaceId: namespaceID, Attempt: 1, ComponentRef: []byte{0xff}})
+	foreignToken := marshal(&tokenspb.Task{NamespaceId: "other-namespace", WorkflowId: "workflow-a"})
 
-	type engineCall struct {
-		taskToken []byte
-		err       error
-	}
 	shardMoved := serviceerrors.NewShardOwnershipLost("owner", "host")
+	type workflowCall struct {
+		tokens []*tokenspb.Task
+		err    error
+	}
 	for _, tc := range []struct {
-		name    string
-		tokens  [][]byte
-		shardID int32
-		calls   []engineCall
-		failed  [][]byte
-		err     error
+		name          string
+		tokens        [][]byte
+		shardID       int32
+		workflowCalls []workflowCall
+		// standaloneErrs holds the result of each standalone activity, in request order.
+		standaloneErrs []error
+		failed         [][]byte
+		err            error
 	}{
 		{
-			name:   "valid",
-			tokens: [][]byte{tokenA},
-			calls:  []engineCall{{taskToken: tokenA}},
+			name:          "valid",
+			tokens:        [][]byte{tokenA},
+			workflowCalls: []workflowCall{{tokens: []*tokenspb.Task{taskA}}},
 		},
 		{
-			name:   "attempt not found",
-			tokens: [][]byte{tokenA, tokenB},
-			calls: []engineCall{
-				{taskToken: tokenA, err: consts.ErrActivityTaskNotFound},
-				{taskToken: tokenB},
+			name:   "one update per workflow",
+			tokens: [][]byte{tokenA, tokenB, tokenA2},
+			workflowCalls: []workflowCall{
+				{tokens: []*tokenspb.Task{taskA, taskA2}},
+				{tokens: []*tokenspb.Task{taskB}},
 			},
 		},
 		{
-			name:   "namespace not found",
-			tokens: [][]byte{tokenA},
-			calls:  []engineCall{{taskToken: tokenA, err: serviceerror.NewNamespaceNotFound(namespaceID)}},
+			name:   "workflow completed",
+			tokens: [][]byte{tokenA, tokenB},
+			workflowCalls: []workflowCall{
+				{tokens: []*tokenspb.Task{taskA}, err: consts.ErrWorkflowCompleted},
+				{tokens: []*tokenspb.Task{taskB}},
+			},
+		},
+		{
+			name:          "namespace not found",
+			tokens:        [][]byte{tokenA},
+			workflowCalls: []workflowCall{{tokens: []*tokenspb.Task{taskA}, err: serviceerror.NewNamespaceNotFound(namespaceID)}},
 		},
 		{
 			name:   "transient error",
-			tokens: [][]byte{tokenA, tokenB},
-			calls: []engineCall{
-				{taskToken: tokenA, err: consts.ErrStaleState},
-				{taskToken: tokenB},
+			tokens: [][]byte{tokenA, tokenB, tokenA2},
+			workflowCalls: []workflowCall{
+				{tokens: []*tokenspb.Task{taskA, taskA2}, err: consts.ErrStaleState},
+				{tokens: []*tokenspb.Task{taskB}},
 			},
-			failed: [][]byte{tokenA},
+			failed: [][]byte{tokenA, tokenA2},
 		},
 		{
-			name:   "shard moved",
-			tokens: [][]byte{tokenA, tokenB},
-			calls:  []engineCall{{taskToken: tokenA, err: shardMoved}},
-			err:    shardMoved,
+			name:          "shard moved",
+			tokens:        [][]byte{tokenA, tokenB},
+			workflowCalls: []workflowCall{{tokens: []*tokenspb.Task{taskA}, err: shardMoved}},
+			err:           shardMoved,
+		},
+		{
+			name:           "standalone activity",
+			tokens:         [][]byte{standaloneToken, tokenA},
+			workflowCalls:  []workflowCall{{tokens: []*tokenspb.Task{taskA}}},
+			standaloneErrs: []error{nil},
+		},
+		{
+			name:           "standalone activity transient error",
+			tokens:         [][]byte{standaloneToken},
+			standaloneErrs: []error{serviceerror.NewUnavailable("busy")},
+			failed:         [][]byte{standaloneToken},
 		},
 		{name: "empty"},
 		{name: "malformed", tokens: [][]byte{tokenA, {0xff}}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: cannot deserialize")},
 		{name: "another namespace", tokens: [][]byte{tokenA, foreignToken}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: does not match the request namespace")},
+		{name: "invalid component reference", tokens: [][]byte{badRefToken}, err: serviceerror.NewInvalidArgument("Activity task token at index 0: has an invalid component reference")},
 		{name: "another shard", tokens: [][]byte{tokenA}, shardID: 2, err: serviceerror.NewInvalidArgument("Activity task token at index 0 is for shard 1, not request shard 2")},
 		{name: "oversized", tokens: make([][]byte, tasktoken.MaxForceRescheduleActivityTokens+1), err: serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", tasktoken.MaxForceRescheduleActivityTokens)},
 	} {
@@ -125,33 +154,42 @@ func TestForceRescheduleActivities(t *testing.T) {
 				throttledLogger: log.NewNoopLogger(),
 			}
 			engine := historyi.NewMockEngine(ctrl)
-			if len(tc.calls) > 0 {
+			if len(tc.workflowCalls) > 0 || len(tc.standaloneErrs) > 0 {
 				shardContext := historyi.NewMockShardContext(ctrl)
 				controller.EXPECT().GetShardByID(int32(1)).Return(shardContext, nil)
 				shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
 			}
-			for _, call := range tc.calls {
-				engine.EXPECT().RespondActivityTaskFailed(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error) {
-						protorequire.ProtoEqual(t, &historyservice.RespondActivityTaskFailedRequest{
-							NamespaceId: namespaceID,
-							FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
-								TaskToken: call.taskToken,
-								Failure: &failurepb.Failure{
-									Message:     "Activity worker lease expired",
-									FailureInfo: &failurepb.Failure_ServerFailureInfo{ServerFailureInfo: &failurepb.ServerFailureInfo{}},
-								},
-								Identity: consts.IdentityHistoryService,
-							},
-						}, request)
-						return &historyservice.RespondActivityTaskFailedResponse{}, call.err
-					})
+			var calls []any
+			for _, call := range tc.workflowCalls {
+				calls = append(calls, engine.EXPECT().RescheduleActivities(gomock.Any(), namespace.ID(namespaceID), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ namespace.ID, tokens []*tokenspb.Task) error {
+						require.Len(t, tokens, len(call.tokens))
+						for i := range tokens {
+							protorequire.ProtoEqual(t, call.tokens[i], tokens[i])
+						}
+						return call.err
+					}))
 			}
+			ctx := t.Context()
+			if len(tc.standaloneErrs) > 0 {
+				chasmEngine := chasm.NewMockEngine(ctrl)
+				ctx = chasm.NewEngineContext(ctx, chasmEngine)
+				for _, err := range tc.standaloneErrs {
+					calls = append(calls, chasmEngine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, ref chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+							require.Equal(t, "standalone-activity", ref.BusinessID)
+							return nil, err
+						}))
+				}
+			}
+			// Each workflow's attempts are rescheduled first, then each standalone activity's.
+			gomock.InOrder(calls...)
+
 			shardID := tc.shardID
 			if shardID == 0 {
 				shardID = 1
 			}
-			response, err := h.ForceRescheduleActivities(t.Context(), &historyservice.ForceRescheduleActivitiesRequest{
+			response, err := h.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
 				NamespaceId: namespaceID,
 				TaskTokens:  tc.tokens,
 				ShardId:     shardID,
