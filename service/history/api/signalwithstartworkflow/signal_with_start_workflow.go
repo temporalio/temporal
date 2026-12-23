@@ -477,6 +477,11 @@ func signalWorkflow(
 		}
 		return nil
 	}
+	if err := api.ValidateSignalBufferPause(ctx, shardContext, mutableState, request.GetSignalName()); err != nil {
+		// Release clean state with nil so Invoke's deferred release does not clear and reload it.
+		workflowLease.GetReleaseFn()(nil)
+		return err
+	}
 	if request.GetRequestId() != "" {
 		mutableState.AddSignalRequested(request.GetRequestId())
 	}

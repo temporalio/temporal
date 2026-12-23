@@ -14,9 +14,12 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/cluster/clustertest"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
@@ -160,4 +163,94 @@ func (s *signalWorkflowSuite) TestSignalWorkflow_DuplicateRequestID_LogsDroppedL
 			"link-count":      1,
 		},
 	})
+}
+
+func (s *signalWorkflowSuite) TestSignalWorkflow_BufferPaused() {
+	const requestID = "paused-request-id"
+	s.pauseSignalsAtBufferedEvents(2)
+	s.currentMutableState.EXPECT().IsSignalRequested(requestID).Return(false)
+	s.currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	s.currentMutableState.EXPECT().IsWorkflowCloseAttempted().Return(false)
+	s.currentMutableState.EXPECT().IsWorkflowPendingOnWorkflowTaskBackoff().Return(false)
+	s.currentMutableState.EXPECT().HasStartedWorkflowTask().Return(true)
+	s.currentMutableState.EXPECT().NumBufferedEvents().Return(2).AnyTimes()
+	s.currentMutableState.EXPECT().SizeInBytesOfBufferedEvents().Return(0).AnyTimes()
+
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+
+	// The signal is not recorded: the mock has no expectation for AddSignalRequested or for adding the event.
+	resp, err := Invoke(
+		interceptor.AddTelemetryContext(context.Background(), metricsHandler),
+		s.signalRequest("signal-name", requestID),
+		s.shardContext,
+		s.workflowConsistencyChecker,
+	)
+	s.Nil(resp)
+	s.Require().ErrorIs(err, consts.ErrSignalBufferPaused)
+	s.Equal([]*metricstest.CapturedRecording{{
+		Value: int64(1),
+		Tags: map[string]string{
+			"namespace": tests.Namespace.String(),
+			"reason":    "max_events",
+		},
+	}}, capture.SnapshotMetric(metrics.SignalBufferPaused.Name()))
+}
+
+func (s *signalWorkflowSuite) TestSignalWorkflow_BufferPaused_DuplicateRequestID() {
+	const requestID = "delivered-request-id"
+	s.pauseSignalsAtBufferedEvents(2)
+	s.currentMutableState.EXPECT().IsSignalRequested(requestID).Return(true)
+
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+
+	_, err := Invoke(
+		interceptor.AddTelemetryContext(context.Background(), metricsHandler),
+		s.signalRequest("signal-name", requestID),
+		s.shardContext,
+		s.workflowConsistencyChecker,
+	)
+	s.Require().NoError(err)
+	s.Empty(capture.SnapshotMetric(metrics.SignalBufferPaused.Name()))
+}
+
+func (s *signalWorkflowSuite) TestSignalWorkflow_BufferPaused_ParentCheckFirst() {
+	s.pauseSignalsAtBufferedEvents(2)
+	s.currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	s.currentMutableState.EXPECT().IsWorkflowCloseAttempted().Return(false)
+	s.currentMutableState.EXPECT().IsWorkflowPendingOnWorkflowTaskBackoff().Return(false)
+
+	request := s.signalRequest("signal-name", "")
+	request.ChildWorkflowOnly = true
+	request.ExternalWorkflowExecution = &commonpb.WorkflowExecution{
+		WorkflowId: "not-the-parent",
+		RunId:      tests.RunID,
+	}
+	resp, err := Invoke(context.Background(), request, s.shardContext, s.workflowConsistencyChecker)
+	s.Nil(resp)
+	s.Require().ErrorIs(err, consts.ErrWorkflowParent)
+}
+
+func (s *signalWorkflowSuite) pauseSignalsAtBufferedEvents(maxEvents int) {
+	config := s.shardContext.GetConfig()
+	config.SignalBufferPauseEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	config.SignalBufferPauseMaxEvents = dynamicconfig.GetIntPropertyFnFilteredByNamespace(maxEvents)
+}
+
+func (s *signalWorkflowSuite) signalRequest(signalName string, requestID string) *historyservice.SignalWorkflowExecutionRequest {
+	return &historyservice.SignalWorkflowExecutionRequest{
+		NamespaceId: tests.NamespaceID.String(),
+		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace: tests.Namespace.String(),
+			WorkflowExecution: &commonpb.WorkflowExecution{
+				WorkflowId: tests.WorkflowID,
+				RunId:      tests.RunID,
+			},
+			SignalName: signalName,
+			RequestId:  requestID,
+		},
+	}
 }
