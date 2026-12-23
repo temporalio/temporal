@@ -174,20 +174,29 @@ func (s *collectionSuite) TestGetDurationProperty() {
 	s.Equal(33*time.Hour, value())
 	s.client.SetValue(testGetDurationPropertyKey, float32(33.5))
 	s.Equal(33*time.Second+500*time.Millisecond, value())
+	const floatBoundary = float64(0x1p63) / float64(time.Second)
 	for _, tt := range []struct {
 		name  string
-		input float32
+		input any
 		want  time.Duration
 	}{
-		{"large whole seconds", 100_000_008, 100_000_008 * time.Second},
-		{"fractional seconds", 86_400.1015625, 24*time.Hour + 101_562_500*time.Nanosecond},
+		{"large float32 whole seconds", float32(100_000_008), 100_000_008 * time.Second},
+		{"float32 fractional seconds", float32(86_400.1015625), 24*time.Hour + 101_562_500*time.Nanosecond},
+		{"float64 fractional seconds", float64(8_000_000_000.000001), 8_000_000_000*time.Second + 1024*time.Nanosecond},
+		{"minimum whole seconds", int64(-9_223_372_036), -9_223_372_036 * time.Second},
+		{"maximum whole seconds", uint64(9_223_372_036), 9_223_372_036 * time.Second},
+		{"minimum float nanoseconds", -floatBoundary, time.Duration(math.MinInt64)},
 	} {
 		s.Run(tt.name, func() {
 			s.client.SetValue(testGetDurationPropertyKey, tt.input)
 			s.Require().Equal(tt.want, value())
 		})
 	}
-	for _, overflowing := range []any{int64(18_446_744_074), uint64(18_446_744_074), float64(18_446_744_074), math.NaN()} {
+	for _, overflowing := range []any{
+		int64(-9_223_372_037), int64(9_223_372_037), uint64(9_223_372_037), uint64(math.MaxUint64),
+		float32(18_446_744_074), floatBoundary, math.Nextafter(-floatBoundary, math.Inf(-1)),
+		math.NaN(), math.Inf(-1), math.Inf(1),
+	} {
 		s.Require().ErrorContains(setting.Validate(overflowing), "invalid duration", "value %v", overflowing)
 		s.client.SetValue(testGetDurationPropertyKey, overflowing)
 		s.Equal(time.Second, value(), "value %v", overflowing)
