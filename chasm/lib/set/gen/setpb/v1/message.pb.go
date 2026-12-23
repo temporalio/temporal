@@ -22,30 +22,30 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// StringSetState stores the full contents of a set of string keys.
-type StringSetState struct {
+// SetState stores the full contents of a set.
+type SetState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Unique keys in ascending byte order. Stored as bytes because keys, such as activity
+	// Unique values in the order they were first added. Stored as bytes because values, such as activity
 	// task tokens, may hold arbitrary bytes, which a proto string field rejects as invalid UTF-8.
-	Keys          [][]byte `protobuf:"bytes,1,rep,name=keys,proto3" json:"keys,omitempty"`
+	Values        [][]byte `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *StringSetState) Reset() {
-	*x = StringSetState{}
+func (x *SetState) Reset() {
+	*x = SetState{}
 	mi := &file_temporal_server_chasm_lib_set_proto_v1_message_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *StringSetState) String() string {
+func (x *SetState) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*StringSetState) ProtoMessage() {}
+func (*SetState) ProtoMessage() {}
 
-func (x *StringSetState) ProtoReflect() protoreflect.Message {
+func (x *SetState) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_chasm_lib_set_proto_v1_message_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -57,14 +57,14 @@ func (x *StringSetState) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use StringSetState.ProtoReflect.Descriptor instead.
-func (*StringSetState) Descriptor() ([]byte, []int) {
+// Deprecated: Use SetState.ProtoReflect.Descriptor instead.
+func (*SetState) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_set_proto_v1_message_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *StringSetState) GetKeys() [][]byte {
+func (x *SetState) GetValues() [][]byte {
 	if x != nil {
-		return x.Keys
+		return x.Values
 	}
 	return nil
 }
@@ -73,9 +73,9 @@ var File_temporal_server_chasm_lib_set_proto_v1_message_proto protoreflect.FileD
 
 const file_temporal_server_chasm_lib_set_proto_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"4temporal/server/chasm/lib/set/proto/v1/message.proto\x12&temporal.server.chasm.lib.set.proto.v1\"$\n" +
-	"\x0eStringSetState\x12\x12\n" +
-	"\x04keys\x18\x01 \x03(\fR\x04keysB5Z3go.temporal.io/server/chasm/lib/set/gen/setpb;setpbb\x06proto3"
+	"4temporal/server/chasm/lib/set/proto/v1/message.proto\x12&temporal.server.chasm.lib.set.proto.v1\"\"\n" +
+	"\bSetState\x12\x16\n" +
+	"\x06values\x18\x01 \x03(\fR\x06valuesB5Z3go.temporal.io/server/chasm/lib/set/gen/setpb;setpbb\x06proto3"
 
 var (
 	file_temporal_server_chasm_lib_set_proto_v1_message_proto_rawDescOnce sync.Once
@@ -91,7 +91,7 @@ func file_temporal_server_chasm_lib_set_proto_v1_message_proto_rawDescGZIP() []b
 
 var file_temporal_server_chasm_lib_set_proto_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
 var file_temporal_server_chasm_lib_set_proto_v1_message_proto_goTypes = []any{
-	(*StringSetState)(nil), // 0: temporal.server.chasm.lib.set.proto.v1.StringSetState
+	(*SetState)(nil), // 0: temporal.server.chasm.lib.set.proto.v1.SetState
 }
 var file_temporal_server_chasm_lib_set_proto_v1_message_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type

@@ -21,7 +21,13 @@ func TestStringSetUpdate(t *testing.T) {
 		{
 			name:     "add to empty set",
 			mutation: Mutation[string]{Add: []string{"b", "a"}},
-			expected: []string{"a", "b"},
+			expected: []string{"b", "a"},
+		},
+		{
+			name:     "keep insertion order",
+			initial:  []string{"c", "a", "b"},
+			mutation: Mutation[string]{Add: []string{"d"}, Remove: []string{"a"}},
+			expected: []string{"c", "b", "d"},
 		},
 		{
 			name:     "add present key",
@@ -65,18 +71,18 @@ func TestStringSetUpdate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := &chasm.MockMutableContext{}
-			set := NewStringSet()
-			require.NoError(t, set.Update(ctx, Mutation[string]{Add: tc.initial}))
+			s := NewStringSet()
+			require.NoError(t, s.Update(ctx, Mutation[string]{Add: tc.initial}))
 
-			require.NoError(t, set.Update(ctx, tc.mutation))
-			keys, err := set.Read(ctx)
+			require.NoError(t, s.Update(ctx, tc.mutation))
+			values, err := s.Read(ctx)
 			require.NoError(t, err)
-			require.Equal(t, tc.expected, keys)
+			require.Equal(t, tc.expected, values)
 
-			require.NoError(t, set.Update(ctx, tc.mutation))
-			keys, err = set.Read(ctx)
+			require.NoError(t, s.Update(ctx, tc.mutation))
+			values, err = s.Read(ctx)
 			require.NoError(t, err)
-			require.Equal(t, tc.expected, keys)
+			require.Equal(t, tc.expected, values)
 		})
 	}
 }
@@ -84,16 +90,16 @@ func TestStringSetUpdate(t *testing.T) {
 func TestStringSetPersistsArbitraryBytes(t *testing.T) {
 	t.Parallel()
 	ctx := &chasm.MockMutableContext{}
-	set := newStringSet()
-	require.NoError(t, set.Update(ctx, Mutation[string]{Add: []string{"\xff\xfe", "\x00\x01"}}))
+	s := newSet[string]()
+	require.NoError(t, s.Update(ctx, Mutation[string]{Add: []string{"\xff\xfe", "\x00\x01"}}))
 
-	blob, err := proto.Marshal(set.StringSetState)
+	blob, err := proto.Marshal(s.SetState)
 	require.NoError(t, err)
-	decoded := &stringSet{StringSetState: &setpb.StringSetState{}}
-	require.NoError(t, proto.Unmarshal(blob, decoded.StringSetState))
+	decoded := &set[string]{SetState: &setpb.SetState{}}
+	require.NoError(t, proto.Unmarshal(blob, decoded.SetState))
 	read, err := decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []string{"\x00\x01", "\xff\xfe"}, read)
+	require.Equal(t, []string{"\xff\xfe", "\x00\x01"}, read)
 
 	require.NoError(t, decoded.Update(ctx, Mutation[string]{Remove: []string{"\xff\xfe"}}))
 	read, err = decoded.Read(ctx)
@@ -105,5 +111,16 @@ func TestLibraryRegistersStringSet(t *testing.T) {
 	t.Parallel()
 	components := NewNilLibrary().Components()
 	require.Len(t, components, 1)
-	require.Equal(t, reflect.TypeFor[*stringSet](), components[0].GoType())
+	require.Equal(t, reflect.TypeFor[*set[string]](), components[0].GoType())
+}
+
+func TestSetRejectsUnsupportedTypes(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	s := newSet[int64]()
+	require.EqualError(t, s.Update(ctx, Mutation[int64]{Add: []int64{1}}), "set values of type int64 are not supported")
+
+	s.Values = [][]byte{{1}}
+	_, err := s.Read(ctx)
+	require.EqualError(t, err, "set values of type int64 are not supported")
 }
