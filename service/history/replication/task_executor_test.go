@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -27,6 +28,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/service/history/configs"
 	deletemanager "go.temporal.io/server/service/history/deletemanager"
+	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/replication/eventhandler"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
@@ -326,6 +328,40 @@ func (s *taskExecutorSuite) TestProcessTaskOnce_SyncActivityReplicationTask_Rese
 	s.historyClient.EXPECT().SyncActivity(gomock.Any(), request).Return(&historyservice.SyncActivityResponse{}, nil)
 	err := s.replicationTaskExecutor.Execute(context.Background(), task, true)
 	s.NoError(err)
+}
+
+func (s *taskExecutorSuite) TestProcessTaskOnce_SyncActivityReplicationTask_WorkflowAbsentOnBothClusters() {
+	nsID := namespace.ID(uuid.NewString())
+	execution := &commonpb.WorkflowExecution{WorkflowId: "workflow", RunId: uuid.NewString()}
+	task := &replicationspb.ReplicationTask{
+		TaskType: enumsspb.REPLICATION_TASK_TYPE_SYNC_ACTIVITY_TASK,
+		Attributes: &replicationspb.ReplicationTask_SyncActivityTaskAttributes{
+			SyncActivityTaskAttributes: &replicationspb.SyncActivityTaskAttributes{
+				NamespaceId: nsID.String(),
+				WorkflowId:  execution.GetWorkflowId(),
+				RunId:       execution.GetRunId(),
+			},
+		},
+	}
+	retry := serviceerrors.NewRetryReplication(
+		"workflow missing", nsID.String(), execution.GetWorkflowId(), execution.GetRunId(),
+		common.EmptyEventID, common.EmptyVersion, 9, 100,
+	)
+	s.historyClient.EXPECT().SyncActivity(gomock.Any(), gomock.Any()).Return(nil, retry)
+	s.remoteHistoryFetcher.EXPECT().GetSingleWorkflowHistoryPaginatedIteratorExclusive(
+		gomock.Any(), s.remoteCluster, nsID, execution.GetWorkflowId(), execution.GetRunId(),
+		int64(common.EmptyEventID), int64(common.EmptyVersion), int64(9), int64(100),
+	).Return(collection.NewPagingIterator(func([]byte) ([]*eventhandler.HistoryBatch, []byte, error) {
+		return nil, nil, serviceerror.NewNotFound("no source workflow")
+	}))
+
+	wfContext := historyi.NewMockWorkflowContext(s.controller)
+	s.workflowCache.EXPECT().GetOrCreateWorkflowExecution(
+		gomock.Any(), s.mockShard, nsID, execution, gomock.Any(),
+	).Return(wfContext, historyi.ReleaseWorkflowContextFunc(func(error) {}), nil)
+	wfContext.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(nil, serviceerror.NewNotFound("no target workflow"))
+
+	s.NoError(s.replicationTaskExecutor.Execute(context.Background(), task, true))
 }
 
 func (s *taskExecutorSuite) TestProcess_HistoryReplicationTask() {
