@@ -8339,6 +8339,7 @@ func (ms *MutableStateImpl) CloseTransactionAsMutation(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowMutation, result.attachmentEvents)
 	return workflowMutation, result.workflowEventsSeq, nil
 }
 
