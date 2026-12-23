@@ -4,19 +4,26 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
+	"slices"
+	"strings"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/tasktoken"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -39,6 +46,9 @@ type WorkerGroup struct {
 
 	// ActivitySets stores each worker's activity task tokens by worker instance key.
 	ActivitySets chasm.Map[string, set.Set[string]]
+
+	// RecoveryBatches is keyed by batch index within the expired run.
+	RecoveryBatches chasm.Map[int, *recoveryBatch]
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -66,7 +76,7 @@ func (g *WorkerGroup) Terminate(
 	ctx chasm.MutableContext,
 	_ chasm.TerminateComponentRequest,
 ) (chasm.TerminateComponentResponse, error) {
-	return chasm.TerminateComponentResponse{}, transitionLeaseExpired.Apply(g, ctx, eventLeaseExpired{})
+	return chasm.TerminateComponentResponse{}, transitionTerminated.Apply(g, ctx, chasm.NoValue(nil))
 }
 
 func (g *WorkerGroup) StateMachineState() workerstatepb.WorkerGroupStatus {
@@ -279,4 +289,100 @@ func (g *WorkerGroup) applyActivityBindings(
 		}
 	}
 	return nil
+}
+
+// scheduleActivityRecovery moves eligible bindings into durable recovery batches as the group closes.
+// Each batch holds tokens for one History shard, so its request goes to a single shard.
+func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShards int32) error {
+	namespaceID := ctx.ExecutionKey().NamespaceID
+	serializer := tasktoken.NewSerializer()
+	tokensByShard := make(map[int32][]recoveryToken)
+	for _, field := range g.ActivitySets {
+		bindings, err := field.Get(ctx).Read(ctx)
+		if err != nil {
+			return err
+		}
+		for _, binding := range bindings {
+			// History rejects a batch with any token it can't use.
+			token, err := serializer.DeserializeForceRescheduleActivityToken(namespaceID, []byte(binding))
+			if err != nil {
+				continue
+			}
+			businessID := tasktoken.BusinessID(token)
+			shardID := common.WorkflowIDToHistoryShard(namespaceID, businessID, numShards)
+			tokensByShard[shardID] = append(tokensByShard[shardID], recoveryToken{
+				businessID: businessID,
+				token:      token,
+				data:       []byte(binding),
+			})
+		}
+	}
+	// After expiry the batches own recovery. Release the source nodes in this transaction.
+	g.ActivitySets = nil
+	if len(tokensByShard) == 0 {
+		return nil
+	}
+	g.RecoveryBatches = make(chasm.Map[int, *recoveryBatch])
+	for _, shardID := range slices.Sorted(maps.Keys(tokensByShard)) {
+		tokens := tokensByShard[shardID]
+		slices.SortFunc(tokens, compareRecoveryTokens)
+		tokens = slices.CompactFunc(tokens, func(a, b recoveryToken) bool { return bytes.Equal(a.data, b.data) })
+		for chunk := range slices.Chunk(tokens, tasktoken.MaxForceRescheduleActivityTokens) {
+			data := make([][]byte, len(chunk))
+			for i, token := range chunk {
+				data[i] = token.data
+			}
+			batch := &recoveryBatch{State: &workerstatepb.RecoveryBatchState{ShardId: shardID, TaskTokens: data}}
+			g.RecoveryBatches[len(g.RecoveryBatches)] = chasm.NewComponentField(ctx, batch)
+			ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RecoverActivitiesTask{})
+		}
+	}
+	return nil
+}
+
+// recoveryToken is an activity task token to recover, with the fields it is sorted by.
+type recoveryToken struct {
+	businessID string
+	token      *tokenspb.Task
+	data       []byte
+}
+
+// compareRecoveryTokens orders tokens by workflow ID, run ID and activity ID, so that a batch holds each workflow's
+// tokens together and History can fail them in one update. Standalone activities sort by their business ID.
+// Identical tokens end up next to each other.
+func compareRecoveryTokens(a, b recoveryToken) int {
+	return cmp.Or(
+		strings.Compare(a.businessID, b.businessID),
+		strings.Compare(a.token.GetRunId(), b.token.GetRunId()),
+		strings.Compare(a.token.GetActivityId(), b.token.GetActivityId()),
+		bytes.Compare(a.data, b.data),
+	)
+}
+
+// recoveryBatch is detached so that its task can run after the WorkerGroup closes.
+type recoveryBatch struct {
+	chasm.UnimplementedComponent
+	State *workerstatepb.RecoveryBatchState
+}
+
+func (b *recoveryBatch) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	if len(b.State.GetTaskTokens()) == 0 {
+		return chasm.LifecycleStateCompleted
+	}
+	return chasm.LifecycleStateRunning
+}
+
+func (b *recoveryBatch) loadTokens(_ chasm.Context, _ chasm.NoValue) (*workerstatepb.RecoveryBatchState, error) {
+	return common.CloneProto(b.State), nil
+}
+
+func (b *recoveryBatch) complete(_ chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
+	b.State = &workerstatepb.RecoveryBatchState{}
+	return nil, nil
+}
+
+// retain keeps only the tokens that History could not reschedule, so that the next attempt retries just those.
+func (b *recoveryBatch) retain(_ chasm.MutableContext, failedTokens [][]byte) (chasm.NoValue, error) {
+	b.State.TaskTokens = failedTokens
+	return nil, nil
 }

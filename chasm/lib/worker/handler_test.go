@@ -233,11 +233,12 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 		MaxBindingBytesPerWorker: func(string) int { return 1 << 20 },
 		MinHeartbeatTimeout:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
 		GroupRetention:           dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
+		NumHistoryShards:         1,
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
 	require.NoError(t, registry.Register(set.NewNilLibrary()))
-	require.NoError(t, registry.Register(newLibrary(h, config)))
+	require.NoError(t, registry.Register(newLibrary(h, config, nil)))
 	timeSource := clock.NewEventTimeSource().Update(time.Unix(1000, 0).UTC())
 	engine := chasmtest.NewEngine(t, registry,
 		chasmtest.WithTimeSource(timeSource),
