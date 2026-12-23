@@ -140,7 +140,7 @@ func (s *transactionMgrSuite) TestBackfillWorkflow_CurrentWorkflow_Active_Open()
 	var releaseFn historyi.ReleaseWorkflowContextFunc = func(error) { releaseCalled = true }
 
 	workflowEvents := &persistence.WorkflowEvents{
-		Events: []*historypb.HistoryEvent{{EventId: 1}},
+		Events: []*historypb.HistoryEvent{{EventId: 1, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED}},
 	}
 	historySize := rand.Int63()
 
@@ -171,6 +171,78 @@ func (s *transactionMgrSuite) TestBackfillWorkflow_CurrentWorkflow_Active_Open()
 	err := s.transactionMgr.BackfillWorkflow(ctx, targetWorkflow, workflowEvents)
 	s.NoError(err)
 	s.True(releaseCalled)
+}
+
+// A backfilled (non-current) branch's child events are reapplied onto the current run only for an
+// initiation both branches share (e.g. the non-current branch recorded the shared child's completion).
+// A child event of the non-current branch's own initiation (after the LCA, sharing only its event ID with
+// the current branch's pending child) must not be reapplied: it would bind the current branch's child to
+// the other branch's child run.
+func (s *transactionMgrSuite) TestBackfillWorkflow_CurrentWorkflow_Active_Open_ChildEventsOnlyForSharedInitiations() {
+	ctx := context.Background()
+	runID := uuid.NewString()
+
+	targetWorkflow := NewMockWorkflow(s.controller)
+	weContext := historyi.NewMockWorkflowContext(s.controller)
+	mutableState := historyi.NewMockMutableState(s.controller)
+	mutableState.EXPECT().VisitUpdates(gomock.Any()).Return()
+	mutableState.EXPECT().GetCurrentVersion().Return(int64(0))
+	updateRegistry := update.NewRegistry(mutableState)
+	var releaseFn historyi.ReleaseWorkflowContextFunc = func(error) {}
+
+	// Common prefix: events 1..4 (version 1; the shared child was initiated at 3). The winner continues
+	// at version 3 (its own child initiated at 6); the loser at version 2 (its own child initiated at 6).
+	winner := versionhistory.NewVersionHistory([]byte("winner"), []*historyspb.VersionHistoryItem{{EventId: 4, Version: 1}, {EventId: 8, Version: 3}})
+	loser := versionhistory.NewVersionHistory([]byte("loser"), []*historyspb.VersionHistoryItem{{EventId: 4, Version: 1}, {EventId: 9, Version: 2}})
+	histories := versionhistory.NewVersionHistories(winner)
+	_, err := versionhistory.AddVersionHistory(histories, loser)
+	s.NoError(err)
+
+	signal := &historypb.HistoryEvent{EventId: 5, Version: 2, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED}
+	initiated := &historypb.HistoryEvent{EventId: 6, Version: 2, EventType: enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED} // ignored by reapply
+	sharedChildCompleted := &historypb.HistoryEvent{EventId: 8, Version: 2, EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
+		Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{ChildWorkflowExecutionCompletedEventAttributes: &historypb.ChildWorkflowExecutionCompletedEventAttributes{InitiatedEventId: 3}}}
+	workflowEvents := &persistence.WorkflowEvents{
+		BranchToken: []byte("loser"),
+		Events: []*historypb.HistoryEvent{
+			signal,
+			initiated,
+			{EventId: 7, Version: 2, EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+				Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{ChildWorkflowExecutionStartedEventAttributes: &historypb.ChildWorkflowExecutionStartedEventAttributes{InitiatedEventId: 6}}},
+			sharedChildCompleted,
+			{EventId: 9, Version: 2, EventType: enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_FAILED,
+				Attributes: &historypb.HistoryEvent_StartChildWorkflowExecutionFailedEventAttributes{StartChildWorkflowExecutionFailedEventAttributes: &historypb.StartChildWorkflowExecutionFailedEventAttributes{InitiatedEventId: 6}}},
+		},
+	}
+	historySize := rand.Int63()
+
+	targetWorkflow.EXPECT().GetContext().Return(weContext).AnyTimes()
+	targetWorkflow.EXPECT().GetMutableState().Return(mutableState).AnyTimes()
+	targetWorkflow.EXPECT().GetReleaseFn().Return(releaseFn).AnyTimes()
+
+	workflowID := "some random workflow ID"
+	s.mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(s.namespaceEntry.IsGlobalNamespace(), s.namespaceEntry.FailoverVersion(workflowID)).Return(cluster.TestCurrentClusterName).AnyTimes()
+
+	s.mockEventsReapplier.EXPECT().ReapplyEvents(ctx, mutableState, updateRegistry,
+		[]*historypb.HistoryEvent{signal, initiated, sharedChildCompleted}, runID).Return([]*historypb.HistoryEvent{signal, sharedChildCompleted}, nil)
+
+	mutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(true).AnyTimes()
+	mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+	mutableState.EXPECT().GetNamespaceEntry().Return(s.namespaceEntry).AnyTimes()
+	mutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: runID})
+	mutableState.EXPECT().AddHistorySize(historySize)
+	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId:      s.namespaceEntry.ID().String(),
+		WorkflowId:       workflowID,
+		VersionHistories: histories,
+	}).AnyTimes()
+	weContext.EXPECT().PersistWorkflowEvents(gomock.Any(), s.mockShard, workflowEvents).Return(historySize, nil)
+	weContext.EXPECT().UpdateWorkflowExecutionWithNew(
+		gomock.Any(), s.mockShard, persistence.UpdateWorkflowModeUpdateCurrent, nil, nil, historyi.TransactionPolicyActive, (*historyi.TransactionPolicy)(nil),
+	).Return(nil)
+	weContext.EXPECT().UpdateRegistry(ctx).Return(updateRegistry)
+	s.NoError(s.transactionMgr.BackfillWorkflow(ctx, targetWorkflow, workflowEvents))
 }
 
 func (s *transactionMgrSuite) TestBackfillWorkflow_CurrentWorkflow_Active_Closed() {
