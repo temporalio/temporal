@@ -1,6 +1,7 @@
 package nexusrpc
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"testing"
@@ -9,6 +10,90 @@ import (
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHTTPHeaderToNexusHeader(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name            string
+		header          http.Header
+		excludePrefixes []string
+		want            nexus.Header
+		wantErr         string
+	}{
+		{
+			name:   "plain headers remain supported",
+			header: http.Header{"X-Trace": {"hello"}},
+			want:   nexus.Header{"x-trace": "hello"},
+		},
+		{
+			name:   "server encoded user header",
+			header: http.Header{"Temporal-User-Header-x-trace": {"aGVsbG8"}},
+			want:   nexus.Header{"x-trace": "hello"},
+		},
+		{
+			name: "encoded user header takes precedence over a plain header",
+			header: http.Header{
+				"X-Trace":                      {"plain"},
+				"Temporal-User-Header-x-trace": {"aGVsbG8"},
+			},
+			want: nexus.Header{"x-trace": "hello"},
+		},
+		{
+			name:    "empty key",
+			header:  http.Header{"Temporal-User-Header-": {"aGVsbG8"}},
+			wantErr: "invalid encoded user header key",
+		},
+		{
+			name:    "malformed value",
+			header:  http.Header{"Temporal-User-Header-x-trace": {"!"}},
+			wantErr: "invalid encoded user header value",
+		},
+		{
+			name:    "invalid UTF-8 value",
+			header:  http.Header{"Temporal-User-Header-x-trace": {base64.RawURLEncoding.EncodeToString([]byte{0xff})}},
+			wantErr: "invalid encoded user header value",
+		},
+		{
+			name:    "newline in value",
+			header:  http.Header{"Temporal-User-Header-x-trace": {base64.RawURLEncoding.EncodeToString([]byte("hello\r\nworld"))}},
+			wantErr: "invalid encoded user header value",
+		},
+		{
+			name:            "reserved content header",
+			header:          http.Header{"Temporal-User-Header-content-type": {"dGV4dC9wbGFpbg"}},
+			excludePrefixes: []string{"content-", "nexus-callback-"},
+			wantErr:         "uses a reserved key",
+		},
+		{
+			name:            "reserved callback header",
+			header:          http.Header{"Temporal-User-Header-nexus-callback-token": {"dG9rZW4"}},
+			excludePrefixes: []string{"content-", "nexus-callback-"},
+			wantErr:         "uses a reserved key",
+		},
+		{
+			name:    "invalid decoded key",
+			header:  http.Header{"Temporal-User-Header-bad name": {"aGVsbG8"}},
+			wantErr: "invalid encoded user header key",
+		},
+		{
+			name:    "repeated encoded header",
+			header:  http.Header{"Temporal-User-Header-x-trace": {"aGVsbG8", "d29ybGQ"}},
+			wantErr: "must have exactly one value",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := httpHeaderToNexusHeader(tc.header, tc.excludePrefixes...)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
 
 func TestAddLinksToHeader(t *testing.T) {
 	type testcase struct {

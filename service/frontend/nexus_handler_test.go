@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -33,6 +34,34 @@ import (
 )
 
 type mockAuthorizer struct{}
+
+func TestForwardedEncodedUserHeadersKeepProtocolHeaders(t *testing.T) {
+	t.Parallel()
+	original := http.Header{}
+	original.Set("Nexus-Request-Id", "request-id")
+	original.Set("Nexus-Operation-Token", "protocol-token")
+	original.Set("X-Trace", "plain")
+	original.Set("Temporal-User-Header-X-Trace", "aGVsbG8")
+	original.Set("Temporal-User-Header-Nexus-Operation-Token", "dXNlci10b2tlbg")
+	options := nexus.Header{"x-trace": "hello", "nexus-operation-token": "user-token"}
+	removeDecodedUserHeadersForForwarding(options, original)
+	require.NotContains(t, options, "x-trace")
+	require.NotContains(t, options, "nexus-operation-token")
+
+	forwarded := http.Header{}
+	forwarded.Set("Nexus-Request-Id", "request-id")
+	forwarded.Set("Nexus-Operation-Token", "protocol-token")
+	forwarded.Set("User-Agent", "temporalio/server")
+
+	copyOriginalNexusHeadersForForwarding(forwarded, original)
+
+	require.Equal(t, "plain", forwarded.Get("X-Trace"))
+	require.Equal(t, "aGVsbG8", forwarded.Get("Temporal-User-Header-X-Trace"))
+	require.Equal(t, "request-id", forwarded.Get("Nexus-Request-Id"))
+	require.Equal(t, "protocol-token", forwarded.Get("Nexus-Operation-Token"))
+	require.Equal(t, "dXNlci10b2tlbg", forwarded.Get("Temporal-User-Header-Nexus-Operation-Token"))
+	require.Equal(t, "temporalio/server", forwarded.Get("User-Agent"))
+}
 
 // Authorize implements authorization.Authorizer.
 func (mockAuthorizer) Authorize(ctx context.Context, caller *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error) {
