@@ -130,6 +130,23 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	await.Snd(t, ch, value)
 }
 
+// Done returns a channel that closes when the suite's [Suite.Context] ends.
+// On the main suite, this is the test's context. Inside a Run, Await, or Go
+// callback, this is the callback's context.
+//
+// Use Done as the exit case of a select that waits on channels so the select
+// cannot block forever.
+//
+//	select {
+//	case v := <-ch:
+//		use(v)
+//	case <-s.Done():
+//		s.FailNow("timed out waiting for the result")
+//	}
+func (s *Suite[T]) Done() <-chan struct{} {
+	return s.Context().Done()
+}
+
 // Join waits for wg to finish or fails the test when its context ends.
 func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()
