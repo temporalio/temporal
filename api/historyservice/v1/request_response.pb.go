@@ -10709,9 +10709,12 @@ func (x *ForceRescheduleActivitiesRequest) GetShardId() int32 {
 }
 
 type ForceRescheduleActivitiesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Tokens from the request whose attempts were not rescheduled because of an error that may be transient, such as a
+	// busy workflow. The caller can retry them.
+	FailedTaskTokens [][]byte `protobuf:"bytes,1,rep,name=failed_task_tokens,json=failedTaskTokens,proto3" json:"failed_task_tokens,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ForceRescheduleActivitiesResponse) Reset() {
@@ -10742,6 +10745,13 @@ func (x *ForceRescheduleActivitiesResponse) ProtoReflect() protoreflect.Message 
 // Deprecated: Use ForceRescheduleActivitiesResponse.ProtoReflect.Descriptor instead.
 func (*ForceRescheduleActivitiesResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{168}
+}
+
+func (x *ForceRescheduleActivitiesResponse) GetFailedTaskTokens() [][]byte {
+	if x != nil {
+		return x.FailedTaskTokens
+	}
+	return nil
 }
 
 type ExecuteMultiOperationRequest_Operation struct {
@@ -11848,8 +11858,9 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\vtask_tokens\x18\x02 \x03(\fR\n" +
 	"taskTokens\x12\x19\n" +
 	"\bshard_id\x18\x03 \x01(\x05R\ashardId:\x0e\x92\xc4\x03\n" +
-	"\x1a\bshard_id\"#\n" +
-	"!ForceRescheduleActivitiesResponse:t\n" +
+	"\x1a\bshard_id\"Q\n" +
+	"!ForceRescheduleActivitiesResponse\x12,\n" +
+	"\x12failed_task_tokens\x18\x01 \x03(\fR\x10failedTaskTokens:t\n" +
 	"\arouting\x12\x1f.google.protobuf.MessageOptions\x18\xc28 \x01(\v25.temporal.server.api.historyservice.v1.RoutingOptionsR\arouting\x88\x01\x01B<Z:go.temporal.io/server/api/historyservice/v1;historyserviceb\x06proto3"
 
 var (
