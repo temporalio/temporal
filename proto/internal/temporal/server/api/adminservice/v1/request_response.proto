@@ -755,6 +755,21 @@ message GetTaskQueueUserDataResponse {
   int64 version = 2;
 }
 
+message DescribeDynamicConfigSettingRequest {
+  // Registered dynamic config key.
+  string key = 1;
+}
+
+message DescribeDynamicConfigSettingResponse {
+  // Dynamic config key from the request.
+  string key = 1;
+  // Constraint combinations in lookup order, from first tried to last.
+  // This is a Go-style expression using runtime Constraints field names.
+  string constraint_description = 2;
+  // Go type name of the setting's value, such as "bool" or "time.Duration".
+  string value_type = 3;
+}
+
 message DumpDynamicConfigValuesRequest {}
 
 message DumpDynamicConfigValuesResponse {

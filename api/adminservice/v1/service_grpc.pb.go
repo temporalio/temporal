@@ -68,6 +68,7 @@ const (
 	AdminService_DescribeTaskQueuePartition_FullMethodName          = "/temporal.server.api.adminservice.v1.AdminService/DescribeTaskQueuePartition"
 	AdminService_ForceUnloadTaskQueuePartition_FullMethodName       = "/temporal.server.api.adminservice.v1.AdminService/ForceUnloadTaskQueuePartition"
 	AdminService_GetTaskQueueUserData_FullMethodName                = "/temporal.server.api.adminservice.v1.AdminService/GetTaskQueueUserData"
+	AdminService_DescribeDynamicConfigSetting_FullMethodName        = "/temporal.server.api.adminservice.v1.AdminService/DescribeDynamicConfigSetting"
 	AdminService_DumpDynamicConfigValues_FullMethodName             = "/temporal.server.api.adminservice.v1.AdminService/DumpDynamicConfigValues"
 	AdminService_MigrateSchedule_FullMethodName                     = "/temporal.server.api.adminservice.v1.AdminService/MigrateSchedule"
 	AdminService_ListExecutions_FullMethodName                      = "/temporal.server.api.adminservice.v1.AdminService/ListExecutions"
@@ -183,6 +184,8 @@ type AdminServiceClient interface {
 	DescribeTaskQueuePartition(ctx context.Context, in *DescribeTaskQueuePartitionRequest, opts ...grpc.CallOption) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(ctx context.Context, in *ForceUnloadTaskQueuePartitionRequest, opts ...grpc.CallOption) (*ForceUnloadTaskQueuePartitionResponse, error)
 	GetTaskQueueUserData(ctx context.Context, in *GetTaskQueueUserDataRequest, opts ...grpc.CallOption) (*GetTaskQueueUserDataResponse, error)
+	// DescribeDynamicConfigSetting returns constraint metadata for a registered dynamic config setting.
+	DescribeDynamicConfigSetting(ctx context.Context, in *DescribeDynamicConfigSettingRequest, opts ...grpc.CallOption) (*DescribeDynamicConfigSettingResponse, error)
 	// DumpDynamicConfigValues returns all constrained values held by the dynamic config client.
 	DumpDynamicConfigValues(ctx context.Context, in *DumpDynamicConfigValuesRequest, opts ...grpc.CallOption) (*DumpDynamicConfigValuesResponse, error)
 	// MigrateSchedule migrates a schedule between V1 (workflow-backed) and V2 (CHASM-backed) implementations.
@@ -658,6 +661,15 @@ func (c *adminServiceClient) GetTaskQueueUserData(ctx context.Context, in *GetTa
 	return out, nil
 }
 
+func (c *adminServiceClient) DescribeDynamicConfigSetting(ctx context.Context, in *DescribeDynamicConfigSettingRequest, opts ...grpc.CallOption) (*DescribeDynamicConfigSettingResponse, error) {
+	out := new(DescribeDynamicConfigSettingResponse)
+	err := c.cc.Invoke(ctx, AdminService_DescribeDynamicConfigSetting_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *adminServiceClient) DumpDynamicConfigValues(ctx context.Context, in *DumpDynamicConfigValuesRequest, opts ...grpc.CallOption) (*DumpDynamicConfigValuesResponse, error) {
 	out := new(DumpDynamicConfigValuesResponse)
 	err := c.cc.Invoke(ctx, AdminService_DumpDynamicConfigValues_FullMethodName, in, out, opts...)
@@ -811,6 +823,8 @@ type AdminServiceServer interface {
 	DescribeTaskQueuePartition(context.Context, *DescribeTaskQueuePartitionRequest) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error)
 	GetTaskQueueUserData(context.Context, *GetTaskQueueUserDataRequest) (*GetTaskQueueUserDataResponse, error)
+	// DescribeDynamicConfigSetting returns constraint metadata for a registered dynamic config setting.
+	DescribeDynamicConfigSetting(context.Context, *DescribeDynamicConfigSettingRequest) (*DescribeDynamicConfigSettingResponse, error)
 	// DumpDynamicConfigValues returns all constrained values held by the dynamic config client.
 	DumpDynamicConfigValues(context.Context, *DumpDynamicConfigValuesRequest) (*DumpDynamicConfigValuesResponse, error)
 	// MigrateSchedule migrates a schedule between V1 (workflow-backed) and V2 (CHASM-backed) implementations.
@@ -972,6 +986,9 @@ func (UnimplementedAdminServiceServer) ForceUnloadTaskQueuePartition(context.Con
 }
 func (UnimplementedAdminServiceServer) GetTaskQueueUserData(context.Context, *GetTaskQueueUserDataRequest) (*GetTaskQueueUserDataResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetTaskQueueUserData not implemented")
+}
+func (UnimplementedAdminServiceServer) DescribeDynamicConfigSetting(context.Context, *DescribeDynamicConfigSettingRequest) (*DescribeDynamicConfigSettingResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DescribeDynamicConfigSetting not implemented")
 }
 func (UnimplementedAdminServiceServer) DumpDynamicConfigValues(context.Context, *DumpDynamicConfigValuesRequest) (*DumpDynamicConfigValuesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DumpDynamicConfigValues not implemented")
@@ -1873,6 +1890,24 @@ func _AdminService_GetTaskQueueUserData_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_DescribeDynamicConfigSetting_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DescribeDynamicConfigSettingRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).DescribeDynamicConfigSetting(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_DescribeDynamicConfigSetting_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).DescribeDynamicConfigSetting(ctx, req.(*DescribeDynamicConfigSettingRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AdminService_DumpDynamicConfigValues_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(DumpDynamicConfigValuesRequest)
 	if err := dec(in); err != nil {
@@ -2157,6 +2192,10 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetTaskQueueUserData",
 			Handler:    _AdminService_GetTaskQueueUserData_Handler,
+		},
+		{
+			MethodName: "DescribeDynamicConfigSetting",
+			Handler:    _AdminService_DescribeDynamicConfigSetting_Handler,
 		},
 		{
 			MethodName: "DumpDynamicConfigValues",

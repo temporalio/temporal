@@ -2625,6 +2625,29 @@ func convertFailoverHistoryToReplicationProto(
 	return replicationProto
 }
 
+func (adh *AdminHandler) DescribeDynamicConfigSetting(
+	_ context.Context,
+	request *adminservice.DescribeDynamicConfigSettingRequest,
+) (_ *adminservice.DescribeDynamicConfigSettingResponse, retErr error) {
+	defer metrics.CapturePanic(adh.logger, adh.metricsHandler, &retErr)
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if request.GetKey() == "" {
+		return nil, serviceerror.NewInvalidArgument("dynamic config key is not set")
+	}
+
+	description, err := adh.dynamicConfig.DescribeSetting(dynamicconfig.MakeKey(request.GetKey()))
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	return &adminservice.DescribeDynamicConfigSettingResponse{
+		Key:                   request.GetKey(),
+		ValueType:             description.ValueType,
+		ConstraintDescription: description.ConstraintDescription,
+	}, nil
+}
+
 func (adh *AdminHandler) DumpDynamicConfigValues(
 	_ context.Context,
 	request *adminservice.DumpDynamicConfigValuesRequest,

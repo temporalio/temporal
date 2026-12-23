@@ -3,24 +3,30 @@ package tdbg
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v2"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"gopkg.in/yaml.v3"
 )
 
 type dynamicConfigAdminClient struct {
 	adminservice.AdminServiceClient
-	dumpCalled  bool
-	dumpOptions []grpc.CallOption
-	dumpError   error
+	dumpCalled      bool
+	dumpOptions     []grpc.CallOption
+	dumpError       error
+	describeRequest *adminservice.DescribeDynamicConfigSettingRequest
 }
 
 func (c *dynamicConfigAdminClient) DumpDynamicConfigValues(
@@ -42,6 +48,19 @@ func (c *dynamicConfigAdminClient) DumpDynamicConfigValues(
 	}, nil
 }
 
+func (c *dynamicConfigAdminClient) DescribeDynamicConfigSetting(
+	_ context.Context,
+	request *adminservice.DescribeDynamicConfigSettingRequest,
+	_ ...grpc.CallOption,
+) (*adminservice.DescribeDynamicConfigSettingResponse, error) {
+	c.describeRequest = request
+	return &adminservice.DescribeDynamicConfigSettingResponse{
+		Key:                   request.GetKey(),
+		ValueType:             "float64",
+		ConstraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, {}}",
+	}, nil
+}
+
 type dynamicConfigClientFactory struct {
 	ClientFactory
 	adminClient adminservice.AdminServiceClient
@@ -49,6 +68,58 @@ type dynamicConfigClientFactory struct {
 
 func (f dynamicConfigClientFactory) AdminClient(*cli.Context) adminservice.AdminServiceClient {
 	return f.adminClient
+}
+
+func TestDescribeDynamicConfigSetting(t *testing.T) {
+	adminClient := &dynamicConfigAdminClient{}
+	var output bytes.Buffer
+	var stderr bytes.Buffer
+	app := NewCliApp(func(params *Params) {
+		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+		params.Writer = &output
+		params.ErrWriter = &stderr
+	})
+
+	err := app.Run([]string{
+		"tdbg",
+		"dc", "describe",
+		"-k", "admin.matchingNamespaceTaskqueueToPartitionDispatchRate",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "admin.matchingNamespaceTaskqueueToPartitionDispatchRate", adminClient.describeRequest.GetKey())
+	requireYAMLEq(t, `
+		key: admin.matchingNamespaceTaskqueueToPartitionDispatchRate
+		valueType: float64
+		constraintDescription: '[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {}}'
+	`, output.String())
+	require.Contains(t, stderr.String(), dynamicConfigConstraintAliasNote)
+}
+
+func TestFormatConstraintDescriptionForYAML(t *testing.T) {
+	require.Equal(t,
+		"[]Constraints{{taskType: taskQueueType}, {historyTaskType: taskType}, {ChasmTaskType: chasmTaskType}, {taskType: existingTaskQueueType}, {historyTaskType: existingTaskType}, {Namespace: namespace}}",
+		formatConstraintDescriptionForYAML(
+			"[]Constraints{{TaskQueueType: taskQueueType}, {TaskType: taskType}, {ChasmTaskType: chasmTaskType}, {taskType: existingTaskQueueType}, {historyTaskType: existingTaskType}, {Namespace: namespace}}",
+		),
+	)
+}
+
+func TestFormatConstraintDescriptionForYAMLDoesNotMixConstraintNames(t *testing.T) {
+	constraints := dynamicconfig.Constraints{
+		Namespace:     "namespace",
+		NamespaceID:   "namespace-id",
+		TaskQueueName: "task-queue",
+		Destination:   "destination",
+		ChasmTaskType: "chasm-task-type",
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		ShardID:       7,
+		TaskType:      enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK,
+	}
+
+	require.Equal(t,
+		"{Namespace:namespace NamespaceID:namespace-id TaskQueueName:task-queue Destination:destination ChasmTaskType:chasm-task-type taskType:Workflow ShardID:7 historyTaskType:TransferWorkflowTask}",
+		formatConstraintDescriptionForYAML(fmt.Sprintf("%+v", constraints)),
+	)
 }
 
 //parallelize:ignore CLI apps share mutable flag definitions.
@@ -131,4 +202,13 @@ func TestDynamicConfigDumpHelp(t *testing.T) {
 	require.Contains(t, output.String(), "tdbg dynamic-config dump-configured [command options]")
 	require.Contains(t, output.String(), "tdbg dc dump-configured [command options]")
 	require.Contains(t, output.String(), "--output-filename")
+}
+
+func requireYAMLEq(t *testing.T, expected string, actual string) {
+	t.Helper()
+	var expectedValue any
+	require.NoError(t, yaml.Unmarshal([]byte(strings.ReplaceAll(expected, "\t", "")), &expectedValue))
+	var actualValue any
+	require.NoError(t, yaml.Unmarshal([]byte(actual), &actualValue))
+	require.Equal(t, expectedValue, actualValue)
 }

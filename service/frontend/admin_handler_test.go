@@ -477,6 +477,51 @@ func (s *adminHandlerSuite) TestApplyNamespaceMutationIgnoresTypedUnknownMapEnco
 	s.Equal(adminservice.ApplyNamespaceMutationResponse_OUTCOME_SHADOW_MATCH, response.GetOutcome())
 }
 
+func (s *adminHandlerSuite) TestDescribeDynamicConfigSetting() {
+	response, err := s.handler.DescribeDynamicConfigSetting(
+		context.Background(),
+		&adminservice.DescribeDynamicConfigSettingRequest{
+			Key: "admin.matchingNamespaceTaskqueueToPartitionDispatchRate",
+		},
+	)
+	s.Require().NoError(err)
+	s.ProtoEqual(&adminservice.DescribeDynamicConfigSettingResponse{
+		Key:       "admin.matchingNamespaceTaskqueueToPartitionDispatchRate",
+		ValueType: "float64",
+		ConstraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, " +
+			"{Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, " +
+			"{Namespace: namespace}, {}}",
+	}, response)
+}
+
+func (s *adminHandlerSuite) TestDescribeDynamicConfigSettingInvalidRequest() {
+	for _, testCase := range []struct {
+		name    string
+		request *adminservice.DescribeDynamicConfigSettingRequest
+		message string
+	}{
+		{name: "nil request", message: "Request is nil."},
+		{
+			name:    "empty key",
+			request: &adminservice.DescribeDynamicConfigSettingRequest{},
+			message: "dynamic config key is not set",
+		},
+		{
+			name:    "unregistered key",
+			request: &adminservice.DescribeDynamicConfigSettingRequest{Key: "test.describe-unregistered"},
+			message: `unregistered dynamic config key "test.describe-unregistered"`,
+		},
+	} {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			response, err := s.handler.DescribeDynamicConfigSetting(t.Context(), testCase.request)
+			require.Nil(t, response)
+			require.EqualError(t, err, testCase.message)
+			require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code())
+		})
+	}
+}
+
 func (s *adminHandlerSuite) TestDumpDynamicConfigValues() {
 	s.Run("returns configured values", func() {
 		response, err := s.handler.DumpDynamicConfigValues(
