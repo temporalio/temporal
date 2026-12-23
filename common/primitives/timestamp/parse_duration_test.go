@@ -93,6 +93,10 @@ func (s *ParseDurationSuite) TestParseHHMMSSDuration() {
 		{"-12:05:10", -1},
 		{"12:61:10", -1},
 		{"12:05:61", -1},
+		{"01:02:03junk", -1},
+		{"01:02:03 junk", -1},
+		{"1:2:3:4", -1},
+		{"1:2:3\nx", -1},
 		{"", -1},
 	} {
 		got, err := ParseHHMMSSDuration(c.input)
