@@ -219,6 +219,17 @@ func (s *adminHandlerSuite) SetupTest() {
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
 		nil, // metricsHandler
+		dynamicconfig.NewCollection(
+			dynamicconfig.StaticClient{
+				dynamicconfig.WorkflowTimeSkippingEnabled.Key(): []dynamicconfig.ConstrainedValue{
+					{
+						Constraints: dynamicconfig.Constraints{Namespace: s.namespace.String()},
+						Value:       true,
+					},
+				},
+			},
+			s.mockResource.GetLogger(),
+		),
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
 		nsreplication.NewDefaultDeliveryPolicy(),
@@ -464,6 +475,40 @@ func (s *adminHandlerSuite) TestApplyNamespaceMutationIgnoresTypedUnknownMapEnco
 	})
 	s.Require().NoError(err)
 	s.Equal(adminservice.ApplyNamespaceMutationResponse_OUTCOME_SHADOW_MATCH, response.GetOutcome())
+}
+
+func (s *adminHandlerSuite) TestDumpDynamicConfigValues() {
+	s.Run("returns configured values", func() {
+		response, err := s.handler.DumpDynamicConfigValues(
+			s.T().Context(),
+			&adminservice.DumpDynamicConfigValuesRequest{},
+		)
+		s.Require().NoError(err)
+		loadedValues := dynamicconfig.LoadYamlFile(response.GetValues())
+		s.Require().Empty(loadedValues.Errors)
+		s.Require().Equal([]dynamicconfig.ConstrainedValue{{
+			Constraints: dynamicconfig.Constraints{Namespace: s.namespace.String()},
+			Value:       true,
+		}}, loadedValues.Map[dynamicconfig.WorkflowTimeSkippingEnabled.Key()])
+	})
+
+	s.Run("returns marshal error", func() {
+		s.handler.dynamicConfig = dynamicconfig.NewCollection(
+			dynamicconfig.StaticClient{dynamicconfig.MakeKey("invalid"): make(chan struct{})},
+			s.mockResource.GetLogger(),
+		)
+
+		_, err := s.handler.DumpDynamicConfigValues(
+			s.T().Context(),
+			&adminservice.DumpDynamicConfigValuesRequest{},
+		)
+		s.Require().EqualError(
+			err,
+			`unable to encode dynamic config values: cannot marshal type: chan struct {}`,
+		)
+		var internal *serviceerror.Internal
+		s.Require().ErrorAs(err, &internal)
+	})
 }
 
 func (s *adminHandlerSuite) Test_RemoveRemoteCluster_Success() {
