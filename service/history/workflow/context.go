@@ -1698,16 +1698,17 @@ func (c *ContextImpl) forceTerminateWorkflow(
 	)
 }
 
-// ApproximateSize estimates the in-memory size of the object for cache limits. For proto objects, it uses proto.Size()
-// which returns the serialized size. Note: In-memory size will be slightly larger than the serialized size.
-// ApproximateSize reads the mutable state and the update registry, so it requires the workflow lock.
+// ApproximateSize estimates the heap bytes retained by the object for the size-based cache
+// limit. The mutable state reports its in-memory size, which adds the Go object overhead
+// omitted by proto.Size(). ApproximateSize reads the mutable state and the update registry,
+// so it requires the workflow lock.
 func (c *ContextImpl) ApproximateSize() int {
 	if !c.config.HistoryCacheLimitSizeBased {
 		return 1
 	}
 	size := len(c.workflowKey.WorkflowID) + len(c.workflowKey.RunID) + len(c.workflowKey.NamespaceID)
 	if c.MutableState != nil {
-		size += c.MutableState.GetApproximatePersistedSize()
+		size += c.MutableState.GetApproximateInMemorySize()
 	}
 	if c.updateRegistry != nil {
 		size += c.updateRegistry.GetSize()
