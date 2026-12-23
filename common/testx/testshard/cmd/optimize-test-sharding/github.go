@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"go.temporal.io/testx/github"
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 // runResult is what one workflow run says about the sharding units of a lane.
@@ -19,7 +20,7 @@ type runResult struct {
 
 // runDurations returns the durations of a run's sharding units. With requireAllShards, each
 // variant of the run must have one artifact per shard.
-func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, requireAllShards bool) (runResult, error) {
+func runDurations(ctx context.Context, repo string, id int64, pattern string, lane lanes.Lane, requireAllShards bool) (runResult, error) {
 	variants, cleanup, err := github.FetchRunVariants(ctx, repo, id, pattern, github.IsXML)
 	defer cleanup()
 	if err != nil && variants == nil {
@@ -35,7 +36,7 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 		if variant.Err != nil {
 			return runResult{}, variant.Err
 		}
-		durations, variantShards, err := reportDurations(variant.Paths(), packages)
+		durations, variantShards, err := reportDurations(variant.Paths(), lane)
 		if err == nil && requireAllShards && variantShards != 0 {
 			err = github.ValidateShardArtifacts(variant.Source(), variantShards)
 		}

@@ -6,6 +6,7 @@ import (
 
 	"go.temporal.io/testx/junit"
 	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 type verifySuite struct {
@@ -114,7 +115,7 @@ func (s *verifySuite) TestCompleteness() {
 			if tt.edit != nil {
 				tt.edit(reports)
 			}
-			_, problems := verify(reports, []string{"example.com/lane"}, nil)
+			_, problems := verify(reports, lanes.Lane{Packages: []string{"example.com/lane"}}, nil)
 			s.Equal(tt.want, problems)
 		})
 	}
@@ -153,7 +154,7 @@ func (s *verifySuite) TestExpectedUnits() {
 			// This case never emitted a sharding skip and need not appear in the list.
 			suite := &reports[0].reports[0].Suites[0]
 			suite.Testcases = append(suite.Testcases, junit.Testcase{Classname: pkg, Name: "TestDynamic"})
-			units, problems := verify(reports, []string{pkg}, expected)
+			units, problems := verify(reports, lanes.Lane{Packages: []string{pkg}}, expected)
 			s.Equal(3, units)
 			s.Equal(tc.want, problems)
 		})

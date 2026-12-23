@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/testshard/internal/lanes"
 	"gopkg.in/yaml.v3"
 )
 
@@ -59,7 +60,7 @@ func (s *reportsSuite) TestReportDurations() {
 				wantDurations[testUnit{pkg: duration.Package, name: duration.Test}] = duration.Seconds
 			}
 
-			durations, shards, err := reportDurations(files, want.Packages)
+			durations, shards, err := reportDurations(files, lanes.Lane{Packages: want.Packages})
 			s.NoError(err)
 			s.Equal(want.Shards, shards)
 			s.Equal(wantDurations, durations)
@@ -73,7 +74,7 @@ func (s *reportsSuite) TestReportDurationsIgnoreSkipsThatAreNotSharding() {
 	  <testcase name="TestOther" time="5" />
 	</testsuite>`)
 
-	durations, _, err := reportDurations([]string{path}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{path}, lanes.Lane{Packages: []string{"example.com/one"}})
 	s.NoError(err)
 	s.Empty(durations)
 }
@@ -135,7 +136,7 @@ func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCou
 	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
 		`<skipped message="Skipping TestOne in test shard 1/3 (it runs in 2)"/></testcase></testsuite>`)
 
-	_, _, err := reportDurations([]string{one, other}, []string{"example.com/one"})
+	_, _, err := reportDurations([]string{one, other}, lanes.Lane{Packages: []string{"example.com/one"}})
 	s.ErrorContains(err, "disagree on the shard count")
 }
 
@@ -145,7 +146,7 @@ func (s *reportsSuite) TestReportDurationsRejectInvalidShardCounts() {
 			path := s.writeReport(fmt.Sprintf(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">
 				<skipped message="Skipping TestOne in test shard 1/%s (it runs in 2)"/></testcase></testsuite>`, count))
 
-			_, _, err := reportDurations([]string{path}, []string{"example.com/one"})
+			_, _, err := reportDurations([]string{path}, lanes.Lane{Packages: []string{"example.com/one"}})
 			s.EqualError(err, fmt.Sprintf("invalid shard count %q in skip message", count))
 		})
 	}
@@ -153,7 +154,7 @@ func (s *reportsSuite) TestReportDurationsRejectInvalidShardCounts() {
 
 func (s *reportsSuite) TestDurationAfterAddingAReport() {
 	const pkg = "example.com/one"
-	r := newReports([]string{pkg})
+	r := newReports(lanes.Lane{Packages: []string{pkg}})
 	s.NoError(r.addFile(s.writeReport(`<testsuite name="example.com/one">
 		<testcase name="TestOne/child" time="3"/>
 		<testcase name="TestTwo/child" time="7"/>
@@ -175,6 +176,6 @@ func (s *reportsSuite) TestDurationAfterAddingAReport() {
 }
 
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
-	_, _, err := reportDurations(nil, []string{"example.com/one"})
+	_, _, err := reportDurations(nil, lanes.Lane{Packages: []string{"example.com/one"}})
 	s.ErrorContains(err, "no JUnit XML files")
 }

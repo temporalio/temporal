@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +36,15 @@ func listUnits(ctx context.Context, lane lanes.Lane, configFile string, timeout 
 	if err := os.WriteFile(listFile, nil, 0o600); err != nil {
 		return nil, fmt.Errorf("creating sharding unit list: %w", err)
 	}
-	for i, pkg := range lane.Packages {
+	included, err := lanes.GoList(ctx, lane.Tags, lane.Packages)
+	if err != nil {
+		return nil, err
+	}
+	excluded, err := lanes.GoList(ctx, lane.Tags, lane.Exclude)
+	if err != nil {
+		return nil, err
+	}
+	for i, pkg := range lanes.PackageList(included, excluded) {
 		binary := filepath.Join(dir, fmt.Sprintf("%d.test", i))
 		if err := listPackageUnits(ctx, pkg, lane.Tags, binary, listFile, configFile, timeout); err != nil {
 			return nil, err
@@ -47,6 +57,10 @@ func listPackageUnits(ctx context.Context, pkg string, tags []string, binary, li
 	build := exec.CommandContext(ctx, "go", testBuildArgs(pkg, tags, binary)...)
 	if output, err := build.CombinedOutput(); err != nil {
 		return fmt.Errorf("building test binary for package %q: %w\n%s", pkg, err, output)
+	}
+	if _, err := os.Stat(binary); errors.Is(err, fs.ErrNotExist) {
+		// go test -c leaves no binary for a package without tests.
+		return nil
 	}
 	defer os.Remove(binary)
 

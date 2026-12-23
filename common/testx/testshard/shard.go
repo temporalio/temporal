@@ -1,4 +1,4 @@
-// Package testshard distributes tests across CI shards using full test names and a timing table.
+// Package testshard distributes packages and tests across CI shards.
 package testshard
 
 import (
@@ -22,7 +22,7 @@ type shard struct {
 	index    int
 	total    int
 	pkg      string
-	assigner *lanes.Assigner
+	plan     *lanes.Plan
 	listFile string
 }
 
@@ -86,11 +86,11 @@ func configureShard(pkg string, index, total int, listFile string) (shard, error
 		_, _, err := lanes.PackageLane(pkg)
 		return shard{pkg: pkg, listFile: listFile}, err
 	}
-	assigner, notice, err := lanes.PackageAssigner(pkg, total)
+	plan, notice, err := lanes.PackagePlan(pkg, total)
 	if notice != "" {
 		_, _ = fmt.Fprintln(os.Stderr, notice)
 	}
-	return shard{index: index, total: total, pkg: pkg, assigner: assigner}, err
+	return shard{index: index, total: total, pkg: pkg, plan: plan}, err
 }
 
 // parseShardEnv reads the shard count and zero-based index. Sharding is disabled
@@ -118,9 +118,9 @@ func parseShardEnv() (index, total int, err error) {
 	return index, total, nil
 }
 
-// SkipUnlessInTestShard skips t if its full name belongs to another shard.
-// Tests with a recorded timing use their lane's assignment. Other tests are
-// assigned by their full name. Invalid configuration fails the test.
+// SkipUnlessInTestShard skips t when another shard owns its package or test name.
+// Timed units use their lane's plan. Other units are assigned by a hash of the
+// package path or full test name. Invalid configuration fails the test.
 // In list mode, it records the sharding unit and skips the test.
 func SkipUnlessInTestShard(t *testing.T) {
 	t.Helper()
@@ -131,7 +131,7 @@ func SkipUnlessInTestShard(t *testing.T) {
 	shard.skipUnlessInShard(t)
 }
 
-// skipUnlessInShard skips t if its full name belongs to another shard.
+// skipUnlessInShard skips t when another shard owns its package or test name.
 // Once selected, t and its descendants retain that decision across later sharding checks.
 func (s shard) skipUnlessInShard(t *testing.T) {
 	t.Helper()
@@ -145,17 +145,13 @@ func (s shard) skipUnlessInShard(t *testing.T) {
 		// Skipping the outermost caller prevents its descendants from becoming units.
 		t.Skipf("Listing %s for test sharding", t.Name())
 	}
-	index := s.testIndex(t.Name())
-	if index != s.index {
+	if !s.plan.Owns(s.index, s.pkg, t.Name()) {
+		index := s.plan.Shard(s.pkg, t.Name())
 		t.Skip(lanes.SkipMessage(t.Name(), s.index+1, s.total, index+1))
 	}
 	selectedTests.Store(t.Name(), struct{}{})
 	t.Cleanup(func() { selectedTests.Delete(t.Name()) })
 	t.Logf("Running %s in test shard %d/%d", t.Name(), s.index+1, s.total)
-}
-
-func (s shard) testIndex(name string) int {
-	return s.assigner.Shard(s.pkg, name)
 }
 
 func alreadySelected(name string) bool {

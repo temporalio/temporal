@@ -32,19 +32,20 @@ type shardEvidence struct {
 
 // verify checks the shard reports of one variant. It returns the number of
 // distinct sharding units and the sorted problems.
-func verify(reports []shardReport, packages []string, expected map[string]map[string]bool) (int, []string) {
-	allowed := make(map[string]bool, len(packages))
+func verify(reports []shardReport, lane lanes.Lane, expected map[string]map[string]bool) (int, []string) {
 	units := make(map[testUnit]bool)
-	for _, pkg := range packages {
-		allowed[pkg] = true
-		for name := range expected[pkg] {
+	for pkg, names := range expected {
+		if !lane.Contains(pkg) {
+			continue
+		}
+		for name := range names {
 			units[testUnit{pkg, name}] = true
 		}
 	}
 	totals := make(map[int]bool)
 	shards := make([]shardEvidence, 0, len(reports))
 	for _, report := range reports {
-		shard := collectEvidence(report, allowed, totals)
+		shard := collectEvidence(report, lane, totals)
 		shards = append(shards, shard)
 		for unit := range shard.skipped {
 			units[unit] = true
@@ -61,7 +62,7 @@ func verify(reports []shardReport, packages []string, expected map[string]map[st
 	return len(units), problems
 }
 
-func collectEvidence(report shardReport, allowed map[string]bool, totals map[int]bool) shardEvidence {
+func collectEvidence(report shardReport, lane lanes.Lane, totals map[int]bool) shardEvidence {
 	shard := shardEvidence{
 		name:      report.name,
 		indexes:   make(map[int]bool),
@@ -73,10 +74,10 @@ func collectEvidence(report shardReport, allowed map[string]bool, totals map[int
 			suiteName, _ := junit.SplitAttempt(suite.Name)
 			for _, tc := range suite.Testcases {
 				pkg := tc.Classname
-				if !allowed[pkg] {
+				if !lane.Contains(pkg) {
 					pkg = suiteName
 				}
-				if allowed[pkg] {
+				if lane.Contains(pkg) {
 					shard.addCase(pkg, tc, totals)
 				}
 			}

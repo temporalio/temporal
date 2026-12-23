@@ -22,9 +22,9 @@ func TestOptimize(t *testing.T) {
 func (s *optimizeSuite) TestConfiguredTimingsDropRemovedLanes() {
 	config := lanes.Config{Lanes: map[string]lanes.Lane{"functional": {}, "integration": {}, "new": {}}}
 	current := map[string]lanes.Timings{
-		"functional":  {"example.com/one": {"TestOne": 1000}},
-		"integration": {"example.com/two": {"TestTwo": 2000}},
-		"removed":     {"example.com/three": {"TestThree": 3000}},
+		"functional":  {"example.com/one": {Tests: map[string]int64{"TestOne": 1000}}},
+		"integration": {"example.com/two": {Tests: map[string]int64{"TestTwo": 2000}}},
+		"removed":     {"example.com/three": {Tests: map[string]int64{"TestThree": 3000}}},
 	}
 
 	got, changed := configuredTimings(config, current)

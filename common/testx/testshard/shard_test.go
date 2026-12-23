@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -16,8 +17,8 @@ import (
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
-const (
-	testPackage  = "go.temporal.io/testx/testshard"
+var (
+	testPackage  = reflect.TypeFor[testshard.Shard]().PkgPath()
 	testManifest = "lanes: {a: {packages: [" + testPackage + "]}}"
 )
 
@@ -32,7 +33,7 @@ func TestShard(t *testing.T) {
 func (s *shardSuite) TestFromTestEnv(parallelsuite.Sequential) {
 	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
 	s.NoError(os.WriteFile(path, []byte(testManifest), 0600))
-	timings := lanes.Timings{testPackage: {"TestOne": 1}}
+	timings := lanes.Timings{testPackage: {Tests: map[string]int64{"TestOne": 1}}}
 	s.NoError(lanes.WriteTimings(lanes.TimingsPath(path), map[string]lanes.Timings{"a": timings}))
 	s.T().Setenv(lanes.ConfigFileEnv, path)
 
@@ -77,7 +78,7 @@ func (s *shardSuite) TestTestBinaryShardUsesManifestPackage(parallelsuite.Sequen
 	s.T().Setenv("TESTSHARD_INDEX", "1")
 
 	s.NoError(os.WriteFile(path, []byte(testManifest), 0600))
-	timings := lanes.Timings{testPackage: {"TestOne": 1}}
+	timings := lanes.Timings{testPackage: {Tests: map[string]int64{"TestOne": 1}}}
 	s.NoError(lanes.WriteTimings(lanes.TimingsPath(path), map[string]lanes.Timings{"a": timings}))
 	shard, err := testshard.FromTestEnvUncached()
 	s.NoError(err)
@@ -104,7 +105,7 @@ func (s *shardSuite) TestTestBinaryShardUsesLaneTimings(parallelsuite.Sequential
 	const other = "example.com/other"
 	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
 	s.NoError(os.WriteFile(path, []byte("lanes: {a: {packages: ["+testPackage+", "+other+"]}}"), 0600))
-	timings := lanes.Timings{testPackage: {"Heavy": 100, "Light": 1}, other: {"Middle": 60}}
+	timings := lanes.Timings{testPackage: {Tests: map[string]int64{"Heavy": 100, "Light": 1}}, other: {Tests: map[string]int64{"Middle": 60}}}
 	s.NoError(lanes.WriteTimings(lanes.TimingsPath(path), map[string]lanes.Timings{"a": timings}))
 	s.T().Setenv(lanes.ConfigFileEnv, path)
 	s.T().Setenv("TESTSHARD_COUNT", "2")
@@ -115,9 +116,9 @@ func (s *shardSuite) TestTestBinaryShardUsesLaneTimings(parallelsuite.Sequential
 	s.NoError(err)
 	s.Equal(0, testshard.IndexForTest(shard, "Heavy"))
 	s.Equal(1, testshard.IndexForTest(shard, "Light"))
-	assigner, _, err := lanes.PackageAssigner(other, 2)
+	plan, _, err := lanes.PackagePlan(other, 2)
 	s.NoError(err)
-	s.Equal(1, assigner.Shard(other, "Middle"))
+	s.Equal(1, plan.Shard(other, "Middle"))
 
 	s.T().Setenv("TESTSHARD_COUNT", "")
 	s.T().Setenv(lanes.ConfigFileEnv, "missing.yml")
@@ -127,7 +128,7 @@ func (s *shardSuite) TestTestBinaryShardUsesLaneTimings(parallelsuite.Sequential
 }
 
 func (s *shardSuite) TestHashOwners() {
-	shard := testshard.ShardWith(0, 4, testPackage, nil)
+	shard := testshard.ShardWith(0, 4, testPackage, lanes.Timings{testPackage: {Tests: map[string]int64{"TestOther": 1}}})
 	s.Equal(3, testshard.IndexForTest(shard, "TestSuite/TestMethod"))
 	s.Equal(2, testshard.IndexForTest(shard, "TestSkipUnlessInShardProcess"))
 }
@@ -135,7 +136,7 @@ func (s *shardSuite) TestHashOwners() {
 func (s *shardSuite) TestSkipUnlessInShardInheritsSelection() {
 	selected := testshard.ShardWith(0, 1, testPackage, nil)
 	name := s.T().Name() + "/suite"
-	other := testshard.ShardWith(2, 3, testPackage, lanes.Timings{testPackage: {name: 1, name + "/nested": 1}})
+	other := testshard.ShardWith(2, 3, testPackage, lanes.Timings{testPackage: {Tests: map[string]int64{name: 1, name + "/nested": 1}}})
 	s.RunSequential("suite", func(s *shardSuite) {
 		t := s.T() // Not usable after the nested Run.
 		testshard.SkipUnlessInShardForTest(selected, t)
@@ -163,6 +164,10 @@ func (s *shardSuite) TestSkipUnlessInShardProcess() {
 	testshard.SkipUnlessInTestShard(s.T())
 	testshard.SkipUnlessInTestShard(s.T())
 	s.T().Log("test body ran")
+	s.Run("nested", func(s *shardSuite) {
+		testshard.SkipUnlessInTestShard(s.T())
+		s.T().Log("nested body ran")
+	})
 }
 
 func (s *shardSuite) TestNoManifestFailsWhenShardingRequested() {
@@ -185,7 +190,7 @@ func (s *shardSuite) TestNoManifestFailsWhenShardingRequested() {
 func (s *shardSuite) TestSkipUnlessInShardWithoutTimingsFile() {
 	const total = 4
 	const name = "TestShard/TestSkipUnlessInShardProcess"
-	owner := lanes.Index(name, total)
+	owner := lanes.Index(testPackage, total)
 	other := (owner + 1) % total
 	configFile := filepath.Join(s.T().TempDir(), "test-shard.yml")
 	s.NoError(os.WriteFile(configFile, []byte(testManifest), 0600))
@@ -208,7 +213,7 @@ func (s *shardSuite) TestSkipUnlessInShardWithoutTimingsFile() {
 			stdout, err := cmd.Output()
 			s.NoError(err, "%s%s", stderr.String(), stdout)
 			s.Contains(string(stdout), tc.want)
-			s.Equal(fmt.Sprintf("No timings file at %q. Lane %q is sharded by test name hash. Run optimize-test-sharding on recent runs to balance it.\n",
+			s.Equal(fmt.Sprintf("No timings file at %q. Lane %q is sharded by package path hash. Run optimize-test-sharding on recent runs to balance it.\n",
 				lanes.TimingsPath(configFile), "a"), stderr.String())
 		})
 	}
@@ -221,6 +226,7 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 		total   string
 		index   string
 		unit    string
+		wholeMs int64
 		wantRun bool
 		want    string
 		wantErr string
@@ -230,6 +236,8 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 		{name: "another shard owns untimed test", total: "4", index: "1", unit: "Other", want: "Skipping TestShard/TestSkipUnlessInShardProcess in test shard 2/4 (it runs in 3)"},
 		{name: "owns timed test", total: "4", index: "0", unit: "TestShard/TestSkipUnlessInShardProcess", wantRun: true},
 		{name: "another shard owns timed test", total: "4", index: "2", unit: "TestShard/TestSkipUnlessInShardProcess", want: "Skipping TestShard/TestSkipUnlessInShardProcess in test shard 3/4 (it runs in 1)"},
+		{name: "owns whole package", total: "4", index: "0", wholeMs: 1, wantRun: true},
+		{name: "another shard owns whole package", total: "4", index: "2", wholeMs: 1, want: "Skipping TestShard/TestSkipUnlessInShardProcess in test shard 3/4 (it runs in 1)"},
 		{name: "misconfigured", total: "0", index: "0", wantErr: "TESTSHARD_COUNT must be positive: 0"},
 		{name: "explicit manifest missing", total: "4", index: "0", wantErr: "open " + missingConfig + ":"},
 	} {
@@ -238,10 +246,14 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 			s.NoError(err)
 			cmd := exec.CommandContext(s.Context(), executable, "-test.run=^TestShard$/^TestSkipUnlessInShardProcess$", "-test.v")
 			configFile := missingConfig
-			if tc.unit != "" {
+			if tc.unit != "" || tc.wholeMs != 0 {
 				configFile = filepath.Join(s.T().TempDir(), "test-shard.yml")
 				s.NoError(os.WriteFile(configFile, []byte(testManifest), 0600))
-				s.NoError(lanes.WriteTimings(lanes.TimingsPath(configFile), map[string]lanes.Timings{"a": {testPackage: {tc.unit: 1}}}))
+				timing := lanes.PackageTiming{MS: tc.wholeMs}
+				if tc.unit != "" {
+					timing.Tests = map[string]int64{tc.unit: 1}
+				}
+				s.NoError(lanes.WriteTimings(lanes.TimingsPath(configFile), map[string]lanes.Timings{"a": {testPackage: timing}}))
 			}
 			cmd.Env = append(os.Environ(), "TESTX_SKIP_PROCESS=1",
 				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, lanes.ConfigFileEnv+"="+configFile)
@@ -255,8 +267,10 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 			s.NoError(err, "%s", output)
 			if tc.wantRun {
 				s.Contains(string(output), "test body ran")
+				s.Contains(string(output), "nested body ran")
 			} else {
 				s.NotContains(string(output), "test body ran")
+				s.NotContains(string(output), "nested body ran")
 				s.Contains(string(output), tc.want)
 			}
 		})

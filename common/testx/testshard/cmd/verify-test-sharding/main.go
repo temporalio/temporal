@@ -75,20 +75,22 @@ func run(ctx context.Context, args []string, output io.Writer, list unitLister) 
 	}
 	if *listOnly {
 		count := 0
-		for _, pkg := range lane.Packages {
-			count += len(expected[pkg])
+		for pkg, names := range expected {
+			if lane.Contains(pkg) {
+				count += len(names)
+			}
 		}
 		_, err := fmt.Fprintf(output, "%s: %d sharding units\n", *laneName, count)
 		return err
 	}
 	if flags.NArg() == 0 {
-		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane.Packages, expected)
+		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane, expected)
 	}
 	reports, err := readDirectories(flags.Args())
 	if err != nil {
 		return err
 	}
-	return printVerification(output, "offline", reports, lane.Packages, expected)
+	return printVerification(output, "offline", reports, lane, expected)
 }
 
 func readDirectories(dirs []string) ([]shardReport, error) {
@@ -131,8 +133,8 @@ func readShardReport(name string, paths []string) (shardReport, error) {
 	return shard, nil
 }
 
-func printVerification(output io.Writer, variant string, reports []shardReport, packages []string, expected map[string]map[string]bool) error {
-	units, problems := verify(reports, packages, expected)
+func printVerification(output io.Writer, variant string, reports []shardReport, lane lanes.Lane, expected map[string]map[string]bool) error {
+	units, problems := verify(reports, lane, expected)
 	if len(problems) == 0 {
 		_, _ = fmt.Fprintf(output, "%s: OK (%d shards, %d units checked)\n", variant, len(reports), units)
 		return nil

@@ -1,16 +1,15 @@
 # testshard
 
-`go.temporal.io/testx/testshard` distributes tests across CI jobs. Tests with a
-recorded duration are assigned by longest-processing-time scheduling, which
-balances the shards. Other tests are spread by hashing their name.
-[Use it](#use) in tests, and [optimize](#optimize) the timings from recent CI runs.
+The `testshard` package distributes Go packages and tests across CI jobs.
+One longest-processing-time schedule balances timed whole packages and
+timed tests from split packages. Units without timings use a hash.
 
 ## Use
 
 ### Shard a test
 
 Call `SkipUnlessInTestShard` at the start of a test, before expensive setup. It uses the
-timings of the lane that owns the test's package:
+plan of the lane that owns the test's package.
 
 ```go
 testshard.SkipUnlessInTestShard(t)
@@ -41,7 +40,7 @@ manifest run normally.
 The verifier builds each package's test binary with the lane's build tags and
 runs it from the package directory. The binaries run in sequence and append
 to the same temporary file. The verifier deduplicates entries. To print the
-unit count, run the following command from the Temporal repository root.
+unit count, run the following command from the repository root.
 
 ```sh
 go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -lane functional -list-only
@@ -53,53 +52,101 @@ seconds per binary. The timeout excludes compilation.
 
 ### Lane configuration
 
-Describe sharded CI lanes in `.github/test-shard.yml`. A lane is a set of
-packages that share one timings table. A package belongs to at most one lane. The CI
-workflow decides how many shard jobs run and sets `TESTSHARD_COUNT` for each:
+Describe sharded CI lanes in `.github/test-shard.yml`. A lane groups packages
+that share a shard count and timing table. Configure the shard count in CI.
 
 ```yaml
 lanes:
-  functional:
-    tags: [disable_grpc_modules, test_dep]
+  oss:
+    tags: [test_dep]
     packages:
-      - example.com/project/tests
+      - example.com/project/...
+    exclude:
+      - example.com/project/e2e/...
+    split: auto
 ```
 
-The optional `tags` list specifies the Go build tags for the verifier's dry run.
-Use the same tags as the lane's CI test jobs. Tags must be unique, non-empty
-strings without whitespace or commas.
+Use exact import paths in `packages` and the optional `exclude` list. A
+pattern ending in `/...` matches the prefix package and all descendants.
+Use a bare `...` to match any package. A package that matches an inclusion
+and no exclusion belongs to that lane. Looking up a package that belongs
+to multiple lanes returns an error. Packages outside all lanes run in full.
+
+Set `tags` to the build tags used by the lane's CI test jobs. The package
+lister and the verifier's dry run use these tags. Tags must be unique,
+non-empty strings without whitespace or commas.
+
+The optional `split` field controls the sharding unit:
+
+- `auto` (default) splits packages with a `tests` timing entry. Other
+  packages run as whole units.
+- `all` splits every package into individual tests.
+- `none` schedules every package as a whole unit. If a package has test
+  timings, the plan uses their sum as its weight.
 
 In sharding and list modes, tests search upward from their working directory for
 the manifest. Set `TESTSHARD_CONFIG_FILE` to use a specific path. If the search
 finds no manifest or the file at the explicit path is missing, the tests fail.
-Packages outside the manifest run in full.
 
-### Timings
+### Timings and ownership
 
-The sibling file `.github/test-shard.gen.yml` maps each package to the typical
-duration in milliseconds of its sharding units. It is generated; do not edit it:
+The optimizer writes `.github/test-shard.gen.yml` next to the manifest. Each
+package entry has exactly one of `ms` or `tests`. All recorded durations are
+positive integers in milliseconds.
 
 ```yaml
 lanes:
-  functional:
-    example.com/project/tests:
-      TestMySuite/TestSlow: 17355
+  oss:
+    example.com/project/catalog:
+      ms: 637000
+    example.com/project/internal/cli:
+      tests:
+        TestSuite/TestSlow: 17355
 ```
 
-Every shard computes the same assignment from this file: units in descending
-duration go to the least loaded shard, with ties broken by package, full test
-name, and shard index. Weights must be positive.
+The plan schedules all timed units together, heaviest first. It places each
+unit on the least-loaded shard. It breaks ties by package path, full test name,
+and lowest shard index. Each whole package runs on a single shard. Each split
+package can run on all shards, and its test binary skips tests owned by other
+shards. A unit without a usable timing goes to a shard by hashing the import
+path for a whole package or the full test name for a split package. For
+`split: all`, an `ms` entry contributes an evenly spread estimate when
+calculating shard loads.
+
+### List packages for a shard
+
+Run `list-shard-packages` from the repository root to print the sorted package
+paths for a lane and shard. It runs `go list` with the lane's tags and
+patterns, removes packages returned for the exclusion patterns, and prints
+every split package plus whole packages owned by the shard.
+
+Use `-lane` to select the lane. By default the command reads
+`TESTSHARD_INDEX` and `TESTSHARD_COUNT`. Override them with `-index` and
+`-count`. The index starts at zero. Use `-file` to override the manifest path.
+
+In a Makefile, check the package lister's status before passing its result
+to `go test`. The lister exits with status 3 and emits no package paths for
+an empty shard. Passing an empty argument list to `go test` would run tests
+in the current directory.
+
+```makefile
+test-shard:
+	packages=$$(go run go.temporal.io/testx/testshard/cmd/list-shard-packages -lane oss) && \
+	  go test -tags test_dep $$packages
+```
 
 ### Seeding a new lane
 
 1. Add the lane and its packages to `test-shard.yml`. Set `TESTSHARD_COUNT` and
    `TESTSHARD_INDEX` in CI.
-2. While the timings file is absent, the first runs shard tests by hashing their
-   full names and write the usual skip messages to the JUnit reports.
+2. When the timings file is absent, the runtime prints a notice for a
+   multi-shard lane. Whole packages are assigned by hashing their paths.
+   With `split: all`, the runtime hashes test names so the shard reports can
+   supply timings for individual tests.
 3. Run `optimize-test-sharding` after the workflow has recent successful runs.
    Commit the generated `test-shard.gen.yml`.
-4. Subsequent runs use the timings to balance the lane. With more than one
-   shard, a lane missing timings from an existing file is an error.
+4. Subsequent runs use the timings to balance the lane. For `split: all` with
+   multiple shards, an existing file with no timings for the lane is an error.
 
 ### parallelsuite package
 
@@ -111,10 +158,9 @@ func TestMySuite(t *testing.T) {
 }
 ```
 
-With the shard count and index set, it runs only the suite methods assigned to
-the current shard. The assignment uses the timing recorded for each method's
-full test name in the package's lane. Methods without a timing are assigned by
-hashing their full test names. Subtests stay with their method.
+With the shard count and index set, the suite runs methods owned by the current
+shard. Methods in a split package use their full test names. Methods in a whole
+package follow the package's owner. Subtests stay with their method.
 
 For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)`.
 

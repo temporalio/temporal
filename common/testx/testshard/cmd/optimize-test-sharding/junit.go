@@ -15,6 +15,7 @@ import (
 
 // reports collects what the JUnit reports of one run say about the tests of some packages.
 type reports struct {
+	lane lanes.Lane
 	// ran maps package, then attempt, to the recorded durations.
 	ran map[string]map[string]*attemptDurations
 	// skipped holds, by package, the names that a shard skipped because another shard owns them.
@@ -27,16 +28,12 @@ type attemptDurations struct {
 	leaves map[string]float64
 }
 
-func newReports(packages []string) *reports {
-	r := &reports{
+func newReports(lane lanes.Lane) *reports {
+	return &reports{
+		lane:    lane,
 		ran:     make(map[string]map[string]*attemptDurations),
 		skipped: make(map[string]map[string]bool),
 	}
-	for _, pkg := range packages {
-		r.ran[pkg] = make(map[string]*attemptDurations)
-		r.skipped[pkg] = make(map[string]bool)
-	}
-	return r
 }
 
 func (r *reports) addFile(path string) error {
@@ -48,10 +45,10 @@ func (r *reports) addFile(path string) error {
 		suiteName, _ := junit.SplitAttempt(suite.Name)
 		for _, tc := range suite.Testcases {
 			pkg := tc.Classname
-			if _, ok := r.ran[pkg]; !ok {
+			if !r.lane.Contains(pkg) {
 				pkg = suiteName
 			}
-			if _, ok := r.ran[pkg]; !ok {
+			if !r.lane.Contains(pkg) {
 				continue
 			}
 			if err := r.addCase(pkg, tc); err != nil {
@@ -64,6 +61,9 @@ func (r *reports) addFile(path string) error {
 
 func (r *reports) addCase(pkg string, tc junit.Testcase) error {
 	if tc.Skipped == nil {
+		if r.ran[pkg] == nil {
+			r.ran[pkg] = make(map[string]*attemptDurations)
+		}
 		return recordDuration(r.ran[pkg], tc)
 	}
 	for test, shards := range lanes.ParseSkip(tc.Skipped.Message) {
@@ -75,6 +75,9 @@ func (r *reports) addCase(pkg string, tc junit.Testcase) error {
 			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, shards)
 		}
 		r.shards = total
+		if r.skipped[pkg] == nil {
+			r.skipped[pkg] = make(map[string]bool)
+		}
 		r.skipped[pkg][test] = true
 	}
 	return nil
@@ -124,11 +127,11 @@ func (r *reports) duration(pkg, name string) (float64, bool) {
 // shards at its parent is one unit, and a test that runs on every shard is not a unit. The
 // duration is how long the shard that ran it took, and the longest attempt stands for a retried
 // test.
-func reportDurations(paths []string, packages []string) (map[testUnit]float64, int, error) {
+func reportDurations(paths []string, lane lanes.Lane) (map[testUnit]float64, int, error) {
 	if len(paths) == 0 {
 		return nil, 0, errors.New("artifact contains no JUnit XML files")
 	}
-	r := newReports(packages)
+	r := newReports(lane)
 	for _, path := range paths {
 		if err := r.addFile(path); err != nil {
 			return nil, 0, err

@@ -138,13 +138,14 @@ type laneOptions struct {
 }
 
 func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane lanes.Lane, current lanes.Timings, opts laneOptions) (lanes.Timings, bool, error) {
+	current = lane.FilterTimings(current)
 	samples := make(map[testUnit][]float64)
 	shards := 0
 	ratios := make(map[string][]float64)
 	for _, run := range runs {
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		result, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards)
+		result, err := runDurations(ctx, repo, id, opts.pattern, lane, opts.requireAllShards)
 		if opts.skipEmptyRuns && errors.Is(err, github.ErrNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
@@ -163,7 +164,7 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 			samples[unit] = append(samples[unit], seconds)
 		}
 		for variant, units := range result.variants {
-			if ratio, ok := balanceRatio(result.shards, current, units); ok {
+			if ratio, ok := balanceRatio(result.shards, lane.Split, current, units); ok {
 				ratios[variant] = append(ratios[variant], ratio)
 			}
 		}

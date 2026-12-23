@@ -9,7 +9,9 @@ var FromTestEnvUncached = fromTestEnv
 type Shard = shard
 
 // IndexForTest reports the shard assigned to a test by its full name.
-var IndexForTest = shard.testIndex
+func IndexForTest(s Shard, name string) int {
+	return s.plan.Shard(s.pkg, name)
+}
 
 // AlreadySelected checks selection for any test name, including names of finished tests.
 var AlreadySelected = alreadySelected
@@ -20,5 +22,5 @@ var SkipUnlessInShardForTest = shard.skipUnlessInShard
 // ShardWith returns the shard that fromTestEnv builds for a lane with the timings.
 // Tests use it to construct expected shards independently of the environment.
 func ShardWith(index, total int, pkg string, timings lanes.Timings) Shard {
-	return shard{index: index, total: total, pkg: pkg, assigner: lanes.NewAssigner(total, timings)}
+	return shard{index: index, total: total, pkg: pkg, plan: lanes.NewPlan(total, lanes.SplitAuto, timings)}
 }

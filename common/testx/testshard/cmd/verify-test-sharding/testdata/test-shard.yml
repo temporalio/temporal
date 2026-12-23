@@ -2,4 +2,5 @@ lanes:
   functional:
     tags: [test_dep]
     packages:
-      - example.com/lane
+      - example.com/lane/...
+    exclude: [example.com/lane/ignored/...]

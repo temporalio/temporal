@@ -47,7 +47,7 @@ func (s *verifySuite) TestRunOffline() {
 			file := filepath.Join("testdata", "test-shard.yml")
 			args := []string{"-file", file, "-lane", "functional", "-run", "offline"}
 			list := func(_ context.Context, lane lanes.Lane, configFile string, timeout time.Duration) (map[string]map[string]bool, error) {
-				s.Equal(lanes.Lane{Packages: []string{"example.com/lane"}, Tags: []string{"test_dep"}}, lane)
+				s.Equal(lanes.Lane{Packages: []string{"example.com/lane/..."}, Exclude: []string{"example.com/lane/ignored/..."}, Tags: []string{"test_dep"}}, lane)
 				s.Equal(file, configFile)
 				s.Equal(10*time.Second, timeout)
 				return map[string]map[string]bool{"example.com/lane": tt.units}, nil
@@ -123,7 +123,7 @@ func (s *verifySuite) TestProblemLimit() {
 	for i := range shards {
 		shards[i].name = fmt.Sprintf("shard-%02d", len(shards)-1-i)
 	}
-	s.ErrorIs(printVerification(&output, "variant", shards, nil, nil), errVerification)
+	s.ErrorIs(printVerification(&output, "variant", shards, lanes.Lane{}, nil), errVerification)
 	s.Equal(50, strings.Count(output.String(), "did not shard"))
 	s.Contains(output.String(), `variant:
   shard "shard-00" did not shard`)

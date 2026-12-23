@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
@@ -20,43 +21,56 @@ type testUnit struct {
 // durations, with the hash placing tests that they do not know, so that a table that has
 // only fallen a little behind the tests is left alone.
 func updateTimings(name string, lane lanes.Lane, shards int, current lanes.Timings, samples map[testUnit][]float64, threshold float64) (lanes.Timings, bool, error) {
-	pkgs := make(map[string]bool)
-	for _, pkg := range lane.Packages {
-		pkgs[pkg] = true
-	}
 	timings := make(lanes.Timings)
 	for unit, durations := range samples {
-		if !pkgs[unit.pkg] {
-			continue
+		if lane.Contains(unit.pkg) {
+			recordTest(timings, unit, median(durations))
 		}
-		if timings[unit.pkg] == nil {
-			timings[unit.pkg] = make(map[string]int64)
-		}
-		timings[unit.pkg][unit.name] = max(1, int64(math.Round(median(durations)*1000)))
 	}
 	// Samples from before and after a change of the sharding units can hold both a unit and one
 	// nested in it. The outer unit's duration includes the inner one, and at run time the inner
 	// test follows its parent.
-	for _, units := range timings {
-		pruneNestedUnits(units)
+	for _, timing := range timings {
+		pruneNestedUnits(timing.Tests)
 	}
-	for _, pkg := range lane.Packages {
-		if len(timings[pkg]) == 0 {
-			return nil, false, fmt.Errorf("no test durations for package %q", pkg)
+	for pkg, timing := range current {
+		if lane.Contains(pkg) && timing.MS > 0 && !timings.IsSplit(pkg) {
+			timings[pkg] = timing
 		}
 	}
-	newMax := slices.Max(lanes.NewAssigner(shards, timings).Loads(timings))
+	if err := checkDurations(lane, timings); err != nil {
+		return nil, false, err
+	}
+	newMax := slices.Max(lanes.NewPlan(shards, lane.Split, timings).Loads(timings))
 	if len(current) == 0 {
 		log.Printf("%s: new timings (busiest shard %.1fs)", name, float64(newMax)/1000)
 		return timings, true, nil
 	}
-	oldMax := slices.Max(lanes.NewAssigner(shards, current).Loads(timings))
+	oldMax := slices.Max(lanes.NewPlan(shards, lane.Split, current).Loads(timings))
 	if oldMax == 0 || newMax >= oldMax || float64(oldMax-newMax)/float64(oldMax) < threshold {
 		log.Printf("%s: keeping the timings (busiest shard %.1fs)", name, float64(oldMax)/1000)
 		return current, false, nil
 	}
 	log.Printf("%s: new timings (busiest shard %.1fs → %.1fs)", name, float64(oldMax)/1000, float64(newMax)/1000)
 	return timings, true, nil
+}
+
+func checkDurations(lane lanes.Lane, timings lanes.Timings) error {
+	for _, pkg := range lane.Packages {
+		if !strings.Contains(pkg, "...") && lane.Contains(pkg) && timings.WholeMs(pkg) == 0 && len(timings.Tests(pkg)) == 0 {
+			return fmt.Errorf("no test durations for package %q", pkg)
+		}
+	}
+	return nil
+}
+
+func recordTest(timings lanes.Timings, unit testUnit, seconds float64) {
+	tests := timings.Tests(unit.pkg)
+	if tests == nil {
+		tests = make(map[string]int64)
+		timings[unit.pkg] = lanes.PackageTiming{Tests: tests}
+	}
+	tests[unit.name] = max(1, int64(math.Round(seconds*1000)))
 }
 
 func pruneNestedUnits[V any](units map[string]V) {
@@ -83,18 +97,15 @@ func median(values []float64) float64 {
 // balanceRatio returns how much busier the busiest shard is than the average one, when the units
 // with the given durations in seconds are assigned by the timings. A ratio of 1 is a perfect
 // balance. It reports false when there are no timings or no durations to judge.
-func balanceRatio(shards int, timings lanes.Timings, units map[testUnit]float64) (float64, bool) {
+func balanceRatio(shards int, mode lanes.SplitMode, timings lanes.Timings, units map[testUnit]float64) (float64, bool) {
 	if len(timings) == 0 || len(units) == 0 || shards < 1 {
 		return 0, false
 	}
 	observed := make(lanes.Timings)
 	for unit, seconds := range units {
-		if observed[unit.pkg] == nil {
-			observed[unit.pkg] = make(map[string]int64)
-		}
-		observed[unit.pkg][unit.name] = max(1, int64(math.Round(seconds*1000)))
+		recordTest(observed, unit, seconds)
 	}
-	loads := lanes.NewAssigner(shards, timings).Loads(observed)
+	loads := lanes.NewPlan(shards, mode, timings).Loads(observed)
 	var sum int64
 	for _, load := range loads {
 		sum += load
