@@ -435,11 +435,6 @@ func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) {
 	dispatchTime := a.reissueDispatch(ctx, attempt)
 	attempt.DispatchTime = timestamppb.New(dispatchTime)
-	a.addScheduleToStartTask(ctx, attempt, dispatchTime)
-}
-
-// addScheduleToStartTask issues the ScheduleToStart timeout for an attempt dispatched at dispatchTime.
-func (a *Activity) addScheduleToStartTask(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState, dispatchTime time.Time) {
 	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
 		ctx.AddTask(
 			a,

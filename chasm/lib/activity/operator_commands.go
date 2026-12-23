@@ -99,15 +99,7 @@ func (a *Activity) UpdateActivityExecutionOptions(
 	}
 
 	if a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED {
-		dispatchTime := attempt.GetDispatchTime()
-		if dispatchTime != nil && !hasStartDelayInMask && !dispatchTime.AsTime().After(ctx.Now(a)) {
-			// Like legacy workflow activities, an options update keeps an already dispatched attempt's
-			// scheduled time and ScheduleToStart anchor; it only replaces the dispatch task.
-			a.reissueDispatch(ctx, attempt)
-			a.addScheduleToStartTask(ctx, attempt, dispatchTime.AsTime())
-		} else {
-			a.reissueDispatchAndScheduleToStart(ctx, attempt)
-		}
+		a.reissueDispatchAndScheduleToStart(ctx, attempt)
 	}
 
 	metricsHandler := a.enrichedMetricsHandler(ctx, metrics.ActivityUpdateOptionsScope)

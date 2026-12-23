@@ -1035,35 +1035,6 @@ func (s *activityParityTestSuite) TestLegacyUpdateReplacesRetryPolicy() {
 	}
 }
 
-// Updating the options of a scheduled activity does not move the scheduled time of its current attempt.
-func (s *activityParityTestSuite) TestUpdateKeepsCurrentAttemptScheduledTime() {
-	env := newActivityParityEnv(s.T())
-	check := func(t *testing.T, cfg activityConfig) {
-		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
-		_, err := env.FrontendClient().UpdateActivityExecutionOptions(
-			a.testContext(),
-			&workflowservice.UpdateActivityExecutionOptionsRequest{
-				Namespace:       env.Namespace().String(),
-				WorkflowId:      a.workflowID,
-				RunId:           a.runID,
-				ActivityId:      a.activityID,
-				ActivityOptions: &activitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(time.Hour)},
-				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"heartbeat_timeout"}},
-			},
-		)
-		require.NoError(t, err)
-		task := a.pollForTask(t, activityDriverTimeout)
-		require.NotNil(t, task)
-		protorequire.ProtoEqual(t, a.scheduledEventTime(t, a.runID), task.GetCurrentAttemptScheduledTime())
-	}
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		check(s.T(), activityConfig{MaxAttempts: 1})
-	})
-	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
-		check(s.T(), activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}})
-	})
-}
-
 // A workflow reset that recreates a scheduled activity keeps its original schedule time: workers see
 // the original scheduled time, and the ScheduleToClose deadline does not move.
 func (s *activityParityTestSuite) TestWorkflowResetKeepsActivityScheduleTime() {
