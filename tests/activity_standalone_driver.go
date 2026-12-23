@@ -16,6 +16,7 @@ import (
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm/lib/activity/model"
@@ -280,6 +281,11 @@ func saaActivityInfo(i *activitypb.ActivityExecutionInfo) activityInfo {
 		NextAttemptScheduleTimeSet: i.GetNextAttemptScheduleTime() != nil,
 		LastHeartbeatDetails:       activityMarshalPayloads(i.GetHeartbeatDetails()),
 	}
+}
+
+// lastFailure is the failure retained by the activity.
+func (a *saaHandle) lastFailure(t require.TestingT) *failurepb.Failure {
+	return a.describe(t).GetInfo().GetLastFailure()
 }
 
 func (a *saaHandle) respondCanceledByID() error {
