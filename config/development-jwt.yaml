@@ -66,6 +66,12 @@ global:
   authorization:
     authorizer: "default"
     claimMapper: "default"
+    # Optional exact, case-sensitive JWT issuer allowlist. An empty list skips this check.
+    # Configure key sources you trust to sign for the allowed issuers.
+    # allowedIssuers:
+    #   - "https://issuer.example.com"
+    # Require a valid exp claim. Tokens with an expired exp are rejected either way.
+    # requireExpiration: true
     jwtKeyProvider:
       keySourceURIs:
         - "file:///tmp/temporal-jwt-test/.well-known/jwks.json"

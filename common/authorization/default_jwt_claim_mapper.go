@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -24,10 +25,11 @@ const (
 	permissionAdmin             = "admin"
 )
 
-// Default claim mapper that gives system level admin permission to everybody
 type defaultJWTClaimMapper struct {
 	keyProvider          TokenKeyProvider
 	logger               log.Logger
+	allowedIssuers       []string
+	requireExpiration    bool
 	permissionsClaimName string
 	permissionsRegex     *regexp.Regexp
 	matchNamespaceIndex  int
@@ -64,6 +66,8 @@ func NewDefaultJWTClaimMapper(provider TokenKeyProvider, cfg *config.Authorizati
 	return &defaultJWTClaimMapper{
 		keyProvider:          provider,
 		logger:               logger,
+		allowedIssuers:       slices.Clone(cfg.AllowedIssuers),
+		requireExpiration:    cfg.RequireExpiration,
 		permissionsClaimName: claimName,
 		permissionsRegex:     permissionsRegex,
 		matchNamespaceIndex:  namespaceIndex,
@@ -93,6 +97,14 @@ func (a *defaultJWTClaimMapper) GetClaims(authInfo *AuthInfo) (*Claims, error) {
 	jwtClaims, err := parseJWTWithAudience(parts[1], a.keyProvider, authInfo.Audience)
 	if err != nil {
 		return nil, err
+	}
+	if len(a.allowedIssuers) > 0 && !slices.ContainsFunc(a.allowedIssuers, func(issuer string) bool {
+		return jwtClaims.VerifyIssuer(issuer, true)
+	}) {
+		return nil, serviceerror.NewPermissionDenied("issuer mismatch", "")
+	}
+	if a.requireExpiration && !jwtClaims.VerifyExpiresAt(jwt.TimeFunc().Unix(), true) {
+		return nil, serviceerror.NewPermissionDenied("a valid expiration claim is required", "")
 	}
 	subject, ok := jwtClaims[headerSubject].(string)
 	if !ok {
