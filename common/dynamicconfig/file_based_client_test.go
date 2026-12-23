@@ -66,6 +66,40 @@ func (s *fileBasedClientSuite) TestGetValue() {
 	}, cvs)
 }
 
+func (s *fileBasedClientSuite) TestDumpAfterUpdate() {
+	t := s.T()
+	reader := dynamicconfig.NewMockFileReader(gomock.NewController(t))
+	initialModTime := time.Unix(1, 0)
+	reader.EXPECT().GetModTime().Return(initialModTime, nil).Times(2)
+	reader.EXPECT().ReadFile().Return([]byte("old-key: [{value: true}]"), nil)
+
+	doneCh := make(chan any)
+	t.Cleanup(func() { close(doneCh) })
+	client, err := dynamicconfig.NewFileBasedClientWithReader(
+		reader,
+		&dynamicconfig.FileBasedClientConfig{PollInterval: time.Hour},
+		log.NewNoopLogger(),
+		doneCh,
+		metrics.NoopMetricsHandler,
+	)
+	require.NoError(t, err)
+
+	initialKey := dynamicconfig.MakeKey("old-key")
+	initialDump := client.Dump()
+	require.Equal(t, dynamicconfig.ConfigValueMap{initialKey: {{Value: true}}}, initialDump)
+	delete(initialDump, initialKey)
+	require.Equal(t, []dynamicconfig.ConstrainedValue{{Value: true}}, client.GetValue(initialKey))
+
+	reader.EXPECT().GetModTime().Return(initialModTime.Add(time.Second), nil)
+	reader.EXPECT().ReadFile().Return([]byte("new-key: [{value: false, constraints: {namespace: team-a}}]"), nil)
+	require.NoError(t, client.Update())
+	require.Equal(t, dynamicconfig.ConfigValueMap{
+		dynamicconfig.MakeKey("new-key"): {
+			{Constraints: dynamicconfig.Constraints{Namespace: "team-a"}, Value: false},
+		},
+	}, client.Dump())
+}
+
 func (s *fileBasedClientSuite) TestGetValue_NonExistKey() {
 	cvs := s.client.GetValue(dynamicconfig.MakeKey(unknownKey))
 	s.Nil(cvs)

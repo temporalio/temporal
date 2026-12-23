@@ -4,6 +4,7 @@ package dynamicconfig
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 )
 
 var _ Client = (*FileBasedClient)(nil)
+var _ ConfigValueMapProvider = (*FileBasedClient)(nil)
 var _ NotifyingClient = (*FileBasedClient)(nil)
 
 const (
@@ -119,6 +121,11 @@ func (fc *FileBasedClient) getMetricsHandler() metrics.Handler {
 func (fc *FileBasedClient) GetValue(key Key) []ConstrainedValue {
 	values := fc.values.Load().(ConfigValueMap) // nolint:revive // unchecked-type-assertion
 	return values[key]
+}
+
+func (fc *FileBasedClient) Dump() ConfigValueMap {
+	values := fc.values.Load().(ConfigValueMap) // nolint:revive // unchecked-type-assertion
+	return maps.Clone(values)
 }
 
 func (fc *FileBasedClient) init() error {

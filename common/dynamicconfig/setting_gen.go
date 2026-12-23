@@ -3,6 +3,7 @@
 package dynamicconfig
 
 import (
+	"reflect"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -59,6 +60,29 @@ var constraintCombinations = [...][]constraintFields{
 		fieldChasmTaskType,
 		0,
 	},
+}
+
+func (p Precedence) ConstraintDescription() string {
+	switch p {
+	case PrecedenceGlobal:
+		return "[]Constraints{{}}"
+	case PrecedenceNamespace:
+		return "[]Constraints{{Namespace: namespace}, {}}"
+	case PrecedenceNamespaceID:
+		return "[]Constraints{{NamespaceID: namespaceID.String()}, {}}"
+	case PrecedenceTaskQueue:
+		return "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}"
+	case PrecedenceShardID:
+		return "[]Constraints{{ShardID: shardID}, {}}"
+	case PrecedenceTaskType:
+		return "[]Constraints{{TaskType: taskType}, {}}"
+	case PrecedenceDestination:
+		return "[]Constraints{{Namespace: namespace, Destination: destination}, {Destination: destination}, {Namespace: namespace}, {}}"
+	case PrecedenceChasmTaskType:
+		return "[]Constraints{{ChasmTaskType: chasmTaskType}, {}}"
+	default:
+		return ""
+	}
 }
 
 type GlobalBoolSetting = GlobalTypedSetting[bool]
@@ -925,6 +949,7 @@ func NewGlobalTypedSettingWithConstrainedDefault[T any](key string, convert func
 
 func (s GlobalTypedSetting[T]) Key() Key               { return s.key }
 func (s GlobalTypedSetting[T]) Precedence() Precedence { return PrecedenceGlobal }
+func (s GlobalTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s GlobalTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -932,9 +957,20 @@ func (s GlobalTypedSetting[T]) Validate(v any) error {
 
 func (s GlobalTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s GlobalTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceGlobal }
+func (s GlobalTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s GlobalTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s GlobalTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)()
+}
+
+func (s GlobalTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)()
 }
 
 func (s GlobalTypedSetting[T]) WithDefault(v T) GlobalTypedSetting[T] {
@@ -1061,6 +1097,7 @@ func NewNamespaceTypedSettingWithConstrainedDefault[T any](key string, convert f
 
 func (s NamespaceTypedSetting[T]) Key() Key               { return s.key }
 func (s NamespaceTypedSetting[T]) Precedence() Precedence { return PrecedenceNamespace }
+func (s NamespaceTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s NamespaceTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1068,9 +1105,20 @@ func (s NamespaceTypedSetting[T]) Validate(v any) error {
 
 func (s NamespaceTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s NamespaceTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceNamespace }
+func (s NamespaceTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s NamespaceTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s NamespaceTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace)
+}
+
+func (s NamespaceTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace)
 }
 
 func (s NamespaceTypedSetting[T]) WithDefault(v T) NamespaceTypedSetting[T] {
@@ -1197,6 +1245,7 @@ func NewNamespaceIDTypedSettingWithConstrainedDefault[T any](key string, convert
 
 func (s NamespaceIDTypedSetting[T]) Key() Key               { return s.key }
 func (s NamespaceIDTypedSetting[T]) Precedence() Precedence { return PrecedenceNamespaceID }
+func (s NamespaceIDTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s NamespaceIDTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1204,9 +1253,20 @@ func (s NamespaceIDTypedSetting[T]) Validate(v any) error {
 
 func (s NamespaceIDTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s NamespaceIDTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceNamespaceID }
+func (s NamespaceIDTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s NamespaceIDTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s NamespaceIDTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(namespace.ID(constraints.NamespaceID))
+}
+
+func (s NamespaceIDTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(namespace.ID(constraints.NamespaceID))
 }
 
 func (s NamespaceIDTypedSetting[T]) WithDefault(v T) NamespaceIDTypedSetting[T] {
@@ -1333,6 +1393,7 @@ func NewTaskQueueTypedSettingWithConstrainedDefault[T any](key string, convert f
 
 func (s TaskQueueTypedSetting[T]) Key() Key               { return s.key }
 func (s TaskQueueTypedSetting[T]) Precedence() Precedence { return PrecedenceTaskQueue }
+func (s TaskQueueTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s TaskQueueTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1340,9 +1401,20 @@ func (s TaskQueueTypedSetting[T]) Validate(v any) error {
 
 func (s TaskQueueTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s TaskQueueTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceTaskQueue }
+func (s TaskQueueTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s TaskQueueTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s TaskQueueTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.TaskQueueName, constraints.TaskQueueType)
+}
+
+func (s TaskQueueTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.TaskQueueName, constraints.TaskQueueType)
 }
 
 func (s TaskQueueTypedSetting[T]) WithDefault(v T) TaskQueueTypedSetting[T] {
@@ -1493,6 +1565,7 @@ func NewShardIDTypedSettingWithConstrainedDefault[T any](key string, convert fun
 
 func (s ShardIDTypedSetting[T]) Key() Key               { return s.key }
 func (s ShardIDTypedSetting[T]) Precedence() Precedence { return PrecedenceShardID }
+func (s ShardIDTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s ShardIDTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1500,9 +1573,20 @@ func (s ShardIDTypedSetting[T]) Validate(v any) error {
 
 func (s ShardIDTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s ShardIDTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceShardID }
+func (s ShardIDTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s ShardIDTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s ShardIDTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ShardID)
+}
+
+func (s ShardIDTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ShardID)
 }
 
 func (s ShardIDTypedSetting[T]) WithDefault(v T) ShardIDTypedSetting[T] {
@@ -1629,6 +1713,7 @@ func NewTaskTypeTypedSettingWithConstrainedDefault[T any](key string, convert fu
 
 func (s TaskTypeTypedSetting[T]) Key() Key               { return s.key }
 func (s TaskTypeTypedSetting[T]) Precedence() Precedence { return PrecedenceTaskType }
+func (s TaskTypeTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s TaskTypeTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1636,9 +1721,20 @@ func (s TaskTypeTypedSetting[T]) Validate(v any) error {
 
 func (s TaskTypeTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s TaskTypeTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceTaskType }
+func (s TaskTypeTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s TaskTypeTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s TaskTypeTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.TaskType)
+}
+
+func (s TaskTypeTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.TaskType)
 }
 
 func (s TaskTypeTypedSetting[T]) WithDefault(v T) TaskTypeTypedSetting[T] {
@@ -1765,6 +1861,7 @@ func NewDestinationTypedSettingWithConstrainedDefault[T any](key string, convert
 
 func (s DestinationTypedSetting[T]) Key() Key               { return s.key }
 func (s DestinationTypedSetting[T]) Precedence() Precedence { return PrecedenceDestination }
+func (s DestinationTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s DestinationTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1772,9 +1869,20 @@ func (s DestinationTypedSetting[T]) Validate(v any) error {
 
 func (s DestinationTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s DestinationTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceDestination }
+func (s DestinationTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s DestinationTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s DestinationTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.Destination)
+}
+
+func (s DestinationTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.Destination)
 }
 
 func (s DestinationTypedSetting[T]) WithDefault(v T) DestinationTypedSetting[T] {
@@ -1921,6 +2029,7 @@ func NewChasmTaskTypeTypedSettingWithConstrainedDefault[T any](key string, conve
 
 func (s ChasmTaskTypeTypedSetting[T]) Key() Key               { return s.key }
 func (s ChasmTaskTypeTypedSetting[T]) Precedence() Precedence { return PrecedenceChasmTaskType }
+func (s ChasmTaskTypeTypedSetting[T]) ValueType() reflect.Type { return reflect.TypeFor[T]() }
 func (s ChasmTaskTypeTypedSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
@@ -1928,9 +2037,20 @@ func (s ChasmTaskTypeTypedSetting[T]) Validate(v any) error {
 
 func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) Key() Key               { return s.key }
 func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) Precedence() Precedence { return PrecedenceChasmTaskType }
+func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
+	return reflect.TypeFor[T]()
+}
 func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s ChasmTaskTypeTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ChasmTaskType)
+}
+
+func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ChasmTaskType)
 }
 
 func (s ChasmTaskTypeTypedSetting[T]) WithDefault(v T) ChasmTaskTypeTypedSetting[T] {
@@ -2008,4 +2128,3 @@ func GetTypedPropertyFnFilteredByChasmTaskType[T any](value T) TypedPropertyFnWi
 		return value
 	}
 }
-

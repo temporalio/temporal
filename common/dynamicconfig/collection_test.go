@@ -90,6 +90,291 @@ func (s *collectionSuite) TestGetIntPropertyFilteredByNamespace() {
 	s.Equal(50, value(namespace))
 }
 
+func (s *collectionSuite) TestDumpConfiguredValues() {
+	key := dynamicconfig.MakeKey("unregistered-dump-key")
+	configured := []dynamicconfig.ConstrainedValue{
+		{Constraints: dynamicconfig.Constraints{Namespace: "team-a"}, Value: 42},
+		{Value: 10},
+	}
+	testCases := []struct {
+		name    string
+		client  dynamicconfig.Client
+		want    dynamicconfig.ConfigValueMap
+		wantErr string
+	}{
+		{
+			name:   "empty client",
+			client: dynamicconfig.NewNoopClient(),
+			want:   dynamicconfig.ConfigValueMap{},
+		},
+		{
+			name:   "configured unregistered key",
+			client: dynamicconfig.StaticClient{key: configured},
+			want:   dynamicconfig.ConfigValueMap{key: configured},
+		},
+		{
+			name:    "unsupported client",
+			client:  s.client,
+			wantErr: "dynamic config client does not support dumping configured values",
+		},
+	}
+	for _, testCase := range testCases {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			collection := dynamicconfig.NewCollection(testCase.client, log.NewNoopLogger())
+			got, err := collection.DumpConfiguredValues()
+			if testCase.wantErr != "" {
+				require.EqualError(t, err, testCase.wantErr)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, testCase.want, got)
+		})
+	}
+}
+
+type configValueClientFunc func(dynamicconfig.Key) []dynamicconfig.ConstrainedValue
+
+func (f configValueClientFunc) GetValue(key dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+	return f(key)
+}
+
+func (s *collectionSuite) TestGetEffectiveValue() {
+	normalSetting := dynamicconfig.NewNamespaceIntSetting("effective-resolution", 10, "")
+	constrainedDefaultSetting := dynamicconfig.NewNamespaceIntSettingWithConstrainedDefault(
+		"effective-constrained-default",
+		[]dynamicconfig.TypedConstrainedValue[int]{
+			{Constraints: dynamicconfig.Constraints{Namespace: "special"}, Value: 34},
+			{Value: 10},
+		},
+		"",
+	)
+	registeredDefaultSetting := dynamicconfig.NewGlobalIntSetting("effective-registered-default", 10, "")
+	singleReadSetting := dynamicconfig.NewGlobalIntSetting("effective-single-read", 0, "")
+	conversions := 0
+	conversionSetting := dynamicconfig.NewGlobalTypedSettingWithConverter(
+		"effective-isolated-conversion-cache",
+		func(value any) (int, error) {
+			conversions++
+			return value.(int), nil
+		},
+		0,
+		"",
+	)
+
+	s.Run("all precedences and value types", func() {
+		testCases := []struct {
+			name             string
+			setting          dynamicconfig.GenericSetting
+			constraints      dynamicconfig.Constraints
+			queryConstraints dynamicconfig.Constraints
+			configuredValue  any
+		}{
+			{
+				name:            "global bool",
+				setting:         dynamicconfig.NewGlobalBoolSetting("effective-global", false, ""),
+				configuredValue: true,
+			},
+			{
+				name:        "namespace int with unused constraint",
+				setting:     dynamicconfig.NewNamespaceIntSetting("effective-namespace", 1, ""),
+				constraints: dynamicconfig.Constraints{Namespace: "namespace"},
+				queryConstraints: dynamicconfig.Constraints{
+					Namespace: "namespace", TaskQueueName: "unused-task-queue",
+				},
+				configuredValue: 2,
+			},
+			{
+				name:            "namespace ID float",
+				setting:         dynamicconfig.NewNamespaceIDFloatSetting("effective-namespace-id", 1, ""),
+				constraints:     dynamicconfig.Constraints{NamespaceID: "namespace-id"},
+				configuredValue: 2.5,
+			},
+			{
+				name:    "task queue string",
+				setting: dynamicconfig.NewTaskQueueStringSetting("effective-task-queue", "default", ""),
+				constraints: dynamicconfig.Constraints{
+					Namespace: "namespace", TaskQueueName: "task-queue", TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				},
+				configuredValue: "configured",
+			},
+			{
+				name:            "shard ID duration",
+				setting:         dynamicconfig.NewShardIDDurationSetting("effective-shard-id", time.Second, ""),
+				constraints:     dynamicconfig.Constraints{ShardID: 123},
+				configuredValue: 2 * time.Second,
+			},
+			{
+				name:            "task type map",
+				setting:         dynamicconfig.NewTaskTypeMapSetting("effective-task-type", nil, ""),
+				constraints:     dynamicconfig.Constraints{TaskType: enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK},
+				configuredValue: map[string]any{"value": "configured"},
+			},
+			{
+				name:    "destination typed",
+				setting: dynamicconfig.NewDestinationTypedSetting("effective-destination", []string{"default"}, ""),
+				constraints: dynamicconfig.Constraints{
+					Namespace: "namespace", Destination: "destination",
+				},
+				configuredValue: []string{"configured"},
+			},
+			{
+				name:            "CHASM task type",
+				setting:         dynamicconfig.NewChasmTaskTypeIntSetting("effective-chasm-task-type", 1, ""),
+				constraints:     dynamicconfig.Constraints{ChasmTaskType: "task-type"},
+				configuredValue: 2,
+			},
+		}
+
+		for _, testCase := range testCases {
+			s.Run(testCase.name, func() {
+				s.client.Set(testCase.setting.Key().String(), []dynamicconfig.ConstrainedValue{
+					{Constraints: testCase.constraints, Value: testCase.configuredValue},
+				})
+				queryConstraints := testCase.queryConstraints
+				if queryConstraints == (dynamicconfig.Constraints{}) {
+					queryConstraints = testCase.constraints
+				}
+				value, _, err := s.cln.GetEffectiveValue(testCase.setting.Key(), queryConstraints)
+				s.Require().NoError(err)
+				s.Require().Equal(testCase.configuredValue, value)
+			})
+		}
+	})
+
+	s.Run("normal setting resolution", func() {
+		s.client.Set(normalSetting.Key().String(), []dynamicconfig.ConstrainedValue{
+			{Constraints: dynamicconfig.Constraints{Namespace: "configured"}, Value: 50},
+			{Value: 20},
+		})
+
+		for _, testCase := range []struct {
+			namespace string
+			expected  int
+		}{
+			{namespace: "configured", expected: 50},
+			{namespace: "other", expected: 20},
+		} {
+			value, _, err := s.cln.GetEffectiveValue(normalSetting.Key(), dynamicconfig.Constraints{Namespace: testCase.namespace})
+			s.Require().NoError(err)
+			s.Require().Equal(testCase.expected, value)
+		}
+
+		s.client.Set(normalSetting.Key().String(), nil)
+		value, _, err := s.cln.GetEffectiveValue(normalSetting.Key(), dynamicconfig.Constraints{Namespace: "configured"})
+		s.Require().NoError(err)
+		s.Require().Equal(10, value)
+	})
+
+	s.Run("constrained default resolution", func() {
+		s.client.Set(constrainedDefaultSetting.Key().String(), []dynamicconfig.ConstrainedValue{
+			{Constraints: dynamicconfig.Constraints{Namespace: "configured"}, Value: 50},
+			{Value: 20},
+		})
+
+		for _, testCase := range []struct {
+			namespace string
+			expected  int
+		}{
+			{namespace: "configured", expected: 50},
+			{namespace: "special", expected: 34},
+			{namespace: "other", expected: 20},
+		} {
+			value, _, err := s.cln.GetEffectiveValue(constrainedDefaultSetting.Key(), dynamicconfig.Constraints{Namespace: testCase.namespace})
+			s.Require().NoError(err)
+			s.Require().Equal(testCase.expected, value)
+		}
+
+		s.client.Set(constrainedDefaultSetting.Key().String(), nil)
+		value, _, err := s.cln.GetEffectiveValue(constrainedDefaultSetting.Key(), dynamicconfig.Constraints{Namespace: "other"})
+		s.Require().NoError(err)
+		s.Require().Equal(10, value)
+	})
+
+	s.Run("unknown key", func() {
+		_, _, err := s.cln.GetEffectiveValue(dynamicconfig.MakeKey(unknownKey), dynamicconfig.Constraints{})
+		s.Require().EqualError(err, `unregistered dynamic config key "unknownkey"`)
+	})
+
+	s.Run("uses registered default", func() {
+		value, _, err := s.cln.GetEffectiveValue(registeredDefaultSetting.Key(), dynamicconfig.Constraints{})
+		s.Require().NoError(err)
+		s.Equal(10, value)
+		s.Equal(20, registeredDefaultSetting.WithDefault(20).Get(s.cln)())
+	})
+
+	s.Run("reads configured values once", func() {
+		configured := []dynamicconfig.ConstrainedValue{{Value: 42}}
+		reads := 0
+		client := configValueClientFunc(func(key dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+			s.Equal(singleReadSetting.Key(), key)
+			reads++
+			if reads == 1 {
+				return configured
+			}
+			return []dynamicconfig.ConstrainedValue{{Value: 99}}
+		})
+		collection := dynamicconfig.NewCollection(client, log.NewNoopLogger())
+
+		value, values, err := collection.GetEffectiveValue(singleReadSetting.Key(), dynamicconfig.Constraints{})
+		s.Require().NoError(err)
+		s.Equal(1, reads)
+		s.Equal(configured, values)
+		s.Equal(42, value)
+	})
+
+	s.Run("keeps runtime conversion cache isolated", func() {
+		configured := []dynamicconfig.ConstrainedValue{{Value: 42}}
+		s.client.Set(conversionSetting.Key().String(), configured)
+
+		value, _, err := s.cln.GetEffectiveValue(conversionSetting.Key(), dynamicconfig.Constraints{})
+		s.Require().NoError(err)
+		s.Equal(42, value)
+		s.Equal(1, conversions)
+
+		runtimeGetter := conversionSetting.Get(s.cln)
+		s.Equal(42, runtimeGetter())
+		s.Equal(2, conversions)
+
+		value, values, err := s.cln.GetEffectiveValue(conversionSetting.Key(), dynamicconfig.Constraints{})
+		s.Require().NoError(err)
+		s.Equal(42, value)
+		s.Equal(configured, values)
+		s.Equal(3, conversions)
+
+		s.Equal(42, runtimeGetter())
+		s.Equal(3, conversions)
+	})
+}
+
+func (s *collectionSuite) TestDescribeSetting() {
+	setting := dynamicconfig.NewTaskQueueBoolSetting("describe-task-queue", false, "")
+
+	description, err := s.cln.DescribeSetting(setting.Key())
+	s.Require().NoError(err)
+	s.Equal("bool", description.ValueType)
+	s.Equal(
+		"[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, "+
+			"{Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, "+
+			"{Namespace: namespace}, {}}",
+		description.ConstraintDescription,
+	)
+}
+
+func (s *collectionSuite) TestDescribeSettingNilDefault() {
+	setting := dynamicconfig.NewGlobalTypedSettingWithConverter[*int](
+		"describe-nil-default",
+		func(any) (*int, error) { return nil, nil },
+		nil,
+		"",
+	)
+
+	description, err := s.cln.DescribeSetting(setting.Key())
+	s.Require().NoError(err)
+	s.Equal("*int", description.ValueType)
+}
+
 func (s *collectionSuite) TestGetStringPropertyFnFilteredByNamespace() {
 	ns := "testNamespace"
 	setting := dynamicconfig.NewNamespaceStringSetting(testGetStringPropertyFilteredByNamespaceKey, "abc", "")
