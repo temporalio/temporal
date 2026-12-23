@@ -208,38 +208,42 @@ func formatVerboseDynamicConfigValue(
 			}
 		}
 	}
-	constraintsYAML, err := yaml.Marshal(constraints)
+	effectiveValue, err := decodeDynamicConfigYAML(response.GetValue())
 	if err != nil {
-		return "", fmt.Errorf("unable to encode query constraints: %w", err)
+		return "", fmt.Errorf("unable to decode effective value: %w", err)
 	}
-
-	var output strings.Builder
-	fmt.Fprintf(&output, "key: %s\n", key)
-	writeDynamicConfigYAMLField(&output, "queryConstraints", string(constraintsYAML))
-	fmt.Fprintf(
-		&output,
-		"constraintDescription: '%s'\n",
-		strings.ReplaceAll(formatConstraintDescriptionForYAML(response.GetConstraintDescription()), "'", "''"),
-	)
-	writeDynamicConfigYAMLField(&output, "effectiveValue", string(response.GetValue()))
-	writeDynamicConfigYAMLField(&output, "constrainedValues", string(response.GetConstrainedValues()))
-	return output.String(), nil
+	constrainedValues, err := decodeDynamicConfigYAML(response.GetConstrainedValues())
+	if err != nil {
+		return "", fmt.Errorf("unable to decode configured values: %w", err)
+	}
+	output, err := yaml.Marshal(struct {
+		Key                   string         `yaml:"key"`
+		QueryConstraints      map[string]any `yaml:"queryConstraints"`
+		ConstraintDescription string         `yaml:"constraintDescription"`
+		EffectiveValue        yaml.Node      `yaml:"effectiveValue"`
+		ConstrainedValues     yaml.Node      `yaml:"constrainedValues"`
+	}{
+		Key:                   key,
+		QueryConstraints:      constraints,
+		ConstraintDescription: formatConstraintDescriptionForYAML(response.GetConstraintDescription()),
+		EffectiveValue:        effectiveValue,
+		ConstrainedValues:     constrainedValues,
+	})
+	if err != nil {
+		return "", fmt.Errorf("unable to encode verbose dynamic config value: %w", err)
+	}
+	return string(output), nil
 }
 
-func writeDynamicConfigYAMLField(output *strings.Builder, name string, value string) {
-	value = strings.TrimSuffix(value, "\n")
+func decodeDynamicConfigYAML(data []byte) (yaml.Node, error) {
 	var document yaml.Node
-	if !strings.ContainsRune(value, '\n') && yaml.Unmarshal([]byte(value), &document) == nil {
-		if len(document.Content) == 0 || document.Content[0].Kind == yaml.ScalarNode || document.Content[0].Style&yaml.FlowStyle != 0 {
-			fmt.Fprintf(output, "%s: %s\n", name, value)
-			return
-		}
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return yaml.Node{}, err
 	}
-
-	fmt.Fprintf(output, "%s:\n", name)
-	for line := range strings.SplitSeq(value, "\n") {
-		fmt.Fprintf(output, "  %s\n", line)
+	if len(document.Content) == 0 {
+		return yaml.Node{}, nil
 	}
+	return *document.Content[0], nil
 }
 
 // This only changes diagnostic output from tdbg; server and runtime descriptions remain unchanged.

@@ -2642,7 +2642,13 @@ func (adh *AdminHandler) GetDynamicConfigValue(
 	}
 
 	key := dynamicconfig.MakeKey(request.GetKey())
-	value, err := adh.dynamicConfig.GetEffectiveValue(key, constraints)
+	var value any
+	var configured []dynamicconfig.ConstrainedValue
+	if request.GetIncludeConstrainedValues() {
+		value, configured, err = adh.dynamicConfig.GetEffectiveValueWithConfiguredValues(key, constraints)
+	} else {
+		value, err = adh.dynamicConfig.GetEffectiveValue(key, constraints)
+	}
 	if err != nil {
 		return nil, serviceerror.NewInvalidArgument(err.Error())
 	}
@@ -2660,10 +2666,7 @@ func (adh *AdminHandler) GetDynamicConfigValue(
 		ConstraintDescription: constraintDescription,
 	}
 	if request.GetIncludeConstrainedValues() {
-		response.ConstrainedValues, err = dynamicconfig.MarshalConstrainedValuesYAML(
-			key,
-			adh.dynamicConfig.GetConfiguredValues(key),
-		)
+		response.ConstrainedValues, err = dynamicconfig.MarshalConstrainedValuesYAML(key, configured)
 		if err != nil {
 			return nil, serviceerror.NewInternalf("unable to encode dynamic config constrained values: %v", err)
 		}

@@ -478,6 +478,12 @@ func (s *adminHandlerSuite) TestApplyNamespaceMutationIgnoresTypedUnknownMapEnco
 	s.Equal(adminservice.ApplyNamespaceMutationResponse_OUTCOME_SHADOW_MATCH, response.GetOutcome())
 }
 
+type dynamicConfigReadFunc func(dynamicconfig.Key) []dynamicconfig.ConstrainedValue
+
+func (f dynamicConfigReadFunc) GetValue(key dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+	return f(key)
+}
+
 func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 	s.Run("records recovered panics", func() {
 		metricsHandler := metrics.NewMockHandler(s.controller)
@@ -506,6 +512,30 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			    namespace: %q
 			  value: true
 		`, s.namespace), response.GetConstrainedValues())
+	})
+
+	s.Run("uses one snapshot for effective and configured values", func() {
+		key := dynamicconfig.DynamicConfigSubscriptionPollInterval.Key()
+		reads := 0
+		client := dynamicConfigReadFunc(func(dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+			reads++
+			return []dynamicconfig.ConstrainedValue{{Value: time.Duration(reads) * time.Second}}
+		})
+		logger := log.NewNoopLogger()
+		handler := AdminHandler{
+			logger:         logger,
+			metricsHandler: metrics.NoopMetricsHandler,
+			dynamicConfig:  dynamicconfig.NewCollection(client, logger),
+		}
+
+		response, err := handler.GetDynamicConfigValue(s.T().Context(), &adminservice.GetDynamicConfigValueRequest{
+			Key:                      key.String(),
+			IncludeConstrainedValues: true,
+		})
+		s.Require().NoError(err)
+		s.Equal(1, reads)
+		s.Equal("1s\n", string(response.GetValue()))
+		requireYAMLEqual(s.T(), "- constraints: {}\n  value: 1s\n", response.GetConstrainedValues())
 	})
 
 	s.Run("returns compiled default", func() {

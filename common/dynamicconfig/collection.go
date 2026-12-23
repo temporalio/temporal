@@ -138,11 +138,6 @@ func (c *Collection) DumpConfiguredValues() (ConfigValueMap, error) {
 	return provider.Dump(), nil
 }
 
-// GetConfiguredValues returns the values currently held by the Client for a key.
-func (c *Collection) GetConfiguredValues(key Key) []ConstrainedValue {
-	return c.client.GetValue(key)
-}
-
 type SettingDescription struct {
 	ValueType             string
 	ConstraintDescription string
@@ -171,6 +166,17 @@ func (c *Collection) GetEffectiveValue(
 	}
 
 	return setting.effectiveValue(c, constraints), nil
+}
+
+// GetEffectiveValueWithConfiguredValues resolves the setting and returns the same snapshot used for resolution.
+func (c *Collection) GetEffectiveValueWithConfiguredValues(
+	key Key,
+	constraints Constraints,
+) (any, []ConstrainedValue, error) {
+	configured := c.client.GetValue(key)
+	snapshot := NewCollection(StaticClient{key: configured}, c.logger)
+	effective, err := snapshot.GetEffectiveValue(key, constraints)
+	return effective, configured, err
 }
 
 // ConstraintDescription returns the generated constraint lookup description for a registered setting.

@@ -240,34 +240,33 @@ func TestGetDynamicConfigValueVerboseWithoutConstraints(t *testing.T) {
 }
 
 func TestFormatVerboseDynamicConfigValue(t *testing.T) {
-	effectiveValue, err := yaml.Marshal("line\n\n")
-	require.NoError(t, err)
-	output, err := formatVerboseDynamicConfigValue(
-		"test.string",
-		`{"namespace":"namespace-a","taskQueueName":"queue-a"}`,
-		&adminservice.GetDynamicConfigValueResponse{
-			Value:                 effectiveValue,
-			ConstraintDescription: "[]Constraints{{Namespace: namespace}, {}}",
-			ConstrainedValues:     []byte("[]\n"),
-		},
-	)
+	t.Parallel()
 
-	require.NoError(t, err)
-	require.Equal(t, `key: test.string
-queryConstraints:
-  namespace: namespace-a
-  taskQueueName: queue-a
-constraintDescription: '[]Constraints{{Namespace: namespace}, {}}'
-effectiveValue:
-  |+
-      line
-`+"  \n"+`constrainedValues: []
-`, output)
-	var decoded struct {
-		EffectiveValue string `yaml:"effectiveValue"`
+	for _, tt := range []struct {
+		name  string
+		value string
+	}{
+		{name: "trailing blank lines", value: "line\n\n"},
+		{name: "leading spaces", value: "  first line\nsecond line"},
+		{name: "indented lines and trailing blank lines", value: "  first line\n  second line\n\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			effectiveValue, err := yaml.Marshal(tt.value)
+			require.NoError(t, err)
+			output, err := formatVerboseDynamicConfigValue("test.string", `{"namespace":"namespace-a"}`, &adminservice.GetDynamicConfigValueResponse{
+				Value:             effectiveValue,
+				ConstrainedValues: []byte("[]\n"),
+			})
+			require.NoError(t, err)
+			var decoded struct {
+				EffectiveValue string `yaml:"effectiveValue"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+			require.Equal(t, tt.value, decoded.EffectiveValue)
+		})
 	}
-	require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
-	require.Equal(t, "line\n\n", decoded.EffectiveValue)
 }
 
 func TestFormatVerboseDynamicConfigValueJSONConstraints(t *testing.T) {
