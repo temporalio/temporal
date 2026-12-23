@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/util"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -233,6 +235,28 @@ func (a *Activity) mergeActivityOptions(
 	return nil
 }
 
+// cancelAlreadyRequestedError reports that cancellation of the run was already requested with another request ID. It
+// is the FailedPrecondition clients receive; callers in this package can tell it apart from other preconditions.
+type cancelAlreadyRequestedError struct {
+	failedPrecondition error
+}
+
+func newCancelAlreadyRequestedError(existingRequestID string) cancelAlreadyRequestedError {
+	return cancelAlreadyRequestedError{serviceerror.NewFailedPrecondition(
+		fmt.Sprintf("cancellation already requested with request ID %s", existingRequestID))}
+}
+
+func (e cancelAlreadyRequestedError) Error() string { return e.failedPrecondition.Error() }
+
+func (e cancelAlreadyRequestedError) Unwrap() error { return e.failedPrecondition }
+
+// Status makes the error a serviceerror.ServiceError, so it converts to the same gRPC status as the FailedPrecondition.
+func (e cancelAlreadyRequestedError) Status() *status.Status {
+	var se serviceerror.ServiceError
+	_ = errors.As(e.failedPrecondition, &se)
+	return se.Status()
+}
+
 func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request *activitypb.RequestCancelActivityExecutionRequest) (
 	*activitypb.RequestCancelActivityExecutionResponse, error,
 ) {
@@ -251,8 +275,7 @@ func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request
 
 	// Reject a second cancellation request with a different request ID.
 	if a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED {
-		return nil, serviceerror.NewFailedPrecondition(
-			fmt.Sprintf("cancellation already requested with request ID %s", existingReqID))
+		return nil, newCancelAlreadyRequestedError(existingReqID)
 	}
 
 	hasAttemptInProgress := a.hasAttemptInProgress()

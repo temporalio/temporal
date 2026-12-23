@@ -3,6 +3,7 @@ package nexusoperation
 import (
 	"cmp"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -663,13 +664,18 @@ func TestCancellationInvocationTaskHandler_HTTP(t *testing.T) {
 	}
 }
 
-// testCancelProcessor implements chasm.NexusOperationProcessor[string] for system endpoint tests.
+// testCancelProcessor implements chasm.NexusOperationProcessor[string] for system endpoint tests. It rejects input
+// that isn't processed for a cancellation, so every test that reaches the history client checks that the processor is
+// told it's only routing a cancellation.
 type testCancelProcessor struct{}
 
 func (p *testCancelProcessor) ProcessInput(
-	_ chasm.NexusOperationProcessorContext,
+	ctx chasm.NexusOperationProcessorContext,
 	_ string,
 ) (*chasm.NexusOperationProcessorResult, error) {
+	if !ctx.ForCancellation {
+		return nil, errors.New("input not processed for a cancellation")
+	}
 	return &chasm.NexusOperationProcessorResult{
 		RoutingKey: chasm.NexusOperationRoutingKeyRandom{},
 	}, nil
