@@ -141,6 +141,12 @@ func (w *Workflow) HandoffEnabled(ctx chasm.Context) bool {
 	return activity.WorkflowHandoffEnabled(ctx)
 }
 
+// WorkerPrincipal returns nil because workflow activities record principals
+// in workflow history only, never in activity state.
+func (w *Workflow) WorkerPrincipal(chasm.Context) *commonpb.Principal {
+	return nil
+}
+
 func (w *Workflow) PrepareStart(ctx chasm.MutableContext, child *activity.Activity) (bool, error) {
 	if w.WorkflowPaused() {
 		return false, nil
