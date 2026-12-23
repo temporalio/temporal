@@ -230,3 +230,19 @@ func TestNexusEndpointProcessor_ProcessInput(t *testing.T) {
 		})
 	}
 }
+
+func TestNexusOperationBusinessID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  NexusOperationRoutingKey
+		want string
+	}{
+		{name: "execution", key: NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: "wf-id"}, want: "wf-id"},
+		{name: "random", key: NexusOperationRoutingKeyRandom{}, want: ""},
+		{name: "nil", key: nil, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NexusOperationBusinessID(tc.key))
+		})
+	}
+}
