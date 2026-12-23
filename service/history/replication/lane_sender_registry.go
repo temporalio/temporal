@@ -15,6 +15,8 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/shard"
@@ -53,6 +55,8 @@ type senderLaneSnapshot struct {
 	// retiring is set once the lane's retirement is requested, and on a lane restored with a
 	// fixed boundary. The boundary is the scope's exclusive end, math.MaxInt64 until it is fixed.
 	retiring bool
+	// paused is whether the receiver's last ack paused the lane.
+	paused bool
 }
 
 // senderLane is the registry's state of one lane. Only the registry reads or changes it, under
@@ -68,6 +72,12 @@ type senderLane struct {
 	// restored is set on a lane restored from the reader state until a lane in the policy's
 	// answer claims it. Until then, its key is provisional.
 	restored bool
+}
+
+// lanePauseChange is a change, reported by a receiver ack, to whether a lane is paused.
+type lanePauseChange struct {
+	logicalKey string
+	paused     bool
 }
 
 // retirementReady reports whether the lane can retire: its retirement was requested, its boundary
@@ -97,10 +107,17 @@ func (lane *senderLane) retirementReady() bool {
 //   - A lane's send loop holds the lane's send lease while it sends a range, and the default lane
 //     reserves each range it sends. A boundary is only fixed, and a lane only removed, while no
 //     send of the lane is in flight.
+//   - The receiver can pause a lane in its acks. While a lane is paused, it does not send,
+//     its retirement cannot be requested, its boundary is not fixed, and its retirement
+//     marker is not sent.
 //
 // Each lane's scope is saved with the shard's queue reader state, so that lanes resume after the
 // shard moves. A lane's key and ID are not saved. A restored lane gets a new ID and a provisional
 // key, until the lane in the policy's answer with the same filter claims it.
+//
+// The registry logs one event for each lane transition. Every event carries the lane's whole
+// state and the default lane's cursors, so that a split or a retirement handoff can be
+// checked from that one record.
 type senderLaneRegistry struct {
 	mu sync.Mutex
 	// defaultReservedCursor is the end of the furthest range the default lane has reserved, and
@@ -117,11 +134,12 @@ type senderLaneRegistry struct {
 	generateLaneID         func() string
 	// changed is the channel that Changed returns. notifyChanged closes and replaces it.
 	changed chan struct{}
+	logger  log.Logger
 }
 
 // newSenderLaneRegistry creates a registry whose default lane has sent everything before
 // persistedDefaultCursor, and restores a lane from each of the persisted lane scopes.
-func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistencespb.QueueSliceScope) (*senderLaneRegistry, error) {
+func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistencespb.QueueSliceScope, logger log.Logger) (*senderLaneRegistry, error) {
 	r := &senderLaneRegistry{
 		defaultReservedCursor:  persistedDefaultCursor,
 		defaultCompletedCursor: persistedDefaultCursor,
@@ -129,6 +147,7 @@ func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistenc
 		byID:                   make(map[string]*senderLane, len(persisted)),
 		generateLaneID:         uuid.NewString,
 		changed:                make(chan struct{}),
+		logger:                 logger,
 	}
 	owners := make(map[namespace.ID]int)
 	for i, persistenceScope := range persisted {
@@ -163,15 +182,19 @@ func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistenc
 		r.byKey[lane.logicalKey] = lane
 		r.byID[lane.id] = lane
 	}
+	for _, lane := range r.byKey {
+		r.logger.Info("Restored a replication lane.", r.laneEventTags(lane)...)
+	}
 	return r, nil
 }
 
 // Changed returns a channel that is closed the next time the registry changes in a way a sender
 // may be waiting for: a lane is created or removed, a lane's retirement is requested, a pending
 // lane can start sending, a retiring lane's boundary is fixed or it becomes ready to retire, a
-// lane's acknowledged position advances, or the default lane must make a recovery pass. To wait
-// without missing a change, take the channel before checking the registry, and wait on it only
-// if the check fails. A closed channel stays closed, so take a new one for every wait.
+// lane's acknowledged position advances, the receiver pauses or resumes a lane, or the default
+// lane must make a recovery pass. To wait without missing a change, take the channel before
+// checking the registry, and wait on it only if the check fails. A closed channel stays closed,
+// so take a new one for every wait.
 func (r *senderLaneRegistry) Changed() <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -224,6 +247,7 @@ func (r *senderLaneRegistry) Create(logicalKey string, filter LaneFilter, floor 
 	r.byKey[logicalKey] = lane
 	r.byID[lane.id] = lane
 	r.notifyChanged()
+	r.logger.Info("Created a replication lane.", r.laneEventTags(lane)...)
 	return lane.senderLaneSnapshot, true, nil
 }
 
@@ -260,13 +284,15 @@ func (r *senderLaneRegistry) Snapshots() []senderLaneSnapshot {
 	return out
 }
 
-// ObserveAcks records the lane positions from a receiver ack. A lane's acknowledged position
-// never moves backwards, and never past its boundary. When one advances, ObserveAcks wakes the
-// waiters on Changed: a retiring lane can retire once its boundary is acknowledged.
-func (r *senderLaneRegistry) ObserveAcks(states map[string]*replicationspb.ReplicationState) {
+// ObserveAcks records the lane positions and pauses from a receiver ack, and returns the lanes
+// whose pause changed. A lane's acknowledged position never moves backwards, and never past its
+// boundary. A lane missing from the ack keeps its pause. When a position or a pause changes, or
+// a resumed lane's boundary can now be fixed, ObserveAcks wakes the waiters on Changed.
+func (r *senderLaneRegistry) ObserveAcks(states map[string]*replicationspb.ReplicationState) []lanePauseChange {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	changed := false
+	var pauseChanges []lanePauseChange
 	for laneID, state := range states {
 		lane, ok := r.byID[laneID]
 		if !ok {
@@ -277,40 +303,66 @@ func (r *senderLaneRegistry) ObserveAcks(states map[string]*replicationspb.Repli
 			lane.ackedTime = state.GetInclusiveLowWatermarkTime().AsTime()
 			changed = true
 		}
+		if paused := state.GetFlowControlCommand() == enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE; paused != lane.paused {
+			lane.paused = paused
+			changed = true
+			pauseChanges = append(pauseChanges, lanePauseChange{logicalKey: lane.logicalKey, paused: paused})
+			if paused {
+				r.logger.Info("Receiver paused a replication lane.", r.laneEventTags(lane)...)
+			} else {
+				r.logger.Info("Receiver resumed a replication lane.", r.laneEventTags(lane)...)
+			}
+		}
+		if r.boundRetiringLane(lane) {
+			changed = true
+		}
 	}
 	if changed {
 		r.notifyChanged()
 	}
+	return pauseChanges
 }
 
-// RequestRetirement starts retiring a lane. It returns false if the lane does not exist or is
-// already retiring. The lane keeps sending until it has caught up with every range the default
-// lane has reserved. Its boundary is then fixed at the position it has sent through, and the
-// default lane sends the lane's namespaces from there on. The lane stays registered until the
-// receiver acknowledges its boundary.
+// Paused reports whether the receiver has paused a lane.
+func (r *senderLaneRegistry) Paused(logicalKey string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lane, ok := r.byKey[logicalKey]
+	return ok && lane.paused
+}
+
+// RequestRetirement starts retiring a lane. It returns false if the lane does not exist, is
+// already retiring, or is paused: a paused lane keeps its open-ended ownership until it resumes.
+// The lane keeps sending until it has caught up with every range the default lane has reserved.
+// Its boundary is then fixed at the position it has sent through, and the default lane sends the
+// lane's namespaces from there on. Once fixed, the boundary never moves, because the default
+// lane may already have reserved tasks after it. The lane stays registered until the receiver
+// acknowledges its boundary.
 func (r *senderLaneRegistry) RequestRetirement(logicalKey string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	lane, ok := r.byKey[logicalKey]
-	if !ok || lane.retiring {
+	if !ok || lane.retiring || lane.paused {
 		return false
 	}
 	lane.retiring = true
+	r.logger.Info("Requested retirement of a replication lane.", r.laneEventTags(lane)...)
 	r.boundRetiringLane(lane)
 	r.notifyChanged()
 	return true
 }
 
 // boundRetiringLane fixes a retiring lane's boundary at its cursor, and reports whether it did.
-// It does so only once the lane is not pending, holds no send lease, and has caught up with
-// every range the default lane has reserved. While new default ranges stay ahead of the lane,
-// its boundary stays open. Once fixed, the boundary is saved and never moves. The caller holds
-// mu.
+// It does so only once the lane is neither pending nor paused, holds no send lease, and has
+// caught up with every range the default lane has reserved. While new default ranges stay ahead
+// of the lane, its boundary stays open. Once fixed, the boundary is saved and never moves. The
+// caller holds mu.
 func (r *senderLaneRegistry) boundRetiringLane(lane *senderLane) bool {
-	if !lane.retiring || lane.pending || lane.leases != 0 || lane.scope.Range.ExclusiveMax.TaskID != math.MaxInt64 || lane.cursor < r.defaultReservedCursor {
+	if !lane.retiring || lane.pending || lane.paused || lane.leases != 0 || lane.scope.Range.ExclusiveMax.TaskID != math.MaxInt64 || lane.cursor < r.defaultReservedCursor {
 		return false
 	}
 	lane.scope.Range.ExclusiveMax = tasks.NewImmediateKey(lane.cursor)
+	r.logger.Info("Fixed the retirement boundary of a replication lane.", r.laneEventTags(lane)...)
 	return true
 }
 
@@ -333,6 +385,7 @@ func (r *senderLaneRegistry) ClaimRestored(logicalKey string, filter LaneFilter)
 			lane.logicalKey = logicalKey
 			lane.restored = false
 			r.byKey[logicalKey] = lane
+			r.logger.Info("A policy lane claimed a restored replication lane.", r.laneEventTags(lane)...)
 			return true
 		}
 	}
@@ -340,14 +393,15 @@ func (r *senderLaneRegistry) ClaimRestored(logicalKey string, filter LaneFilter)
 }
 
 // ReadyRetirements returns the lanes that can retire: their boundary is fixed and acknowledged,
-// and no send of theirs is in flight. The sender then sends each one's retirement marker and
-// calls CompleteRetirement. The default lane keeps sending meanwhile.
+// no send of theirs is in flight, and the receiver has not paused them. The sender then sends
+// each one's retirement marker and calls CompleteRetirement. The default lane keeps sending
+// meanwhile.
 func (r *senderLaneRegistry) ReadyRetirements() []senderLaneSnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var out []senderLaneSnapshot
 	for _, lane := range r.byKey {
-		if lane.retirementReady() {
+		if lane.retirementReady() && !lane.paused {
 			out = append(out, lane.senderLaneSnapshot)
 		}
 	}
@@ -355,6 +409,8 @@ func (r *senderLaneRegistry) ReadyRetirements() []senderLaneSnapshot {
 }
 
 // CompleteRetirement removes a retiring lane after its retirement marker was sent.
+// A pause arriving after ReadyRetirements cannot recall a marker already in flight.
+// Completion remains safe because the entire finite prefix was acknowledged before send.
 func (r *senderLaneRegistry) CompleteRetirement(laneID string) (senderLaneSnapshot, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -365,19 +421,20 @@ func (r *senderLaneRegistry) CompleteRetirement(laneID string) (senderLaneSnapsh
 	delete(r.byID, laneID)
 	delete(r.byKey, lane.logicalKey)
 	r.notifyChanged()
+	r.logger.Info("Retired a replication lane.", r.laneEventTags(lane)...)
 	return lane.senderLaneSnapshot, true
 }
 
 // Acquire takes the lane's send lease, which its send loop holds while it sends one range. While
 // the lease is held, the lane's cursor can still move, so the registry neither fixes the lane's
-// boundary nor removes the lane. Acquire fails if the lease is held, if the lane is pending, or
-// if the lane is retiring and the receiver has acknowledged its boundary, so that nothing is left
-// to send.
+// boundary nor removes the lane. Acquire fails if the lease is held, if the lane is pending or
+// paused, or if the lane is retiring and the receiver has acknowledged its boundary, so that
+// nothing is left to send.
 func (r *senderLaneRegistry) Acquire(laneID string) (senderLaneSnapshot, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	lane, ok := r.byID[laneID]
-	if !ok || lane.pending || lane.leases != 0 {
+	if !ok || lane.pending || lane.paused || lane.leases != 0 {
 		return senderLaneSnapshot{}, false
 	}
 	if lane.retiring && lane.scope.Range.ExclusiveMax.TaskID != math.MaxInt64 && lane.acked >= lane.scope.Range.ExclusiveMax.TaskID {
@@ -484,6 +541,7 @@ func (r *senderLaneRegistry) ReleaseDefault(endExclusive int64, completed bool) 
 		if lane.pending {
 			lane.cursor = max(lane.cursor, r.defaultCompletedCursor)
 			lane.pending = false
+			r.logger.Info("Completed the default lane handoff to a replication lane.", r.laneEventTags(lane)...)
 			r.boundRetiringLane(lane)
 			changed = true
 		}
@@ -507,6 +565,9 @@ func (r *senderLaneRegistry) DefaultReservedCursor() int64 {
 func (r *senderLaneRegistry) RequireDefaultRecovery(floor int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.logger.Info("Required a default lane replay before any lane handoff.",
+		tag.NewInt64("default-replay-floor", floor),
+		tag.NewInt64("default-completed-cursor", r.defaultCompletedCursor))
 	r.defaultCompletedCursor = min(r.defaultCompletedCursor, floor)
 	r.defaultRecoveryPending = true
 	r.notifyChanged()
@@ -545,6 +606,7 @@ func (r *senderLaneRegistry) Forget(logicalKey string) {
 	delete(r.byKey, logicalKey)
 	delete(r.byID, lane.id)
 	r.notifyChanged()
+	r.logger.Info("Dropped a restored replication lane.", r.laneEventTags(lane)...)
 }
 
 // ClearLanes drops all lane state. The sender calls it when the receiver does not support
@@ -552,6 +614,9 @@ func (r *senderLaneRegistry) Forget(logicalKey string) {
 func (r *senderLaneRegistry) ClearLanes() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, lane := range r.byKey {
+		r.logger.Info("Cleared a replication lane.", r.laneEventTags(lane)...)
+	}
 	clear(r.byKey)
 	clear(r.byID)
 	r.notifyChanged()
@@ -589,6 +654,30 @@ func (r *senderLaneRegistry) BuildReaderState(attr *replicationspb.SyncReplicati
 		)
 	}
 	return state
+}
+
+// laneEventTags describes a lane and the default lane's cursors for a lane event. A scope end
+// of math.MaxInt64 means the lane's range is open. It is called with the registry mutex held.
+func (r *senderLaneRegistry) laneEventTags(lane *senderLane) []tag.Tag {
+	namespaceIDs := make([]string, len(lane.filter.NamespaceIDs))
+	for i, namespaceID := range lane.filter.NamespaceIDs {
+		namespaceIDs[i] = namespaceID.String()
+	}
+	return []tag.Tag{
+		tag.NewStringTag("lane", lane.id),
+		tag.NewStringTag("lane-key", lane.logicalKey),
+		tag.NewStringsTag("lane-namespace-ids", namespaceIDs),
+		tag.NewInt64("lane-scope-min", lane.scope.Range.InclusiveMin.TaskID),
+		tag.NewInt64("lane-scope-end", lane.scope.Range.ExclusiveMax.TaskID),
+		tag.NewInt64("lane-cursor", lane.cursor),
+		tag.NewInt64("lane-acked", lane.acked),
+		tag.NewBoolTag("lane-pending", lane.pending),
+		tag.NewBoolTag("lane-retiring", lane.retiring),
+		tag.NewBoolTag("lane-paused", lane.paused),
+		tag.NewBoolTag("lane-restored", lane.restored),
+		tag.NewInt64("default-reserved-cursor", r.defaultReservedCursor),
+		tag.NewInt64("default-completed-cursor", r.defaultCompletedCursor),
+	}
 }
 
 // universalReaderScope is a persisted scope over every task from inclusiveMin.

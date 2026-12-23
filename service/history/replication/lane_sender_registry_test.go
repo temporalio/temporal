@@ -9,6 +9,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/predicates"
 	"go.temporal.io/server/service/history/queues"
@@ -21,7 +22,7 @@ func restoreSenderLaneRegistry(t *testing.T, state *persistencespb.QueueReaderSt
 	t.Helper()
 	lanes, err := persistedLaneScopes(state)
 	require.NoError(t, err)
-	registry, err := newSenderLaneRegistry(laneDefaultCursor(state), lanes)
+	registry, err := newSenderLaneRegistry(laneDefaultCursor(state), lanes, log.NewNoopLogger())
 	require.NoError(t, err)
 	return registry
 }
@@ -35,7 +36,7 @@ func savedLaneScopes(t *testing.T, state *persistencespb.QueueReaderState) []*pe
 }
 
 func TestSenderLaneRegistryWithoutLanesSavesTieredScopes(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	state := registry.BuildReaderState(syncReplicationState(100, 120, 200))
 	require.Equal(t, buildTieredReaderState(syncReplicationState(100, 120, 200)), state)
@@ -44,7 +45,7 @@ func TestSenderLaneRegistryWithoutLanesSavesTieredScopes(t *testing.T) {
 }
 
 func TestSenderLaneRegistryPersistsLanesAsScopes(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	laneB, created, err := registry.Create("namespace:b", namespaceLaneFilter("b"), 20)
 	require.NoError(t, err)
@@ -89,7 +90,7 @@ func TestSenderLaneRegistryPersistsLanesAsScopes(t *testing.T) {
 }
 
 func TestSenderLaneRegistryClaimsRestoredLaneByFilter(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	filter := LaneFilter{NamespaceIDs: []namespace.ID{"b", "a"}}
 	_, _, err = registry.Create("account:x", filter, 10)
@@ -113,7 +114,7 @@ func TestSenderLaneRegistryClaimsRestoredLaneByFilter(t *testing.T) {
 }
 
 func TestSenderLaneRegistryResumeFloorCarriesAckTime(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	lane, _, err := registry.Create("namespace:a", namespaceLaneFilter("a"), 10)
 	require.NoError(t, err)
@@ -135,7 +136,7 @@ func TestSenderLaneRegistryResumeFloorCarriesAckTime(t *testing.T) {
 }
 
 func TestSenderLaneRegistryRejectsInvalidPersistence(t *testing.T) {
-	_, err := newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{nil})
+	_, err := newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{nil}, log.NewNoopLogger())
 	require.Error(t, err)
 
 	// A lane is restored only with a namespace filter.
@@ -143,26 +144,26 @@ func TestSenderLaneRegistryRejectsInvalidPersistence(t *testing.T) {
 		queues.NewRange(tasks.NewImmediateKey(0), tasks.NewImmediateKey(100)),
 		predicates.Universal[tasks.Task](),
 	)
-	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(universal, nil)})
+	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(universal, nil)}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "not a namespace filter")
 	invalidRange := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("a"), 100), nil)
 	invalidRange.Range.ExclusiveMax = queues.ToPersistenceTaskKey(tasks.NewImmediateKey(50))
-	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{invalidRange})
+	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{invalidRange}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "inverted range")
 	invalidRange.Range = nil
-	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{invalidRange})
+	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{invalidRange}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "missing its range")
 	// Lanes are saved without a namespace ID table, so a namespace index can't be resolved.
 	indexed := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("a"), 100), nil)
 	indexed.Predicate.GetNamespaceIdPredicateAttributes().NamespaceIds = nil
 	indexed.Predicate.GetNamespaceIdPredicateAttributes().NamespaceIdIndexes = []uint32{0}
-	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{indexed})
+	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{indexed}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "unresolvable namespace indexes")
 	// Lane filters are disjoint, so two persisted lanes can't own the same namespace.
 	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueSliceScope{
 		queues.ToPersistenceScope(laneScope(LaneFilter{NamespaceIDs: []namespace.ID{"a", "b"}}, 100), nil),
 		queues.ToPersistenceScope(laneScope(namespaceLaneFilter("b"), 100), nil),
-	})
+	}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "both own namespace")
 	// Lanes follow the default lane's universal scope.
 	notUniversal := buildTieredReaderState(syncReplicationState(100, 100, 100))
@@ -172,7 +173,7 @@ func TestSenderLaneRegistryRejectsInvalidPersistence(t *testing.T) {
 }
 
 func TestSenderLaneRegistryAvoidsActiveLaneIDCollision(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	generated := []string{"duplicate", "duplicate", "unique"}
 	registry.generateLaneID = func() string {
@@ -189,8 +190,35 @@ func TestSenderLaneRegistryAvoidsActiveLaneIDCollision(t *testing.T) {
 	require.Equal(t, "unique", laneB.id)
 }
 
+func TestSenderLaneRegistryPausedLaneDoesNotRetire(t *testing.T) {
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
+	require.NoError(t, err)
+	lane, _, err := registry.Create("namespace:a", namespaceLaneFilter("a"), 10)
+	require.NoError(t, err)
+	changed := registry.Changed()
+	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {
+		InclusiveLowWatermark: 100,
+		FlowControlCommand:    enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE,
+	}})
+	// A pause wakes the lane's sender.
+	<-changed
+	require.True(t, registry.Paused("namespace:a"))
+	require.False(t, registry.RequestRetirement("namespace:a"))
+
+	// An ack without the lane keeps its pause.
+	registry.ObserveAcks(nil)
+	require.True(t, registry.Paused("namespace:a"))
+
+	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {
+		InclusiveLowWatermark: 100,
+		FlowControlCommand:    enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_RESUME,
+	}})
+	require.False(t, registry.Paused("namespace:a"))
+	require.True(t, registry.RequestRetirement("namespace:a"))
+}
+
 func TestSenderLaneRegistryRetirementWaitsForAckAndLease(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	lane, _, err := registry.Create("namespace:a", namespaceLaneFilter("a"), 10)
 	require.NoError(t, err)
@@ -227,7 +255,7 @@ func TestSenderLaneRegistryRetirementWaitsForAckAndLease(t *testing.T) {
 }
 
 func TestSenderLaneRegistryRetirementWaitsForInFlightLaneAck(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	lane, _, err := registry.Create("namespace:a", namespaceLaneFilter("a"), 10)
 	require.NoError(t, err)
@@ -253,7 +281,7 @@ func TestSenderLaneRegistryRetirementWaitsForInFlightLaneAck(t *testing.T) {
 }
 
 func TestSenderLaneRegistryCreationWaitsForDefaultLease(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 
 	_, acquired := registry.AcquireDefault(200)
@@ -275,7 +303,7 @@ func TestSenderLaneRegistryCreationWaitsForDefaultLease(t *testing.T) {
 }
 
 func TestSenderLaneRegistryRecoversFailedDefaultLeaseBeforeHandoff(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	_, _, err = registry.Create("namespace:a", namespaceLaneFilter("a"), 100)
 	require.NoError(t, err)
@@ -327,7 +355,7 @@ func TestSenderLaneRegistryHandoffSurvivesCrashBeforeRetirementPersistence(t *te
 		TaskID:      handoffCursor,
 	}
 
-	registry, err := newSenderLaneRegistry(initialCursor, nil)
+	registry, err := newSenderLaneRegistry(initialCursor, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	sharedFilter, acquired := registry.AcquireDefault(handoffCursor)
 	require.True(t, acquired)
@@ -410,7 +438,7 @@ func TestSenderLaneRegistryHandoffSurvivesCrashBeforeRetirementPersistence(t *te
 }
 
 func TestSenderLaneRegistryAckNeverRewinds(t *testing.T) {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	require.NoError(t, err)
 	lane, _, err := registry.Create("namespace:a", namespaceLaneFilter("a"), 10)
 	require.NoError(t, err)

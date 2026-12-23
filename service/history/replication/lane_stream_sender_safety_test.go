@@ -22,6 +22,7 @@ import (
 )
 
 func (s *laneStreamSenderSuite) TestRestoreFailureReplaysBeforeNewLaneHandoff() {
+	s.shardContext.EXPECT().GetReplicationStatus([]string{"target_cluster"}).Return(nil, nil, nil).AnyTimes()
 	s.streamSender.isTieredStackEnabled = true
 	reader := s.laneTestReaderState(500, 500, 900)
 	// A universal predicate cannot be restored as a lane.
@@ -105,7 +106,7 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 100)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)})
+	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)}, log.NewNoopLogger())
 	s.NoError(err)
 	lane := registry.Snapshots()[0]
 	current, acquired := registry.Acquire(lane.id)
@@ -128,7 +129,7 @@ func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix
 func (s *laneStreamSenderSuite) TestRestoredEmptyRetirementPrimesItsNewReceiverTracker() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 200)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)})
+	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueSliceScope{queues.ToPersistenceScope(scope, nil)}, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	lane := registry.Snapshots()[0]
@@ -150,7 +151,8 @@ func (s *laneStreamSenderSuite) TestRestoredEmptyRetirementPrimesItsNewReceiverT
 }
 
 func (s *laneStreamSenderSuite) TestReconcileRecreatesKeyAfterRetirementCompletes() {
-	registry, err := newSenderLaneRegistry(100, nil)
+	s.shardContext.EXPECT().GetReplicationStatus([]string{"target_cluster"}).Return(nil, nil, nil).AnyTimes()
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
 	key := namespaceLaneKey("ns-a")
 	lane, _, err := registry.Create(key, namespaceLaneFilter("ns-a"), 100)
@@ -180,7 +182,8 @@ func (s *laneStreamSenderSuite) TestReconcileRecreatesKeyAfterRetirementComplete
 }
 
 func (s *laneStreamSenderSuite) TestReconcileInstallsLimiterBeforePublishingLane() {
-	registry, err := newSenderLaneRegistry(100, nil)
+	s.shardContext.EXPECT().GetReplicationStatus([]string{"target_cluster"}).Return(nil, nil, nil).AnyTimes()
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	policy := NewMockLaneStreamPolicy(s.controller)
@@ -202,7 +205,7 @@ func (s *laneStreamSenderSuite) TestReconcileInstallsLimiterBeforePublishingLane
 }
 
 func (s *laneStreamSenderSuite) TestLaneSignalsPreserveRefusalTimeAndRetirementIntent() {
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
 	_, _, err = registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
@@ -258,18 +261,19 @@ func (s *laneStreamSenderSuite) TestStopWithHangingCloseAllowsStreamReplacement(
 }
 
 func (s *laneStreamSenderSuite) TestRetirementSendDoesNotBlockAckProcessing() {
-	registry, err := newSenderLaneRegistry(100, nil)
+	s.shardContext.EXPECT().GetReplicationStatus([]string{"target_cluster"}).Return(nil, nil, nil).AnyTimes()
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
 	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
-	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 100}})
+	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 100, InclusiveLowWatermarkTime: timestamppb.Now()}})
 	s.True(registry.RequestRetirement("a"))
 	s.streamSender.laneRegistry = registry
 	policy := NewMockLaneStreamPolicy(s.controller)
 	s.streamSender.lanePolicy = policy
 	policy.EXPECT().Evaluate(gomock.Any()).Return(nil, nil)
 	policy.EXPECT().LaneRetired("a")
-	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(1000))
+	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(1000)).Times(2)
 	s.senderFlowController.EXPECT().RefreshReceiverFlowControlInfo(gomock.Any())
 	s.shardContext.EXPECT().UpdateReplicationQueueReaderState(gomock.Any(), gomock.Any()).Return(nil)
 	s.shardContext.EXPECT().UpdateRemoteReaderInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
@@ -326,9 +330,32 @@ func (s *laneStreamSenderSuite) TestRetirementSendDoesNotBlockAckProcessing() {
 	sendFinished = true
 }
 
+func (s *laneStreamSenderSuite) TestPaceLaneRechecksPauseAfterLimiterRefuses() {
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
+	s.NoError(err)
+	key := namespaceLaneKey("ns-a")
+	lane, _, err := registry.Create(key, namespaceLaneFilter("ns-a"), 100)
+	s.NoError(err)
+	s.streamSender.laneRegistry = registry
+	limiter := &fakeLaneLimiter{refusals: 1}
+	limiter.onReserve = func() {
+		registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {
+			FlowControlCommand: enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE,
+		}})
+		s.streamSender.handoverInProgress.Store(true)
+	}
+	s.requestLane(key, limiter)
+	// A handover lifts the limiter, but the PAUSE received during its refusal still
+	// prevents sending. It must wait for RESUME or cancellation.
+	ctx, cancel := context.WithTimeout(s.T().Context(), 100*time.Millisecond)
+	defer cancel()
+	s.ErrorIs(s.streamSender.paceLane(ctx, key), context.DeadlineExceeded)
+	s.Equal(1, limiter.calls)
+}
+
 func (s *laneStreamSenderSuite) TestRetirementSendsPrefixBeforeDefaultSuffix() {
 	s.streamSender.isTieredStackEnabled = true
-	registry, err := newSenderLaneRegistry(100, nil)
+	registry, err := newSenderLaneRegistry(100, nil, log.NewNoopLogger())
 	s.NoError(err)
 	lane, _, err := registry.Create("a", namespaceLaneFilter("ns-a"), 100)
 	s.NoError(err)
