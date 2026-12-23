@@ -262,10 +262,6 @@ func (w *Workflow) PopulateStartedResponse(
 
 // LoadOriginalOptions uses the scheduled event so large retry policies are stored only once in mutable state.
 func (w *Workflow) LoadOriginalOptions(ctx chasm.Context, child *activity.Activity) (*activitypb.ActivityOptions, error) {
-	if original := child.GetOriginalOptions(); original != nil {
-		return original, nil
-	}
-
 	parentData, err := w.activityParentData(ctx, child)
 	if err != nil {
 		return nil, err
@@ -285,9 +281,9 @@ func (w *Workflow) activityScheduledAttributes(
 ) (*historypb.ActivityTaskScheduledEventAttributes, error) {
 	event, err := w.LoadHistoryEvent(ctx, parentData.GetScheduledEventToken())
 	if common.IsNotFoundError(err) {
-		// Returning NotFound would cause Matching to drop the activity task
-		// or History to discard the timer applying a deferred reset.
-		return nil, serviceerror.NewInternal("unable to get activity scheduled event")
+		// Matching drops tasks on NotFound or Internal. Return Unavailable so both
+		// worker pickup and deferred reset can retry the scheduled event lookup.
+		return nil, serviceerror.NewUnavailable("unable to get activity scheduled event")
 	}
 
 	if err != nil {

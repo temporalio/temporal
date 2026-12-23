@@ -439,9 +439,9 @@ func (s *activitySuite) TestChasmActivityPickupMissingEvent() {
 		},
 	})
 
-	// Matching discards NotFound without retrying the pickup.
+	// Matching drops the task on either NotFound or Internal.
 	_, err := child.GenerateRecordActivityTaskStartedResponse(ctx, tests.Namespace.String())
-	s.Require().ErrorAs(err, new(*serviceerror.Internal))
+	s.Require().ErrorAs(err, new(*serviceerror.Unavailable))
 	s.Require().NotErrorAs(err, new(*serviceerror.NotFound))
 
 	lookupErr = nil
@@ -542,7 +542,7 @@ func (s *activitySuite) TestResetChasmActivity() {
 
 			lookupErr = serviceerror.NewNotFound("missing scheduled event")
 			err := failAttempt()
-			s.Require().ErrorAs(err, new(*serviceerror.Internal))
+			s.Require().ErrorAs(err, new(*serviceerror.Unavailable))
 			s.Require().NotErrorAs(err, new(*serviceerror.NotFound))
 			s.Require().Equal(chasmactivitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED, child.GetStatus())
 			s.Require().True(child.GetResetRestoreOptions())
