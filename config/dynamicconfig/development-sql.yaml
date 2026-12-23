@@ -81,6 +81,3 @@ history.ReplicationEnableUpdateWithNewTaskMerge:
   - value: true
 history.hostLevelCacheMaxSize:
   - value: 8192
-history.enableLocalTimersAndActivities:
-  - value: true
-    constraints: {}
