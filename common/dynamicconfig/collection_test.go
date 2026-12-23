@@ -216,6 +216,32 @@ func (s *collectionSuite) TestGetDurationProperty() {
 	}
 }
 
+func (s *collectionSuite) TestGetStructuredSettingWithDurationOverflow() {
+	type settings struct {
+		Timeout time.Duration
+		Count   int
+	}
+	def := settings{Timeout: time.Second, Count: 1}
+	setting := dynamicconfig.NewGlobalTypedSetting("testGetStructuredSettingWithDurationOverflow", def, "")
+	get := setting.Get(s.cln)
+
+	const overflowingSeconds = 18_446_744_074
+	for _, tc := range []struct {
+		name  string
+		input any
+	}{
+		{name: "integer seconds", input: int64(overflowingSeconds)},
+		{name: "floating-point seconds", input: float64(overflowingSeconds)},
+	} {
+		s.T().Run(tc.name, func(t *testing.T) {
+			input := map[string]any{"Timeout": tc.input, "Count": 2}
+			require.ErrorContains(t, setting.Validate(input), "seconds out of range")
+			s.client.SetValue(setting.Key().String(), input)
+			require.Equal(t, def, get())
+		})
+	}
+}
+
 func (s *collectionSuite) TestGetDurationPropertyFilteredByNamespace() {
 	setting := dynamicconfig.NewNamespaceDurationSetting(testGetDurationPropertyFilteredByNamespaceKey, time.Second, "")
 	namespace := "testNamespace"
