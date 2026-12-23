@@ -43,24 +43,47 @@ func ParseAliasedConstraintsJSON(input string) (Constraints, error) {
 
 	decoder := json.NewDecoder(strings.NewReader(input))
 	decoder.UseNumber()
-	var constraints map[string]any
-	if err := decoder.Decode(&constraints); err != nil {
+	start, err := decoder.Token()
+	if err != nil {
 		return Constraints{}, err
 	}
-	if constraints == nil {
+	if start != json.Delim('{') {
 		return Constraints{}, errors.New("constraints must be a JSON object")
 	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return Constraints{}, errors.New("constraints must contain exactly one JSON object")
-	}
-	for key, value := range constraints {
+
+	constraints := make(map[string]any)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return Constraints{}, err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return Constraints{}, errors.New("constraint names must be strings")
+		}
+		canonicalKey := strings.ToLower(key)
+		if _, exists := constraints[canonicalKey]; exists {
+			return Constraints{}, fmt.Errorf("duplicate constraint %q", key)
+		}
+
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return Constraints{}, err
+		}
 		if number, ok := value.(json.Number); ok {
 			integer, err := strconv.ParseInt(number.String(), 10, 32)
 			if err != nil {
 				return Constraints{}, fmt.Errorf("%s constraint must be a signed 32-bit integer: %w", key, err)
 			}
-			constraints[key] = int(integer)
+			value = int(integer)
 		}
+		constraints[canonicalKey] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return Constraints{}, err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return Constraints{}, errors.New("constraints must contain exactly one JSON object")
 	}
 
 	loader := &YamlLoader{}
@@ -77,6 +100,10 @@ func MarshalValueYAML(value any) ([]byte, error) {
 	if provider, ok := value.(interface{ DiagnosticValue() any }); ok {
 		return marshalYAML(provider.DiagnosticValue())
 	}
+	return marshalInspectableValueYAML(value)
+}
+
+func marshalInspectableValueYAML(value any) ([]byte, error) {
 	data, err := marshalYAML(value)
 	if err != nil || string(data) != "{}\n" {
 		return data, err
@@ -96,7 +123,7 @@ func MarshalValueYAML(value any) ([]byte, error) {
 				return data, nil
 			}
 		}
-		return nil, fmt.Errorf("cannot display effective value of type %T", value)
+		return nil, fmt.Errorf("cannot display value of type %T", value)
 	}
 	return data, nil
 }
@@ -128,14 +155,13 @@ func MarshalConfigValueMapYAML(values ConfigValueMap) ([]byte, error) {
 func newDiagnosticConstrainedValues(key Key, values []ConstrainedValue) ([]diagnosticConstrainedValue, error) {
 	valuesForYAML := make([]diagnosticConstrainedValue, len(values))
 	for i, constrainedValue := range values {
-		value := diagnosticConstrainedValue{
+		if _, err := marshalInspectableValueYAML(constrainedValue.Value); err != nil {
+			return nil, fmt.Errorf("dynamic config key %q constrained value at index %d: %w", key.String(), i, err)
+		}
+		valuesForYAML[i] = diagnosticConstrainedValue{
 			Constraints: newDiagnosticConstraints(constrainedValue.Constraints),
 			Value:       constrainedValue.Value,
 		}
-		if _, err := marshalYAML(value); err != nil {
-			return nil, fmt.Errorf("dynamic config key %q constrained value at index %d: %w", key.String(), i, err)
-		}
-		valuesForYAML[i] = value
 	}
 	return valuesForYAML, nil
 }

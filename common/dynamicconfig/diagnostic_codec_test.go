@@ -72,6 +72,8 @@ func TestParseAliasedConstraintsJSON(t *testing.T) {
 		{name: "malformed JSON", input: `{"namespace": [`},
 		{name: "YAML is rejected", input: `namespace: value`},
 		{name: "unknown field", input: `{"unknown": "value"}`},
+		{name: "duplicate field", input: `{"namespace": "one", "namespace": "two"}`},
+		{name: "case insensitive duplicate", input: `{"namespace": "one", "Namespace": "two"}`},
 		{name: "invalid value", input: `{"shardId": "one"}`},
 		{name: "shard ID above int32 range", input: `{"shardId": 4294967297}`},
 		{name: "shard ID below int32 range", input: `{"shardId": -4294967295}`},
@@ -138,7 +140,7 @@ func TestMarshalValueYAMLRejectsOpaqueStruct(t *testing.T) {
 	t.Parallel()
 
 	_, err := MarshalValueYAML(&struct{ interval time.Duration }{interval: time.Second})
-	require.ErrorContains(t, err, "cannot display effective value")
+	require.ErrorContains(t, err, "cannot display value")
 }
 
 func TestMarshalConfigValueMapYAML(t *testing.T) {
@@ -204,6 +206,16 @@ func TestMarshalConfigValueMapYAML(t *testing.T) {
 		for key, expectedValues := range original.Map {
 			require.Equal(t, expectedValues, reloaded.Map[key], key.String())
 		}
+	})
+
+	t.Run("opaque configured value", func(t *testing.T) {
+		key := MakeKey("opaque")
+		values := []ConstrainedValue{{Value: &struct{ interval time.Duration }{interval: time.Second}}}
+
+		_, err := MarshalConfigValueMapYAML(ConfigValueMap{key: values})
+		require.ErrorContains(t, err, `dynamic config key "opaque" constrained value at index 0: cannot display value`)
+		_, err = MarshalConstrainedValuesYAML(key, values)
+		require.ErrorContains(t, err, `dynamic config key "opaque" constrained value at index 0: cannot display value`)
 	})
 
 	t.Run("unsupported value", func(t *testing.T) {
