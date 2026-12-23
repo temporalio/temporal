@@ -10,8 +10,10 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -106,7 +108,7 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
-		true,
+		false,
 		`VisibilityAllowList is the config to allow list of values for regular types`,
 	)
 	SuppressErrorSetSystemSearchAttribute = NewNamespaceBoolSetting(
@@ -228,13 +230,21 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	)
 	EnableCancelActivityWorkerCommand = NewNamespaceBoolSetting(
 		"system.enableCancelActivityWorkerCommand",
-		false,
+		true,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
 	)
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
 		"history.workflowHeartbeatNotificationRolloutPercent",
 		0,
-		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.`,
+		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.
+Keep at zero until all Matching hosts support matching.latencySensitiveMinDispatchTimeout. Disable before rolling Matching back to a version without that support.`,
+	)
+	WorkflowHeartbeatNotificationDispatchTimeout = NewNamespaceDurationSetting(
+		"history.workflowHeartbeatNotificationDispatchTimeout",
+		600*time.Millisecond,
+		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.
+If any Matching host still uses component.nexusoperations.limit.dispatch.task.timeout.min for worker commands,
+this timeout must exceed that buffer by enough time for dispatch and response delivery.`,
 	)
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
@@ -380,6 +390,15 @@ operator API calls (highest priority). Should be >0.0 and <= 1.0 (defaults to 20
 		"system.enableInternodeClientKeepAlive",
 		false,
 		`enableInternodeClientKeepAlive is the config to enable keep alive for inter-node connections on client side.`,
+	)
+	RemoteFrontendGRPCConnectionPoolSize = NewGlobalIntSetting(
+		"system.remoteFrontendGRPCConnectionPoolSize",
+		1,
+		`RemoteFrontendGRPCConnectionPoolSize is the number of gRPC client connections each process opens to a
+remote cluster's frontend for forwarded calls. gRPC opens one HTTP/2 connection per resolved address and
+multiplexes every call onto it, so a remote endpoint behind a load balancer with few IPs gets few
+connections; a pool of N gives N connections per resolved address. Values below 2 use a single shared
+connection. Read at startup, so a change takes effect after a restart.`,
 	)
 
 	PersistenceQPSBurstRatio = NewGlobalFloatSetting(
@@ -745,7 +764,7 @@ ScheduleInvariantsScannerParams comments for details.`,
 	FrontendDisabledScheduleValidations = NewNamespaceTypedSetting(
 		"frontend.disabledScheduleValidations",
 		[]string(nil),
-		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions.`,
+		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions, scheduler-exclude-calendar. Disabling scheduler-exclude-calendar re-exposes frontend compile of unbounded exclude ranges.`,
 	)
 	FrontendHTTPAllowedHosts = NewGlobalTypedSettingWithConverter(
 		"frontend.httpAllowedHosts",
@@ -1054,7 +1073,8 @@ EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history. Requires EnablePrincipalHeader.`,
+workflow history, recorded on standalone Nexus operations, and propagated on outbound Nexus operation
+invocations. Requires EnablePrincipalHeader.`,
 	)
 	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enableStandaloneActivityPrincipalPropagation",
@@ -1113,6 +1133,14 @@ of Timeout and if no activity is seen even after that the connection is closed.`
 		"frontend.enableSchedules",
 		true,
 		`FrontendEnableSchedules enables schedule-related RPCs in the frontend`,
+	)
+	FrontendStripV2ScheduleInfoMemo = NewNamespaceBoolSetting(
+		"frontend.stripV2ScheduleInfoMemo",
+		true,
+		`FrontendStripV2ScheduleInfoMemo removes the V1-internal ScheduleInfo memo key from V2 (CHASM) schedule
+entries in ListSchedules. V2 schedules migrated from V1 before the migration-side fix persisted that key in
+their user memo. Kill switch only: disabling it re-exposes the key for those schedules, but also stops hiding a
+user memo key literally named ScheduleInfo on V2 schedules from ListSchedules.`,
 	)
 	// [cleanup-wv-pre-release]
 	EnableDeployments = NewNamespaceBoolSetting(
@@ -1199,6 +1227,7 @@ used when the first cache layer has a miss. Requires server restart for change t
 			"temporal-nexus-failure-support",
 			"temporal-internal-nexus-cloud-caller-namespace-id",
 			"temporal-internal-nexus-cloud-caller-type",
+			"temporal-internal-nexus-cloud-caller-principal",
 		}),
 		`Nexus request headers to be removed before being sent to a user handler. Wildcards (*) are expanded to
 allow any substring. By default headers that are meant for internal use are disallowed. Concrete type should be list of
@@ -1233,6 +1262,11 @@ token and are checked again by the receiving cluster.`,
 		"frontend.callbackHeaderMaxLength",
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
+	)
+	FrontendRejectNexusSystemCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusSystemCallbackHeaders",
+		false,
+		`Reject new temporal://system Nexus completion callbacks with user headers. This setting does not reject external callback headers. Temporal-Callback-Token, nexus-operation-token, and nexus-operation-id are exempt.`,
 	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",
@@ -1269,6 +1303,12 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.MaxExecutionCountBatchOperationPerNamespace",
 		1000,
 		`FrontendMaxExecutionCountBatchOperationPerNamespace is the max execution count batch operation supports per namespace`,
+	)
+	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
+		"frontend.omitBatchOperationExecutionsInMemo",
+		false,
+		`FrontendOmitBatchOperationExecutionsInMemo stops copying a batch's explicit execution list into its memo.
+Keep it off while older frontends, which read the list from the memo, may serve DescribeBatchOperation.`,
 	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",
@@ -1420,8 +1460,15 @@ Default is 0, means, namespace will be deleted immediately.`,
 	MatchingNamespaceRPS = NewNamespaceIntSetting(
 		"matching.namespaceRPS",
 		0,
-		`MatchingNamespaceRPS is namespace rate limit per second for each matching host. 
+		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
+	)
+	MatchingMaxLoadedSingleSessionQueuesGlobal = NewGlobalIntSetting(
+		"matching.maxLoadedSingleSessionQueuesGlobal",
+		1000,
+		`Cluster-wide maximum number of loaded single-session sticky partitions per namespace.
+Each matching node enforces the limit divided by the number of matching nodes, rounded down.
+A non-positive value disables enforcement.`,
 	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
 		"matching.persistenceMaxQPS",
@@ -1678,6 +1725,12 @@ duration since last poll exceeds this threshold.`,
 		`When enabled, TaskDispatchLatencyPerTaskQueue is emitted when responding to poll requests (with extra tags
 like partition and worker-version) instead of being emitted at the matcher level.`,
 	)
+	MatchingLatencySensitiveMinDispatchTimeout = NewNamespaceDurationSetting(
+		"matching.latencySensitiveMinDispatchTimeout",
+		100*time.Millisecond,
+		`MatchingLatencySensitiveMinDispatchTimeout is the time Matching reserves before the request deadline to return a timeout.
+For worker commands, including Workflow Task heartbeat notifications, it replaces component.nexusoperations.limit.dispatch.task.timeout.min.`,
+	)
 	MatchingListNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"matching.listNexusEndpointsLongPollTimeout",
 		5*time.Minute-10*time.Second,
@@ -1849,6 +1902,16 @@ movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new
 		1000,
 		"Maximum number of fairness key weight overrides that can be configured for a task queue at a time.",
 	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
+	)
 	MatchingEnableWorkerPluginMetrics = NewGlobalBoolSetting(
 		"matching.enableWorkerPluginMetrics",
 		false,
@@ -2014,7 +2077,7 @@ replaces a page token's branch token when it identifies the current branch but h
 	HistoryNamespaceRPS = NewNamespaceIntSetting(
 		"history.namespaceRPS",
 		0,
-		`HistoryNamespaceRPS is namespace rate limit per second for each history host. 
+		`HistoryNamespaceRPS is namespace rate limit per second for each history host.
 If value less or equal to 0, will fall back to HistoryRPS`,
 	)
 	HistoryPersistenceMaxQPS = NewGlobalIntSetting(
@@ -2349,6 +2412,12 @@ cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 de
 		5*time.Second,
 		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
 A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	QueueRangeCompleteBelowPersistedState = NewGlobalBoolSetting(
+		"history.queueRangeCompleteBelowPersistedState",
+		false,
+		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
+so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
 	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
@@ -3288,11 +3357,11 @@ a low priority workflow lock before subsequent stream sender conversion attempts
 		`HistoryTaskDLQInternalErrors causes history task processing to send tasks failing with serviceerror.Internal to
 the dlq (or will drop them if not enabled)`,
 	)
-	HistoryTaskDLQErrorPattern = NewGlobalStringSetting(
-		"history.TaskDLQErrorPattern",
-		"",
-		`HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
-that task will be sent to DLQ.`,
+	HistoryTaskDLQErrorRules = NewGlobalTypedSettingWithConverter(
+		"history.TaskDLQErrorRules",
+		ConvertTaskDLQErrorRules,
+		nil,
+		`HistoryTaskDLQErrorRules is a list of rules. A task whose processing error matches any rule is sent to DLQ.`,
 	)
 
 	MaxLocalParentWorkflowVerificationDuration = NewGlobalDurationSetting(
@@ -3327,6 +3396,11 @@ that task will be sent to DLQ.`,
 		`ReplicationLowPriorityTaskParallelism is the number of executions' low priority replication tasks that can be processed in parallel`,
 	)
 
+	EnableReplicationContinueAsNewHistoryBatching = NewGlobalBoolSetting(
+		"history.enableReplicationContinueAsNewHistoryBatching",
+		false,
+		`EnableReplicationContinueAsNewHistoryBatching writes the current run's closing history batch together with the successor's opening batch during state-based replication.`,
+	)
 	EnableReplicationTaskBatching = NewGlobalBoolSetting(
 		"history.EnableReplicationTaskBatching",
 		false,
@@ -3529,7 +3603,7 @@ also accepted and applies to all appends. An invalid value disables the rate lim
 		true,
 		`If true, the run created by ResetWorkflowExecution is tagged with the reset request's ID, so a retry
 with the same request ID returns the existing reset run instead of creating another one. If false, the
-reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old 
+reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old
 behavior, and will be removed in the future.`,
 	)
 	EnableSignalWithStartRequestIDDeduplication = NewNamespaceBoolSetting(
@@ -3669,14 +3743,14 @@ e.g. "callback.invoke".`,
 
 	EnableCHASMSchedulerCreation = NewNamespaceBoolSetting(
 		"history.enableCHASMSchedulerCreation",
-		false,
+		true,
 		`EnableCHASMSchedulerCreation controls whether new schedules are created using the CHASM (V2) implementation
 instead of the existing (V1) implementation.`,
 	)
 
 	CHASMSchedulerCreationRolloutPercent = NewNamespaceIntSetting(
 		"history.chasmSchedulerCreationRolloutPercent",
-		0,
+		100,
 		`CHASMSchedulerCreationRolloutPercent is the per-namespace percentage of new schedules that will be
 created on the CHASM (V2) implementation. This setting is only consulted when EnableCHASMSchedulerCreation is true and
 is re-evaluated on every CreateSchedule RPC.`,
@@ -3972,7 +4046,7 @@ When enabled, the scavenger will delete completed workflow execution data that a
 		"worker.adminBatcherGlobalRPS",
 		0,
 		`AdminBatcherGlobalRPS controls the rps of all admin batch operations across all worker hosts.
-The configured value will be divided by the number of worker hosts to get the per host rps limit. 
+The configured value will be divided by the number of worker hosts to get the per host rps limit.
 0 means no global limit and each host will use AdminBatcherHostRPS.`,
 	)
 	WorkerParentCloseMaxConcurrentActivityExecutionSize = NewGlobalIntSetting(
@@ -4151,7 +4225,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	WorkerCommandsEnabled = NewNamespaceBoolSetting(
 		"frontend.WorkerCommandsEnabled",
-		false,
+		true,
 		`WorkerCommandsEnabled is a "feature enable" flag. It allows clients to send commands to the workers.`,
 	)
 
@@ -4187,5 +4261,22 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"system.timeSkippingMaxAccumulatedDuration",
 		10*365*24*time.Hour,
 		"TimeSkippingMaxAccumulatedDuration caps the total time skipped by an execution.",
+	)
+
+	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
+		"testing.failpointRules",
+		func(value any) (failpoint.RuleSetSpec, error) {
+			spec, err := failpoint.DecodeRules(value)
+			if err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			return spec, nil
+		},
+		failpoint.RuleSetSpec{},
+		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
+A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

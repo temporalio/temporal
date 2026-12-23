@@ -63,11 +63,12 @@ type RPCFactory struct {
 	// A OnceValues wrapper for createLocalFrontendHTTPClient.
 	localFrontendClient func() (*common.FrontendHTTPClient, error)
 
-	// Guards closed and both connection maps.
+	// Guards closed and the connection maps.
 	connectionsMu            sync.RWMutex
 	closed                   bool
 	internodeGRPCConnections map[string]*grpc.ClientConn
 	remoteFrontendGRPCConns  map[string]*grpc.ClientConn
+	remoteFrontendGRPCPools  map[string]*connPool
 
 	internodeConnCleanupTicker *time.Ticker
 	// A OnceValue wrapper for createLocalFrontendGRPCConnection.
@@ -76,6 +77,10 @@ type RPCFactory struct {
 	// TODO: Remove these flags once the keepalive settings are rolled out
 	EnableInternodeServerKeepalive bool
 	EnableInternodeClientKeepalive bool
+
+	// RemoteFrontendConnPoolSize is the number of ClientConns in each remote frontend connection
+	// pool. Values below 2 disable pooling.
+	RemoteFrontendConnPoolSize int
 }
 
 // NewFactory builds a new RPCFactory conforming to the underlying configuration.
@@ -123,6 +128,7 @@ func NewFactory(
 	f.localFrontendClient = sync.OnceValues(f.createLocalFrontendHTTPClient)
 	f.internodeGRPCConnections = make(map[string]*grpc.ClientConn)
 	f.remoteFrontendGRPCConns = make(map[string]*grpc.ClientConn)
+	f.remoteFrontendGRPCPools = make(map[string]*connPool)
 	f.internodeConnCleanupTicker = time.NewTicker(internodeConnCleanupInterval)
 	f.localFrontendGRPCConn = sync.OnceValue(f.createLocalFrontendGRPCConnection)
 	return f
@@ -267,6 +273,54 @@ func (d *RPCFactory) CreateRemoteFrontendGRPCConnection(rpcAddress string) *grpc
 	}
 	d.remoteFrontendGRPCConns[rpcAddress] = newConn
 	return newConn
+}
+
+// CreateRemoteFrontendGRPCConnectionPool returns the shared connection pool for cross-cluster
+// calls to rpcAddress, dialing it on first use. Callers must not close it. With pooling
+// disabled it returns the connection from CreateRemoteFrontendGRPCConnection.
+func (d *RPCFactory) CreateRemoteFrontendGRPCConnectionPool(rpcAddress string) grpc.ClientConnInterface {
+	size := d.RemoteFrontendConnPoolSize
+	if size < 2 {
+		conn := d.CreateRemoteFrontendGRPCConnection(rpcAddress)
+		if conn == nil {
+			return nil
+		}
+		return conn
+	}
+
+	d.connectionsMu.RLock()
+	pool, ok := d.remoteFrontendGRPCPools[rpcAddress]
+	d.connectionsMu.RUnlock()
+	if ok {
+		return pool
+	}
+
+	conns := make([]*grpc.ClientConn, 0, size)
+	for range size {
+		conn := d.dialRemoteFrontendGRPCConnection(rpcAddress)
+		// Fatal may return under a non-fatal logger; caching a partial pool would wedge this address.
+		if conn == nil {
+			_ = newConnPool(conns).Close()
+			return nil
+		}
+		conns = append(conns, conn)
+	}
+	newPool := newConnPool(conns)
+
+	d.connectionsMu.Lock()
+	defer d.connectionsMu.Unlock()
+	if d.closed {
+		// Callers require a non-nil connection, even after shutdown.
+		_ = newPool.Close()
+		return newPool
+	}
+	// Connection creation runs unlocked. Recheck for a pool cached by another caller.
+	if existing, ok := d.remoteFrontendGRPCPools[rpcAddress]; ok {
+		_ = newPool.Close()
+		return existing
+	}
+	d.remoteFrontendGRPCPools[rpcAddress] = newPool
+	return newPool
 }
 
 func (d *RPCFactory) dialRemoteFrontendGRPCConnection(rpcAddress string) *grpc.ClientConn {
@@ -431,6 +485,10 @@ func (d *RPCFactory) Close() {
 		_ = conn.Close()
 	}
 	clear(d.remoteFrontendGRPCConns)
+	for _, pool := range d.remoteFrontendGRPCPools {
+		_ = pool.Close()
+	}
+	clear(d.remoteFrontendGRPCPools)
 }
 
 func (d *RPCFactory) getClientKeepAliveConfig(serviceName primitives.ServiceName) grpc.DialOption {

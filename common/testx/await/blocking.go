@@ -43,9 +43,9 @@ func Snd[T any](tb testing.TB, ch chan<- T, value T) {
 	}
 }
 
-// WaitGroup waits for wg to finish and fails the test if its context ends first.
+// Join waits for wg to finish and fails the test if its context ends first.
 // The underlying waiter remains blocked until wg finishes.
-func WaitGroup(tb testing.TB, wg *sync.WaitGroup) {
+func Join(tb testing.TB, wg *sync.WaitGroup) {
 	tb.Helper()
 
 	ctx := testcontext.For(tb)

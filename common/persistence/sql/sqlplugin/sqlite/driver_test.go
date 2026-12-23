@@ -14,73 +14,104 @@ import (
 
 func TestIsDupEntryError(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	dsn := "file:" + filepath.Join(t.TempDir(), "t.db")
+
+	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?mode=rwc&cache=private&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)"
 	conn, err := sqlx.Connect(goSQLDriverName, dsn)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	conn.SetMaxOpenConns(1)
-	_, err = conn.Exec(`PRAGMA foreign_keys = ON`)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	_, err = conn.Exec(`CREATE TABLE t (
+		id INTEGER PRIMARY KEY,
+		uniq TEXT UNIQUE,
+		nn TEXT NOT NULL CHECK (nn <> ''),
+		parent_id INTEGER REFERENCES t(id)
+	)`)
 	require.NoError(t, err)
-	_, err = conn.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, u TEXT UNIQUE, nn TEXT NOT NULL CHECK (nn <> ''), parent_id INTEGER REFERENCES t(id))`)
-	require.NoError(t, err)
-	_, err = conn.Exec(`INSERT INTO t (id, u, nn) VALUES (1, 'a', 'x')`)
+	_, err = conn.Exec(`INSERT INTO t (id, uniq, nn) VALUES (1, 'a', 'x')`)
 	require.NoError(t, err)
 
-	_, dupPK := conn.Exec(`INSERT INTO t (id, u, nn) VALUES (1, 'b', 'x')`)
-	require.Error(t, dupPK)
-	_, dupUnique := conn.Exec(`INSERT INTO t (id, u, nn) VALUES (2, 'a', 'x')`)
-	require.Error(t, dupUnique)
-	_, notNull := conn.Exec(`INSERT INTO t (id, u) VALUES (3, 'c')`)
-	require.Error(t, notNull)
-	_, check := conn.Exec(`INSERT INTO t (id, u, nn) VALUES (3, 'c', '')`)
-	require.Error(t, check)
-	_, foreignKey := conn.Exec(`INSERT INTO t (id, u, nn, parent_id) VALUES (3, 'c', 'x', 99)`)
-	require.Error(t, foreignKey)
-	_, noTable := conn.Exec(`SELECT * FROM missing`)
-	require.Error(t, noTable)
-
-	other, err := sqlx.Connect(goSQLDriverName, dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, other.Close()) })
-	lock, err := other.Conn(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, lock.Close()) })
-	_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
-	require.NoError(t, err)
-	_, busy := conn.Exec(`INSERT INTO t (id, u, nn) VALUES (4, 'd', 'x')`)
-	require.Error(t, busy)
-	_, err = lock.ExecContext(ctx, "ROLLBACK")
-	require.NoError(t, err)
-
+	ctx := t.Context()
 	d := &db{}
-	cases := []struct {
-		name string
-		err  error
-		want bool
-		code int
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantCode int
+		wantDup  bool
+		holdLock bool
 	}{
-		{name: "duplicate primary key", err: dupPK, want: true, code: sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY},
-		{name: "duplicate unique value", err: dupUnique, want: true, code: sqlite3.SQLITE_CONSTRAINT_UNIQUE},
-		{name: "wrapped duplicate", err: fmt.Errorf("insert failed: %w", dupPK), want: true, code: sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY},
-		{name: "not null violation", err: notNull, code: sqlite3.SQLITE_CONSTRAINT_NOTNULL},
-		{name: "check violation", err: check, code: sqlite3.SQLITE_CONSTRAINT_CHECK},
-		{name: "foreign key violation", err: foreignKey, code: sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY},
-		{name: "no such table", err: noTable, code: sqlite3.SQLITE_ERROR},
-		{name: "database is locked", err: busy, code: sqlite3.SQLITE_BUSY},
-		{name: "wrapped database is locked", err: fmt.Errorf("insert failed: %w", busy), code: sqlite3.SQLITE_BUSY},
-		{name: "nil error", err: nil, want: false},
-		{name: "non-sqlite error", err: errors.New("boom"), want: false},
-	}
-	for _, tc := range cases {
+		{
+			name:     "primary key",
+			sql:      `INSERT INTO t (id, uniq, nn) VALUES (1, 'b', 'y')`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY,
+			wantDup:  true,
+		},
+		{
+			name:     "unique",
+			sql:      `INSERT INTO t (id, uniq, nn) VALUES (2, 'a', 'y')`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+			wantDup:  true,
+		},
+		{
+			name:     "not null",
+			sql:      `INSERT INTO t (id, uniq) VALUES (3, 'c')`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_NOTNULL,
+			wantDup:  false,
+		},
+		{
+			name:     "check",
+			sql:      `INSERT INTO t (id, uniq, nn) VALUES (3, 'c', '')`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_CHECK,
+			wantDup:  false,
+		},
+		{
+			name:     "foreign key",
+			sql:      `INSERT INTO t (id, uniq, nn, parent_id) VALUES (3, 'c', 'y', 99)`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY,
+			wantDup:  false,
+		},
+		{
+			name:     "missing table",
+			sql:      `SELECT * FROM missing`,
+			wantCode: sqlite3.SQLITE_ERROR,
+			wantDup:  false,
+		},
+		{
+			name:     "busy",
+			sql:      `INSERT INTO t (id, uniq, nn) VALUES (4, 'd', 'z')`,
+			wantCode: sqlite3.SQLITE_BUSY,
+			wantDup:  false,
+			holdLock: true,
+		},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if tc.code != 0 {
-				sqlErr, ok := errors.AsType[*sqlite.Error](tc.err)
-				require.True(t, ok)
-				require.Equal(t, tc.code, sqlErr.Code())
+			var execErr error
+			if tc.holdLock {
+				conn2, err := sqlx.Connect(goSQLDriverName, dsn)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = conn2.Close() })
+
+				lock, err := conn2.Conn(ctx)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = lock.Close() })
+
+				_, err = lock.ExecContext(ctx, "BEGIN IMMEDIATE")
+				require.NoError(t, err)
+				t.Cleanup(func() { _, _ = lock.ExecContext(ctx, "ROLLBACK") })
+
+				_, execErr = conn.ExecContext(ctx, tc.sql)
+			} else {
+				_, execErr = conn.Exec(tc.sql)
 			}
-			require.Equal(t, tc.want, d.IsDupEntryError(tc.err), "err: %v", tc.err)
+			require.Error(t, execErr)
+
+			sqlErr, ok := errors.AsType[*sqlite.Error](execErr)
+			require.True(t, ok)
+			require.Equal(t, tc.wantCode, sqlErr.Code())
+			require.Equal(t, tc.wantDup, d.IsDupEntryError(execErr))
+			require.Equal(t, tc.wantDup, d.IsDupEntryError(fmt.Errorf("insert failed: %w", execErr)))
 		})
 	}
+
+	require.False(t, d.IsDupEntryError(nil))
+	require.False(t, d.IsDupEntryError(errors.New("boom")))
 }

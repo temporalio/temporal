@@ -46,11 +46,29 @@ type (
 		// whether to clear buffer events on DB
 		DBClearBuffer bool
 		// accumulated buffered events, equal to all buffer events from execution table
-		MemBufferBatch []*historypb.HistoryEvent
-		// scheduled to started event ID mapping for flushed buffered event
-		ScheduledIDToStartedID map[int64]int64
-		// request id to event ID mapping for flushed buffered event
-		RequestIDToEventID map[string]int64
+		MemBufferBatch   []*historypb.HistoryEvent
+		BufferedEventIDs BufferedEventIDs
+	}
+
+	// BufferedEventIDs contains mappings used to finalize references to flushed events.
+	BufferedEventIDs struct {
+		ScheduledIDToStartedID   map[int64]int64
+		LegacyRequestIDToEventID map[string]int64
+		CallbackMirrorEventIDs   map[CallbackMirrorEventKey]int64
+		UpdateCallbackEventIDs   map[UpdateCallbackRequestKey]int64
+	}
+
+	// CallbackMirrorEventKey identifies the buffered source of a legacy mirror of a CHASM reference.
+	CallbackMirrorEventKey struct {
+		RequestID          string
+		EventType          enumspb.EventType
+		BufferedEventIndex int32
+	}
+
+	UpdateCallbackRequestKey struct {
+		UpdateID  string
+		RequestID string
+		EventType enumspb.EventType
 	}
 
 	TaskIDGenerator func(number int) ([]int64, error)

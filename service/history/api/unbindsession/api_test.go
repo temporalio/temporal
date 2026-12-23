@@ -51,8 +51,7 @@ func TestUnbindSession(t *testing.T) {
 			ms := historyi.NewMockMutableState(gomock.NewController(t))
 			ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 			ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-			ms.EXPECT().HasExclusiveBinding().Return(false)
-			ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "").Return(true, nil)
+			ms.EXPECT().UpdateWorkerBinding(nil, "").Return(true, nil)
 			ms.EXPECT().HasPendingSessionActivities().Return(tc.pendingSessionActivity)
 
 			action, err := unbindSession(ms, drainedQueue)
@@ -63,23 +62,11 @@ func TestUnbindSession(t *testing.T) {
 		})
 	}
 
-	t.Run("bound to a single-session worker", func(t *testing.T) {
-		ms := historyi.NewMockMutableState(gomock.NewController(t))
-		ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
-		ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-		ms.EXPECT().HasExclusiveBinding().Return(true)
-
-		_, err := unbindSession(ms, drainedQueue)
-		var failedPrecondition *serviceerror.FailedPrecondition
-		require.ErrorAs(t, err, &failedPrecondition)
-	})
-
 	t.Run("unbind fails", func(t *testing.T) {
 		ms := historyi.NewMockMutableState(gomock.NewController(t))
 		ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 		ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
-		ms.EXPECT().HasExclusiveBinding().Return(false)
-		ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "").Return(false, errors.New("reschedule failed"))
+		ms.EXPECT().UpdateWorkerBinding(nil, "").Return(false, errors.New("reschedule failed"))
 
 		_, err := unbindSession(ms, drainedQueue)
 		require.EqualError(t, err, "reschedule failed")
