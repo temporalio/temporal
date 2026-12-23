@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -133,4 +134,62 @@ func requireInvalidArgumentError(t *testing.T, err error, operation string) {
 
 	require.Contains(t, err.Error(), "unable to parse branch token",
 		"%s error message should contain 'unable to parse branch token'", operation)
+}
+
+func TestHistoryManager_ReadHistoryBranch_PageSizeBytes(t *testing.T) {
+	serializer := serialization.NewSerializer()
+	branchUtil := p.NewHistoryBranchUtil(serializer)
+	branchID := "22222222-2222-2222-2222-222222222222"
+	branchToken, err := branchUtil.NewHistoryBranch("", "", "", "11111111-1111-1111-1111-111111111111", &branchID, nil, 0, 0, 0)
+	require.NoError(t, err)
+	events, err := serializer.SerializeEvents([]*historypb.HistoryEvent{{EventId: 1}})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name              string
+		pageSize          int
+		pageSizeBytes     int
+		wantStorePageSize int
+	}{
+		{name: "byte limit with page size", pageSize: 5, pageSizeBytes: 4096, wantStorePageSize: 5},
+		{name: "byte limit with zero page size", pageSize: 0, pageSizeBytes: 4096, wantStorePageSize: 1000},
+		{name: "byte limit with negative page size", pageSize: -1, pageSizeBytes: 4096, wantStorePageSize: 1000},
+		{name: "no byte limit", pageSize: 5, pageSizeBytes: 0, wantStorePageSize: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			store := mock.NewMockExecutionStore(ctrl)
+			store.EXPECT().GetHistoryBranchUtil().AnyTimes().Return(branchUtil)
+			store.EXPECT().ReadHistoryBranch(gomock.Any(), &p.InternalReadHistoryBranchRequest{
+				BranchToken:   branchToken,
+				BranchID:      branchID,
+				MinNodeID:     1,
+				MaxNodeID:     100,
+				PageSize:      tc.wantStorePageSize,
+				PageSizeBytes: tc.pageSizeBytes,
+				ShardID:       1,
+			}).Return(&p.InternalReadHistoryBranchResponse{
+				Nodes: []p.InternalHistoryNode{{NodeID: 1, TransactionID: 1, Events: events}},
+			}, nil)
+
+			em := p.NewExecutionManager(
+				store,
+				serializer,
+				nil,
+				log.NewNoopLogger(),
+				dynamicconfig.GetIntPropertyFn(1024*1024),
+				dynamicconfig.GetBoolPropertyFn(false),
+			)
+			resp, err := em.ReadRawHistoryBranch(context.Background(), &p.ReadHistoryBranchRequest{
+				ShardID:       1,
+				BranchToken:   branchToken,
+				MinEventID:    1,
+				MaxEventID:    100,
+				PageSize:      tc.pageSize,
+				PageSizeBytes: tc.pageSizeBytes,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []int64{1}, resp.NodeIDs)
+		})
+	}
 }
