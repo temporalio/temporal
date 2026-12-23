@@ -76,6 +76,7 @@ func (l *library) Components() []*chasm.RegistrableComponent {
 	}
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*PayloadStore](componentName, opts...),
+		chasm.NewRegistrableComponent[*NexusCaller](nexusCallerComponentName),
 	}
 }
 

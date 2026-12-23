@@ -230,3 +230,23 @@ func TestNexusEndpointProcessor_ProcessInput(t *testing.T) {
 		})
 	}
 }
+
+func TestNexusEndpointProcessor_CheckWorkflowCall(t *testing.T) {
+	t.Parallel()
+
+	serviceProcessor := NewNexusServiceProcessor("test-service")
+	serviceProcessor.MustRegisterOperation("public", NewRegisterableNexusOperationProcessor(&processableOperation{}))
+	serviceProcessor.MustRegisterOperation("internal", NewRegisterableNexusOperationProcessor(&processableOperation{}, WithInternalCallersOnly()))
+	processor := NewNexusEndpointProcessor()
+	processor.MustRegisterServiceProcessor(serviceProcessor)
+
+	require.NoError(t, processor.CheckWorkflowCall("test-service", "public"))
+	// Unknown services and operations are reported by ProcessInput.
+	require.NoError(t, processor.CheckWorkflowCall("test-service", "unknown"))
+	require.NoError(t, processor.CheckWorkflowCall("unknown-service", "internal"))
+
+	err := processor.CheckWorkflowCall("test-service", "internal")
+	var handlerErr *nexus.HandlerError
+	require.ErrorAs(t, err, &handlerErr)
+	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+}

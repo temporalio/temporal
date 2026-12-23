@@ -2,6 +2,8 @@
 package testspb
 
 import (
+	"fmt"
+
 	"google.golang.org/protobuf/proto"
 )
 
@@ -114,4 +116,121 @@ func (this *TestPayloadTTLSideEffectTask) Equal(that interface{}) bool {
 	}
 
 	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type TestNexusCaller to the protobuf v3 wire format
+func (val *TestNexusCaller) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TestNexusCaller from the protobuf v3 wire format
+func (val *TestNexusCaller) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TestNexusCaller) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TestNexusCaller values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TestNexusCaller) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TestNexusCaller
+	switch t := that.(type) {
+	case *TestNexusCaller:
+		that1 = t
+	case TestNexusCaller:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type TestNexusCallerOperation to the protobuf v3 wire format
+func (val *TestNexusCallerOperation) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TestNexusCallerOperation from the protobuf v3 wire format
+func (val *TestNexusCallerOperation) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TestNexusCallerOperation) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TestNexusCallerOperation values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TestNexusCallerOperation) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TestNexusCallerOperation
+	switch t := that.(type) {
+	case *TestNexusCallerOperation:
+		that1 = t
+	case TestNexusCallerOperation:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+var (
+	TestNexusCallerOperationStatus_shorthandValue = map[string]int32{
+		"Unspecified": 0,
+		"Scheduled":   1,
+		"Started":     2,
+		"Succeeded":   3,
+		"Failed":      4,
+		"Canceled":    5,
+		"TimedOut":    6,
+	}
+)
+
+// TestNexusCallerOperationStatusFromString parses a TestNexusCallerOperationStatus value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to TestNexusCallerOperationStatus
+func TestNexusCallerOperationStatusFromString(s string) (TestNexusCallerOperationStatus, error) {
+	if v, ok := TestNexusCallerOperationStatus_value[s]; ok {
+		return TestNexusCallerOperationStatus(v), nil
+	} else if v, ok := TestNexusCallerOperationStatus_shorthandValue[s]; ok {
+		return TestNexusCallerOperationStatus(v), nil
+	}
+	return TestNexusCallerOperationStatus(0), fmt.Errorf("%s is not a valid TestNexusCallerOperationStatus", s)
+}
+
+var (
+	TestNexusCallerCancellationStatus_shorthandValue = map[string]int32{
+		"Unspecified": 0,
+		"Requested":   1,
+		"Succeeded":   2,
+		"Failed":      3,
+	}
+)
+
+// TestNexusCallerCancellationStatusFromString parses a TestNexusCallerCancellationStatus value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to TestNexusCallerCancellationStatus
+func TestNexusCallerCancellationStatusFromString(s string) (TestNexusCallerCancellationStatus, error) {
+	if v, ok := TestNexusCallerCancellationStatus_value[s]; ok {
+		return TestNexusCallerCancellationStatus(v), nil
+	} else if v, ok := TestNexusCallerCancellationStatus_shorthandValue[s]; ok {
+		return TestNexusCallerCancellationStatus(v), nil
+	}
+	return TestNexusCallerCancellationStatus(0), fmt.Errorf("%s is not a valid TestNexusCallerCancellationStatus", s)
 }
