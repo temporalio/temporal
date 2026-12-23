@@ -127,6 +127,9 @@ func constructHistoryKeyPrefix(path, namespaceID, workflowID, runID string) stri
 }
 
 func constructTimeBasedSearchKey(path, namespaceID, primaryIndexKey, primaryIndexValue, secondaryIndexKey string, t time.Time, precision string) string {
+	// Archived records are keyed by their UTC time, so a query time with another
+	// offset must be converted before it is formatted into the search prefix.
+	t = t.UTC()
 	var timeFormat = ""
 	switch precision {
 	case PrecisionSecond:

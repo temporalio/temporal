@@ -45,7 +45,9 @@ Supported column names are
 
 WorkflowId or WorkflowType is required. WorkflowTypeName is still accepted as a legacy alias. If filtering on date use StartTime or CloseTime in combination with SearchPrecision.
 
-Searching for a record will be done in times in the UTC timezone
+Searching for a record will be done in times in the UTC timezone. A time with a UTC offset, such as
+`2026-12-22T17:44:38+09:00`, is converted to UTC first, so the `Day` and `Hour` precisions select the UTC
+day or hour that contains that instant.
 
 SearchPrecision specifies what range you want to search for records. If you use `SearchPrecision = 'Day'`
 it will search all records starting from `2020-01-21T00:00:00Z` to `2020-01-21T59:59:59Z` 
