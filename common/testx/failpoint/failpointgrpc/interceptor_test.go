@@ -3,6 +3,7 @@ package failpointgrpc_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,6 +29,31 @@ func (s *interceptorSuite) TestNilRegistry() {
 func (s *interceptorSuite) TestFromCtxReturnsNilInterceptor() {
 	marker := failpoint.FromCtx
 	s.Nil(failpointgrpc.UnaryServerInterceptor(marker, nil))
+}
+
+func (s *interceptorSuite) TestAttachRegistryUnary() {
+	first, next := failpoint.NewRegistry(), failpoint.NewRegistry()
+	handlerErr := errors.New("handler")
+	for _, tc := range []struct {
+		name     string
+		registry *failpoint.Registry
+		want     []*failpoint.Registry
+	}{
+		{"append registry", next, []*failpoint.Registry{first, next}},
+		{"nil registry", nil, []*failpoint.Registry{first}},
+	} {
+		s.Run(tc.name, func(s *interceptorSuite) {
+			ctx := failpoint.WithRegistry(s.Context(), first)
+			resp, err := failpointgrpc.AttachRegistryUnary(tc.registry)(ctx, "request", nil,
+				func(ctx context.Context, req any) (any, error) {
+					s.True(slices.Equal(tc.want, failpoint.Registries(ctx)))
+					s.Equal("request", req)
+					return "response", handlerErr
+				})
+			s.Equal("response", resp)
+			s.ErrorIs(err, handlerErr)
+		})
+	}
 }
 
 func (s *interceptorSuite) TestRequestFaultSkipsHandler() {
