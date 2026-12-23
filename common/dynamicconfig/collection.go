@@ -662,7 +662,8 @@ func convertDuration(val any) (time.Duration, error) {
 	var seconds string
 	switch v := val.(type) {
 	case float32:
-		seconds = strconv.FormatFloat(float64(v), 'f', -1, 32)
+		// Format the widened value to avoid rounding to a shorter float32 representation.
+		seconds = strconv.FormatFloat(float64(v), 'f', -1, 64)
 	case float64:
 		seconds = strconv.FormatFloat(v, 'f', -1, 64)
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:

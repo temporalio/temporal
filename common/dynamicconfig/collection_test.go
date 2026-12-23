@@ -174,6 +174,19 @@ func (s *collectionSuite) TestGetDurationProperty() {
 	s.Equal(33*time.Hour, value())
 	s.client.SetValue(testGetDurationPropertyKey, float32(33.5))
 	s.Equal(33*time.Second+500*time.Millisecond, value())
+	for _, tt := range []struct {
+		name  string
+		input float32
+		want  time.Duration
+	}{
+		{"large whole seconds", 100_000_008, 100_000_008 * time.Second},
+		{"fractional seconds", 86_400.1015625, 24*time.Hour + 101_562_500*time.Nanosecond},
+	} {
+		s.Run(tt.name, func() {
+			s.client.SetValue(testGetDurationPropertyKey, tt.input)
+			s.Require().Equal(tt.want, value())
+		})
+	}
 	for _, overflowing := range []any{int64(18_446_744_074), uint64(18_446_744_074), float64(18_446_744_074), math.NaN()} {
 		s.Require().ErrorContains(setting.Validate(overflowing), "invalid duration", "value %v", overflowing)
 		s.client.SetValue(testGetDurationPropertyKey, overflowing)
