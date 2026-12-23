@@ -121,6 +121,8 @@ func (e *ExecutableVerifyVersionedTransitionTask) Execute() (retErr error) {
 
 	ctx, cancel := newTaskContext(namespaceName, e.Config.ReplicationTaskApplyTimeout(), callerInfo)
 	defer cancel()
+	// Events it backfills are fetched from the source, not carried by the task.
+	ctx = setReplicationTaskOrigin(ctx, e.ExecutableTask, "")
 
 	ms, err := e.getMutableState(ctx, e.RunID)
 	inspectedMS = ms

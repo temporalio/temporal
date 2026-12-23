@@ -1,6 +1,7 @@
 package ndc
 
 import (
+	"context"
 	"reflect"
 	"runtime"
 	"testing"
@@ -12,10 +13,12 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
@@ -197,7 +200,7 @@ func (s *workflowSuite) TestSuppressWorkflowBy_Error() {
 		RunId: incomingRunID,
 	}).AnyTimes()
 
-	_, err := nDCWorkflow.SuppressBy(incomingNDCWorkflow, metrics.NoopMetricsHandler)
+	_, err := nDCWorkflow.SuppressBy(context.Background(), incomingNDCWorkflow, metrics.NoopMetricsHandler)
 	s.Error(err)
 }
 
@@ -276,18 +279,27 @@ func (s *workflowSuite) TestSuppressWorkflowBy_Terminate() {
 		common.FailureReasonWorkflowTerminationDueToVersionConflict, gomock.Any(), consts.IdentityHistoryService, false, nil,
 	).Return(&historypb.HistoryEvent{}, nil)
 
+	ctx, events := withTestConflictEvents(context.Background(), newConflictEventsTestShard(s.T(), s.controller, true, nil))
+	expectArchetype(s.controller, s.mockMutableState, chasm.WorkflowArchetypeID)
 	// if workflow is in zombie or finished state, keep as is
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).Times(2)
 	s.mockMutableState.EXPECT().GetCloseVersion().Return(lastEventVersion, nil)
-	policy, err := nDCWorkflow.SuppressBy(incomingNDCWorkflow, metrics.NoopMetricsHandler)
+	policy, err := nDCWorkflow.SuppressBy(ctx, incomingNDCWorkflow, metrics.NoopMetricsHandler)
 	s.NoError(err)
 	s.Equal(historyi.TransactionPolicyPassive, policy)
+	s.Empty(events.payloads, "suppressing a run that is not running supersedes nothing")
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).Times(2)
 	s.mockMutableState.EXPECT().GetLastWriteVersion().Return(lastEventVersion, nil)
-	policy, err = nDCWorkflow.SuppressBy(incomingNDCWorkflow, metrics.NoopMetricsHandler)
+	policy, err = nDCWorkflow.SuppressBy(ctx, incomingNDCWorkflow, metrics.NoopMetricsHandler)
 	s.NoError(err)
 	s.Equal(historyi.TransactionPolicyActive, policy)
+
+	s.Require().Len(events.payloads, 1)
+	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseRunSuperseded, s.runID, map[string]any{
+		"superseding_run_id": incomingRunID,
+		"outcome":            wideevents.ConflictResolutionOutcomeTerminated,
+	})
 }
 
 func (s *workflowSuite) TestSuppressWorkflowBy_Zombiefy() {
@@ -340,18 +352,29 @@ func (s *workflowSuite) TestSuppressWorkflowBy_Zombiefy() {
 	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, lastEventVersion).Return(cluster.TestAlternativeClusterName).AnyTimes()
 	s.mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
 
+	ctx, events := withTestConflictEvents(context.Background(), newConflictEventsTestShard(s.T(), s.controller, true, nil))
+	expectArchetype(s.controller, s.mockMutableState, chasm.WorkflowArchetypeID)
+	s.mockMutableState.EXPECT().GetExecutionState().Return(executionState).AnyTimes()
+	s.mockMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 	// if workflow is in zombie or finished state, keep as is
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).Times(2)
 	s.mockMutableState.EXPECT().GetCloseVersion().Return(lastEventVersion, nil).AnyTimes()
-	policy, err := nDCWorkflow.SuppressBy(incomingNDCWorkflow, metrics.NoopMetricsHandler)
+	policy, err := nDCWorkflow.SuppressBy(ctx, incomingNDCWorkflow, metrics.NoopMetricsHandler)
 	s.NoError(err)
 	s.Equal(historyi.TransactionPolicyPassive, policy)
+	s.Empty(events.payloads, "suppressing a run that is not running supersedes nothing")
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).Times(2)
 	s.mockMutableState.EXPECT().GetLastWriteVersion().Return(lastEventVersion, nil).AnyTimes()
-	policy, err = nDCWorkflow.SuppressBy(incomingNDCWorkflow, metrics.NoopMetricsHandler)
+	policy, err = nDCWorkflow.SuppressBy(ctx, incomingNDCWorkflow, metrics.NoopMetricsHandler)
 	s.NoError(err)
 	s.Equal(historyi.TransactionPolicyPassive, policy)
 	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE, executionState.State)
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, executionState.Status)
+
+	s.Require().Len(events.payloads, 1)
+	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseRunSuperseded, s.runID, map[string]any{
+		"superseding_run_id": incomingRunID,
+		"outcome":            wideevents.ConflictResolutionOutcomeZombie,
+	})
 }
