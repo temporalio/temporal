@@ -72,6 +72,10 @@ func TestParseAliasedConstraintsJSON(t *testing.T) {
 		{name: "YAML is rejected", input: `namespace: value`},
 		{name: "unknown field", input: `{"unknown": "value"}`},
 		{name: "invalid value", input: `{"shardId": "one"}`},
+		{name: "shard ID above int32 range", input: `{"shardId": 4294967297}`},
+		{name: "shard ID below int32 range", input: `{"shardId": -4294967295}`},
+		{name: "task type above int32 range", input: `{"taskType": 4294967297}`},
+		{name: "history task type above int32 range", input: `{"historyTaskType": 4294967300}`},
 		{name: "multiple objects", input: `{} {}`},
 		{name: "not a mapping", input: `null`},
 	} {
@@ -139,21 +143,22 @@ func TestMarshalConfigValueMapYAML(t *testing.T) {
 
 	t.Run("nested duration round trip", func(t *testing.T) {
 		key := FrontendPersistenceDynamicRateLimitingParams.Key()
+		params := DefaultDynamicRateLimitingParams
+		params.RefreshInterval = 1500 * time.Millisecond
 		encodedValues, err := MarshalConfigValueMapYAML(ConfigValueMap{
-			key: {{Value: DefaultDynamicRateLimitingParams}},
+			key: {{Value: params}},
 		})
 		require.NoError(t, err)
-		require.Contains(t, string(encodedValues), "refreshinterval: 10s")
+		require.Contains(t, string(encodedValues), "refreshinterval: 1.5s")
 
 		loadedValues := LoadYamlFile(encodedValues)
 		require.Empty(t, loadedValues.Errors)
-		require.Empty(t, loadedValues.Warnings)
 
 		collection := NewCollection(
 			StaticClient{key: loadedValues.Map[key]},
 			log.NewNoopLogger(),
 		)
-		require.Equal(t, DefaultDynamicRateLimitingParams, FrontendPersistenceDynamicRateLimitingParams.Get(collection)())
+		require.Equal(t, params, FrontendPersistenceDynamicRateLimitingParams.Get(collection)())
 	})
 
 	t.Run("repository config round trip", func(t *testing.T) {

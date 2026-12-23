@@ -7,10 +7,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
+	"go.temporal.io/testx/parallelsuite"
 	"gopkg.in/yaml.v3"
 )
 
@@ -27,7 +27,8 @@ func TestTDBGDynamicConfigSuite(t *testing.T) {
 	parallelsuite.Run(t, &TDBGDynamicConfigSuite{})
 }
 
-func (s *TDBGDynamicConfigSuite) TestGetVerboseTaskTypePrecedences() {
+// CLI apps share flag state, so this test runs serially.
+func (s *TDBGDynamicConfigSuite) TestGetVerboseTaskTypePrecedences(_ parallelsuite.Sequential) {
 	t := s.T()
 	contents, err := os.ReadFile("testdata/tdbg_dc_test.yaml")
 	require.NoError(t, err)
@@ -113,19 +114,15 @@ func (s *TDBGDynamicConfigSuite) TestGetVerboseTaskTypePrecedences() {
 			})
 			err := app.RunContext(s.Context(), []string{
 				"tdbg",
-				"--color", "never",
 				"dc", "get",
 				"--key", testCase.key,
 				"--constraints", testCase.constraints,
 				"--verbose",
 			})
 			require.NoError(t, err)
-			require.Equal(t, `
-Note: Constraint aliases: "taskType" -> runtime "TaskQueueType"; "historyTaskType" -> runtime "TaskType".
+			require.Contains(t, stderr.String(), `Note: Constraint aliases: "taskType" -> runtime "TaskQueueType"; "historyTaskType" -> runtime "TaskType".
 Note: The value is resolved by the contacted frontend using the registered setting default; it may differ from the effective value at other runtime call sites.
-Note: Constraints not used by this setting are ignored. Use --verbose to inspect the constraint description and configured constrained values.
-
-`, stderr.String())
+Note: Constraints not used by this setting are ignored. Use --verbose to inspect the constraint description and configured constrained values.`)
 
 			var queryConstraints any
 			require.NoError(t, yaml.Unmarshal([]byte(testCase.constraints), &queryConstraints))

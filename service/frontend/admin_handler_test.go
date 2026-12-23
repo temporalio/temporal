@@ -479,6 +479,19 @@ func (s *adminHandlerSuite) TestApplyNamespaceMutationIgnoresTypedUnknownMapEnco
 }
 
 func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
+	s.Run("records recovered panics", func() {
+		metricsHandler := metrics.NewMockHandler(s.controller)
+		counter := metrics.NewMockCounterIface(s.controller)
+		metricsHandler.EXPECT().Counter(metrics.ServicePanic.Name()).Return(counter)
+		counter.EXPECT().Record(int64(1))
+		handler := AdminHandler{logger: log.NewNoopLogger(), metricsHandler: metricsHandler}
+
+		_, err := handler.GetDynamicConfigValue(s.T().Context(), &adminservice.GetDynamicConfigValueRequest{
+			Key: dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+		})
+		s.Require().ErrorAs(err, new(*serviceerror.Internal))
+	})
+
 	s.Run("returns effective and configured values", func() {
 		response, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
 			Key:                      dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),

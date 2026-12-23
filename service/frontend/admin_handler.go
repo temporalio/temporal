@@ -2629,7 +2629,7 @@ func (adh *AdminHandler) GetDynamicConfigValue(
 	_ context.Context,
 	request *adminservice.GetDynamicConfigValueRequest,
 ) (_ *adminservice.GetDynamicConfigValueResponse, retErr error) {
-	defer log.CapturePanic(adh.logger, &retErr)
+	defer metrics.CapturePanic(adh.logger, adh.metricsHandler, &retErr)
 	if request == nil {
 		return nil, errRequestNotSet
 	}
@@ -2675,7 +2675,7 @@ func (adh *AdminHandler) DescribeDynamicConfigSetting(
 	_ context.Context,
 	request *adminservice.DescribeDynamicConfigSettingRequest,
 ) (_ *adminservice.DescribeDynamicConfigSettingResponse, retErr error) {
-	defer log.CapturePanic(adh.logger, &retErr)
+	defer metrics.CapturePanic(adh.logger, adh.metricsHandler, &retErr)
 	if request == nil {
 		return nil, errRequestNotSet
 	}
@@ -2698,7 +2698,7 @@ func (adh *AdminHandler) DumpDynamicConfigValues(
 	_ context.Context,
 	request *adminservice.DumpDynamicConfigValuesRequest,
 ) (_ *adminservice.DumpDynamicConfigValuesResponse, retErr error) {
-	defer log.CapturePanic(adh.logger, &retErr)
+	defer metrics.CapturePanic(adh.logger, adh.metricsHandler, &retErr)
 	if request == nil {
 		return nil, errRequestNotSet
 	}

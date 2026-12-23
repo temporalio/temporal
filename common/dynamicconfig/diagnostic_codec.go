@@ -54,9 +54,11 @@ func ParseAliasedConstraintsJSON(input string) (Constraints, error) {
 	}
 	for key, value := range constraints {
 		if number, ok := value.(json.Number); ok {
-			if integer, err := strconv.Atoi(number.String()); err == nil {
-				constraints[key] = integer
+			integer, err := strconv.ParseInt(number.String(), 10, 32)
+			if err != nil {
+				return Constraints{}, fmt.Errorf("%s constraint must be a signed 32-bit integer: %w", key, err)
 			}
+			constraints[key] = int(integer)
 		}
 	}
 
