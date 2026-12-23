@@ -14,8 +14,10 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -44,7 +46,7 @@ type (
 		timeSource     clock.TimeSource
 		namespaceNames map[string]string
 		// currentExecutions maps (namespaceID, businessID) to the latest run (running or closed).
-		currentExecutions map[businessKey]*execution
+		currentExecutions collection.SyncMap[businessKey, *execution]
 		// allExecutions maps (namespaceID, businessID, runID) to any run, for lookups by specific RunID.
 		allExecutions   map[runKey]*execution
 		notifier        *executionNotifier
@@ -132,7 +134,7 @@ func NewEngine(
 		logger:            testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly),
 		metrics:           metrics.NoopMetricsHandler,
 		timeSource:        ts,
-		currentExecutions: make(map[businessKey]*execution),
+		currentExecutions: collection.NewSyncMap[businessKey, *execution](),
 		allExecutions:     make(map[runKey]*execution),
 		notifier:          newExecutionNotifier(),
 	}
@@ -171,7 +173,7 @@ func (e *Engine) StartExecution(
 	}
 	bKey := newBusinessKey(ref.ExecutionKey)
 
-	current, hasCurrent := e.currentExecutions[bKey]
+	current, hasCurrent := e.currentExecutions.Get(bKey)
 	if hasCurrent {
 		if _, ok := current.requestIDs[options.RequestID]; options.RequestID != "" && ok {
 			serializedRef, err := current.node.Ref(current.root)
@@ -210,7 +212,7 @@ func (e *Engine) UpdateWithStartExecution(
 	options := constructTransitionOptions(opts...)
 	bKey := newBusinessKey(ref.ExecutionKey)
 
-	current, hasCurrent := e.currentExecutions[bKey]
+	current, hasCurrent := e.currentExecutions.Get(bKey)
 	if hasCurrent {
 		if _, ok := current.requestIDs[options.RequestID]; options.RequestID != "" && ok {
 			serializedRef, err := current.node.Ref(current.root)
@@ -328,15 +330,22 @@ func (e *Engine) PollComponent(
 	ctx context.Context,
 	ref chasm.ComponentRef,
 	predicate func(chasm.Context, chasm.Component) (bool, error),
-	_ ...chasm.TransitionOption,
+	opts ...chasm.TransitionOption,
 ) ([]byte, error) {
-	executionKey := ref.ExecutionKey
+	key := notificationKey{ExecutionKey: ref.ExecutionKey}
+	waitForExecution := ref.RunID == "" && constructTransitionOptions(opts...).WaitForExecution
 
 	checkPredicate := func() ([]byte, bool, error) {
 		exec, err := e.executionForRef(ref)
+		if waitForExecution && common.IsNotFoundError(err) {
+			key.archetypeID, err = ref.ArchetypeID(e.registry)
+			return nil, false, err
+		}
 		if err != nil {
 			return nil, false, err
 		}
+		waitForExecution = false
+		key = notificationKey{ExecutionKey: exec.key}
 		chasmCtx := chasm.NewContext(ctx, exec.node)
 		component, err := exec.node.Component(chasmCtx, ref)
 		if err != nil {
@@ -357,13 +366,19 @@ func (e *Engine) PollComponent(
 	}
 
 	for {
-		ch, unsubscribe := e.notifier.subscribe(executionKey)
+		subscribedKey := key
+		ch, unsubscribe := e.notifier.subscribe(subscribedKey)
 		// Re evaluate while holding the subscription to avoid missing a notification
 		// that arrives between the failed check above and this subscribe call.
 		serializedRef, satisfied, err = checkPredicate()
 		if err != nil || satisfied {
 			unsubscribe()
 			return serializedRef, err
+		}
+		if key != subscribedKey {
+			// The execution appeared during subscription. Wait on its run instead.
+			unsubscribe()
+			continue
 		}
 
 		select {
@@ -382,7 +397,15 @@ func (e *Engine) PollComponent(
 
 // NotifyExecution wakes up any [PollComponent] callers waiting on the execution.
 func (e *Engine) NotifyExecution(key chasm.ExecutionKey) {
-	e.notifier.notify(key)
+	e.notifier.notify(notificationKey{ExecutionKey: key})
+}
+
+func (e *Engine) NotifyExecutionCreated(
+	key chasm.ExecutionKey,
+	archetypeID chasm.ArchetypeID,
+) {
+	key.RunID = ""
+	e.notifier.notify(notificationKey{ExecutionKey: key, archetypeID: archetypeID})
 }
 
 func (e *Engine) DeleteExecution(
@@ -398,8 +421,8 @@ func (e *Engine) DeleteExecution(
 	bKey := newBusinessKey(exec.key)
 	delete(e.allExecutions, rKey)
 	// Only evict from current if this is still the current run for the businessID.
-	if cur, ok := e.currentExecutions[bKey]; ok && cur == exec {
-		delete(e.currentExecutions, bKey)
+	if cur, ok := e.currentExecutions.Get(bKey); ok && cur == exec {
+		e.currentExecutions.Delete(bKey)
 	}
 	return nil
 }
@@ -538,13 +561,11 @@ func (e *Engine) startNew(
 		return chasm.StartExecutionResult{}, err
 	}
 
-	e.currentExecutions[newBusinessKey(exec.key)] = exec
-	e.allExecutions[newRunKey(exec.key)] = exec
-
 	serializedRef, err := exec.node.Ref(root)
 	if err != nil {
 		return chasm.StartExecutionResult{}, err
 	}
+	e.registerExecution(exec)
 
 	return chasm.StartExecutionResult{
 		ExecutionKey: exec.key,
@@ -582,19 +603,26 @@ func (e *Engine) startAndUpdateNew(
 		return chasm.EngineUpdateWithStartExecutionResult{}, err
 	}
 
-	e.currentExecutions[newBusinessKey(exec.key)] = exec
-	e.allExecutions[newRunKey(exec.key)] = exec
-
 	serializedRef, err := exec.node.Ref(root)
 	if err != nil {
 		return chasm.EngineUpdateWithStartExecutionResult{}, err
 	}
+	e.registerExecution(exec)
 
 	return chasm.EngineUpdateWithStartExecutionResult{
 		ExecutionKey: exec.key,
 		ExecutionRef: serializedRef,
 		Created:      true,
 	}, nil
+}
+
+func (e *Engine) registerExecution(exec *execution) {
+	e.allExecutions[newRunKey(exec.key)] = exec
+	e.currentExecutions.Set(newBusinessKey(exec.key), exec)
+	e.NotifyExecution(exec.key)
+	if archetypeID, ok := e.registry.ComponentIDFor(exec.root); ok {
+		e.NotifyExecutionCreated(exec.key, archetypeID)
+	}
 }
 
 func (e *Engine) newExecution(key chasm.ExecutionKey) *execution {
@@ -754,7 +782,7 @@ func (e *Engine) executionForRef(ref chasm.ComponentRef) (*execution, error) {
 		}
 		return exec, nil
 	}
-	exec, ok := e.currentExecutions[newBusinessKey(ref.ExecutionKey)]
+	exec, ok := e.currentExecutions.Get(newBusinessKey(ref.ExecutionKey))
 	if !ok {
 		return nil, serviceerror.NewNotFound(
 			fmt.Sprintf("execution not found: namespace=%q business_id=%q", ref.NamespaceID, ref.BusinessID),
@@ -847,23 +875,28 @@ func newRunKey(key chasm.ExecutionKey) runKey {
 	return runKey{namespaceID: key.NamespaceID, businessID: key.BusinessID, runID: key.RunID}
 }
 
+type notificationKey struct {
+	chasm.ExecutionKey
+	archetypeID chasm.ArchetypeID
+}
+
 // executionNotifier allows [PollComponent] callers to subscribe to state change
 // signals for a given execution. notify closes the channel for all current
 // subscribers and each subscriber must resubscribe after being woken.
 type executionNotifier struct {
 	mu          sync.Mutex
-	subscribers map[chasm.ExecutionKey][]chan struct{}
+	subscribers map[notificationKey][]chan struct{}
 }
 
 func newExecutionNotifier() *executionNotifier {
 	return &executionNotifier{
-		subscribers: make(map[chasm.ExecutionKey][]chan struct{}),
+		subscribers: make(map[notificationKey][]chan struct{}),
 	}
 }
 
 // subscribe returns a channel that will be closed on the next notify call for key,
 // and an unsubscribe function that must be called when the caller is done waiting.
-func (n *executionNotifier) subscribe(key chasm.ExecutionKey) (<-chan struct{}, func()) {
+func (n *executionNotifier) subscribe(key notificationKey) (<-chan struct{}, func()) {
 	ch := make(chan struct{})
 	n.mu.Lock()
 	n.subscribers[key] = append(n.subscribers[key], ch)
@@ -892,7 +925,7 @@ func (n *executionNotifier) subscribe(key chasm.ExecutionKey) (<-chan struct{}, 
 }
 
 // notify closes all subscriber channels for key, waking any blocked PollComponent callers.
-func (n *executionNotifier) notify(key chasm.ExecutionKey) {
+func (n *executionNotifier) notify(key notificationKey) {
 	n.mu.Lock()
 	subs := n.subscribers[key]
 	delete(n.subscribers, key)

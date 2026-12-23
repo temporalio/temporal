@@ -66,6 +66,18 @@ func (mr *MockEngineMockRecorder) NotifyExecution(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyExecution", reflect.TypeOf((*MockEngine)(nil).NotifyExecution), arg0)
 }
 
+// NotifyExecutionCreated mocks base method.
+func (m *MockEngine) NotifyExecutionCreated(arg0 ExecutionKey, arg1 ArchetypeID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "NotifyExecutionCreated", arg0, arg1)
+}
+
+// NotifyExecutionCreated indicates an expected call of NotifyExecutionCreated.
+func (mr *MockEngineMockRecorder) NotifyExecutionCreated(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyExecutionCreated", reflect.TypeOf((*MockEngine)(nil).NotifyExecutionCreated), arg0, arg1)
+}
+
 // PollComponent mocks base method.
 func (m *MockEngine) PollComponent(arg0 context.Context, arg1 ComponentRef, arg2 func(Context, Component) (bool, error), arg3 ...TransitionOption) ([]byte, error) {
 	m.ctrl.T.Helper()

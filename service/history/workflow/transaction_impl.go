@@ -599,11 +599,16 @@ func NotifyOnExecutionSnapshot(
 	}
 	engine.NotifyNewTasks(workflowSnapshot.Tasks)
 	if len(workflowSnapshot.ChasmNodes) > 0 {
-		engine.NotifyChasmExecution(chasm.ExecutionKey{
-			NamespaceID: workflowSnapshot.ExecutionInfo.NamespaceId,
-			BusinessID:  workflowSnapshot.ExecutionInfo.WorkflowId,
-			RunID:       workflowSnapshot.ExecutionState.RunId,
-		}, nil)
+		key := chasm.ExecutionKey{
+			NamespaceID: workflowSnapshot.ExecutionInfo.GetNamespaceId(),
+			BusinessID:  workflowSnapshot.ExecutionInfo.GetWorkflowId(),
+			RunID:       workflowSnapshot.ExecutionState.GetRunId(),
+		}
+		engine.NotifyChasmExecution(key, nil)
+		// A snapshot can establish a current run. Creation waiters recheck it after waking.
+		if archetypeID != chasm.UnspecifiedArchetypeID {
+			engine.NotifyChasmExecutionCreated(key, archetypeID)
+		}
 	}
 	notifyFastForwardUpdate(engine, archetypeID, workflowSnapshot.ExecutionInfo, workflowSnapshot.ExecutionState)
 }
@@ -620,9 +625,9 @@ func NotifyOnExecutionMutation(
 	if len(workflowMutation.UpsertChasmNodes) > 0 ||
 		len(workflowMutation.DeleteChasmNodes) > 0 {
 		engine.NotifyChasmExecution(chasm.ExecutionKey{
-			NamespaceID: workflowMutation.ExecutionInfo.NamespaceId,
-			BusinessID:  workflowMutation.ExecutionInfo.WorkflowId,
-			RunID:       workflowMutation.ExecutionState.RunId,
+			NamespaceID: workflowMutation.ExecutionInfo.GetNamespaceId(),
+			BusinessID:  workflowMutation.ExecutionInfo.GetWorkflowId(),
+			RunID:       workflowMutation.ExecutionState.GetRunId(),
 		}, nil)
 	}
 	notifyFastForwardUpdate(engine, archetypeID, workflowMutation.ExecutionInfo, workflowMutation.ExecutionState)
