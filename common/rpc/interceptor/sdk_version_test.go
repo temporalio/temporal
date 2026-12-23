@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/versioninfo"
 )
@@ -63,4 +64,41 @@ func TestSDKVersionRecorder(t *testing.T) {
 	assert.Equal(t, sdkVersion, info[0].Version)
 	assert.Equal(t, headers.ClientNameTypeScriptSDK, info[1].Name)
 	assert.Equal(t, sdkVersion, info[1].Version)
+}
+
+func TestSDKVersionRecorder_RestoreSDKInfo(t *testing.T) {
+	interceptor := &SDKVersionInterceptor{
+		sdkInfoSet:     make(map[versioninfo.SDKInfo]struct{}),
+		maxSetSize:     3,
+		versionChecker: headers.NewDefaultVersionChecker(),
+	}
+	interceptor.RecordSDKInfo(headers.ClientNameGoSDK, "1.36.0")
+	interceptor.RecordSDKInfo(headers.ClientNameTypeScriptSDK, "1.13.2")
+	taken := interceptor.GetAndResetSDKInfo()
+	require.Len(t, taken, 2)
+
+	interceptor.RecordSDKInfo(headers.ClientNameJavaSDK, "1.30.0")
+	interceptor.RestoreSDKInfo(taken)
+
+	require.ElementsMatch(t, []versioninfo.SDKInfo{
+		{Name: headers.ClientNameGoSDK, Version: "1.36.0"},
+		{Name: headers.ClientNameTypeScriptSDK, Version: "1.13.2"},
+		{Name: headers.ClientNameJavaSDK, Version: "1.30.0"},
+	}, interceptor.GetAndResetSDKInfo())
+}
+
+func TestSDKVersionRecorder_RestoreSDKInfoRespectsCap(t *testing.T) {
+	interceptor := &SDKVersionInterceptor{
+		sdkInfoSet:     make(map[versioninfo.SDKInfo]struct{}),
+		maxSetSize:     2,
+		versionChecker: headers.NewDefaultVersionChecker(),
+	}
+	interceptor.RecordSDKInfo(headers.ClientNameGoSDK, "1.36.0")
+	interceptor.RecordSDKInfo(headers.ClientNameTypeScriptSDK, "1.13.2")
+	taken := interceptor.GetAndResetSDKInfo()
+
+	interceptor.RecordSDKInfo(headers.ClientNameJavaSDK, "1.30.0")
+	interceptor.RestoreSDKInfo(taken)
+
+	require.Len(t, interceptor.GetAndResetSDKInfo(), 2)
 }

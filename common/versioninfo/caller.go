@@ -9,15 +9,25 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 )
+
+// defaultCallTimeout bounds a version check, so that a service or proxy that accepts the connection
+// and never answers cannot stop all later checks.
+const defaultCallTimeout = 30 * time.Second
+
+// ErrVersionNotFound is returned when the version info service does not know the reported version.
+var ErrVersionNotFound = errors.New("version not found")
 
 type Caller struct {
 	Scheme string
 	Host   string
+	// Timeout of the whole call. Zero means 30 seconds.
+	Timeout time.Duration
 }
 
 func NewCaller() Caller {
-	return Caller{"https", "version-info.temporal.io"}
+	return Caller{Scheme: "https", Host: "version-info.temporal.io"}
 }
 
 func (c Caller) Call(r *VersionCheckRequest) (*VersionCheckResponse, error) {
@@ -33,7 +43,11 @@ func (c Caller) Call(r *VersionCheckRequest) (*VersionCheckResponse, error) {
 	if c.Scheme == "https" {
 		tr.TLSClientConfig = &tls.Config{}
 	}
-	client := &http.Client{Transport: tr}
+	timeout := c.Timeout
+	if timeout == 0 {
+		timeout = defaultCallTimeout
+	}
+	client := &http.Client{Transport: tr, Timeout: timeout}
 	reqBody, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
@@ -48,7 +62,10 @@ func (c Caller) Call(r *VersionCheckRequest) (*VersionCheckResponse, error) {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: bad response code %v", ErrVersionNotFound, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bad response code %v", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
