@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -79,7 +81,10 @@ func NewOpenTelemetryProviderWithPrometheus(
 		logger.Error("Failed to initialize prometheus exporter.", tag.Error(err))
 		return nil, err
 	}
-	metricServer := initPrometheusListener(prometheusConfig, reg, logger, fatalOnListenerError)
+	metricServer, err := initPrometheusListener(prometheusConfig, reg, logger, fatalOnListenerError)
+	if err != nil {
+		return nil, err
+	}
 	return newOpenTelemetryProvider(logger, exporter, nil, nil, prometheusConfig, metricServer, clientConfig)
 }
 
@@ -126,7 +131,22 @@ func initPrometheusListener(
 	reg *prometheus.Registry,
 	logger log.Logger,
 	fatalOnListenerError bool,
-) *http.Server {
+) (*http.Server, error) {
+	var tlsConfig *tls.Config
+	if config.TLS != nil {
+		if config.ListenAddress == "" {
+			return nil, errors.New("metrics: Prometheus TLS requires a listenAddress")
+		}
+		if config.TLS.CertFile == "" || config.TLS.KeyFile == "" {
+			return nil, errors.New("metrics: Prometheus TLS requires both certFile and keyFile")
+		}
+		certificate, err := tls.LoadX509KeyPair(config.TLS.CertFile, config.TLS.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load Prometheus TLS certificate: %w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	}
+
 	handlerPath := config.HandlerPath
 	if handlerPath == "" {
 		handlerPath = "/metrics"
@@ -138,10 +158,15 @@ func initPrometheusListener(
 	if config.ListenAddress == "" {
 		logger.Fatal("Listen address must be specified.", tag.Address(config.ListenAddress))
 	}
-	server := &http.Server{Addr: config.ListenAddress, Handler: handler}
+	server := &http.Server{Addr: config.ListenAddress, Handler: handler, TLSConfig: tlsConfig}
 
 	go func() {
-		err := server.ListenAndServe()
+		var err error
+		if tlsConfig != nil {
+			err = server.ListenAndServeTLS("", "")
+		} else {
+			err = server.ListenAndServe()
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			return
 		}
@@ -156,7 +181,7 @@ func initPrometheusListener(
 		}
 	}()
 
-	return server
+	return server, nil
 }
 
 func (r *openTelemetryProviderImpl) GetMeter() metric.Meter {
