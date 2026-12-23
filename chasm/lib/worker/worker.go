@@ -99,7 +99,7 @@ func (g *WorkerGroup) applyActivityBindings(
 			if g.ActivitySets == nil {
 				g.ActivitySets = make(chasm.Map[string, set.Set[string]])
 			}
-			field = chasm.NewComponentField(ctx, set.NewStringSet())
+			field = chasm.NewComponentField(ctx, set.New[string]())
 			g.ActivitySets[workerKey] = field
 		}
 		if err := field.Get(ctx).Update(ctx, mutation); err != nil {
