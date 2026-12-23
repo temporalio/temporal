@@ -353,6 +353,8 @@ const (
 	HistoryRespondActivityTaskCompletedScope = "RespondActivityTaskCompleted"
 	// HistoryRespondActivityTaskFailedScope tracks RespondActivityTaskFailed API calls received by service
 	HistoryRespondActivityTaskFailedScope = "RespondActivityTaskFailed"
+	// HistoryForceRescheduleActivitiesScope tracks activity attempts that History fails after their worker's lease expires
+	HistoryForceRescheduleActivitiesScope = "ForceRescheduleActivities"
 	// HistoryRespondActivityTaskCanceledScope tracks RespondActivityTaskCanceled API calls received by service
 	HistoryRespondActivityTaskCanceledScope = "RespondActivityTaskCanceled"
 	// ActivityTerminatedScope identifies applied activity termination mutations.
