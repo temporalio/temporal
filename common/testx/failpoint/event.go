@@ -42,8 +42,8 @@ func (Fire) event()       {}
 // OnEvent adds fn as a handler of rule activations and of the fires of rules and registered
 // failpoints, and returns a function that removes it. A handler in an already loaded snapshot may
 // still run after removal. The registry calls fn on the execution's goroutine with its context.
-// Switch.Trip supplies context.Background(). Calls can run concurrently, so fn must be safe for
-// concurrent use, be fast, and avoid blocking or calling back into the registry.
+// Calls can run concurrently, so fn must be safe for concurrent use, be fast, and avoid blocking or
+// calling back into the registry.
 func (r *Registry) OnEvent(fn func(context.Context, Event)) (remove func()) {
 	if fn == nil {
 		//nolint:forbidigo // a nil handler is a programming error

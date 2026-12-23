@@ -519,7 +519,7 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "errors sorted by name, with a zero weight",
 			fields: map[string]any{
-				"errors": map[string]any{"errrule.Boom": 0.25, "errrule.Bang": 0},
+				"errors": map[string]any{"errrule.boom": 0.25, "errrule.bang": 0},
 			},
 			want: []failpoint.Fault{
 				{Weight: 0, Errors: []error{errBang}},
@@ -529,7 +529,7 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "weights can sum to more than one",
 			fields: map[string]any{
-				"errors": map[string]any{"errrule.Boom": 3, "errrule.Bang": 1},
+				"errors": map[string]any{"errrule.boom": 3, "errrule.bang": 1},
 			},
 			want: []failpoint.Fault{
 				{Weight: 1, Errors: []error{errBang}},
@@ -539,23 +539,23 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "null weight in errors",
 			fields: map[string]any{
-				"errors": map[string]any{"errrule.Boom": nil},
+				"errors": map[string]any{"errrule.boom": nil},
 			},
-			wantErr: `error "errrule.Boom" requires a numeric weight`,
+			wantErr: `error "errrule.boom" requires a numeric weight`,
 		},
 		{
 			name: "negative weight in errors",
 			fields: map[string]any{
-				"errors": map[string]any{"errrule.Boom": -1},
+				"errors": map[string]any{"errrule.boom": -1},
 			},
 			wantErr: "faults[0].weight -1 must be finite and not negative",
 		},
 		{
 			name: "unknown name in errors",
 			fields: map[string]any{
-				"errors": map[string]any{"errrule.Unknown": 1},
+				"errors": map[string]any{"errrule.unknown": 1},
 			},
-			wantErr: `unknown error "errrule.Unknown"; known errors:`,
+			wantErr: `unknown error "errrule.unknown"; known errors:`,
 		},
 		{
 			name:    "empty errors",
@@ -570,14 +570,14 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "an error name",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"weight": 0.5, "error": "errrule.Boom"}},
+				"faults": []any{map[string]any{"weight": 0.5, "error": "errrule.boom"}},
 			},
 			want: []failpoint.Fault{{Weight: 0.5, Errors: []error{errBoom}}},
 		},
 		{
 			name: "a list of error names",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"weight": 2, "error": []any{"errrule.Boom", "errrule.Bang"}}},
+				"faults": []any{map[string]any{"weight": 2, "error": []any{"errrule.boom", "errrule.bang"}}},
 			},
 			want: []failpoint.Fault{{Weight: 2, Errors: []error{errBoom, errBang}}},
 		},
@@ -600,8 +600,8 @@ func (s *specSuite) TestResolveFaults() {
 			name: "several faults in draw order",
 			fields: map[string]any{
 				"faults": []any{
-					map[string]any{"weight": 2, "error": "errrule.Boom"},
-					map[string]any{"weight": 0, "error": "errrule.Bang"},
+					map[string]any{"weight": 2, "error": "errrule.boom"},
+					map[string]any{"weight": 0, "error": "errrule.bang"},
 				},
 			},
 			want: []failpoint.Fault{
@@ -612,21 +612,21 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "an omitted fault weight defaults to one",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"error": "errrule.Boom"}},
+				"faults": []any{map[string]any{"error": "errrule.boom"}},
 			},
 			want: []failpoint.Fault{{Weight: 1, Errors: []error{errBoom}}},
 		},
 		{
 			name: "a null fault weight defaults to one",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"weight": nil, "error": "errrule.Boom"}},
+				"faults": []any{map[string]any{"weight": nil, "error": "errrule.boom"}},
 			},
 			want: []failpoint.Fault{{Weight: 1, Errors: []error{errBoom}}},
 		},
 		{
 			name: "a null in the error list",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"error": []any{"errrule.Boom", nil}}},
+				"faults": []any{map[string]any{"error": []any{"errrule.boom", nil}}},
 			},
 			wantErr: "error 1 must not be null",
 		},
@@ -654,23 +654,23 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "a duplicate in the error list",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"error": []any{"errrule.Boom", "errrule.Boom"}}},
+				"faults": []any{map[string]any{"error": []any{"errrule.boom", "errrule.boom"}}},
 			},
-			wantErr: `error "errrule.Boom" is listed twice`,
+			wantErr: `error "errrule.boom" is listed twice`,
 		},
 		{
 			name: "an unknown error",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"error": "errrule.Unknown"}},
+				"faults": []any{map[string]any{"error": "errrule.unknown"}},
 			},
-			wantErr: `unknown error "errrule.Unknown"; known errors:`,
+			wantErr: `unknown error "errrule.unknown"; known errors:`,
 		},
 		{
 			name: "an unknown error in a list",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"error": []any{"errrule.Boom", "errrule.Unknown"}}},
+				"faults": []any{map[string]any{"error": []any{"errrule.boom", "errrule.unknown"}}},
 			},
-			wantErr: `unknown error "errrule.Unknown"`,
+			wantErr: `unknown error "errrule.unknown"`,
 		},
 		{
 			name:    "an empty list of faults",
@@ -692,7 +692,7 @@ func (s *specSuite) TestResolveFaults() {
 			name: "faults with errors",
 			fields: map[string]any{
 				"faults": []any{map[string]any{"weight": 1}},
-				"errors": map[string]any{"errrule.Boom": 1},
+				"errors": map[string]any{"errrule.boom": 1},
 			},
 			wantErr: "errors is not allowed with faults",
 		},
@@ -702,7 +702,7 @@ func (s *specSuite) TestResolveFaults() {
 				"faults": []any{map[string]any{
 					"weight": 2,
 					"delay":  map[string]any{"max": "2s"},
-					"error":  "errrule.Boom",
+					"error":  "errrule.boom",
 				}},
 			},
 			want: []failpoint.Fault{{
@@ -714,7 +714,7 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "a null delay in a fault",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"delay": nil, "error": "errrule.Boom"}},
+				"faults": []any{map[string]any{"delay": nil, "error": "errrule.boom"}},
 			},
 			wantErr: "fault 0: delay must not be null",
 		},
@@ -743,7 +743,7 @@ func (s *specSuite) TestResolveFaults() {
 		{
 			name: "a fault with an old probability field",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"probability": 1, "error": "errrule.Boom"}},
+				"faults": []any{map[string]any{"probability": 1, "error": "errrule.boom"}},
 			},
 			wantErr: "unknown object member name",
 		},
@@ -786,12 +786,12 @@ func (s *specSuite) TestErrorRulesRequireFireProbability() {
 	}{
 		{
 			name:   "errors shorthand with missing fire probability",
-			fields: map[string]any{"errors": map[string]any{"errrule.Boom": 1}},
+			fields: map[string]any{"errors": map[string]any{"errrule.boom": 1}},
 		},
 		{
 			name: "explicit faults with null fire probability",
 			fields: map[string]any{
-				"faults":          []any{map[string]any{"error": "errrule.Boom"}},
+				"faults":          []any{map[string]any{"error": "errrule.boom"}},
 				"FireProbability": nil,
 			},
 		},
@@ -812,7 +812,7 @@ func (s *specSuite) TestResolvedRuleReturnsDeclaredError() {
 		"key":                   errorRuleKey.Name(),
 		"activationProbability": 1,
 		"fireProbability":       1,
-		"errors":                map[string]any{"errrule.Boom": 1},
+		"errors":                map[string]any{"errrule.boom": 1},
 	}}})
 	s.NoError(err)
 	set, err := spec.Resolve(nil, 1)
@@ -876,7 +876,7 @@ func (s *specSuite) TestDelayRuleFromData() {
 		{
 			name:       "mixed with errors",
 			delay:      map[string]any{"max": "10s"},
-			additional: map[string]any{"errors": map[string]any{"errrule.Boom": 1}},
+			additional: map[string]any{"errors": map[string]any{"errrule.boom": 1}},
 			wantErr:    "errors is not allowed with delay",
 		},
 		{

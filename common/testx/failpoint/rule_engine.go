@@ -53,7 +53,9 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
 	for _, rule := range l.candidates(key) {
 		if rule.matchesScope(scope) {
-			return rule.fire(ctx, l, key.name)
+			result := rule.fire(ctx, l, key.name)
+			result.matched = true
+			return result
 		}
 	}
 	return ruleResult{}
@@ -145,9 +147,10 @@ func (r *ruleState) faultFor(d uint64) Fault {
 	return r.rule.Faults[len(r.rule.Faults)-1]
 }
 
-// ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, how long
+// ruleResult is what a rule decides for an execution: whether it matched and fired and, for a fault key, how long
 // it holds the call and what error it returns.
 type ruleResult struct {
+	matched  bool
 	fired    bool
 	err      error
 	delay    time.Duration
