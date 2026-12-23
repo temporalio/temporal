@@ -66,7 +66,8 @@ func (p *Plan) RunsPackage(shard int, pkg string) bool {
 }
 
 // Loads returns the total duration, in milliseconds, that each shard gets from the given
-// timings under this plan. Units that the plan does not know are placed by the hash.
+// timings under this plan. An observation can hold both the package total and
+// its individual test durations. Units that the plan does not know are placed by the hash.
 func (p *Plan) Loads(timings Timings) []int64 {
 	loads := make([]int64, p.shards)
 	for pkg, timing := range timings {
@@ -83,7 +84,7 @@ func (p *Plan) addLoad(loads []int64, pkg string, timing PackageTiming) {
 	for name, weight := range timing.Tests {
 		loads[p.Shard(pkg, name)] += weight
 	}
-	if timing.MS == 0 {
+	if timing.Tests != nil || timing.MS == 0 {
 		return
 	}
 	// A whole-package observation has no individual test weights.

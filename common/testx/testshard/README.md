@@ -37,13 +37,19 @@ as a tab-separated line, then skips the test. The outermost call defines the
 unit because skipping the test also skips its subtests. Packages outside the
 manifest run normally.
 
-The verifier builds each package's test binary with the lane's build tags and
-runs it from the package directory. The binaries run in sequence and append
-to the same temporary file. The verifier deduplicates entries. To print the
-unit count, run the following command from the repository root.
+The optimizer and verifier resolve packages with test files using the lane's
+build tags, package patterns, and exclusions. A package participates in
+in-binary sharding when its test binary depends on `testshard`. List mode
+runs selected participating packages in one `go test` invocation. Each
+binary runs from its package directory and appends to the same temporary
+file. The commands deduplicate entries.
+
+To print the expected unit count, run the following command from the
+repository root. In these examples, substitute your test tools module path
+for `example.com/testx`.
 
 ```sh
-go run go.temporal.io/testx/testshard/cmd/verify-test-sharding -lane functional -list-only
+go run example.com/testx/testshard/cmd/verify-test-sharding -lane functional -list-only
 ```
 
 A unit appears in the file only if the test reaches `SkipUnlessInTestShard`.
@@ -73,14 +79,15 @@ and no exclusion belongs to that lane. Looking up a package that belongs
 to multiple lanes returns an error. Packages outside all lanes run in full.
 
 Set `tags` to the build tags used by the lane's CI test jobs. The package
-lister and the verifier's dry run use these tags. Tags must be unique,
+lister, optimizer, and verifier use these tags. Tags must be unique,
 non-empty strings without whitespace or commas.
 
 The optional `split` field controls the sharding unit:
 
 - `auto` (default) splits packages with a `tests` timing entry. Other
   packages run as whole units.
-- `all` splits every package into individual tests.
+- `all` splits every package into individual tests and requires every
+  package with tests to participate in in-binary sharding.
 - `none` schedules every package as a whole unit. If a package has test
   timings, the plan uses their sum as its weight.
 
@@ -117,8 +124,8 @@ calculating shard loads.
 
 Run `list-shard-packages` from the repository root to print the sorted package
 paths for a lane and shard. It runs `go list` with the lane's tags and
-patterns, removes packages returned for the exclusion patterns, and prints
-every split package plus whole packages owned by the shard.
+patterns, removes excluded packages and packages without test files, and
+prints every split package plus whole packages owned by the shard.
 
 Use `-lane` to select the lane. By default the command reads
 `TESTSHARD_INDEX` and `TESTSHARD_COUNT`. Override them with `-index` and
@@ -131,7 +138,7 @@ in the current directory.
 
 ```makefile
 test-shard:
-	packages=$$(go run go.temporal.io/testx/testshard/cmd/list-shard-packages -lane oss) && \
+	packages=$$(go run example.com/testx/testshard/cmd/list-shard-packages -lane oss) && \
 	  go test -tags test_dep $$packages
 ```
 
@@ -167,32 +174,34 @@ For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)`.
 ## Optimize
 
 The [`optimize-test-sharding`](cmd/optimize-test-sharding/README.md) command regenerates
-the timings from the test durations of recent CI runs.
+the timings from the test durations of recent CI runs. In `auto` mode, the
+optimizer splits a participating package when list mode finds units and the
+package's duration reaches `-split-min-share` of the ideal shard load. The
+default share is `0.25`. The ideal load is the total package duration divided
+by the number of shards. Other packages receive whole-package timings.
 
 ## Verify
 
 After the shard jobs succeed, the
 [`verify-test-sharding`](cmd/verify-test-sharding/README.md) command checks their JUnit
-reports independently for each variant, such as each database. It reports three
-kinds of problems:
+reports independently for each variant, such as each database.
 
-- A shard has no sharding skip messages for any package in the lane. Check that
-  the workflow sets `TESTSHARD_COUNT` and `TESTSHARD_INDEX` and that the tests honor
-  them.
-- The skip messages disagree about the shard count, or the reports have missing,
-  duplicate, or inconsistent shard indexes.
-- A unit runs on zero or multiple shards, or a skip message names an owner that
-  did not run the unit. The verifier checks units found in sharding skip
-  messages and units from the dry run. Use `-expected <file>` to read a
-  previously generated unit list in place of the dry run. Retries count once
-  per shard. A regular test skip counts as evidence that the shard selected
-  the test.
+- Every whole package with test files must appear on exactly one shard.
+  A regular test skip counts as evidence the shard selected the package.
+- A split test must run on exactly one shard and on any owner named in its
+  skip messages. The verifier checks listed units and units reported in
+  sharding skip messages. Use `-expected <file>` to supply a saved unit list
+  in place of list mode. Retries count once per shard.
+- Shard indexes must be unique and complete. The verifier reads the indexes
+  and totals from sharding skip messages when the lane has a participating
+  package. For a lane made entirely of non-participating packages, it reads
+  the indexes from artifact names such as `shard0`.
 
 To check a run offline, download and extract each shard's JUnit artifact for one
 variant into a separate directory. From the repository root, pass one directory
 per shard:
 
 ```sh
-go run go.temporal.io/testx/testshard/cmd/verify-test-sharding \
+go run example.com/testx/testshard/cmd/verify-test-sharding \
   -file .github/test-shard.yml -lane functional /tmp/shard0 /tmp/shard1
 ```

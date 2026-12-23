@@ -1,5 +1,7 @@
 # The retry takes longer than the first attempt and determines the test's duration.
 packages: [example.com/one]
-shards: 2
+units:
+  example.com/one: {TestFlaky: true}
 durations:
   - {package: example.com/one, test: TestFlaky, seconds: 7}
+  - {package: example.com/one, seconds: 7}

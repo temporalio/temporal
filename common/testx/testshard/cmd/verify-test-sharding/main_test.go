@@ -46,13 +46,14 @@ func (s *verifySuite) TestRunOffline() {
 			var output bytes.Buffer
 			file := filepath.Join("testdata", "test-shard.yml")
 			args := []string{"-file", file, "-lane", "functional", "-run", "offline"}
-			list := func(_ context.Context, lane lanes.Lane, configFile string, timeout time.Duration) (map[string]map[string]bool, error) {
-				s.Equal(lanes.Lane{Packages: []string{"example.com/lane/..."}, Exclude: []string{"example.com/lane/ignored/..."}, Tags: []string{"test_dep"}}, lane)
+			list := func(_ context.Context, packages map[string]bool, tags []string, configFile string, timeout time.Duration) (map[string]map[string]bool, error) {
+				s.Equal(map[string]bool{"example.com/lane": true}, packages)
+				s.Equal([]string{"test_dep"}, tags)
 				s.Equal(file, configFile)
 				s.Equal(10*time.Second, timeout)
 				return map[string]map[string]bool{"example.com/lane": tt.units}, nil
 			}
-			err := run(s.Context(), append(args, reportDirs(tt.dirs...)...), &output, list)
+			err := run(s.Context(), append(args, reportDirs(tt.dirs...)...), &output, inspectSplitLane, list)
 			s.ErrorIs(err, tt.err)
 			s.Equal(tt.want, output.String())
 		})
@@ -81,10 +82,10 @@ func (s *verifySuite) TestExpectedFlag() {
 			}
 			var output bytes.Buffer
 			args := []string{"-file", filepath.Join("testdata", "test-shard.yml"), "-lane", "functional", "-expected", path}
-			list := func(context.Context, lanes.Lane, string, time.Duration) (map[string]map[string]bool, error) {
+			list := func(context.Context, map[string]bool, []string, string, time.Duration) (map[string]map[string]bool, error) {
 				return nil, errors.New("the verifier invoked the dry run with -expected")
 			}
-			err := run(s.Context(), append(args, reportDirs("shard-1", "shard-2")...), &output, list)
+			err := run(s.Context(), append(args, reportDirs("shard-1", "shard-2")...), &output, inspectSplitLane, list)
 			if tc.wantErr != "" {
 				s.ErrorContains(err, tc.wantErr)
 			} else {
@@ -98,11 +99,11 @@ func (s *verifySuite) TestExpectedFlag() {
 func (s *verifySuite) TestListOnly() {
 	var output bytes.Buffer
 	args := []string{"-file", filepath.Join("testdata", "test-shard.yml"), "-lane", "functional", "-run", "offline", "-list-only", "-list-timeout", "3s"}
-	list := func(_ context.Context, _ lanes.Lane, _ string, timeout time.Duration) (map[string]map[string]bool, error) {
+	list := func(_ context.Context, _ map[string]bool, _ []string, _ string, timeout time.Duration) (map[string]map[string]bool, error) {
 		s.Equal(3*time.Second, timeout)
 		return map[string]map[string]bool{"example.com/lane": {"TestLeft": true, "TestRight": true}}, nil
 	}
-	s.NoError(run(s.Context(), args, &output, list))
+	s.NoError(run(s.Context(), args, &output, inspectSplitLane, list))
 	s.Equal("functional: 2 sharding units\n", output.String())
 }
 
@@ -110,10 +111,10 @@ func (s *verifySuite) TestListFailure() {
 	var output bytes.Buffer
 	args := []string{"-file", filepath.Join("testdata", "test-shard.yml"), "-lane", "functional", "-run", "offline"}
 	listErr := errors.New("list failed")
-	list := func(context.Context, lanes.Lane, string, time.Duration) (map[string]map[string]bool, error) {
+	list := func(context.Context, map[string]bool, []string, string, time.Duration) (map[string]map[string]bool, error) {
 		return nil, listErr
 	}
-	s.ErrorIs(run(s.Context(), args, &output, list), listErr)
+	s.ErrorIs(run(s.Context(), args, &output, inspectSplitLane, list), listErr)
 	s.Empty(output.String())
 }
 
@@ -123,10 +124,14 @@ func (s *verifySuite) TestProblemLimit() {
 	for i := range shards {
 		shards[i].name = fmt.Sprintf("shard-%02d", len(shards)-1-i)
 	}
-	s.ErrorIs(printVerification(&output, "variant", shards, lanes.Lane{}, nil), errVerification)
+	s.ErrorIs(printVerification(&output, "variant", shards, expectations{participating: true}), errVerification)
 	s.Equal(50, strings.Count(output.String(), "did not shard"))
 	s.Contains(output.String(), `variant:
   shard "shard-00" did not shard`)
 	s.NotContains(output.String(), `shard "shard-50"`)
 	s.True(strings.HasSuffix(output.String(), "  ... and 2 more\n"))
+}
+
+func inspectSplitLane(context.Context, lanes.Lane) (map[string]bool, error) {
+	return map[string]bool{"example.com/lane": true}, nil
 }

@@ -11,10 +11,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"time"
 
 	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/junit"
+	"go.temporal.io/testx/testshard/internal/discover"
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
@@ -25,7 +25,7 @@ var errVerification = errors.New("test sharding verification failed")
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	err := run(ctx, os.Args[1:], os.Stdout, listUnits)
+	err := run(ctx, os.Args[1:], os.Stdout, discover.Inspect, discover.ListUnits)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return
 	}
@@ -35,13 +35,13 @@ func main() {
 	os.Exit(1)
 }
 
-func run(ctx context.Context, args []string, output io.Writer, list unitLister) error {
+func run(ctx context.Context, args []string, output io.Writer, inspect func(context.Context, lanes.Lane) (map[string]bool, error), list discover.UnitLister) error {
 	flags := flag.NewFlagSet("verify-test-sharding", flag.ContinueOnError)
 	file := flags.String("file", cmp.Or(os.Getenv(lanes.ConfigFileEnv), lanes.DefaultConfigFile), "Test sharding configuration file")
 	laneName := flags.String("lane", "", "Lane to verify (required)")
 	expectedFile := flags.String("expected", "", "Read expected sharding units from this file and skip the dry run")
 	listOnly := flags.Bool("list-only", false, "Print the expected unit count and exit before checking shard reports")
-	listTimeout := flags.Duration("list-timeout", 10*time.Second, "Test timeout for each package's list-mode run. Keep the budget small so expensive setup stays after SkipUnlessInTestShard. A timeout panic names the tests that were still running.")
+	listTimeout := flags.Duration("list-timeout", discover.DefaultTimeout, "Test timeout for each package's list-mode run. Keep the budget small so expensive setup stays after SkipUnlessInTestShard. A timeout panic names the tests that were still running.")
 	runID := flags.String("run", os.Getenv("GITHUB_RUN_ID"), "GitHub Actions run ID (default: GITHUB_RUN_ID)")
 	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML (default: junit-xml--*shard*--<lane>-test)")
 	if err := flags.Parse(args); err != nil {
@@ -58,9 +58,17 @@ func run(ctx context.Context, args []string, output io.Writer, list unitLister) 
 	if !ok {
 		return fmt.Errorf("unknown lane %q in %s", *laneName, *file)
 	}
-	var expected map[string]map[string]bool
+	packages, err := inspect(ctx, lane)
+	if err != nil {
+		return err
+	}
+	plan, _, err := lanes.LoadPlan(*laneName, lane, *file, 1)
+	if err != nil {
+		return err
+	}
+	expected := newExpectations(packages, plan)
 	if *expectedFile != "" {
-		expected, err = lanes.ReadUnits(*expectedFile)
+		expected.tests, err = lanes.ReadUnits(*expectedFile)
 		if err != nil {
 			return fmt.Errorf("reading -expected: %w", err)
 		}
@@ -68,29 +76,26 @@ func run(ctx context.Context, args []string, output io.Writer, list unitLister) 
 		if *listTimeout <= 0 {
 			return errors.New("-list-timeout must be positive")
 		}
-		expected, err = list(ctx, lane, *file, *listTimeout)
+		for pkg := range packages {
+			packages[pkg] = packages[pkg] && expected.split[pkg]
+		}
+		expected.tests, err = list(ctx, packages, lane.Tags, *file, *listTimeout)
 		if err != nil {
 			return err
 		}
 	}
 	if *listOnly {
-		count := 0
-		for pkg, names := range expected {
-			if lane.Contains(pkg) {
-				count += len(names)
-			}
-		}
-		_, err := fmt.Fprintf(output, "%s: %d sharding units\n", *laneName, count)
+		_, err := fmt.Fprintf(output, "%s: %d sharding units\n", *laneName, len(expected.units()))
 		return err
 	}
 	if flags.NArg() == 0 {
-		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), lane, expected)
+		return verifyRun(ctx, output, *runID, cmp.Or(*pattern, lanes.ArtifactPattern(*laneName)), expected)
 	}
 	reports, err := readDirectories(flags.Args())
 	if err != nil {
 		return err
 	}
-	return printVerification(output, "offline", reports, lane, expected)
+	return printVerification(output, "offline", reports, expected)
 }
 
 func readDirectories(dirs []string) ([]shardReport, error) {
@@ -133,8 +138,8 @@ func readShardReport(name string, paths []string) (shardReport, error) {
 	return shard, nil
 }
 
-func printVerification(output io.Writer, variant string, reports []shardReport, lane lanes.Lane, expected map[string]map[string]bool) error {
-	units, problems := verify(reports, lane, expected)
+func printVerification(output io.Writer, variant string, reports []shardReport, expected expectations) error {
+	units, problems := verify(reports, expected)
 	if len(problems) == 0 {
 		_, _ = fmt.Fprintf(output, "%s: OK (%d shards, %d units checked)\n", variant, len(reports), units)
 		return nil

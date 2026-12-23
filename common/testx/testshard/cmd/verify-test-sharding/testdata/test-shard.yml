@@ -1,5 +1,6 @@
 lanes:
   functional:
+    split: all
     tags: [test_dep]
     packages:
       - example.com/lane/...

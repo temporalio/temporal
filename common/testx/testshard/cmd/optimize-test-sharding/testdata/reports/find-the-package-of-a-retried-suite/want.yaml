@@ -1,5 +1,7 @@
 # Without a classname, the package comes from the suite, which carries the attempt too.
 packages: [example.com/one]
-shards: 2
+units:
+  example.com/one: {TestOne: true}
 durations:
   - {package: example.com/one, test: TestOne, seconds: 4}
+  - {package: example.com/one, seconds: 4}

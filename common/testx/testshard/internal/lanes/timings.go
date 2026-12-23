@@ -24,7 +24,8 @@ func TimingsPath(configPath string) string {
 // its sharding units.
 type Timings map[string]PackageTiming
 
-// PackageTiming records the duration of either a whole package or its individual tests.
+// PackageTiming records package and test durations. Each entry in the timings file
+// records one or the other. An observation for Plan.Loads can hold both.
 type PackageTiming struct {
 	MS    int64
 	Tests map[string]int64
@@ -40,7 +41,10 @@ func (t Timings) WholeMs(pkg string) int64 { return t[pkg].MS }
 func (t Timings) Tests(pkg string) map[string]int64 { return t[pkg].Tests }
 
 func (t PackageTiming) total() int64 {
-	sum := t.MS
+	if t.MS != 0 {
+		return t.MS
+	}
+	var sum int64
 	for _, weight := range t.Tests {
 		sum += weight
 	}

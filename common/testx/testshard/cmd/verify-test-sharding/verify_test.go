@@ -115,7 +115,7 @@ func (s *verifySuite) TestCompleteness() {
 			if tt.edit != nil {
 				tt.edit(reports)
 			}
-			_, problems := verify(reports, lanes.Lane{Packages: []string{"example.com/lane"}}, nil)
+			_, problems := verify(reports, splitLane(nil))
 			s.Equal(tt.want, problems)
 		})
 	}
@@ -154,7 +154,7 @@ func (s *verifySuite) TestExpectedUnits() {
 			// This case never emitted a sharding skip and need not appear in the list.
 			suite := &reports[0].reports[0].Suites[0]
 			suite.Testcases = append(suite.Testcases, junit.Testcase{Classname: pkg, Name: "TestDynamic"})
-			units, problems := verify(reports, lanes.Lane{Packages: []string{pkg}}, expected)
+			units, problems := verify(reports, splitLane(expected))
 			s.Equal(3, units)
 			s.Equal(tc.want, problems)
 		})
@@ -167,4 +167,56 @@ func reportDirs(names ...string) []string {
 		dirs = append(dirs, filepath.Join("testdata", "reports", name))
 	}
 	return dirs
+}
+
+func splitLane(tests map[string]map[string]bool) expectations {
+	return expectations{split: map[string]bool{"example.com/lane": true}, participating: true, tests: tests}
+}
+
+func (s *verifySuite) TestWholePackageEvidence() {
+	const pkg = "example.com/whole"
+	for _, tc := range []struct {
+		name  string
+		skips [2]string
+		want  []string
+	}{
+		{"no shard", [2]string{lanes.SkipMessage("TestOne", 1, 2, 2), lanes.SkipMessage("TestOne", 2, 2, 1)}, []string{"package example.com/whole ran on no shard"}},
+		{"one shard with a genuine skip", [2]string{"requires a database", lanes.SkipMessage("TestOne", 2, 2, 1)}, nil},
+		{"two shards", [2]string{"", ""}, []string{"package example.com/whole ran on shards [1, 2]"}},
+	} {
+		s.Run(tc.name, func(s *verifySuite) {
+			reports, err := readDirectories(reportDirs("shard-1", "shard-2"))
+			s.NoError(err)
+			expected := splitLane(nil)
+			expected.split[pkg] = false
+			for i, report := range reports {
+				testcase := junit.Testcase{Classname: pkg, Name: "TestOne"}
+				if tc.skips[i] != "" {
+					testcase.Skipped = &junit.Result{Message: tc.skips[i]}
+				}
+				suite := &report.reports[0].Suites[0]
+				suite.Testcases = append(suite.Testcases, testcase)
+			}
+			units, problems := verify(reports, expected)
+			s.Equal(3, units)
+			s.Equal(tc.want, problems)
+		})
+	}
+}
+
+func (s *verifySuite) TestWholeLaneUsesArtifactIndexes() {
+	expected := expectations{split: map[string]bool{"example.com/one": false, "example.com/two": false}}
+	reports := []shardReport{
+		{name: "junit-xml--123--456--1--database-shard1-functional-test",
+			reports: []*junit.Testsuites{{Suites: []junit.Testsuite{{Name: "example.com/two", Testcases: []junit.Testcase{{Name: "TestTwo"}}}}}}},
+		{name: filepath.Join("reports", "shard0"),
+			reports: []*junit.Testsuites{{Suites: []junit.Testsuite{{Name: "example.com/one", Testcases: []junit.Testcase{{Name: "TestOne"}}}}}}},
+	}
+	units, problems := verify(reports, expected)
+	s.Equal(2, units)
+	s.Empty(problems)
+
+	reports[0].reports[0].Suites[0].Testcases[0].Classname = "example.com/one"
+	_, problems = verify(reports, expected)
+	s.Equal([]string{"package example.com/one ran on shards [1, 2]", "package example.com/two ran on no shard"}, problems)
 }

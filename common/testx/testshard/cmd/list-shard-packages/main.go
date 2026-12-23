@@ -11,18 +11,17 @@ import (
 	"os/signal"
 	"strconv"
 
+	"go.temporal.io/testx/testshard/internal/discover"
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, lanes.GoList))
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, discover.GoList))
 }
 
-type packageLister func(context.Context, []string, []string) (string, error)
-
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, goList packageLister) int {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, goList discover.PackageLister) int {
 	flags := flag.NewFlagSet("list-shard-packages", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	file := flags.String("file", cmp.Or(os.Getenv(lanes.ConfigFileEnv), lanes.DefaultConfigFile), "Test sharding manifest")
@@ -38,61 +37,62 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, goList pa
 	index, indexErr := strconv.Atoi(*indexFlag)
 	count, countErr := strconv.Atoi(*countFlag)
 	if *laneName == "" || flags.NArg() != 0 || indexErr != nil || countErr != nil || index < 0 || index >= count {
-		fmt.Fprintln(stderr, "specify -lane and an index in [0, count) using flags or TESTSHARD_INDEX and TESTSHARD_COUNT")
+		_, _ = fmt.Fprintln(stderr, "specify -lane and an index in [0, count) using flags or TESTSHARD_INDEX and TESTSHARD_COUNT")
 		return 2
 	}
 	config, err := lanes.ReadConfig(*file)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	if _, ok := config.Lanes[*laneName]; !ok {
-		fmt.Fprintf(stderr, "unknown lane %q in %s\n", *laneName, *file)
+		_, _ = fmt.Fprintf(stderr, "unknown lane %q in %s\n", *laneName, *file)
 		return 2
 	}
 	return printPackages(ctx, stdout, stderr, config, *laneName, *file, index, count, goList)
 }
 
-func printPackages(ctx context.Context, stdout, stderr io.Writer, config lanes.Config, name, file string, index, count int, goList packageLister) int {
+func printPackages(ctx context.Context, stdout, stderr io.Writer, config lanes.Config, name, file string, index, count int, goList discover.PackageLister) int {
 	lane := config.Lanes[name]
+	resolved, err := discover.Packages(ctx, lane, goList)
+	if err == nil && lane.Split == lanes.SplitAll {
+		_, err = discover.Participation(ctx, lane, resolved)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
 	plan, notice, err := lanes.LoadPlan(name, lane, file, count)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	if notice != "" {
-		fmt.Fprintln(stderr, notice)
+		_, _ = fmt.Fprintln(stderr, notice)
 	}
-	included, err := goList(ctx, lane.Tags, lane.Packages)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	excluded, err := goList(ctx, lane.Tags, lane.Exclude)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	packages := shardPackages(included, excluded, plan, index)
+	packages := shardPackages(resolved, plan, index)
 	if len(packages) == 0 {
-		fmt.Fprintf(stderr, "lane %q has no packages on shard %d of %d (zero-based index)\n", name, index, count)
+		_, _ = fmt.Fprintf(stderr, "lane %q has no packages on shard %d of %d (zero-based index)\n", name, index, count)
 		return 3
 	}
 	for _, pkg := range packages {
 		if _, err := config.LaneForPackage(pkg); err != nil {
-			fmt.Fprintln(stderr, err)
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 	}
 	for _, pkg := range packages {
-		fmt.Fprintln(stdout, pkg)
+		if _, err := fmt.Fprintln(stdout, pkg); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 	return 0
 }
 
-func shardPackages(included, excluded string, plan *lanes.Plan, index int) []string {
+func shardPackages(resolved []string, plan *lanes.Plan, index int) []string {
 	var packages []string
-	for _, pkg := range lanes.PackageList(included, excluded) {
+	for _, pkg := range resolved {
 		if plan.RunsPackage(index, pkg) {
 			packages = append(packages, pkg)
 		}

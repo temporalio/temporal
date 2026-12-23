@@ -1,4 +1,6 @@
-# The skip identifies the shard count, but the unit has no recorded run.
+# The listed unit has no recorded run. The package total is zero.
 packages: [example.com/one]
-shards: 2
-durations: []
+units:
+  example.com/one: {TestOnlySkipped: true}
+durations:
+  - {package: example.com/one, seconds: 0}

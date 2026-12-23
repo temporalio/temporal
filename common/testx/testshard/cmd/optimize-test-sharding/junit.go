@@ -9,18 +9,15 @@ import (
 	"slices"
 	"strconv"
 
+	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/junit"
-	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
-// reports collects what the JUnit reports of one run say about the tests of some packages.
+// reports collects what the JUnit reports of one shard say about the tests of some packages.
 type reports struct {
-	lane lanes.Lane
+	packages map[string]bool
 	// ran maps package, then attempt, to the recorded durations.
 	ran map[string]map[string]*attemptDurations
-	// skipped holds, by package, the names that a shard skipped because another shard owns them.
-	skipped map[string]map[string]bool
-	shards  int
 }
 
 type attemptDurations struct {
@@ -28,12 +25,8 @@ type attemptDurations struct {
 	leaves map[string]float64
 }
 
-func newReports(lane lanes.Lane) *reports {
-	return &reports{
-		lane:    lane,
-		ran:     make(map[string]map[string]*attemptDurations),
-		skipped: make(map[string]map[string]bool),
-	}
+func newReports(packages map[string]bool) *reports {
+	return &reports{packages: packages, ran: make(map[string]map[string]*attemptDurations)}
 }
 
 func (r *reports) addFile(path string) error {
@@ -45,10 +38,10 @@ func (r *reports) addFile(path string) error {
 		suiteName, _ := junit.SplitAttempt(suite.Name)
 		for _, tc := range suite.Testcases {
 			pkg := tc.Classname
-			if !r.lane.Contains(pkg) {
+			if !r.hasPackage(pkg) {
 				pkg = suiteName
 			}
-			if !r.lane.Contains(pkg) {
+			if !r.hasPackage(pkg) {
 				continue
 			}
 			if err := r.addCase(pkg, tc); err != nil {
@@ -59,47 +52,48 @@ func (r *reports) addFile(path string) error {
 	return nil
 }
 
-func (r *reports) addCase(pkg string, tc junit.Testcase) error {
-	if tc.Skipped == nil {
-		if r.ran[pkg] == nil {
-			r.ran[pkg] = make(map[string]*attemptDurations)
-		}
-		return recordDuration(r.ran[pkg], tc)
-	}
-	for test, shards := range lanes.ParseSkip(tc.Skipped.Message) {
-		total, err := strconv.Atoi(shards)
-		if err != nil || total < 2 {
-			return fmt.Errorf("invalid shard count %q in skip message", shards)
-		}
-		if r.shards != 0 && r.shards != total {
-			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, shards)
-		}
-		r.shards = total
-		if r.skipped[pkg] == nil {
-			r.skipped[pkg] = make(map[string]bool)
-		}
-		r.skipped[pkg][test] = true
-	}
-	return nil
+func (r *reports) hasPackage(pkg string) bool {
+	_, ok := r.packages[pkg]
+	return ok
 }
 
-// units returns the sharding units and their durations. A unit nested under another unit is
-// dropped, because its time is already part of the outer one.
-func (r *reports) units() map[testUnit]float64 {
-	units := make(map[testUnit]float64)
-	for pkg, names := range r.skipped {
-		measured := make(map[string]float64, len(names))
-		for name := range names {
+func (r *reports) addCase(pkg string, tc junit.Testcase) error {
+	// Keep a zero total for packages whose reports contain only skipped tests.
+	if r.ran[pkg] == nil {
+		r.ran[pkg] = make(map[string]*attemptDurations)
+	}
+	if tc.Skipped != nil {
+		return nil
+	}
+	return recordDuration(r.ran[pkg], tc)
+}
+
+// addDurations adds the package totals and the longest measured run of each listed test.
+func (r *reports) addDurations(durations map[testUnit]float64, units map[string]map[string]bool) {
+	for pkg, attempts := range r.ran {
+		durations[testUnit{pkg: pkg}] += packageSeconds(attempts)
+		for name := range units[pkg] {
 			if seconds, ok := r.duration(pkg, name); ok {
-				measured[name] = seconds
+				unit := testUnit{pkg: pkg, name: name}
+				durations[unit] = max(durations[unit], seconds)
 			}
 		}
-		pruneNestedUnits(measured)
-		for name, seconds := range measured {
-			units[testUnit{pkg: pkg, name: name}] = seconds
+	}
+}
+
+// packageSeconds sums the longest attempt of each non-skipped testcase on the shard.
+func packageSeconds(attempts map[string]*attemptDurations) float64 {
+	longest := make(map[string]float64)
+	for _, attempt := range attempts {
+		for name, seconds := range attempt.tests {
+			longest[name] = max(longest[name], seconds)
 		}
 	}
-	return units
+	var total float64
+	for _, name := range slices.Sorted(maps.Keys(longest)) {
+		total += longest[name]
+	}
+	return total
 }
 
 // duration returns the longest that any attempt took to run the test. A passing parent has no
@@ -121,33 +115,22 @@ func (r *reports) duration(pkg, name string) (float64, bool) {
 	return longest, found
 }
 
-// reportDurations returns the duration of every sharding unit that the reports show, and the
-// number of shards that the reports say the run had. A run that never skipped for sharding
-// reports zero. A sharding unit is a test that some shard reports skipping, so a test that
-// shards at its parent is one unit, and a test that runs on every shard is not a unit. The
-// duration is how long the shard that ran it took, and the longest attempt stands for a retried
-// test.
-func reportDurations(paths []string, lane lanes.Lane) (map[testUnit]float64, int, error) {
-	if len(paths) == 0 {
-		return nil, 0, errors.New("artifact contains no JUnit XML files")
-	}
-	r := newReports(lane)
-	for _, path := range paths {
-		if err := r.addFile(path); err != nil {
-			return nil, 0, err
+// reportDurations sums package totals across shards and keeps each listed test's longest run.
+func reportDurations(artifacts []github.FetchedArtifact, packages map[string]bool, units map[string]map[string]bool) (map[testUnit]float64, error) {
+	durations := make(map[testUnit]float64)
+	for _, artifact := range artifacts {
+		if len(artifact.Paths) == 0 {
+			return nil, errors.New("artifact contains no JUnit XML files")
 		}
-	}
-	return r.units(), r.shards, nil
-}
-
-// nestedUnit reports whether a proper ancestor of name is a unit.
-func nestedUnit(name string, isUnit func(string) bool) bool {
-	for i := range len(name) {
-		if name[i] == '/' && isUnit(name[:i]) {
-			return true
+		r := newReports(packages)
+		for _, path := range artifact.Paths {
+			if err := r.addFile(path); err != nil {
+				return nil, err
+			}
 		}
+		r.addDurations(durations, units)
 	}
-	return false
+	return durations, nil
 }
 
 // leafSeconds sums, for each name that has subtests, the durations of its leaf descendants.

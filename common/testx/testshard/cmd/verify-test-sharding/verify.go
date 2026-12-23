@@ -4,10 +4,13 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/junit"
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
@@ -22,6 +25,35 @@ type testUnit struct {
 	pkg, name string
 }
 
+type expectations struct {
+	split         map[string]bool
+	tests         map[string]map[string]bool
+	participating bool
+}
+
+func newExpectations(packages map[string]bool, plan *lanes.Plan) expectations {
+	expected := expectations{split: make(map[string]bool, len(packages))}
+	for pkg, participates := range packages {
+		expected.split[pkg] = plan.Split(pkg)
+		expected.participating = expected.participating || participates
+	}
+	return expected
+}
+
+func (e expectations) units() map[testUnit]bool {
+	units := make(map[testUnit]bool)
+	for pkg, split := range e.split {
+		if !split {
+			units[testUnit{pkg: pkg}] = true
+			continue
+		}
+		for name := range e.tests[pkg] {
+			units[testUnit{pkg, name}] = true
+		}
+	}
+	return units
+}
+
 type shardEvidence struct {
 	name      string
 	index     int
@@ -32,20 +64,12 @@ type shardEvidence struct {
 
 // verify checks the shard reports of one variant. It returns the number of
 // distinct sharding units and the sorted problems.
-func verify(reports []shardReport, lane lanes.Lane, expected map[string]map[string]bool) (int, []string) {
-	units := make(map[testUnit]bool)
-	for pkg, names := range expected {
-		if !lane.Contains(pkg) {
-			continue
-		}
-		for name := range names {
-			units[testUnit{pkg, name}] = true
-		}
-	}
+func verify(reports []shardReport, expected expectations) (int, []string) {
+	units := expected.units()
 	totals := make(map[int]bool)
 	shards := make([]shardEvidence, 0, len(reports))
 	for _, report := range reports {
-		shard := collectEvidence(report, lane, totals)
+		shard := collectEvidence(report, expected, totals)
 		shards = append(shards, shard)
 		for unit := range shard.skipped {
 			units[unit] = true
@@ -54,7 +78,7 @@ func verify(reports []shardReport, lane lanes.Lane, expected map[string]map[stri
 	slices.SortFunc(shards, func(a, b shardEvidence) int {
 		return cmp.Or(cmp.Compare(a.index, b.index), strings.Compare(a.name, b.name))
 	})
-	problems := checkShardIndexes(shards, totals)
+	problems := checkShardIndexes(shards, totals, expected.participating)
 	for unit := range units {
 		problems = append(problems, checkUnit(unit, shards)...)
 	}
@@ -62,7 +86,7 @@ func verify(reports []shardReport, lane lanes.Lane, expected map[string]map[stri
 	return len(units), problems
 }
 
-func collectEvidence(report shardReport, lane lanes.Lane, totals map[int]bool) shardEvidence {
+func collectEvidence(report shardReport, expected expectations, totals map[int]bool) shardEvidence {
 	shard := shardEvidence{
 		name:      report.name,
 		indexes:   make(map[int]bool),
@@ -71,16 +95,12 @@ func collectEvidence(report shardReport, lane lanes.Lane, totals map[int]bool) s
 	}
 	for _, xml := range report.reports {
 		for _, suite := range xml.Suites {
-			suiteName, _ := junit.SplitAttempt(suite.Name)
-			for _, tc := range suite.Testcases {
-				pkg := tc.Classname
-				if !lane.Contains(pkg) {
-					pkg = suiteName
-				}
-				if lane.Contains(pkg) {
-					shard.addCase(pkg, tc, totals)
-				}
-			}
+			shard.addSuite(suite, expected.split, totals)
+		}
+	}
+	if len(shard.indexes) == 0 && !expected.participating {
+		if index, ok := github.ShardIndex(filepath.Base(report.name)); ok && index < math.MaxInt {
+			shard.indexes[index+1] = true
 		}
 	}
 	if len(shard.indexes) == 1 {
@@ -91,7 +111,33 @@ func collectEvidence(report shardReport, lane lanes.Lane, totals map[int]bool) s
 	return shard
 }
 
-func (s *shardEvidence) addCase(pkg string, tc junit.Testcase, totals map[int]bool) {
+func (s *shardEvidence) addSuite(suite junit.Testsuite, splitPackages map[string]bool, totals map[int]bool) {
+	suiteName, _ := junit.SplitAttempt(suite.Name)
+	for _, tc := range suite.Testcases {
+		pkg := tc.Classname
+		if _, ok := splitPackages[pkg]; !ok {
+			pkg = suiteName
+		}
+		if split, ok := splitPackages[pkg]; ok {
+			s.addCase(pkg, tc, split, totals)
+		}
+	}
+}
+
+func (s *shardEvidence) addCase(pkg string, tc junit.Testcase, split bool, totals map[int]bool) {
+	shardingSkip := false
+	if tc.Skipped != nil {
+		for skip := range lanes.ParseSkips(tc.Skipped.Message) {
+			shardingSkip = true
+			s.recordSkip(pkg, skip, split, totals)
+		}
+	}
+	if !split {
+		if !shardingSkip {
+			s.mentioned[testUnit{pkg: pkg}] = true
+		}
+		return
+	}
 	// A passing parent can have only its subtests recorded in the report.
 	name, _ := junit.SplitAttempt(tc.Name)
 	for {
@@ -102,27 +148,32 @@ func (s *shardEvidence) addCase(pkg string, tc junit.Testcase, totals map[int]bo
 		}
 		name = name[:slash]
 	}
-	if tc.Skipped == nil {
-		return
-	}
-	for skip := range lanes.ParseSkips(tc.Skipped.Message) {
-		s.indexes[skip.Index] = true
-		totals[skip.Total] = true
-		unit := testUnit{pkg, skip.Test}
-		if s.skipped[unit] == nil {
-			s.skipped[unit] = make(map[int]bool)
-		}
-		s.skipped[unit][skip.Owner] = true
-	}
 }
 
-func checkShardIndexes(shards []shardEvidence, totals map[int]bool) []string {
+func (s *shardEvidence) recordSkip(pkg string, skip lanes.Skip, split bool, totals map[int]bool) {
+	s.indexes[skip.Index] = true
+	totals[skip.Total] = true
+	if !split {
+		return
+	}
+	unit := testUnit{pkg, skip.Test}
+	if s.skipped[unit] == nil {
+		s.skipped[unit] = make(map[int]bool)
+	}
+	s.skipped[unit][skip.Owner] = true
+}
+
+func checkShardIndexes(shards []shardEvidence, totals map[int]bool, participating bool) []string {
 	var problems []string
 	seen := make(map[int]string)
 	for _, shard := range shards {
 		switch len(shard.indexes) {
 		case 0:
-			problems = append(problems, fmt.Sprintf("shard %q did not shard: no 'Skipping ... in test shard' message was found; check that the workflow sets TESTSHARD_COUNT and TESTSHARD_INDEX and that the tests honor them", shard.name))
+			if participating {
+				problems = append(problems, fmt.Sprintf("shard %q did not shard: no 'Skipping ... in test shard' message was found; check that the workflow sets TESTSHARD_COUNT and TESTSHARD_INDEX and that the tests honor them", shard.name))
+			} else {
+				problems = append(problems, fmt.Sprintf("shard %q is missing a shard index in its artifact name", shard.name))
+			}
 		case 1:
 			if previous, ok := seen[shard.index]; ok {
 				problems = append(problems, fmt.Sprintf("duplicate shard index %d in %q and %q", shard.index, previous, shard.name))
@@ -136,6 +187,9 @@ func checkShardIndexes(shards []shardEvidence, totals map[int]bool) []string {
 	shardTotals := slices.Sorted(maps.Keys(totals))
 	switch len(shardTotals) {
 	case 0:
+		if !participating {
+			return append(problems, checkIndexRange(seen, len(shards))...)
+		}
 		return problems
 	case 1:
 		total := shardTotals[0]
@@ -196,6 +250,17 @@ func checkUnit(unit testUnit, shards []shardEvidence) []string {
 			ran = append(ran, strconv.Itoa(shard.index))
 		} else {
 			ran = append(ran, strconv.Quote(shard.name))
+		}
+	}
+
+	if unit.name == "" {
+		switch len(ran) {
+		case 0:
+			return []string{fmt.Sprintf("package %s ran on no shard", unit.pkg)}
+		case 1:
+			return nil
+		default:
+			return []string{fmt.Sprintf("package %s ran on shards [%s]", unit.pkg, strings.Join(ran, ", "))}
 		}
 	}
 

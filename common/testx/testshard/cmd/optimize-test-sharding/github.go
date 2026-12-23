@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 
 	"go.temporal.io/testx/github"
-	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 // runResult is what one workflow run says about the sharding units of a lane.
@@ -20,7 +20,7 @@ type runResult struct {
 
 // runDurations returns the durations of a run's sharding units. With requireAllShards, each
 // variant of the run must have one artifact per shard.
-func runDurations(ctx context.Context, repo string, id int64, pattern string, lane lanes.Lane, requireAllShards bool) (runResult, error) {
+func runDurations(ctx context.Context, repo string, id int64, pattern string, packages map[string]bool, units map[string]map[string]bool, requireAllShards bool) (runResult, error) {
 	variants, cleanup, err := github.FetchRunVariants(ctx, repo, id, pattern, github.IsXML)
 	defer cleanup()
 	if err != nil && variants == nil {
@@ -36,8 +36,9 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, la
 		if variant.Err != nil {
 			return runResult{}, variant.Err
 		}
-		durations, variantShards, err := reportDurations(variant.Paths(), lane)
-		if err == nil && requireAllShards && variantShards != 0 {
+		variantShards := shardCount(variant.Artifacts)
+		durations, err := reportDurations(variant.Artifacts, packages, units)
+		if err == nil && requireAllShards {
 			err = github.ValidateShardArtifacts(variant.Source(), variantShards)
 		}
 		if err == nil {
@@ -49,6 +50,18 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, la
 		perVariant[variant.Name] = durations
 	}
 	return runResult{shards: shards, variants: perVariant}, nil
+}
+
+// shardCount uses the largest zero-based artifact index, or the artifact count
+// when the names have no indexes.
+func shardCount(artifacts []github.FetchedArtifact) int {
+	count := len(artifacts)
+	for _, artifact := range artifacts {
+		if index, ok := github.ShardIndex(artifact.Artifact.Name); ok && index < math.MaxInt {
+			count = max(count, index+1)
+		}
+	}
+	return count
 }
 
 // agreeOnShards returns the shard count of the variants so far, once a variant with the next

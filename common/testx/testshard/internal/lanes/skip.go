@@ -25,35 +25,13 @@ func SkipMessage(test string, index, total, owner int) string {
 	return fmt.Sprintf(skipMessageFormat, test, index, total, owner)
 }
 
-// ParseSkip yields the test name and shard-count text for each sharding skip in message.
-func ParseSkip(message string) iter.Seq2[string, string] {
-	return func(yield func(string, string) bool) {
-		for skip, total := range parseSkips(message) {
-			if !yield(skip.Test, total) {
-				return
-			}
-		}
-	}
-}
-
 // ParseSkips yields each sharding skip in message. A number that overflows an int
 // is reported as zero.
 func ParseSkips(message string) iter.Seq[Skip] {
 	return func(yield func(Skip) bool) {
-		for skip := range parseSkips(message) {
-			if !yield(skip) {
-				return
-			}
-		}
-	}
-}
-
-// parseSkips also yields the original shard-count text for ParseSkip.
-func parseSkips(message string) iter.Seq2[Skip, string] {
-	return func(yield func(Skip, string) bool) {
 		for _, match := range skipMessage.FindAllStringSubmatch(message, -1) {
 			skip := Skip{Test: match[1], Index: skipNumber(match[2]), Total: skipNumber(match[3]), Owner: skipNumber(match[4])}
-			if !yield(skip, match[3]) {
+			if !yield(skip) {
 				return
 			}
 		}

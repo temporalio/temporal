@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
@@ -21,8 +20,7 @@ func TestListShardPackages(t *testing.T) {
 }
 
 func (s *listSuite) TestShardPackages() {
-	const included = "example.com/z\nexample.com/c\nexample.com/b\nexample.com/a\nexample.com/a\n"
-	const excluded = "example.com/z\n"
+	resolved := []string{"example.com/a", "example.com/b", "example.com/c"}
 	timings := lanes.Timings{
 		"example.com/a": {MS: 30},
 		"example.com/b": {MS: 20},
@@ -45,7 +43,7 @@ func (s *listSuite) TestShardPackages() {
 				count = 4
 			}
 			plan := lanes.NewPlan(count, tc.mode, timings)
-			s.Equal(tc.want, shardPackages(included, excluded, plan, tc.index))
+			s.Equal(tc.want, shardPackages(resolved, plan, tc.index))
 		})
 	}
 }
@@ -73,12 +71,12 @@ func (s *listSuite) TestRun() {
 		s.Run(tc.name, func(s *listSuite) {
 			var stdout, stderr bytes.Buffer
 			goList := func(_ context.Context, tags, patterns []string) (string, error) {
-				require.Equal(s.T(), []string{"test_dep"}, tags)
+				s.Equal([]string{"test_dep"}, tags)
 				if len(patterns) == 1 && patterns[0] == "example.com/repo/..." {
-					return pkg + "\nexample.com/repo/ignored/child\n", nil
+					return pkg + "|1|0\nexample.com/repo/ignored/child|1|0\nexample.com/repo/without-tests|0|0\n", nil
 				}
-				require.Equal(s.T(), []string{"example.com/repo/ignored/..."}, patterns)
-				return "example.com/repo/ignored/child\n", nil
+				s.Equal([]string{"example.com/repo/ignored/..."}, patterns)
+				return "example.com/repo/ignored/child|1|0\n", nil
 			}
 			args := []string{"-lane", "oss", "-file", file, "-count", "2", "-index", tc.index}
 			s.Equal(tc.status, run(s.Context(), args, &stdout, &stderr, goList))
@@ -101,7 +99,7 @@ func (s *listSuite) TestReadsShardEnvironment(parallelsuite.Sequential) {
 		if len(patterns) == 0 {
 			return "", nil
 		}
-		return "example.com/p\n", nil
+		return "example.com/p|0|1\n", nil
 	}
 	var stdout, stderr bytes.Buffer
 	s.Equal(0, run(s.Context(), []string{"-lane", "oss", "-file", file}, &stdout, &stderr, goList))

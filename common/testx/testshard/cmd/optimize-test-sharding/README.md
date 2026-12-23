@@ -1,46 +1,62 @@
 # optimize-test-sharding
 
-The optimizer records median test durations from recent successful workflow
-runs. It writes those durations in milliseconds as `tests` entries in
-`test-shard.gen.yml`, next to the lane manifest. The timing format also supports
-an `ms` entry for a whole package. For a lane with existing timings, the
-optimizer replaces them only when the busiest shard improves by at least 5%.
-It removes timings for lanes no longer in the manifest.
+The optimizer writes median timings from recent successful workflow runs to
+`test-shard.gen.yml`, next to the lane manifest. It records milliseconds as
+`ms` for a whole package or `tests` for individual tests in a split package.
 
-The optimizer selects packages from the reports using the manifest's
-`packages` and `exclude` patterns. The [lane's split mode](../../README.md#lane-configuration)
-determines how the optimizer scores a candidate plan. The plan schedules whole
-packages and tests of split packages together. Whole packages run on their
-owner, and individual tests in a split package run on their respective owners.
+The optimizer expands the lane's package and exclusion patterns under its
+build tags and keeps packages with test files. A package participates in
+in-binary sharding when its test binary depends on `testshard`. For lanes
+that can split packages, the optimizer runs participating packages in
+[list mode](../../README.md#list-sharding-units) to discover the test units.
 
-Runs can have variants, such as one set of shards per database. Each variant is read on its
-own, and a unit's weight is its longest duration across variants (`-variant-weight=max`), so the
-table balances the slowest variant, which sets the pace of the workflow. `-variant-weight=mean`
-balances the average variant instead. On every run the optimizer logs, for each variant, how
-much busier the busiest shard is than the mean under the table in force.
+The timing format for each package follows the lane's
+[split mode](../../README.md#lane-configuration).
 
-The shard count comes from the skip messages, so the optimizer does not read it from any
-configuration.
+- `none` records a whole-package timing.
+- `all` records test timings. Every package must participate and report at
+  least one unit in list mode.
+- `auto` records test timings when the package participates, list mode finds
+  units, and the package's duration reaches `-split-min-share` of the ideal
+  shard load. The default is `0.25`. The ideal load is the sum of all package
+  durations divided by the shard count. Other packages get whole-package timings.
 
-The optimizer learns durations for tests that some shard reports skipping (`Skipping X in test shard
-i/n`). Each duration comes from the shard that ran it. Tests that run on every shard
-are not units.
+A package absent from the sampled reports has no entry in the candidate
+timings. The plan assigns units without timings by hash.
+
+For each shard, the optimizer takes the longest attempt of each non-skipped
+testcase. It sums those times across the shards of a variant to estimate
+each package's duration. For listed tests, it uses the longest attempt of
+the test, summing leaf subtests within an attempt when the parent has no
+testcase. The variant weight defaults to the maximum across variants
+(`-variant-weight=max`). Use `-variant-weight=mean` to balance the average
+variant. The optimizer takes the median across sampled runs.
+
+The optimizer compares the busiest shard under the current and candidate
+plans. It uses the lane's split mode and the same duration observations for
+both plans. It replaces existing lane timings when the busiest shard's load
+decreases by at least 5%. It removes timings for lanes removed from the
+manifest. For each variant, it logs the median ratio of the busiest shard
+to the mean under the current plan.
 
 ## Command line
 
-Run the optimizer from the repository root with an authenticated GitHub CLI:
+Run the optimizer from the repository root with an authenticated GitHub CLI.
+Substitute your test tools module path for `example.com/testx`.
 
 ```sh
-go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding -workflow run-tests.yml
+go run example.com/testx/testshard/cmd/optimize-test-sharding -workflow run-tests.yml
 ```
 
-It expects:
+Use JUnit reports that name the package by its Go import path in the suite
+name or testcase classname. Keep skipped testcases marked as skipped.
+Attempt suffixes such as ` (retry 1)` and ` (final)` on testcase names are
+ignored when matching test names.
 
-- JUnit reports that keep skipped tests and their skip messages, which read `Skipping <test> in test shard <i>/<n> (it runs in <j>)`, and that name the package by its Go import path in the suite name or
-  testcase classname. Suffixes such as ` (retry 1)` and ` (final)` on test names
-  are ignored.
-- Artifact names of the form `<type>--<run>--<job>--<attempt>--<suffix>`, by default
-  matching `junit-xml--*shard*--<lane>-test`, with a zero-based shard index. Only
-  the latest attempt of each job is used, so reruns are not counted twice.
+Name artifacts `<type>--<run>--<job>--<attempt>--<suffix>` and include a
+zero-based shard index in the suffix. The default pattern is
+`junit-xml--*shard*--<lane>-test`. The optimizer uses the artifact names to
+determine the shard count and reads only the latest artifact attempt
+for each job.
 
-The flags are defined in [`main.go`](main.go); run the command with `-h` to list them.
+Run with `-h` to list the flags.

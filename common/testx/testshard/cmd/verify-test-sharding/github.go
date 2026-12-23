@@ -9,10 +9,9 @@ import (
 	"strconv"
 
 	"go.temporal.io/testx/github"
-	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
-func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, lane lanes.Lane, expected map[string]map[string]bool) error {
+func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, expected expectations) error {
 	id, err := strconv.ParseInt(runID, 10, 64)
 	if err != nil || id < 1 {
 		return fmt.Errorf("-run or GITHUB_RUN_ID must be a positive GitHub Actions run ID, got %q", runID)
@@ -33,10 +32,10 @@ func verifyRun(ctx context.Context, output io.Writer, runID, pattern string, lan
 		return err
 	}
 
-	return verifyArtifacts(output, variants, lane, expected)
+	return verifyArtifacts(output, variants, expected)
 }
 
-func verifyArtifacts(output io.Writer, variants []github.VariantArtifacts, lane lanes.Lane, expected map[string]map[string]bool) error {
+func verifyArtifacts(output io.Writer, variants []github.VariantArtifacts, expected expectations) error {
 	failed := false
 	var readErrors []error
 	for _, variant := range variants {
@@ -45,7 +44,7 @@ func verifyArtifacts(output io.Writer, variants []github.VariantArtifacts, lane 
 			readErrors = append(readErrors, fmt.Errorf("variant %q: %w", variant.Name, err))
 			continue
 		}
-		if printVerification(output, variant.Name, reports, lane, expected) != nil {
+		if printVerification(output, variant.Name, reports, expected) != nil {
 			failed = true
 		}
 	}

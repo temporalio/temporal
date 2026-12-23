@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"go.temporal.io/testx/parallelsuite"
@@ -15,84 +17,131 @@ func TestBalance(t *testing.T) {
 	parallelsuite.Run(t, &balanceSuite{})
 }
 
-func (s *balanceSuite) TestUpdateTimingsUsesMedianMilliseconds() {
+func (s *balanceSuite) TestObservedTimingsUseMedianMilliseconds() {
 	const pkg = "example.com/one"
-	lane := lanes.Lane{Packages: []string{pkg}}
 	samples := map[testUnit][]float64{
-		{pkg, "TestOne"}:     {1, 1000, 2},
-		{pkg, "TestTwo"}:     {2, 4},
-		{"other", "TestOne"}: {10},
+		{pkg: pkg}:       {4, 8},
+		{pkg, "TestOne"}: {1, 1000, 2},
+		{pkg, "TestTwo"}: {2, 4},
 	}
-
-	got, changed, err := updateTimings("functional", lane, 2, nil, samples, 0.1)
-	s.NoError(err)
-	s.True(changed)
-	s.Equal(lanes.Timings{pkg: {Tests: map[string]int64{"TestOne": 2000, "TestTwo": 3000}}}, got)
+	s.Equal(lanes.Timings{pkg: {MS: 6000, Tests: map[string]int64{"TestOne": 2000, "TestTwo": 3000}}}, observedTimings(samples, median))
 }
 
-func (s *balanceSuite) TestUpdateTimingsBalancesTheLaneAcrossPackages() {
-	const one, two = "example.com/one", "example.com/two"
-	lane := lanes.Lane{Packages: []string{one, two}}
-	samples := map[testUnit][]float64{{one, "TestOne"}: {10}, {two, "TestTwo"}: {11}}
-
-	got, changed, err := updateTimings("integration", lane, 2, nil, samples, 0.1)
-	s.NoError(err)
-	s.True(changed)
-	plan := lanes.NewPlan(2, lanes.SplitAuto, got)
-	s.NotEqual(plan.Shard(one, "TestOne"), plan.Shard(two, "TestTwo"))
-}
-
-func (s *balanceSuite) TestUpdateTimingsKeepsTimingsThatStillBalance() {
+func (s *balanceSuite) TestCandidateSplitModes() {
 	const pkg = "example.com/one"
-	lane := lanes.Lane{Packages: []string{pkg}}
-	current := lanes.Timings{pkg: {Tests: map[string]int64{"TestOne": 10000, "TestTwo": 10000}}}
-	samples := map[testUnit][]float64{{pkg, "TestOne"}: {10.1}, {pkg, "TestTwo"}: {9.9}}
-
-	got, changed, err := updateTimings("functional", lane, 2, current, samples, 0.05)
-	s.NoError(err)
-	s.False(changed)
-	s.Equal(current, got)
-}
-
-func (s *balanceSuite) TestUpdateTimingsReplacesTimingsThatNoLongerBalance() {
-	const pkg = "example.com/one"
-	lane := lanes.Lane{Packages: []string{pkg}}
-	// The old table put the two heaviest tests of today on the same shard.
-	current := lanes.Timings{pkg: {Tests: map[string]int64{"TestOne": 1000, "TestTwo": 1000, "TestThree": 1000, "TestFour": 1000}}}
-	samples := map[testUnit][]float64{
-		{pkg, "TestOne"}: {1}, {pkg, "TestTwo"}: {1}, {pkg, "TestThree"}: {50}, {pkg, "TestFour"}: {50},
+	const missing = "example.com/missing"
+	tests := map[string]int64{"TestOne": 75}
+	observed := lanes.Timings{pkg: {MS: 100, Tests: tests}}
+	for _, tc := range []struct {
+		name         string
+		mode         lanes.SplitMode
+		participates bool
+		listed       bool
+		want         lanes.PackageTiming
+		wantErr      string
+	}{
+		{name: "none", mode: lanes.SplitNone, participates: true, listed: true, want: lanes.PackageTiming{MS: 100}},
+		{name: "all", mode: lanes.SplitAll, participates: true, listed: true, want: lanes.PackageTiming{Tests: tests}},
+		{name: "all requires participation", mode: lanes.SplitAll, wantErr: "its tests do not use testshard"},
+		{name: "all requires units", mode: lanes.SplitAll, participates: true, wantErr: "list mode found no units"},
+		{name: "auto splits", mode: lanes.SplitAuto, participates: true, listed: true, want: lanes.PackageTiming{Tests: tests}},
+		{name: "auto needs participation", mode: lanes.SplitAuto, want: lanes.PackageTiming{MS: 100}},
+		{name: "auto needs units", mode: lanes.SplitAuto, participates: true, want: lanes.PackageTiming{MS: 100}},
+	} {
+		s.Run(tc.name, func(s *balanceSuite) {
+			packages := map[string]bool{pkg: tc.participates, missing: true}
+			units := map[string]map[string]bool{missing: {"TestMissing": true}}
+			if tc.listed {
+				units[pkg] = map[string]bool{"TestOne": true}
+			}
+			got, err := candidateTimings(tc.mode, 2, packages, units, observed, defaultSplitMinShare)
+			if tc.wantErr != "" {
+				s.ErrorContains(err, "package "+pkg+" cannot be split: "+tc.wantErr)
+				return
+			}
+			s.NoError(err)
+			s.Equal(lanes.Timings{pkg: tc.want}, got)
+		})
 	}
-	plan := lanes.NewPlan(2, lanes.SplitAuto, current)
-	s.Equal(plan.Shard(pkg, "TestThree"), plan.Shard(pkg, "TestFour"), "the fixture needs the heavy tests on one shard")
-
-	got, changed, err := updateTimings("functional", lane, 2, current, samples, 0.05)
-	s.NoError(err)
-	s.True(changed)
-	updated := lanes.NewPlan(2, lanes.SplitAuto, got)
-	s.NotEqual(updated.Shard(pkg, "TestThree"), updated.Shard(pkg, "TestFour"))
 }
 
-func (s *balanceSuite) TestUpdateTimingsRequiresDurationsForEveryPackage() {
-	lane := lanes.Lane{Packages: []string{"example.com/one", "example.com/two"}}
-	current := lanes.Timings{"example.com/one": {Tests: map[string]int64{"TestOne": 1000}}}
-	got, changed, err := updateTimings("functional", lane, 2, current, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 0.1)
-	s.ErrorContains(err, `no test durations for package "example.com/two"`)
-	s.Nil(got)
-	s.False(changed)
-}
-
-func (s *balanceSuite) TestUpdateTimingsDropsUnitsNestedInAnotherUnit() {
-	const pkg = "example.com/one"
-	lane := lanes.Lane{Packages: []string{pkg}}
-	samples := map[testUnit][]float64{
-		{pkg, "TestSuite/TestMethod"}:       {10},
-		{pkg, "TestSuite/TestMethod/inner"}: {4},
-		{pkg, "TestSuite/TestOther"}:        {3},
+func (s *balanceSuite) TestCandidateMinShare() {
+	const pkg, other = "example.com/one", "example.com/other"
+	packages := map[string]bool{pkg: true, other: false}
+	listed := map[string]map[string]bool{pkg: {"TestOne": true}}
+	for _, tc := range []struct {
+		name   string
+		weight int64
+		share  float64
+		split  bool
+	}{
+		{"below a quarter of ideal load", 99, defaultSplitMinShare, false},
+		{"exactly a quarter of ideal load", 100, defaultSplitMinShare, true},
+		{"custom share raises the cutoff", 100, 0.5, false},
+	} {
+		s.Run(tc.name, func(s *balanceSuite) {
+			observed := lanes.Timings{
+				pkg:   {MS: tc.weight, Tests: map[string]int64{"TestOne": tc.weight}},
+				other: {MS: 800 - tc.weight},
+			}
+			got, err := candidateTimings(lanes.SplitAuto, 2, packages, listed, observed, tc.share)
+			s.NoError(err)
+			s.Equal(tc.split, got.IsSplit(pkg))
+		})
 	}
+}
 
-	got, _, err := updateTimings("functional", lane, 2, nil, samples, 0.1)
+func (s *balanceSuite) TestUpdateTimingsRequiresFivePercentImprovementWhenSplitting() {
+	const pkg = "example.com/one"
+	current := lanes.Timings{pkg: {MS: 100}}
+	for _, tc := range []struct {
+		name    string
+		slowest int64
+		change  bool
+	}{
+		{"keeps timings for four percent", 96, false},
+		{"writes timings for five percent", 95, true},
+	} {
+		s.Run(tc.name, func(s *balanceSuite) {
+			// The test weights can sum to more than the package total when
+			// different variants set the longest durations.
+			tests := map[string]int64{"TestSlow": tc.slowest, "TestFast": 10}
+			candidate := lanes.Timings{pkg: {Tests: tests}}
+			observed := lanes.Timings{pkg: {MS: 100, Tests: tests}}
+			got, changed := updateTimings("functional", lanes.SplitAuto, 2, current, candidate, observed)
+			s.Equal(tc.change, changed)
+			want := current
+			if tc.change {
+				want = candidate
+			}
+			s.Equal(want, got)
+		})
+	}
+}
+
+func (s *balanceSuite) TestCandidateOutputIsDeterministic() {
+	const first, second = "example.com/first", "example.com/second"
+	tests := map[string]int64{"TestA": 600, "TestB": 500}
+	packages := map[string]bool{first: true, second: false}
+	listed := map[string]map[string]bool{first: {"TestB": true, "TestA": true}}
+	observed := lanes.Timings{first: {MS: 1100, Tests: tests}, second: {MS: 100}}
+	timings, err := candidateTimings(lanes.SplitAuto, 2, packages, listed, observed, defaultSplitMinShare)
 	s.NoError(err)
-	s.Equal(lanes.Timings{pkg: {Tests: map[string]int64{"TestSuite/TestMethod": 10000, "TestSuite/TestOther": 3000}}}, got)
+	path := filepath.Join(s.T().TempDir(), "test-shard.gen.yml")
+	s.NoError(lanes.WriteTimings(path, map[string]lanes.Timings{"unit": timings}))
+	data, err := os.ReadFile(path)
+	s.NoError(err)
+	s.Equal(`# Code generated by optimize-test-sharding; DO NOT EDIT.
+# Each lane maps a package to the typical duration of its sharding units, in milliseconds.
+lanes:
+  unit:
+    example.com/first:
+      tests:
+        TestA: 600
+        TestB: 500
+    example.com/second:
+      ms: 100
+`, string(data))
 }
 
 func (s *balanceSuite) TestBalanceRatioIsTheBusiestShardOverTheMean() {

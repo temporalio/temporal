@@ -1,12 +1,16 @@
 # One run, two shards. Each shard skips the units that the other one owns, and says so.
 packages: [example.com/one, example.com/two]
-shards: 2
-# TestEverywhere runs on every shard, and the unconfigured package is not in the lane.
+# TestEverywhere contributes to the package total only. The unconfigured package is outside the lane.
+units:
+  example.com/one: {TestSuite/TestMethod: true, TestSuite/TestOther: true, TestParent: true}
+  example.com/two: {TestSuite/TestMethod: true}
 durations:
-  # A suite method that a shard skips is a unit.
+  # List mode recorded this suite method.
   - {package: example.com/one, test: TestSuite/TestMethod, seconds: 15}
   # The longest run of the final attempt and its retries.
   - {package: example.com/one, test: TestSuite/TestOther, seconds: 5}
   # A parent that shards as a whole is one unit; its children are not.
   - {package: example.com/one, test: TestParent, seconds: 20}
   - {package: example.com/two, test: TestSuite/TestMethod, seconds: 7}
+  - {package: example.com/one, seconds: 61}
+  - {package: example.com/two, seconds: 7}

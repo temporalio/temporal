@@ -213,16 +213,16 @@ func PackageLane(pkg string) (name, path string, err error) {
 	return name, path, err
 }
 
-func packageSettings(pkg string) (Config, string, string, error) {
-	config, path, err := findConfig()
+func packageSettings(pkg string) (config Config, lane, path string, err error) {
+	config, path, err = findConfig()
 	if err != nil {
 		return Config{}, "", "", err
 	}
-	name, err := config.LaneForPackage(pkg)
+	lane, err = config.LaneForPackage(pkg)
 	if err != nil {
 		return Config{}, "", "", fmt.Errorf("%s: %w", path, err)
 	}
-	return config, name, path, nil
+	return config, lane, path, nil
 }
 
 // LaneForPackage returns the unique lane that owns pkg.

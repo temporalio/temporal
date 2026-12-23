@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/parallelsuite"
-	"go.temporal.io/testx/testshard/internal/lanes"
 	"gopkg.in/yaml.v3"
 )
 
@@ -46,8 +46,8 @@ func (s *reportsSuite) TestReportDurations() {
 			data, err := os.ReadFile(wantPath)
 			s.NoError(err)
 			var want struct {
-				Packages  []string `yaml:"packages"`
-				Shards    int      `yaml:"shards"`
+				Packages  []string                   `yaml:"packages"`
+				Units     map[string]map[string]bool `yaml:"units"`
 				Durations []struct {
 					Package string  `yaml:"package"`
 					Test    string  `yaml:"test"`
@@ -60,23 +60,30 @@ func (s *reportsSuite) TestReportDurations() {
 				wantDurations[testUnit{pkg: duration.Package, name: duration.Test}] = duration.Seconds
 			}
 
-			durations, shards, err := reportDurations(files, lanes.Lane{Packages: want.Packages})
+			packages := make(map[string]bool)
+			for _, pkg := range want.Packages {
+				packages[pkg] = true
+			}
+			var artifacts []github.FetchedArtifact
+			for _, file := range files {
+				artifacts = append(artifacts, github.FetchedArtifact{Paths: []string{file}})
+			}
+			durations, err := reportDurations(artifacts, packages, want.Units)
 			s.NoError(err)
-			s.Equal(want.Shards, shards)
 			s.Equal(wantDurations, durations)
 		})
 	}
 }
 
-func (s *reportsSuite) TestReportDurationsIgnoreSkipsThatAreNotSharding() {
+func (s *reportsSuite) TestReportDurationsIgnoreSkippedTestcases() {
 	path := s.writeReport(`<testsuite name="example.com/one">
-	  <testcase name="TestPlain" time="0"><skipped message="requires a database"/></testcase>
+	  <testcase name="TestPlain" time="11"><skipped message="requires a database"/></testcase>
 	  <testcase name="TestOther" time="5" />
 	</testsuite>`)
 
-	durations, _, err := reportDurations([]string{path}, lanes.Lane{Packages: []string{"example.com/one"}})
+	durations, err := reportDurations([]github.FetchedArtifact{{Paths: []string{path}}}, map[string]bool{"example.com/one": false}, nil)
 	s.NoError(err)
-	s.Empty(durations)
+	s.Equal(map[testUnit]float64{{pkg: "example.com/one"}: 5}, durations)
 }
 
 func (s *reportsSuite) TestLeafSecondsMatchesBruteForce() {
@@ -130,31 +137,9 @@ func (s *reportsSuite) TestCombineVariantsWeighsTheSlowestOrTheAverageVariant() 
 	s.ErrorContains(err, `unknown variant weight "median"`)
 }
 
-func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCount() {
-	one := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
-		`<skipped message="Skipping TestOne in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
-	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
-		`<skipped message="Skipping TestOne in test shard 1/3 (it runs in 2)"/></testcase></testsuite>`)
-
-	_, _, err := reportDurations([]string{one, other}, lanes.Lane{Packages: []string{"example.com/one"}})
-	s.ErrorContains(err, "disagree on the shard count")
-}
-
-func (s *reportsSuite) TestReportDurationsRejectInvalidShardCounts() {
-	for _, count := range []string{"0", "1", "99999999999999999999"} {
-		s.Run(count, func(s *reportsSuite) {
-			path := s.writeReport(fmt.Sprintf(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">
-				<skipped message="Skipping TestOne in test shard 1/%s (it runs in 2)"/></testcase></testsuite>`, count))
-
-			_, _, err := reportDurations([]string{path}, lanes.Lane{Packages: []string{"example.com/one"}})
-			s.EqualError(err, fmt.Sprintf("invalid shard count %q in skip message", count))
-		})
-	}
-}
-
 func (s *reportsSuite) TestDurationAfterAddingAReport() {
 	const pkg = "example.com/one"
-	r := newReports(lanes.Lane{Packages: []string{pkg}})
+	r := newReports(map[string]bool{pkg: true})
 	s.NoError(r.addFile(s.writeReport(`<testsuite name="example.com/one">
 		<testcase name="TestOne/child" time="3"/>
 		<testcase name="TestTwo/child" time="7"/>
@@ -176,6 +161,6 @@ func (s *reportsSuite) TestDurationAfterAddingAReport() {
 }
 
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
-	_, _, err := reportDurations(nil, lanes.Lane{Packages: []string{"example.com/one"}})
+	_, err := reportDurations([]github.FetchedArtifact{{}}, nil, nil)
 	s.ErrorContains(err, "no JUnit XML files")
 }

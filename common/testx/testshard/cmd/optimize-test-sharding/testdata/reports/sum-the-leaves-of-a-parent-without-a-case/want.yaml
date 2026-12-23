@@ -1,6 +1,8 @@
 # The passing parent has no case of its own, only its leaves do.
 packages: [example.com/one]
-shards: 2
+units:
+  example.com/one: {TestSuite/TestMethod: true}
 durations:
-  # TestMethod/inner is a unit too, but its time is inside TestMethod.
+  # The listed parent includes its nested subtests.
   - {package: example.com/one, test: TestSuite/TestMethod, seconds: 9}
+  - {package: example.com/one, seconds: 9}
