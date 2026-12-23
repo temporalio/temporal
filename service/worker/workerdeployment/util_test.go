@@ -387,6 +387,15 @@ func TestMakeStartRequestSetsHighPriority(t *testing.T) {
 	require.Equal(t, int32(workerDeploymentWorkflowPriorityKey), request.GetPriority().GetPriorityKey())
 }
 
+// Regression test for #11402.
+func TestDefaultActivityOptionsBoundScheduleToClose(t *testing.T) {
+	t.Parallel()
+
+	// Every attempt should be able to run to its full timeout.
+	retryBudget := time.Duration(defaultActivityOptions.RetryPolicy.MaximumAttempts) * defaultActivityOptions.StartToCloseTimeout
+	require.Greater(t, defaultActivityOptions.ScheduleToCloseTimeout, retryBudget)
+}
+
 func TestIsRetryableUpdateError(t *testing.T) {
 	t.Run("returns true for errUpdateInProgress", func(t *testing.T) {
 		require.True(t, isRetryableUpdateError(errUpdateInProgress))

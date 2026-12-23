@@ -135,6 +135,9 @@ func isMaxTaskQueuesInVersionError(err error) bool {
 var (
 	defaultActivityOptions = workflow.ActivityOptions{
 		StartToCloseTimeout: 1 * time.Minute,
+		// StartToCloseTimeout only covers started attempts. Without this, an activity whose
+		// task is lost before it starts (e.g. sent to the DLQ) stays scheduled forever.
+		ScheduleToCloseTimeout: 10 * time.Minute,
 		RetryPolicy: &temporal.RetryPolicy{
 			InitialInterval: 100 * time.Millisecond,
 			MaximumAttempts: 5,
