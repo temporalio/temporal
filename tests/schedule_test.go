@@ -60,6 +60,30 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+const (
+	// fastInterval is the shortest interval that reliably ticks once per second.
+	fastInterval = 1 * time.Second
+	// noOpInterval is long enough that no spec tick fires during a test.
+	noOpInterval = 1 * time.Hour
+	// shortIdleTime is the CHASM IdleTime used by idle-close tests: short enough
+	// to keep tests fast, long enough to be reached reliably under load.
+	shortIdleTime = 3 * time.Second
+	// neverWindow is how long a Never check waits to confirm a condition stays false.
+	neverWindow = 5 * time.Second
+)
+
+type ScheduleSuite struct {
+	parallelsuite.Suite[*ScheduleSuite]
+}
+
+func TestScheduleV1SharedSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleSuite{}, false)
+}
+
+func TestScheduleCHASMSharedSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleSuite{}, true)
+}
+
 func (s *ScheduleSuite) contextFactoryFor(chasmEnabled bool) contextFactory {
 	if chasmEnabled {
 		return chasmContextFactory
@@ -77,18 +101,6 @@ func scheduleCommonOpts(t *testing.T) []testcore.TestOption {
 	}
 	return opts
 }
-
-const (
-	// fastInterval is the shortest interval that reliably ticks once per second.
-	fastInterval = 1 * time.Second
-	// noOpInterval is long enough that no spec tick fires during a test.
-	noOpInterval = 1 * time.Hour
-	// shortIdleTime is the CHASM IdleTime used by idle-close tests: short enough
-	// to keep tests fast, long enough to be reached reliably under load.
-	shortIdleTime = 3 * time.Second
-	// neverWindow is how long a Never check waits to confirm a condition stays false.
-	neverWindow = 5 * time.Second
-)
 
 // intervalSpec is the single-interval schedule spec used by most tests.
 func intervalSpec(every time.Duration) *schedulepb.ScheduleSpec {
@@ -268,6 +280,14 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 	require.False(t, pausedAfter,
 		"a %s workflow must not pause a PauseOnFailure schedule by default "+
 			"(CanceledTerminatedCountAsFailures defaults to false)", wantStatus)
+}
+
+type ScheduleCHASMSuite struct {
+	parallelsuite.Suite[*ScheduleCHASMSuite]
+}
+
+func TestScheduleCHASMSuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
 func (s *ScheduleCHASMSuite) TestPauseOnFailureCancelDoesNotPause() {
@@ -6464,18 +6484,6 @@ func testBackfillOnPausedSchedule(t *testing.T, newContext contextFactory) {
 		await.Messagef("backfill should fire actions on a paused schedule"))
 }
 
-type ScheduleSuite struct {
-	parallelsuite.Suite[*ScheduleSuite]
-}
-
-func TestScheduleV1SharedSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleSuite{}, false)
-}
-
-func TestScheduleCHASMSharedSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleSuite{}, true)
-}
-
 // TestJitteredWakeupSurvivesCompletion runs the same public-API assertions against
 // V1 and CHASM. A completion inside a jitter delay must preserve the pending
 // action deadline, and the action must actually fire at that slot.
@@ -6610,14 +6618,6 @@ func (s *ScheduleSuite) TestBackfill(chasmEnabled bool) {
 	s.Run("RangeSmallerThanInterval", func(s *ScheduleSuite) {
 		testBackfillRangeSmallerThanInterval(s.T(), newContext)
 	})
-}
-
-type ScheduleCHASMSuite struct {
-	parallelsuite.Suite[*ScheduleCHASMSuite]
-}
-
-func TestScheduleCHASMSuite(t *testing.T) {
-	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
 // Backfills of the same time share a workflow ID, so the second start gets "Too many starts".
