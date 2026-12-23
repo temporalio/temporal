@@ -28,6 +28,9 @@ type (
 		taskManager p.TaskManager
 		logger      log.Logger
 
+		// refreshStats, when set, updates the table statistics the query planner uses.
+		refreshStats func() error
+
 		ctx    context.Context
 		cancel context.CancelFunc
 	}
@@ -209,6 +212,50 @@ func (s *TaskQueueUserDataSuite) TestGetTaskQueuesByBuildIDPages() {
 	})
 	s.NoError(err)
 	s.ElementsMatch(expectedTaskQueues, taskQueues)
+}
+
+func (s *TaskQueueUserDataSuite) TestListEntriesAfterUpdate() {
+	const taskQueueCount = 6
+	var expected []string
+	for i := range taskQueueCount {
+		taskQueue := fmt.Sprintf("task-queue-%03d", i)
+		expected = append(expected, taskQueue)
+		s.NoError(s.taskManager.UpdateTaskQueueUserData(s.ctx, &p.UpdateTaskQueueUserDataRequest{
+			NamespaceID: s.namespaceID,
+			Updates: map[string]*p.SingleTaskQueueUserDataUpdate{
+				taskQueue: {UserData: s.makeData(hlc.Zero(12345), 0)},
+			},
+		}))
+	}
+	if s.refreshStats != nil {
+		s.NoError(s.refreshStats())
+	}
+	// Updating a row can move it within the table, so the list must not depend on storage order.
+	s.NoError(s.taskManager.UpdateTaskQueueUserData(s.ctx, &p.UpdateTaskQueueUserDataRequest{
+		NamespaceID: s.namespaceID,
+		Updates: map[string]*p.SingleTaskQueueUserDataUpdate{
+			expected[0]: {UserData: s.makeData(hlc.Zero(12345), 1)},
+		},
+	}))
+
+	var listed []string
+	var nextPageToken []byte
+	for {
+		resp, err := s.taskManager.ListTaskQueueUserDataEntries(s.ctx, &p.ListTaskQueueUserDataEntriesRequest{
+			NamespaceID:   s.namespaceID,
+			PageSize:      taskQueueCount / 2,
+			NextPageToken: nextPageToken,
+		})
+		s.NoError(err)
+		for _, entry := range resp.Entries {
+			listed = append(listed, entry.TaskQueue)
+		}
+		nextPageToken = resp.NextPageToken
+		if len(nextPageToken) == 0 {
+			break
+		}
+	}
+	s.Equal(expected, listed)
 }
 
 func (s *TaskQueueUserDataSuite) makeData(prev *hlc.Clock, ver int64) *persistencespb.VersionedTaskQueueUserData {

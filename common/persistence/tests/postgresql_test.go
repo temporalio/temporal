@@ -168,7 +168,19 @@ func (p *PostgreSQLSuite) TestPostgreSQLTaskQueueUserDataSuite() {
 		p.T().Fatalf("unable to create PostgreSQL DB: %v", err)
 	}
 
+	adminDB, err := sql.NewSQLAdminDB(
+		sqlplugin.DbKindUnknown,
+		testData.Cfg,
+		resolver.NewNoopResolver(),
+		testData.Logger,
+		metrics.NoopMetricsHandler,
+	)
+	p.Require().NoError(err)
+	defer func() { p.Require().NoError(adminDB.Close()) }()
+
 	s := NewTaskQueueUserDataSuite(p.T(), taskQueueStore, testData.Logger)
+	// With fresh statistics Postgres reads small tables in storage order rather than key order.
+	s.refreshStats = func() error { return adminDB.Exec("ANALYZE task_queue_user_data") }
 	suite.Run(p.T(), s)
 }
 
