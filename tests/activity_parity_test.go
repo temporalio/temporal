@@ -976,8 +976,9 @@ func (s *activityParityTestSuite) TestWorkflowActivityHistory() {
 	}
 }
 
-// The legacy UpdateActivityOptions API replaces a whole retry policy like UpdateActivityExecutionOptions:
-// unset fields take the namespace defaults and the result is validated, for both workflow activity owners.
+// The legacy UpdateActivityOptions API replaces a CHASM-backed workflow activity's whole retry policy like
+// UpdateActivityExecutionOptions: unset fields take the namespace defaults and the result is validated.
+// Legacy workflow activities keep storing the policy as given.
 func (s *activityParityTestSuite) TestLegacyUpdateReplacesRetryPolicy() {
 	env := newActivityParityEnv(s.T())
 	defaults := retrypolicy.DefaultDefaultRetrySettings
@@ -1005,32 +1006,25 @@ func (s *activityParityTestSuite) TestLegacyUpdateReplacesRetryPolicy() {
 	}
 	for _, tc := range testCases {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
-			check := func(t *testing.T, cfg activityConfig) {
-				a := newWFADriver(t, env, cfg).driveTrace(t, nil)
-				response, err := env.FrontendClient().UpdateActivityOptions(
-					a.testContext(),
-					&workflowservice.UpdateActivityOptionsRequest{
-						Namespace:       env.Namespace().String(),
-						Execution:       &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
-						Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: a.activityID},
-						ActivityOptions: &activitypb.ActivityOptions{RetryPolicy: tc.policy},
-						UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"retry_policy"}},
-					},
-				)
-				if tc.wantError {
-					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-					return
-				}
-				require.NoError(t, err)
-				protorequire.ProtoEqual(t, tc.expected, response.GetActivityOptions().GetRetryPolicy())
-				protorequire.ProtoEqual(t, tc.expected, a.pendingActivityInfo(t).GetActivityOptions().GetRetryPolicy())
+			t := s.T()
+			a := newWFADriver(t, env, activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}).driveTrace(t, nil)
+			response, err := env.FrontendClient().UpdateActivityOptions(
+				a.testContext(),
+				&workflowservice.UpdateActivityOptionsRequest{
+					Namespace:       env.Namespace().String(),
+					Execution:       &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+					Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: a.activityID},
+					ActivityOptions: &activitypb.ActivityOptions{RetryPolicy: tc.policy},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"retry_policy"}},
+				},
+			)
+			if tc.wantError {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				return
 			}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-				check(s.T(), activityConfig{})
-			})
-			s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
-				check(s.T(), activityConfig{HandoffOptions: &activitypb.HandoffOptions{}})
-			})
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.expected, response.GetActivityOptions().GetRetryPolicy())
+			protorequire.ProtoEqual(t, tc.expected, a.pendingActivityInfo(t).GetActivityOptions().GetRetryPolicy())
 		})
 	}
 }

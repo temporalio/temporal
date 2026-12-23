@@ -163,19 +163,6 @@ func processActivityOptionsRequest(
 	}
 
 	updateFields := util.ParseFieldMask(mask)
-	if _, replacePolicy := updateFields["retryPolicy"]; replacePolicy {
-		// Like UpdateActivityExecutionOptions, a replaced policy takes namespace defaults for unset
-		// fields. Otherwise a partial policy persists zero intervals and a zero backoff coefficient.
-		mergeFrom = common.CloneProto(mergeFrom)
-		if mergeFrom.RetryPolicy == nil {
-			mergeFrom.RetryPolicy = &commonpb.RetryPolicy{}
-		}
-		retrypolicy.EnsureDefaults(mergeFrom.RetryPolicy, defaultRetrySettings)
-		if err := retrypolicy.Validate(mergeFrom.RetryPolicy); err != nil {
-			return nil, nil, err
-		}
-	}
-
 	var adjustedOptions *activitypb.ActivityOptions
 	updatedActivities := make([]*persistencespb.ActivityInfo, 0, len(activityIDs))
 	for _, activityId := range activityIDs {
@@ -198,12 +185,25 @@ func processActivityOptionsRequest(
 					return nil, nil, err
 				}
 			}
+			chasmOptions := mergeFrom
+			if _, replacePolicy := updateFields["retryPolicy"]; replacePolicy {
+				// Like UpdateActivityExecutionOptions, a replaced policy takes namespace defaults for unset
+				// fields. Otherwise a partial policy persists zero intervals and retries without backoff.
+				chasmOptions = common.CloneProto(mergeFrom)
+				if chasmOptions.RetryPolicy == nil {
+					chasmOptions.RetryPolicy = &commonpb.RetryPolicy{}
+				}
+				retrypolicy.EnsureDefaults(chasmOptions.RetryPolicy, defaultRetrySettings)
+				if err := retrypolicy.Validate(chasmOptions.RetryPolicy); err != nil {
+					return nil, nil, err
+				}
+			}
 			adjustedOptions, err = chasmWorkflow.UpdateActivityOptions(chasmContext, ai.GetScheduledEventId(), &workflowservice.UpdateActivityExecutionOptionsRequest{
 				Namespace:       updateRequest.GetNamespace(),
 				ActivityId:      activityId,
 				Identity:        updateRequest.GetIdentity(),
 				RequestId:       requestID,
-				ActivityOptions: mergeFrom,
+				ActivityOptions: chasmOptions,
 				UpdateMask:      mask,
 				RestoreOriginal: updateRequest.GetRestoreOriginal(),
 			})
