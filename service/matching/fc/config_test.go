@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/await"
 )
@@ -24,7 +25,7 @@ func TestReadinessDynamicConfig(t *testing.T) {
 	t.Cleanup(client.OverrideSetting(ReadinessCleanupOptions, opts))
 	t.Cleanup(client.OverrideSetting(ReadinessConcurrencyBlockedRetention, 10*time.Second))
 	ts := clock.NewEventTimeSource().Update(time.Now())
-	r := readinessProvider(ts, nil, dc)
+	r := readinessProvider(ts, nil, dc, metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	require.Equal(t, opts, r.config.cleanup())
 
@@ -57,7 +58,7 @@ func TestCancellationTimeoutReleasesPin(t *testing.T) {
 			ReadinessCancelReservationTimeout.Key(): time.Second,
 		}, log.NewNoopLogger())
 		cfg := NewReadinessConfig(dc)
-		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 		defer r.Stop()
 		defer func() {
 			// Let the batcher exit before leaving the synctest bubble.

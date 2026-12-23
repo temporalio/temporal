@@ -14,6 +14,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/goro"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 )
 
@@ -27,6 +28,7 @@ type (
 		timeSource               clock.TimeSource
 		concurrencyServiceClient fcpb.ConcurrencyServiceClient
 		config                   readinessConfig
+		metricsHandler           metrics.Handler
 		createdAt                time.Time
 
 		// Readiness state sharding and locking:
@@ -63,15 +65,16 @@ type (
 		// reverse map, sorted by <pointer(limiter)>
 		rev map[ReadinessCallback][]revMapEntry
 
-		gcList  limiterGCList
+		gcList limiterGCList
+		// created and dropped count limiters added and removed since the last cleanup pass.
 		created uint64
+		dropped uint64
 		stopped bool
 
 		// syncScratch is reused by syncLimiterLocked to avoid an allocation per call. It's only used
 		// with lock held, and syncLocked must not hold on to it.
 		syncScratch readinessSyncUpdate
 
-		// TODO(fc): gauges for size of cache
 		// TODO(fc): limit active waiters, add suspended state, etc.
 	}
 
@@ -131,12 +134,14 @@ func NewReadiness(
 	timeSource clock.TimeSource,
 	concurrencyServiceClient fcpb.ConcurrencyServiceClient,
 	config readinessConfig,
+	metricsHandler metrics.Handler,
 ) *Readiness {
 	r := &Readiness{
-		timeSource: timeSource,
-		seed:       maphash.MakeSeed(),
-		config:     config,
-		createdAt:  timeSource.Now(),
+		timeSource:     timeSource,
+		seed:           maphash.MakeSeed(),
+		config:         config,
+		metricsHandler: metricsHandler,
+		createdAt:      timeSource.Now(),
 	}
 	if concurrencyServiceClient != nil {
 		r.concurrencyServiceClient = concurrency.NewBatchingClient(
@@ -163,6 +168,11 @@ func (r *Readiness) getShardIdx(nsID namespace.ID) int {
 
 func (r *Readiness) getShard(nsID namespace.ID) *readinessShard {
 	return &r.shards[r.getShardIdx(nsID)]
+}
+
+// Now returns the current time from the time source that Readiness uses for limiter state.
+func (r *Readiness) Now() time.Time {
+	return r.timeSource.Now()
 }
 
 func (r *Readiness) Start() {

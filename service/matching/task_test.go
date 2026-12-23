@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -69,7 +70,7 @@ func TestTaskFinishResult(t *testing.T) {
 
 func newTaskWithRateLimitToken(t *testing.T) (*internalTask, func() bool) {
 	t.Helper()
-	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(readiness.Stop)
 	task := &internalTask{
 		responseC: make(chan taskResponse, 1),

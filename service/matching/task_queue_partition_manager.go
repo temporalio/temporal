@@ -152,6 +152,7 @@ func newTaskQueuePartitionManager(
 		rateLimitManager,
 		e.fcReadiness,
 		func() bool { return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String()) },
+		metricsHandler,
 	)
 
 	factories := e.taskHookFactories

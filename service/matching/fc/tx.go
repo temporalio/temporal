@@ -44,7 +44,7 @@ func (r *Readiness) NewTx(nsID namespace.ID, task fcTask, cb ReadinessCallback) 
 	}
 	sortLimiters(lims)
 
-	tx := &Tx{cb: cb}
+	tx := &Tx{cb: cb, blockedIdx: -1}
 	tx.limiters = tx.limitersBuf[:0]
 	for _, lim := range lims {
 		tx.limiters = append(tx.limiters, txEntry{limiterTx: r.makeLimiterTx(nsID, task, lim)})
@@ -90,6 +90,10 @@ type Tx struct {
 	cb           ReadinessCallback
 	closed       bool
 	skippedCheck bool // true if SkipCheck was used, so there are no local tokens to return.
+	// blockedIdx is the index in limiters of the limiter that failed Check, or -1. Only Check sets
+	// it: a task that passes Check and then fails Reserve goes back to the matcher with a new
+	// Tx, and that Tx's Check fails instead.
+	blockedIdx int8
 	// hints is a snapshot of cached limiter state taken at Close, for forwarded tasks.
 	hints []*taskqueuespb.LimiterHint
 }
@@ -104,6 +108,8 @@ type limiterTx interface {
 	hint() *taskqueuespb.LimiterHint
 	applyHint(*taskqueuespb.LimiterHint)
 	ref() *taskqueuespb.LimiterRef
+	// limiterStateBase returns the cached limiter state this tx uses, or nil.
+	limiterStateBase() *limiterStateBase
 }
 
 // txEntry is the part of a Tx for one limiter.
@@ -159,11 +165,26 @@ func (tx *Tx) Check() (retErr error) {
 			return errInvalidTxState
 		}
 		if err := lim.check(tx.cb); err != nil {
+			tx.blockedIdx = int8(i)
 			return err
 		}
 		lim.state = txStateChecked
 	}
 	return nil
+}
+
+// BlockedLimiter returns the type and key of the limiter that made Check fail, or
+// LIMITER_TYPE_UNSPECIFIED and "" if Check didn't fail because of a limiter. It's still valid
+// after Check closes the Tx.
+func (tx *Tx) BlockedLimiter() (enumsspb.LimiterType, string) {
+	if tx == nil || tx.blockedIdx < 0 {
+		return enumsspb.LIMITER_TYPE_UNSPECIFIED, ""
+	}
+	b := tx.limiters[tx.blockedIdx].limiterStateBase()
+	if b == nil {
+		return enumsspb.LIMITER_TYPE_UNSPECIFIED, ""
+	}
+	return enumsspb.LimiterType(b.limiterType), b.limiterKey()
 }
 
 // SkipCheck moves all limiters to the checked state without checking or consuming local
@@ -345,4 +366,5 @@ func (noopLimiterTx) cancelReserve(context.Context)       {}
 func (noopLimiterTx) close()                              {}
 func (noopLimiterTx) hint() *taskqueuespb.LimiterHint     { return nil }
 func (noopLimiterTx) applyHint(*taskqueuespb.LimiterHint) {}
+func (noopLimiterTx) limiterStateBase() *limiterStateBase { return nil }
 func (noopLimiterTx) ref() *taskqueuespb.LimiterRef       { return nil }

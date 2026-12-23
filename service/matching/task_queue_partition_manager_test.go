@@ -3419,9 +3419,9 @@ func (s *PartitionManagerTestSuite) TestStickyBacklogNotificationBeforeQueueInit
 }
 
 func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueuePartitionManagerImpl) *fcManager {
-	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	s.T().Cleanup(readiness.Stop)
-	return newFCManager(pm.partition, pm.userDataManager, pm.rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false))
+	return newFCManager(pm.partition, pm.userDataManager, pm.rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler)
 }
 
 func (s *PartitionManagerTestSuite) TestWorkerRateChangeRefreshesLimiters() {

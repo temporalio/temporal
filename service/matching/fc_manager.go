@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -13,6 +14,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
@@ -30,6 +32,7 @@ type fcManager struct {
 	rateLimitManager         *rateLimitManager
 	readiness                *fc.Readiness
 	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn
+	metricsHandler           metrics.Handler // namespace/taskqueue/partition tagged
 
 	// cached values
 	nsID                     namespace.ID
@@ -43,6 +46,7 @@ func newFCManager(
 	rateLimitManager *rateLimitManager,
 	readiness *fc.Readiness,
 	concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn,
+	metricsHandler metrics.Handler,
 ) *fcManager {
 	m := &fcManager{
 		partition:                partition,
@@ -50,6 +54,7 @@ func newFCManager(
 		rateLimitManager:         rateLimitManager,
 		readiness:                readiness,
 		concurrencyLimitsEnabled: concurrencyLimitsEnabled,
+		metricsHandler:           metricsHandler,
 		nsID:                     namespace.ID(partition.NamespaceId()),
 	}
 	m.wholeQueueConcurrencyKey = m.wholeQueueConcurrencyLimiterKey()
@@ -75,10 +80,49 @@ func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error
 		err = tx.Check()
 	}
 	if err != nil {
+		m.recordBlocked(task, tx)
 		tx = nil // avoid holding reference to closed tx and limiter state
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
 	return err
+}
+
+// recordBlocked notes when and why a task was first blocked. Nothing is emitted until the task
+// is dispatched (see recordDispatched), so a sync-match attempt that's spooled to the backlog
+// after being blocked isn't counted along with the backlog task it becomes.
+func (m *fcManager) recordBlocked(task *internalTask, tx *fc.Tx) {
+	if task.fcBlockedBy != 0 {
+		return
+	}
+	limiterType, key := tx.BlockedLimiter()
+	if limiterType == enumsspb.LIMITER_TYPE_UNSPECIFIED {
+		return
+	}
+	task.fcBlockedBy = uint8(limiterType)
+	task.fcBlockedByKeyed = key != m.wholeQueueConcurrencyKey && key != m.localKey
+	task.fcBlockedAtMs = uint32(m.readiness.Now().UnixMilli())
+}
+
+// recordDispatched records how long a dispatched task was delayed by flow control, if it was
+// blocked. It's called once the task is dispatched, not when it passes Check: a task that passes
+// Check can still fail to dispatch (e.g. a concurrency Reserve fails), go back to the matcher, and
+// be blocked again, and that should count as one delayed dispatch.
+func (m *fcManager) recordDispatched(task *internalTask) {
+	if task.fcBlockedBy == 0 {
+		return
+	}
+	scope := metrics.LimiterScopeWholeQueue
+	if task.fcBlockedByKeyed {
+		scope = metrics.LimiterScopeKeyed
+	}
+	// Unsigned subtraction stays correct when the truncated timestamp wraps.
+	blockedMs := uint32(m.readiness.Now().UnixMilli()) - task.fcBlockedAtMs
+	metrics.FlowControlBlockedLatency.With(m.metricsHandler).Record(
+		time.Duration(blockedMs)*time.Millisecond,
+		metrics.LimiterTypeTag(enumsspb.LimiterType(task.fcBlockedBy)),
+		metrics.LimiterScopeTag(scope),
+	)
+	task.fcBlockedBy = 0
 }
 
 func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {

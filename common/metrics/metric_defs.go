@@ -1623,7 +1623,37 @@ var (
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
 
 	// Flow control
-	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
+	FlowControlCommitFailed   = NewCounterDef("fc_commit_failed")
+	FlowControlBlockedLatency = NewTimerDef(
+		"fc_blocked_latency",
+		WithDescription("Time from when flow control first blocked a task, while a compatible poller was waiting, "+
+			"until the task was dispatched. A sample is recorded once per blocked task at dispatch time, even if "+
+			"it was blocked more than once (for example, after a failed concurrency reservation), tagged with the "+
+			"limiter_type and limiter_scope of the limiter that first blocked it. No sample is recorded for blocked "+
+			"tasks that are dropped or spooled to the backlog, and blocking is only detected at the head of a priority "+
+			"level. Exception: a blocked task that's forwarded and then dropped by the parent partition records a sample, "+
+			"because the parent reports it as a successful match (task_dispatch_latency counts these as dispatched too)."),
+	)
+	FlowControlLimiters = NewGaugeDef(
+		"fc_limiters",
+		WithDescription("Limiters held in the matching flow control readiness cache on this host, by limiter_type."),
+	)
+	FlowControlWaitingLimiters = NewGaugeDef(
+		"fc_waiting_limiters",
+		WithDescription("Limiters in the matching flow control readiness cache on this host that at least one blocked task queue is waiting on."),
+	)
+	FlowControlWaitingQueues = NewGaugeDef(
+		"fc_waiting_queues",
+		WithDescription("Physical task queues on this host waiting for at least one flow control limiter to become ready."),
+	)
+	FlowControlInserts = NewCounterDef(
+		"fc_inserts",
+		WithDescription("Limiters added to the matching flow control readiness cache on this host."),
+	)
+	FlowControlEvictions = NewCounterDef(
+		"fc_evictions",
+		WithDescription("Idle limiters removed from the matching flow control readiness cache on this host by cleanup."),
+	)
 
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")

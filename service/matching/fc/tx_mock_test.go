@@ -131,6 +131,20 @@ func (mr *MocklimiterTxMockRecorder) hint() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "hint", reflect.TypeOf((*MocklimiterTx)(nil).hint))
 }
 
+// limiterStateBase mocks base method.
+func (m *MocklimiterTx) limiterStateBase() *limiterStateBase {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "limiterStateBase")
+	ret0, _ := ret[0].(*limiterStateBase)
+	return ret0
+}
+
+// limiterStateBase indicates an expected call of limiterStateBase.
+func (mr *MocklimiterTxMockRecorder) limiterStateBase() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "limiterStateBase", reflect.TypeOf((*MocklimiterTx)(nil).limiterStateBase))
+}
+
 // ref mocks base method.
 func (m *MocklimiterTx) ref() *taskqueue.LimiterRef {
 	m.ctrl.T.Helper()
