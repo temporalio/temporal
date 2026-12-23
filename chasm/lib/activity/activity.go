@@ -339,6 +339,9 @@ func (a *Activity) HandleStarted(ctx chasm.MutableContext, request *historyservi
 	if lastAttempt.GetStamp() != request.GetStamp() {
 		return nil, serviceerrors.NewObsoleteMatchingTask("activity attempt stamp mismatch")
 	}
+	if a.handoffRetryExpired(ctx, lastAttempt) {
+		return nil, serviceerrors.NewObsoleteMatchingTask("activity start-to-close deadline reached")
+	}
 
 	allowed, err := a.StoreOrSelf(ctx).PrepareStart(ctx, a)
 	if err != nil || !allowed {

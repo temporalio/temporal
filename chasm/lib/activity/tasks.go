@@ -55,13 +55,21 @@ func (h *activityDispatchTaskHandler) Validate(
 	return activity.IsDispatchTaskValid(ctx, task.Stamp)
 }
 
-// IsDispatchTaskValid reports whether the attempt identified by stamp is still the activity's
-// current scheduled attempt.
+// IsDispatchTaskValid reports whether the scheduled task can still be sent to Matching.
 func (a *Activity) IsDispatchTaskValid(
 	ctx chasm.Context,
 	stamp int32,
 ) (bool, error) {
-	return TransitionStarted.Possible(a) && stamp == a.LastAttempt.Get(ctx).GetStamp() && a.StoreOrSelf(ctx).CanDispatch(ctx), nil
+	if !TransitionStarted.Possible(a) {
+		return false, nil
+	}
+
+	attempt := a.LastAttempt.Get(ctx)
+	if stamp != attempt.GetStamp() || a.handoffRetryExpired(ctx, attempt) {
+		return false, nil
+	}
+
+	return a.StoreOrSelf(ctx).CanDispatch(ctx), nil
 }
 
 func (h *activityDispatchTaskHandler) Execute(

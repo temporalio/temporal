@@ -496,6 +496,19 @@ func (a *Activity) issueAttemptTimers(ctx chasm.MutableContext, attempt *activit
 	return nil
 }
 
+// A handoff retry continues the same activity attempt, so the start-to-close clock
+// keeps running during backoff and queue wait. Check the deadline at dispatch and
+// pickup because History may not have processed the timeout yet.
+func (a *Activity) handoffRetryExpired(ctx chasm.Context, attempt *activitypb.ActivityAttemptState) bool {
+	if a.GetHandoffOptions() == nil || a.GetStatus() != activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED {
+		return false
+	}
+
+	start := timestamp.TimeValue(attempt.GetHandoffState().GetStartToCloseStartedTime())
+	deadline := handoffStartToCloseDeadline(start, a.GetStartToCloseTimeout().AsDuration())
+	return isDeadlineDueAt(deadline, ctx.Now(a))
+}
+
 func (a *Activity) handoffDeadlines(ctx chasm.Context, deliveryActive bool) (handoffDeadlines, error) {
 	attempt := a.LastAttempt.Get(ctx)
 	state := attempt.GetHandoffState()
@@ -738,6 +751,13 @@ type handoffDeadlines struct {
 	StartToClose, StartToHandoff, HandoffToClose, Heartbeat time.Time
 }
 
+func handoffStartToCloseDeadline(start time.Time, timeout time.Duration) time.Time {
+	if start.IsZero() || timeout <= 0 {
+		return time.Time{}
+	}
+	return start.Add(timeout)
+}
+
 // calculateHandoffDeadlines requires opted-in, normalized options. A nonzero StartToCloseStartedAt
 // keeps start-to-close active independently of DeliveryActive. Active deliveries require both
 // TaskStartedAt and StartToCloseStartedAt, even when their timeouts are disabled.
@@ -759,9 +779,7 @@ func calculateHandoffDeadlines(input handoffDeadlineInput) (handoffDeadlines, er
 	}
 
 	var result handoffDeadlines
-	if !input.StartToCloseStartedAt.IsZero() && input.StartToCloseTimeout > 0 {
-		result.StartToClose = input.StartToCloseStartedAt.Add(input.StartToCloseTimeout)
-	}
+	result.StartToClose = handoffStartToCloseDeadline(input.StartToCloseStartedAt, input.StartToCloseTimeout)
 
 	if !input.DeliveryActive {
 		return result, nil
