@@ -1,6 +1,7 @@
 package dynamicconfig
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,28 +105,100 @@ func MarshalValueYAML(value any) ([]byte, error) {
 }
 
 func marshalInspectableValueYAML(value any) ([]byte, error) {
-	data, err := marshalYAML(value)
-	if err != nil || string(data) != "{}\n" {
-		return data, err
+	if err := validateDiagnosticYAMLValue(reflect.ValueOf(value), make(map[diagnosticYAMLReference]bool)); err != nil {
+		return nil, err
 	}
-	if _, ok := value.(yaml.Marshaler); ok {
-		return data, nil
+	return marshalYAML(value)
+}
+
+type diagnosticYAMLReference struct {
+	valueType reflect.Type
+	pointer   uintptr
+	length    int
+}
+
+func validateDiagnosticYAMLValue(value reflect.Value, visiting map[diagnosticYAMLReference]bool) error {
+	for value.Kind() == reflect.Interface {
+		value = value.Elem()
+	}
+	if !value.IsValid() {
+		return nil
+	}
+	switch value.Interface().(type) {
+	case yaml.Marshaler, encoding.TextMarshaler:
+		return nil
 	}
 
-	// YAML silently encodes structs with only unexported fields as empty mappings.
-	valueType := reflect.TypeOf(value)
-	for valueType.Kind() == reflect.Pointer {
-		valueType = valueType.Elem()
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		if value.IsNil() {
+			return nil
+		}
+		ref := diagnosticYAMLReference{valueType: value.Type(), pointer: value.Pointer()}
+		if value.Kind() == reflect.Slice {
+			ref.length = value.Len()
+		}
+		if visiting[ref] {
+			return fmt.Errorf("cannot display cyclic value of type %s", value.Type())
+		}
+		visiting[ref] = true
+		defer delete(visiting, ref)
+	default:
+		// Only reference types can form cycles.
 	}
-	if valueType.Kind() == reflect.Struct && valueType.NumField() > 0 {
-		for field := range valueType.Fields() {
-			if field.IsExported() {
-				return data, nil
+
+	switch value.Kind() {
+	case reflect.Pointer:
+		return validateDiagnosticYAMLValue(value.Elem(), visiting)
+	case reflect.Map:
+		return validateDiagnosticYAMLMap(value, visiting)
+	case reflect.Slice, reflect.Array:
+		for i := range value.Len() {
+			if err := validateDiagnosticYAMLValue(value.Index(i), visiting); err != nil {
+				return err
 			}
 		}
-		return nil, fmt.Errorf("cannot display value of type %T", value)
+		return nil
+	case reflect.Struct:
+		return validateDiagnosticYAMLStruct(value, visiting)
+	default:
+		return nil
 	}
-	return data, nil
+}
+
+func validateDiagnosticYAMLMap(value reflect.Value, visiting map[diagnosticYAMLReference]bool) error {
+	for key, entry := range value.Seq2() {
+		if err := validateDiagnosticYAMLValue(key, visiting); err != nil {
+			return err
+		}
+		if err := validateDiagnosticYAMLValue(entry, visiting); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateDiagnosticYAMLStruct(value reflect.Value, visiting map[diagnosticYAMLReference]bool) error {
+	exported := false
+	for i := range value.NumField() {
+		field := value.Type().Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		exported = true
+		tag := field.Tag.Get("yaml")
+		if tag == "-" || strings.Contains(tag, ",omitempty") && value.Field(i).IsZero() {
+			continue
+		}
+		if err := validateDiagnosticYAMLValue(value.Field(i), visiting); err != nil {
+			return err
+		}
+	}
+	// YAML silently encodes structs with only unexported fields as empty mappings.
+	if !exported && value.NumField() > 0 {
+		return fmt.Errorf("cannot display value of type %s", value.Type())
+	}
+	return nil
 }
 
 // MarshalConstrainedValuesYAML encodes configured values for one dynamic config key as YAML. It

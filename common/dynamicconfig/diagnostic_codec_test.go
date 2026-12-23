@@ -144,6 +144,15 @@ func TestMarshalValueYAMLRejectsOpaqueStruct(t *testing.T) {
 	require.ErrorContains(t, err, "cannot display value")
 }
 
+func TestMarshalValueYAMLRejectsCycles(t *testing.T) {
+	t.Parallel()
+
+	value := map[string]any{}
+	value["self"] = value
+	_, err := MarshalValueYAML(value)
+	require.ErrorContains(t, err, "cannot display cyclic value")
+}
+
 func TestMarshalConfigValueMapYAML(t *testing.T) {
 	t.Run("constraints round trip", func(t *testing.T) {
 		key := MakeKey("test.all-constraints")
@@ -249,7 +258,9 @@ func TestMarshalConfigValueMapYAML(t *testing.T) {
 
 	t.Run("opaque configured value", func(t *testing.T) {
 		key := MakeKey("opaque")
-		values := []ConstrainedValue{{Value: &struct{ interval time.Duration }{interval: time.Second}}}
+		values := []ConstrainedValue{{Value: map[string]any{
+			"policies": []any{&struct{ interval time.Duration }{interval: time.Second}},
+		}}}
 
 		_, err := MarshalConfigValueMapYAML(ConfigValueMap{key: values})
 		require.ErrorContains(t, err, `dynamic config key "opaque" constrained value at index 0: cannot display value`)
