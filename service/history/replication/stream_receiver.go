@@ -34,6 +34,7 @@ const (
 type (
 	ReceiverMode   int32
 	StreamReceiver interface {
+		Start()
 		IsValid() bool
 		Key() ClusterShardKeyPair
 		Stop()

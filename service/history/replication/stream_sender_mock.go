@@ -67,6 +67,18 @@ func (mr *MockStreamSenderMockRecorder) Key() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Key", reflect.TypeOf((*MockStreamSender)(nil).Key))
 }
 
+// Start mocks base method.
+func (m *MockStreamSender) Start() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Start")
+}
+
+// Start indicates an expected call of Start.
+func (mr *MockStreamSenderMockRecorder) Start() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockStreamSender)(nil).Start))
+}
+
 // Stop mocks base method.
 func (m *MockStreamSender) Stop() {
 	m.ctrl.T.Helper()
@@ -77,4 +89,16 @@ func (m *MockStreamSender) Stop() {
 func (mr *MockStreamSenderMockRecorder) Stop() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockStreamSender)(nil).Stop))
+}
+
+// Wait mocks base method.
+func (m *MockStreamSender) Wait() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Wait")
+}
+
+// Wait indicates an expected call of Wait.
+func (mr *MockStreamSenderMockRecorder) Wait() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Wait", reflect.TypeOf((*MockStreamSender)(nil).Wait))
 }
