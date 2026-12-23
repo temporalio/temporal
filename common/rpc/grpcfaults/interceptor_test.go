@@ -2,6 +2,7 @@ package grpcfaults_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	failpointservicev1 "go.temporal.io/testx/failpoint/failpointservice/v1"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,23 +34,48 @@ func TestInterceptorSuite(t *testing.T) {
 	parallelsuite.Run(t, &interceptorSuite{})
 }
 
+func (s *interceptorSuite) TestControlServiceBypassesUnaryFaults() {
+	registry := failpointtest.NewRegistry(s.T())
+	injectedErr := errors.New("injected unary fault")
+	for _, key := range []failpoint.FaultKey{grpcfaults.UnaryCall.Before(), grpcfaults.UnaryCall.After()} {
+		fp := failpoint.New(key)
+		fp.Return(injectedErr)
+		registry.Set(fp, failpoint.AnyScope)
+	}
+
+	ctx := s.Context()
+	intercept := grpcfaults.UnaryServerInterceptor(registry, nil)
+	info := &grpc.UnaryServerInfo{FullMethod: failpointservicev1.FailpointService_RemoveAllFailpoints_FullMethodName}
+	resp, err := intercept(ctx, &failpointservicev1.RemoveAllFailpointsRequest{}, info,
+		func(handlerCtx context.Context, _ any) (any, error) {
+			s.Same(ctx, handlerCtx)
+			return "response", nil
+		})
+	s.NoError(err)
+	s.Equal("response", resp)
+}
+
 func (s *interceptorSuite) TestHandlerScope() {
 	const method = "/test.Service/Start"
 	for _, tc := range []struct {
-		name       string
-		registry   *failpoint.Registry
-		configured bool
+		name        string
+		hasRegistry bool
+		configured  bool
 	}{
 		{name: "nil registry"},
-		{name: "unconfigured registry", registry: failpoint.NewRegistry()},
-		{name: "configured registry", registry: failpoint.NewRegistry(), configured: true},
+		{name: "unconfigured registry", hasRegistry: true},
+		{name: "configured registry", hasRegistry: true, configured: true},
 	} {
 		s.Run(tc.name, func(s *interceptorSuite) {
+			var registry *failpoint.Registry
+			if tc.hasRegistry {
+				registry = failpointtest.NewRegistry(s.T())
+			}
 			var requestScope failpoint.Scope
 			if tc.configured {
 				fp := failpoint.New(grpcfaults.UnaryCall.After())
 				fp.Return(nil)
-				tc.registry.Set(fp, failpoint.AnyScope)
+				registry.Set(fp, failpoint.AnyScope)
 				requestScope = failpoint.Scope{failpointscope.Endpoint.Is(method), failpointscope.NamespaceID.Is("target-id")}
 			}
 			resolver := func(s *interceptorSuite) func(namespace.Name) namespace.ID {
@@ -61,7 +89,7 @@ func (s *interceptorSuite) TestHandlerScope() {
 			s.Run("unary", func(s *interceptorSuite) {
 				ctx := s.Context()
 				request := &workflowservice.StartWorkflowExecutionRequest{Namespace: "target"}
-				unary := grpcfaults.UnaryServerInterceptor(tc.registry, resolver(s))
+				unary := grpcfaults.UnaryServerInterceptor(registry, resolver(s))
 				handler := func(ctx context.Context, _ any) (any, error) {
 					if !tc.configured {
 						s.Same(s.Context(), ctx)
@@ -79,12 +107,12 @@ func (s *interceptorSuite) TestHandlerScope() {
 			})
 
 			s.Run("stream", func(s *interceptorSuite) {
-				stream := grpcfaults.StreamServerInterceptor(tc.registry, resolver(s))
+				stream := grpcfaults.StreamServerInterceptor(registry, resolver(s))
 				serverStream := &requestStream{ctx: s.Context()}
 				handler := func(_ any, stream grpc.ServerStream) error {
 					// Before the first message the stream carries no scope.
 					s.Empty(failpoint.ScopeFrom(stream.Context()))
-					if tc.registry == nil {
+					if registry == nil {
 						s.Same(serverStream, stream)
 					}
 					var message workflowservice.StartWorkflowExecutionRequest
@@ -125,7 +153,7 @@ func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
 	injectedErr, err := failpoint.ResolveError("persistence.unavailable")
 	s.NoError(err)
 	key := grpcfaults.UnaryCall.Before()
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(s.T())
 	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
 		Key:                   key.Name(),
 		ActivationProbability: new(1.0),
@@ -198,12 +226,12 @@ func (s *interceptorSuite) watch(registry *failpoint.Registry) healthpb.Health_W
 	)
 	s.NoError(err)
 	s.T().Cleanup(func() { s.NoError(conn.Close()) })
-	stream, err := healthpb.NewHealthClient(conn).Watch(context.Background(), &healthpb.HealthCheckRequest{})
+	stream, err := healthpb.NewHealthClient(conn).Watch(s.Context(), &healthpb.HealthCheckRequest{})
 	s.NoError(err)
 	return stream
 }
 
-func (s *interceptorSuite) registryWithRule(key, method string) *failpoint.Registry {
+func (s *interceptorSuite) registryWithRule(t testing.TB, key, method string) *failpoint.Registry {
 	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
 		Key:                   key,
 		ActivationProbability: new(1.0),
@@ -213,20 +241,20 @@ func (s *interceptorSuite) registryWithRule(key, method string) *failpoint.Regis
 	}}}
 	rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
 	s.NoError(err)
-	registry := failpoint.NewRegistry()
+	registry := failpointtest.NewRegistry(t)
 	s.NoError(registry.SetRules(rules))
 	return registry
 }
 
 func (s *interceptorSuite) TestRuleFailsASendOfTheScopedMethod() {
-	stream := s.watch(s.registryWithRule(grpcfaults.StreamSend.Before().Name(), healthWatch))
+	stream := s.watch(s.registryWithRule(s.T(), grpcfaults.StreamSend.Before().Name(), healthWatch))
 	_, err := stream.Recv()
 	// The health service ends a Watch with Canceled when a send fails.
 	s.Equal(codes.Canceled, status.Code(err))
 }
 
 func (s *interceptorSuite) TestRuleOfAnotherMethodLeavesTheStreamAlone() {
-	stream := s.watch(s.registryWithRule(grpcfaults.StreamSend.Before().Name(), "/grpc.health.v1.Health/Check"))
+	stream := s.watch(s.registryWithRule(s.T(), grpcfaults.StreamSend.Before().Name(), "/grpc.health.v1.Health/Check"))
 	response, err := stream.Recv()
 	s.NoError(err)
 	s.Equal(healthpb.HealthCheckResponse_SERVING, response.GetStatus())

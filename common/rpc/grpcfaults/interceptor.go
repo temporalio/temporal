@@ -23,6 +23,7 @@ var (
 
 // UnaryServerInterceptor checks for failpoints before and after the handler.
 // The optional resolver looks up names for requests without a namespace ID.
+// The control service must stay reachable to release holds and clear rules.
 func UnaryServerInterceptor(
 	registry *failpoint.Registry,
 	resolveNamespaceID func(namespace.Name) namespace.ID,

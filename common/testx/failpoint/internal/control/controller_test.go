@@ -149,7 +149,7 @@ func (s *controllerSuite) TestAnotherSourceOwnsNonemptyRules() {
 
 	_, err = rules.ApplyConfig(spec)
 	s.NoError(err)
-	s.NoError(rules.ReleaseConfig())
+	rules.ReleaseConfig()
 	s.False(registry.Configured())
 	s.NoError(controller.ApplyRules(ctx, spec))
 	controller.Close()

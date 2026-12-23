@@ -211,7 +211,11 @@ Use `testcore.OnEndpoint` to select a full gRPC method or an HTTP method and esc
 Set a process's rules with the `testing.failpointRules` dynamic config setting. Rules are read
 at startup and reloaded when the dynamic config client sends a change notification. With a client
 that cannot notify, changes take effect at the next restart. Invalid updates preserve the previous
-rules.
+rules. Remote `ApplyRules` returns `FailedPrecondition` while dynamic config owns a nonempty set.
+
+The failpoint control service on internode listeners is unauthenticated. Its internal claim mapper
+grants admin claims to every caller. The service is available in both standard and `test_dep` builds
+when a failpoint registry is present. Use it only on isolated test clusters.
 
 ### RPC fault injection
 
@@ -231,14 +235,17 @@ env.InjectFailpoint(
 `grpcfaults.UnaryCall.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
 model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
 the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
-when a failpoint can match several request types. These keys apply to unary RPCs.
+when a failpoint can match several request types. These keys apply to unary RPCs. The server's
+unary interceptors recover a `Panic` action on a `grpc.unary.*` key and return gRPC `Internal`.
 
 `grpcfaults.StreamSend` and `grpcfaults.StreamRecv` select `grpc.stream.send.before`,
 `grpc.stream.send.after`, `grpc.stream.recv.before`, and `grpc.stream.recv.after`. The send
 keys use the outgoing message's scope. The before-receive key has only the method scope, and
 the after-receive key runs only after a successful receive and uses the received message's scope.
 Each message checks whether the registry is configured when the send or receive starts. Rules
-and registrations added after a stream opens can affect subsequent messages.
+and registrations added after a stream opens can affect subsequent messages. The server's stream
+interceptors have no panic recovery, so a `Panic` action on a stream key terminates the server
+process, like any panic in a stream handler. Use `Return` or a delay action on stream keys.
 
 #### HTTP fault injection
 
@@ -257,11 +264,11 @@ env.InjectFailpoint(
     httpfaults.Call.After(),
     testcore.OnEndpoint("POST /callback"),
 ).CallWith(func(_ context.Context, result httpfaults.Result) error {
-    if result.Response != nil {
-        httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
-    }
+    httpfaults.SetStatus(result.Response, http.StatusServiceUnavailable)
     return nil
-})
+}, failpoint.Once, failpoint.When(func(result httpfaults.Result) bool {
+    return result.Response != nil
+}))
 ```
 
 ### Persistence fault injection
@@ -269,7 +276,9 @@ env.InjectFailpoint(
 Use `env.InjectFailpoint` to inject a fault into persistence calls scoped to the test's namespace.
 `faultinjection.FailpointWrapper(store, method)` selects the persistence method. Use its `Before()`
 key to return an error without running the method, or its `After()` key to replace the method's
-result with an error after it runs.
+result with an error after it runs. A persistence failpoint and the `faultInjection` config (or
+`-enableFaultInjection`) are exclusive: a call panics if both apply to a method. Use
+`testcore.WithFailpoint` to run a test without the random faults.
 
 ```go
 env := testcore.NewEnv(t)
@@ -293,24 +302,25 @@ By default, the test fails if an injected failpoint never fires.
 ### Persistence order enforcement
 
 Use `Block()` to hold matching calls at the selected before or after key. It returns a
-`waitBlocked` function that takes a context and reports when a call reaches the block. Use
-`Disable()` to release the blocked calls and turn off the failpoint. A blocked call can also end
+`*failpoint.Gate`. Call `gate.WaitBlocked(ctx)` to wait until the gate holds a call.
+`gate.UnblockOne(err)` releases one held execution and returns `err` from its failpoint call.
+`Disable()` releases all holds and turns off the failpoint. A blocked call can also end
 when its own context is canceled.
 
 ```go
 key := faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before()
 var updateShard *failpoint.Failpoint[error]
-var waitBlocked func(context.Context) error
+var gate *failpoint.Gate
 testcore.NewEnv(t,
 	testcore.WithHistoryShardCount(1),
 	testcore.WithFailpoint(key, func(fp *failpoint.Failpoint[error]) {
 		updateShard = fp
-		waitBlocked = fp.Block()
+		gate = fp.Block()
 	}),
 )
 defer updateShard.Disable()
 
-require.NoError(t, waitBlocked(testcontext.For(t)))
+require.NoError(t, gate.WaitBlocked(testcontext.For(t)))
 
 // Check state while UpdateShard is blocked.
 updateShard.Disable()
