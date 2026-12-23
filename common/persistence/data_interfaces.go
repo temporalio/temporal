@@ -143,7 +143,7 @@ type (
 		Status enumspb.WorkflowExecutionStatus
 	}
 
-	// ConditionFailedError represents a failed conditional update for execution record
+	// ConditionFailedError represents a failed persistence write condition.
 	ConditionFailedError struct {
 		Msg string
 	}
@@ -1273,6 +1273,8 @@ type (
 		ListClusterMetadata(ctx context.Context, request *ListClusterMetadataRequest) (*ListClusterMetadataResponse, error)
 		GetCurrentClusterMetadata(ctx context.Context) (*GetClusterMetadataResponse, error)
 		GetClusterMetadata(ctx context.Context, request *GetClusterMetadataRequest) (*GetClusterMetadataResponse, error)
+		// SaveClusterMetadata reports a version conflict as a ConditionFailedError.
+		// An update rejected by immutable-field validation returns false with no error.
 		SaveClusterMetadata(ctx context.Context, request *SaveClusterMetadataRequest) (bool, error)
 		DeleteClusterMetadata(ctx context.Context, request *DeleteClusterMetadataRequest) error
 	}

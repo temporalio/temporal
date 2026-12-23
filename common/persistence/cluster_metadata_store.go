@@ -165,6 +165,10 @@ func (m *clusterMetadataManagerImpl) SaveClusterMetadata(
 		return false, err
 	}
 	if immutableFieldsChanged(oldClusterMetadata.ClusterMetadata, request.ClusterMetadata) {
+		// A stale update can appear to change an immutable field that another writer just initialized.
+		if request.Version > 0 && oldClusterMetadata.Version > request.Version {
+			return false, &ConditionFailedError{Msg: "SaveClusterMetadata operation encountered concurrent write"}
+		}
 		return false, nil
 	}
 

@@ -22,7 +22,7 @@ type (
 
 	Manager interface {
 		Provider
-		SaveSearchAttributes(ctx context.Context, indexName string, newCustomSearchAttributes map[string]enumspb.IndexedValueType) error
+		UpdateSearchAttributes(ctx context.Context, indexName string, additions map[string]enumspb.IndexedValueType, removals map[string]struct{}) error
 	}
 )
 
