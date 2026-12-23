@@ -483,6 +483,8 @@ func TestRequire_WaitsForInFlightAttemptOnTimeout(t *testing.T) {
 // recordingTB is a minimal testing.TB implementation for testing failure scenarios.
 type recordingTB struct {
 	testing.TB    // embed for interface satisfaction
+	ctx           context.Context
+	cancelCtx     context.CancelFunc
 	mu            sync.Mutex
 	failed        atomic.Bool
 	errorMessages []string
@@ -492,7 +494,8 @@ type recordingTB struct {
 }
 
 func newRecordingTB() *recordingTB {
-	return &recordingTB{}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &recordingTB{ctx: ctx, cancelCtx: cancel}
 }
 
 func (r *recordingTB) Helper()      {}
@@ -504,7 +507,7 @@ func (r *recordingTB) Logf(format string, args ...any) {
 	r.logMessages = append(r.logMessages, fmt.Sprintf(format, args...))
 }
 func (r *recordingTB) Context() context.Context {
-	return context.Background()
+	return r.ctx
 }
 
 func (r *recordingTB) Cleanup(fn func()) {
@@ -554,6 +557,8 @@ func (r *recordingTB) run(fn func()) {
 }
 
 func (r *recordingTB) runCleanups() {
+	r.cancelCtx()
+
 	r.mu.Lock()
 	cleanups := r.cleanups
 	r.cleanups = nil

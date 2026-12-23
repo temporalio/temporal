@@ -76,6 +76,7 @@ type TestEnv struct {
 	Logger log.Logger
 
 	cluster        *TestCluster
+	ctx            context.Context
 	nsName         namespace.Name
 	nsID           namespace.ID
 	taskPoller     *taskpoller.TaskPoller
@@ -269,12 +270,11 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		opt(&options)
 	}
 
-	// Create the test context before any expensive setup, so that the deadline
-	// extension below can compensate for the time setup takes.
-	// Must precede decorator registration, which otherwise fixes the default timeout.
-	testcontext.For(t, testcontext.WithTimeout(options.testTimeout))
-	testtelemetry.AttachTestName(t)
-	ctx := testcontext.For(t)
+	// Setup gets its own bounded context, so that the test context's fixed deadline,
+	// which starts when it is created, does not pay for the time setup takes.
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), testcontext.DefaultTimeout())
+	defer cancelSetup()
+	setupCtx = testtelemetry.WithTestName(headers.SetVersions(setupCtx), t)
 
 	dedicatedGuard := newDedicatedClusterGuard(options.dedicatedCluster)
 	if options.dedicatedReason != "" {
@@ -307,7 +307,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	baseName := strings.ReplaceAll(t.Name(), "/", "-")
 	ns := namespace.Name(RandomizeStr(baseName))
 	nsID, err := base.RegisterNamespace(
-		ctx,
+		setupCtx,
 		ns,
 		1, // 1 day retention
 		enumspb.ARCHIVAL_STATE_DISABLED,
@@ -323,12 +323,13 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		tv = options.testVars(tv)
 	}
 
+	// Create the test context now that setup is done, so the test gets its full budget.
+	// Must precede decorator registration, which otherwise fixes the default timeout.
+	testcontext.Configure(t, testcontext.WithTimeout(options.testTimeout))
+	testtelemetry.AttachTestName(t)
 	// Attach version headers decorator to the test context.
 	testcontext.AttachDecorator(t, versionHeadersContextKey{}, headers.SetVersions)
-
-	// Restore as much of the test's timeout budget as the context's ceiling
-	// allows, now that setup is done.
-	testcontext.EnsureRemaining(testcontext.For(t), t, testcontext.DefaultTimeout())
+	ctx := testcontext.For(t)
 
 	frontendClient := cluster.FrontendClient()
 	env := &TestEnv{
@@ -336,6 +337,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		HistoryReader:      historyrequire.NewReader(frontendClient, ns),
 		UpdateUtils:        updateutils.New(t),
 		cluster:            cluster,
+		ctx:                ctx,
 		nsName:             ns,
 		nsID:               nsID,
 		Logger:             base.Logger,
@@ -520,11 +522,9 @@ func (e *TestEnv) Tv() *testvars.TestVars {
 //	ctx, cancel := context.WithTimeout(env.Context(), 10*time.Second)
 //	defer cancel()
 //
-// The context is deliberately not cached; see [testcontext.EnsureRemaining].
-//
 // Deprecated: use the suite's Context() method instead.
 func (e *TestEnv) Context() context.Context {
-	return testcontext.For(e.t)
+	return e.ctx
 }
 
 // SdkClient returns the SDK client. It is lazily initialized on the first call.
