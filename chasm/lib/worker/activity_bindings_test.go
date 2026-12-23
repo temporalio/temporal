@@ -102,7 +102,7 @@ func TestApplyActivityBindings(t *testing.T) {
 		"worker-2": {},
 		"worker-3": {Remove: []string{"token-a"}},
 	})
-	require.Equal(t, map[string][]string{"worker-1": {"token-a", "token-b"}}, tree.read())
+	require.Equal(t, map[string][]string{"worker-1": {"token-b", "token-a"}}, tree.read())
 	require.Equal(t, []string{"", "ActivitySets", "ActivitySets#worker-1"}, slices.Sorted(maps.Keys(tree.root.Snapshot(nil).Nodes)))
 
 	// Workers are independent: updating one leaves the other unchanged.
@@ -134,7 +134,7 @@ func TestApplyActivityBindingsAfterReload(t *testing.T) {
 
 	tree.reload()
 	require.Equal(t, map[string][]string{
-		"worker-1": {"token-b", "\xff\x00"},
+		"worker-1": {"\xff\x00", "token-b"},
 		"worker-2": {"token-c"},
 	}, tree.read())
 
