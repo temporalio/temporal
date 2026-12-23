@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 type (
@@ -29,6 +30,7 @@ type (
 		workflowservice.WorkflowServiceClient
 		isGlobalNamespace bool
 		activeCluster     string
+		countHeaders      metadata.MD
 	}
 
 	batchTestClient struct {
@@ -75,10 +77,11 @@ func (t *batchTestAdminClient) DescribeCluster(
 }
 
 func (t *batchTestWorkflowClient) CountWorkflowExecutions(
-	context.Context,
-	*workflowservice.CountWorkflowExecutionsRequest,
-	...grpc.CallOption,
+	ctx context.Context,
+	_ *workflowservice.CountWorkflowExecutionsRequest,
+	_ ...grpc.CallOption,
 ) (*workflowservice.CountWorkflowExecutionsResponse, error) {
+	t.countHeaders, _ = metadata.FromOutgoingContext(ctx)
 	return &workflowservice.CountWorkflowExecutionsResponse{Count: 3}, nil
 }
 
@@ -337,6 +340,8 @@ func (s *batchCommandTestSuite) TestAdminBatchRefreshTasksSendsRawJobID() {
 	s.NoError(err)
 	s.Equal("my-job", s.client.admin.lastRequest.GetJobId())
 	s.Contains(s.output.String(), "target-ns:my-job")
+	s.Equal([]string{"false"}, s.client.workflow.countHeaders.Get("xdc-redirection"))
+	s.Equal([]string{"true"}, s.client.workflow.countHeaders.Get("temporal-local-visibility"))
 
 	s.output.Reset()
 	s.client.admin.workflowID = "server-returned-id"

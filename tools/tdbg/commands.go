@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/worker/batcher"
 	"go.temporal.io/server/service/worker/dummy"
@@ -804,7 +805,7 @@ func AdminBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory,
 	}
 
 	// Count workflows matching the query to confirm with user
-	countResp, err := workflowClient.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+	countResp, err := workflowClient.CountWorkflowExecutions(interceptor.WithLocalVisibility(ctx), &workflowservice.CountWorkflowExecutionsRequest{
 		Namespace: nsName,
 		Query:     query,
 	})
