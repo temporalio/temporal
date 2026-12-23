@@ -634,6 +634,41 @@ func convertInt(val any) (int, error) {
 	}
 }
 
+func convertInt64(val any) (int64, error) {
+	var unsigned uint64
+	switch v := val.(type) {
+	case int:
+		return int64(v), nil
+	case int8:
+		return int64(v), nil
+	case int16:
+		return int64(v), nil
+	case int32:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	case uint8:
+		return int64(v), nil
+	case uint16:
+		return int64(v), nil
+	case uint32:
+		return int64(v), nil
+	case uint:
+		unsigned = uint64(v)
+	case uint64:
+		unsigned = v
+	case uintptr:
+		unsigned = uint64(v)
+	default:
+		return 0, errors.New("value type is not an integer")
+	}
+	// Check before converting because unsigned values above MaxInt64 wrap.
+	if unsigned > math.MaxInt64 {
+		return 0, errors.New("unsigned integer exceeds int64 range")
+	}
+	return int64(unsigned), nil
+}
+
 func convertFloat(val any) (float64, error) {
 	switch val := val.(type) {
 	case float32:
@@ -647,6 +682,12 @@ func convertFloat(val any) (float64, error) {
 	return 0, errors.New("value type is not float64")
 }
 
+const (
+	minDurationSeconds = math.MinInt64 / int64(time.Second)
+	maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+	durationNanosLimit = 0x1p63
+)
+
 func convertDuration(val any) (time.Duration, error) {
 	switch v := val.(type) {
 	case time.Duration:
@@ -657,14 +698,31 @@ func convertDuration(val any) (time.Duration, error) {
 			return 0, fmt.Errorf("failed to parse duration: %v", err)
 		}
 		return d, nil
+	case float32:
+		return durationFromFloatSeconds(float64(v))
+	case float64:
+		return durationFromFloatSeconds(v)
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		seconds, err := convertInt64(v)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %v: %w", v, err)
+		}
+		if seconds < minDurationSeconds || seconds > maxDurationSeconds {
+			return 0, fmt.Errorf("invalid duration %v: seconds out of range", v)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	default:
+		return 0, errors.New("value not convertible to Duration")
 	}
-	// treat numeric values as seconds
-	if ival, err := convertInt(val); err == nil {
-		return time.Duration(ival) * time.Second, nil
-	} else if fval, err := convertFloat(val); err == nil {
-		return time.Duration(fval * float64(time.Second)), nil
+}
+
+func durationFromFloatSeconds(seconds float64) (time.Duration, error) {
+	nanos := seconds * float64(time.Second)
+	// Multiplying by time.Second can round an out-of-range negative value to -durationNanosLimit.
+	if nanos > -durationNanosLimit && nanos < durationNanosLimit {
+		return time.Duration(nanos), nil
 	}
-	return 0, errors.New("value not convertible to Duration")
+	return 0, fmt.Errorf("invalid duration %v: seconds out of range", seconds)
 }
 
 func convertString(val any) (string, error) {

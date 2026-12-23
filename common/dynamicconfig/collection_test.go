@@ -3,6 +3,7 @@ package dynamicconfig_test
 import (
 	"errors"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,6 +174,72 @@ func (s *collectionSuite) TestGetDurationProperty() {
 	s.Equal(33*time.Hour, value())
 	s.client.SetValue(testGetDurationPropertyKey, float32(33.5))
 	s.Equal(33*time.Second+500*time.Millisecond, value())
+	const floatBoundary = float64(0x1p63) / float64(time.Second)
+	for _, tt := range []struct {
+		name  string
+		input any
+		want  time.Duration
+	}{
+		{"large float32 whole seconds", float32(100_000_008), 100_000_008 * time.Second},
+		{"float32 fractional seconds", float32(86_400.1015625), 24*time.Hour + 101_562_500*time.Nanosecond},
+		{"float64 fractional seconds", float64(8_000_000_000.000001), 8_000_000_000*time.Second + 1024*time.Nanosecond},
+		{"minimum whole seconds", int64(-9_223_372_036), -9_223_372_036 * time.Second},
+		{"maximum whole seconds", uint64(9_223_372_036), 9_223_372_036 * time.Second},
+		{"first float above the lower bound", math.Nextafter(-floatBoundary, 0), time.Duration(math.MinInt64 + 1024)},
+	} {
+		s.Run(tt.name, func() {
+			s.client.SetValue(testGetDurationPropertyKey, tt.input)
+			s.Require().Equal(tt.want, value())
+		})
+	}
+	for _, tt := range []struct {
+		name  string
+		input any
+	}{
+		{"signed integer below minimum", int64(-9_223_372_037)},
+		{"signed integer above maximum", int64(9_223_372_037)},
+		{"unsigned integer above maximum", uint64(9_223_372_037)},
+		{"unsigned integer that cannot fit in int64", uint64(math.MaxUint64)},
+		{"float32 above maximum", float32(18_446_744_074)},
+		{"float64 at upper limit", floatBoundary},
+		{"float64 rounds to lower limit", -floatBoundary},
+		{"float64 below lower limit", math.Nextafter(-floatBoundary, math.Inf(-1))},
+		{"NaN", math.NaN()},
+		{"negative infinity", math.Inf(-1)},
+		{"positive infinity", math.Inf(1)},
+	} {
+		s.Run(tt.name, func() {
+			s.Require().ErrorContains(setting.Validate(tt.input), "invalid duration")
+			s.client.SetValue(testGetDurationPropertyKey, tt.input)
+			s.Require().Equal(time.Second, value())
+		})
+	}
+}
+
+func (s *collectionSuite) TestGetStructuredSettingWithDurationOverflow() {
+	type settings struct {
+		Timeout time.Duration
+		Count   int
+	}
+	def := settings{Timeout: time.Second, Count: 1}
+	setting := dynamicconfig.NewGlobalTypedSetting("testGetStructuredSettingWithDurationOverflow", def, "")
+	get := setting.Get(s.cln)
+
+	const overflowingSeconds = 18_446_744_074
+	for _, tc := range []struct {
+		name  string
+		input any
+	}{
+		{name: "integer seconds", input: int64(overflowingSeconds)},
+		{name: "floating-point seconds", input: float64(overflowingSeconds)},
+	} {
+		s.T().Run(tc.name, func(t *testing.T) {
+			input := map[string]any{"Timeout": tc.input, "Count": 2}
+			require.ErrorContains(t, setting.Validate(input), "seconds out of range")
+			s.client.SetValue(setting.Key().String(), input)
+			require.Equal(t, def, get())
+		})
+	}
 }
 
 func (s *collectionSuite) TestGetDurationPropertyFilteredByNamespace() {
