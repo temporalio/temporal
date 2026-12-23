@@ -9895,6 +9895,46 @@ func (s *mutableStateSuite) expectChasmMemoryTimers() *[]*tasks.ChasmMemoryTimer
 	return &captured
 }
 
+func (s *mutableStateSuite) TestAddChasmSpeculativeTask() {
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.mutableState.timeSource = clock.NewEventTimeSource().Update(now)
+	skipped := 30 * time.Minute
+	s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+		AccumulatedSkippedDuration: durationpb.New(skipped),
+	}
+	var captured []tasks.Task
+	engine := historyi.NewMockEngine(s.controller)
+	engine.EXPECT().AddChasmSpeculativeTask(gomock.Any()).DoAndReturn(func(task *tasks.ChasmTask) bool {
+		captured = append(captured, task)
+		// The queue refuses the second task.
+		return len(captured) == 1
+	}).Times(2)
+	engine.EXPECT().Stop().AnyTimes()
+	s.mockShard.SetEngineForTesting(engine)
+
+	logicalNow := s.mutableState.Now()
+	immediate := &tasks.ChasmTask{Category: tasks.CategoryTransfer, Speculative: &tasks.SpeculativeChasmTask{}}
+	scheduled := &tasks.ChasmTask{
+		Category:            tasks.CategoryTimer,
+		VisibilityTimestamp: logicalNow.Add(time.Hour),
+		Speculative:         &tasks.SpeculativeChasmTask{},
+	}
+	added, err := s.mutableState.AddChasmSpeculativeTask(immediate)
+	s.NoError(err)
+	s.True(added)
+	added, err = s.mutableState.AddChasmSpeculativeTask(scheduled)
+	s.NoError(err)
+	s.False(added)
+
+	// Both go to the in-memory queue, never to the tasks the next transaction persists.
+	s.Equal([]tasks.Task{immediate, scheduled}, captured)
+	s.Empty(s.mutableState.InsertTasks)
+	s.NotZero(immediate.TaskID)
+	s.NotEqual(immediate.TaskID, scheduled.TaskID)
+	s.Equal(logicalNow.Add(-skipped), immediate.VisibilityTimestamp)
+	s.Equal(logicalNow.Add(time.Hour-skipped), scheduled.VisibilityTimestamp)
+}
+
 func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_SubtractsSkip() {
 	skipped := 30 * time.Minute
 	virtualTime := s.mockShard.GetTimeSource().Now().Add(2 * time.Hour)

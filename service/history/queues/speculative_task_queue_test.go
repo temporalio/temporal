@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/circuitbreaker"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
@@ -38,10 +40,17 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 	}
 	workflowTaskTimeoutSubmitted := make(chan ctasks.Task, 1)
 	chasmTimerSubmitted := make(chan ctasks.Task, 1)
+	chasmSideEffectSubmitted := make(chan ctasks.Task, 1)
 
 	queue := NewSpeculativeTaskQueue(
 		newScheduler(workflowTaskTimeoutSubmitted),
 		newScheduler(chasmTimerSubmitted),
+		newScheduler(chasmSideEffectSubmitted),
+		func() int { return 0 },
+		func(tasks.TaskGroupNamespaceIDAndDestination) circuitbreaker.TwoStepCircuitBreaker {
+			require.FailNow(t, "a task without a destination doesn't use the outbound circuit breaker")
+			return nil
+		},
 		NewNoopPriorityAssigner(),
 		nil,
 		namespaceRegistry,
@@ -64,7 +73,16 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 		WorkflowKey:         tests.WorkflowKey,
 		VisibilityTimestamp: timeSource.Now(),
 	}
-	queue.NotifyNewTasks([]tasks.Task{workflowTaskTimeout, wakeup})
+	sideEffect := &tasks.ChasmTask{
+		WorkflowKey:         tests.WorkflowKey,
+		VisibilityTimestamp: timeSource.Now(),
+		Category:            tasks.CategoryMemoryTimer,
+		Info:                &persistencespb.ChasmTaskInfo{},
+		Speculative:         &tasks.SpeculativeChasmTask{Epoch: 1},
+	}
+	// Only speculative CHASM side-effect tasks run from memory.
+	durableSideEffect := &tasks.ChasmTask{WorkflowKey: tests.WorkflowKey, VisibilityTimestamp: timeSource.Now()}
+	queue.NotifyNewTasks([]tasks.Task{workflowTaskTimeout, wakeup, sideEffect, durableSideEffect})
 
 	select {
 	case task := <-workflowTaskTimeoutSubmitted:
@@ -85,5 +103,14 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 		require.Equal(t, ctasks.TaskStateCancelled, executable.State())
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "wakeup task was not submitted")
+	}
+
+	select {
+	case task := <-chasmSideEffectSubmitted:
+		executable, ok := task.(*chasmSpeculativeSideEffectExecutable)
+		require.True(t, ok)
+		require.Same(t, sideEffect, executable.GetTask())
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "speculative side-effect task was not submitted")
 	}
 }

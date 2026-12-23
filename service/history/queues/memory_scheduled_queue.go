@@ -21,10 +21,18 @@ const (
 type (
 	memoryScheduledQueue struct {
 		scheduler ctasks.Scheduler[ctasks.Task]
+		// maxTasks limits the tasks TryAdd accepts. Nil means no limit.
+		maxTasks func() int
 
-		taskQueue     collection.Queue[Executable]
+		// mu guards taskQueue and stopped. Adding a task only takes mu, so callers that hold an execution lock
+		// never wait for the queue's loop.
+		mu        sync.Mutex
+		taskQueue collection.Queue[Executable]
+		stopped   bool
+
+		// notifyCh wakes the loop when a task becomes the earliest one.
+		notifyCh      chan struct{}
 		nextTaskTimer *time.Timer
-		newTaskCh     chan Executable
 
 		timeSource     clock.TimeSource
 		logger         log.Logger
@@ -38,20 +46,22 @@ type (
 
 func newMemoryScheduledQueue(
 	scheduler ctasks.Scheduler[ctasks.Task],
+	maxTasks func() int,
 	timeSource clock.TimeSource,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 ) *memoryScheduledQueue {
-
-	nextTaskTimer := time.NewTimer(0)
-	if !nextTaskTimer.Stop() {
-		<-nextTaskTimer.C
-	}
+	nextTaskTimer := time.NewTimer(time.Hour)
+	nextTaskTimer.Stop()
 
 	return &memoryScheduledQueue{
-		taskQueue:     collection.NewPriorityQueue[Executable](executableVisibilityTimeCompareLess),
+		scheduler: scheduler,
+		maxTasks:  maxTasks,
+
+		taskQueue: collection.NewPriorityQueue[Executable](executableVisibilityTimeCompareLess),
+
+		notifyCh:      make(chan struct{}, 1),
 		nextTaskTimer: nextTaskTimer,
-		newTaskCh:     make(chan Executable),
 
 		timeSource:     timeSource,
 		logger:         logger,
@@ -59,8 +69,6 @@ func newMemoryScheduledQueue(
 
 		status:     common.DaemonStatusInitialized,
 		shutdownCh: make(chan struct{}),
-
-		scheduler: scheduler,
 	}
 }
 
@@ -91,6 +99,10 @@ func (q *memoryScheduledQueue) Stop() {
 	q.logger.Info("", tag.LifeCycleStopping)
 	defer q.logger.Info("", tag.LifeCycleStopped)
 
+	q.mu.Lock()
+	q.stopped = true
+	q.mu.Unlock()
+
 	close(q.shutdownCh)
 
 	if success := common.AwaitWaitGroup(&q.shutdownWG, time.Minute); !success {
@@ -98,82 +110,96 @@ func (q *memoryScheduledQueue) Stop() {
 	}
 }
 
+// Add adds the task without a limit. Once the queue has stopped, it drops the task.
 func (q *memoryScheduledQueue) Add(task Executable) {
-	q.newTaskCh <- task
+	q.add(task, false)
 }
 
-//nolint:revive // cognitive complexity
+// TryAdd adds the task unless the queue holds maxTasks tasks or has stopped. It reports whether it added the task.
+func (q *memoryScheduledQueue) TryAdd(task Executable) bool {
+	return q.add(task, true)
+}
+
+func (q *memoryScheduledQueue) add(task Executable, limited bool) bool {
+	q.mu.Lock()
+	if q.stopped || (limited && q.maxTasks != nil && q.taskQueue.Len() >= q.maxTasks()) {
+		q.mu.Unlock()
+		return false
+	}
+	earliest := q.taskQueue.IsEmpty() || task.GetVisibilityTime().Before(q.taskQueue.Peek().GetVisibilityTime())
+	q.taskQueue.Add(task)
+	q.mu.Unlock()
+
+	metrics.NewTimerNotifyCounter.With(q.metricsHandler).Record(1)
+	if earliest {
+		select {
+		case q.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
 func (q *memoryScheduledQueue) processQueueLoop() {
 	defer q.shutdownWG.Done()
 
+	dueBy := q.timeSource.Now()
 	for {
-		select {
-		case <-q.shutdownCh:
-			return
-		default:
+		q.nextTaskTimer.Stop()
+		next := q.submitDueTasks(dueBy)
+		if !next.IsZero() {
+			q.nextTaskTimer.Reset(next.Sub(q.timeSource.Now()))
 		}
 
 		select {
 		case <-q.shutdownCh:
 			return
-		case newTask := <-q.newTaskCh:
-			var nextTaskTime time.Time
-			if !q.taskQueue.IsEmpty() {
-				nextTaskTime = q.taskQueue.Peek().GetVisibilityTime()
-			}
-			q.taskQueue.Add(newTask)
-			// If there is no timer set OR new time is earlier than the current one, then timer needs to be set to the new time.
-			if nextTaskTime.IsZero() || newTask.GetVisibilityTime().Before(nextTaskTime) {
-				// But before reset if timer is there it needs to be stopped.
-				if !nextTaskTime.IsZero() {
-					if !q.nextTaskTimer.Stop() {
-						// Drain timer channel to prevent timer firing.
-						<-q.nextTaskTimer.C
-					}
-				}
-				q.nextTaskTimer.Reset(newTask.GetVisibilityTime().Sub(q.timeSource.Now()))
-			}
-			metrics.NewTimerNotifyCounter.With(q.metricsHandler).Record(1)
+		case <-q.notifyCh:
+			dueBy = q.timeSource.Now()
 		case <-q.nextTaskTimer.C:
-			taskToExecute := q.taskQueue.Remove()
-			// Skip tasks which are already canceled. Majority of the tasks in the queue should be cancelled already.
-			nextTask := q.purgeCanceledTasks()
-			if nextTask != nil {
-				q.nextTaskTimer.Reset(nextTask.GetVisibilityTime().Sub(q.timeSource.Now()))
-			}
-			// If current taskToExecute is also cancelled don't submit it to scheduler.
-			if taskToExecute.State() == ctasks.TaskStateCancelled {
-				continue
-			}
-
-			// For scheduler metrics to work properly.
-			taskToExecute.SetScheduledTime(q.timeSource.Now())
-
-			if !q.scheduler.TrySubmit(taskToExecute) {
-				// If all workers are busy then put the task back to the queue.
-				// Must be done in a separate goroutine to avoid deadlock.
-				go func() {
-					taskToExecute.SetVisibilityTime(taskToExecute.GetVisibilityTime().Add(workerBusyRescheduleDelay))
-					q.Add(taskToExecute)
-				}()
+			// The timer was set for the next task, so that task is due even if the time source is behind the timer.
+			dueBy = q.timeSource.Now()
+			if next.After(dueBy) {
+				dueBy = next
 			}
 		}
 	}
 }
-func (q *memoryScheduledQueue) purgeCanceledTasks() (nextTask Executable) {
-	if !q.taskQueue.IsEmpty() {
-		nextTask = q.taskQueue.Peek()
-	}
-	for nextTask != nil {
-		if nextTask.State() != ctasks.TaskStateCancelled {
-			return
+
+// submitDueTasks submits the tasks due by dueBy to the scheduler and returns when the next task is due, or the zero
+// time when there is none. A task the scheduler can't take because all workers are busy goes back to the queue.
+func (q *memoryScheduledQueue) submitDueTasks(dueBy time.Time) time.Time {
+	now := q.timeSource.Now()
+	var due []Executable
+	q.mu.Lock()
+	for !q.taskQueue.IsEmpty() && !q.taskQueue.Peek().GetVisibilityTime().After(dueBy) {
+		// Skip tasks which are already canceled. Majority of the tasks in the queue should be cancelled already.
+		if task := q.taskQueue.Remove(); task.State() != ctasks.TaskStateCancelled {
+			due = append(due, task)
 		}
-		// Remove canceled task from queue.
+	}
+	q.mu.Unlock()
+
+	var busy []Executable
+	for _, task := range due {
+		// For scheduler metrics to work properly.
+		task.SetScheduledTime(now)
+		if !q.scheduler.TrySubmit(task) {
+			task.SetVisibilityTime(dueBy.Add(workerBusyRescheduleDelay))
+			busy = append(busy, task)
+		}
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, task := range busy {
+		q.taskQueue.Add(task)
+	}
+	for !q.taskQueue.IsEmpty() && q.taskQueue.Peek().State() == ctasks.TaskStateCancelled {
 		q.taskQueue.Remove()
-		if q.taskQueue.IsEmpty() {
-			return nil
-		}
-		nextTask = q.taskQueue.Peek()
 	}
-	return
+	if q.taskQueue.IsEmpty() {
+		return time.Time{}
+	}
+	return q.taskQueue.Peek().GetVisibilityTime()
 }

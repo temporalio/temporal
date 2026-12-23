@@ -56,6 +56,9 @@ type ChasmTree interface {
 		ctx context.Context,
 		task *tasks.ChasmTask,
 	) (isTaskInTree bool, isValidByComponent bool, err error)
+	// IsSpeculativeTaskCurrent reports whether the speculative transitions that added an in-memory side-effect task
+	// are still pending, and the task's component is still the one they targeted. Call it under the execution lock.
+	IsSpeculativeTaskCurrent(task *tasks.ChasmTask) bool
 	IsStale(chasm.ComponentRef) error
 	ScheduleMemoryWakeup() error
 	RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error)

@@ -49,12 +49,14 @@ type MockNodeBackend struct {
 	HandleRecordTimeSkippingTransition        func(transition *TimeSkippingTransition)
 	HandleScheduleChasmMemoryTimer            func(fireTime time.Time) error
 	HandleCancelChasmMemoryTimers             func()
+	HandleAddChasmSpeculativeTask             func(task *tasks.ChasmTask) (bool, error)
 
 	HandleChasmDLQScheduledPureTaskOnValidationEnabled func() bool
 
 	// Recorded calls (protected by mu).
 	mu                  sync.Mutex
 	TasksByCategory     map[tasks.Category][]tasks.Task
+	SpeculativeTasks    []*tasks.ChasmTask
 	DeletePureTaskCalls []time.Time
 	UpdateCalls         []struct {
 		State  enumsspb.WorkflowExecutionState
@@ -169,6 +171,16 @@ func (m *MockNodeBackend) CancelChasmMemoryTimers() {
 	if m.HandleCancelChasmMemoryTimers != nil {
 		m.HandleCancelChasmMemoryTimers()
 	}
+}
+
+func (m *MockNodeBackend) AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error) {
+	if m.HandleAddChasmSpeculativeTask != nil {
+		return m.HandleAddChasmSpeculativeTask(task)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.SpeculativeTasks = append(m.SpeculativeTasks, task)
+	return true, nil
 }
 
 func (m *MockNodeBackend) DeletePhysicalCHASMPureTasks(maxLogicalScheduledTime time.Time) {

@@ -56,6 +56,20 @@ func (m *MockEngine) EXPECT() *MockEngineMockRecorder {
 	return m.recorder
 }
 
+// AddChasmSpeculativeTask mocks base method.
+func (m *MockEngine) AddChasmSpeculativeTask(task *tasks.ChasmTask) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddChasmSpeculativeTask", task)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// AddChasmSpeculativeTask indicates an expected call of AddChasmSpeculativeTask.
+func (mr *MockEngineMockRecorder) AddChasmSpeculativeTask(task any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddChasmSpeculativeTask", reflect.TypeOf((*MockEngine)(nil).AddChasmSpeculativeTask), task)
+}
+
 // AddTasks mocks base method.
 func (m *MockEngine) AddTasks(ctx context.Context, request *historyservice.AddTasksRequest) (*historyservice.AddTasksResponse, error) {
 	m.ctrl.T.Helper()

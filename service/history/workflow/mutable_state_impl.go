@@ -7960,11 +7960,29 @@ func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
 		TaskID:              taskID,
 		ArchetypeID:         ms.ChasmTree().ArchetypeID(),
 	}
-	if err := ms.shard.AddChasmMemoryTimer(task); err != nil {
+	if err := ms.shard.AddChasmMemoryTask(task); err != nil {
 		return err
 	}
 	ms.chasmMemoryTimers = append(ms.chasmMemoryTimers, chasmMemoryTimer{fireTime: fireTime, task: task})
 	return nil
+}
+
+// AddChasmSpeculativeTask implements chasm.NodeBackend.
+func (ms *MutableStateImpl) AddChasmSpeculativeTask(task *tasks.ChasmTask) (bool, error) {
+	taskID, err := ms.shard.GenerateTaskID()
+	if err != nil {
+		return false, err
+	}
+	task.TaskID = taskID
+	task.Category = tasks.CategoryMemoryTimer
+	// The scheduled time is in the execution's logical time; the in-memory queue runs on wall-clock. An immediate
+	// task, or one already due, runs now.
+	scheduledTime := task.VisibilityTimestamp
+	if now := ms.Now(); scheduledTime.Before(now) {
+		scheduledTime = now
+	}
+	task.VisibilityTimestamp = ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(scheduledTime)
+	return ms.shard.AddChasmSpeculativeTask(task)
 }
 
 // CancelChasmMemoryTimers implements chasm.NodeBackend.
