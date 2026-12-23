@@ -1,15 +1,18 @@
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/dgryski/go-farm"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	calculator "go.temporal.io/server/chasm/lib/scheduler/spec"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -18,16 +21,20 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const DefaultWarnIterations = 24 * 60 * 60
+const DefaultWarnIterations = calculator.DefaultWarnIterations
 
 type (
 	CompiledSpec struct {
-		spec           *schedulepb.ScheduleSpec
-		tz             *time.Location
-		calendar       []*compiledCalendar
-		excludes       []*compiledCalendar
-		warnIterations dynamicconfig.IntPropertyFn
-		maxIterations  dynamicconfig.IntPropertyFn
+		optimized    *calculator.CompiledSpec
+		searchBudget dynamicconfig.IntPropertyFn
+		// Remember the requested mode even when this spec needs legacy calendar semantics.
+		optimizedRequested bool
+		spec               *schedulepb.ScheduleSpec
+		tz                 *time.Location
+		calendar           []*compiledCalendar
+		excludes           []*compiledCalendar
+		warnIterations     dynamicconfig.IntPropertyFn
+		maxIterations      dynamicconfig.IntPropertyFn
 		// duplicatesRemoved counts the spec entries canonicalization dropped as duplicates.
 		duplicatesRemoved int
 	}
@@ -42,6 +49,7 @@ type (
 	}
 
 	SpecBuilder struct {
+		searchBudget dynamicconfig.IntPropertyFn
 		// locationCache is a cache for the results of time.LoadLocation. That function accesses
 		// the filesystem and is relatively slow. We assume that it returns a semantically
 		// equivalent value for the same location name. This isn't strictly true, for example if
@@ -60,7 +68,7 @@ type (
 
 // ErrComputeLimitExceeded is returned by GetNextTime when the search for the next matching time
 // hits the hard compute iteration bound before finding a non-excluded time.
-var ErrComputeLimitExceeded = errors.New("schedule spec next-time search exceeded the compute iteration limit")
+var ErrComputeLimitExceeded = calculator.ErrComputeLimitExceeded
 var ErrScheduleSpecLimitHit = serviceerror.NewInvalidArgument("the schedule calendar specification has too many exclusions. Please modify the specification.")
 
 // NewSpecBuilder takes the compute-limit getters directly (rather than a *dynamicconfig.Collection)
@@ -77,7 +85,32 @@ func NewSpecBuilder(warnIterations, maxIterations dynamicconfig.IntPropertyFn) *
 	}
 }
 
+// WithSearchBudget selects the calculator and sets the interval between yields.
+// A negative budget selects the legacy calculator. Zero enables the optimized
+// calculator without yielding. Optimized plans sample the budget on each lookup.
+func (b SpecBuilder) WithSearchBudget(budget dynamicconfig.IntPropertyFn) *SpecBuilder {
+	b.searchBudget = budget
+	return &b
+}
+
+func (b *SpecBuilder) optimizedEnabled() bool {
+	return b.searchBudget == nil || b.searchBudget() >= 0
+}
+
+// ReuseOrCompile samples config once. The caller invalidates cached when the spec changes.
+func (b *SpecBuilder) ReuseOrCompile(spec *schedulepb.ScheduleSpec, cached *CompiledSpec) (*CompiledSpec, error) {
+	enabled := b.optimizedEnabled()
+	if cached != nil && cached.optimizedRequested == enabled {
+		return cached, nil
+	}
+	return b.compile(spec, enabled)
+}
+
 func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledSpec, error) {
+	return b.ReuseOrCompile(spec, nil)
+}
+
+func (b *SpecBuilder) compile(spec *schedulepb.ScheduleSpec, optimized bool) (*CompiledSpec, error) {
 	spec, duplicatesRemoved, err := canonicalizeSpec(spec)
 	if err != nil {
 		return nil, err
@@ -87,6 +120,28 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 	tz, err := b.loadTimezone(spec)
 	if err != nil {
 		return nil, err
+	}
+
+	return b.compileCanonical(spec, tz, optimized, duplicatesRemoved), nil
+}
+
+func (b *SpecBuilder) compileCanonical(
+	spec *schedulepb.ScheduleSpec,
+	tz *time.Location,
+	optimized bool,
+	duplicatesRemoved int,
+) *CompiledSpec {
+	if optimized && supportsOptimizedSpec(spec) {
+		return &CompiledSpec{
+			spec:               spec,
+			optimizedRequested: true,
+			searchBudget:       b.searchBudget,
+			tz:                 tz,
+			optimized:          calculator.CompileCanonical(spec, tz),
+			warnIterations:     b.warnIterations,
+			maxIterations:      b.maxIterations,
+			duplicatesRemoved:  duplicatesRemoved,
+		}
 	}
 
 	// compile StructuredCalendarSpecs
@@ -102,16 +157,28 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 	}
 
 	cspec := &CompiledSpec{
-		spec:              spec,
-		tz:                tz,
-		calendar:          ccs,
-		excludes:          excludes,
-		warnIterations:    b.warnIterations,
-		maxIterations:     b.maxIterations,
-		duplicatesRemoved: duplicatesRemoved,
+		optimizedRequested: optimized,
+		spec:               spec,
+		tz:                 tz,
+		calendar:           ccs,
+		excludes:           excludes,
+		warnIterations:     b.warnIterations,
+		maxIterations:      b.maxIterations,
+		duplicatesRemoved:  duplicatesRemoved,
 	}
 
-	return cspec, nil
+	return cspec
+}
+
+func supportsOptimizedSpec(spec *schedulepb.ScheduleSpec) bool {
+	// Structured exclusions can contain out-of-range values. Evaluate them
+	// with the legacy matchers, which define how to handle those ranges.
+	for _, exclusion := range spec.GetExcludeStructuredCalendar() {
+		if ValidateStructuredCalendar(exclusion) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // CleanSpec sets default values in ranges.
@@ -351,6 +418,62 @@ func (cs *CompiledSpec) DuplicatesRemoved() int {
 // Returns: Nominal is the time that matches, pre-jitter. Next is the nominal time with
 // jitter applied. If there is no matching time, Nominal and Next will be the zero time.
 func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) (GetNextTimeResult, error) {
+	result, _, err := cs.GetNextTimeContext(context.Background(), jitterSeed, after)
+	return result, err
+}
+
+// GetNextTimeContext also reports whether the search needed multiple slices.
+// Callers can use this to end a batch after committing the completed result.
+// Only the result belongs in workflow history. The budget is local to this pod.
+func (cs *CompiledSpec) GetNextTimeContext(
+	ctx context.Context,
+	seed string,
+	after time.Time,
+) (GetNextTimeResult, bool, error) {
+	// Only the adapter reads dynamic config. Hold the same thresholds
+	// through exclusions, jitter lookahead, and any CPU yields.
+	limits := calculator.Limits{Warn: cs.warnIterations(), Max: cs.maxIterations()}
+	if cs.optimized == nil {
+		result, err := cs.legacyNextTime(seed, after, limits, ctx.Err)
+		return result, false, err
+	}
+	var budget int
+	if cs.searchBudget != nil {
+		budget = cs.searchBudget()
+	}
+	if budget <= 0 && ctx.Done() == nil {
+		next, err := cs.optimized.GetNextTime(seed, after, limits)
+		return GetNextTimeResult(next), false, err
+	}
+
+	yielded := false
+	remaining := budget
+	checkpoint := func() error {
+		// Yield only if another checkpoint is needed. Finishing exactly
+		// at the budget should not end a CHASM backfill batch early.
+		if budget > 0 {
+			if remaining == 0 {
+				runtime.Gosched()
+				yielded = true
+				remaining = budget
+			}
+			remaining--
+		}
+		return ctx.Err()
+	}
+	next, err := cs.optimized.GetNextTimeWithCheckpoint(seed, after, limits, checkpoint)
+	if cause := ctx.Err(); cause != nil {
+		return GetNextTimeResult{}, yielded, cause
+	}
+	return GetNextTimeResult(next), yielded, err
+}
+
+func (cs *CompiledSpec) legacyNextTime(
+	jitterSeed string,
+	after time.Time,
+	limits calculator.Limits,
+	checkpoint func() error,
+) (GetNextTimeResult, error) {
 	// If we're starting before the schedule's allowed time range, jump up to right before
 	// it (so that we can still return the first second of the range if it happens to match).
 	// note: AsTime returns unix epoch on nil StartTime
@@ -359,11 +482,11 @@ func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) (GetNext
 	pastEndTime := func(t time.Time) bool {
 		return cs.spec.EndTime != nil && t.After(cs.spec.EndTime.AsTime()) || t.Year() > maxCalendarYear
 	}
-	warnIterations := cs.warnIterations()
+	warnIterations := limits.Warn
 	if warnIterations <= 0 {
 		warnIterations = DefaultWarnIterations
 	}
-	maxIterations := cs.maxIterations()
+	maxIterations := limits.Max
 	if maxIterations <= 0 {
 		maxIterations = math.MaxInt // disabled: effectively unlimited
 	}
@@ -371,9 +494,9 @@ func (cs *CompiledSpec) GetNextTime(jitterSeed string, after time.Time) (GetNext
 	var warned bool
 	var nominal time.Time
 	for iterations := 0; nominal.IsZero() || cs.excluded(nominal); iterations++ {
-		// Hard bound: stop an over-excluded / adversarial spec from spinning toward
-		// maxCalendarYear. Disabled by default (maxIterations == math.MaxInt); an operator can
-		// lower it to re-enable enforcement. Well-formed specs resolve in a handful of iterations.
+		if err := checkpoint(); err != nil {
+			return GetNextTimeResult{}, err
+		}
 		if iterations >= maxIterations {
 			return GetNextTimeResult{ComputeLimitWarning: true}, ErrComputeLimitExceeded
 		}

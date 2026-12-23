@@ -320,7 +320,11 @@ func (h *handler) ListScheduleMatchingTimes(ctx context.Context, req *schedulerp
 				BusinessID:  req.FrontendRequest.ScheduleId,
 			},
 		),
-		func(s *Scheduler, ctx chasm.Context, req *schedulerpb.ListScheduleMatchingTimesRequest) (*schedulerpb.ListScheduleMatchingTimesResponse, error) {
+		func(
+			s *Scheduler,
+			_ chasm.Context,
+			req *schedulerpb.ListScheduleMatchingTimesRequest,
+		) (*schedulerpb.ListScheduleMatchingTimesResponse, error) {
 			return s.ListMatchingTimes(ctx, req, h.specBuilder)
 		},
 		req,

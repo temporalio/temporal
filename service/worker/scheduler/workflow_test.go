@@ -3816,3 +3816,44 @@ func (s *workflowSuite) TestAutoMigrateDeferredWhileBackfillRunIsRunning() {
 		s.metrics.counter(metrics.ScheduleMigrationDeferred.Name()))
 	s.Require().Zero(s.metrics.counter(metrics.ScheduleMigrationFailed.Name()))
 }
+
+func TestCalculatorTweakableChanges(t *testing.T) {
+	t.Parallel()
+	var workflowSuite testsuite.WorkflowTestSuite
+	env := workflowSuite.NewTestWorkflowEnvironment()
+	env.ExecuteWorkflow(func(ctx workflow.Context) ([]bool, error) {
+		budget := -1
+		s := &scheduler{
+			ctx: ctx,
+			StartScheduleArgs: &schedulespb.StartScheduleArgs{
+				Schedule: &schedulepb.Schedule{
+					Spec: &schedulepb.ScheduleSpec{CronString: []string{"@hourly"}},
+				},
+			},
+			specBuilder:                 newSpecBuilderForTest(0, 0).WithSearchBudget(func() int { return budget }),
+			versionCeiling:              func() int { return -1 },
+			versionOverride:             func() int { return -1 },
+			enableCHASMMigration:        func() bool { return false },
+			migrateWithRunningWorkflows: func() bool { return false },
+		}
+		s.updateTweakables()
+		s.ensureFields()
+		s.compileSpec()
+		cache := &schedulespb.NextTimeCache{}
+		s.nextTimeCacheV2 = cache
+		modes := []bool{s.cspec.optimized != nil}
+		for _, setting := range []int{0, 1, -1} {
+			budget = setting
+			s.updateTweakables()
+			if s.nextTimeCacheV2 != cache {
+				return nil, errors.New("config change discarded recorded next times")
+			}
+			modes = append(modes, s.cspec.optimized != nil)
+		}
+		return modes, nil
+	})
+	require.NoError(t, env.GetWorkflowError())
+	var modes []bool
+	require.NoError(t, env.GetWorkflowResult(&modes))
+	require.Equal(t, []bool{false, true, true, false}, modes)
+}

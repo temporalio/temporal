@@ -204,7 +204,7 @@ func (b *BackfillerTaskHandler) processBackfill(
 	if next.IsZero() || next.After(endTime) {
 		result.Complete = true
 	} else {
-		// More to backfill, indicating the buffer is full. Set the high watermark, and
+		// The buffer filled or a lookup needed multiple slices. Save progress and
 		// apply a backoff time before attempting to continue filling.
 		result.LastProcessedTime = specResult.LastActionTime
 	}
