@@ -57,8 +57,9 @@ Only consulted when activity.enableCallbacks is set.`,
 	EnableInternalNexusOperations = dynamicconfig.NewNamespaceBoolSetting(
 		"activity.enableInternalNexusOperations",
 		false,
-		`Enables the internal ActivityService operations on the __temporal_system Nexus endpoint, which server
-components use to start standalone activities.`,
+		`Enables starting standalone activities through the internal ActivityService operations on the
+__temporal_system Nexus endpoint, which server components use to start and terminate standalone activities. It
+gates only new starts: turning it off still lets callers terminate the activities they started.`,
 	)
 
 	EnableStandaloneActivityOperatorCommands = dynamicconfig.NewNamespaceBoolSetting(
