@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/priorities"
 	"go.temporal.io/server/common/retrypolicy"
@@ -152,7 +153,9 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 }
 
 func (v *CommandAttrValidator) ValidateTimerScheduleAttributes(
+	namespaceName namespace.Name,
 	attributes *commandpb.StartTimerCommandAttributes,
+	workflowTaskQueue string,
 ) (enumspb.WorkflowTaskFailedCause, error) {
 
 	const failedCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_TIMER_ATTRIBUTES
@@ -171,6 +174,14 @@ func (v *CommandAttrValidator) ValidateTimerScheduleAttributes(
 	}
 	if err := timestamp.ValidateAndCapProtoDuration(attributes.GetStartToFireTimeout()); err != nil {
 		return failedCause, serviceerror.NewInvalidArgumentf("An invalid StartToFireTimeout is set on StartTimerCommand: %v. TimerId=%s", err, timerID)
+	}
+	// Server workflows run in the system namespace, or in the user's namespace on an internal task queue.
+	if namespaceName == primitives.SystemLocalNamespace || primitives.IsInternalPerNsTaskQueue(workflowTaskQueue) {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, nil
+	}
+	startToFireTimeout := attributes.GetStartToFireTimeout().AsDuration()
+	if limit := v.config.MaxTimerDuration(namespaceName.String()); limit > 0 && startToFireTimeout > limit {
+		return failedCause, serviceerror.NewInvalidArgumentf("StartToFireTimeout on StartTimerCommand exceeds the maximum timer duration. TimerId=%s StartToFireTimeout=%s Limit=%s", timerID, startToFireTimeout, limit)
 	}
 	return enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, nil
 }

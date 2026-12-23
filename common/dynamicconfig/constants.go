@@ -587,6 +587,14 @@ suggest continue-as-new (in workflow task started event)`,
 		`MaxIDLengthLimit is the length limit for various IDs, including: Namespace, TaskQueue, WorkflowID, ActivityID, TimerID,
 WorkflowType, ActivityType, SignalName, MarkerName, ErrorReason/FailureReason/CancelCause, Identity, RequestID`,
 	)
+	MaxTimerDuration = NewNamespaceDurationSetting(
+		"limit.maxTimerDuration",
+		0,
+		`MaxTimerDuration is the longest StartToFireTimeout a StartTimer command can request. A workflow task that
+completes with a longer timer fails with cause BAD_START_TIMER_ATTRIBUTES and is retried. The workflow makes no progress
+while it keeps requesting a timer over the limit. Timers that were already started are not affected. Workflows that the
+server runs, such as schedules, are exempt. Set to 0 for no limit.`,
+	)
 	WorkerBuildIdSizeLimit = NewGlobalIntSetting(
 		"limit.workerBuildIdSize",
 		255,

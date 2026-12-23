@@ -198,6 +198,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 
 		// mock an event creation.
 		event := &historypb.HistoryEvent{}
+		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
 		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
@@ -243,6 +244,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		}
 
 		event := &historypb.HistoryEvent{}
+		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
 		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
@@ -267,6 +269,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		}
 
 		event := &historypb.HistoryEvent{}
+		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
 		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
