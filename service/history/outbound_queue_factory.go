@@ -176,8 +176,8 @@ func NewOutboundQueueFactory(params outboundQueueFactoryParams) QueueFactory {
 				},
 			),
 			TaskKeyFn: func(e queues.Executable) queues.TaskChannelKey {
-				// This key is used by the rescheduler and does not support destinations.
-				// Destination is intentionally ignored here.
+				// This key is used by the rescheduler, which splits it further by task group and
+				// destination (see CreateQueue), to match the groups of the scheduler above.
 				return queues.TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
 			},
 		},
@@ -232,6 +232,13 @@ func (f *outboundQueueFactory) CreateQueue(
 		logger,
 		metricsHandler,
 		f.ThrottleState,
+		// The host scheduler refuses a task when that task's group (task group, namespace, destination)
+		// is full. Keep the rescheduler's lines just as precise, so that a group that is full,
+		// e.g. because its circuit breaker is open, only holds back its own tasks. (And not tasks
+		// for the same task group and namespace, but a different destination.)
+		queues.WithReschedulerGroupKeyFn(func(e queues.Executable) any {
+			return queues.GrouperStateMachineNamespaceIDAndDestination{}.KeyTyped(e.GetTask())
+		}),
 	)
 
 	activeExecutor := newOutboundQueueActiveTaskExecutor(
