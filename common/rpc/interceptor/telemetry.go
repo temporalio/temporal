@@ -2,6 +2,7 @@ package interceptor
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -212,7 +213,11 @@ func (ti *TelemetryInterceptor) RecordLatencyMetrics(ctx context.Context, startT
 	}
 
 	metrics.ServiceLatency.With(metricsHandler).Record(latency)
-	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUser)
+	// A cancelled request may not have received the lock wait from its downstream calls,
+	// which would make it count that wait as no-user latency.
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUser)
+	}
 }
 
 // noUserLatency subtracts workflow lock/cache acquisition time accumulated in ctx from latency.
