@@ -49,6 +49,8 @@ type EventStore struct {
 
 	metricsHandler   metrics.Handler
 	attachmentEvents map[*historypb.HistoryEvent]int
+
+	attachmentEventTrackingEnabled bool
 }
 
 func (b *EventStore) IsDirty() bool {
@@ -85,7 +87,21 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 	return common.EmptyVersion, false
 }
 
+// WithoutAttachmentEventTracking runs f without tracking newly added attachment events.
+func (b *EventStore) WithoutAttachmentEventTracking(f func() error) error {
+	wasEnabled := b.attachmentEventTrackingEnabled
+	b.attachmentEventTrackingEnabled = false
+	defer func() {
+		b.attachmentEventTrackingEnabled = wasEnabled
+	}()
+	return f()
+}
+
 func (b *EventStore) trackAttachmentEvent(event *historypb.HistoryEvent) {
+	if !b.attachmentEventTrackingEnabled {
+		return
+	}
+
 	// A start with a previous run carries forward that run's start links and any inherited callbacks.
 	if event.GetWorkflowExecutionStartedEventAttributes().GetContinuedExecutionRunId() != "" {
 		return

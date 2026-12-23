@@ -4163,3 +4163,17 @@ func (mr *MockMutableStateMockRecorder) VisitUpdates(visitor any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VisitUpdates", reflect.TypeOf((*MockMutableState)(nil).VisitUpdates), visitor)
 }
+
+// WithoutHistoryAttachmentEventTracking mocks base method.
+func (m *MockMutableState) WithoutHistoryAttachmentEventTracking(arg0 func() error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WithoutHistoryAttachmentEventTracking", arg0)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WithoutHistoryAttachmentEventTracking indicates an expected call of WithoutHistoryAttachmentEventTracking.
+func (mr *MockMutableStateMockRecorder) WithoutHistoryAttachmentEventTracking(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WithoutHistoryAttachmentEventTracking", reflect.TypeOf((*MockMutableState)(nil).WithoutHistoryAttachmentEventTracking), arg0)
+}
