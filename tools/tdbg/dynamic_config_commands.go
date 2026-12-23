@@ -2,12 +2,10 @@ package tdbg
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 
 	"github.com/fatih/color"
-	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -18,7 +16,7 @@ import (
 const dynamicConfigDumpMaxReceiveSize = 16 << 20
 
 var dynamicConfigDumpNote = fmt.Sprintf(
-	"Note: This YAML dump contains configured ConstrainedValues only and can be read by the file-based dynamic config client. It does not include registered setting defaults or resolved effective values. Use `tdbg dc get` to query the effective value used by the server. Dump responses are limited to %d MiB; larger responses cause the command to fail without writing a file.",
+	"Note: This YAML dump contains configured ConstrainedValues only and can be read by the file-based dynamic config client. It does not include registered setting defaults or resolved effective values. Use `tdbg dc get` to query the effective value used by the server. Dump responses are limited to %d MiB; larger responses cause the command to fail without writing YAML.",
 	dynamicConfigDumpMaxReceiveSize/(1<<20),
 )
 
@@ -83,6 +81,12 @@ func newDynamicConfigCommands(clientFactory ClientFactory) []*cli.Command {
 			Name:      "dump",
 			Usage:     "Dump all configured dynamic config values",
 			UsageText: "tdbg dynamic-config dump [command options]\ntdbg dc dump [command options]",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:  FlagOutputFilename,
+					Usage: "Write YAML to this file (defaults to stdout)",
+				},
+			},
 			Action: func(c *cli.Context) error {
 				return dumpDynamicConfigValues(c, clientFactory)
 			},
@@ -242,20 +246,17 @@ func dumpDynamicConfigValues(c *cli.Context, clientFactory ClientFactory) error 
 	if err != nil {
 		return fmt.Errorf("unable to dump dynamic config values: %w", err)
 	}
-	filename := fmt.Sprintf("tmp_dc_cvs_%s.yaml", uuid.NewString())
-	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	output, err := getOutputFile(c.String(FlagOutputFilename), c.App.Writer)
 	if err != nil {
-		return fmt.Errorf("unable to write dynamic config values to %q: %w", filename, err)
-	}
-	if _, err = file.Write(response.GetValues()); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("unable to write dynamic config values to %q: %w", filename, err)
-	}
-	if err = file.Close(); err != nil {
-		return fmt.Errorf("unable to close dynamic config values file %q: %w", filename, err)
-	}
-	if _, err = fmt.Fprintln(c.App.Writer, filename); err != nil {
 		return err
+	}
+	_, writeErr := output.Write(response.GetValues())
+	closeErr := output.Close()
+	if writeErr != nil {
+		return fmt.Errorf("unable to write dynamic config values: %w", writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("unable to close dynamic config output file: %w", closeErr)
 	}
 	return nil
 }

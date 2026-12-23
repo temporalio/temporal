@@ -347,38 +347,55 @@ func TestDynamicConfigHelpShowsAliasUsage(t *testing.T) {
 }
 
 func TestDumpDynamicConfigValues(t *testing.T) {
-	t.Chdir(t.TempDir())
-	adminClient := &dynamicConfigAdminClient{}
-	var output bytes.Buffer
-	var stderr bytes.Buffer
-	app := NewCliApp(func(params *Params) {
-		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
-		params.Writer = &output
-		params.ErrWriter = &stderr
-	})
+	t.Parallel()
 
-	err := app.Run([]string{"tdbg", "dc", "dump"})
-	require.NoError(t, err)
-	require.True(t, adminClient.dumpCalled)
-	require.Len(t, adminClient.dumpOptions, 1)
-	maxReceiveSize, ok := adminClient.dumpOptions[0].(grpc.MaxRecvMsgSizeCallOption)
-	require.True(t, ok)
-	require.Equal(t, dynamicConfigDumpMaxReceiveSize, maxReceiveSize.MaxRecvMsgSize)
-	require.Equal(t, dynamicConfigDumpNote+"\n", stderr.String())
-	filename := strings.TrimSpace(output.String())
-	require.Regexp(t, `^tmp_dc_cvs_[0-9a-f-]{36}\.yaml$`, filename)
-	contents, err := os.ReadFile(filepath.Clean(filename))
-	require.NoError(t, err)
-	loadedValues := dynamicconfig.LoadYamlFile(contents)
-	require.Empty(t, loadedValues.Errors)
-	require.Equal(t, []dynamicconfig.ConstrainedValue{{
-		Constraints: dynamicconfig.Constraints{Namespace: "A"},
-		Value:       true,
-	}}, loadedValues.Map[dynamicconfig.MakeKey("frontend.workflowtimeskippingenabled")])
+	for _, name := range []string{"stdout", "file"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			adminClient := &dynamicConfigAdminClient{}
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+			app := NewCliApp(func(params *Params) {
+				params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+				params.Writer = &stdout
+				params.ErrWriter = &stderr
+			})
+
+			args := []string{"tdbg", "dc", "dump"}
+			var filename string
+			if name == "file" {
+				filename = filepath.Join(t.TempDir(), "dynamic-config.yaml")
+				args = append(args, "--output-filename", filename)
+			}
+			require.NoError(t, app.Run(args))
+			require.True(t, adminClient.dumpCalled)
+			require.Len(t, adminClient.dumpOptions, 1)
+			maxReceiveSize, ok := adminClient.dumpOptions[0].(grpc.MaxRecvMsgSizeCallOption)
+			require.True(t, ok)
+			require.Equal(t, dynamicConfigDumpMaxReceiveSize, maxReceiveSize.MaxRecvMsgSize)
+			require.Equal(t, dynamicConfigDumpNote+"\n", stderr.String())
+
+			contents := stdout.Bytes()
+			if filename != "" {
+				require.Empty(t, stdout.String())
+				var err error
+				contents, err = os.ReadFile(filename)
+				require.NoError(t, err)
+			}
+			loadedValues := dynamicconfig.LoadYamlFile(contents)
+			require.Empty(t, loadedValues.Errors)
+			require.Equal(t, []dynamicconfig.ConstrainedValue{{
+				Constraints: dynamicconfig.Constraints{Namespace: "A"},
+				Value:       true,
+			}}, loadedValues.Map[dynamicconfig.MakeKey("frontend.workflowtimeskippingenabled")])
+		})
+	}
 }
 
 func TestDumpDynamicConfigValuesReturnsServerError(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	filename := filepath.Join(t.TempDir(), "dynamic-config.yaml")
 	adminClient := &dynamicConfigAdminClient{
 		dumpError: status.Error(
 			codes.Internal,
@@ -390,15 +407,13 @@ func TestDumpDynamicConfigValuesReturnsServerError(t *testing.T) {
 	})
 	app.ExitErrHandler = func(*cli.Context, error) {}
 
-	err := app.Run([]string{"tdbg", "dc", "dump"})
+	err := app.Run([]string{"tdbg", "dc", "dump", "--output-filename", filename})
 	require.EqualError(
 		t,
 		err,
 		`unable to dump dynamic config values: rpc error: code = Internal desc = unable to encode dynamic config values: dynamic config key "invalid" constrained value at index 0: cannot marshal type: chan struct {}`,
 	)
-	files, readErr := os.ReadDir(".")
-	require.NoError(t, readErr)
-	require.Empty(t, files)
+	require.NoFileExists(t, filename)
 }
 
 func TestDynamicConfigDumpHelp(t *testing.T) {
@@ -412,7 +427,7 @@ func TestDynamicConfigDumpHelp(t *testing.T) {
 	require.Contains(t, output.String(), "Dump all configured dynamic config values")
 	require.Contains(t, output.String(), "tdbg dynamic-config dump [command options]")
 	require.Contains(t, output.String(), "tdbg dc dump [command options]")
-	require.NotContains(t, output.String(), "cvs")
+	require.Contains(t, output.String(), "--output-filename")
 }
 
 func requireYAMLEq(t *testing.T, expected string, actual string) {
