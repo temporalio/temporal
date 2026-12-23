@@ -34,7 +34,7 @@ type (
 	Collection struct {
 		client   Client
 		logger   log.Logger
-		errCount int64
+		errCount *atomic.Int64
 
 		cancelClientSubscription func()
 
@@ -119,10 +119,12 @@ func NewCollection(client Client, logger log.Logger) *Collection {
 	// Do this at the first convenient place we have a logger:
 	logSharedStructureWarnings(logger)
 
+	errCount := new(atomic.Int64)
+	errCount.Store(-1)
 	return &Collection{
 		client:        client,
 		logger:        logger,
-		errCount:      -1,
+		errCount:      errCount,
 		subscriptions: make(map[Key]map[int]any),
 		convertCache:  new(sync.Map),
 		indexCache:    new(sync.Map),
@@ -174,7 +176,14 @@ func (c *Collection) GetEffectiveValueWithConfiguredValues(
 	constraints Constraints,
 ) (any, []ConstrainedValue, error) {
 	configured := c.client.GetValue(key)
-	snapshot := NewCollection(StaticClient{key: configured}, c.logger)
+	// Cleanup callbacks on configured values must retain only the parent collection's caches.
+	snapshot := &Collection{
+		client:       StaticClient{key: configured},
+		logger:       c.logger,
+		errCount:     c.errCount,
+		convertCache: c.convertCache,
+		indexCache:   c.indexCache,
+	}
 	effective, err := snapshot.GetEffectiveValue(key, constraints)
 	return effective, configured, err
 }
@@ -266,7 +275,7 @@ func (c *Collection) keysChanged(changed map[Key][]ConstrainedValue) {
 func (c *Collection) throttleLog() bool {
 	// TODO: This is a lot of unnecessary contention with little benefit. Consider using
 	// https://github.com/cespare/percpu here.
-	errCount := atomic.AddInt64(&c.errCount, 1)
+	errCount := c.errCount.Add(1)
 	// log only the first x errors and then one every x after that to reduce log noise
 	return errCount < errCountLogThreshold || errCount%errCountLogThreshold == 0
 }

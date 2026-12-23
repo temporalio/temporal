@@ -236,6 +236,28 @@ func (s *collectionSuite) TestGetEffectiveValue() {
 	})
 }
 
+func (s *collectionSuite) TestGetEffectiveValueWithConfiguredValuesReusesConversion() {
+	conversions := 0
+	setting := dynamicconfig.NewGlobalTypedSettingWithConverter(
+		"effective-snapshot-cached-conversion",
+		func(value any) (int, error) {
+			conversions++
+			return value.(int), nil
+		},
+		0,
+		"",
+	)
+	configured := []dynamicconfig.ConstrainedValue{{Value: 42}}
+	s.client.Set(setting.Key().String(), configured)
+
+	s.Require().Equal(42, setting.Get(s.cln)())
+	value, values, err := s.cln.GetEffectiveValueWithConfiguredValues(setting.Key(), dynamicconfig.Constraints{})
+	s.Require().NoError(err)
+	s.Equal(42, value)
+	s.Equal(configured, values)
+	s.Equal(1, conversions)
+}
+
 func (s *collectionSuite) TestDescribeSetting() {
 	setting := dynamicconfig.NewTaskQueueBoolSetting("describe-task-queue", false, "")
 
