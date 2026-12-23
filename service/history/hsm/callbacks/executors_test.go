@@ -114,6 +114,21 @@ func TestProcessInvocationTaskNexus_Outcomes(t *testing.T) {
 			},
 		},
 		{
+			name: "retryable-not-found",
+			caller: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: 404,
+					Header:     http.Header{"Nexus-Request-Retryable": []string{"true"}},
+					Body:       http.NoBody,
+				}, nil
+			},
+			retryable:             true,
+			expectedMetricOutcome: "handler-error:NOT_FOUND",
+			assertOutcome: func(t *testing.T, cb callbacks.Callback) {
+				require.Equal(t, enumsspb.CALLBACK_STATE_BACKING_OFF, cb.State())
+			},
+		},
+		{
 			name: "non-retryable-error",
 			caller: func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 400, Body: http.NoBody}, nil
@@ -247,6 +262,13 @@ func TestProcessInvocationTaskNexus_Outcomes(t *testing.T) {
 			if tc.retryable {
 				var target *queueserrors.UnprocessableTaskError
 				require.NotErrorAs(t, err, &target)
+				var destDownErr *queueserrors.DestinationDownError
+				if tc.expectedMetricOutcome == "handler-error:NOT_FOUND" {
+					require.NotErrorAs(t, err, &destDownErr)
+					require.NoError(t, err)
+				} else {
+					require.ErrorAs(t, err, &destDownErr)
+				}
 			} else {
 				require.NoError(t, err)
 			}
