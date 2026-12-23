@@ -1,6 +1,7 @@
 package scheduler_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -534,4 +535,45 @@ func TestProcessBufferTask_NeedsCancel(t *testing.T) {
 		ExpectedRunningWorkflows: 1,
 		ExpectedCancelWorkflows:  1,
 	})
+}
+
+func TestProcessBufferTaskDeduplicatesPendingStops(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		policies      []enumspb.ScheduleOverlapPolicy
+		wantCancel    int
+		wantTerminate int
+		runs          int
+	}{
+		{"repeated cancel", []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER}, 1, 0, 1},
+		{"repeated terminate", []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER}, 0, 1, 1},
+		{"terminate replaces cancel", []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER}, 0, 1, 1},
+		{"cancel after terminate", []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER}, 0, 1, 1},
+		{"distinct runs of one workflow", []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_CANCEL_OTHER, enumspb.SCHEDULE_OVERLAP_POLICY_TERMINATE_OTHER}, 0, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := newTestEnv(t)
+			ctx := env.MutableContext()
+			invoker := env.Scheduler.Invoker.Get(ctx)
+			for n := range tc.runs {
+				invoker.BufferedStarts = append(invoker.BufferedStarts, &schedulespb.BufferedStart{
+					RequestId: fmt.Sprintf("running-%d", n), WorkflowId: "wf", RunId: fmt.Sprintf("run-%d", n), Attempt: 1,
+					OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
+				})
+			}
+			handler := newProcessBufferHandler(env)
+			for n, policy := range tc.policies {
+				now := timestamppb.New(env.TimeSource.Now())
+				invoker.EnqueueBufferedStarts(ctx, []*schedulespb.BufferedStart{{
+					RequestId:   fmt.Sprintf("request-%d", n),
+					NominalTime: now, ActualTime: now, DesiredTime: now, OverlapPolicy: policy,
+				}})
+				require.NoError(t, handler.Execute(ctx, invoker, chasm.TaskAttributes{}, &schedulerpb.InvokerProcessBufferTask{}))
+			}
+			require.Len(t, invoker.GetCancelWorkflows(), tc.wantCancel)
+			require.Len(t, invoker.GetTerminateWorkflows(), tc.wantTerminate)
+		})
+	}
 }

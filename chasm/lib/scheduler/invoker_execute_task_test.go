@@ -1141,6 +1141,52 @@ func TestExecuteTask_ExceedsMaxActionsPerExecution(t *testing.T) {
 	})
 }
 
+// Work queued by separate ProcessBuffer tasks shares one execution budget.
+func TestExecuteTaskSharesActionBudgetAcrossQueues(t *testing.T) {
+	t.Parallel()
+	env := newInvokerExecuteTestEnv(t, func(config *scheduler.Config) {
+		config.Tweakables = func(string) scheduler.Tweakables {
+			tweakables := scheduler.DefaultTweakables
+			tweakables.MaxActionsPerExecution = 3
+			return tweakables
+		}
+	})
+	startTime := timestamppb.New(env.TimeSource.Now())
+	starts := []*schedulespb.BufferedStart{}
+	for n := range 2 {
+		starts = append(starts, &schedulespb.BufferedStart{
+			NominalTime:   startTime,
+			ActualTime:    startTime,
+			DesiredTime:   startTime,
+			RequestId:     fmt.Sprintf("req-%d", n),
+			OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+			Attempt:       1,
+		})
+	}
+	terminates := []*commonpb.WorkflowExecution{{WorkflowId: "wf-1", RunId: "run-1"}, {WorkflowId: "wf-2", RunId: "run-2"}}
+	cancels := []*commonpb.WorkflowExecution{{WorkflowId: "wf-3", RunId: "run-3"}, {WorkflowId: "wf-4", RunId: "run-4"}}
+	env.mockHistoryClient.EXPECT().TerminateWorkflowExecution(gomock.Any(), gomock.Any()).Times(2).Return(nil, nil)
+	env.mockHistoryClient.EXPECT().RequestCancelWorkflowExecution(gomock.Any(), gomock.Any()).Times(1).Return(nil, nil)
+	runExecuteTestCase(t, env, &executeTestCase{
+		InitialBufferedStarts:     starts,
+		InitialCancelWorkflows:    cancels,
+		InitialTerminateWorkflows: terminates,
+		ExpectedBufferedStarts:    2,
+		ExpectedCancelWorkflows:   1,
+	})
+	invoker := env.Scheduler.Invoker.Get(env.MutableContext())
+	require.Equal(t, "run-4", invoker.GetCancelWorkflows()[0].GetRunId())
+	env.mockHistoryClient.EXPECT().RequestCancelWorkflowExecution(gomock.Any(), gomock.Any()).Times(1).Return(nil, nil)
+	env.mockFrontendClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).Times(2).
+		Return(&workflowservice.StartWorkflowExecutionResponse{RunId: "started-run"}, nil)
+	require.False(t, executeTaskOnce(t, env, invoker))
+	invoker = env.Scheduler.Invoker.Get(env.MutableContext())
+	require.Empty(t, invoker.GetBufferedStarts())
+	require.Empty(t, invoker.GetCancelWorkflows())
+	require.Empty(t, invoker.GetTerminateWorkflows())
+	require.Equal(t, int64(2), env.Scheduler.Info.GetActionCount())
+}
+
 // Concurrent Executes can both start the same RequestId (the server dedupes); the losing commit must not double-count or overwrite the winner.
 func TestExecuteTask_RecordResultIdempotentOnRace(t *testing.T) {
 	env := newTestEnv(t)

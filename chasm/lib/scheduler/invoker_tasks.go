@@ -241,9 +241,8 @@ func (h *InvokerExecuteTaskHandler) Execute(
 	// Terminate, cancel, and start workflows. The result struct contains the
 	// complete outcome of all requests executed in a single batch.
 	//
-	// Invoker will never have work pending for more than one of these calls (terminate,
-	// cancel, start) at a time, so it isn't sensible to run them in parallel. The
-	// structure below is simply for code simplicity.
+	// Pending queues can accumulate across ProcessBuffer tasks. Share the action
+	// budget across all phases, prioritizing stops before new starts.
 	ictx := h.newInvokerTaskHandlerContext(ctx, scheduler)
 	result = result.Append(h.terminateWorkflows(ictx, logger, metricsHandler, scheduler, invoker.GetTerminateWorkflows()))
 	result = result.Append(h.cancelWorkflows(ictx, logger, metricsHandler, scheduler, invoker.GetCancelWorkflows()))
@@ -299,7 +298,7 @@ func (i *invokerTaskHandlerContext) takeNextAction() bool {
 
 // cancelWorkflows does a best-effort attempt to cancel all workflow executions provided in targets.
 func (h *InvokerExecuteTaskHandler) cancelWorkflows(
-	ctx invokerTaskHandlerContext,
+	ctx *invokerTaskHandlerContext,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 	scheduler *Scheduler,
@@ -341,7 +340,7 @@ func (h *InvokerExecuteTaskHandler) cancelWorkflows(
 
 // terminateWorkflows does a best-effort attempt to terminate all workflow executions provided in targets.
 func (h *InvokerExecuteTaskHandler) terminateWorkflows(
-	ctx invokerTaskHandlerContext,
+	ctx *invokerTaskHandlerContext,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 	scheduler *Scheduler,
@@ -383,7 +382,7 @@ func (h *InvokerExecuteTaskHandler) terminateWorkflows(
 
 // startWorkflows executes the provided list of starts, returning a result with their outcomes.
 func (h *InvokerExecuteTaskHandler) startWorkflows(
-	ctx invokerTaskHandlerContext,
+	ctx *invokerTaskHandlerContext,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 	scheduler *Scheduler,
@@ -863,14 +862,14 @@ func (r *rateLimitedError) Error() string {
 func (h *InvokerExecuteTaskHandler) newInvokerTaskHandlerContext(
 	ctx context.Context,
 	scheduler *Scheduler,
-) invokerTaskHandlerContext {
+) *invokerTaskHandlerContext {
 	tweakables := h.config.Tweakables(scheduler.Namespace)
 	maxActions := tweakables.MaxActionsPerExecution
 	if maxActions <= 0 {
 		maxActions = DefaultTweakables.MaxActionsPerExecution
 	}
 
-	return invokerTaskHandlerContext{
+	return &invokerTaskHandlerContext{
 		Context:      ctx,
 		actionsTaken: 0,
 		maxActions:   maxActions,
