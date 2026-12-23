@@ -2,8 +2,10 @@ package reclaimresources
 
 import (
 	"context"
+	stderrors "errors"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
@@ -76,6 +78,9 @@ func (a *LocalActivities) CountExecutionsAdvVisibilityActivity(ctx context.Conte
 	resp, err := a.visibilityManager.CountWorkflowExecutions(ctx, req)
 	if err != nil {
 		logger.Error("Unable to count workflow executions.", tag.Error(err))
+		if _, ok := stderrors.AsType[*serviceerror.InvalidArgument](err); ok {
+			return 0, errors.NewInvalidArgument(err.Error(), err)
+		}
 		return 0, err
 	}
 
@@ -102,6 +107,9 @@ func (a *Activities) EnsureNoExecutionsAdvVisibilityActivity(ctx context.Context
 	resp, err := a.visibilityManager.CountWorkflowExecutions(ctx, req)
 	if err != nil {
 		logger.Error("Unable to count workflow executions.", tag.Error(err))
+		if _, ok := stderrors.AsType[*serviceerror.InvalidArgument](err); ok {
+			return errors.NewInvalidArgument(err.Error(), err)
+		}
 		return err
 	}
 
