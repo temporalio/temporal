@@ -156,12 +156,20 @@ func (m *nexusEndpointClient) UpdateNexusEndpoint(
 		return nil, serviceerror.NewFailedPreconditionf("nexus endpoint version mismatch. received: %v expected %v", request.version, previous.Version)
 	}
 
+	// Names are unique across endpoints and persistence does not enforce that, so check here as Create does.
+	// An update that keeps the name is always allowed.
+	renamed := request.spec.GetName() != previous.Endpoint.Spec.Name
+	if _, exists := m.endpointsByName[request.spec.GetName()]; renamed && exists {
+		return nil, serviceerror.NewAlreadyExistsf("error updating Nexus endpoint. Endpoint with name %v already registered", request.spec.GetName())
+	}
+
 	entry := &persistencespb.NexusEndpointEntry{
 		Version: previous.Version,
 		Id:      previous.Id,
 		Endpoint: &persistencespb.NexusEndpoint{
-			Clock: hlc.Next(previous.Endpoint.Clock, request.timeSource),
-			Spec:  request.spec,
+			Clock:       hlc.Next(previous.Endpoint.Clock, request.timeSource),
+			Spec:        request.spec,
+			CreatedTime: previous.Endpoint.CreatedTime,
 		},
 	}
 
@@ -176,6 +184,13 @@ func (m *nexusEndpointClient) UpdateNexusEndpoint(
 	entry.Version = resp.Version
 	m.tableVersion++
 	m.endpointsByID[entry.Id] = entry
+	if renamed {
+		// Release the previous name, unless another endpoint with the same name (which an earlier version of this
+		// code could create) is the one indexed under it.
+		if indexed, ok := m.endpointsByName[previous.Endpoint.Spec.Name]; ok && indexed.Id == previous.Id {
+			delete(m.endpointsByName, previous.Endpoint.Spec.Name)
+		}
+	}
 	m.endpointsByName[entry.Endpoint.Spec.Name] = entry
 	m.insertEndpointLocked(entry)
 	ch := m.tableVersionChanged
