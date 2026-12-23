@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -119,6 +120,40 @@ func TestMemoryClientPartialOverrideNonStackRemoval(t *testing.T) {
 
 	removeC()
 	assert.Nil(t, c.GetValue(k))
+}
+
+func TestMemoryClientDump(t *testing.T) {
+	t.Parallel()
+
+	client := dynamicconfig.NewMemoryClient()
+	key := dynamicconfig.MakeKey("key")
+	otherKey := dynamicconfig.MakeKey("other-key")
+	first := dynamicconfig.ConstrainedValue{
+		Constraints: dynamicconfig.Constraints{Namespace: "ns-a"},
+		Value:       1,
+	}
+	second := dynamicconfig.ConstrainedValue{
+		Constraints: dynamicconfig.Constraints{Namespace: "ns-b"},
+		Value:       2,
+	}
+	require.Equal(t, dynamicconfig.ConfigValueMap{}, client.Dump())
+
+	removeFirst := client.PartialOverrideValue(key, []dynamicconfig.ConstrainedValue{first})
+	removeFull := client.OverrideValue(key, 99)
+	removeSecond := client.PartialOverrideValue(key, []dynamicconfig.ConstrainedValue{second})
+	removeOther := client.OverrideValue(otherKey, true)
+	require.Equal(t, dynamicconfig.ConfigValueMap{
+		key:      {second, {Value: 99}},
+		otherKey: {{Value: true}},
+	}, client.Dump())
+
+	removeFull()
+	removeOther()
+	require.Equal(t, dynamicconfig.ConfigValueMap{key: {second, first}}, client.Dump())
+
+	removeFirst()
+	removeSecond()
+	require.Equal(t, dynamicconfig.ConfigValueMap{}, client.Dump())
 }
 
 func TestMemoryClientSubscriptions(t *testing.T) {

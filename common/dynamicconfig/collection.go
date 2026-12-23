@@ -129,6 +129,75 @@ func NewCollection(client Client, logger log.Logger) *Collection {
 	}
 }
 
+// DumpConfiguredValues returns all configured values currently held by the Client.
+func (c *Collection) DumpConfiguredValues() (ConfigValueMap, error) {
+	provider, ok := c.client.(ConfigValueMapProvider)
+	if !ok {
+		return nil, errors.New("dynamic config client does not support dumping configured values")
+	}
+	return provider.Dump(), nil
+}
+
+type SettingDescription struct {
+	ValueType             string
+	ConstraintDescription string
+}
+
+type diagnosticSetting interface {
+	GenericSetting
+	ValueType() reflect.Type
+	effectiveValue(*Collection, Constraints) any
+}
+
+func lookupDiagnosticSetting(key Key) (diagnosticSetting, error) {
+	setting := queryRegistry(key)
+	if setting == nil {
+		return nil, fmt.Errorf("unregistered dynamic config key %q", key)
+	}
+	diagnostic, ok := setting.(diagnosticSetting)
+	if !ok {
+		return nil, fmt.Errorf("dynamic config key %q does not support diagnostic lookup", key)
+	}
+	return diagnostic, nil
+}
+
+// DescribeSetting returns the generated constraint metadata for a registered setting.
+func (c *Collection) DescribeSetting(key Key) (SettingDescription, error) {
+	setting, err := lookupDiagnosticSetting(key)
+	if err != nil {
+		return SettingDescription{}, err
+	}
+	return SettingDescription{
+		ValueType:             setting.ValueType().String(),
+		ConstraintDescription: setting.Precedence().ConstraintDescription(),
+	}, nil
+}
+
+// GetEffectiveValue resolves a registered setting with its registered default, ignoring
+// call-site defaults from WithDefault. It also returns the configured values it resolved from.
+func (c *Collection) GetEffectiveValue(
+	key Key,
+	constraints Constraints,
+) (any, []ConstrainedValue, error) {
+	setting, err := lookupDiagnosticSetting(key)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// The cloned slice and fresh caches keep the snapshot apart from the runtime caches, but the
+	// clone is shallow: each Value is shared with the client, and resolving reruns the setting's
+	// converter on it. This relies on converters not mutating their input.
+	configured := slices.Clone(c.client.GetValue(key))
+	snapshot := &Collection{
+		client:       StaticClient{key: configured},
+		logger:       log.NewNoopLogger(),
+		errCount:     -1,
+		convertCache: new(sync.Map),
+		indexCache:   new(sync.Map),
+	}
+	return setting.effectiveValue(snapshot, constraints), configured, nil
+}
+
 func (c *Collection) Start() {
 	c.subscriptionLock.Lock()
 	defer c.subscriptionLock.Unlock()
