@@ -116,14 +116,9 @@ func (s *NexusStateReplicationSuite) SetupSuite() {
 		// implementation, which works with event-based replication.
 		s.dynamicConfigOverrides[dynamicconfig.EnableCHASMCallbacks.Key()] = false
 	}
+	s.dynamicConfigOverrides[chasmnexusoperation.EnableChasmWorkflowOperations.Key()] = s.chasmEnabled
 	if s.chasmEnabled {
-		// Set EnableChasm and EnableChasmWorkflowOperations config values to true so that
-		// CHASM based Nexus operation implementation is used over the HSM one.
-		// (EnableCHASMCallbacks already default to true). The rollout percentage defaults to
-		// 0, so dial it up to 100 as well; otherwise the boolean flag alone routes nothing to CHASM.
 		s.dynamicConfigOverrides[dynamicconfig.EnableChasm.Key()] = true
-		s.dynamicConfigOverrides[chasmnexusoperation.EnableChasmWorkflowOperations.Key()] = true
-		s.dynamicConfigOverrides[chasmnexusoperation.ChasmWorkflowOperationsRolloutPercent.Key()] = 100
 	}
 	s.setupSuite()
 }
