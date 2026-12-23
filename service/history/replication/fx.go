@@ -67,6 +67,7 @@ var Module = fx.Provide(
 	executableTaskConverterProvider,
 	NewStreamSenderFactory,
 	NewStreamReceiverFactory,
+	NewManualLaneStreamPolicyFactory,
 	streamReceiverMonitorProvider,
 	eagerNamespaceRefresherProvider,
 	sequentialTaskQueueFactoryProvider,
