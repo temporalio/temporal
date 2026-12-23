@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/common"
@@ -104,6 +105,51 @@ func (s *eventsCacheSuite) TestEventsCacheHitSuccess() {
 		eventID, nil)
 	s.NoError(err)
 	s.Equal(event, actualEvent)
+}
+
+func (s *eventsCacheSuite) TestOversizedReplacementEvictsEventWithReusedID() {
+	const shardID int32 = 10
+	const eventID int64 = 23
+	const capacity = 64
+	key := testEventKey(namespace.ID("namespace"), "workflow", "run", eventID, shardUUID)
+	branchToken := []byte("branch")
+	eventCache := newEventsCache(s.mockExecutionManager, metrics.NoopMetricsHandler, s.logger, capacity, time.Minute, false)
+
+	stale := &historypb.HistoryEvent{
+		EventId:   eventID,
+		Version:   key.Version,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+	}
+	replacement := &historypb.HistoryEvent{
+		EventId:   eventID,
+		Version:   key.Version,
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: make([]byte, capacity)}}},
+			},
+		},
+	}
+	s.LessOrEqual(stale.Size(), capacity)
+	s.Greater(replacement.Size(), capacity)
+	eventCache.PutEvent(key, stale)
+	got, err := eventCache.GetEvent(s.T().Context(), shardID, key, eventID, branchToken)
+	s.NoError(err)
+	s.Same(stale, got)
+
+	eventCache.PutEvent(key, replacement)
+	s.mockExecutionManager.EXPECT().ReadHistoryBranch(gomock.Any(), &persistence.ReadHistoryBranchRequest{
+		BranchToken: branchToken,
+		MinEventID:  eventID,
+		MaxEventID:  eventID + 1,
+		PageSize:    1,
+		ShardID:     shardID,
+	}).Return(&persistence.ReadHistoryBranchResponse{HistoryEvents: []*historypb.HistoryEvent{replacement}}, nil)
+
+	got, err = eventCache.GetEvent(s.T().Context(), shardID, key, eventID, branchToken)
+	s.NoError(err)
+	s.Same(replacement, got)
+	s.Zero(eventCache.Size())
 }
 
 func (s *eventsCacheSuite) TestEventsCacheMissMultiEventsBatchV2Success() {

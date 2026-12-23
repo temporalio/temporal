@@ -41,10 +41,12 @@ type (
 		metricsHandler   metrics.Handler
 		logger           log.Logger
 		disabled         bool
+		maxSizeBytes     int
 	}
 
 	historyEventCacheItemImpl struct {
 		event *historypb.HistoryEvent
+		size  int
 	}
 )
 
@@ -92,6 +94,7 @@ func newEventsCache(
 		metricsHandler:   taggedMetricHandler,
 		logger:           logger,
 		disabled:         disabled,
+		maxSizeBytes:     maxSize,
 	}
 }
 
@@ -141,7 +144,7 @@ func (e *CacheImpl) GetEvent(ctx context.Context, shardID int32, key EventKey, f
 
 	// If invalid, return event anyway, but don't store in cache
 	if validKey {
-		e.put(key, event)
+		e.Put(key, newHistoryEventCacheItem(event))
 	}
 	return event, nil
 }
@@ -155,7 +158,14 @@ func (e *CacheImpl) PutEvent(key EventKey, event *historypb.HistoryEvent) {
 	if !e.validateKey(key) {
 		return
 	}
-	e.put(key, event)
+	item := newHistoryEventCacheItem(event)
+	if item.CacheSize() > e.maxSizeBytes {
+		// A retried write can reuse an event ID. Invalidate the old entry so
+		// readers load the replacement from persistence.
+		e.Delete(key)
+		return
+	}
+	e.Put(key, item)
 }
 
 func (e *CacheImpl) DeleteEvent(key EventKey) {
@@ -215,10 +225,6 @@ func (e *CacheImpl) getHistoryEventFromStore(
 	return nil, errEventNotFoundInBatch
 }
 
-func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) any {
-	return e.Put(key, newHistoryEventCacheItem(event))
-}
-
 var _ cache.SizeGetter = (*historyEventCacheItemImpl)(nil)
 
 func newHistoryEventCacheItem(
@@ -226,9 +232,10 @@ func newHistoryEventCacheItem(
 ) *historyEventCacheItemImpl {
 	return &historyEventCacheItemImpl{
 		event: event,
+		size:  event.Size(),
 	}
 }
 
 func (h *historyEventCacheItemImpl) CacheSize() int {
-	return h.event.Size()
+	return h.size
 }
