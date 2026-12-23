@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v2"
 )
 
 // mainArgsEnvVar, when set in a child process, holds the JSON-encoded command-line arguments that
@@ -88,4 +90,121 @@ history.persistenceMaxQPS:
 	t.Run("help for unknown command exits 3", func(t *testing.T) {
 		require.Equal(t, 3, runMain(t, "--help", "bogus"))
 	})
+}
+
+// TestStartGlobalFlagAfterSubcommandHelpful asserts that when a user passes
+// a global flag (such as `-c`, `--config`, `-e`, `--env`, `-r`, `--root`,
+// `--zone`, `--config-file`) AFTER the `start` subcommand, the resulting
+// error message points them at the correct placement instead of the bare
+// "flag provided but not defined" string from urfave/cli.
+//
+// See https://github.com/temporalio/temporal/issues/6226.
+func TestStartGlobalFlagAfterSubcommandHelpful(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "short config", args: []string{"temporal", "start", "-c", "/etc/temporal"}},
+		{name: "long config", args: []string{"temporal", "start", "--config", "/etc/temporal"}},
+		{name: "short env", args: []string{"temporal", "start", "-e", "docker"}},
+		{name: "long env", args: []string{"temporal", "start", "--env", "docker"}},
+		{name: "short root", args: []string{"temporal", "start", "-r", "/etc"}},
+		{name: "long root", args: []string{"temporal", "start", "--root", "/etc"}},
+		{name: "zone alias", args: []string{"temporal", "start", "--az", "us-east-1a"}},
+		{name: "long zone", args: []string{"temporal", "start", "--zone", "us-east-1a"}},
+		{name: "config-file", args: []string{"temporal", "start", "--config-file", "/etc/temporal/cfg.yaml"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := buildCLI()
+			app.Writer = &bytes.Buffer{}
+			app.ErrWriter = &bytes.Buffer{}
+
+			err := app.Run(tc.args)
+
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "is a global flag",
+				"expected a helpful message naming the global flag, got %q", err.Error())
+			require.Contains(t, err.Error(), "before `start`",
+				"expected guidance about placement before the start subcommand, got %q", err.Error())
+		})
+	}
+}
+
+// TestStartUnknownFlagPreservesOriginalError asserts that unrelated unknown
+// flags still return the original urfave/cli error followed by the command
+// help (we only rewrite when the flag actually maps to a known global flag).
+func TestStartUnknownFlagPreservesOriginalError(t *testing.T) {
+	app := buildCLI()
+	out := &bytes.Buffer{}
+	app.Writer = out
+	app.ErrWriter = &bytes.Buffer{}
+
+	err := app.Run([]string{"temporal", "start", "--not-a-real-flag", "x"})
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "flag provided but not defined")
+	require.NotContains(t, err.Error(), "is a global flag")
+	require.Contains(t, out.String(), "Incorrect Usage: flag provided but not defined: -not-a-real-flag\n\n")
+	require.Contains(t, out.String(), "--service value")
+}
+
+// TestStartGlobalFlagAfterSubcommandExample asserts that the suggested
+// invocation names the server binary and passes the value with `=`, which
+// boolean global flags such as `--allow-no-auth` also accept.
+func TestStartGlobalFlagAfterSubcommandExample(t *testing.T) {
+	app := buildCLI()
+	out := &bytes.Buffer{}
+	app.Writer = out
+	app.ErrWriter = &bytes.Buffer{}
+
+	err := app.Run([]string{"temporal-server", "start", "--allow-no-auth"})
+
+	const want = "--allow-no-auth is a global flag and must be passed before `start` " +
+		"(for example, `temporal-server --allow-no-auth=<value> start ...`)"
+	require.EqualError(t, err, want)
+	require.Equal(t, "Incorrect Usage: "+want+"\n", out.String())
+}
+
+// TestRewriteAsGlobalFlagPlacementError exercises the unit-level helper for
+// the cases we care about: non-matching errors pass through, and an error
+// that names a flag not defined globally also passes through.
+func TestRewriteAsGlobalFlagPlacementError(t *testing.T) {
+	app := cli.NewApp()
+	app.Name = "temporal"
+	app.Flags = []cli.Flag{
+		&cli.StringFlag{Name: "config", Aliases: []string{"c"}},
+	}
+	cCtx := cli.NewContext(app, nil, nil)
+
+	t.Run("non-usage error passes through", func(t *testing.T) {
+		orig := errors.New("some other error")
+		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
+		require.False(t, rewritten)
+		require.Same(t, orig, got)
+	})
+
+	t.Run("usage error for unknown flag passes through", func(t *testing.T) {
+		orig := errors.New("flag provided but not defined: -bogus")
+		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
+		require.False(t, rewritten)
+		require.Same(t, orig, got)
+	})
+
+	t.Run("usage error for known global flag is rewritten", func(t *testing.T) {
+		orig := errors.New("flag provided but not defined: -c")
+		got, rewritten := rewriteAsGlobalFlagPlacementError(cCtx, orig)
+		require.True(t, rewritten)
+		require.NotSame(t, orig, got)
+		require.Contains(t, got.Error(), "--config is a global flag")
+	})
+}
+
+// TestHelpfulSubcommandFlagErrorNilInputs exercises the nil-safety of the
+// top-level OnUsageError callback.
+func TestHelpfulSubcommandFlagErrorNilInputs(t *testing.T) {
+	app := cli.NewApp()
+	cCtx := cli.NewContext(app, nil, nil)
+	require.NoError(t, helpfulSubcommandFlagError(cCtx, nil, true))
 }
