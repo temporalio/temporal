@@ -357,11 +357,13 @@ func TestHandleStarted(t *testing.T) {
 
 			// Create request
 			request := &historyservice.RecordActivityTaskStartedRequest{
-				Stamp:     tc.requestStamp,
-				RequestId: tc.requestID,
+				Stamp:        tc.requestStamp,
+				RequestId:    tc.requestID,
+				ComponentRef: []byte("test-component-ref"),
 				PollRequest: &workflowservice.PollActivityTaskQueueRequest{
-					Namespace: "test-namespace",
-					Identity:  "poll-worker-identity",
+					Namespace:              "test-namespace",
+					Identity:               "poll-worker-identity",
+					WorkerControlTaskQueue: "test-control-queue",
 				},
 			}
 
@@ -370,6 +372,8 @@ func TestHandleStarted(t *testing.T) {
 
 			tc.checkOutcome(t, response, err)
 			if tc.expectLastWorker {
+				require.Equal(t, request.GetComponentRef(), attemptState.GetComponentRef())
+				require.Equal(t, request.GetPollRequest().GetWorkerControlTaskQueue(), attemptState.GetWorkerControlTaskQueue())
 				require.Equal(t, "poll-worker-identity", attemptState.GetLastWorkerIdentity())
 				protorequire.ProtoEqual(t, &commonpb.Principal{Type: "jwt", Name: "poll-worker"}, attemptState.GetLastWorkerPrincipal())
 			}

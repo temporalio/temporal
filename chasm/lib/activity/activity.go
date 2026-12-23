@@ -69,6 +69,9 @@ type ActivityStore interface {
 	// It also runs when reconstructing the response for a duplicate start request.
 	PopulateStartedResponse(chasm.Context, *Activity, *historyservice.RecordActivityTaskStartedResponse) error
 
+	// LoadOriginalOptions returns the options recorded when the activity was scheduled.
+	LoadOriginalOptions(chasm.Context, *Activity) (*apiactivitypb.ActivityOptions, error)
+
 	// PrepareRetry applies owner retry rules before retry limits and backoff are checked.
 	// It may request a pause, which the retry transition must honor.
 	PrepareRetry(chasm.MutableContext, *Activity) error
@@ -302,7 +305,6 @@ func NewEmbeddedActivity(
 			RetryPolicy:            options.GetRetryPolicy(),
 			HandoffOptions:         options.GetHandoffOptions(),
 			Priority:               options.GetPriority(),
-			OriginalOptions:        common.CloneProto(options),
 		},
 		LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{}),
 		Outcome:     chasm.NewDataField(ctx, &activitypb.ActivityOutcome{}),
@@ -444,8 +446,20 @@ func (a *Activity) OnActivityClosed(
 	return callback.ScheduleCompletionCallbacks(ctx, a)
 }
 
-func (a *Activity) OnActivityStarted(chasm.MutableContext, *Activity, *historyservice.RecordActivityTaskStartedRequest) error {
+func (a *Activity) OnActivityStarted(
+	ctx chasm.MutableContext,
+	_ *Activity,
+	request *historyservice.RecordActivityTaskStartedRequest,
+) error {
+	// Standalone cancellation reconstructs the token using the reference sent to Matching.
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.ComponentRef = request.GetComponentRef()
+	attempt.WorkerControlTaskQueue = request.GetPollRequest().GetWorkerControlTaskQueue()
 	return nil
+}
+
+func (a *Activity) LoadOriginalOptions(chasm.Context, *Activity) (*apiactivitypb.ActivityOptions, error) {
+	return a.GetOriginalOptions(), nil
 }
 
 func (a *Activity) OnActivityCancelRequested(ctx chasm.MutableContext, _ *Activity) {
@@ -894,23 +908,21 @@ func (a *Activity) PrepareRetry(chasm.MutableContext, *Activity) error { return 
 // WorkflowActivityAttempt returns execution values for workflow history and pause rules.
 func (a *Activity) WorkflowActivityAttempt(ctx chasm.Context) chasm.WorkflowActivityAttempt {
 	attempt := a.LastAttempt.Get(ctx)
-	heartbeat, _ := a.LastHeartbeat.TryGet(ctx)
 	result := chasm.WorkflowActivityAttempt{
-		Attempt:          attempt.GetCount(),
-		RequestID:        attempt.GetStartRequestId(),
-		StartedTime:      attempt.GetStartedTime(),
-		TaskStartedTime:  attempt.GetStartedTime(),
-		ScheduledTime:    attempt.GetDispatchTime(),
-		CompleteTime:     attempt.GetCompleteTime(),
-		TaskQueue:        a.GetTaskQueue().GetName(),
-		WorkerIdentity:   attempt.GetLastWorkerIdentity(),
-		LastFailure:      attempt.GetLastFailureDetails().GetFailure(),
-		HeartbeatTime:    heartbeat.GetRecordedTime(),
-		HeartbeatDetails: heartbeat.GetDetails(),
+		TaskActive:      a.HasActiveTask(),
+		Attempt:         attempt.GetCount(),
+		RequestID:       attempt.GetStartRequestId(),
+		StartedTime:     attempt.GetStartedTime(),
+		TaskStartedTime: attempt.GetStartedTime(),
+		ScheduledTime:   attempt.GetDispatchTime(),
+		CompleteTime:    attempt.GetCompleteTime(),
+		TaskQueue:       a.GetTaskQueue().GetName(),
+		WorkerIdentity:  attempt.GetLastWorkerIdentity(),
+		LastFailure:     attempt.GetLastFailureDetails().GetFailure(),
 	}
 
 	// Clear the returned start time when no task is active and no handoff retry is pending.
-	if !a.isInStartedState() && attempt.GetPendingRetryType() != activitypb.ACTIVITY_RETRY_TYPE_HANDOFF {
+	if !result.TaskActive && attempt.GetPendingRetryType() != activitypb.ACTIVITY_RETRY_TYPE_HANDOFF {
 		result.StartedTime = nil
 	}
 

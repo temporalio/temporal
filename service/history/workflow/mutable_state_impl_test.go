@@ -12817,7 +12817,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 					Id: "attempt-limit",
 					Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{
 						ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{
-							Predicate: "Attempts = 3 AND TaskQueue = 'updated-queue'",
+							Predicate: "Attempts = 3 AND TaskQueue = 'updated-queue' AND ActivityState = 'Started'",
 						},
 					},
 					Actions: []*rulespb.WorkflowRuleAction{
@@ -12834,6 +12834,7 @@ func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
 		// The workflow still stores the original queue after the CHASM activity moves.
 		ai.RetryLastFailure = nil
 		attempt := chasm.WorkflowActivityAttempt{
+			TaskActive:    true,
 			Attempt:       3,
 			TaskQueue:     "updated-queue",
 			StartedTime:   ai.GetStartedTime(),

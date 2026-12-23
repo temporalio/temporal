@@ -49,16 +49,7 @@ func (w *Workflow) AddActivity(ctx chasm.MutableContext, event *historypb.Histor
 		ctx,
 		attributes.GetActivityType(),
 		event.GetEventTime(),
-		&activitypb.ActivityOptions{
-			TaskQueue:              attributes.GetTaskQueue(),
-			ScheduleToCloseTimeout: attributes.GetScheduleToCloseTimeout(),
-			ScheduleToStartTimeout: attributes.GetScheduleToStartTimeout(),
-			StartToCloseTimeout:    attributes.GetStartToCloseTimeout(),
-			HeartbeatTimeout:       attributes.GetHeartbeatTimeout(),
-			RetryPolicy:            attributes.GetRetryPolicy(),
-			HandoffOptions:         attributes.GetHandoffOptions(),
-			Priority:               attributes.GetPriority(),
-		},
+		activityOptionsFromScheduledEvent(attributes),
 	)
 	child.ParentData = chasm.NewDataField(ctx, encodedParentData)
 
@@ -69,6 +60,19 @@ func (w *Workflow) AddActivity(ctx chasm.MutableContext, event *historypb.Histor
 	w.Activities[event.GetEventId()] = chasm.NewComponentField(ctx, child)
 
 	return activity.TransitionScheduled.Apply(child, ctx, nil)
+}
+
+func activityOptionsFromScheduledEvent(attributes *historypb.ActivityTaskScheduledEventAttributes) *activitypb.ActivityOptions {
+	return &activitypb.ActivityOptions{
+		TaskQueue:              attributes.GetTaskQueue(),
+		ScheduleToCloseTimeout: attributes.GetScheduleToCloseTimeout(),
+		ScheduleToStartTimeout: attributes.GetScheduleToStartTimeout(),
+		StartToCloseTimeout:    attributes.GetStartToCloseTimeout(),
+		HeartbeatTimeout:       attributes.GetHeartbeatTimeout(),
+		RetryPolicy:            attributes.GetRetryPolicy(),
+		HandoffOptions:         attributes.GetHandoffOptions(),
+		Priority:               attributes.GetPriority(),
+	}
 }
 
 // HasActivity resolves execution ownership independently of current options and feature flags.
@@ -231,14 +235,9 @@ func (w *Workflow) PopulateStartedResponse(
 		return err
 	}
 
-	event, err := w.LoadHistoryEvent(ctx, parentData.GetScheduledEventToken())
+	attributes, err := w.activityScheduledAttributes(ctx, parentData)
 	if err != nil {
 		return err
-	}
-
-	attributes := event.GetActivityTaskScheduledEventAttributes()
-	if attributes == nil {
-		return serviceerror.NewInternal("CHASM workflow activity reference does not address a scheduled activity")
 	}
 
 	scheduled := response.GetScheduledEvent()
@@ -259,6 +258,44 @@ func (w *Workflow) PopulateStartedResponse(
 	response.StartVersion = info.StartVersion
 	response.Priority = priorities.Merge(w.WorkflowPriority(), child.GetPriority())
 	return nil
+}
+
+// LoadOriginalOptions uses the scheduled event so large retry policies are stored only once in mutable state.
+func (w *Workflow) LoadOriginalOptions(ctx chasm.Context, child *activity.Activity) (*activitypb.ActivityOptions, error) {
+	parentData, err := w.activityParentData(ctx, child)
+	if err != nil {
+		return nil, err
+	}
+
+	attributes, err := w.activityScheduledAttributes(ctx, parentData)
+	if err != nil {
+		return nil, err
+	}
+
+	return activityOptionsFromScheduledEvent(attributes), nil
+}
+
+func (w *Workflow) activityScheduledAttributes(
+	ctx chasm.Context,
+	parentData *chasmworkflowpb.ActivityParentData,
+) (*historypb.ActivityTaskScheduledEventAttributes, error) {
+	event, err := w.LoadHistoryEvent(ctx, parentData.GetScheduledEventToken())
+	if common.IsNotFoundError(err) {
+		// Matching drops tasks on NotFound or Internal. Return Unavailable so both
+		// worker pickup and deferred reset can retry the scheduled event lookup.
+		return nil, serviceerror.NewUnavailable("unable to get activity scheduled event")
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	attributes := event.GetActivityTaskScheduledEventAttributes()
+	if attributes == nil {
+		return nil, serviceerror.NewInternal("CHASM workflow activity reference does not address a scheduled activity")
+	}
+
+	return attributes, nil
 }
 
 func (w *Workflow) PrepareRetry(ctx chasm.MutableContext, child *activity.Activity) error {
@@ -376,12 +413,11 @@ func (w *Workflow) ResumeActivityDispatch(ctx chasm.MutableContext, scheduledEve
 func (w *Workflow) PauseActivity(
 	ctx chasm.MutableContext,
 	scheduledEventID int64,
-	request *workflowservice.PauseActivityExecutionRequest,
+	requestID string,
 ) error {
-	_, err := w.Activities[scheduledEventID].Get(ctx).Pause(
-		ctx,
-		&chasmactivitypb.PauseActivityExecutionRequest{FrontendRequest: request},
-	)
+	_, err := w.Activities[scheduledEventID].Get(ctx).Pause(ctx, &chasmactivitypb.PauseActivityExecutionRequest{
+		FrontendRequest: &workflowservice.PauseActivityExecutionRequest{RequestId: requestID},
+	})
 	return err
 }
 

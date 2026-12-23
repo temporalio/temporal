@@ -52,12 +52,6 @@ func (a *Activity) UpdateActivityExecutionOptions(
 			"cannot update options while a deferred Reset(RestoreOriginalOptions) is pending")
 	}
 
-	if frontendReq.GetRestoreOriginal() {
-		if err := validateOriginalOptionsRestorable(a.GetOriginalOptions()); err != nil {
-			return nil, err
-		}
-	}
-
 	updateFields := map[string]struct{}{}
 	if mask := frontendReq.GetUpdateMask(); mask != nil {
 		updateFields = util.ParseFieldMask(mask)
@@ -463,12 +457,15 @@ func (a *Activity) Reset(
 		return nil, a.errClosed()
 	}
 
+	var original *apiactivitypb.ActivityOptions
 	if frontendReq.GetRestoreOriginalOptions() {
-		if err := validateOriginalOptionsRestorable(a.GetOriginalOptions()); err != nil {
+		var err error
+		original, err = a.originalActivityOptions(ctx)
+		if err != nil {
 			return nil, err
 		}
 
-		if a.GetHandoffOptions() == nil && a.GetOriginalOptions().GetHandoffOptions() != nil &&
+		if a.GetHandoffOptions() == nil && original.GetHandoffOptions() != nil &&
 			!a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 			return nil, serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 		}
@@ -486,19 +483,16 @@ func (a *Activity) Reset(
 		return nil, serviceerror.NewFailedPrecondition("cannot reset an activity with a pending reset")
 	case activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED:
 		return a.deferResetWhileRunning(ctx, frontendReq, metricsHandler)
-	case activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED:
-		// No worker is running; restore takes effect immediately.
-		if frontendReq.GetRestoreOriginalOptions() {
-			a.restoreOriginalOptions(ctx)
+	case activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED:
+		if original != nil {
+			a.applyActivityOptions(original)
+			a.reissueScheduleToClose(ctx)
 		}
-		if frontendReq.GetKeepPaused() {
+		if a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED && frontendReq.GetKeepPaused() {
 			return a.resetKeepPaused(ctx, frontendReq, metricsHandler)
 		}
-		// No keepPaused: perform an immediate reset. restoreOriginalOptions (if requested) already
-		// ran above, so skip it in resetImmediately to avoid restoring twice.
-		return a.resetImmediately(ctx, frontendReq, metricsHandler, false)
-	case activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED:
-		return a.resetImmediately(ctx, frontendReq, metricsHandler, frontendReq.GetRestoreOriginalOptions())
+
+		return a.resetImmediately(ctx, frontendReq, metricsHandler)
 	default:
 		return nil, serviceerror.NewFailedPrecondition("activity execution is not running")
 	}
@@ -565,11 +559,7 @@ func (a *Activity) resetImmediately(
 	ctx chasm.MutableContext,
 	frontendReq *workflowservice.ResetActivityExecutionRequest,
 	metricsHandler metrics.Handler,
-	restore bool,
 ) (*activitypb.ResetActivityExecutionResponse, error) {
-	if restore {
-		a.restoreOriginalOptions(ctx)
-	}
 	resetTime := ctx.Now(a)
 	if jitter := frontendReq.GetJitter().AsDuration(); jitter > 0 {
 		resetTime = resetTime.Add(time.Duration(rand.Int63n(int64(jitter)))) //nolint:gosec
@@ -586,12 +576,20 @@ func (a *Activity) resetImmediately(
 
 // applyDeferredOptionRestore applies a Reset(RestoreOriginalOptions) that was deferred because a
 // worker was running an attempt at reset time (see Reset).
-func (a *Activity) applyDeferredOptionRestore(ctx chasm.MutableContext) {
+func (a *Activity) applyDeferredOptionRestore(ctx chasm.MutableContext) error {
 	if !a.ResetRestoreOptions {
-		return
+		return nil
 	}
+
+	original, err := a.originalActivityOptions(ctx)
+	if err != nil {
+		return err
+	}
+
 	a.ResetRestoreOptions = false
-	a.restoreOriginalOptions(ctx)
+	a.applyActivityOptions(original)
+	a.reissueScheduleToClose(ctx)
+	return nil
 }
 
 // applyDeferredHeartbeatClear applies a Reset(ResetHeartbeat) that was deferred because a worker was
@@ -602,14 +600,6 @@ func (a *Activity) applyDeferredHeartbeatClear(ctx chasm.MutableContext) {
 	}
 	a.ResetShouldClearHeartbeat = false
 	a.clearHeartbeatDetails(ctx)
-}
-
-// restoreOriginalOptions resets the activity's options to the values it was originally scheduled
-// with and reissues the ScheduleToClose timer at the resulting deadline. start_delay is restored
-// only if the activity has never started.
-func (a *Activity) restoreOriginalOptions(ctx chasm.MutableContext) {
-	a.applyActivityOptions(a.originalActivityOptions())
-	a.reissueScheduleToClose(ctx)
 }
 
 // pendingRetryType distinguishes an old main retry from an initial queue wait or a live delivery.
@@ -627,15 +617,23 @@ func (a *Activity) pendingRetryType(attempt *activitypb.ActivityAttemptState) ac
 	return attempt.GetPendingRetryType()
 }
 
-func (a *Activity) originalActivityOptions() *apiactivitypb.ActivityOptions {
-	options := common.CloneProto(a.GetOriginalOptions())
+func (a *Activity) originalActivityOptions(ctx chasm.Context) (*apiactivitypb.ActivityOptions, error) {
+	original, err := a.StoreOrSelf(ctx).LoadOriginalOptions(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOriginalOptionsRestorable(original); err != nil {
+		return nil, err
+	}
+
+	options := common.CloneProto(original)
 
 	// Restoring start delay after pickup would shift the schedule-to-close deadline.
 	if a.GetFirstAttemptStartedTime() != nil {
 		options.StartDelay = common.CloneProto(a.GetStartDelay())
 	}
 
-	return options
+	return options, nil
 }
 
 func (a *Activity) applyActivityOptions(options *apiactivitypb.ActivityOptions) {
@@ -667,14 +665,14 @@ func (a *Activity) applyActivityOptionsUpdate(
 		(replaceHandoff && incoming != nil && (hadHandoffOptions || incoming.GetRetryPolicy() != nil))
 
 	var options *apiactivitypb.ActivityOptions
+	var err error
 	if req.GetRestoreOriginal() {
-		options = a.originalActivityOptions()
+		options, err = a.originalActivityOptions(ctx)
 	} else {
-		var err error
 		options, err = a.mergeActivityOptions(ctx, req)
-		if err != nil {
-			return err
-		}
+	}
+	if err != nil {
+		return err
 	}
 
 	// Check new opt-in admission before changing execution state.

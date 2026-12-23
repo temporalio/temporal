@@ -675,7 +675,8 @@ func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBefor
 			ruleID := "pause-chasm-on-start"
 			request := s.createPauseRuleRequest(env.Namespace().String(), env.Tv().ActivityType().GetName(), ruleID)
 			if tc.retry {
-				request.Spec.GetActivityStart().Predicate += " AND Attempts = 2"
+				// The previous pickup's transient history event must not make the retry look started.
+				request.Spec.GetActivityStart().Predicate += " AND Attempts = 2 AND ActivityState = 'Scheduled'"
 			}
 			_, err := env.FrontendClient().CreateWorkflowRule(s.Context(), request)
 			require.NoError(t, err)

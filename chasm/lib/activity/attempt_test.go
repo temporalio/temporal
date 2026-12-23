@@ -1046,43 +1046,78 @@ func testWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
 type prepareRetryRecordingStore struct {
 	*Activity
 	calls int
+	pause bool
 	err   error
 }
 
 func (s *prepareRetryRecordingStore) PrepareRetry(ctx chasm.MutableContext, a *Activity) error {
 	s.calls++
+	if s.pause {
+		_, err := a.Pause(ctx, &activitypb.PauseActivityExecutionRequest{})
+		return err
+	}
+
 	return s.err
 }
 
 func TestPrepareRetryDuringScheduledHandoffTimeout(t *testing.T) {
-	t.Run("successful retry", func(t *testing.T) {
-		a, ctx := newHandoffRetryTestActivity(t)
-		owner := &prepareRetryRecordingStore{Activity: a}
-		a.Store = chasm.NewMockParentPtr[ActivityStore](owner)
-		now := ctx.Now(a)
-		ctx.HandleNow = func(chasm.Component) time.Time { return now }
-		attempt := a.LastAttempt.Get(ctx)
-		initialAttempt := attempt.GetCount()
-		deadline := attempt.GetHandoffState().GetStartToCloseStartedTime().AsTime().Add(a.GetStartToCloseTimeout().AsDuration())
-		timeoutTask := &activitypb.HandoffStartToCloseTimeoutTask{Stamp: attempt.GetHandoffState().GetStartToCloseStamp()}
+	for _, testCase := range []struct {
+		name           string
+		pauseOnTimeout bool
+		expectedStatus activitypb.ActivityExecutionStatus
+	}{
+		{name: "successful retry", expectedStatus: activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+		{name: "workflow rule pauses retry", pauseOnTimeout: true, expectedStatus: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			a, ctx := newHandoffRetryTestActivity(t)
+			owner := &prepareRetryRecordingStore{Activity: a}
+			a.Store = chasm.NewMockParentPtr[ActivityStore](owner)
+			now := ctx.Now(a)
+			ctx.HandleNow = func(chasm.Component) time.Time { return now }
 
-		retryState, err := a.tryReschedule(ctx, retryEvent{overridingRetryInterval: 90 * time.Second, failure: &failurepb.Failure{Message: "submission failed"}})
-		require.NoError(t, err)
-		require.Equal(t, enumspb.RETRY_STATE_IN_PROGRESS, retryState)
-		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, a.GetStatus())
-		require.Equal(t, 1, owner.calls, "started handoff retry invokes the hook")
+			attempt := a.LastAttempt.Get(ctx)
+			initialAttempt := attempt.GetCount()
+			deadline := attempt.GetHandoffState().GetStartToCloseStartedTime().AsTime().Add(a.GetStartToCloseTimeout().AsDuration())
+			timeoutTask := &activitypb.HandoffStartToCloseTimeoutTask{Stamp: attempt.GetHandoffState().GetStartToCloseStamp()}
 
-		now = deadline
-		handler := newHandoffStartToCloseTimeoutTaskHandler()
-		attrs := chasm.TaskAttributes{ScheduledTime: now}
-		valid, err := handler.Validate(ctx, a, chasm.TaskInvocation{TaskAttributes: attrs}, timeoutTask)
-		require.NoError(t, err)
-		require.True(t, valid)
-		require.NoError(t, handler.Execute(ctx, a, attrs, timeoutTask))
-		require.Equal(t, initialAttempt+1, attempt.GetCount())
-		require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY, attempt.GetPendingRetryType())
-		require.Equal(t, 2, owner.calls, "scheduled timeout invokes the hook before activity retry")
-	})
+			retryState, err := a.tryReschedule(ctx, retryEvent{
+				overridingRetryInterval: 90 * time.Second,
+				failure:                 &failurepb.Failure{Message: "submission failed"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, enumspb.RETRY_STATE_IN_PROGRESS, retryState)
+			require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, a.GetStatus())
+			require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_HANDOFF, attempt.GetPendingRetryType())
+			require.Equal(t, 1, owner.calls, "started handoff retry invokes the hook")
+
+			// The start-to-close timer expires before the next handoff pickup.
+			owner.pause = testCase.pauseOnTimeout
+			ctx.Tasks = nil
+			now = deadline
+			handler := newHandoffStartToCloseTimeoutTaskHandler()
+			attrs := chasm.TaskAttributes{ScheduledTime: now}
+			valid, err := handler.Validate(ctx, a, chasm.TaskInvocation{TaskAttributes: attrs}, timeoutTask)
+			require.NoError(t, err)
+			require.True(t, valid)
+
+			require.NoError(t, handler.Execute(ctx, a, attrs, timeoutTask))
+			require.Equal(t, 2, owner.calls, "scheduled timeout invokes the hook before activity retry")
+			require.Equal(t, testCase.expectedStatus, a.GetStatus())
+			require.Equal(t, initialAttempt+1, attempt.GetCount())
+			require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY, attempt.GetPendingRetryType())
+			require.EqualValues(t, 1, attempt.GetHandoffState().GetCount())
+			require.Nil(t, attempt.GetHandoffState().GetStartToCloseStartedTime())
+
+			failure := attempt.GetLastFailureDetails().GetFailure()
+			require.Equal(t, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, failure.GetTimeoutFailureInfo().GetTimeoutType())
+
+			if testCase.pauseOnTimeout {
+				require.Empty(t, ctx.Tasks, "a paused retry must wait for unpause before dispatch")
+			}
+		})
+	}
+
 	t.Run("hook error", func(t *testing.T) {
 		a, ctx := newHandoffRetryTestActivity(t)
 		a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED

@@ -508,17 +508,5 @@ func (a *Activity) PendingActivityInfo(ctx chasm.Context, activityID string) *wo
 		info.ExpirationTime = timestamppb.New(deadline)
 	}
 
-	if pause := a.GetLastPauseState(); info.Paused && pause != nil {
-		info.PauseInfo = &workflowpb.PendingActivityInfo_PauseInfo{
-			PauseTime: pause.GetPauseTime(),
-			PausedBy: &workflowpb.PendingActivityInfo_PauseInfo_Manual_{
-				Manual: &workflowpb.PendingActivityInfo_PauseInfo_Manual{
-					Identity: pause.GetIdentity(),
-					Reason:   pause.GetReason(),
-				},
-			},
-		}
-	}
-
 	return common.CloneProto(info)
 }

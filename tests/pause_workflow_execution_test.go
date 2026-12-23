@@ -1028,23 +1028,9 @@ func (s *workflowActivityOperatorSuite) runWorkflowUnpauseKeepsIndividuallyPause
 	env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
 	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
 	a := newWFADriver(t, env, cfg).driveTrace(t, nil)
-	activityPauseListed := func() bool {
-		t.Helper()
-		description, err := env.FrontendClient().DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
-			Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
-		})
-		require.NoError(t, err)
-		entry := description.GetWorkflowExecutionInfo().GetSearchAttributes().GetIndexedFields()[sadefs.TemporalPauseInfo]
-		if entry == nil {
-			return false
-		}
-		var entries []string
-		require.NoError(t, payload.Decode(entry, &entries))
-		return slices.Contains(entries, "property:activityType="+env.Tv().ActivityType().GetName())
-	}
 	require.NoError(t, a.rpc(t, model.Pause))
 	require.True(t, a.pendingActivityInfo(t).GetPaused())
-	require.True(t, activityPauseListed(), "the paused CHASM activity must appear in the search attribute")
+	require.True(t, activityPauseListed(t, env, a), "the paused CHASM activity must appear in the search attribute")
 	client := env.FrontendClient()
 	_, err := client.PauseWorkflowExecution(a.testContext(), &workflowservice.PauseWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, RequestId: "pause-parent",
@@ -1055,12 +1041,30 @@ func (s *workflowActivityOperatorSuite) runWorkflowUnpauseKeepsIndividuallyPause
 	})
 	require.NoError(t, err)
 	require.True(t, a.pendingActivityInfo(t).GetPaused(), "unpausing the workflow must not unpause the activity")
-	require.True(t, activityPauseListed(), "workflow unpause must preserve the activity pause entry")
+	require.True(t, activityPauseListed(t, env, a), "workflow unpause must preserve the activity pause entry")
 	require.NoError(t, a.rpc(t, model.Unpause))
 	require.False(t, a.pendingActivityInfo(t).GetPaused())
-	require.False(t, activityPauseListed(), "activity unpause must remove the activity pause entry")
+	require.False(t, activityPauseListed(t, env, a), "activity unpause must remove the activity pause entry")
 	a.driveEvent(t, model.Poll)
 	a.driveEvent(t, model.Complete)
+}
+
+func activityPauseListed(t *testing.T, env *testcore.TestEnv, a *wfaHandle) bool {
+	t.Helper()
+	description, err := env.FrontendClient().DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+	})
+	require.NoError(t, err)
+
+	entry := description.GetWorkflowExecutionInfo().GetSearchAttributes().GetIndexedFields()[sadefs.TemporalPauseInfo]
+	if entry == nil {
+		return false
+	}
+
+	var entries []string
+	require.NoError(t, payload.Decode(entry, &entries))
+	return slices.Contains(entries, "property:activityType="+env.Tv().ActivityType().GetName())
 }
 
 // TestPauseWorkflowAndActivity tests the coexistence of workflow and activity pause entries in TemporalPauseInfo.

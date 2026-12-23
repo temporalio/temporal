@@ -203,7 +203,13 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_AfterRetry(apiNam
 func (s *workflowActivityOperatorSuite) TestDeferredRestoreAfterHandoffFeatureDisabled() {
 	t := s.T()
 	env := newActivityParityEnv(t)
-	cfg := activityConfig{MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{}}
+	excluded := []string{"permanent-handoff-error"}
+	cfg := activityConfig{
+		MaxAttempts: 3,
+		HandoffOptions: &activitypb.HandoffOptions{
+			RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: excluded},
+		},
+	}
 	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
 	client := env.FrontendClient()
 	_, err := client.UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
@@ -233,6 +239,7 @@ func (s *workflowActivityOperatorSuite) TestDeferredRestoreAfterHandoffFeatureDi
 	require.NotNil(t, a.handoffInfo(t).options, "the previously accepted deferred restore must not be readmitted")
 	task := a.pollForTask(t, activityDriverTimeout)
 	require.NotEmpty(t, task.GetTaskToken())
+	require.Equal(t, excluded, task.GetHandoffOptions().GetRetryPolicy().GetNonRetryableErrorTypes())
 	_, err = client.RespondActivityTaskCompleted(a.testContext(), &workflowservice.RespondActivityTaskCompletedRequest{
 		Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
 	})
