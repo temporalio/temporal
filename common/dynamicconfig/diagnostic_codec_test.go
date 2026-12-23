@@ -199,11 +199,34 @@ func TestMarshalConfigValueMapYAML(t *testing.T) {
 			key: {{Value: settings}},
 		})
 		require.NoError(t, err)
+		require.Contains(t, string(encodedValues), "InitialIntervalInSeconds: 10m0s")
 
 		loadedValues := LoadYamlFile(encodedValues)
 		require.Empty(t, loadedValues.Errors)
 		collection := NewCollection(StaticClient{key: loadedValues.Map[key]}, log.NewNoopLogger())
 		require.Equal(t, settings, DefaultActivityRetryPolicy.Get(collection)("test-namespace"))
+	})
+
+	t.Run("typed task DLQ rules round trip", func(t *testing.T) {
+		key := HistoryTaskDLQErrorRules.Key()
+		rules, err := ConvertTaskDLQErrorRules([]TaskDLQErrorRule{{
+			ErrorPattern: "busy",
+			Namespaces:   []string{"test-namespace"},
+			TaskTypes:    []enumsspb.TaskType{enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK},
+			MinAttempts:  3,
+			MinDelay:     1500 * time.Millisecond,
+			ExpiryTime:   time.Date(2027, time.January, 15, 8, 0, 0, 0, time.UTC),
+		}})
+		require.NoError(t, err)
+		values := []ConstrainedValue{{Value: rules}}
+		dumped, err := MarshalConfigValueMapYAML(ConfigValueMap{key: values})
+		require.NoError(t, err)
+		require.Contains(t, string(dumped), "TASK_TYPE_TRANSFER_WORKFLOW_TASK")
+
+		loadedValues := LoadYamlFile(dumped)
+		require.Empty(t, loadedValues.Errors)
+		collection := NewCollection(StaticClient{key: loadedValues.Map[key]}, log.NewNoopLogger())
+		require.Equal(t, rules, HistoryTaskDLQErrorRules.Get(collection)())
 	})
 
 	t.Run("repository config round trip", func(t *testing.T) {

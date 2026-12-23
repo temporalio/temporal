@@ -393,6 +393,34 @@ type TaskDLQErrorRule struct {
 	compileErr         error
 }
 
+// MarshalYAML encodes a typed rule using the field values accepted by the config loader.
+func (r TaskDLQErrorRule) MarshalYAML() (any, error) {
+	taskTypes := make([]string, len(r.TaskTypes))
+	for i, taskType := range r.TaskTypes {
+		name, ok := enumsspb.TaskType_name[int32(taskType)]
+		if !ok {
+			return nil, fmt.Errorf("unknown TaskTypes value %d", taskType)
+		}
+		taskTypes[i] = name
+	}
+
+	return struct {
+		ErrorPattern string
+		Namespaces   []string
+		TaskTypes    []string
+		MinAttempts  int
+		MinDelay     time.Duration
+		ExpiryTime   time.Time
+	}{
+		ErrorPattern: r.ErrorPattern,
+		Namespaces:   r.Namespaces,
+		TaskTypes:    taskTypes,
+		MinAttempts:  r.MinAttempts,
+		MinDelay:     r.MinDelay,
+		ExpiryTime:   r.ExpiryTime,
+	}, nil
+}
+
 // Validate checks the required error pattern and the optional matching filters.
 func (r TaskDLQErrorRule) Validate() error {
 	if r.compileErr != nil {
