@@ -2673,6 +2673,12 @@ func (h *Handler) StartNexusOperation(
 	ctx context.Context,
 	req *historyservice.StartNexusOperationRequest,
 ) (*historyservice.StartNexusOperationResponse, error) {
+	// Operation inputs don't carry the namespace, so pass handlers the namespace the operation runs in.
+	nsEntry, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	ctx = chasm.WithNexusOperationNamespace(ctx, nsEntry)
 	requestID := req.GetRequest().GetRequestId()
 	// Build nexus.StartOperationOptions from the request
 	options := nexus.StartOperationOptions{
@@ -2780,6 +2786,12 @@ func (h *Handler) CancelNexusOperation(
 	ctx context.Context,
 	req *historyservice.CancelNexusOperationRequest,
 ) (*historyservice.CancelNexusOperationResponse, error) {
+	// The cancel handler receives only the operation token, so pass it the namespace the operation runs in.
+	nsEntry, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
+	if err != nil {
+		return nil, err
+	}
+	ctx = chasm.WithNexusOperationNamespace(ctx, nsEntry)
 	// Build nexus.CancelOperationOptions from the request
 	options := nexus.CancelOperationOptions{
 		// Header not supported for system endpoint operations.
@@ -2798,7 +2810,7 @@ func (h *Handler) CancelNexusOperation(
 	if h.nexusHandler == nil {
 		return nil, serviceerror.NewUnimplemented("no nexus services registered")
 	}
-	err := h.nexusHandler.CancelOperation(ctx, req.GetRequest().GetService(), req.GetRequest().GetOperation(), req.GetRequest().GetOperationToken(), options)
+	err = h.nexusHandler.CancelOperation(ctx, req.GetRequest().GetService(), req.GetRequest().GetOperation(), req.GetRequest().GetOperationToken(), options)
 	if err != nil {
 		// TODO: redact certain errors
 		return nil, err
