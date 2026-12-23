@@ -66,11 +66,13 @@ func TestForceRescheduleActivities(t *testing.T) {
 		taskToken []byte
 		err       error
 	}
+	shardMoved := serviceerrors.NewShardOwnershipLost("owner", "host")
 	for _, tc := range []struct {
 		name    string
 		tokens  [][]byte
 		shardID int32
 		calls   []engineCall
+		failed  [][]byte
 		err     error
 	}{
 		{
@@ -87,10 +89,24 @@ func TestForceRescheduleActivities(t *testing.T) {
 			},
 		},
 		{
-			name:   "engine error",
+			name:   "namespace not found",
+			tokens: [][]byte{tokenA},
+			calls:  []engineCall{{taskToken: tokenA, err: serviceerror.NewNamespaceNotFound(namespaceID)}},
+		},
+		{
+			name:   "transient error",
 			tokens: [][]byte{tokenA, tokenB},
-			calls:  []engineCall{{taskToken: tokenA, err: consts.ErrStaleState}},
-			err:    consts.ErrStaleState,
+			calls: []engineCall{
+				{taskToken: tokenA, err: consts.ErrStaleState},
+				{taskToken: tokenB},
+			},
+			failed: [][]byte{tokenA},
+		},
+		{
+			name:   "shard moved",
+			tokens: [][]byte{tokenA, tokenB},
+			calls:  []engineCall{{taskToken: tokenA, err: shardMoved}},
+			err:    shardMoved,
 		},
 		{name: "empty"},
 		{name: "malformed", tokens: [][]byte{tokenA, {0xff}}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: cannot deserialize")},
@@ -106,6 +122,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 				config:          &configs.Config{NumberOfShards: 1},
 				controller:      controller,
 				tokenSerializer: tasktoken.NewSerializer(),
+				throttledLogger: log.NewNoopLogger(),
 			}
 			engine := historyi.NewMockEngine(ctrl)
 			if len(tc.calls) > 0 {
@@ -144,7 +161,7 @@ func TestForceRescheduleActivities(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{}, response)
+			protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{FailedTaskTokens: tc.failed}, response)
 		})
 	}
 }
