@@ -19,6 +19,7 @@ import (
 	history0 "go.temporal.io/server/api/history/v1"
 	historyservice "go.temporal.io/server/api/historyservice/v1"
 	repication "go.temporal.io/server/api/replication/v1"
+	token "go.temporal.io/server/api/token/v1"
 	workflow "go.temporal.io/server/api/workflow/v1"
 	chasm "go.temporal.io/server/chasm"
 	collection "go.temporal.io/server/common/collection"
@@ -754,6 +755,20 @@ func (m *MockEngine) RequestCancelWorkflowExecution(ctx context.Context, request
 func (mr *MockEngineMockRecorder) RequestCancelWorkflowExecution(ctx, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequestCancelWorkflowExecution", reflect.TypeOf((*MockEngine)(nil).RequestCancelWorkflowExecution), ctx, request)
+}
+
+// RescheduleActivities mocks base method.
+func (m *MockEngine) RescheduleActivities(ctx context.Context, namespaceID namespace.ID, tokens []*token.Task) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RescheduleActivities", ctx, namespaceID, tokens)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RescheduleActivities indicates an expected call of RescheduleActivities.
+func (mr *MockEngineMockRecorder) RescheduleActivities(ctx, namespaceID, tokens any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RescheduleActivities", reflect.TypeOf((*MockEngine)(nil).RescheduleActivities), ctx, namespaceID, tokens)
 }
 
 // ResetActivity mocks base method.
