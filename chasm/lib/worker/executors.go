@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -57,13 +58,20 @@ func (e *recoverActivitiesTaskExecutor) Execute(
 	}
 	// A lost response or failed completion write can replay the exact same attempts.
 	// History uses the attempt tokens to make those replays safe.
-	_, err = e.historyClient.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
+	response, err := e.historyClient.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
 		NamespaceId: ref.NamespaceID,
 		ShardId:     batch.GetShardId(),
 		TaskTokens:  batch.GetTaskTokens(),
 	})
 	if err != nil {
 		return err
+	}
+	if failed := response.GetFailedTaskTokens(); len(failed) > 0 {
+		if _, _, err := chasm.UpdateComponent(ctx, ref, (*recoveryBatch).retain, failed); err != nil {
+			return err
+		}
+		// Fail the task so that it retries the remaining attempts.
+		return serviceerror.NewUnavailablef("%d of %d activities were not rescheduled", len(failed), len(batch.GetTaskTokens()))
 	}
 	_, _, err = chasm.UpdateComponent(ctx, ref, (*recoveryBatch).complete, nil)
 	return err
