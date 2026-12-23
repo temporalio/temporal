@@ -634,7 +634,6 @@ func convertInt(val any) (int, error) {
 	}
 }
 
-// convertInt64 preserves integer values that would be truncated by converting through int.
 func convertInt64(val any) (int64, error) {
 	var unsigned uint64
 	switch v := val.(type) {
@@ -686,6 +685,7 @@ func convertFloat(val any) (float64, error) {
 const (
 	minDurationSeconds = math.MinInt64 / int64(time.Second)
 	maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+	durationNanosLimit = 0x1p63
 )
 
 func convertDuration(val any) (time.Duration, error) {
@@ -719,7 +719,7 @@ func convertDuration(val any) (time.Duration, error) {
 func durationFromFloatSeconds(seconds float64) (time.Duration, error) {
 	nanos := seconds * float64(time.Second)
 	// The upper bound is exclusive because float64 cannot represent MaxInt64.
-	if nanos >= -0x1p63 && nanos < 0x1p63 {
+	if nanos >= -durationNanosLimit && nanos < durationNanosLimit {
 		return time.Duration(nanos), nil
 	}
 	return 0, fmt.Errorf("invalid duration %v: seconds out of range", seconds)
