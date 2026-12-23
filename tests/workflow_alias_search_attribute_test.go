@@ -58,7 +58,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 	}
 
 	// Start versioned poller in background
-	go func() {
+	s.Go(func(s *WorkflowAliasSearchAttributeTestSuite) {
 		_, _ = env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: taskQueue,
@@ -69,7 +69,7 @@ func (s *WorkflowAliasSearchAttributeTestSuite) startVersionedPollerAndValidate(
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
-	}()
+	})
 
 	// Validate version is present via matching RPC
 	version := &deploymentspb.WorkerDeploymentVersion{

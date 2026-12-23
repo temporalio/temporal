@@ -2132,16 +2132,16 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Unversioned_PromoteUnversi
 func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersions_NoUnexpectedErrors() {
 	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, 10)) // this is the default
 
-	errChan := make(chan error)
+	const versions = 10
+	errChan := make(chan error, versions)
 
-	versions := 10
 	for i := range versions {
 		s.startVersionWorkflow(env, env.Tv().WithBuildIDNumber(i))
 	}
 
 	// Concurrently set 10 different versions as current version
 	for i := range versions {
-		go func() {
+		s.Go(func(s *WorkerDeploymentSuite) {
 			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(s.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
@@ -2149,8 +2149,8 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersio
 				IgnoreMissingTaskQueues: true,
 				Identity:                env.Tv().ClientIdentity(),
 			})
-			errChan <- err
-		}()
+			s.Snd(errChan, err)
+		})
 	}
 
 	for range versions {
@@ -2179,13 +2179,14 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_DifferentVersio
 func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_SameVersion_NoUnexpectedErrors() {
 	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, 10)) // this is the default
 
-	errChan := make(chan error)
+	const attempts = 10
+	errChan := make(chan error, attempts)
 
 	s.startVersionWorkflow(env, env.Tv()) // create version
 
 	// Concurrently set the same version as current version 10 times.
-	for range 10 {
-		go func() {
+	for range attempts {
+		s.Go(func(s *WorkerDeploymentSuite) {
 			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(s.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
@@ -2193,11 +2194,11 @@ func (s *WorkerDeploymentSuite) TestSetCurrentVersion_Concurrent_SameVersion_NoU
 				IgnoreMissingTaskQueues: true,
 				Identity:                env.Tv().ClientIdentity(),
 			})
-			errChan <- err
-		}()
+			s.Snd(errChan, err)
+		})
 	}
 
-	for range 10 {
+	for range attempts {
 		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {
@@ -2258,16 +2259,16 @@ func (s *WorkerDeploymentSuite) TestConcurrentPollers_DifferentTaskQueues_SameVe
 func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersions_NoUnexpectedErrors() {
 	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, 10)) // this is the default
 
-	errChan := make(chan error)
+	const versions = 10
+	errChan := make(chan error, versions)
 
-	versions := 10
 	for i := range versions {
 		s.startVersionWorkflow(env, env.Tv().WithBuildIDNumber(i))
 	}
 
 	// Concurrently set 10 different versions as ramping version
 	for i := range versions {
-		go func() {
+		s.Go(func(s *WorkerDeploymentSuite) {
 			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
@@ -2276,8 +2277,8 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersio
 				Identity:                env.Tv().ClientIdentity(),
 				Percentage:              50,
 			})
-			errChan <- err
-		}()
+			s.Snd(errChan, err)
+		})
 	}
 
 	for range versions {
@@ -2306,13 +2307,14 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_DifferentVersio
 func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_SameVersion_NoUnexpectedErrors() {
 	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.WorkflowExecutionMaxInFlightUpdates, 10)) // this is the default
 
-	errChan := make(chan error)
+	const attempts = 10
+	errChan := make(chan error, attempts)
 
 	s.startVersionWorkflow(env, env.Tv()) // create version
 
 	// Concurrently set the same version as ramping version 10 times.
-	for range 10 {
-		go func() {
+	for range attempts {
+		s.Go(func(s *WorkerDeploymentSuite) {
 			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
 				Namespace:               env.Namespace().String(),
 				DeploymentName:          env.Tv().DeploymentVersion().GetDeploymentName(),
@@ -2321,11 +2323,11 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_Concurrent_SameVersion_NoU
 				Identity:                env.Tv().ClientIdentity(),
 				Percentage:              50,
 			})
-			errChan <- err
-		}()
+			s.Snd(errChan, err)
+		})
 	}
 
-	for range 10 {
+	for range attempts {
 		err := s.Rcv(errChan)
 		if err != nil {
 			switch err.(type) {

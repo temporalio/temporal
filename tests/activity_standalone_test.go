@@ -4734,7 +4734,7 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 		var describeResp *workflowservice.DescribeActivityExecutionResponse
 		var describeErr error
 
-		go func() {
+		s.Go(func(s *standaloneActivityTestSuite) {
 			defer close(activityPollDone)
 			// Second poll uses token and therefore waits for a state transition
 			describeResp, describeErr = env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
@@ -4744,15 +4744,15 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 				IncludeInput:  true,
 				LongPollToken: firstDescribeResp.LongPollToken,
 			})
-		}()
+		})
 
 		// TODO(dan): race here: subscription might not be established yet
 
 		// Worker picks up activity task, triggering transition (via RecordActivityTaskStarted)
-		go func() {
+		s.Go(func(s *standaloneActivityTestSuite) {
 			_, err := env.pollActivityTaskQueue(metadata.NewOutgoingContext(s.Context(), metadata.MD{}), taskQueue.Name)
-			taskQueuePollErr <- err
-		}()
+			s.Snd(taskQueuePollErr, err)
+		})
 
 		select {
 		case <-activityPollDone:

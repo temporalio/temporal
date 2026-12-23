@@ -113,15 +113,18 @@ func (s *WorkflowHeartbeatNotificationSuite) signal(env *testcore.TestEnv, tv *t
 
 // sendUpdate sends an Update that stays unanswered. The returned channel gets the RPC error if the call ends.
 func (s *WorkflowHeartbeatNotificationSuite) sendUpdate(env *testcore.TestEnv, tv *testvars.TestVars, runID string) <-chan error {
+	request := s.updateRequest(env, tv, runID)
 	return s.callInBackground(func(ctx context.Context) error {
-		_, err := env.FrontendClient().UpdateWorkflowExecution(ctx, s.updateRequest(env, tv, runID))
+		_, err := env.FrontendClient().UpdateWorkflowExecution(ctx, request)
 		return err
 	})
 }
 
 func (s *WorkflowHeartbeatNotificationSuite) callInBackground(call func(context.Context) error) <-chan error {
 	errCh := make(chan error, 1)
-	go func() { errCh <- call(s.Context()) }()
+	s.Go(func(s *WorkflowHeartbeatNotificationSuite) {
+		s.Snd(errCh, call(s.Context()))
+	})
 	return errCh
 }
 

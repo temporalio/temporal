@@ -519,9 +519,9 @@ func (s *ClientMiscTestSuite) TestWorkflowCanBeCompletedDespiteAdmittedUpdate() 
 
 	// Send update and wait until it is admitted. This isn't convenient: since Admitted is non-durable, we do not expose
 	// an API for doing it directly. Instead we send the update and poll until it's reported to be in admitted state.
-	updateHandleCh := make(chan sdkclient.WorkflowUpdateHandle)
-	updateErrCh := make(chan error)
-	go func() {
+	updateHandleCh := make(chan sdkclient.WorkflowUpdateHandle, 1)
+	updateErrCh := make(chan error, 1)
+	s.Go(func(s *ClientMiscTestSuite) {
 		handle, err := env.SdkClient().UpdateWorkflow(s.Context(), sdkclient.UpdateWorkflowOptions{
 			UpdateID:     env.Tv().UpdateID(),
 			UpdateName:   env.Tv().HandlerName(),
@@ -530,9 +530,9 @@ func (s *ClientMiscTestSuite) TestWorkflowCanBeCompletedDespiteAdmittedUpdate() 
 			Args:         []any{"update-value"},
 			WaitForStage: sdkclient.WorkflowUpdateStageCompleted,
 		})
-		updateErrCh <- err
-		updateHandleCh <- handle
-	}()
+		s.Snd(updateErrCh, err)
+		s.Snd(updateHandleCh, handle)
+	})
 	for {
 		time.Sleep(10 * time.Millisecond) //nolint:forbidigo
 		_, err = env.SdkClient().WorkflowService().PollWorkflowExecutionUpdate(s.Context(), &workflowservice.PollWorkflowExecutionUpdateRequest{
@@ -811,7 +811,7 @@ func (s *ClientMiscTestSuite) Test_BufferedQuery() {
 	wfStarted.Wait()
 
 	describeErrCh := make(chan error, 1)
-	go func() {
+	s.Go(func(s *ClientMiscTestSuite) {
 		// sleep 2s to make sure DescribeMutableState is called after QueryWorkflow
 		time.Sleep(2 * time.Second) //nolint:forbidigo
 		// make DescribeMutableState call, which force mutable state to reload from db
@@ -823,8 +823,8 @@ func (s *ClientMiscTestSuite) Test_BufferedQuery() {
 			},
 			Archetype: chasm.WorkflowArchetype,
 		})
-		describeErrCh <- err
-	}()
+		s.Snd(describeErrCh, err)
+	})
 
 	// this query will be buffered in mutable state because workflow task is in-flight.
 	encodedQueryResult, err := env.SdkClient().QueryWorkflow(s.Context(), workflowRun.GetID(), workflowRun.GetRunID(), "foo")
