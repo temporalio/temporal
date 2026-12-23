@@ -34,9 +34,15 @@ func NewWrapper(name, call string, opts ...KeyOption) Wrapper {
 func declareWrapper(name, call string, before, after keyBase, opts []KeyOption) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	declareLocked(name, call, kindWrapper, nil)
-	declareLocked(before.name, before.description, kindFault, opts)
-	declareLocked(after.name, after.description, kindFault, opts)
+	validateKeyLocked(name, call, kindWrapper, nil)
+	validateKeyLocked(before.name, before.description, kindFault, map[string]keyKind{name: kindWrapper})
+	validateKeyLocked(after.name, after.description, kindFault, map[string]keyKind{name: kindWrapper, before.name: kindFault})
+
+	beforeInfo := newKeyInfo(before.description, kindFault, opts)
+	afterInfo := newKeyInfo(after.description, kindFault, opts)
+	declaredKeys[name] = keyInfo{description: call, kind: kindWrapper}
+	declaredKeys[before.name] = beforeInfo
+	declaredKeys[after.name] = afterInfo
 }
 
 // Name returns the name that the names of both keys start with.
@@ -66,11 +72,12 @@ type Result[T any] struct {
 // argument of its callbacks. If it injects an error, Wrap returns that error without running call.
 // Then call runs, and the after key gets a Result with what call returned, even when call failed.
 // If it injects an error, Wrap returns it in place of the result of call. Both keys use scope.
-// The after key fires only for a failpoint or rule that addressed it when Wrap started. One that
-// arrives while call runs affects the next call.
+// The after key uses the failpoints and rules installed when call returns.
 // Explicit scope values override ambient values from ctx for the same dimension.
 //
 // A nil Registry has no failpoints or rules, so Wrap only runs call.
+// With FromCtx, Wrap also only runs call. Wrappers need a concrete registry, and failpointlint
+// reports FromCtx.
 func (k Wrapper) Wrap[T any](
 	ctx context.Context,
 	registry *Registry,
@@ -78,17 +85,26 @@ func (k Wrapper) Wrap[T any](
 	call func() (T, error),
 	scope ...ScopeValue,
 ) (T, error) {
-	if registry == nil {
+	if registry == nil || registry.ctxSource {
 		return call()
 	}
+	return k.wrap(ctx, registry, request, call, scope)
+}
+
+func (k Wrapper) wrap[T any](
+	ctx context.Context,
+	registry *Registry,
+	request any,
+	call func() (T, error),
+	scope Scope,
+) (T, error) {
 	scope = scopeWithContext(ctx, scope)
 	var zero T
-	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return zero, fault
 	}
 	response, err := call()
-	if !afterAddressed {
+	if !k.after.HasCandidates(registry) {
 		return response, err
 	}
 	result := Result[T]{Request: request, Response: response, Err: err}
@@ -98,10 +114,11 @@ func (k Wrapper) Wrap[T any](
 	return response, err
 }
 
-// Do is Wrap for a call that returns only an error. A nil Registry has no failpoints or rules, so Do
-// only runs call.
+// Do is Wrap for a call that returns only an error. The after key uses the failpoints and rules
+// installed when call returns. A nil Registry has no failpoints or rules, so Do only runs call.
+// The same applies to FromCtx. Wrappers need a concrete registry, and failpointlint reports FromCtx.
 func (k Wrapper) Do(ctx context.Context, registry *Registry, request any, call func() error, scope ...ScopeValue) error {
-	if registry == nil {
+	if registry == nil || registry.ctxSource {
 		return call()
 	}
 	return k.do(ctx, registry, request, call, scope)
@@ -109,12 +126,11 @@ func (k Wrapper) Do(ctx context.Context, registry *Registry, request any, call f
 
 func (k Wrapper) do(ctx context.Context, registry *Registry, request any, call func() error, scope []ScopeValue) error {
 	scope = scopeWithContext(ctx, scope)
-	afterAddressed := k.after.HasCandidates(registry)
 	if fault := k.before.failWithScope(ctx, registry, request, scope); fault != nil {
 		return fault
 	}
 	err := call()
-	if !afterAddressed {
+	if !k.after.HasCandidates(registry) {
 		return err
 	}
 	if fault := k.after.failWithScope(ctx, registry, Result[struct{}]{Request: request, Err: err}, scope); fault != nil {
@@ -131,7 +147,8 @@ type Args2[A, B any] struct {
 }
 
 // Wrapper2 is a Wrapper for a call with two arguments that determine the scope. Each position has
-// its own scope function, so the compiler checks the arguments of every call.
+// its own scope function, so the compiler checks the arguments of every call. The after key uses
+// the failpoints and rules installed when the call returns.
 type Wrapper2[A, B any] struct {
 	Wrapper
 	scopeA func(A) []ScopeValue
@@ -139,7 +156,7 @@ type Wrapper2[A, B any] struct {
 }
 
 // NewWrapper2 declares the keys of a call, as NewWrapper does. scopeA and scopeB give the scope
-// values of the first and the second argument. They run only when the registry is not nil.
+// values of the first and the second argument. They run only with a concrete registry.
 func NewWrapper2[A, B any](name, call string, scopeA func(A) []ScopeValue, scopeB func(B) []ScopeValue, opts ...KeyOption) Wrapper2[A, B] {
 	return Wrapper2[A, B]{Wrapper: NewWrapper(name, call, opts...), scopeA: scopeA, scopeB: scopeB}
 }
@@ -149,7 +166,8 @@ func (k Wrapper2[A, B]) scope(first A, second B) []ScopeValue {
 }
 
 // Wrap is Wrapper.Wrap with an Args2 of its arguments as the request and the scope that the scope
-// functions give for them.
+// functions give for them. With FromCtx, Wrap only runs call. Wrappers need a concrete registry,
+// and failpointlint reports FromCtx.
 func (k Wrapper2[A, B]) Wrap[T any](
 	ctx context.Context,
 	registry *Registry,
@@ -157,14 +175,15 @@ func (k Wrapper2[A, B]) Wrap[T any](
 	second B,
 	call func() (T, error),
 ) (T, error) {
-	if registry == nil {
+	if registry == nil || registry.ctxSource {
 		return call()
 	}
-	return k.Wrapper.Wrap(ctx, registry, Args2[A, B]{First: first, Second: second}, call, k.scope(first, second)...)
+	return k.wrap(ctx, registry, Args2[A, B]{First: first, Second: second}, call, k.scope(first, second))
 }
 
 // Do is Wrapper.Do with an Args2 of its arguments as the request and the scope that the scope
-// functions give for them.
+// functions give for them. With FromCtx, Do only runs call. Wrappers need a concrete registry,
+// and failpointlint reports FromCtx.
 func (k Wrapper2[A, B]) Do(
 	ctx context.Context,
 	registry *Registry,
@@ -172,7 +191,7 @@ func (k Wrapper2[A, B]) Do(
 	second B,
 	call func() error,
 ) error {
-	if registry == nil {
+	if registry == nil || registry.ctxSource {
 		return call()
 	}
 	return k.do(ctx, registry, Args2[A, B]{First: first, Second: second}, call, k.scope(first, second))
