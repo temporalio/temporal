@@ -68,21 +68,25 @@ message SyncReplicationState {
   google.protobuf.Timestamp inclusive_low_watermark_time = 2;
   ReplicationState high_priority_state = 3;
   ReplicationState low_priority_state = 4;
-  // Namespace IDs the receiver reports as overwhelming the HIGH (live) lane. The
-  // sender isolates these namespaces' HIGH traffic onto throttled severity-tier
-  // lanes. The priority lives in the field name: a future LOW-lane extension adds
-  // its own throttle_low_namespace_ids rather than widening this one.
-  repeated string throttle_high_namespace_ids = 5;
-  // Low watermarks of the isolated per-namespace lanes, keyed by namespace ID.
-  // Absence of a key is ambiguous: it means either "the receiver has not tracked
-  // this lane yet" or "the lane retired and drained". A sender must therefore never
-  // treat absence alone as proof a lane drained — it must correlate with its own
-  // lane state (e.g. only conclude drain for lanes it has retired).
-  map<string, ReplicationState> isolated_lane_states = 6;
-  // True when the receiver understands per-namespace lane isolation (routing of
-  // isolated_namespace_id-tagged messages). The sender requires this before it emits
-  // lane-tagged traffic, so an old receiver is never sent lanes it would misroute.
-  bool supports_namespace_isolation = 7;
+  // Fields of the removed namespace isolation protocol. Released receivers may still send
+  // them, so their numbers and names must not be reused.
+  reserved 5, 6, 7;
+  reserved "throttle_high_namespace_ids", "isolated_lane_states", "supports_namespace_isolation";
+  // Low watermarks of the lanes identified by WorkflowReplicationMessages.lane_info,
+  // keyed by lane ID. A missing lane ID is not proof of drainage. Completing retirement
+  // requires an acknowledged watermark covering the lane's retirement boundary.
+  // Each state's flow_control_command pauses or resumes that lane alone;
+  // the sender also stops every lane while high_priority_state is paused.
+  map<string, ReplicationState> lane_states = 8;
+  // Version of the replication lane protocol that the receiver supports. Zero means
+  // the receiver does not support lanes. The sender sets
+  // WorkflowReplicationMessages.lane_info only when this is at least 1.
+  int32 lane_protocol_version = 9;
+  // The most lanes the receiver tracks on this stream. Set whenever
+  // lane_protocol_version is at least 1; zero means the receiver accepts no lanes. The
+  // sender never has more lanes open than this, and the receiver fails the stream when
+  // a message opens a lane beyond it.
+  int32 max_lanes = 10;
 }
 message ReplicationState {
   int64 inclusive_low_watermark = 1;
@@ -105,15 +109,24 @@ message WorkflowReplicationMessages {
   int64 exclusive_high_watermark = 2;
   google.protobuf.Timestamp exclusive_high_watermark_time = 3;
   temporal.server.api.enums.v1.TaskPriority priority = 4;
-  // When set, this batch belongs to the named namespace's isolated lane rather
-  // than the shared priority lane. Used by the receiver only for tracker routing;
-  // scheduler priority still comes from `priority`. Each isolated lane is a
-  // monotonic stream for the life of the stream connection.
-  string isolated_namespace_id = 5;
-  // True on the final message of an isolated lane: the sender has merged the
-  // namespace back to the shared lane and will send no further traffic on this
-  // lane. The receiver drops the lane's tracking once its pending work drains.
-  bool retire_isolated_lane = 6;
+  // Fields of the removed namespace isolation protocol. Released receivers still route on
+  // them, so their numbers and names must not be reused.
+  reserved 5, 6;
+  reserved "isolated_namespace_id", "retire_isolated_lane";
+  // Set when this batch belongs to a lane instead of the default lane of `priority`.
+  // The receiver tracks and acknowledges each lane separately, in
+  // SyncReplicationState.lane_states. Lanes carry HIGH priority traffic only, and a
+  // receiver rejects lane_info on any other priority.
+  ReplicationLaneInfo lane_info = 7;
+}
+
+// ReplicationLaneInfo identifies a lane within one replication stream.
+message ReplicationLaneInfo {
+  // Lane ID chosen by the sender. It is unique only within the current stream.
+  string lane_id = 1;
+  // True on the last message of the lane. The sender sends no further messages on
+  // the lane, and the receiver stops tracking it after its pending tasks complete.
+  bool retire = 2;
 }
 
 // TODO: Deprecate this definition, it only used by the deprecated replication DLQ v1 logic
