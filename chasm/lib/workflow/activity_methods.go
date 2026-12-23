@@ -272,11 +272,6 @@ func (w *Workflow) LoadOriginalOptions(ctx chasm.Context, child *activity.Activi
 	}
 
 	attributes, err := w.activityScheduledAttributes(ctx, parentData)
-	if common.IsNotFoundError(err) {
-		// History would discard the timer applying a deferred reset if it returned NotFound.
-		return nil, serviceerror.NewInternal("unable to get activity scheduled event")
-	}
-
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +284,12 @@ func (w *Workflow) activityScheduledAttributes(
 	parentData *chasmworkflowpb.ActivityParentData,
 ) (*historypb.ActivityTaskScheduledEventAttributes, error) {
 	event, err := w.LoadHistoryEvent(ctx, parentData.GetScheduledEventToken())
+	if common.IsNotFoundError(err) {
+		// Returning NotFound would cause Matching to drop the activity task
+		// or History to discard the timer applying a deferred reset.
+		return nil, serviceerror.NewInternal("unable to get activity scheduled event")
+	}
+
 	if err != nil {
 		return nil, err
 	}

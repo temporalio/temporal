@@ -386,7 +386,7 @@ func (s *activitySuite) AddActivityInfo() *persistencespb.ActivityInfo {
 	return ai
 }
 
-// setupChasmActivity creates a paused CHASM-owned activity for operator tests.
+// setupChasmActivity creates a paused CHASM-owned activity.
 func (s *activitySuite) setupChasmActivity() (*persistencespb.ActivityInfo, *chasmworkflow.Workflow, *chasmactivity.Activity, chasm.MutableContext) {
 	s.T().Helper()
 	ai := s.AddActivityInfo()
@@ -414,6 +414,46 @@ func (s *activitySuite) setupChasmActivity() (*persistencespb.ActivityInfo, *cha
 	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
 	s.Require().NoError(tree.SetRootComponent(wf))
 	return ai, wf, child, ctx
+}
+
+func (s *activitySuite) TestChasmActivityPickupMissingEvent() {
+	ai, wf, child, ctx := s.setupChasmActivity()
+	ai.Paused = false
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_STARTED
+
+	lookupErr := serviceerror.NewNotFound("missing scheduled event")
+	wf.MSPointer = chasm.NewMSPointer(&chasm.MockNodeBackend{
+		HandleWorkflowActivityInfo: s.mutableState.WorkflowActivityInfo,
+		HandleLoadHistoryEvent: func(context.Context, []byte) (*historypb.HistoryEvent, error) {
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+
+			return &historypb.HistoryEvent{
+				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+						ActivityId: ai.GetActivityId(),
+					},
+				},
+			}, nil
+		},
+	})
+
+	// Matching discards NotFound without retrying the pickup.
+	_, err := child.GenerateRecordActivityTaskStartedResponse(ctx, tests.Namespace.String())
+	s.Require().ErrorAs(err, new(*serviceerror.Internal))
+	s.Require().NotErrorAs(err, new(*serviceerror.NotFound))
+
+	lookupErr = nil
+	response, err := child.GenerateRecordActivityTaskStartedResponse(ctx, tests.Namespace.String())
+	s.Require().NoError(err)
+	attributes := response.GetScheduledEvent().GetActivityTaskScheduledEventAttributes()
+	s.Require().Equal(ai.GetActivityId(), attributes.GetActivityId())
+
+	// A pickup for an activity that actually closed must still return NotFound.
+	s.Require().NoError(s.mutableState.DeleteActivity(ai.GetScheduledEventId()))
+	_, err = child.GenerateRecordActivityTaskStartedResponse(ctx, tests.Namespace.String())
+	s.Require().ErrorAs(err, new(*serviceerror.NotFound))
 }
 
 func (s *activitySuite) TestUnpauseChasmActivity() {
