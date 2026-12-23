@@ -505,8 +505,8 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			IncludeConstrainedValues: true,
 		})
 		s.Require().NoError(err)
-		s.Equal([]byte("true\n"), response.GetValue())
-		s.Equal("[]Constraints{{Namespace: namespace}, {}}", response.GetConstraintDescription())
+		s.Require().Equal([]byte("true\n"), response.GetValue())
+		s.Require().Equal("[]Constraints{{Namespace: namespace}, {}}", response.GetConstraintDescription())
 		requireYAMLEqual(s.T(), fmt.Sprintf(`
 			- constraints:
 			    namespace: %q
@@ -533,8 +533,8 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			IncludeConstrainedValues: true,
 		})
 		s.Require().NoError(err)
-		s.Equal(1, reads)
-		s.Equal("1s\n", string(response.GetValue()))
+		s.Require().Equal(1, reads)
+		s.Require().Equal("1s\n", string(response.GetValue()))
 		requireYAMLEqual(s.T(), "- constraints: {}\n  value: 1s\n", response.GetConstrainedValues())
 	})
 
@@ -544,8 +544,8 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			Constraints: `{"namespace":"other-namespace"}`,
 		})
 		s.Require().NoError(err)
-		s.Equal([]byte("false\n"), response.GetValue())
-		s.Empty(response.GetConstrainedValues())
+		s.Require().Equal([]byte("false\n"), response.GetValue())
+		s.Require().Empty(response.GetConstrainedValues())
 	})
 
 	s.Run("rejects invalid constraints", func() {
@@ -555,7 +555,7 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 		})
 		s.Require().Error(err)
 		var invalidArgument *serviceerror.InvalidArgument
-		s.ErrorAs(err, &invalidArgument)
+		s.Require().ErrorAs(err, &invalidArgument)
 	})
 
 	s.Run("ignores unused constraints", func() {
@@ -564,7 +564,7 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			Constraints: fmt.Sprintf(`{"namespace":%q,"taskQueueName":"queue-a"}`, s.namespace),
 		})
 		s.Require().NoError(err)
-		s.Equal([]byte("true\n"), response.GetValue())
+		s.Require().Equal([]byte("true\n"), response.GetValue())
 	})
 
 	s.Run("rejects unknown key", func() {
@@ -573,7 +573,7 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 		})
 		s.Require().Error(err)
 		var invalidArgument *serviceerror.InvalidArgument
-		s.ErrorAs(err, &invalidArgument)
+		s.Require().ErrorAs(err, &invalidArgument)
 	})
 
 	s.Run("encodes duration value", func() {
@@ -588,7 +588,7 @@ func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
 			IncludeConstrainedValues: true,
 		})
 		s.Require().NoError(err)
-		s.Equal("1m30s\n", string(response.GetValue()))
+		s.Require().Equal("1m30s\n", string(response.GetValue()))
 		requireYAMLEqual(s.T(), `
 			- constraints: {}
 			  value: 1m30s
@@ -631,8 +631,8 @@ func (s *adminHandlerSuite) TestDumpDynamicConfigValues() {
 		)
 		s.Require().NoError(err)
 		loadedValues := dynamicconfig.LoadYamlFile(response.GetValues())
-		s.Empty(loadedValues.Errors)
-		s.Equal([]dynamicconfig.ConstrainedValue{{
+		s.Require().Empty(loadedValues.Errors)
+		s.Require().Equal([]dynamicconfig.ConstrainedValue{{
 			Constraints: dynamicconfig.Constraints{Namespace: s.namespace.String()},
 			Value:       true,
 		}}, loadedValues.Map[dynamicconfig.WorkflowTimeSkippingEnabled.Key()])
@@ -653,7 +653,7 @@ func (s *adminHandlerSuite) TestDumpDynamicConfigValues() {
 			`unable to encode dynamic config values: dynamic config key "invalid" constrained value at index 0: cannot marshal type: chan struct {}`,
 		)
 		var internal *serviceerror.Internal
-		s.ErrorAs(err, &internal)
+		s.Require().ErrorAs(err, &internal)
 	})
 }
 

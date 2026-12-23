@@ -176,7 +176,7 @@ func (s *collectionSuite) TestGetEffectiveValue() {
 				}
 				value, err := s.cln.GetEffectiveValue(testCase.setting.Key(), queryConstraints)
 				s.Require().NoError(err)
-				s.Equal(testCase.configuredValue, value)
+				s.Require().Equal(testCase.configuredValue, value)
 			})
 		}
 	})
@@ -196,13 +196,13 @@ func (s *collectionSuite) TestGetEffectiveValue() {
 		} {
 			value, err := s.cln.GetEffectiveValue(normalSetting.Key(), dynamicconfig.Constraints{Namespace: testCase.namespace})
 			s.Require().NoError(err)
-			s.Equal(testCase.expected, value)
+			s.Require().Equal(testCase.expected, value)
 		}
 
 		s.client.Set(normalSetting.Key().String(), nil)
 		value, err := s.cln.GetEffectiveValue(normalSetting.Key(), dynamicconfig.Constraints{Namespace: "configured"})
 		s.Require().NoError(err)
-		s.Equal(10, value)
+		s.Require().Equal(10, value)
 	})
 
 	s.Run("constrained default resolution", func() {
@@ -221,13 +221,13 @@ func (s *collectionSuite) TestGetEffectiveValue() {
 		} {
 			value, err := s.cln.GetEffectiveValue(constrainedDefaultSetting.Key(), dynamicconfig.Constraints{Namespace: testCase.namespace})
 			s.Require().NoError(err)
-			s.Equal(testCase.expected, value)
+			s.Require().Equal(testCase.expected, value)
 		}
 
 		s.client.Set(constrainedDefaultSetting.Key().String(), nil)
 		value, err := s.cln.GetEffectiveValue(constrainedDefaultSetting.Key(), dynamicconfig.Constraints{Namespace: "other"})
 		s.Require().NoError(err)
-		s.Equal(10, value)
+		s.Require().Equal(10, value)
 	})
 
 	s.Run("unknown key", func() {
