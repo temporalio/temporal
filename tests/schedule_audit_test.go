@@ -11,7 +11,7 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
-	"go.temporal.io/server/tools/tdbg/scheduleaudit"
+	"go.temporal.io/server/service/worker/scheduler/scheduleaudit"
 )
 
 type ScheduleAuditSuite struct {

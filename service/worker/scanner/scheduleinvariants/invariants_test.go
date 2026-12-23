@@ -83,6 +83,9 @@ func (d *testDeps) newActivitiesWithParams(params dynamicconfig.ScheduleInvarian
 		timeSource:         d.timeSource,
 		opts:               dynamicconfig.GetTypedPropertyFn(params),
 		rateLimiter:        rl,
+		frontendLimiter:    rl,
+		// Keep the visibility order, so tests know which schedules are sampled.
+		shuffle: func(int, func(i, j int)) {},
 	}
 }
 
