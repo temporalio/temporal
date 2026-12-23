@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -41,8 +42,10 @@ func TestLeaseExpiryValidation(t *testing.T) {
 	}
 }
 
-func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
-	t.Parallel()
+// newExpiredRecoveryBatch binds activities with tokens to a worker, expires the worker's lease, and returns the
+// resulting recovery batch.
+func newExpiredRecoveryBatch(t *testing.T, newTokens func(namespaceID string) [][]byte) (context.Context, *chasmtest.Engine, *recoveryBatch, string, [][]byte) {
+	t.Helper()
 	h, ctx, engine, timeSource := newHeartbeatTestHandler(t)
 	request := newGroupHeartbeatRequest("group", "worker")
 	_, err := h.RecordHeartbeat(ctx, request)
@@ -52,18 +55,14 @@ func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
 		BusinessID:  request.GetWorkerGroupingKey(),
 	})
 	groupRef := chasm.NewComponentRef[*WorkerGroup](group.key)
-	token, err := tasktoken.NewSerializer().Serialize(&tokenspb.Task{
-		NamespaceId:      group.key.NamespaceID,
-		WorkflowId:       "workflow-id",
-		RunId:            "run-id",
-		ActivityId:       "activity-id",
-		Attempt:          1,
-		ScheduledEventId: 5,
-	})
-	require.NoError(t, err)
+	tokens := newTokens(group.key.NamespaceID)
+	var mutation set.Mutation[string]
+	for _, token := range tokens {
+		mutation.Add = append(mutation.Add, string(token))
+	}
 	_, _, err = chasm.UpdateComponent(ctx, groupRef,
 		func(group *WorkerGroup, ctx chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
-			return nil, group.applyActivityBindings(ctx, map[string]set.Mutation[string]{"worker": {Add: []string{string(token)}}})
+			return nil, group.applyActivityBindings(ctx, map[string]set.Mutation[string]{"worker": mutation})
 		}, nil)
 	require.NoError(t, err)
 
@@ -76,12 +75,33 @@ func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
 			return group.RecoveryBatches[0].Get(ctx), nil
 		}, nil)
 	require.NoError(t, err)
+	return ctx, engine, batch, group.key.NamespaceID, tokens
+}
+
+func newWorkflowActivityToken(t *testing.T, namespaceID string, activityID string) []byte {
+	token, err := tasktoken.NewSerializer().Serialize(&tokenspb.Task{
+		NamespaceId:      namespaceID,
+		WorkflowId:       "workflow-id",
+		RunId:            "run-id",
+		ActivityId:       activityID,
+		Attempt:          1,
+		ScheduledEventId: 5,
+	})
+	require.NoError(t, err)
+	return token
+}
+
+func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
+	t.Parallel()
+	ctx, engine, batch, namespaceID, tokens := newExpiredRecoveryBatch(t, func(namespaceID string) [][]byte {
+		return [][]byte{newWorkflowActivityToken(t, namespaceID, "activity-id")}
+	})
 
 	historyClient := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
 	expected := &historyservice.ForceRescheduleActivitiesRequest{
-		NamespaceId: group.key.NamespaceID,
+		NamespaceId: namespaceID,
 		ShardId:     1,
-		TaskTokens:  [][]byte{token},
+		TaskTokens:  tokens,
 	}
 	transportErr := serviceerror.NewUnavailable("response lost")
 	gomock.InOrder(
@@ -93,6 +113,43 @@ func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
 	dropped, err := chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
 	require.False(t, dropped)
 	require.ErrorIs(t, err, transportErr)
+	dropped, err = chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
+	require.NoError(t, err)
+	require.False(t, dropped)
+	dropped, err = chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
+	require.NoError(t, err)
+	require.True(t, dropped)
+}
+
+func TestRecoverActivitiesTaskRetriesFailedTokens(t *testing.T) {
+	t.Parallel()
+	ctx, engine, batch, namespaceID, tokens := newExpiredRecoveryBatch(t, func(namespaceID string) [][]byte {
+		return [][]byte{
+			newWorkflowActivityToken(t, namespaceID, "activity-a"),
+			newWorkflowActivityToken(t, namespaceID, "activity-b"),
+		}
+	})
+
+	historyClient := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
+	gomock.InOrder(
+		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), &historyservice.ForceRescheduleActivitiesRequest{
+			NamespaceId: namespaceID,
+			ShardId:     1,
+			TaskTokens:  tokens,
+		}).Return(&historyservice.ForceRescheduleActivitiesResponse{FailedTaskTokens: tokens[1:]}, nil),
+		// Only the attempt that failed is sent again.
+		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), &historyservice.ForceRescheduleActivitiesRequest{
+			NamespaceId: namespaceID,
+			ShardId:     1,
+			TaskTokens:  tokens[1:],
+		}).Return(&historyservice.ForceRescheduleActivitiesResponse{}, nil),
+	)
+	executor := &recoverActivitiesTaskExecutor{historyClient: historyClient}
+	task := &workerpb.RecoverActivitiesTask{}
+	dropped, err := chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
+	require.False(t, dropped)
+	var unavailable *serviceerror.Unavailable
+	require.ErrorAs(t, err, &unavailable)
 	dropped, err = chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
 	require.NoError(t, err)
 	require.False(t, dropped)

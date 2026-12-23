@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
@@ -117,6 +118,53 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLeaseExpirySortsRecoveryTokensByWorkflow(t *testing.T) {
+	t.Parallel()
+	const namespaceID = "ns-id"
+	serializer := tasktoken.NewSerializer()
+	newToken := func(task *tokenspb.Task) string {
+		task.NamespaceId = namespaceID
+		task.Attempt = 1
+		token, err := serializer.Serialize(task)
+		require.NoError(t, err)
+		return string(token)
+	}
+	workflowToken := func(workflowID, activityID string, scheduledEventID int64) string {
+		return newToken(&tokenspb.Task{WorkflowId: workflowID, RunId: "run-id", ActivityId: activityID, ScheduledEventId: scheduledEventID})
+	}
+	ref, err := (&persistencespb.ChasmComponentRef{NamespaceId: namespaceID, BusinessId: "standalone-activity"}).Marshal()
+	require.NoError(t, err)
+	standalone := newToken(&tokenspb.Task{ComponentRef: ref})
+	// Byte order would put wf-9 before wf-10, since a shorter ID has a smaller length prefix.
+	wf9a, wf9b := workflowToken("wf-9", "a", 5), workflowToken("wf-9", "b", 7)
+	wf10a, wf10b := workflowToken("wf-10", "a", 5), workflowToken("wf-10", "b", 7)
+
+	tree := newTestTree(t)
+	tree.update(map[string]set.Mutation[string]{
+		"worker-1": {Add: []string{wf9b, wf10a, standalone}},
+		"worker-2": {Add: []string{wf10b, wf9a, wf10a}},
+	})
+	tree.reload()
+	ctx := chasm.NewMutableContext(t.Context(), tree.root)
+	component, err := tree.root.Component(ctx, chasm.ComponentRef{})
+	require.NoError(t, err)
+	group := component.(*WorkerGroup)
+	require.NoError(t, transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: 1}))
+	tree.closeTransaction()
+
+	tree.reload()
+	readCtx := chasm.NewContext(t.Context(), tree.root)
+	component, err = tree.root.Component(readCtx, chasm.ComponentRef{})
+	require.NoError(t, err)
+	group = component.(*WorkerGroup)
+	require.Len(t, group.RecoveryBatches, 1)
+	var got []string
+	for _, token := range group.RecoveryBatches[0].Get(readCtx).State.GetTaskTokens() {
+		got = append(got, string(token))
+	}
+	require.Equal(t, []string{standalone, wf10a, wf10b, wf9a, wf9b}, got)
 }
 
 func TestLeaseExpiryGroupsRecoveryByShard(t *testing.T) {
