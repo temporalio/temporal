@@ -1308,12 +1308,17 @@ func ConvertElasticsearchClientError(operation string, err error, logger log.Log
 	switch {
 	case errors.As(err, &elasticErr):
 		// Logging the full error message, useful for debugging.
-		logger.Error(
-			"Visibility operation failed",
+		logTags := []tag.Tag{
 			tag.Operation(operation),
 			tag.ESResponseStatus(elasticErr.Status),
 			tag.Error(err),
-		)
+		}
+		// olivere's Error() prints only the top-level reason, which for a query
+		// parse failure is a generic "failed to parse field [filter]".
+		if rc := esRootCause(elasticErr.Details); rc != "" {
+			logTags = append(logTags, tag.ESRootCause(rc))
+		}
+		logger.Error("Visibility operation failed", logTags...)
 		switch elasticErr.Status {
 		case http.StatusBadRequest:
 			// Returning InvalidArgument error will prevent retry on a caller side.
@@ -1333,6 +1338,20 @@ func ConvertElasticsearchClientError(operation string, err error, logger log.Log
 	return serviceerror.NewUnavailable(errMessage)
 }
 
+// esRootCause returns Elasticsearch's first root cause when it says more than
+// the top-level reason, e.g. "[range] query does not support [from]" under
+// "[bool] failed to parse field [filter]". Returns "" otherwise.
+func esRootCause(details *elastic.ErrorDetails) string {
+	if details == nil || len(details.RootCause) == 0 || details.RootCause[0] == nil {
+		return ""
+	}
+	rc := details.RootCause[0]
+	if rc.Reason == "" || rc.Reason == details.Reason {
+		return ""
+	}
+	return fmt.Sprintf("%s [type=%s]", rc.Reason, rc.Type)
+}
+
 func shortErrorMessage(err error) string {
 	if elasticErr, ok := errors.AsType[*elastic.Error](err); ok {
 		msg := fmt.Sprintf(
@@ -1343,6 +1362,9 @@ func shortErrorMessage(err error) string {
 		if elasticErr.Status == http.StatusBadRequest && elasticErr.Details != nil &&
 			elasticErr.Details.Reason != "" {
 			msg += fmt.Sprintf(": %s [type=%s]", elasticErr.Details.Reason, elasticErr.Details.Type)
+			if rc := esRootCause(elasticErr.Details); rc != "" {
+				msg += " (root cause: " + rc + ")"
+			}
 		}
 		return msg
 	}
