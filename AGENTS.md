@@ -28,9 +28,9 @@ Before starting the implementation or review of any request, you MUST REVIEW the
 
 ## Development Commands
 
-- Fast Go linting (changed packages): `make lint-code-fast`
-- Full Go linting (all packages): `make lint-code`
-- Formatting imports: `make fmt-imports`
+- Go linting with onelint (changed packages): `make lint-code-fast`
+- Go linting with onelint (all packages with new-issue filtering): `make lint-code`
+- Formatting Go code and imports: `make fmt-imports`
 - Code generation: `make proto`
 - Update API proto: `make update-go-api`
 - Always include `-tags test_dep` when running tests. Include the `integration` tag only for integration tests.

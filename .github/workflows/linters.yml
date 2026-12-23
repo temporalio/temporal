@@ -4,6 +4,7 @@ on:
 permissions:
   contents: read
 env:
+  MISE_DISABLE_TOOLS: go:github.com/temporalio/onelint
   MISE_HTTP_TIMEOUT: 60s
 jobs:
   lint-actions:
@@ -19,6 +20,10 @@ jobs:
           cache_save_post: true
           minimum_release_age: 14d
           auto_update: true
+
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
 
       - name: lint actions
         run: |
@@ -110,6 +115,10 @@ jobs:
           minimum_release_age: 14d
           auto_update: true
 
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
+
       - name: apply formatters
         run: |
           make fmt
@@ -163,6 +172,10 @@ jobs:
           cache_save_post: true
           minimum_release_age: 14d
           auto_update: true
+
+      - uses: ./.github/actions/install-onelint
+        with:
+          module-read-token: ${{ secrets.GO_MODULE_READ_TOKEN }}
 
       - name: lint code
         run: |
