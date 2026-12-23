@@ -5,13 +5,21 @@ package failpoint_test
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 )
 
 type extKey struct{}
 
-func TestRegistryExt(t *testing.T) {
+type registryExtSuite struct {
+	parallelsuite.Suite[*registryExtSuite]
+}
+
+func TestRegistryExtSuite(t *testing.T) {
+	parallelsuite.Run(t, &registryExtSuite{})
+}
+
+func (s *registryExtSuite) TestRegistryExt() {
 	registry := failpoint.NewRegistry()
 	inits := 0
 	create := func() any {
@@ -20,12 +28,12 @@ func TestRegistryExt(t *testing.T) {
 	}
 
 	first := registry.Ext(extKey{}, create)
-	require.Same(t, first, registry.Ext(extKey{}, create))
-	require.Equal(t, 1, inits)
-	require.NotSame(t, first, failpoint.NewRegistry().Ext(extKey{}, create))
+	s.Same(first, registry.Ext(extKey{}, create))
+	s.Equal(1, inits)
+	s.NotSame(first, failpoint.NewRegistry().Ext(extKey{}, create))
 }
 
-func TestRegistryExtKeepsANilValue(t *testing.T) {
+func (s *registryExtSuite) TestRegistryExtKeepsANilValue() {
 	registry := failpoint.NewRegistry()
 	inits := 0
 	create := func() any {
@@ -33,7 +41,7 @@ func TestRegistryExtKeepsANilValue(t *testing.T) {
 		return nil
 	}
 
-	require.Nil(t, registry.Ext(extKey{}, create))
-	require.Nil(t, registry.Ext(extKey{}, create))
-	require.Equal(t, 1, inits)
+	s.Nil(registry.Ext(extKey{}, create))
+	s.Nil(registry.Ext(extKey{}, create))
+	s.Equal(1, inits)
 }

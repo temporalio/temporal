@@ -1,10 +1,12 @@
 package failpointtest_test
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
@@ -49,6 +51,7 @@ func (r *recordingTB) finish() {
 var (
 	injectKey = failpoint.NewSwitch("failpointtest.inject", "test key")
 	otherKey  = failpoint.NewSwitch("failpointtest.other", "test key")
+	faultKey  = failpoint.NewFaultKey("failpointtest.fault", "test key")
 	tenant    = failpoint.NewDimension("tenant")
 )
 
@@ -60,6 +63,50 @@ func TestInjectSuite(t *testing.T) {
 	parallelsuite.Run(t, &injectSuite{})
 }
 
+func (s *injectSuite) TestNewRegistryCleanup() {
+	s.Synctest(func(s *injectSuite) {
+		rec := &recordingTB{TB: s.T()}
+		registry := failpointtest.NewRegistry(rec)
+		other := failpointtest.NewRegistry(s.T())
+		for _, r := range []*failpoint.Registry{registry, other} {
+			fp := failpoint.New(faultKey)
+			fp.Block()
+			r.Set(fp, failpoint.AnyScope)
+			defer fp.Disable()
+		}
+
+		ctx := s.Context()
+		done, otherDone := make(chan error, 1), make(chan error, 1)
+		go func() { done <- faultKey.Fail(ctx, registry) }()
+		go func() { otherDone <- faultKey.Fail(ctx, other) }()
+		synctest.Wait()
+		s.Empty(done)
+		s.Empty(otherDone)
+
+		s.Len(rec.cleanups, 1)
+		rec.finish()
+		synctest.Wait()
+		s.Len(done, 1)
+		s.NoError(s.Rcv(done))
+		s.False(registry.Configured())
+		s.Empty(otherDone)
+		s.True(other.Configured())
+	})
+}
+
+func (s *injectSuite) TestInjectContext() {
+	rec := &recordingTB{TB: s.T()}
+	parent := failpoint.WithScope(s.Context(), tenant.Is("acme"))
+	ctx, fp := failpointtest.InjectContext(parent, rec, injectKey, failpointtest.Scoped(tenant.Matches("acme")))
+	fp.On()
+	s.False(injectKey.Trip(parent, failpoint.FromCtx))
+	s.True(injectKey.Trip(ctx, failpoint.FromCtx))
+
+	rec.finish()
+	s.False(injectKey.Trip(ctx, failpoint.FromCtx))
+	s.False(rec.failed)
+}
+
 func (s *injectSuite) TestInject() {
 	s.Run("registers the failpoint and removes it when the test ends", func(s *injectSuite) {
 		registry := failpoint.NewRegistry()
@@ -67,11 +114,11 @@ func (s *injectSuite) TestInject() {
 		fp := failpointtest.Inject(rec, registry, injectKey)
 		s.Same(fp, registry.Get(injectKey, failpoint.AnyScope))
 		fp.On()
-		s.True(injectKey.Trip(registry))
+		s.True(injectKey.Trip(s.Context(), registry))
 
 		rec.finish()
 		s.Nil(registry.Get(injectKey, failpoint.AnyScope))
-		s.False(injectKey.Trip(registry))
+		s.False(injectKey.Trip(s.Context(), registry))
 		s.False(rec.failed)
 	})
 
@@ -96,9 +143,9 @@ func (s *injectSuite) TestInject() {
 				rec := &recordingTB{TB: s.T()}
 				fp := failpointtest.Inject(rec, registry, injectKey, tc.options...).On()
 				s.Same(fp, registry.Get(injectKey, tc.matcher))
-				s.True(injectKey.Trip(registry, tc.match...))
+				s.True(injectKey.Trip(s.Context(), registry, tc.match...))
 				for _, scope := range tc.misses {
-					s.False(injectKey.Trip(registry, scope...))
+					s.False(injectKey.Trip(s.Context(), registry, scope...))
 				}
 
 				rec.finish()
@@ -113,6 +160,29 @@ func (s *injectSuite) TestInject() {
 		rec := &recordingTB{TB: s.T()}
 		fp := failpointtest.Inject(rec, registry, injectKey)
 		fp.On() // configured, but nothing executes it
+
+		rec.finish()
+		s.True(rec.failed)
+	})
+
+	s.Run("fails the test if When never matches", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		fp := failpointtest.Inject(rec, registry, faultKey)
+		fp.Return(nil, failpoint.When(func(arg string) bool { return arg == "match" }))
+		s.NoError(faultKey.FailWith(s.Context(), registry, "miss"))
+
+		rec.finish()
+		s.True(rec.failed)
+	})
+
+	s.Run("fails the test if a block only sees an already canceled context", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		failpointtest.Inject(rec, registry, faultKey).Block(failpoint.Once)
+		ctx, cancel := context.WithCancel(s.Context())
+		cancel()
+		s.ErrorIs(faultKey.Fail(ctx, registry), context.Canceled)
 
 		rec.finish()
 		s.True(rec.failed)
@@ -145,7 +215,7 @@ func (s *injectSuite) TestInject() {
 			defer close(done)
 			failpointtest.Inject(rec, nil, otherKey)
 		}()
-		<-done
+		s.Rcv(done)
 		s.True(rec.failed)
 	})
 
@@ -208,7 +278,7 @@ func (s *injectSuite) TestInject() {
 				}
 				failpointtest.Inject(rec, registry, injectKey, opts...).On()
 				for _, value := range tc.execute {
-					injectKey.Trip(registry, value)
+					injectKey.Trip(s.Context(), registry, value)
 				}
 
 				rec.finish()

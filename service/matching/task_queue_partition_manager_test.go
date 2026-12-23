@@ -2052,11 +2052,12 @@ type capturingTaskMatchHook struct {
 }
 
 type capturedTaskMatchDetails struct {
-	TaskQueueName        string
-	TaskQueueType        enumspb.TaskQueueType
-	SyncMatchOutcome     hooks.SyncMatchOutcome
-	DeploymentVersion    *deploymentpb.WorkerDeploymentVersion
-	SingleSessionOptions hooks.SingleSessionOptions
+	TaskQueueName             string
+	TaskQueueType             enumspb.TaskQueueType
+	SyncMatchOutcome          hooks.SyncMatchOutcome
+	DeploymentVersion         *deploymentpb.WorkerDeploymentVersion
+	SingleSessionOptions      hooks.SingleSessionOptions
+	LoadedSingleSessionQueues int64
 }
 
 func (h *capturingTaskMatchHook) Create(details *hooks.TaskHookFactoryCreateDetails) hooks.TaskHook {
@@ -2075,10 +2076,11 @@ func (h *capturingTaskMatchHook) ProcessTaskAdd(ctx context.Context, event *hook
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	details := capturedTaskMatchDetails{
-		TaskQueueName:        h.taskQueueName,
-		TaskQueueType:        h.taskQueueType,
-		SyncMatchOutcome:     event.SyncMatchOutcome,
-		SingleSessionOptions: event.SingleSessionOptions,
+		TaskQueueName:             h.taskQueueName,
+		TaskQueueType:             h.taskQueueType,
+		SyncMatchOutcome:          event.SyncMatchOutcome,
+		SingleSessionOptions:      event.SingleSessionOptions,
+		LoadedSingleSessionQueues: event.LoadedSingleSessionQueues,
 	}
 	if event.DeploymentVersion != nil {
 		details.DeploymentVersion = &deploymentpb.WorkerDeploymentVersion{
@@ -2331,6 +2333,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_SingleSession() {
 			queue := pm.defaultQueue().(*MockphysicalTaskQueueManager)
 			queue.EXPECT().QueueKey().Return(UnversionedQueueKey(pm.partition)).AnyTimes()
 			queue.EXPECT().HasPollerAfter(gomock.Any()).Return(true).AnyTimes()
+			queue.EXPECT().ExclusiveWorkerWorkflowID().Return(tv.WorkflowID()).AnyTimes()
 			outcome := syncMatchNoPoller
 			hookOutcome := hooks.SyncMatchOutcomeNotMatched
 			if tc.syncMatch {
@@ -3418,7 +3421,7 @@ func (s *PartitionManagerTestSuite) TestStickyBacklogNotificationBeforeQueueInit
 func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueuePartitionManagerImpl) *fcManager {
 	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	s.T().Cleanup(readiness.Stop)
-	return newFCManager(pm.partition, pm.rateLimitManager, readiness)
+	return newFCManager(pm.partition, pm.userDataManager, pm.rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false))
 }
 
 func (s *PartitionManagerTestSuite) TestWorkerRateChangeRefreshesLimiters() {

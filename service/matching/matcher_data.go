@@ -43,6 +43,8 @@ const (
 	syncMatchNoPoller
 	// A poller was available but rate limiting blocked the match.
 	syncMatchRateLimited
+	// A poller was available but all tasks were blocked by concurrency limits.
+	syncMatchConcurrencyLimited
 )
 
 type taskForwarderType int32
@@ -485,6 +487,11 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 	matchedPoller *waitingPoller,
 	blockedBy syncMatchOutcome,
 ) {
+	// The previous match may have removed the last poller. Skip scanning the task queue.
+	if d.pollers.head == nil {
+		return nil, nil, syncMatchNoPoller
+	}
+
 	// default if no potential matches
 	blockedBy = syncMatchNoPoller
 

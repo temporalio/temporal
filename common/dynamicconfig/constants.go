@@ -108,7 +108,7 @@ Changing this setting does not disable incoming authoritative deliveries or stop
 	)
 	VisibilityAllowList = NewNamespaceBoolSetting(
 		"system.visibilityAllowList",
-		true,
+		false,
 		`VisibilityAllowList is the config to allow list of values for regular types`,
 	)
 	SuppressErrorSetSystemSearchAttribute = NewNamespaceBoolSetting(
@@ -230,7 +230,7 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	)
 	EnableCancelActivityWorkerCommand = NewNamespaceBoolSetting(
 		"system.enableCancelActivityWorkerCommand",
-		false,
+		true,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
 	)
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
@@ -390,6 +390,15 @@ operator API calls (highest priority). Should be >0.0 and <= 1.0 (defaults to 20
 		"system.enableInternodeClientKeepAlive",
 		false,
 		`enableInternodeClientKeepAlive is the config to enable keep alive for inter-node connections on client side.`,
+	)
+	RemoteFrontendGRPCConnectionPoolSize = NewGlobalIntSetting(
+		"system.remoteFrontendGRPCConnectionPoolSize",
+		1,
+		`RemoteFrontendGRPCConnectionPoolSize is the number of gRPC client connections each process opens to a
+remote cluster's frontend for forwarded calls. gRPC opens one HTTP/2 connection per resolved address and
+multiplexes every call onto it, so a remote endpoint behind a load balancer with few IPs gets few
+connections; a pool of N gives N connections per resolved address. Values below 2 use a single shared
+connection. Read at startup, so a change takes effect after a restart.`,
 	)
 
 	PersistenceQPSBurstRatio = NewGlobalFloatSetting(
@@ -1064,7 +1073,8 @@ EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history. Requires EnablePrincipalHeader.`,
+workflow history, recorded on standalone Nexus operations, and propagated on outbound Nexus operation
+invocations. Requires EnablePrincipalHeader.`,
 	)
 	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enableStandaloneActivityPrincipalPropagation",
@@ -1217,6 +1227,7 @@ used when the first cache layer has a miss. Requires server restart for change t
 			"temporal-nexus-failure-support",
 			"temporal-internal-nexus-cloud-caller-namespace-id",
 			"temporal-internal-nexus-cloud-caller-type",
+			"temporal-internal-nexus-cloud-caller-principal",
 		}),
 		`Nexus request headers to be removed before being sent to a user handler. Wildcards (*) are expanded to
 allow any substring. By default headers that are meant for internal use are disallowed. Concrete type should be list of
@@ -1251,6 +1262,11 @@ token and are checked again by the receiving cluster.`,
 		"frontend.callbackHeaderMaxLength",
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
+	)
+	FrontendRejectNexusSystemCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusSystemCallbackHeaders",
+		false,
+		`Reject new temporal://system Nexus completion callbacks with user headers. This setting does not reject external callback headers. Temporal-Callback-Token, nexus-operation-token, and nexus-operation-id are exempt.`,
 	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",
@@ -1287,6 +1303,12 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.MaxExecutionCountBatchOperationPerNamespace",
 		1000,
 		`FrontendMaxExecutionCountBatchOperationPerNamespace is the max execution count batch operation supports per namespace`,
+	)
+	FrontendOmitBatchOperationExecutionsInMemo = NewGlobalBoolSetting(
+		"frontend.omitBatchOperationExecutionsInMemo",
+		false,
+		`FrontendOmitBatchOperationExecutionsInMemo stops copying a batch's explicit execution list into its memo.
+Keep it off while older frontends, which read the list from the memo, may serve DescribeBatchOperation.`,
 	)
 	FrontendEnableBatcher = NewNamespaceBoolSetting(
 		"frontend.enableBatcher",
@@ -1440,6 +1462,13 @@ Default is 0, means, namespace will be deleted immediately.`,
 		0,
 		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
+	)
+	MatchingMaxLoadedSingleSessionQueuesGlobal = NewGlobalIntSetting(
+		"matching.maxLoadedSingleSessionQueuesGlobal",
+		1000,
+		`Cluster-wide maximum number of loaded single-session sticky partitions per namespace.
+Each matching node enforces the limit divided by the number of matching nodes, rounded down.
+A non-positive value disables enforcement.`,
 	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
 		"matching.persistenceMaxQPS",
@@ -1872,6 +1901,16 @@ movement), at the cost of cross-key FIFO ordering for bursts of equal-weight new
 		"matching.maxFairnessKeyWeightOverrides",
 		1000,
 		"Maximum number of fairness key weight overrides that can be configured for a task queue at a time.",
+	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
 	)
 	MatchingEnableWorkerPluginMetrics = NewGlobalBoolSetting(
 		"matching.enableWorkerPluginMetrics",
@@ -3357,6 +3396,11 @@ the dlq (or will drop them if not enabled)`,
 		`ReplicationLowPriorityTaskParallelism is the number of executions' low priority replication tasks that can be processed in parallel`,
 	)
 
+	EnableReplicationContinueAsNewHistoryBatching = NewGlobalBoolSetting(
+		"history.enableReplicationContinueAsNewHistoryBatching",
+		false,
+		`EnableReplicationContinueAsNewHistoryBatching writes the current run's closing history batch together with the successor's opening batch during state-based replication.`,
+	)
 	EnableReplicationTaskBatching = NewGlobalBoolSetting(
 		"history.EnableReplicationTaskBatching",
 		false,
@@ -4181,7 +4225,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	WorkerCommandsEnabled = NewNamespaceBoolSetting(
 		"frontend.WorkerCommandsEnabled",
-		false,
+		true,
 		`WorkerCommandsEnabled is a "feature enable" flag. It allows clients to send commands to the workers.`,
 	)
 

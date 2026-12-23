@@ -17,6 +17,7 @@ import (
 	sdkpb "go.temporal.io/api/sdk/v1"
 	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
@@ -2872,4 +2873,18 @@ func (s *historyBuilderSuite) TestEventStore_FlushBufferRolloverProducesMultiple
 		s.Equal(s.nextEventID+int64(i), ev.EventId)
 		s.NotEqual(common.BufferedEventID, ev.EventId)
 	}
+}
+
+func (s *historyBuilderSuite) TestUpdateAcceptedLinksAreIncludedInBatchSize() {
+	b := s.newBuilderWithMaxBatchBytes(0)
+	marker, _ := b.add(makeMarkerEvent(10))
+	link := &commonpb.Link{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{RunId: "caller"}}}
+	event := b.AddWorkflowExecutionUpdateAcceptedEvent("update", "message", marker.GetEventId(), &updatepb.Request{
+		CompletionCallbacks: []*commonpb.Callback{{
+			Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{}},
+			Links:   []*commonpb.Link{link},
+		}},
+	})
+	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{link}, event.GetLinks())
+	s.Equal(proto.Size(marker)+proto.Size(event), b.memLatestBatchSize)
 }

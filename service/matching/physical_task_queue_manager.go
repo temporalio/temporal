@@ -100,12 +100,11 @@ type (
 		taskTrackerLock sync.Mutex
 		tasksAdded      map[priorityKey]*taskTracker
 		tasksDispatched map[priorityKey]*taskTracker
-		// tasksSyncMatched is kept out of GetStatsByPriority because TaskQueueStats is a public API
-		// proto and this rate is only used internally, for poller scaling decisions. Exposing it via
-		// DescribeTaskQueue would mean moving it there and adding a proto field.
+		// tasksSyncMatched tracks sync matches for internal poller scaling decisions.
 		tasksSyncMatched map[priorityKey]*taskTracker
-		// tasksRateLimited tracks rate-limit events in a sliding window for stats reporting.
-		tasksRateLimited *taskTracker
+		// These track flow control events in a sliding window for stats reporting.
+		tasksRateLimited        *taskTracker
+		tasksConcurrencyLimited *taskTracker
 	}
 )
 
@@ -122,8 +121,8 @@ var (
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
-	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
-		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
+	SkipSyncMatch = failpoint.NewSwitch("matching.skip_sync_match",
+		"Skips sync match optimization, always sends tasks through backlog")
 )
 
 func newPhysicalTaskQueueManager(
@@ -163,6 +162,7 @@ func newPhysicalTaskQueueManager(
 		tasksDispatched:          make(map[priorityKey]*taskTracker),
 		tasksSyncMatched:         make(map[priorityKey]*taskTracker),
 		tasksRateLimited:         e.newTaskTracker(),
+		tasksConcurrencyLimited:  e.newTaskTracker(),
 		pollerScalingRateLimiter: quotas.NewDefaultOutgoingRateLimiter(pollerScalingRateLimitFn),
 		deploymentRegistrationCh: make(chan struct{}, 1),
 	}
@@ -239,7 +239,7 @@ func newPhysicalTaskQueueManager(
 		partitionMgr.fcManager,
 		pqMgr.onBlocked,
 		pqMgr.MarkAlive,
-		pqMgr.ExclusiveWorkerAssigned,
+		pqMgr.ExclusiveWorkerWorkflowID,
 		pqMgr.AssignExclusiveWorker,
 	)
 	return pqMgr, nil
@@ -532,10 +532,15 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 // onBlocked records a rate-limit event.
 func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
-	if reason == syncMatchRateLimited {
+	defer c.taskTrackerLock.Unlock()
+
+	switch reason {
+	case syncMatchRateLimited:
 		c.tasksRateLimited.inc(1)
+	case syncMatchConcurrencyLimited:
+		c.tasksConcurrencyLimited.inc(1)
+	default:
 	}
-	c.taskTrackerLock.Unlock()
 }
 
 func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error {
@@ -645,10 +650,14 @@ func (c *physicalTaskQueueManagerImpl) GetStatsByPriority(includeRates bool) map
 			util.GetOrSetNew(stats, int32(pri)).TasksDispatchRate = tt.rate()
 		}
 		rateLimitingActive := c.tasksRateLimited.rate() > 0
+		concurrencyLimitingActive := c.tasksConcurrencyLimited.rate() > 0
 		c.taskTrackerLock.Unlock()
 
 		for _, s := range stats {
 			s.RateLimitingActive = rateLimitingActive
+			// TODO(fc): add back after this is in api:
+			// s.FlowControlActive = rateLimitingActive || concurrencyLimitingActive
+			_ = concurrencyLimitingActive
 		}
 	}
 
@@ -688,7 +697,7 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 
 		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
 		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
-			SkipSyncMatch.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
+			SkipSyncMatch.Trip(ctx, registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
 			return syncMatchNoPoller, false, nil
 		}
 	}
@@ -1100,12 +1109,15 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 	return result
 }
 
-func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
-	return c.backlogMgr.getDB().ExclusiveWorkerAssigned()
+func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerWorkflowID() string {
+	return c.backlogMgr.getDB().ExclusiveWorkerWorkflowID()
 }
 
-func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
-	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
-	defer cancel()
-	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
+func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	if inject, ok := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingSingleSessionAssignmentError, c.partitionMgr.ns.ID()); ok {
+		if err := inject(workflowID); err != nil {
+			return err
+		}
+	}
+	return c.backlogMgr.AssignExclusiveWorker(workflowID)
 }

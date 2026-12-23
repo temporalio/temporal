@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/iancoleman/strcase"
@@ -96,23 +97,50 @@ func buildDSN(
 	if err != nil {
 		return "", err
 	}
-	tlsAttrs, err := buildDSNAttr(cfg)
+	attributes, err := buildDSNAttr(cfg)
 	if err != nil {
 		return "", err
 	}
-	resolvedAddr := r.Resolve(cfg.ConnectAddr)[0]
+	urlHostPort, err := configureDSNHost(cfg, r, attributes)
+	if err != nil {
+		return "", err
+	}
 	// pgx follows libpq and requires spaces to be encoded as %20 in connection URIs.
 	escapedPassword := strings.ReplaceAll(url.QueryEscape(password), "+", "%20")
 	databaseName := strings.ReplaceAll(cfg.DatabaseName, " ", "%20")
-	query := strings.ReplaceAll(tlsAttrs.Encode(), "+", "%20")
+	query := strings.ReplaceAll(attributes.Encode(), "+", "%20")
 	return fmt.Sprintf(
 		dsnFmt,
 		cfg.User,
 		escapedPassword,
-		resolvedAddr,
+		urlHostPort,
 		databaseName,
 		query,
 	), nil
+}
+
+// configureDSNHost sets the socket host when needed and returns the URL's host:port field.
+func configureDSNHost(cfg *config.SQL, r resolver.ServiceResolver, attributes url.Values) (string, error) {
+	if cfg.ConnectProtocol != "unix" {
+		return r.Resolve(cfg.ConnectAddr)[0], nil
+	}
+
+	hasHostOverride := attributes.Has("host")
+	switch {
+	case path.IsAbs(cfg.ConnectAddr):
+		if !hasHostOverride {
+			attributes.Set("host", cfg.ConnectAddr)
+		}
+		return "", nil
+	case cfg.ConnectAddr == "@" && hasHostOverride:
+		// The explicit host supplies the socket directory for the legacy @ placeholder.
+		return "", nil
+	case hasHostOverride:
+		// The socket can use the port from the resolved address.
+		return r.Resolve(cfg.ConnectAddr)[0], nil
+	default:
+		return "", errors.New("for a Unix connection, set connectAddr to the absolute PostgreSQL socket directory, for example /run/postgresql")
+	}
 }
 
 // nolint: revive

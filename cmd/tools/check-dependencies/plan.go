@@ -143,10 +143,21 @@ func planAPIRelease(ctx context.Context, branch string, modFile *modfile.File) (
 	if _, ok := tags[rel.baseTag]; !ok {
 		return plan, fmt.Errorf("base tag %s does not exist in %s", rel.baseTag, apiGoRepoSlug)
 	}
-	// Another cloud branch pinning the same commit, or a hand-made tag, can
-	// have claimed this one already. Either way it is not ours to move.
-	if _, ok := tags[rel.tag]; ok {
-		return plan, fmt.Errorf("tag %s already exists in %s on another commit", rel.tag, apiGoRepoSlug)
+	// The tag can be taken in two ways, and neither is ours to move. Usually
+	// api-go released later work as this tag after the pin was made, and the
+	// fix is to pin that release. Otherwise another cloud branch, or a person,
+	// tagged a commit this one does not lead to.
+	if tagSHA, ok := tags[rel.tag]; ok {
+		contains, err := tagContains(ctx, mod, tags, rel.tag, rel.rev)
+		if err != nil {
+			return plan, err
+		}
+		if contains {
+			return plan, fmt.Errorf("commit %s is already released as part of %s; pin %s@%s or later instead",
+				rel.rev, rel.tag, apiModulePath, rel.tag)
+		}
+		return plan, fmt.Errorf("tag %s already exists in %s on commit %.12s, which does not contain %s",
+			rel.tag, apiGoRepoSlug, tagSHA, rel.rev)
 	}
 
 	apiGoSHA, apiRef, err := resolveCommit(ctx, rel.rev)

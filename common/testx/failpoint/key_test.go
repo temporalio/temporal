@@ -1,7 +1,9 @@
 package failpoint_test
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -28,10 +30,52 @@ func (s *keySuite) TestSwitch() {
 		{name: "duplicate name", key: "test.switch", description: "test key"},
 		{name: "empty name", description: "test key"},
 		{name: "wildcard in the name", key: "test.*", description: "test key"},
+		{name: "uppercase in the name", key: "test.Upper", description: "test key"},
+		{name: "invalid character in the name", key: "test.dash-name", description: "test key"},
+		{name: "empty segment in the name", key: "test..empty", description: "test key"},
 		{name: "empty description", key: "test.undescribed"},
 	} {
 		s.Run(tc.name+" panics", func(s *keySuite) {
 			s.Panics(func() { failpoint.NewSwitch(tc.key, tc.description) })
+		})
+	}
+}
+
+func (s *keySuite) TestKeys() {
+	keys := failpoint.Keys()
+	s.True(slices.IsSortedFunc(keys, func(a, b failpoint.KeyInfo) int { return cmp.Compare(a.Name, b.Name) }))
+	for _, want := range []failpoint.KeyInfo{
+		{
+			Name:        "test.switch",
+			Description: "test key",
+			Class:       failpoint.KeyClassWildcard,
+			Kind:        failpoint.KeyKindSwitch,
+			Switch:      testSwitch,
+		},
+		{
+			Name:        "test.only",
+			Description: "test key",
+			Class:       failpoint.KeyClassExactOnly,
+			Kind:        failpoint.KeyKindSwitch,
+			Switch:      exactOnlySwitch,
+		},
+		{
+			Name:        "test.fault",
+			Description: "test fault key",
+			Class:       failpoint.KeyClassWildcard,
+			Kind:        failpoint.KeyKindFault,
+			Fault:       testFault,
+		},
+		{
+			Name:        "errrule.exactonly",
+			Description: "An ExactOnly fault key for rule tests.",
+			Class:       failpoint.KeyClassExactOnly,
+			Kind:        failpoint.KeyKindFault,
+			Fault:       exactOnlyFault,
+		},
+	} {
+		s.Run(want.Name, func(s *keySuite) {
+			s.Contains(keys, want)
 		})
 	}
 }

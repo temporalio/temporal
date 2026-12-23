@@ -6,12 +6,14 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -50,12 +52,15 @@ type (
 	// TODO(pri): after deprecating classic matcher, we can consolidate backlogCountHint
 	// and removeFromMatcher into a single *physicalTaskQueueManager field.
 	internalTask struct {
-		event            *genericTaskInfo // non-nil for activity or workflow task that's locally generated
-		query            *queryTaskInfo   // non-nil for a query task that's locally sync matched
-		nexus            *nexusTaskInfo   // non-nil for a nexus task that's locally sync matched
-		started          *startedTaskInfo // non-nil for a task received from a parent partition which is already started
-		namespace        namespace.Name
-		source           enumsspb.TaskSource
+		event     *genericTaskInfo // non-nil for activity or workflow task that's locally generated
+		query     *queryTaskInfo   // non-nil for a query task that's locally sync matched
+		nexus     *nexusTaskInfo   // non-nil for a nexus task that's locally sync matched
+		started   *startedTaskInfo // non-nil for a task received from a parent partition which is already started
+		namespace namespace.Name
+		source    enumsspb.TaskSource
+		// queueType is the type of the task queue this task is dispatched from, set with the
+		// limiters. Used to say which kind of task holds a concurrency slot.
+		queueType        enumspb.TaskQueueType
 		responseC        chan taskResponse // non-nil only where there is a caller waiting for response (sync match)
 		backlogCountHint func() int64
 		// forwardInfo contains information about forward source partition and versioning decisions made by it
@@ -295,6 +300,36 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
+}
+
+// SlotOwner implements fc.fcTask interface. A task with a CHASM component ref (e.g. a standalone
+// activity) is owned by that component. Otherwise an activity or workflow task is owned by its
+// workflow's scheduled event. Other tasks return nil: nobody could interpret their IDs.
+func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
+	if task.event == nil {
+		return nil
+	}
+	data := task.event.Data
+	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
+		// The namespace is the limiter's, so don't store it in every slot.
+		stripped, err := concurrency.StripComponentRefNamespace(refBytes)
+		if err != nil {
+			return nil
+		}
+		return &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_ComponentRef{ComponentRef: stripped}}
+	}
+	switch task.queueType {
+	case enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW:
+		return &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
+			WorkflowEvent: &taskqueuespb.SlotOwner_WorkflowEventOwner{
+				WorkflowId:       data.GetWorkflowId(),
+				RunId:            data.GetRunId(),
+				ScheduledEventId: data.GetScheduledEventId(),
+			},
+		}}
+	default:
+		return nil
+	}
 }
 
 func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {

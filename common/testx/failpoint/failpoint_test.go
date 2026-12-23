@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -24,6 +27,207 @@ type failpointSuite struct {
 
 func TestFailpointSuite(t *testing.T) {
 	parallelsuite.Run(t, &failpointSuite{})
+}
+
+func (s *failpointSuite) TestContextRegistries() {
+	base := s.Context()
+	s.Nil(failpoint.Registries(base))
+	s.Same(base, failpoint.WithRegistry(base, nil))
+
+	first, second, third := failpoint.NewRegistry(), failpoint.NewRegistry(), failpoint.NewRegistry()
+	parent := failpoint.WithRegistry(failpoint.WithRegistry(failpoint.WithRegistry(base, first), second), third)
+	left, right := failpoint.NewRegistry(), failpoint.NewRegistry()
+	leftCtx := failpoint.WithRegistry(parent, left)
+	rightCtx := failpoint.WithRegistry(parent, right)
+
+	registries := failpoint.Registries(leftCtx)
+	s.True(slices.Equal([]*failpoint.Registry{first, second, third, left}, registries))
+	registries[0] = nil
+	registries[3] = right
+
+	s.True(slices.Equal([]*failpoint.Registry{first, second, third, left}, failpoint.Registries(leftCtx)))
+	s.True(slices.Equal([]*failpoint.Registry{first, second, third, right}, failpoint.Registries(rightCtx)))
+	s.True(slices.Equal([]*failpoint.Registry{first, second, third}, failpoint.Registries(parent)))
+}
+
+func (s *failpointSuite) TestFromCtxMarker() {
+	marker := failpoint.FromCtx
+	s.Panics(func() { failpoint.WithRegistry(s.Context(), marker) })
+	s.Panics(func() { marker.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope) })
+	s.ErrorContains(marker.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+		Key:                   failpoint.KeyPattern(testSwitch.Name()),
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
+	}}}), "cannot set rules on FromCtx")
+	s.False(marker.Configured())
+}
+
+func (s *failpointSuite) TestExecuteWithoutRegistry() {
+	for _, tc := range []struct {
+		name     string
+		registry *failpoint.Registry
+		attach   bool
+	}{
+		{name: "FromCtx without attached registries", registry: failpoint.FromCtx},
+		{name: "nil registry with attached registries", attach: true},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			ctx := s.Context()
+			var observed *registryLookupContext
+			if tc.attach {
+				registry, fault := registryWithFailpoint(s.T(), testFault)
+				fault.Return(errBoom)
+				value := failpoint.New(testValue)
+				value.Return(openResult{Name: "injected"})
+				registry.Set(value, failpoint.AnyScope)
+				registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
+				observed = &registryLookupContext{Context: failpoint.WithRegistry(ctx, registry)}
+				ctx = observed
+			}
+
+			s.NoError(testFault.Fail(ctx, tc.registry))
+			s.NoError(testFault.FailWith(ctx, tc.registry, errBoom))
+			err, injected := testFault.Execute(ctx, tc.registry)
+			s.NoError(err)
+			s.False(injected)
+			err, injected = testFault.ExecuteWith(ctx, tc.registry, errBoom)
+			s.NoError(err)
+			s.False(injected)
+			value, injected := testValue.Execute(ctx, tc.registry)
+			s.Zero(value)
+			s.False(injected)
+			s.False(testSwitch.Trip(ctx, tc.registry))
+			if observed != nil {
+				s.Zero(observed.lookups)
+			}
+		})
+	}
+}
+
+type registryLookupContext struct {
+	context.Context
+	lookups int
+}
+
+func (c *registryLookupContext) Value(key any) any {
+	c.lookups++
+	return c.Context.Value(key)
+}
+
+func (s *failpointSuite) TestContextRegistryFault() {
+	first := failpoint.NewRegistry()
+	fp := failpoint.New(testFault)
+	fp.Return(errBoom)
+	first.Set(fp, tenant.Matches("acme"))
+	last, fallback := registryWithFailpoint(s.T(), testFault)
+	fallback.Return(errBang)
+	ctx := failpoint.WithScope(s.Context(), tenant.Is("acme"))
+	ctx = failpoint.WithRegistry(ctx, failpoint.NewRegistry())
+	ctx = failpoint.WithRegistry(ctx, first)
+	ctx = failpoint.WithRegistry(ctx, last)
+
+	s.ErrorIs(testFault.Fail(ctx, failpoint.FromCtx), errBoom)
+
+	fp.Return(nil)
+	err, injected := testFault.Execute(ctx, failpoint.FromCtx)
+	s.NoError(err)
+	s.True(injected)
+
+	fp.CallWith(func(_ context.Context, err error) error { return err })
+	s.ErrorIs(testFault.FailWith(ctx, failpoint.FromCtx, errBoom), errBoom)
+	err, injected = testFault.ExecuteWith(ctx, failpoint.FromCtx, errBoom)
+	s.ErrorIs(err, errBoom)
+	s.True(injected)
+	s.Zero(fallback.TotalFires())
+
+	s.ErrorIs(testFault.Fail(ctx, failpoint.FromCtx, tenant.Is("other")), errBang)
+	s.ErrorIs(testFault.Fail(ctx, last), errBang)
+	s.EqualValues(2, fallback.TotalFires())
+}
+
+func (s *failpointSuite) TestContextRegistryValueAndSwitch() {
+	first := failpoint.NewRegistry()
+	firstValue := failpoint.New(testValue)
+	firstValue.Return(openResult{Name: "first"})
+	first.Set(firstValue, tenant.Matches("acme"))
+	first.Set(failpoint.New(testSwitch).On(failpoint.Once), tenant.Matches("acme"))
+	last := failpoint.NewRegistry()
+	valueFallback := failpoint.New(testValue)
+	valueFallback.Return(openResult{Name: "last"})
+	switchFallback := failpoint.New(testSwitch).On()
+	last.Set(valueFallback, failpoint.AnyScope)
+	last.Set(switchFallback, failpoint.AnyScope)
+	ctx := failpoint.WithScope(s.Context(), tenant.Is("acme"))
+	ctx = failpoint.WithRegistry(failpoint.WithRegistry(ctx, first), last)
+
+	value, injected := testValue.Execute(ctx, failpoint.FromCtx)
+	s.Equal(openResult{Name: "first"}, value)
+	s.True(injected)
+	s.True(testSwitch.Trip(ctx, failpoint.FromCtx))
+	s.Zero(valueFallback.TotalFires())
+	s.Zero(switchFallback.TotalFires())
+
+	value, injected = testValue.Execute(ctx, failpoint.FromCtx, tenant.Is("other"))
+	s.Equal(openResult{Name: "last"}, value)
+	s.True(injected)
+	s.True(testSwitch.Trip(ctx, failpoint.FromCtx))
+	s.EqualValues(1, switchFallback.TotalFires())
+}
+
+func (s *failpointSuite) TestContextSwitchRuleDecidesWhenItDoesNotFire() {
+	for _, tc := range []struct {
+		name       string
+		activation float64
+		fire       float64
+	}{
+		{name: "inactive rule", activation: 0, fire: 1},
+		{name: "active rule with no fires", activation: 1, fire: 0},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			first := failpoint.NewRegistry()
+			s.NoError(first.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testSwitch.Name()),
+				ActivationProbability: tc.activation,
+				FireProbability:       tc.fire,
+				Faults:                []failpoint.Fault{{}},
+			}}}))
+			last := failpoint.NewRegistry()
+			fallback := failpoint.New(testSwitch).On()
+			last.Set(fallback, failpoint.AnyScope)
+			ctx := failpoint.WithRegistry(failpoint.WithRegistry(s.Context(), first), last)
+
+			s.False(testSwitch.Trip(ctx, failpoint.FromCtx))
+			s.Zero(fallback.TotalFires())
+		})
+	}
+}
+
+func (s *failpointSuite) TestCanceledContextRegistryHold() {
+	s.Synctest(func(s *failpointSuite) {
+		first, held := registryWithFailpoint(s.T(), testFault)
+		gate := held.Block()
+		last, fallback := registryWithFailpoint(s.T(), testFault)
+		fallback.Return(errBoom, failpoint.Once)
+		ctx, cancel := context.WithCancel(failpoint.WithRegistry(failpoint.WithRegistry(s.Context(), first), last))
+		defer cancel()
+
+		type outcome struct {
+			err      error
+			injected bool
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			err, injected := testFault.Execute(ctx, failpoint.FromCtx)
+			done <- outcome{err, injected}
+		}()
+		s.NoError(gate.WaitBlocked(s.Context()))
+		cancel()
+		got := s.Rcv(done)
+		s.ErrorIs(got.err, context.Canceled)
+		s.False(got.injected)
+		s.Zero(fallback.TotalFires())
+	})
 }
 
 func (s *failpointSuite) TestOnAndDisable() {
@@ -42,17 +246,235 @@ func (s *failpointSuite) TestTotalFires() {
 	fp := failpoint.New(testSwitch)
 	registry.Set(fp, failpoint.AnyScope)
 
-	s.False(testSwitch.Trip(registry), "a switch that is off does not trip")
+	s.False(testSwitch.Trip(s.Context(), registry), "a switch that is off does not trip")
 	s.Zero(fp.TotalFires())
 
 	fp.On()
-	s.True(testSwitch.Trip(registry))
-	s.True(testSwitch.Trip(registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
+	s.True(testSwitch.Trip(s.Context(), registry))
 	s.EqualValues(2, fp.TotalFires())
 
 	fp.Disable()
-	s.False(testSwitch.Trip(registry), "a switch that was disabled does not trip")
+	s.False(testSwitch.Trip(s.Context(), registry), "a switch that was disabled does not trip")
 	s.EqualValues(2, fp.TotalFires(), "disabling keeps the count")
+}
+
+func (s *failpointSuite) TestRecurrence() {
+	s.Run("Once with Return and Call", func(s *failpointSuite) {
+		for _, tc := range []struct {
+			name      string
+			configure func(*failpoint.Failpoint[error])
+		}{
+			{"return", func(fp *failpoint.Failpoint[error]) { fp.Return(errBoom, failpoint.Once) }},
+			{"call", func(fp *failpoint.Failpoint[error]) {
+				fp.Call(func(context.Context) error { return errBoom }, failpoint.Once)
+			}},
+			{"call with argument", func(fp *failpoint.Failpoint[error]) {
+				fp.CallWith(func(_ context.Context, err error) error { return err }, failpoint.Once)
+			}},
+		} {
+			s.Run(tc.name, func(s *failpointSuite) {
+				registry, fp := registryWithFailpoint(s.T(), testFault)
+				tc.configure(fp)
+				s.ErrorIs(testFault.FailWith(s.Context(), registry, errBoom), errBoom)
+				s.NoError(testFault.FailWith(s.Context(), registry, errBoom))
+				s.EqualValues(1, fp.TotalFires())
+			})
+		}
+
+		s.Run("rearm", func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			fp.Return(errBoom, failpoint.Once)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBoom)
+			s.NoError(testFault.Fail(s.Context(), registry))
+
+			fp.Return(errBang)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBang)
+			s.EqualValues(3, fp.TotalFires())
+		})
+	})
+
+	s.Run("Once with concurrent executions", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testSwitch)
+		fp.On(failpoint.Once)
+		const executions = 16
+		start := make(chan struct{})
+		results := make(chan bool, executions)
+		var wg sync.WaitGroup
+		for range executions {
+			wg.Go(func() {
+				<-start
+				results <- testSwitch.Trip(s.Context(), registry)
+			})
+		}
+		close(start)
+		s.Join(&wg)
+		close(results)
+
+		var trips int
+		for tripped := range results {
+			if tripped {
+				trips++
+			}
+		}
+		s.Equal(1, trips)
+		s.EqualValues(1, fp.TotalFires())
+		s.False(fp.IsOn())
+	})
+
+	s.Run("Times", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testFault)
+		fp.Return(errBoom, failpoint.Times(3))
+		for range 3 {
+			s.ErrorIs(testFault.Fail(s.Context(), registry), errBoom)
+		}
+		s.NoError(testFault.Fail(s.Context(), registry))
+		s.EqualValues(3, fp.TotalFires())
+	})
+
+	s.Run("Once with a hold", func(s *failpointSuite) {
+		for _, action := range []string{"block", "pause"} {
+			s.Run(action, func(s *failpointSuite) {
+				s.Synctest(func(s *failpointSuite) {
+					registry, fp := registryWithFailpoint(s.T(), testFault)
+					defer fp.Disable()
+					var waitBlocked func(context.Context) error
+					if action == "block" {
+						waitBlocked = fp.Block(failpoint.Once).WaitBlocked
+					} else {
+						fp.Pause(time.Minute, failpoint.Once)
+					}
+
+					first, second := make(chan error, 1), make(chan error, 1)
+					start := time.Now()
+					go func() { first <- testFault.Fail(s.Context(), registry) }()
+					synctest.Wait()
+					if waitBlocked != nil {
+						s.NoError(waitBlocked(s.Context()))
+					}
+					s.Empty(first)
+
+					go func() { second <- testFault.Fail(s.Context(), registry) }()
+					synctest.Wait()
+					s.Len(second, 1)
+					s.NoError(s.Rcv(second))
+					s.Empty(first)
+					s.EqualValues(1, fp.TotalFires())
+
+					if action == "block" {
+						fp.Disable()
+						synctest.Wait()
+						s.Len(first, 1)
+						s.NoError(s.Rcv(first))
+					} else {
+						s.NoError(s.Rcv(first))
+						s.Equal(time.Minute, time.Since(start))
+					}
+				})
+			})
+		}
+	})
+}
+
+func (s *failpointSuite) TestWhen() {
+	for _, tc := range []struct {
+		name      string
+		action    failpoint.Action
+		configure func(*failpoint.Failpoint[error], ...failpoint.Option)
+	}{
+		{
+			name:   "return",
+			action: failpoint.ActionReturn,
+			configure: func(fp *failpoint.Failpoint[error], opts ...failpoint.Option) {
+				fp.Return(errBoom, opts...)
+			},
+		},
+		{
+			name:   "call",
+			action: failpoint.ActionCall,
+			configure: func(fp *failpoint.Failpoint[error], opts ...failpoint.Option) {
+				fp.Call(func(context.Context) error { return errBoom }, opts...)
+			},
+		},
+		{
+			name:   "call with argument",
+			action: failpoint.ActionCall,
+			configure: func(fp *failpoint.Failpoint[error], opts ...failpoint.Option) {
+				fp.CallWith(func(_ context.Context, _ int) error { return errBoom }, opts...)
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			var events []failpoint.Event
+			defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events = append(events, event) })()
+			tc.configure(fp, failpoint.When(func(n int) bool { return n == 42 }), failpoint.Once)
+
+			s.NoError(testFault.FailWith(s.Context(), registry, 1))
+			s.NoError(testFault.FailWith(s.Context(), registry, "42"))
+			s.NoError(testFault.Fail(s.Context(), registry))
+			s.Zero(fp.TotalFires())
+			s.ErrorIs(testFault.FailWith(s.Context(), registry, 42), errBoom)
+			s.NoError(testFault.FailWith(s.Context(), registry, 42))
+			s.EqualValues(1, fp.TotalFires())
+
+			s.Equal([]failpoint.Event{
+				failpoint.Fire{
+					KeyName: testFault.Name(),
+					Action:  tc.action,
+					Err:     errBoom,
+				},
+			}, events)
+		})
+	}
+}
+
+func (s *failpointSuite) TestWhenOfActionConfiguredDuringExecution() {
+	registry, fp := registryWithFailpoint(s.T(), testFault)
+	fp.Return(errBoom, failpoint.Once)
+
+	// An execution that saw an action without predicates cannot claim a replacement that has them.
+	s.False(failpoint.ClaimAfter(registry, fp, 1, func() {
+		fp.Return(errBoom, failpoint.When(func(n int) bool { return n == 42 }), failpoint.Once)
+	}))
+	s.NoError(testFault.FailWith(s.Context(), registry, 1))
+	s.Zero(fp.TotalFires())
+	s.ErrorIs(testFault.FailWith(s.Context(), registry, 42), errBoom)
+}
+
+func (s *failpointSuite) TestPanic() {
+	value := struct{ code int }{code: 42}
+	s.Run("fault key repeats until disabled", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testFault)
+		fp.Panic(value)
+		for range 2 {
+			s.PanicsWithValue(value, func() { _ = testFault.Fail(s.Context(), registry) })
+		}
+		fp.Disable()
+		s.NoError(testFault.Fail(s.Context(), registry))
+		s.EqualValues(2, fp.TotalFires())
+	})
+	s.Run("switch panics once", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testSwitch)
+		fp.Panic(value, failpoint.Once)
+		s.PanicsWithValue(value, func() { testSwitch.Trip(s.Context(), registry) })
+		s.False(testSwitch.Trip(s.Context(), registry))
+		s.EqualValues(1, fp.TotalFires())
+	})
+	s.Run("rejected and spent panics fall through", func(s *failpointSuite) {
+		registry, general := registryWithFailpoint(s.T(), testFault)
+		general.Return(errBang)
+		scoped := failpoint.New(testFault)
+		registry.Set(scoped, tenant.Matches("acme"))
+		scoped.Panic(value, failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
+		s.Zero(scoped.TotalFires())
+		s.PanicsWithValue(value, func() { _ = testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")) })
+		s.ErrorIs(testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")), errBang)
+		s.EqualValues(1, scoped.TotalFires())
+	})
 }
 
 func (s *failpointSuite) TestFail() {
@@ -101,7 +523,7 @@ func (s *failpointSuite) TestFail() {
 
 func (s *failpointSuite) TestCall() {
 	s.Run("fault passes the execution context and ignores the argument", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
+		registry, fp := registryWithFailpoint(s.T(), testFault)
 		injected := errors.New("injected")
 		ctx := s.Context()
 		fp.Call(func(got context.Context) error {
@@ -112,7 +534,7 @@ func (s *failpointSuite) TestCall() {
 	})
 
 	s.Run("callbacks overlap and can delete their registration", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
+		registry, fp := registryWithFailpoint(s.T(), testFault)
 		injected := errors.New("injected")
 		ctx := s.Context()
 
@@ -162,7 +584,7 @@ func (s *failpointSuite) TestCallWith() {
 		},
 	} {
 		s.Run(tc.name, func(s *failpointSuite) {
-			registry, fp := registryWithFailpoint(testFault)
+			registry, fp := registryWithFailpoint(s.T(), testFault)
 			ctx := s.Context()
 			fp.CallWith(func(got context.Context, n int) error {
 				s.Same(ctx, got)
@@ -177,7 +599,7 @@ func (s *failpointSuite) TestCallWith() {
 	}
 
 	s.Run("different type panics", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
+		registry, fp := registryWithFailpoint(s.T(), testFault)
 		fp.CallWith(func(context.Context, int) error { return nil })
 		s.PanicsWithValue("failpoint: callback argument has type string, want int", func() {
 			_ = testFault.FailWith(s.Context(), registry, "21")
@@ -186,10 +608,21 @@ func (s *failpointSuite) TestCallWith() {
 }
 
 func (s *failpointSuite) TestBlock() {
+	s.Run("retired at configuration", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			fp := failpoint.New(testFault)
+			waitBlocked := fp.Block(failpoint.Times(0)).WaitBlocked
+			ctx, cancel := context.WithTimeout(s.Context(), time.Second)
+			defer cancel()
+			s.ErrorIs(waitBlocked(ctx), failpoint.ErrNotBlocked)
+			fp.Disable()
+		})
+	})
+
 	s.Run("wait before and after arrival", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
-			registry, fp := registryWithFailpoint(testFault)
-			waitBlocked := fp.Block()
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			waitBlocked := fp.Block().WaitBlocked
 			defer fp.Disable()
 
 			// The wait function waits until an execution arrives.
@@ -219,21 +652,6 @@ func (s *failpointSuite) TestBlock() {
 		})
 	})
 
-	s.Run("arrival wins over release", func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
-		ctx, cancel := context.WithCancel(s.Context())
-		cancel()
-		// Make arrival and release observable before the wait selects between them.
-		waitCtx := waitContext{s.Context(), func() {
-			s.ErrorIs(testFault.Fail(ctx, registry), context.Canceled)
-			fp.Disable()
-		}}
-		for range 32 {
-			waitBlocked := fp.Block()
-			s.NoError(waitBlocked(waitCtx))
-		}
-	})
-
 	for _, tc := range []struct {
 		name    string
 		release func(*failpoint.Failpoint[error], context.CancelFunc)
@@ -242,12 +660,12 @@ func (s *failpointSuite) TestBlock() {
 		{
 			name:    "disable before arrival",
 			release: func(fp *failpoint.Failpoint[error], _ context.CancelFunc) { fp.Disable() },
-			want:    failpoint.ErrNotBlocking,
+			want:    failpoint.ErrNotBlocked,
 		},
 		{
 			name:    "rearm before arrival",
 			release: func(fp *failpoint.Failpoint[error], _ context.CancelFunc) { fp.Block() },
-			want:    failpoint.ErrNotBlocking,
+			want:    failpoint.ErrNotBlocked,
 		},
 		{
 			name:    "context canceled",
@@ -259,7 +677,7 @@ func (s *failpointSuite) TestBlock() {
 			s.Synctest(func(s *failpointSuite) {
 				// A block that no execution arrives at.
 				fp := failpoint.New(testFault)
-				waitBlocked := fp.Block()
+				waitBlocked := fp.Block().WaitBlocked
 				defer fp.Disable()
 
 				// The wait function is called and keeps waiting.
@@ -275,34 +693,6 @@ func (s *failpointSuite) TestBlock() {
 			})
 		})
 	}
-}
-
-type waitContext struct {
-	context.Context
-	beforeDone func()
-}
-
-func (c waitContext) Done() <-chan struct{} {
-	c.beforeDone()
-	return c.Context.Done()
-}
-
-func (s *failpointSuite) TestBlockContext() {
-	s.Synctest(func(s *failpointSuite) {
-		registry, fp := registryWithFailpoint(testFault)
-		waitBlocked := fp.Block()
-		defer fp.Disable()
-		ctx, cancel := context.WithCancel(s.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- testFault.FailWith(ctx, registry, 21) }()
-		s.NoError(waitBlocked(s.Context()))
-		synctest.Wait()
-		s.Empty(done)
-
-		cancel()
-		s.ErrorIs(s.Rcv(done), context.Canceled)
-	})
 }
 
 func (s *failpointSuite) TestPause() {
@@ -333,7 +723,7 @@ func (s *failpointSuite) TestPause() {
 	} {
 		s.Run(tc.name, func(s *failpointSuite) {
 			s.Synctest(func(s *failpointSuite) {
-				registry, fp := registryWithFailpoint(testFault)
+				registry, fp := registryWithFailpoint(s.T(), testFault)
 				fp.Pause(tc.duration)
 				ctx, cancel := context.WithTimeout(s.Context(), tc.timeout)
 				defer cancel()
@@ -347,7 +737,7 @@ func (s *failpointSuite) TestPause() {
 
 	s.Run("each execution has its own pause", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
-			registry, fp := registryWithFailpoint(testFault)
+			registry, fp := registryWithFailpoint(s.T(), testFault)
 			fp.Pause(time.Minute)
 			start := time.Now()
 
@@ -368,6 +758,533 @@ func (s *failpointSuite) TestPause() {
 			s.Empty(second)
 			s.NoError(s.Rcv(second))
 			s.Equal(time.Minute+time.Second, time.Since(start))
+		})
+	})
+}
+
+func (s *failpointSuite) TestValueKey() {
+	injected := openResult{Name: "injected", Err: errBoom}
+
+	s.Run("no failpoint injects nothing", func(s *failpointSuite) {
+		registry, _ := registryWithFailpoint(s.T(), testValue)
+		value, ok := testValue.Execute(s.Context(), registry)
+		s.False(ok)
+		s.Zero(value)
+		value, ok = testValue.Execute(s.Context(), nil)
+		s.False(ok)
+		s.Zero(value)
+	})
+
+	s.Run("return and call inject a value", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testValue)
+		fp.Return(injected)
+		value, ok := testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		s.Equal(injected, value)
+
+		fp.Call(func(context.Context) openResult { return openResult{Name: "computed"} })
+		value, ok = testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		s.Equal(openResult{Name: "computed"}, value)
+		s.EqualValues(2, fp.TotalFires())
+	})
+
+	s.Run("once injects once", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testValue)
+		fp.Return(injected, failpoint.Once)
+		_, ok := testValue.Execute(s.Context(), registry)
+		s.True(ok)
+		_, ok = testValue.Execute(s.Context(), registry)
+		s.False(ok)
+	})
+
+	s.Run("the most specific scope decides", func(s *failpointSuite) {
+		registry, general := registryWithFailpoint(s.T(), testValue)
+		general.Return(openResult{Name: "general"})
+		scoped := failpoint.New(testValue)
+		scoped.Return(injected)
+		registry.Set(scoped, tenant.Matches("acme"))
+		value, ok := testValue.Execute(s.Context(), registry, tenant.Is("acme"))
+		s.True(ok)
+		s.Equal(injected, value)
+		value, ok = testValue.Execute(s.Context(), registry, tenant.Is("other"))
+		s.True(ok)
+		s.Equal(openResult{Name: "general"}, value)
+	})
+
+	s.Run("a hold lets the execution go on without a value", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testValue)
+			gate := fp.Block()
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := testValue.Execute(s.Context(), registry)
+				done <- ok
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.False(s.Rcv(done))
+
+			fp.Pause(time.Second)
+			_, ok := testValue.Execute(s.Context(), registry)
+			s.False(ok)
+		})
+	})
+
+	s.Run("a canceled context ends a hold without a value", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testValue)
+			waitBlocked := fp.Block().WaitBlocked
+			ctx, cancel := context.WithCancel(s.Context())
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := testValue.Execute(ctx, registry)
+				done <- ok
+			}()
+			s.NoError(waitBlocked(s.Context()))
+			cancel()
+			s.False(s.Rcv(done))
+		})
+	})
+
+	s.Run("a canceled hold does not consume a context fallback", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			first, held := registryWithFailpoint(s.T(), testValue)
+			gate := held.Block()
+			last, fallback := registryWithFailpoint(s.T(), testValue)
+			fallback.Return(injected, failpoint.Once)
+			ctx, cancel := context.WithCancel(failpoint.WithRegistry(failpoint.WithRegistry(s.Context(), first), last))
+			defer cancel()
+
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := testValue.Execute(ctx, failpoint.FromCtx)
+				done <- ok
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			cancel()
+			s.False(s.Rcv(done))
+			s.Zero(fallback.TotalFires())
+		})
+	})
+
+	s.Run("a panic panics", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testValue)
+		fp.Panic("boom")
+		s.PanicsWithValue("boom", func() { _, _ = testValue.Execute(s.Context(), registry) })
+	})
+
+	s.Run("a rule cannot name it", func(s *failpointSuite) {
+		spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{Key: testValue.Name(), ActivationProbability: new(1.0), FireProbability: new(1.0)}}}
+		_, err := spec.Resolve(nil, 0)
+		s.ErrorContains(err, "not declared")
+		_, known, found := strings.Cut(err.Error(), "declared keys:")
+		s.True(found)
+		s.NotContains(known, testValue.Name())
+	})
+
+	s.Run("it is declared but neither listed nor looked up", func(s *failpointSuite) {
+		for _, info := range failpoint.Keys() {
+			s.NotEqual(testValue.Name(), info.Name)
+		}
+		_, ok := failpoint.LookupKey(testValue.Name())
+		s.False(ok)
+	})
+}
+
+func (s *failpointSuite) TestFaultKeyExecute() {
+	s.Run("nothing injected", func(s *failpointSuite) {
+		registry, _ := registryWithFailpoint(s.T(), testFault)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+		err, fired = testFault.Execute(s.Context(), nil)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an injected nil error is injected", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testFault)
+		fp.Return(nil)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.NoError(err)
+		s.NoError(testFault.Fail(s.Context(), registry))
+	})
+
+	s.Run("a hold lets the call go on without an injection", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block()
+			type outcome struct {
+				injected bool
+				err      error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				err, injected := testFault.Execute(s.Context(), registry)
+				done <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.Equal(outcome{}, s.Rcv(done))
+
+			// An error that releases the execution is the outcome of the call. Fail returns it too.
+			go func() {
+				err, injected := testFault.Execute(s.Context(), registry)
+				done <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			got := s.Rcv(done)
+			s.True(got.injected)
+			s.ErrorIs(got.err, errBoom)
+			failed := make(chan error, 1)
+			go func() { failed <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(failed), errBoom)
+
+			// A context that ends while the call is held is no injection.
+			ended, cancel := context.WithCancel(s.Context())
+			canceled := make(chan outcome, 1)
+			go func() {
+				err, injected := testFault.Execute(ended, registry)
+				canceled <- outcome{injected, err}
+			}()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			cancel()
+			got = s.Rcv(canceled)
+			s.False(got.injected)
+			s.ErrorIs(got.err, context.Canceled)
+
+			fp.Pause(time.Second)
+			err, fired := testFault.Execute(s.Context(), registry)
+			s.False(fired)
+			s.NoError(err)
+		})
+	})
+
+	s.Run("an injected error", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testFault)
+		fp.Return(errBoom, failpoint.Once)
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		// The spent failpoint no longer fires.
+		err, fired = testFault.Execute(s.Context(), registry)
+		s.False(fired)
+		s.NoError(err)
+	})
+
+	s.Run("an argument for the callback", func(s *failpointSuite) {
+		registry, fp := registryWithFailpoint(s.T(), testFault)
+		fp.CallWith(func(_ context.Context, n int) error {
+			if n == 42 {
+				return errBoom
+			}
+			return nil
+		})
+		err, fired := testFault.ExecuteWith(s.Context(), registry, 42)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+		err, fired = testFault.ExecuteWith(s.Context(), registry, 1)
+		s.True(fired)
+		s.NoError(err)
+	})
+
+	s.Run("a rule", func(s *failpointSuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testFault.Name()),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Errors: []error{errBoom}}},
+			}},
+		}))
+		err, fired := testFault.Execute(s.Context(), registry)
+		s.True(fired)
+		s.ErrorIs(err, errBoom)
+	})
+}
+
+func (s *failpointSuite) TestGate() {
+	s.Run("releases one execution at a time", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+			events := make(chan failpoint.Event, 2)
+			defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events <- event })()
+
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			synctest.Wait()
+			s.EqualValues(2, fp.TotalFires())
+			for range 2 {
+				s.Equal(failpoint.Fire{KeyName: testFault.Name(), Action: failpoint.ActionBlock}, s.Rcv(events))
+			}
+			s.Empty(first)
+			s.Empty(second)
+
+			// The longest-waiting execution is released first, with the error that the test chose.
+			gate.UnblockOne(errBoom)
+			synctest.Wait()
+			s.Len(first, 1)
+			s.ErrorIs(s.Rcv(first), errBoom)
+			s.Empty(second)
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(second))
+		})
+	})
+
+	s.Run("the failpoint releases and waits on its current gate", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			s.ErrorIs(fp.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+			s.Rcv(fp.Blocked())
+			fp.UnblockOne(nil)
+
+			fp.Block()
+			defer fp.Disable()
+			held := fp.Blocked()
+			result := make(chan error, 1)
+			go func() { result <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(fp.WaitBlocked(s.Context()))
+			s.Rcv(held)
+			s.Empty(result)
+
+			fp.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(result), errBoom)
+
+			fp.Disable()
+			s.ErrorIs(fp.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("drops a canceled execution and disabling releases the rest", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			canceled, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			first := make(chan error, 1)
+			go func() { first <- testFault.Fail(canceled, registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			synctest.Wait()
+			s.Empty(first)
+			cancel()
+			s.ErrorIs(s.Rcv(first), context.Canceled)
+
+			// The canceled execution left the gate, so a release goes to the next one.
+			pending := make(chan error, 2)
+			for range 2 {
+				go func() { pending <- testFault.Fail(s.Context(), registry) }()
+			}
+			synctest.Wait()
+			gate.UnblockOne(errBang)
+			s.ErrorIs(s.Rcv(pending), errBang)
+			s.Empty(pending)
+
+			// Disabling releases the execution that is still held, and waiting for another ends at once.
+			fp.Disable()
+			s.NoError(s.Rcv(pending))
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("skips a canceled waiter still queued when releasing one", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block(failpoint.Times(2))
+			defer fp.Disable()
+
+			firstCtx, cancelFirst := context.WithCancel(s.Context())
+			defer cancelFirst()
+			resumeCtx, resumeFirst := context.WithCancel(s.Context())
+			defer resumeFirst()
+			firstQueued := make(chan struct{})
+			defer registry.OnEvent(func(ctx context.Context, _ failpoint.Event) {
+				if ctx == firstCtx {
+					// Pause after enqueueing so the first execution cannot remove itself on cancellation.
+					close(firstQueued)
+					<-resumeCtx.Done()
+				}
+			})()
+
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(firstCtx, registry) }()
+			s.Rcv(firstQueued)
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			synctest.Wait()
+			s.EqualValues(2, fp.TotalFires())
+
+			cancelFirst()
+			gate.UnblockOne(errBang)
+			s.ErrorIs(s.Rcv(second), errBang)
+			resumeFirst()
+			s.ErrorIs(s.Rcv(first), context.Canceled)
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("tells in a select when it holds an execution", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			// Nothing is held, so waiting ends with the context.
+			waitCtx, cancelWait := context.WithCancel(s.Context())
+			cancelWait()
+			s.ErrorIs(gate.WaitBlocked(waitCtx), context.Canceled)
+
+			// Blocked waits for the next arrival while nothing is held, and is closed at once while something is.
+			next := gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed with nothing held")
+			default:
+			}
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- testFault.Fail(s.Context(), registry) }()
+			s.Rcv(next)
+			s.Rcv(gate.Blocked())
+
+			// After a release, the gate holds nothing again until the next arrival.
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(first))
+			next = gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed after the release")
+			default:
+			}
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			s.Rcv(next)
+			fp.Disable()
+			s.NoError(s.Rcv(second))
+
+			// A gate of a disabled failpoint holds nothing for good, so waiting does not block.
+			s.Rcv(gate.Blocked())
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("falls through for an execution a When predicate rejects", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, general := registryWithFailpoint(s.T(), testFault)
+			general.Return(errBang)
+			scoped := failpoint.New(testFault)
+			registry.Set(scoped, tenant.Matches("acme"))
+			gate := scoped.Block(failpoint.Once, failpoint.When(func(arg int) bool { return arg == 42 }))
+			defer scoped.Disable()
+
+			s.ErrorIs(testFault.FailWith(s.Context(), registry, 1, tenant.Is("acme")), errBang)
+			s.Zero(scoped.TotalFires())
+
+			done := make(chan error, 1)
+			go func() { done <- testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			s.ErrorIs(testFault.FailWith(s.Context(), registry, 42, tenant.Is("acme")), errBang)
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(done))
+			s.EqualValues(1, scoped.TotalFires())
+		})
+	})
+
+	s.Run("an execution whose context ended before arrival leaves a once block armed", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block(failpoint.Once)
+			defer fp.Disable()
+
+			ended, cancel := context.WithCancel(s.Context())
+			cancel()
+			s.ErrorIs(testFault.Fail(ended, registry), context.Canceled)
+			s.Zero(fp.TotalFires())
+
+			// Nothing is held, so neither a wait nor a release finds the execution.
+			s.ErrorIs(gate.WaitBlocked(ended), context.Canceled)
+			next := gate.Blocked()
+			select {
+			case <-next:
+				s.FailNow("Blocked was closed by an execution that was never held")
+			default:
+			}
+			s.False(gate.UnblockOne(errBoom))
+
+			done := make(chan error, 1)
+			ctx := s.Context()
+			go func() { done <- testFault.Fail(ctx, registry) }()
+			s.NoError(gate.WaitBlocked(ctx))
+			s.True(gate.UnblockOne(errBoom))
+			s.ErrorIs(s.Rcv(done), errBoom)
+			s.EqualValues(1, fp.TotalFires())
+		})
+	})
+
+	s.Run("cancellation while held counts and retires a once block", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block(failpoint.Once)
+			ctx, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- testFault.Fail(ctx, registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+
+			cancel()
+			s.ErrorIs(s.Rcv(done), context.Canceled)
+			s.EqualValues(1, fp.TotalFires())
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+		})
+	})
+
+	s.Run("keeps no entry of an execution that panics before it is held", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block()
+			defer fp.Disable()
+
+			remove := registry.OnEvent(func(context.Context, failpoint.Event) { panic("handler") })
+			s.PanicsWithValue("handler", func() { _ = testFault.Fail(s.Context(), registry) })
+			remove()
+
+			// The stale entry would be held, and would take the release of the next execution.
+			ended, cancel := context.WithCancel(s.Context())
+			cancel()
+			s.ErrorIs(gate.WaitBlocked(ended), context.Canceled)
+			second := make(chan error, 1)
+			go func() { second <- testFault.Fail(s.Context(), registry) }()
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(errBoom)
+			s.ErrorIs(s.Rcv(second), errBoom)
+		})
+	})
+
+	s.Run("ends once a Once gate released its execution", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := registryWithFailpoint(s.T(), testFault)
+			gate := fp.Block(failpoint.Once)
+			defer fp.Disable()
+
+			done := make(chan error, 1)
+			go func() { done <- testFault.Fail(s.Context(), registry) }()
+			// The failpoint fired for the last time, but its execution is still held.
+			s.NoError(gate.WaitBlocked(s.Context()))
+			gate.UnblockOne(nil)
+			s.NoError(s.Rcv(done))
+
+			// Nothing can arrive any more, so waiting ends instead of waiting for ever.
+			s.ErrorIs(gate.WaitBlocked(s.Context()), failpoint.ErrNotBlocked)
+			s.Rcv(gate.Blocked())
 		})
 	})
 }
@@ -409,10 +1326,18 @@ func (s *failpointSuite) TestRelease() {
 					name:      "pause",
 					configure: func(fp *failpoint.Failpoint[error]) { fp.Pause(time.Hour) },
 				},
+				{
+					name:      "block once",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Block(failpoint.Once) },
+				},
+				{
+					name:      "pause once",
+					configure: func(fp *failpoint.Failpoint[error]) { fp.Pause(time.Hour, failpoint.Once) },
+				},
 			} {
 				s.Run(action.name, func(s *failpointSuite) {
 					s.Synctest(func(s *failpointSuite) {
-						registry, fp := registryWithFailpoint(testFault)
+						registry, fp := registryWithFailpoint(s.T(), testFault)
 						action.configure(fp)
 						defer fp.Disable()
 
@@ -623,7 +1548,7 @@ func (s *failpointSuite) TestTrip() {
 				return
 			}
 			registerAll()
-			s.Equal(tc.want, testSwitch.Trip(registry, tc.scope...))
+			s.Equal(tc.want, testSwitch.Trip(s.Context(), registry, tc.scope...))
 		})
 	}
 
@@ -633,11 +1558,11 @@ func (s *failpointSuite) TestTrip() {
 		other.On()
 		registry.Set(other, failpoint.AnyScope)
 
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 	})
 
 	s.Run("nil registry", func(s *failpointSuite) {
-		s.False(testSwitch.Trip(nil))
+		s.False(testSwitch.Trip(s.Context(), nil))
 	})
 }
 
@@ -646,8 +1571,8 @@ func (s *failpointSuite) TestNewDimensionPanicsOnEmptyName() {
 }
 
 func (s *failpointSuite) TestRecordMisses() {
-	registerFor := func(record bool) (*failpoint.Registry, *failpoint.SwitchFailpoint) {
-		registry := failpoint.NewRegistry()
+	registerFor := func(t testing.TB, record bool) (*failpoint.Registry, *failpoint.SwitchFailpoint) {
+		registry := failpointtest.NewRegistry(t)
 		fp := failpoint.New(testSwitch).On()
 		if record {
 			fp.RecordMisses()
@@ -661,33 +1586,33 @@ func (s *failpointSuite) TestRecordMisses() {
 	}
 
 	s.Run("remembers the scopes that no registration applies to, once each, in order", func(s *failpointSuite) {
-		registry, fp := registerFor(true)
+		registry, fp := registerFor(s.T(), true)
 		for _, id := range []string{"globex", "initech", "globex"} {
-			s.False(testSwitch.Trip(registry, tenant.Is(id)))
+			s.False(testSwitch.Trip(s.Context(), registry, tenant.Is(id)))
 		}
-		s.False(testSwitch.Trip(registry))
+		s.False(testSwitch.Trip(s.Context(), registry))
 		scopes, truncated := fp.MissedScopes()
 		s.Equal([]string{"tenant=globex", "tenant=initech", "no scope"}, scopes)
 		s.False(truncated)
 	})
 
 	s.Run("an execution that a registration applies to is not a miss", func(s *failpointSuite) {
-		registry, fp := registerFor(true)
-		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+		registry, fp := registerFor(s.T(), true)
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("acme")))
 		s.Empty(missed(fp))
 	})
 
 	s.Run("a registration without a matcher applies to every scope", func(s *failpointSuite) {
-		registry, fp := registerFor(true)
+		registry, fp := registerFor(s.T(), true)
 		registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
-		s.True(testSwitch.Trip(registry, tenant.Is("globex")))
+		s.True(testSwitch.Trip(s.Context(), registry, tenant.Is("globex")))
 		s.Empty(missed(fp))
 	})
 
 	s.Run("keeps at most 8 scopes", func(s *failpointSuite) {
-		registry, fp := registerFor(true)
+		registry, fp := registerFor(s.T(), true)
 		for i := range 20 {
-			testSwitch.Trip(registry, tenant.Is(fmt.Sprintf("other-%d", i)))
+			testSwitch.Trip(s.Context(), registry, tenant.Is(fmt.Sprintf("other-%d", i)))
 		}
 		got, truncated := fp.MissedScopes()
 		s.Len(got, 8)
@@ -697,9 +1622,9 @@ func (s *failpointSuite) TestRecordMisses() {
 	})
 
 	s.Run("is not truncated at exactly 8 distinct scopes", func(s *failpointSuite) {
-		registry, fp := registerFor(true)
+		registry, fp := registerFor(s.T(), true)
 		for i := range 16 {
-			testSwitch.Trip(registry, tenant.Is(fmt.Sprintf("other-%d", i%8)))
+			testSwitch.Trip(s.Context(), registry, tenant.Is(fmt.Sprintf("other-%d", i%8)))
 		}
 		got, truncated := fp.MissedScopes()
 		s.Len(got, 8)
@@ -707,16 +1632,14 @@ func (s *failpointSuite) TestRecordMisses() {
 	})
 
 	s.Run("records nothing unless asked", func(s *failpointSuite) {
-		registry, fp := registerFor(false)
-		s.False(testSwitch.Trip(registry, tenant.Is("globex")))
+		registry, fp := registerFor(s.T(), false)
+		s.False(testSwitch.Trip(s.Context(), registry, tenant.Is("globex")))
 		s.Empty(missed(fp))
 	})
 }
 
-// Not in failpointSuite because testing.AllocsPerRun cannot run in parallel with other tests.
-//
-//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
-func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
+// AllocsPerRun requires a sequential test.
+func (s *failpointSuite) TestTripWithoutMatchDoesNotAllocate(parallelsuite.Sequential) {
 	other := failpoint.New(failpoint.UndeclaredSwitch("test.other"))
 	other.On()
 	populated := failpoint.NewRegistry()
@@ -739,11 +1662,49 @@ func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
 			registry: populated,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		s.RunSequential(tc.name, func(s *failpointSuite) {
+			ctx := s.Context()
 			allocs := testing.AllocsPerRun(100, func() {
-				_ = testSwitch.Trip(tc.registry, tenant.Is("acme"), region.Is("eu"))
+				_ = testSwitch.Trip(ctx, tc.registry, tenant.Is("acme"), region.Is("eu"))
 			})
-			require.Zero(t, allocs)
+			s.Zero(allocs)
 		})
 	}
+}
+
+func BenchmarkExecuteNilRegistry(b *testing.B) {
+	ctx := b.Context()
+	for b.Loop() {
+		_, _ = testFault.Execute(ctx, nil)
+	}
+}
+
+func BenchmarkExecuteExplicit(b *testing.B) {
+	registry, fp := registryWithFailpoint(b, testFault)
+	fp.Return(errBoom)
+	ctx := b.Context()
+	for b.Loop() {
+		_, _ = testFault.Execute(ctx, registry)
+	}
+}
+
+func BenchmarkExecuteFromCtx(b *testing.B) {
+	registry, fp := registryWithFailpoint(b, testFault)
+	fp.Return(errBoom)
+	ctx := failpoint.WithRegistry(b.Context(), registry)
+	for b.Loop() {
+		_, _ = testFault.Execute(ctx, failpoint.FromCtx)
+	}
+}
+
+func (s *failpointSuite) TestFromCtxSwitchIsDecidedByTheFirstRegistryThatApplies() {
+	first, last := failpoint.NewRegistry(), failpoint.NewRegistry()
+	first.Set(failpoint.New(testSwitch), failpoint.AnyScope) // applies and is off
+	fallback := failpoint.New(testSwitch).On()
+	last.Set(fallback, failpoint.AnyScope)
+	ctx := failpoint.WithRegistry(failpoint.WithRegistry(s.Context(), first), last)
+
+	s.False(testSwitch.Trip(ctx, failpoint.FromCtx), "a switch that applies decides, even when it is off")
+	s.Zero(fallback.TotalFires())
+	s.True(testSwitch.Trip(ctx, last), "the later registry alone still turns it on")
 }

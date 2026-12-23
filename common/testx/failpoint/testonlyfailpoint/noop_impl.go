@@ -4,45 +4,27 @@ package testonlyfailpoint
 
 import "go.temporal.io/testx/failpoint"
 
-// Enabled is false without the test_dep build tag: see Enabled in test_impl.go.
+// Enabled is false without the test_dep build tag. See Enabled in test_impl.go.
 const Enabled = false
 
-// TestHooks (in production mode) is an empty struct just so the build works.
-// See TestHooks in test_impl.go.
+// Get looks up the value of a legacy test-only failpoint. Without test_dep it always returns
+// the zero value and false, allowing the compiler to remove the call when it is inlined.
 //
-// TestHooks are an inherently unclean way of writing tests. They require mixing test-only
-// concerns into production code. In general you should prefer other ways of writing tests
-// wherever possible, and only use TestHooks sparingly, as a last resort.
-type TestHooks struct{}
-
-// NewTestHooks returns an empty registry.
-func NewTestHooks() TestHooks {
-	return TestHooks{}
-}
-
-// NewTestHooksOn returns an empty registry: in production mode there are no hooks.
-func NewTestHooksOn(*failpoint.Registry) TestHooks {
-	return TestHooks{}
-}
-
-// Get gets the value of a test hook. In production mode it always returns the zero value and
-// false, which hopefully the compiler will inline and remove the hook as dead code.
-//
-// TestHooks should be used very sparingly, see comment on TestHooks.
-func Get[T any, S any](_ TestHooks, _ Key[T, S], _ S) (T, bool) {
+// Use test-only failpoints sparingly. See the package documentation.
+func Get[T any, S any](_ *failpoint.Registry, _ Key[T, S], _ S) (T, bool) {
 	var zero T
 	return zero, false
 }
 
-// Call calls a func() hook if present.
+// CallLegacy does nothing without test_dep. With the tag it invokes the registered callback, if present.
 //
-// TestHooks should be used very sparingly, see comment on TestHooks.
-func Call[S any](_ TestHooks, _ Key[func(), S], _ S) {}
+// Use test-only failpoints sparingly. See the package documentation.
+func CallLegacy[S any](_ *failpoint.Registry, _ Key[func(), S], _ S) {}
 
-// Set is only to be used by test code together with the test_dep build tag.
-func Set[T any, S any](_ TestHooks, _ Key[T, S], _ T, _ S) func() {
-	//nolint:forbidigo // Setting a hook without test_dep is a test configuration error.
-	panic("testonlyfailpoint.Set called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+// Set requires the test_dep build tag to register a legacy test-only failpoint.
+func Set[T any, S any](_ *failpoint.Registry, _ Key[T, S], _ T, _ S) func() {
+	//nolint:forbidigo // Setting a test-only failpoint without test_dep is a test configuration error.
+	panic("testonlyfailpoint.Set requires test-only failpoints. Run `go test` with -tags=test_dep")
 }
 
 // NewKey returns a key that is ignored in production mode.
@@ -50,23 +32,24 @@ func NewKey[T any, S any]() Key[T, S] {
 	return Key[T, S]{}
 }
 
-// Hook is an empty stub in production mode. NewHook and its methods are only available with -tags=test_dep.
+// Hook is a legacy test-only failpoint registration stub without test_dep. NewHook and the Hook methods
+// require the tag.
 type Hook struct{}
 
-// NewHook requires the test_dep build tag.
+// NewHook requires the test_dep build tag to bind a legacy test-only failpoint key to a value.
 func NewHook[T any, S any](_ Key[T, S], _ T) Hook {
-	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testonlyfailpoint.NewHook called but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+	//nolint:forbidigo // Using a test-only failpoint without test_dep is a test configuration error.
+	panic("testonlyfailpoint.NewHook requires test-only failpoints. Run `go test` with -tags=test_dep")
 }
 
-// Scope requires the test_dep build tag.
-func (h Hook) Scope() ScopeType {
-	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testonlyfailpoint.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+// ScopeOf requires the test_dep build tag.
+func (h Hook) ScopeOf() any {
+	//nolint:forbidigo // Using a test-only failpoint without test_dep is a test configuration error.
+	panic("testonlyfailpoint.Hook requires test-only failpoints. Run `go test` with -tags=test_dep")
 }
 
 // Apply requires the test_dep build tag.
-func (h Hook) Apply(_ TestHooks, _ any) func() {
-	//nolint:forbidigo // Using a hook without test_dep is a test configuration error.
-	panic("testonlyfailpoint.Hook used but TestHooks are not enabled: use -tags=test_dep when running `go test`")
+func (h Hook) Apply(_ *failpoint.Registry, _ any) func() {
+	//nolint:forbidigo // Using a test-only failpoint without test_dep is a test configuration error.
+	panic("testonlyfailpoint.Hook requires test-only failpoints. Run `go test` with -tags=test_dep")
 }

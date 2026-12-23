@@ -62,7 +62,7 @@ func (s *MatcherDataSuite) SetupTest() {
 	rateLimitManager.Start()
 	s.rateLimitedCount.Store(0)
 	s.fcr = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
-	s.fcm = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcr)
+	s.fcm = newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimitManager, s.fcr, dynamicconfig.GetBoolPropertyFn(false))
 	s.md = newMatcherData(
 		cfg,
 		logger,
@@ -1182,7 +1182,7 @@ func FuzzMatcherData(f *testing.F) {
 			logger,
 			ts,
 			true,
-			newFCManager(taskQueue.RootPartition(), rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))),
+			newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)),
 			func(syncMatchOutcome) {},
 		)
 

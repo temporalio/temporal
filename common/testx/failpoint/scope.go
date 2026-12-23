@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -24,8 +25,13 @@ func NewDimension(name string) Dimension {
 	return Dimension{name: name}
 }
 
+// Name returns the name of the dimension, which scopes and requests use to refer to it.
+func (d Dimension) Name() string {
+	return d.name
+}
+
 // Is returns the value that a call site reports for the dimension. The value can be of any
-// string-based type, such as a namespace ID, and is compared as a string.
+// string-based type, such as a tenant ID, and is compared as a string.
 func (d Dimension) Is[V ~string](value V) ScopeValue {
 	return ScopeValue{dimension: d, value: string(value)}
 }
@@ -83,6 +89,17 @@ func contextScope(ctx context.Context) Scope {
 func scopeWithContext(ctx context.Context, explicit Scope) Scope {
 	ambient := contextScope(ctx)
 	if len(ambient) == 0 {
+		if len(explicit) <= 1 {
+			return explicit
+		}
+		// The common case with distinct dimensions needs no copy.
+		for i, value := range explicit {
+			if slices.ContainsFunc(explicit[:i], func(prior ScopeValue) bool {
+				return prior.dimension == value.dimension
+			}) {
+				return mergeScope(nil, explicit)
+			}
+		}
 		return explicit
 	}
 	if len(explicit) == 0 {
@@ -150,6 +167,31 @@ func (m Matcher) And(other Matcher) Matcher {
 	conditions = append(conditions, left...)
 	conditions = append(conditions, right...)
 	return Matcher{conditions: conditions}
+}
+
+// MatchScope builds a matcher from named dimensions and nonempty values. Unknown names and
+// multiple names for the same dimension are rejected.
+func MatchScope(scope map[string]string, dimensions map[string]Dimension) (Matcher, error) {
+	var matcher Matcher
+	// Sort the names so the first validation error is deterministic.
+	for _, name := range slices.Sorted(maps.Keys(scope)) {
+		dimension, ok := dimensions[name]
+		if !ok {
+			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
+				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
+		}
+		if dimension == (Dimension{}) {
+			return Matcher{}, fmt.Errorf("scope dimension %q maps to the zero dimension", name)
+		}
+		value := scope[name]
+		if value == "" {
+			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
+		}
+		if !matcher.addCondition(dimension.Is(value)) {
+			return Matcher{}, fmt.Errorf("scope dimension %q repeats the dimension of another entry", name)
+		}
+	}
+	return matcher, nil
 }
 
 // addCondition keeps conditions sorted by dimension for value equality. It returns false for a
