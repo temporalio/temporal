@@ -185,21 +185,34 @@ func (s *collectionSuite) TestGetDurationProperty() {
 		{"float64 fractional seconds", float64(8_000_000_000.000001), 8_000_000_000*time.Second + 1024*time.Nanosecond},
 		{"minimum whole seconds", int64(-9_223_372_036), -9_223_372_036 * time.Second},
 		{"maximum whole seconds", uint64(9_223_372_036), 9_223_372_036 * time.Second},
-		{"minimum float nanoseconds", -floatBoundary, time.Duration(math.MinInt64)},
+		{"first float above the lower bound", math.Nextafter(-floatBoundary, 0), time.Duration(math.MinInt64 + 1024)},
 	} {
 		s.Run(tt.name, func() {
 			s.client.SetValue(testGetDurationPropertyKey, tt.input)
 			s.Require().Equal(tt.want, value())
 		})
 	}
-	for _, overflowing := range []any{
-		int64(-9_223_372_037), int64(9_223_372_037), uint64(9_223_372_037), uint64(math.MaxUint64),
-		float32(18_446_744_074), floatBoundary, math.Nextafter(-floatBoundary, math.Inf(-1)),
-		math.NaN(), math.Inf(-1), math.Inf(1),
+	for _, tt := range []struct {
+		name  string
+		input any
+	}{
+		{"signed integer below minimum", int64(-9_223_372_037)},
+		{"signed integer above maximum", int64(9_223_372_037)},
+		{"unsigned integer above maximum", uint64(9_223_372_037)},
+		{"unsigned integer that cannot fit in int64", uint64(math.MaxUint64)},
+		{"float32 above maximum", float32(18_446_744_074)},
+		{"float64 at upper limit", floatBoundary},
+		{"float64 rounds to lower limit", -floatBoundary},
+		{"float64 below lower limit", math.Nextafter(-floatBoundary, math.Inf(-1))},
+		{"NaN", math.NaN()},
+		{"negative infinity", math.Inf(-1)},
+		{"positive infinity", math.Inf(1)},
 	} {
-		s.Require().ErrorContains(setting.Validate(overflowing), "invalid duration", "value %v", overflowing)
-		s.client.SetValue(testGetDurationPropertyKey, overflowing)
-		s.Equal(time.Second, value(), "value %v", overflowing)
+		s.Run(tt.name, func() {
+			s.Require().ErrorContains(setting.Validate(tt.input), "invalid duration")
+			s.client.SetValue(testGetDurationPropertyKey, tt.input)
+			s.Require().Equal(time.Second, value())
+		})
 	}
 }
 

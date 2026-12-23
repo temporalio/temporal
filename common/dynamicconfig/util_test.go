@@ -242,6 +242,8 @@ func TestConvertTaskDLQErrorRuleMinDelay(t *testing.T) {
 		{name: "zero seconds", value: 0},
 		{name: "integer seconds", value: 2, want: 2 * time.Second},
 		{name: "fractional seconds", value: 1.5, want: 1500 * time.Millisecond},
+		{name: "fractional float64 seconds retain milliseconds", value: 1.001, want: 1001 * time.Millisecond},
+		{name: "fractional float32 seconds retain one nanosecond", value: float32(1e-9), want: time.Nanosecond},
 		{name: "string with units", value: "5h", want: 5 * time.Hour},
 		{name: "integer overflow", value: overflowingSeconds, wantErr: true},
 		{name: "unsigned overflow", value: uint64(overflowingSeconds), wantErr: true},

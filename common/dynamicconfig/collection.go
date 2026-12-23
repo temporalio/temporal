@@ -718,8 +718,8 @@ func convertDuration(val any) (time.Duration, error) {
 
 func durationFromFloatSeconds(seconds float64) (time.Duration, error) {
 	nanos := seconds * float64(time.Second)
-	// The upper bound is exclusive because float64 cannot represent MaxInt64.
-	if nanos >= -durationNanosLimit && nanos < durationNanosLimit {
+	// Multiplying by time.Second can round an out-of-range negative value to -durationNanosLimit.
+	if nanos > -durationNanosLimit && nanos < durationNanosLimit {
 		return time.Duration(nanos), nil
 	}
 	return 0, fmt.Errorf("invalid duration %v: seconds out of range", seconds)

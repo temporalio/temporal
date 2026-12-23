@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/mitchellh/mapstructure"
@@ -72,7 +73,7 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 			Result:      &rules,
 			ErrorUnused: true,
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
-				mapstructureHookDuration,
+				mapstructureHookDLQRuleMinDelay,
 				mapstructureHookDLQRuleExpiryTime,
 				mapstructureHookCheckedInteger,
 				mapstructureHookProtoEnumNames,
@@ -91,6 +92,24 @@ func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
 		rule.errorPatternRegexp, rule.compileErr = compileDLQErrorPattern(rule.ErrorPattern)
 	}
 	return rules, nil
+}
+
+func mapstructureHookDLQRuleMinDelay(from, to reflect.Type, data any) (any, error) {
+	if to != durationType {
+		return data, nil
+	}
+
+	// DLQ rules interpret floating-point delays as decimal seconds.
+	var seconds string
+	switch v := data.(type) {
+	case float32:
+		seconds = strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case float64:
+		seconds = strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return mapstructureHookDuration(from, to, data)
+	}
+	return time.ParseDuration(seconds + "s")
 }
 
 func mapstructureHookDLQRuleExpiryTime(from, to reflect.Type, data any) (any, error) {
