@@ -32,4 +32,4 @@ require (
 
 replace go.temporal.io/server => ../..
 
-replace go.temporal.io/sdk => go.temporal.io/sdk v1.42.0
+replace go.temporal.io/sdk => go.temporal.io/sdk v1.53.0
