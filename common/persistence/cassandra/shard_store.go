@@ -35,6 +35,8 @@ const (
 		`and visibility_ts = ? ` +
 		`and task_id = ? ` +
 		`IF range_id = ?`
+
+	templateUpdateShardIfShardQuery = templateUpdateShardQuery + ` and shard = ?`
 )
 
 type (
@@ -120,7 +122,8 @@ func (d *ShardStore) UpdateShard(
 	ctx context.Context,
 	request *p.InternalUpdateShardRequest,
 ) error {
-	query := d.Session.Query(templateUpdateShardQuery,
+	template := templateUpdateShardQuery
+	args := []any{
 		request.ShardInfo.Data,
 		request.ShardInfo.EncodingType.String(),
 		request.RangeID,
@@ -132,7 +135,12 @@ func (d *ShardStore) UpdateShard(
 		defaultVisibilityTimestamp,
 		rowTypeShardTaskID,
 		request.PreviousRangeID,
-	).WithContext(ctx)
+	}
+	if request.PreviousShardInfo != nil {
+		template = templateUpdateShardIfShardQuery
+		args = append(args, request.PreviousShardInfo.Data)
+	}
+	query := d.Session.Query(template, args...).WithContext(ctx)
 
 	previous := make(map[string]any)
 	applied, err := query.MapScanCAS(previous)
@@ -141,6 +149,12 @@ func (d *ShardStore) UpdateShard(
 	}
 
 	if !applied {
+		if rangeID, ok := previous["range_id"].(int64); ok && rangeID == request.PreviousRangeID {
+			return &p.ConditionFailedError{
+				Msg: fmt.Sprintf("Failed to update shard %v: shard info changed at range ID %v",
+					request.ShardID, request.PreviousRangeID),
+			}
+		}
 		var columns []string
 		for k, v := range previous {
 			columns = append(columns, fmt.Sprintf("%s=%v", k, v))

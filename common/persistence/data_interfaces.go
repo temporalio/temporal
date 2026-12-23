@@ -187,12 +187,17 @@ type (
 	// GetOrCreateShardResponse is the response to GetOrCreateShard
 	GetOrCreateShardResponse struct {
 		ShardInfo *persistencespb.ShardInfo
+		// ShardInfoBlob is ShardInfo as serialized in the store.
+		ShardInfoBlob *commonpb.DataBlob
 	}
 
 	// UpdateShardRequest  is used to update shard information
 	UpdateShardRequest struct {
 		ShardInfo       *persistencespb.ShardInfo
 		PreviousRangeID int64
+		// PreviousShardInfo is optional. When set, the update applies only if the stored shard info data equals
+		// its data, and fails with ConditionFailedError otherwise.
+		PreviousShardInfo *commonpb.DataBlob
 	}
 
 	// AssertShardOwnershipRequest is used to assert shard ownership
