@@ -24,5 +24,6 @@ func newElasticsearchVisibilityStore(
 		managerConfig.EnableManualPagination,
 		params.MetricsHandler,
 		params.Logger,
+		elasticsearch.WithNamespaceFirstListSort(managerConfig.EnableNamespaceFirstListSort),
 	)
 }
