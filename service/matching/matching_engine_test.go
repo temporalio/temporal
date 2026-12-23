@@ -8620,6 +8620,80 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.Same(t, pm, loaded(ctx, tv, taskType))
 		})
 	}
+
+	// An add admitted just before the drain started, and written only after the drain first checked the backlog, is
+	// drained before the queue unloads, instead of being left on a queue nothing reads again.
+	s.Run("late add", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.testHooks = testhooks.NewTestHooks()
+		s.matchingEngine.Start()
+		defer func() { s.matchingEngine.testHooks = testhooks.NewTestHooks() }()
+		admitted := make(chan struct{})
+		drained := make(chan struct{})
+		addDone := make(chan struct{})
+		// The add pauses once admitted, until the drain found the queue empty or has checked it a few times.
+		testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSessionWorkerQueueTaskAdmitted, func() {
+			close(admitted)
+			select {
+			case <-drained:
+			case <-time.After(3 * time.Second):
+			}
+		}, s.ns.ID())
+		// A drained queue unloads only once the add has returned.
+		testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSessionWorkerQueueDrained, func() {
+			close(drained)
+			<-addDone
+		}, s.ns.ID())
+		unbound := make(chan struct{})
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+				close(unbound)
+				return &historyservice.UnbindSessionResponse{}, nil
+			}).MaxTimes(1)
+
+		var addErr error
+		go func() {
+			defer close(addDone)
+			addErr = addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		}()
+		<-admitted
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+		<-addDone
+		require.NoError(t, addErr)
+		select {
+		case <-unbound:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the late task was never drained")
+		}
+		await.RequireTrue(t, func() bool { return loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, await.PollFixed(50*time.Millisecond))
+	})
+
+	// A drained queue takes tasks again once it unloads: a worker that was only paused polls with the same key, and its
+	// workflows must bind to it as before. This guards against making the drain's refusal outlive the queue.
+	s.Run("reopens after reload", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.Start()
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+		await.RequireTrue(t, func() bool { return loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, await.PollFixed(50*time.Millisecond))
+
+		require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		require.NotNil(t, loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY), "the added task reloaded the queue")
+	})
 }
 
 // TestQueryWorkflowStickyWithoutSessionDirective tests that a sticky query for a workflow that is not bound to a worker

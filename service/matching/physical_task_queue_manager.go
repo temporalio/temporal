@@ -910,6 +910,11 @@ func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause un
 
 func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
 	backlogDrained := func() bool {
+		// Adds are checked first: an add not counted here was either refused by the drain or wrote its task before the
+		// backlog check below reads it.
+		if c.partitionMgr.addsInFlight.Load() > 0 {
+			return false
+		}
 		for _, status := range c.backlogMgr.InternalStatus() {
 			if !status.GetBacklogDrained() {
 				return false
