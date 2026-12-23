@@ -1,11 +1,20 @@
 package set
 
 import (
+	"errors"
 	"fmt"
+	"reflect"
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 )
+
+// Value is a type that a Set can store: a Go primitive type other than floating-point and complex numbers, whose
+// equality is unreliable because NaN is not equal to itself, and uintptr.
+type Value interface {
+	bool | string | int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64
+}
 
 type Mutation[K comparable] struct {
 	Add    []K
@@ -27,18 +36,15 @@ type Set[K comparable] interface {
 
 var _ Set[string] = (*set[string])(nil)
 
-// set stores every value in one node, so each change rewrites the whole set. Only strings are supported for now.
-// Supporting another primitive type means converting it to and from bytes in encode and decode, and registering its
-// set type.
+// set stores every value in one node, so each change rewrites the whole set.
 type set[K comparable] struct {
 	chasm.UnimplementedComponent
 	*setpb.SetState
 }
 
-// NewStringSet returns an empty set of strings. Only registered set types can be stored, so there is one
-// constructor per type.
-func NewStringSet() Set[string] {
-	return newSet[string]()
+// New returns an empty set. The library registers a set type for every Value type.
+func New[K Value]() Set[K] {
+	return newSet[K]()
 }
 
 func newSet[K comparable]() *set[K] {
@@ -96,22 +102,65 @@ func (s *set[K]) Read(_ chasm.Context) ([]K, error) {
 	return values, nil
 }
 
-// encode returns the bytes stored for value.
+// encode returns the bytes stored for value: a string's bytes, one byte for a bool, and a varint for an integer.
 func encode[K comparable](value K) ([]byte, error) {
-	switch v := any(value).(type) {
-	case string:
-		return []byte(v), nil
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.String:
+		return []byte(v.String()), nil
+	case reflect.Bool:
+		if v.Bool() {
+			return []byte{1}, nil
+		}
+		return []byte{0}, nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return protowire.AppendVarint(nil, protowire.EncodeZigZag(v.Int())), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return protowire.AppendVarint(nil, v.Uint()), nil
+	default:
+		return nil, fmt.Errorf("set values of type %T are not supported", value)
 	}
-	return nil, fmt.Errorf("set values of type %T are not supported", value)
 }
 
 // decode returns the value stored as data.
 func decode[K comparable](data []byte) (K, error) {
 	var value K
-	switch v := any(&value).(type) {
-	case *string:
-		*v = string(data)
-		return value, nil
+	v := reflect.ValueOf(&value).Elem()
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(string(data))
+	case reflect.Bool:
+		if len(data) != 1 || data[0] > 1 {
+			return value, invalidValueError(value)
+		}
+		v.SetBool(data[0] == 1)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := decodeVarint(data)
+		i := protowire.DecodeZigZag(n)
+		if err != nil || v.OverflowInt(i) {
+			return value, invalidValueError(value)
+		}
+		v.SetInt(i)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := decodeVarint(data)
+		if err != nil || v.OverflowUint(n) {
+			return value, invalidValueError(value)
+		}
+		v.SetUint(n)
+	default:
+		return value, fmt.Errorf("set values of type %T are not supported", value)
 	}
-	return value, fmt.Errorf("set values of type %T are not supported", value)
+	return value, nil
+}
+
+func decodeVarint(data []byte) (uint64, error) {
+	n, length := protowire.ConsumeVarint(data)
+	if length != len(data) {
+		return 0, errors.New("invalid varint")
+	}
+	return n, nil
+}
+
+func invalidValueError(value any) error {
+	return fmt.Errorf("stored set value is not a valid %T", value)
 }
