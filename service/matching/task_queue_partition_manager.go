@@ -84,6 +84,9 @@ type (
 		throttledLogger            log.ThrottledLogger
 		matchingClient             matchingservice.MatchingServiceClient
 		metricsHandler             metrics.Handler // namespace/taskqueue tagged metric scope
+		// addsInFlight counts the AddTask calls on this sticky partition that have not returned, so a drain waits for
+		// the adds it did not refuse.
+		addsInFlight atomic.Int64
 		// TODO(stephanos): move cache out of partition manager
 		cache cache.Cache // non-nil for root-partition
 
@@ -490,12 +493,18 @@ func (pm *taskQueuePartitionManagerImpl) AddTask(
 	if err := pm.checkPartitionCounts(ctx, true); err != nil {
 		return "", false, err
 	}
-	// TODO (Shivam): an add that passed this check just before a drain started can commit after the drain found the
-	// backlog empty and unloaded the partition, leaving the task on a queue nobody loads. Re-checking the flag after the
-	// spool closes it.
+	// Counted before the draining check, so a drain that misses this add's count sees its task in the backlog instead.
+	// Only sticky partitions are drained.
+	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		pm.addsInFlight.Add(1)
+		defer pm.addsInFlight.Add(-1)
+	}
 	if pm.sessionWorkerQueueDraining.Load() {
 		// The queue's worker is dead: History sends the task to the normal queue instead.
 		return "", false, serviceerrors.NewStickyWorkerUnavailable()
+	}
+	if testhooks.Enabled {
+		testhooks.CallLegacy(pm.engine.testHooks, testhooks.MatchingSessionWorkerQueueTaskAdmitted, pm.ns.ID())
 	}
 	if params.forwardInfo == nil {
 		pm.signalPartitionScaler(ctx)
@@ -2137,6 +2146,9 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
 		if drained {
 			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
+			if testhooks.Enabled {
+				testhooks.CallLegacy(pm.engine.testHooks, testhooks.MatchingSessionWorkerQueueDrained, pm.ns.ID())
+			}
 			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
 			return
 		}
