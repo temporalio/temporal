@@ -634,25 +634,26 @@ func convertInt(val any) (int, error) {
 	}
 }
 
-func convertInt64(val any) (int64, bool) {
+// convertInt64 preserves integer values that would be truncated by converting through int.
+func convertInt64(val any) (int64, error) {
 	var unsigned uint64
 	switch v := val.(type) {
 	case int:
-		return int64(v), true
+		return int64(v), nil
 	case int8:
-		return int64(v), true
+		return int64(v), nil
 	case int16:
-		return int64(v), true
+		return int64(v), nil
 	case int32:
-		return int64(v), true
+		return int64(v), nil
 	case int64:
-		return v, true
+		return v, nil
 	case uint8:
-		return int64(v), true
+		return int64(v), nil
 	case uint16:
-		return int64(v), true
+		return int64(v), nil
 	case uint32:
-		return int64(v), true
+		return int64(v), nil
 	case uint:
 		unsigned = uint64(v)
 	case uint64:
@@ -660,12 +661,13 @@ func convertInt64(val any) (int64, bool) {
 	case uintptr:
 		unsigned = uint64(v)
 	default:
-		return 0, false
+		return 0, errors.New("value type is not an integer")
 	}
+	// Check before converting because unsigned values above MaxInt64 wrap.
 	if unsigned > math.MaxInt64 {
-		return 0, false
+		return 0, errors.New("unsigned integer exceeds int64 range")
 	}
-	return int64(unsigned), true
+	return int64(unsigned), nil
 }
 
 func convertFloat(val any) (float64, error) {
@@ -701,8 +703,11 @@ func convertDuration(val any) (time.Duration, error) {
 	case float64:
 		return durationFromFloatSeconds(v)
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
-		seconds, ok := convertInt64(v)
-		if !ok || seconds < minDurationSeconds || seconds > maxDurationSeconds {
+		seconds, err := convertInt64(v)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %v: %w", v, err)
+		}
+		if seconds < minDurationSeconds || seconds > maxDurationSeconds {
 			return 0, fmt.Errorf("invalid duration %v: seconds out of range", v)
 		}
 		return time.Duration(seconds) * time.Second, nil
