@@ -2625,6 +2625,51 @@ func convertFailoverHistoryToReplicationProto(
 	return replicationProto
 }
 
+// GetDynamicConfigValue resolves the key using this frontend's dynamic config client and the registered setting default.
+// Overrides to defaults at individual runtime call sites are outside this resolution.
+func (adh *AdminHandler) GetDynamicConfigValue(
+	_ context.Context,
+	request *adminservice.GetDynamicConfigValueRequest,
+) (_ *adminservice.GetDynamicConfigValueResponse, retErr error) {
+	defer metrics.CapturePanic(adh.logger, adh.metricsHandler, &retErr)
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if request.GetKey() == "" {
+		return nil, serviceerror.NewInvalidArgument("dynamic config key is not set")
+	}
+	constraints, err := dynamicconfig.ParseDiagnosticConstraints(request.GetConstraints())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgumentf("invalid dynamic config constraints: %v", err)
+	}
+
+	key := dynamicconfig.MakeKey(request.GetKey())
+	value, configured, err := adh.dynamicConfig.GetEffectiveValue(key, constraints)
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+	description, err := adh.dynamicConfig.DescribeSetting(key)
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument(err.Error())
+	}
+
+	encodedValue, err := dynamicconfig.MarshalDiagnosticValueYAML(value)
+	if err != nil {
+		return nil, serviceerror.NewInternalf("unable to encode dynamic config value: %v", err)
+	}
+	response := &adminservice.GetDynamicConfigValueResponse{
+		Value:                 encodedValue,
+		ConstraintDescription: description.ConstraintDescription,
+	}
+	if request.GetIncludeConstrainedValues() {
+		response.ConstrainedValues, err = dynamicconfig.MarshalConstrainedValuesYAML(configured)
+		if err != nil {
+			return nil, serviceerror.NewInternalf("unable to encode dynamic config constrained values: %v", err)
+		}
+	}
+	return response, nil
+}
+
 func (adh *AdminHandler) DescribeDynamicConfigSetting(
 	_ context.Context,
 	request *adminservice.DescribeDynamicConfigSettingRequest,

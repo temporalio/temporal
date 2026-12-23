@@ -108,6 +108,8 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.GetDLQReplicationMessagesResponse]():                    {},
 	reflect.TypeFor[*adminservice.GetDLQTasksRequest]():                                   {},
 	reflect.TypeFor[*adminservice.GetDLQTasksResponse]():                                  {},
+	reflect.TypeFor[*adminservice.GetDynamicConfigValueRequest]():                         {},
+	reflect.TypeFor[*adminservice.GetDynamicConfigValueResponse]():                        {},
 	reflect.TypeFor[*adminservice.GetNamespaceReplicationMessagesRequest]():               {},
 	reflect.TypeFor[*adminservice.GetNamespaceReplicationMessagesResponse]():              {},
 	reflect.TypeFor[*adminservice.GetNamespaceRequest]():                                  {},
@@ -434,6 +436,20 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				if err := w.visit(ctx, p.field("DlqTasks", "temporal.server.api.adminservice.v1.GetDLQTasksResponse.dlq_tasks").index(i), v); err != nil {
 					return err
 				}
+			}
+		case *adminservice.GetDynamicConfigValueResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Value", "temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.value"), o.GetValue()); err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("ConstrainedValues", "temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.constrained_values"), o.GetConstrainedValues()); err != nil {
+				return err
 			}
 		case *adminservice.GetNamespaceReplicationMessagesResponse:
 			if o == nil {
@@ -1788,6 +1804,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.GetDLQMessagesRequest,
 			*adminservice.GetDLQReplicationMessagesRequest,
 			*adminservice.GetDLQTasksRequest,
+			*adminservice.GetDynamicConfigValueRequest,
 			*adminservice.GetNamespaceReplicationMessagesRequest,
 			*adminservice.GetNamespaceRequest,
 			*adminservice.GetNamespaceResponse,

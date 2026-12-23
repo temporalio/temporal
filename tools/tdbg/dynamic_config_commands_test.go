@@ -26,6 +26,9 @@ type dynamicConfigAdminClient struct {
 	dumpCalled      bool
 	dumpOptions     []grpc.CallOption
 	dumpError       error
+	request         *adminservice.GetDynamicConfigValueRequest
+	getResponse     *adminservice.GetDynamicConfigValueResponse
+	getOptions      []grpc.CallOption
 	describeRequest *adminservice.DescribeDynamicConfigSettingRequest
 }
 
@@ -48,6 +51,19 @@ func (c *dynamicConfigAdminClient) DumpDynamicConfigValues(
 	}, nil
 }
 
+func (c *dynamicConfigAdminClient) GetDynamicConfigValue(
+	_ context.Context,
+	request *adminservice.GetDynamicConfigValueRequest,
+	options ...grpc.CallOption,
+) (*adminservice.GetDynamicConfigValueResponse, error) {
+	c.request = request
+	c.getOptions = options
+	if c.getResponse != nil {
+		return c.getResponse, nil
+	}
+	return &adminservice.GetDynamicConfigValueResponse{Value: []byte("true")}, nil
+}
+
 func (c *dynamicConfigAdminClient) DescribeDynamicConfigSetting(
 	_ context.Context,
 	request *adminservice.DescribeDynamicConfigSettingRequest,
@@ -68,6 +84,220 @@ type dynamicConfigClientFactory struct {
 
 func (f dynamicConfigClientFactory) AdminClient(*cli.Context) adminservice.AdminServiceClient {
 	return f.adminClient
+}
+
+func TestGetDynamicConfigValue(t *testing.T) {
+	adminClient := &dynamicConfigAdminClient{}
+	var output bytes.Buffer
+	var stderr bytes.Buffer
+	app := NewCliApp(func(params *Params) {
+		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+		params.Writer = &output
+		params.ErrWriter = &stderr
+	})
+
+	err := app.Run([]string{
+		"tdbg",
+		"dc", "get-effective",
+		"--key", "frontend.WorkflowTimeSkippingEnabled",
+		"--constraints", `{"namespace":"A"}`,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "frontend.WorkflowTimeSkippingEnabled", adminClient.request.GetKey())
+	require.JSONEq(t, `{"namespace":"A"}`, adminClient.request.GetConstraints())
+	require.False(t, adminClient.request.GetIncludeConstrainedValues())
+	require.Equal(t, []grpc.CallOption{grpc.MaxCallRecvMsgSize(dynamicConfigMaxReceiveSize)}, adminClient.getOptions)
+	require.Equal(t, "true\n", output.String())
+	require.Contains(t, stderr.String(), dynamicConfigResolutionNote+"\n"+dynamicConfigGetNote)
+}
+
+func TestGetDynamicConfigValuePersistenceDynamicRateLimitingParams(t *testing.T) {
+	value, err := dynamicconfig.MarshalDiagnosticValueYAML(dynamicconfig.DefaultDynamicRateLimitingParams)
+	require.NoError(t, err)
+
+	adminClient := &dynamicConfigAdminClient{
+		getResponse: &adminservice.GetDynamicConfigValueResponse{Value: value},
+	}
+	var output bytes.Buffer
+	var stderr bytes.Buffer
+	app := NewCliApp(func(params *Params) {
+		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+		params.Writer = &output
+		params.ErrWriter = &stderr
+	})
+
+	err = app.Run([]string{
+		"tdbg",
+		"dc", "get-effective",
+		"-k", "frontend.persistenceDynamicRateLimitingParams",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "frontend.persistenceDynamicRateLimitingParams", adminClient.request.GetKey())
+	require.Contains(t, stderr.String(), dynamicConfigResolutionNote)
+	requireYAMLEq(t, `
+		enabled: false
+		refreshinterval: 10s
+		latencythreshold: 0
+		errorthreshold: 0
+		ratebackoffstepsize: 0.3
+		rateincreasestepsize: 0.1
+		ratemultimin: 0.8
+		ratemultimax: 1
+	`, output.String())
+}
+
+func TestGetDynamicConfigValueVerbose(t *testing.T) {
+	adminClient := &dynamicConfigAdminClient{}
+	adminClient.getResponse = &adminservice.GetDynamicConfigValueResponse{
+		Value:                 []byte("true"),
+		ConstraintDescription: "[]Constraints{{Namespace: namespace}, {}}",
+		ConstrainedValues: []byte(`
+- constraints:
+    namespace: A
+  value: true
+- constraints:
+    namespace: B
+  value: false
+- constraints: {}
+  value: false
+`),
+	}
+	var output bytes.Buffer
+	var stderr bytes.Buffer
+	app := NewCliApp(func(params *Params) {
+		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+		params.Writer = &output
+		params.ErrWriter = &stderr
+	})
+
+	err := app.Run([]string{
+		"tdbg",
+		"dc", "get-effective",
+		"-k", "frontend.WorkflowTimeSkippingEnabled",
+		"-c", `{"namespace":"A"}`,
+		"-v",
+	})
+	require.NoError(t, err)
+	require.True(t, adminClient.request.GetIncludeConstrainedValues())
+	require.Equal(t, []grpc.CallOption{grpc.MaxCallRecvMsgSize(dynamicConfigMaxReceiveSize)}, adminClient.getOptions)
+	require.Contains(t, stderr.String(), dynamicConfigConstraintAliasNote+"\n"+dynamicConfigResolutionNote+"\n"+dynamicConfigGetNote)
+	requireYAMLEq(t, `
+		key: frontend.WorkflowTimeSkippingEnabled
+		queryConstraints:
+		  namespace: A
+		constraintDescription: '[]Constraints{{Namespace: namespace}, {}}'
+		effectiveValue: true
+		constrainedValues:
+		  - constraints:
+		      namespace: A
+		    value: true
+		  - constraints:
+		      namespace: B
+		    value: false
+		  - constraints: {}
+		    value: false
+	`, output.String())
+}
+
+func TestGetDynamicConfigValueVerboseWithoutConstraints(t *testing.T) {
+	adminClient := &dynamicConfigAdminClient{
+		getResponse: &adminservice.GetDynamicConfigValueResponse{
+			Value:                 []byte("true"),
+			ConstraintDescription: "[]Constraints{{}}",
+			ConstrainedValues:     []byte("[]"),
+		},
+	}
+	var output bytes.Buffer
+	var stderr bytes.Buffer
+	app := NewCliApp(func(params *Params) {
+		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
+		params.Writer = &output
+		params.ErrWriter = &stderr
+	})
+
+	err := app.Run([]string{
+		"tdbg",
+		"dc", "get-effective",
+		"-k", "frontend.persistenceDynamicRateLimitingParams",
+		"-v",
+	})
+	require.NoError(t, err)
+	require.Contains(t, stderr.String(), dynamicConfigConstraintAliasNote+"\n"+dynamicConfigResolutionNote)
+	require.Contains(t, output.String(), "effectiveValue: true")
+}
+
+func TestFormatVerboseDynamicConfigValue(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		value string
+	}{
+		{name: "trailing blank lines", value: "line\n\n"},
+		{name: "leading spaces", value: "  first line\nsecond line"},
+		{name: "indented lines and trailing blank lines", value: "  first line\n  second line\n\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			effectiveValue, err := yaml.Marshal(tt.value)
+			require.NoError(t, err)
+			output, err := formatVerboseDynamicConfigValue("test.string", `{"namespace":"namespace-a"}`, &adminservice.GetDynamicConfigValueResponse{
+				Value:             effectiveValue,
+				ConstrainedValues: []byte("[]\n"),
+			})
+			require.NoError(t, err)
+			var decoded struct {
+				EffectiveValue string `yaml:"effectiveValue"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+			require.Equal(t, tt.value, decoded.EffectiveValue)
+		})
+	}
+}
+
+func TestFormatVerboseDynamicConfigValueJSONConstraints(t *testing.T) {
+	t.Parallel()
+
+	output, err := formatVerboseDynamicConfigValue("test.key", `{"namespace":"\uD83D\uDE00","shardId":2147483647}`, &adminservice.GetDynamicConfigValueResponse{
+		Value:             []byte("true\n"),
+		ConstrainedValues: []byte("[]\n"),
+	})
+	require.NoError(t, err)
+
+	var decoded struct {
+		QueryConstraints map[string]any `yaml:"queryConstraints"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+	require.Equal(t, map[string]any{"namespace": "😀", "shardId": 2147483647}, decoded.QueryConstraints)
+}
+
+func TestFormatVerboseDynamicConfigValueSingleEntryCollections(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  any
+	}{
+		{name: "sequence", value: "- experiment\n", want: []any{"experiment"}},
+		{name: "mapping", value: "foo: bar\n", want: map[string]any{"foo": "bar"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			output, err := formatVerboseDynamicConfigValue("test.key", "{}", &adminservice.GetDynamicConfigValueResponse{
+				Value:             []byte(tt.value),
+				ConstrainedValues: []byte("[]\n"),
+			})
+			require.NoError(t, err)
+			var decoded struct {
+				EffectiveValue any `yaml:"effectiveValue"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+			require.Equal(t, tt.want, decoded.EffectiveValue)
+		})
+	}
 }
 
 func TestDescribeDynamicConfigSetting(t *testing.T) {
@@ -120,6 +350,27 @@ func TestFormatConstraintDescriptionForYAMLDoesNotMixConstraintNames(t *testing.
 		"{Namespace:namespace NamespaceID:namespace-id TaskQueueName:task-queue Destination:destination ChasmTaskType:chasm-task-type taskType:Workflow ShardID:7 historyTaskType:TransferWorkflowTask}",
 		formatConstraintDescriptionForYAML(fmt.Sprintf("%+v", constraints)),
 	)
+}
+
+func TestDynamicConfigHelpShowsAliasUsage(t *testing.T) {
+	for _, args := range [][]string{
+		{"tdbg", "dc", "--help"},
+		{"tdbg", "dc", "get-effective", "--help"},
+		{"tdbg", "dc", "describe", "--help"},
+		{"tdbg", "dc", "dump-configured", "--help"},
+	} {
+		t.Run(strings.Join(args[1:], " "), func(t *testing.T) {
+			var output bytes.Buffer
+			app := NewCliApp(func(params *Params) {
+				params.Writer = &output
+			})
+
+			err := app.Run(args)
+			require.NoError(t, err)
+			require.Contains(t, output.String(), "tdbg dynamic-config")
+			require.Contains(t, output.String(), "tdbg dc")
+		})
+	}
 }
 
 //parallelize:ignore CLI apps share mutable flag definitions.
