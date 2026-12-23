@@ -22,7 +22,7 @@ func TestBlockingSuite(t *testing.T) {
 func (s *BlockingSuite) TestRcv() {
 	s.Run("receives value", func(s *BlockingSuite) {
 		ch := make(chan string, 1)
-		ch <- "value"
+		s.Snd(ch, "value")
 
 		value := await.Rcv(s.T(), ch) //nolint:parallelsuitelint // exercise the standalone helper directly
 		s.Equal("value", value)
@@ -54,7 +54,7 @@ func (s *BlockingSuite) TestSnd() {
 		ch := make(chan string, 1)
 		await.Snd(s.T(), ch, "value") //nolint:parallelsuitelint // exercise the standalone helper directly
 
-		s.Equal("value", <-ch)
+		s.Equal("value", s.Rcv(ch))
 	})
 
 	s.Run("fails instead of panicking when channel closes", func(s *BlockingSuite) {
@@ -82,7 +82,7 @@ func (s *BlockingSuite) TestSnd() {
 	})
 }
 
-func (s *BlockingSuite) TestWaitGroup() {
+func (s *BlockingSuite) TestJoin() {
 	s.Run("waits until the group completes", func(s *BlockingSuite) {
 		s.Synctest(func(s *BlockingSuite) {
 			finished := make(chan struct{})
@@ -94,7 +94,7 @@ func (s *BlockingSuite) TestWaitGroup() {
 			})
 			defer group.Wait()
 
-			await.WaitGroup(s.T(), &group) //nolint:parallelsuitelint // exercise the standalone helper directly
+			await.Join(s.T(), &group) //nolint:parallelsuitelint // exercise the standalone helper directly
 
 			select {
 			case <-finished:
@@ -112,7 +112,7 @@ func (s *BlockingSuite) TestWaitGroup() {
 		tb := newRecordingTB()
 		tb.run(func() {
 			cancelTestContext(tb)
-			await.WaitGroup(tb, &group)
+			await.Join(tb, &group)
 		})
 
 		s.Contains(tb.fatals(), "context canceled")

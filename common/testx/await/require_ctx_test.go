@@ -1,6 +1,7 @@
 package await_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -14,8 +15,41 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testcontext"
 )
+
+type requireSuite struct {
+	parallelsuite.Suite[*requireSuite]
+}
+
+func TestRequire(t *testing.T) {
+	parallelsuite.Run(t, &requireSuite{})
+}
+
+func (s *requireSuite) TestMessagefOnTimeout() {
+	workflowID := bytes.NewBufferString("wf-123")
+	message := await.Messagef("workflow %s not ready", workflowID)
+	workflowID.Reset()
+
+	for name, opts := range map[string][]await.Option{
+		"fixed":   {message, await.Timeout(7 * time.Millisecond), await.PollFixed(2 * time.Millisecond)},
+		"backoff": {await.PollBackoff(2 * time.Millisecond), await.Messagef("overridden"), await.Timeout(7 * time.Millisecond), message},
+	} {
+		s.Run(name, func(s *requireSuite) {
+			s.Synctest(func(s *requireSuite) {
+				tb := newRecordingTB()
+				tb.run(func() {
+					await.Require(s.Context(), tb, func(t *await.T) {
+						t.Error("not ready")
+					}, opts...)
+				})
+				s.Contains(tb.fatals(), "workflow wf-123 not ready (not satisfied after 7ms)")
+				s.NotContains(tb.fatals(), "overridden")
+			})
+		})
+	}
+}
 
 func TestRequire_ImmediateSuccess(t *testing.T) {
 	t.Parallel()
@@ -325,20 +359,6 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		}
 	})
 
-	t.Run("Requiref includes message on timeout", func(t *testing.T) {
-		t.Parallel()
-
-		ctx := testcontext.For(t)
-		tb := newRecordingTB()
-		tb.run(func() {
-			await.Requiref(ctx, tb, func(t *await.T) {
-				t.Error("not ready")
-			}, time.Second, 100*time.Millisecond, "workflow %s not ready", "wf-123")
-		})
-		require.True(t, tb.Failed())
-		require.Contains(t, tb.fatals(), "workflow wf-123 not ready")
-	})
-
 	t.Run("panic propagates", func(t *testing.T) {
 		t.Parallel()
 
@@ -571,7 +591,7 @@ func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint //
 				called := false
 				tb := newRecordingTB()
 				tb.run(func() {
-					await.RequireTruef(tb, func() bool { called = true; return true }, time.Second, time.Millisecond, "waiting")
+					await.RequireTrue(tb, func() bool { called = true; return true }, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting"))
 				})
 
 				require.True(t, tb.Failed())

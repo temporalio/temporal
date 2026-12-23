@@ -30,6 +30,7 @@ func WithContext(ctx context.Context, scope Scope) Scope {
 }
 
 // Await retries fn on assertion failure with a scope for each attempt.
+// Pass [await.Messagef] to add a formatted message to the timeout failure.
 func Await(s Scope, fn func(Scope), opts ...await.Option) {
 	s.TB().Helper()
 	parallelsuite.Await(s, fn, opts...)

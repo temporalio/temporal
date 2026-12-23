@@ -143,7 +143,9 @@ func Invoke(
 			return nil, err
 		}
 
-		testhooks.Call(uws.testHooks, testhooks.UpdateWithStartOnClosingWorkflowRetry, uws.namespaceId)
+		if testhooks.Enabled {
+			testhooks.CallLegacy(uws.testHooks, testhooks.UpdateWithStartOnClosingWorkflowRetry, uws.namespaceId)
+		}
 
 		res, err = uws.Invoke(ctx)
 		if err != nil {
@@ -204,6 +206,7 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 			updateNexusCtx := ms.GetUpdateNexusSerializationContext(updateID)
 			nexusSerializationContext := common.CloneProto(updateNexusCtx)
 			updateResponse := uws.updater.CreateCompletedResponse(
+				ctx,
 				ms,
 				workflowKey,
 				completedUpdate.GetOutcome(),
@@ -243,7 +246,9 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 		workflowLease.GetReleaseFn()(nil)
 	}
 
-	testhooks.Call(uws.testHooks, testhooks.UpdateWithStartInBetweenLockAndStart, uws.namespaceId)
+	if testhooks.Enabled {
+		testhooks.CallLegacy(uws.testHooks, testhooks.UpdateWithStartInBetweenLockAndStart, uws.namespaceId)
+	}
 
 	// Workflow does not exist or requires a new run - start and update it!
 	return uws.startAndUpdateWorkflow(ctx)
@@ -326,9 +331,7 @@ func (uws *updateWithStart) updateWorkflow(
 		ctx,
 		currentWorkflowLease,
 		func(lease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
-			ms := lease.GetMutableState()
-			updateReg := lease.GetContext().UpdateRegistry(ctx)
-			return uws.updater.ApplyRequest(ctx, updateReg, ms)
+			return uws.updater.ApplyRequestWithLease(ctx, lease)
 		},
 		nil,
 	)

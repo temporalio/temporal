@@ -378,6 +378,97 @@ func (s *clientSuite) TestQueryWithFilter() {
 	s.Equal("closeTimeout_2020-02-27T09:42:28Z_12851121011173788097_4418294404690464320_15619178330501475177.visibility", strings.Join(fileNames, ", "))
 }
 
+func TestQueryWithFiltersPagination(t *testing.T) {
+	t.Parallel()
+	type page struct {
+		names     []string
+		completed bool
+		offset    int
+	}
+	for _, tc := range []struct {
+		name     string
+		names    []string
+		pageSize int
+		pages    []page
+	}{
+		{
+			name:     "multiple pages",
+			names:    []string{"first", "second"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, false, 1}, {[]string{"second"}, true, 2}},
+		},
+		{
+			name:     "filtered records between pages",
+			names:    []string{"skip", "first", "skip", "second"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, false, 1}, {[]string{"second"}, true, 2}},
+		},
+		{
+			name:     "multiple records per page",
+			names:    []string{"skip", "first", "skip", "second", "third"},
+			pageSize: 2,
+			pages:    []page{{[]string{"first", "second"}, false, 2}, {[]string{"third"}, true, 3}},
+		},
+		{
+			name:     "exactly one page",
+			names:    []string{"first"},
+			pageSize: 1,
+			pages:    []page{{[]string{"first"}, true, 1}},
+		},
+		{
+			name:     "partial page",
+			names:    []string{"first", "second"},
+			pageSize: 3,
+			pages:    []page{{[]string{"first", "second"}, true, 2}},
+		},
+		{
+			name:     "empty results",
+			pageSize: 1,
+			pages:    []page{{[]string{}, true, 0}},
+		},
+		{
+			name:     "unlimited page size",
+			names:    []string{"first", "second"},
+			pageSize: 0,
+			pages:    []page{{[]string{"first", "second"}, true, 2}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			controller := gomock.NewController(t)
+			storageClient := connector.NewMockGcloudStorageClient(controller)
+			bucket := connector.NewMockBucketHandleWrapper(controller)
+			client, err := connector.NewClientWithParams(storageClient)
+			require.NoError(t, err)
+			uri, err := archiver.NewURI("gs://bucket/archive")
+			require.NoError(t, err)
+			storageClient.EXPECT().Bucket("bucket").Return(bucket).Times(len(tc.pages))
+			bucket.EXPECT().Objects(t.Context(), &storage.Query{Prefix: "archive/records"}).DoAndReturn(
+				func(context.Context, *storage.Query) connector.ObjectIteratorWrapper {
+					it := connector.NewMockObjectIteratorWrapper(controller)
+					index := 0
+					it.EXPECT().Next().DoAndReturn(func() (*storage.ObjectAttrs, error) {
+						if index == len(tc.names) {
+							return nil, iterator.Done
+						}
+						name := tc.names[index]
+						index++
+						return &storage.ObjectAttrs{Name: name}, nil
+					}).AnyTimes()
+					return it
+				}).Times(len(tc.pages))
+			filters := []connector.Precondition{func(subject any) bool { return subject != "skip" }}
+			offset := 0
+			for _, expected := range tc.pages {
+				names, completed, nextOffset, err := client.QueryWithFilters(t.Context(), uri, "records", tc.pageSize, offset, filters)
+				require.NoError(t, err)
+				require.Equal(t, expected, page{names, completed, nextOffset})
+				offset = nextOffset
+			}
+		})
+	}
+}
+
 func newWorkflowIDPrecondition(workflowID string) connector.Precondition {
 	return func(subject any) bool {
 
@@ -429,55 +520,6 @@ func (s *clientSuite) TestNoGRPCUsage() {
 	}
 
 	s.True(checkedClientFile, "should have checked client.go for gRPC usage")
-}
-
-func TestQueryWithFiltersPagination(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name      string
-		offset    int
-		pageSize  int
-		want      []string
-		completed bool
-		cursor    int
-	}{
-		{name: "first page", pageSize: 1, want: []string{"match-1"}, completed: false, cursor: 1},
-		{name: "second page", pageSize: 1, offset: 1, want: []string{"match-2"}, completed: false, cursor: 2},
-		{name: "last page", pageSize: 1, offset: 2, want: []string{"match-3"}, completed: true, cursor: 3},
-		{name: "larger page", pageSize: 2, want: []string{"match-1", "match-2"}, completed: false, cursor: 2},
-		{name: "unlimited", want: []string{"match-1", "match-2", "match-3"}, completed: true, cursor: 3},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			controller := gomock.NewController(t)
-			client := connector.NewMockGcloudStorageClient(controller)
-			bucket := connector.NewMockBucketHandleWrapper(controller)
-			objects := connector.NewMockObjectIteratorWrapper(controller)
-			client.EXPECT().Bucket("bucket").Return(bucket)
-			bucket.EXPECT().Objects(t.Context(), &storage.Query{Prefix: "archive/prefix"}).Return(objects)
-			names := []string{"skip-1", "match-1", "skip-2", "match-2", "match-3"}
-			next := 0
-			objects.EXPECT().Next().DoAndReturn(func() (*storage.ObjectAttrs, error) {
-				if next == len(names) {
-					return nil, iterator.Done
-				}
-				name := names[next]
-				next++
-				return &storage.ObjectAttrs{Name: name}, nil
-			}).AnyTimes()
-			wrapper, err := connector.NewClientWithParams(client)
-			require.NoError(t, err)
-			uri, err := archiver.NewURI("gs://bucket/archive")
-			require.NoError(t, err)
-			got, completed, cursor, err := wrapper.QueryWithFilters(t.Context(), uri, "prefix", tc.pageSize, tc.offset, []connector.Precondition{
-				func(subject any) bool { return strings.HasPrefix(subject.(string), "match-") },
-			})
-			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
-			require.Equal(t, tc.completed, completed)
-			require.Equal(t, tc.cursor, cursor)
-		})
-	}
 }
 
 func TestQueryWithFiltersIteratorError(t *testing.T) {

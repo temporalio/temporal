@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
@@ -418,7 +419,7 @@ func (s *TaskQueueSuite) TestDescribeTaskQueue_RateLimitingActive() {
 
 	// Poll DescribeTaskQueue until RateLimitingActive is true.
 	// The rate limit is 1 RPS with 10 tasks, so rate limiting should kick in quickly.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
 			Namespace:     env.Namespace().String(),
 			TaskQueue:     &taskqueuepb.TaskQueue{Name: activityTaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -429,7 +430,7 @@ func (s *TaskQueueSuite) TestDescribeTaskQueue_RateLimitingActive() {
 			return false
 		}
 		return resp.GetStats().GetRateLimitingActive()
-	}, 10*time.Second, 200*time.Millisecond, "DescribeTaskQueue should report RateLimitingActive=true when rate limiting is active")
+	}, await.Timeout(10*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("DescribeTaskQueue should report RateLimitingActive=true when rate limiting is active"))
 }
 
 func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {
@@ -522,7 +523,7 @@ func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {
 	})
 	s.NoError(err)
 
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		describeResp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
 			Namespace:     env.Namespace().String(),
 			TaskQueue:     &taskqueuepb.TaskQueue{Name: activityTaskQueue},
@@ -543,7 +544,7 @@ func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {
 			return true
 		}
 		return false
-	}, 3*time.Second, 100*time.Millisecond, "DescribeTaskQueue did not reflect override")
+	}, await.Timeout(3*time.Second), await.PollFixed(100*time.Millisecond), await.Messagef("DescribeTaskQueue did not reflect override"))
 
 	// Launch workflows under API override
 	for i := range taskCount {
@@ -1101,7 +1102,7 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 		enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 	} {
-		s.Awaitf(func(s *TaskQueueSuite) {
+		s.Await(func(s *TaskQueueSuite) {
 			resp, err := env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(
 				s.Context(), &matchingservice.DescribeTaskQueuePartitionRequest{
 					NamespaceId: env.NamespaceID().String(),
@@ -1120,7 +1121,7 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 				}
 			}
 			s.FailNow("no pollers reported")
-		}, 10*time.Second, 50*time.Millisecond, "pollers did not arrive at root partition")
+		}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("pollers did not arrive at root partition"))
 	}
 
 	// Start a workflow to generate a workflow task.
@@ -1232,7 +1233,7 @@ func testNexusTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 	}()
 
 	// Wait for nexus poller to arrive at root partition before dispatching.
-	s.Awaitf(func(s *TaskQueueSuite) {
+	s.Await(func(s *TaskQueueSuite) {
 		resp, err := env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(
 			s.Context(), &matchingservice.DescribeTaskQueuePartitionRequest{
 				NamespaceId: env.NamespaceID().String(),
@@ -1251,7 +1252,7 @@ func testNexusTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 			}
 		}
 		s.FailNow("no pollers reported")
-	}, 10*time.Second, 50*time.Millisecond, "nexus poller did not arrive at root partition")
+	}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("nexus poller did not arrive at root partition"))
 
 	// Build the DispatchNexusTask request. When forwarding is expected, target
 	// partition 11 directly via the RPC name so the child partition forwards to root.
@@ -1331,7 +1332,7 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 	}()
 
 	// Wait for poller to arrive at root partition before starting workflow.
-	s.Awaitf(func(s *TaskQueueSuite) {
+	s.Await(func(s *TaskQueueSuite) {
 		resp, err := env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(
 			s.Context(), &matchingservice.DescribeTaskQueuePartitionRequest{
 				NamespaceId: env.NamespaceID().String(),
@@ -1350,7 +1351,7 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 			}
 		}
 		s.FailNow("no pollers reported")
-	}, 10*time.Second, 50*time.Millisecond, "pollers did not arrive at root partition")
+	}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("pollers did not arrive at root partition"))
 
 	// Start workflow and wait for the initial WFT to be handled.
 	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
@@ -1386,7 +1387,7 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 	}()
 
 	// Wait for query poller to arrive before issuing query.
-	s.Awaitf(func(s *TaskQueueSuite) {
+	s.Await(func(s *TaskQueueSuite) {
 		resp, err := env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(
 			s.Context(), &matchingservice.DescribeTaskQueuePartitionRequest{
 				NamespaceId: env.NamespaceID().String(),
@@ -1405,7 +1406,7 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 			}
 		}
 		s.FailNow("no pollers reported")
-	}, 10*time.Second, 50*time.Millisecond, "query poller did not arrive at root partition")
+	}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond), await.Messagef("query poller did not arrive at root partition"))
 
 	// Issue the query.
 	_, err = env.FrontendClient().QueryWorkflow(s.Context(), &workflowservice.QueryWorkflowRequest{

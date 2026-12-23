@@ -159,6 +159,7 @@ var DisallowedOperationHeaders = dynamicconfig.NewGlobalTypedSettingWithConverte
 		headers.CallOriginHeaderName,
 		headers.PrincipalTypeHeaderName,
 		headers.PrincipalNameHeaderName,
+		headers.PrincipalAuthContextHeaderName,
 	},
 	`Case insensitive list of disallowed header keys for Nexus Operations. ScheduleNexusOperation commands with a
 "nexus_header" field that contains any of these disallowed keys will be rejected.`,
@@ -281,12 +282,22 @@ var UseNewFailureWireFormat = dynamicconfig.NewNamespaceBoolSetting(
 Added for safety. Defaults to true. Likely to be removed in future server versions.`,
 )
 
+var EnableNexusEndpointNameFallback = dynamicconfig.NewNamespaceBoolSetting(
+	"nexusoperation.enableEndpointNameFallback",
+	true,
+	`Controls whether Nexus operation tasks fall back to looking up Endpoints by name when lookup by ID returns
+NotFound during dispatch. Defaults to true for backward compatibility when Endpoints are deleted and recreated or
+manually replicated with different IDs across clusters. Set to false to require exact endpoint ID matching.`,
+)
+
 type Config struct {
 	Enabled                                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableChasm                                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnabledCallbackKinds                       dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]callbacks.Kind]
 	EnableChasmNexusWorkflowOperations         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	ChasmNexusWorkflowOperationsRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
+	EnablePrincipalPropagation                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableNexusEndpointNameFallback            dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	NumHistoryShards                           int32
 	LongPollBuffer                             dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	LongPollTimeout                            dynamicconfig.DurationPropertyFnWithNamespaceFilter
@@ -323,31 +334,33 @@ func configProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		EnabledCallbackKinds:               EnabledCallbackKinds.Get(dc),
 		EnableChasmNexusWorkflowOperations: EnableChasmWorkflowOperations.Get(dc),
 		ChasmNexusWorkflowOperationsRolloutPercent: ChasmWorkflowOperationsRolloutPercent.Get(dc),
-		NumHistoryShards:                     cfg.NumHistoryShards,
-		LongPollBuffer:                       LongPollBuffer.Get(dc),
-		LongPollTimeout:                      LongPollTimeout.Get(dc),
-		StateAccessBuffer:                    StateAccessBuffer.Get(dc),
-		MinOutboundRequestTimeout:            MinOutboundRequestTimeout.Get(dc),
-		MaxConcurrentOperationsPerWorkflow:   MaxConcurrentOperationsPerWorkflow.Get(dc),
-		MaxServiceNameLength:                 MaxServiceNameLength.Get(dc),
-		MaxOperationNameLength:               MaxOperationNameLength.Get(dc),
-		MaxOperationTokenLength:              MaxOperationTokenLength.Get(dc),
-		MaxOperationHeaderSize:               MaxOperationHeaderSize.Get(dc),
-		DisallowedOperationHeaders:           DisallowedOperationHeaders.Get(dc),
-		TrackedHeaderPrefixes:                TrackedHeaderPrefixes.Get(dc),
-		RejectedHeaderPrefixes:               RejectedHeaderPrefixes.Get(dc),
-		MaxOperationScheduleToCloseTimeout:   MaxOperationScheduleToCloseTimeout.Get(dc),
-		PayloadSizeLimit:                     dynamicconfig.BlobSizeLimitError.Get(dc),
-		PayloadSizeLimitWarn:                 dynamicconfig.BlobSizeLimitWarn.Get(dc),
-		MaxUserMetadataSummarySize:           dynamicconfig.MaxUserMetadataSummarySize.Get(dc),
-		MaxUserMetadataDetailsSize:           dynamicconfig.MaxUserMetadataDetailsSize.Get(dc),
-		CallbackURLTemplate:                  CallbackURLTemplate.Get(dc),
-		UseNewFailureWireFormat:              UseNewFailureWireFormat.Get(dc),
-		VisibilityMaxPageSize:                dynamicconfig.FrontendVisibilityMaxPageSize.Get(dc),
-		MaxIDLengthLimit:                     dynamicconfig.MaxIDLengthLimit.Get(dc),
-		MaxReasonLength:                      MaxReasonLength.Get(dc),
-		RetryPolicy:                          RetryPolicy.Get(dc),
-		EnableOutboundTaskThrottleController: dynamicconfig.EnableOutboundTaskThrottleController.Get(dc),
-		TaskThrottleControllerSettings:       dynamicconfig.TaskThrottleController.Get(dc),
+		EnablePrincipalPropagation:                 dynamicconfig.EnablePrincipalPropagation.Get(dc),
+		EnableNexusEndpointNameFallback:            EnableNexusEndpointNameFallback.Get(dc),
+		NumHistoryShards:                           cfg.NumHistoryShards,
+		LongPollBuffer:                             LongPollBuffer.Get(dc),
+		LongPollTimeout:                            LongPollTimeout.Get(dc),
+		StateAccessBuffer:                          StateAccessBuffer.Get(dc),
+		MinOutboundRequestTimeout:                  MinOutboundRequestTimeout.Get(dc),
+		MaxConcurrentOperationsPerWorkflow:         MaxConcurrentOperationsPerWorkflow.Get(dc),
+		MaxServiceNameLength:                       MaxServiceNameLength.Get(dc),
+		MaxOperationNameLength:                     MaxOperationNameLength.Get(dc),
+		MaxOperationTokenLength:                    MaxOperationTokenLength.Get(dc),
+		MaxOperationHeaderSize:                     MaxOperationHeaderSize.Get(dc),
+		DisallowedOperationHeaders:                 DisallowedOperationHeaders.Get(dc),
+		TrackedHeaderPrefixes:                      TrackedHeaderPrefixes.Get(dc),
+		RejectedHeaderPrefixes:                     RejectedHeaderPrefixes.Get(dc),
+		MaxOperationScheduleToCloseTimeout:         MaxOperationScheduleToCloseTimeout.Get(dc),
+		PayloadSizeLimit:                           dynamicconfig.BlobSizeLimitError.Get(dc),
+		PayloadSizeLimitWarn:                       dynamicconfig.BlobSizeLimitWarn.Get(dc),
+		MaxUserMetadataSummarySize:                 dynamicconfig.MaxUserMetadataSummarySize.Get(dc),
+		MaxUserMetadataDetailsSize:                 dynamicconfig.MaxUserMetadataDetailsSize.Get(dc),
+		CallbackURLTemplate:                        CallbackURLTemplate.Get(dc),
+		UseNewFailureWireFormat:                    UseNewFailureWireFormat.Get(dc),
+		VisibilityMaxPageSize:                      dynamicconfig.FrontendVisibilityMaxPageSize.Get(dc),
+		MaxIDLengthLimit:                           dynamicconfig.MaxIDLengthLimit.Get(dc),
+		MaxReasonLength:                            MaxReasonLength.Get(dc),
+		RetryPolicy:                                RetryPolicy.Get(dc),
+		EnableOutboundTaskThrottleController:       dynamicconfig.EnableOutboundTaskThrottleController.Get(dc),
+		TaskThrottleControllerSettings:             dynamicconfig.TaskThrottleController.Get(dc),
 	}
 }

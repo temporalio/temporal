@@ -57,6 +57,7 @@ import (
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type (
@@ -1732,6 +1733,75 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestNonExclusiveBindingSurvivesCompl
 			}
 			s.Equal("X", ms.SessionWorkerQueue())
 			s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
+		})
+	}
+}
+
+/*
+TestSessionActivitiesWaitForBinding tests the workflow task a completion schedules for session activities that wait
+for a worker to bind the workflow:
+ 1. Start a workflow task, give the workflow a pending session activity, and bind it to the multi-session worker S or
+    leave it unbound (as after S refused the activity). Pause the workflow, or leave it running without one.
+ 2. Complete the task with ReturnNewWorkflowTask and no commands.
+ 3. An unbound running workflow with a pending session activity gets a new workflow task that is scheduled and not
+    returned to the completing worker, so it goes through Matching and binds a worker. A bound, paused or session-free
+    workflow gets none.
+*/
+func (s *WorkflowTaskCompletedHandlerSuite) TestSessionActivitiesWaitForBinding() {
+	for _, tc := range []struct {
+		name                     string
+		bound                    bool
+		paused                   bool
+		noSessionActivity        bool
+		schedulesNewWorkflowTask bool
+	}{
+		{name: "unbound", schedulesNewWorkflowTask: true},
+		{name: "bound", bound: true},
+		{name: "paused", paused: true},
+		{name: "no session activity", noSessionActivity: true},
+	} {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+			tv = tv.WithRunID(tv.Any().RunID())
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+			wfContext, token := s.createStartedWorkflowWithStartedWFT(tv)
+			ms, err := wfContext.LoadMutableState(context.Background(), s.mockShard)
+			s.Require().NoError(err)
+			if !tc.noSessionActivity {
+				ms.GetPendingActivityInfos()[100] = &persistencespb.ActivityInfo{
+					ScheduledEventId: 100,
+					ActivityId:       tv.ActivityID(),
+					SessionState: &persistencespb.ActivitySessionState{
+						Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+					},
+				}
+			}
+			if tc.bound {
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+				ms.GetExecutionInfo().StickyTaskQueue = "S"
+			}
+			if tc.paused {
+				ms.GetExecutionState().Status = enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
+			}
+			writtenHistoryCh := s.captureWrittenHistory(1)
+
+			resp, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken:             token,
+					Identity:              "worker",
+					ReturnNewWorkflowTask: true,
+				},
+			})
+
+			s.Require().NoError(err)
+			historyEvents := await.Rcv(s.T(), writtenHistoryCh)
+			s.Nil(resp.GetNewWorkflowTask())
+			s.Nil(ms.GetStartedWorkflowTask())
+			s.Equal(tc.schedulesNewWorkflowTask, ms.HasPendingWorkflowTask())
+			if tc.schedulesNewWorkflowTask {
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, historyEvents[len(historyEvents)-1].GetEventType())
+			}
 		})
 	}
 }

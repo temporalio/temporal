@@ -179,7 +179,7 @@ func (s *storageWrapper) QueryWithFilters(ctx context.Context, URI archiver.URI,
 		}
 
 		if isPageCompleted(pageSize, len(resultSet)) {
-			return resultSet, false, currentPos, nil
+			return resultSet, false, currentPos, err
 		}
 
 		valid := true
