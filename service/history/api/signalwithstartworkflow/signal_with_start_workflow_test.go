@@ -643,7 +643,9 @@ func (s *signalWithStartWorkflowSuite) TestStartAndSignalWithoutCurrentWorkflow_
 
 	newContext := historyi.NewMockWorkflowContext(s.controller)
 	newMutableState := historyi.NewMockMutableState(s.controller)
-	newMutableState.EXPECT().CloseTransactionAsSnapshot(ctx, historyi.TransactionPolicyActive).
+	var closeCtx context.Context
+	newMutableState.EXPECT().CloseTransactionAsSnapshot(gomock.Any(), historyi.TransactionPolicyActive).
+		Do(func(ctx context.Context, _ historyi.TransactionPolicy) { closeCtx = ctx }).
 		Return(&persistence.WorkflowSnapshot{}, []*persistence.WorkflowEvents{{}}, nil)
 	failedErr := &persistence.CurrentWorkflowConditionFailedError{
 		Msg:   "current workflow condition failed",
@@ -653,7 +655,8 @@ func (s *signalWithStartWorkflowSuite) TestStartAndSignalWithoutCurrentWorkflow_
 		},
 	}
 	newContext.EXPECT().CreateWorkflowExecution(
-		ctx, s.shardContext, persistence.CreateWorkflowModeBrandNew, "", int64(0),
+		gomock.Cond(func(ctx context.Context) bool { return ctx == closeCtx }),
+		s.shardContext, persistence.CreateWorkflowModeBrandNew, "", int64(0),
 		newMutableState, gomock.Any(), gomock.Any(), historyi.TransactionPolicyActive,
 	).Return(failedErr)
 	newWorkflowLease := api.NewWorkflowLease(newContext, wcache.NoopReleaseFn, newMutableState)
