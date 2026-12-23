@@ -2625,6 +2625,8 @@ func convertFailoverHistoryToReplicationProto(
 	return replicationProto
 }
 
+// GetDynamicConfigValue resolves the key using this frontend's dynamic config client and the registered setting default.
+// Overrides to defaults at individual runtime call sites are outside this resolution.
 func (adh *AdminHandler) GetDynamicConfigValue(
 	_ context.Context,
 	request *adminservice.GetDynamicConfigValueRequest,

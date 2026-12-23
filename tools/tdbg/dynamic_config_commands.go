@@ -14,11 +14,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const dynamicConfigDumpMaxReceiveSize = 16 << 20
+const dynamicConfigMaxReceiveSize = 16 << 20
 
 var dynamicConfigDumpNote = fmt.Sprintf(
 	"Note: This YAML dump contains configured ConstrainedValues only and can be read by the file-based dynamic config client. It does not include registered setting defaults or resolved effective values. Use `tdbg dc get` to query the effective value used by the server. Dump responses are limited to %d MiB; larger responses cause the command to fail without writing YAML.",
-	dynamicConfigDumpMaxReceiveSize/(1<<20),
+	dynamicConfigMaxReceiveSize/(1<<20),
 )
 
 const dynamicConfigGetNote = "Note: Constraints not used by this setting are ignored. Use --verbose to inspect the constraint description and configured constrained values."
@@ -55,7 +55,7 @@ func newDynamicConfigCommands(clientFactory ClientFactory) []*cli.Command {
 				&cli.BoolFlag{
 					Name:    FlagVerbose,
 					Aliases: []string{"v"},
-					Usage:   "Show the key, effective value, query constraints, and configured constrained values as YAML",
+					Usage:   fmt.Sprintf("Show the key, effective value, query constraints, and configured constrained values as YAML (up to %d MiB per response)", dynamicConfigMaxReceiveSize/(1<<20)),
 				},
 			},
 			Action: func(c *cli.Context) error {
@@ -134,6 +134,11 @@ func getDynamicConfigValue(c *cli.Context, clientFactory ClientFactory) error {
 		return fmt.Errorf("invalid dynamic config constraints: %w", err)
 	}
 
+	verbose := c.Bool(FlagVerbose)
+	var callOptions []grpc.CallOption
+	if verbose {
+		callOptions = append(callOptions, grpc.MaxCallRecvMsgSize(dynamicConfigMaxReceiveSize))
+	}
 	ctx, cancel := newContext(c)
 	defer cancel()
 	response, err := clientFactory.AdminClient(c).GetDynamicConfigValue(
@@ -141,13 +146,14 @@ func getDynamicConfigValue(c *cli.Context, clientFactory ClientFactory) error {
 		&adminservice.GetDynamicConfigValueRequest{
 			Key:                      c.String(FlagDynamicConfigKey),
 			Constraints:              constraintsJSON,
-			IncludeConstrainedValues: c.Bool(FlagVerbose),
+			IncludeConstrainedValues: verbose,
 		},
+		callOptions...,
 	)
 	if err != nil {
 		return fmt.Errorf("unable to get dynamic config value: %w", err)
 	}
-	if c.Bool(FlagVerbose) {
+	if verbose {
 		output, err := formatVerboseDynamicConfigValue(
 			c.String(FlagDynamicConfigKey),
 			constraintsJSON,
@@ -270,7 +276,7 @@ func dumpDynamicConfigValues(c *cli.Context, clientFactory ClientFactory) error 
 	response, err := clientFactory.AdminClient(c).DumpDynamicConfigValues(
 		ctx,
 		&adminservice.DumpDynamicConfigValuesRequest{},
-		grpc.MaxCallRecvMsgSize(dynamicConfigDumpMaxReceiveSize),
+		grpc.MaxCallRecvMsgSize(dynamicConfigMaxReceiveSize),
 	)
 	if err != nil {
 		return fmt.Errorf("unable to dump dynamic config values: %w", err)

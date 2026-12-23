@@ -28,6 +28,7 @@ type dynamicConfigAdminClient struct {
 	dumpError       error
 	request         *adminservice.GetDynamicConfigValueRequest
 	getResponse     *adminservice.GetDynamicConfigValueResponse
+	getOptions      []grpc.CallOption
 	describeRequest *adminservice.DescribeDynamicConfigSettingRequest
 }
 
@@ -53,9 +54,10 @@ func (c *dynamicConfigAdminClient) DumpDynamicConfigValues(
 func (c *dynamicConfigAdminClient) GetDynamicConfigValue(
 	_ context.Context,
 	request *adminservice.GetDynamicConfigValueRequest,
-	_ ...grpc.CallOption,
+	options ...grpc.CallOption,
 ) (*adminservice.GetDynamicConfigValueResponse, error) {
 	c.request = request
+	c.getOptions = options
 	if c.getResponse != nil {
 		return c.getResponse, nil
 	}
@@ -193,6 +195,7 @@ func TestGetDynamicConfigValueVerbose(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, adminClient.request.GetIncludeConstrainedValues())
+	require.Equal(t, []grpc.CallOption{grpc.MaxCallRecvMsgSize(dynamicConfigMaxReceiveSize)}, adminClient.getOptions)
 	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigConstraintAliasNote, dynamicConfigResolutionNote, dynamicConfigGetNote), stderr.String())
 	requireYAMLEq(t, `
 		key: frontend.WorkflowTimeSkippingEnabled
@@ -415,7 +418,7 @@ func TestDumpDynamicConfigValues(t *testing.T) {
 			require.Len(t, adminClient.dumpOptions, 1)
 			maxReceiveSize, ok := adminClient.dumpOptions[0].(grpc.MaxRecvMsgSizeCallOption)
 			require.True(t, ok)
-			require.Equal(t, dynamicConfigDumpMaxReceiveSize, maxReceiveSize.MaxRecvMsgSize)
+			require.Equal(t, dynamicConfigMaxReceiveSize, maxReceiveSize.MaxRecvMsgSize)
 			require.Equal(t, dynamicConfigDumpNote+"\n", stderr.String())
 
 			contents := stdout.Bytes()
