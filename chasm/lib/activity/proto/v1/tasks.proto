@@ -68,3 +68,20 @@ message WorkerCommandDispatchTask {
 
 // CancelCommand requests the worker to cancel the running activity.
 message CancelCommand {}
+
+message HandoffStartToCloseTimeoutTask {
+  // Copied from ActivityAttemptState.HandoffState.start_to_close_stamp.
+  // Invalidated by an activity retry, reset, timeout update, transition to Paused, or terminal transition.
+  // A pending pause and handoff retries preserve the stamp.
+  int32 stamp = 1;
+}
+
+message StartToHandoffTimeoutTask {
+  // Matches ActivityAttemptState.stamp to reject stale timeout tasks after retries or option updates.
+  int32 stamp = 1;
+}
+
+message HandoffToCloseTimeoutTask {
+  // Matches ActivityAttemptState.stamp to reject stale timeout tasks after retries or option updates.
+  int32 stamp = 1;
+}

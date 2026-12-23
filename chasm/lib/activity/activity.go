@@ -20,7 +20,6 @@ import (
 	"go.temporal.io/server/common/headers"
 	commonlinks "go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/metrics"
-	"go.temporal.io/server/common/retrypolicy"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/consts"
@@ -100,6 +99,13 @@ type RespondCancelledEvent struct {
 	Token   *tokenspb.Task
 }
 
+// HandoffResult defers the accepted-handoff metric until the mutation has persisted.
+type HandoffResult struct {
+	Response       *workflowservice.RespondActivityTaskHandoffResponse
+	NewlyRecorded  bool
+	MetricsHandler metrics.Handler
+}
+
 // errClosed is the error returned by an operator command on a closed activity.
 func (a *Activity) errClosed() error {
 	return serviceerror.NewNotFoundf("no running activity execution: it closed with status %v", a.GetStatus())
@@ -118,7 +124,8 @@ func (a *Activity) isTerminal() bool {
 	}
 }
 
-func (a *Activity) hasAttemptInProgress() bool {
+// isInStartedState includes STARTED and the pending cancel, pause, and reset states.
+func (a *Activity) isInStartedState() bool {
 	switch a.GetStatus() {
 	case activitypb.ACTIVITY_EXECUTION_STATUS_STARTED,
 		activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED,
@@ -182,6 +189,7 @@ func NewStandaloneActivity(
 			StartToCloseTimeout:    request.GetStartToCloseTimeout(),
 			HeartbeatTimeout:       request.GetHeartbeatTimeout(),
 			RetryPolicy:            request.GetRetryPolicy(),
+			HandoffOptions:         request.GetHandoffOptions(),
 			Priority:               request.Priority,
 			StartDelay:             request.GetStartDelay(),
 			OriginalOptions: &apiactivitypb.ActivityOptions{
@@ -191,6 +199,7 @@ func NewStandaloneActivity(
 				StartToCloseTimeout:    common.CloneProto(request.GetStartToCloseTimeout()),
 				HeartbeatTimeout:       common.CloneProto(request.GetHeartbeatTimeout()),
 				RetryPolicy:            common.CloneProto(request.GetRetryPolicy()),
+				HandoffOptions:         common.CloneProto(request.GetHandoffOptions()),
 				Priority:               common.CloneProto(request.GetPriority()),
 				StartDelay:             common.CloneProto(request.GetStartDelay()),
 			},
@@ -253,7 +262,7 @@ func (a *Activity) HandleStarted(ctx chasm.MutableContext, request *historyservi
 ) {
 	lastAttempt := a.LastAttempt.Get(ctx)
 	// Return the existing response for a matching retry while the attempt is still in progress.
-	if a.hasAttemptInProgress() && request.GetRequestId() == lastAttempt.GetStartRequestId() {
+	if a.isInStartedState() && request.GetRequestId() == lastAttempt.GetStartRequestId() {
 		return a.GenerateRecordActivityTaskStartedResponse(ctx, request.GetPollRequest().GetNamespace())
 	}
 	if lastAttempt.GetStamp() != request.GetStamp() {
@@ -284,9 +293,17 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	requestData := a.RequestData.Get(ctx)
 	attempt := a.LastAttempt.Get(ctx)
 	links := ctx.Links(a)
+	scheduledTime, startedTime := a.taskResponseTimes(attempt)
+
+	var handoffAttempt int32
+	if a.GetHandoffOptions() != nil {
+		handoffAttempt = attempt.GetHandoffState().GetCount()
+	}
 
 	return &historyservice.RecordActivityTaskStartedResponse{
-		StartedTime:                 attempt.GetStartedTime(),
+		StartedTime:                 startedTime,
+		HandoffAttempt:              handoffAttempt,
+		HandoffOptions:              a.GetHandoffOptions(),
 		Attempt:                     attempt.GetCount(),
 		Priority:                    a.GetPriority(),
 		RetryPolicy:                 a.GetRetryPolicy(),
@@ -294,7 +311,7 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 		WorkflowNamespace:           namespace,
 		HeartbeatDetails:            lastHeartbeat.GetDetails(),
 		NexusSerializationContext:   requestData.GetPropagatedNexusSerializationContext(),
-		CurrentAttemptScheduledTime: a.dispatchTimeForAttempt(attempt),
+		CurrentAttemptScheduledTime: scheduledTime,
 		ScheduledEvent: &historypb.HistoryEvent{
 			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
 			EventTime: a.GetScheduleTime(),
@@ -316,12 +333,12 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	}, nil
 }
 
-// RecordCompleted applies the provided function to record activity completion.
-// For standalone activities, it also triggers any registered completion callbacks.
+// RecordCompleted applies the provided function to record activity completion and schedules callbacks.
 func (a *Activity) RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx chasm.MutableContext) error) error {
 	if err := applyFn(ctx); err != nil {
 		return err
 	}
+
 	return callback.ScheduleCompletionCallbacks(ctx, a)
 }
 
@@ -417,12 +434,9 @@ func (a *Activity) HandleFailed(
 	}
 
 	nextRetryDelay := failure.GetApplicationFailureInfo().GetNextRetryDelay().AsDuration()
-	retryState, err := a.tryReschedule(
-		ctx,
-		retrypolicy.IsRetryableFailure(failure, a.GetRetryPolicy().GetNonRetryableErrorTypes()),
-		nextRetryDelay,
-		failure,
-	)
+	retryState, err := a.tryReschedule(ctx, retryEvent{
+		overridingRetryInterval: nextRetryDelay, failure: failure,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +586,14 @@ func (a *Activity) RecordHeartbeat(
 		Details:             details,
 		TotalHeartbeatCount: prevHeartbeat.GetTotalHeartbeatCount() + 1,
 	})
-	if heartbeatTimeout := a.GetHeartbeatTimeout().AsDuration(); heartbeatTimeout > 0 {
+
+	heartbeatTimeout := a.GetHeartbeatTimeout().AsDuration()
+	if options := a.GetHandoffOptions(); options != nil {
+		heartbeatTimeout = activeHeartbeatTimeout(
+			a.GetAwaitingCompletion(), heartbeatTimeout, options.GetHeartbeatTimeout().AsDuration())
+	}
+
+	if heartbeatTimeout > 0 {
 		ctx.AddTask(
 			a,
 			chasm.TaskAttributes{
@@ -623,19 +644,15 @@ func (a *Activity) validateActivityTaskToken(
 ) error {
 	forceCompleteWithNoAttempt := allowForceCompleteWithNoAttempt &&
 		token.Attempt == ByIDTokenAttempt &&
-		!a.hasAttemptInProgress()
-	if !a.hasAttemptInProgress() && !forceCompleteWithNoAttempt {
+		!a.isInStartedState()
+	if !a.isInStartedState() && !forceCompleteWithNoAttempt {
 		return serviceerror.NewNotFound("activity task not found")
 	}
 	if token.Attempt != ByIDTokenAttempt && token.Attempt != a.LastAttempt.Get(ctx).GetCount() {
 		return serviceerror.NewNotFound("activity task not found")
 	}
-	tokenStamp := token.GetActivityAttemptStamp()
-	startedStamp := a.LastAttempt.Get(ctx).GetStartedStamp()
-	// Matching versions without stamped tokens leave tokenStamp zero;
-	// History versions without StartedStamp persistence leave startedStamp zero.
-	requiresLegacyStampCompatibility := tokenStamp == 0 || startedStamp == 0
-	if !requiresLegacyStampCompatibility && tokenStamp != startedStamp {
+
+	if !a.isActivityTaskStampValid(ctx, token) {
 		return serviceerror.NewNotFound("activity task not found")
 	}
 
@@ -663,4 +680,64 @@ func (a *Activity) SearchAttributes(_ chasm.Context) []chasm.SearchAttributeKeyV
 		chasm.SearchAttributeTaskQueue.Value(a.GetTaskQueue().GetName()),
 		chasm.SearchAttributeExecutionTime.Value(a.firstDispatchTime()),
 	}
+}
+
+// HandleHandoff durably records the first handoff of the current activity task.
+func (a *Activity) HandleHandoff(
+	ctx chasm.MutableContext,
+	input WithToken[*activitypb.RespondActivityTaskHandoffRequest],
+) (*HandoffResult, error) {
+	if input.Token.GetAttempt() <= 0 {
+		return nil, serviceerror.NewInvalidArgument("handoff requires a token for a started activity task")
+	}
+
+	if err := a.validateActivityTaskToken(ctx, input.Token, input.Request.GetNamespaceId(), false); err != nil {
+		return nil, err
+	}
+
+	result := &HandoffResult{Response: &workflowservice.RespondActivityTaskHandoffResponse{}}
+	if a.GetAwaitingCompletion() {
+		return result, nil
+	}
+	if a.GetHandoffOptions() == nil && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
+	}
+
+	a.AwaitingCompletion = true
+	a.HandoffTime = timestamppb.New(ctx.Now(a))
+
+	if a.GetHandoffOptions() != nil {
+		// Bump Stamp to invalidate the start-to-handoff and pre-handoff heartbeat timers.
+		// External completion can still use the original token because validation checks StartedStamp.
+		// The carried start-to-close timer uses StartToCloseStamp.
+		a.LastAttempt.Get(ctx).Stamp++
+		if err := a.issueHandoffTimers(ctx, false, true); err != nil {
+			return nil, err
+		}
+	}
+
+	a.recordLastWorker(ctx, input.Request.GetFrontendRequest().GetIdentity())
+	result.NewlyRecorded = true
+	result.MetricsHandler = a.enrichedMetricsHandler(ctx, metrics.HistoryRespondActivityTaskHandoffScope)
+
+	return result, nil
+}
+
+func (a *Activity) clearHandoffState() {
+	a.AwaitingCompletion = false
+	a.HandoffTime = nil
+}
+
+// isActivityTaskStampValid matches the token against StartedStamp, which stays fixed through handoff
+// and option updates. Handoff retries reuse the attempt number, so opted-in worker tokens require
+// nonzero matching stamps. Missing stamps remain allowed without handoff options or for by-ID
+// operations; otherwise, both stamps must match.
+func (a *Activity) isActivityTaskStampValid(ctx chasm.Context, token *tokenspb.Task) bool {
+	tokenStamp := token.GetActivityAttemptStamp()
+	startedStamp := a.LastAttempt.Get(ctx).GetStartedStamp()
+	if tokenStamp == 0 || startedStamp == 0 {
+		return a.GetHandoffOptions() == nil || token.GetAttempt() == ByIDTokenAttempt
+	}
+
+	return tokenStamp == startedStamp
 }

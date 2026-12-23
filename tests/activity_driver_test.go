@@ -9,11 +9,14 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // TestDriversRecognizeTimeoutObservedBeforeWait reproduces a race in awaitTimeout: a retryable timeout
@@ -152,6 +155,41 @@ func (s *ActivityDriverSuite) TestDriverContextReflectsExtension() {
 				s.Equal(extendedDeadline, after,
 					"driver must observe the extended deadline, not the one captured at construction")
 			})
+		})
+	}
+}
+
+// Model tests supply retry-fit flags directly; this checks how the driver derives them.
+func (s *ActivityDriverSuite) TestActivityModelHandoffRetryFit() {
+	for _, testCase := range []struct {
+		name                     string
+		handoffPolicy            *commonpb.RetryPolicy
+		scheduleToClose          time.Duration
+		nextRetryDelay           time.Duration
+		expectedActivityOutlives bool
+	}{
+		{
+			name: "equal delay cannot fit", scheduleToClose: time.Minute,
+			handoffPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Minute)},
+		},
+		{
+			name: "omitted handoff policy uses standard default", scheduleToClose: time.Second,
+		},
+		{
+			name: "worker delay overrides policy", scheduleToClose: time.Minute, nextRetryDelay: time.Hour,
+			handoffPolicy:            &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second)},
+			expectedActivityOutlives: true,
+		},
+	} {
+		s.Run(testCase.name, func(s *ActivityDriverSuite) {
+			cfg := activityConfig{
+				RetryInterval: time.Millisecond, ScheduleToClose: testCase.scheduleToClose,
+				NextRetryDelay: testCase.nextRetryDelay,
+				HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: testCase.handoffPolicy},
+			}
+			prediction := cfg.modelConfig()
+			s.True(prediction.HandoffRetryOutlivesScheduleToClose)
+			s.Equal(testCase.expectedActivityOutlives, prediction.RetryOutlivesScheduleToClose)
 		})
 	}
 }
