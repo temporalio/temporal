@@ -3,9 +3,13 @@ package parallelsuite
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/nursery"
 	"go.temporal.io/testx/testcontext"
 )
 
@@ -436,4 +441,546 @@ func (s *sequentialMethodsSuite) TestSequentialMethodsDoNotHoldBackOtherSuites(_
 	a, b := make(chan struct{}), make(chan struct{})
 	s.RunSequential("A", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, a, b) })
 	s.RunSequential("B", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, b, a) })
+}
+
+type goSuite struct{ Suite[*goSuite] }
+
+func TestGoSuite(t *testing.T) {
+	Run(t, &goSuite{})
+}
+
+func (s *goSuite) TestWorkerContextUsesTestContext() {
+	type key struct{}
+
+	tb := s.T()
+	name := tb.Name()
+	deadline, ok := s.Context().Deadline()
+	s.True(ok)
+
+	started, attached := make(chan struct{}), make(chan struct{})
+	s.Go(func(s *goSuite) {
+		before := s.Context()
+		close(started)
+		s.Rcv(attached)
+
+		s.Equal(name, testcontext.Name(before))
+		got, ok := before.Deadline()
+		s.True(ok)
+		s.Equal(deadline, got)
+		s.Nil(before.Value(key{}))
+		s.Equal("decorated", s.Context().Value(key{}))
+	})
+
+	s.Rcv(started)
+	testcontext.AttachDecorator(tb, key{}, func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, key{}, "decorated")
+	})
+	close(attached)
+}
+
+func (s *goSuite) TestWorkerLoopAndPollStopWhenMethodReturns() {
+	ready := make(chan context.Context, 2)
+	s.Go(func(s *goSuite) {
+		s.Snd(ready, s.Context())
+		watchdog := time.After(time.Second)
+		for s.Context().Err() == nil {
+			select {
+			case <-watchdog:
+				s.FailNow("worker loop did not stop")
+			default:
+				runtime.Gosched()
+			}
+		}
+		s.ErrorContains(context.Cause(s.Context()), "test body returned")
+	})
+	s.Go(func(s *goSuite) {
+		ctx := s.Context()
+		s.Snd(ready, ctx)
+		select {
+		case <-ctx.Done():
+			s.ErrorContains(context.Cause(ctx), "test body returned")
+		case <-time.After(time.Second):
+			s.FailNow("worker poll did not stop")
+		}
+	})
+
+	s.NoError(s.Rcv(ready).Err())
+	s.NoError(s.Rcv(ready).Err())
+}
+
+func (s *goSuite) TestWorkerContextWithoutCancelStaysLiveDuringJoin() {
+	s.Run("subtest", func(s *goSuite) {
+		ready := make(chan struct{})
+		s.Go(func(s *goSuite) {
+			ctx := s.Context()
+			detached := context.WithoutCancel(ctx)
+			close(ready)
+			select {
+			case <-ctx.Done():
+				s.ErrorContains(context.Cause(ctx), "test body returned")
+				s.NoError(detached.Err())
+			case <-time.After(time.Second):
+				s.FailNow("subtest worker context did not stop")
+			}
+		})
+		s.Rcv(ready)
+	})
+}
+
+func (s *goSuite) TestReadersFinishAfterBodyReleasesBarrier() {
+	s.Synctest(func(s *goSuite) {
+		const readers = 1024
+		var barrier sync.WaitGroup
+		barrier.Add(1)
+		value := make(chan struct{})
+		finished := make(chan struct{}, readers)
+		for range readers {
+			s.Go(func(s *goSuite) {
+				s.Join(&barrier)
+				s.Rcv(value)
+				s.Snd(finished, struct{}{})
+			})
+		}
+		s.Go(func(s *goSuite) {
+			s.Join(&barrier)
+			<-time.After(time.Millisecond)
+			close(value)
+		})
+		s.T().Cleanup(func() {
+			s.Len(finished, readers)
+		})
+		synctest.Wait()
+		barrier.Done()
+	})
+}
+
+func (s *goSuite) TestWorkerSendsAfterContextBoundCall() {
+	for _, tc := range []struct {
+		name    string
+		receive bool
+	}{
+		{name: "BodyReceives", receive: true},
+		{name: "BodyReturns"},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				results := make(chan error, 1)
+				s.Go(func(s *goSuite) {
+					ctx := s.Context()
+					select {
+					case <-time.After(time.Second):
+					case <-ctx.Done():
+					}
+					s.Snd(results, context.Cause(ctx))
+				})
+				if tc.receive {
+					s.NoError(s.Rcv(results))
+				} else {
+					s.T().Cleanup(func() {
+						select {
+						case cause := <-results:
+							s.ErrorContains(cause, "test body returned")
+						default:
+							s.FailNow("worker did not send its result")
+						}
+					})
+					synctest.Wait()
+				}
+			})
+		})
+	}
+}
+
+func (s *goSuite) TestFailedBodyUnblocksWorkerSend() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		afterSend := false
+		s.Go(func(s *goSuite) {
+			s.Snd(make(chan int), 1)
+			afterSend = true
+		})
+		synctest.Wait()
+
+		tb.Fail()
+		start := time.Now()
+		s.waitForGoroutines()
+		s.Equal(start, time.Now())
+		s.False(afterSend)
+		s.Equal([]string{"context ended while waiting to send to channel: context canceled"}, tb.errors)
+	})
+}
+
+func (s *goSuite) TestCapturedOuterContextCanCauseJoinTimeout() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		outer := s.Context()
+		release := make(chan struct{})
+		defer close(release)
+
+		_, file, line, _ := runtime.Caller(0)
+		s.Go(func(*goSuite) {
+			select {
+			case <-outer.Done(): //nolint:parallelsuitelint // The test captures the outer context on purpose to show the join timeout.
+			case <-release:
+			}
+		})
+		synctest.Wait()
+		start := time.Now()
+		s.waitForGoroutines()
+		s.Equal(10*time.Second, time.Since(start))
+		s.NoError(outer.Err())
+		s.Equal([]string{fmt.Sprintf("nursery: goroutine started at %s:%d did not finish within 10s after the test body returned; use the goroutine's own context, which stops with the body, not a context captured outside", file, line+1)}, tb.errors)
+	})
+}
+
+func (s *goSuite) TestWorkerAssertionReportsAtCallSite() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		location := make(chan string, 1)
+		continued := false
+		s.Go(func(s *goSuite) {
+			_, file, line, _ := runtime.Caller(0)
+			s.Snd(location, fmt.Sprintf("%s:%d", filepath.Base(file), line+2))
+			s.Equal("want", "got")
+			continued = true
+		})
+
+		s.waitForGoroutines()
+		s.False(continued)
+		s.Len(tb.errors, 1)
+		s.Contains(tb.errors[0], s.Rcv(location))
+		s.Contains(tb.errors[0], "Not equal")
+	})
+}
+
+func (s *goSuite) TestJoinBeforeMethodCleanup() {
+	checkJoinedBeforeCleanup(&s.Suite)
+}
+
+func (s *goSuite) TestDirectNurseryGoJoinsBeforeMethodCleanup() {
+	tb := s.T()
+	finished := make(chan error, 1)
+	tb.Cleanup(func() {
+		select {
+		case err := <-finished:
+			s.NoError(err, "the worker finished after cleanup began")
+		default:
+			s.FailNow("the worker did not finish before cleanup")
+		}
+	})
+	startNurseryWorker(&s.Suite, func(t *nursery.T) {
+		<-t.Context().Done()
+		finished <- tb.Context().Err()
+	})
+}
+
+func startNurseryWorker[T TestingSuite](s *Suite[T], fn func(*nursery.T)) {
+	nursery.Go(s.T(), fn)
+}
+
+func (s *goSuite) TestJoinBeforeSubtestCleanup() {
+	s.Run("Run", func(s *goSuite) {
+		checkJoinedBeforeCleanup(&s.Suite)
+	})
+	s.RunSequential("RunSequential", func(s *goSuite) {
+		checkJoinedBeforeCleanup(&s.Suite)
+	})
+}
+
+func (s *goSuite) TestBlockingHelpersWakeOnFatalFailure() {
+	for _, tc := range []struct {
+		name string
+		wait func(*goSuite)
+		want string
+	}{
+		{
+			name: "Rcv",
+			wait: func(s *goSuite) { s.Rcv(make(chan int)) },
+			want: "context ended while waiting to receive from channel: context canceled",
+		},
+		{
+			name: "Snd",
+			wait: func(s *goSuite) { s.Snd(make(chan int), 1) },
+			want: "context ended while waiting to send to channel: context canceled",
+		},
+		{
+			name: "Join",
+			wait: func(s *goSuite) {
+				var wg sync.WaitGroup
+				wg.Add(1)
+				defer wg.Done()
+				s.Join(&wg)
+			},
+			want: "context ended while waiting for wait group: context canceled",
+		},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				tb := &goRecordingTB{TB: s.T()}
+				s.testState.tb = tb
+
+				start := time.Now()
+				s.Go(func(s *goSuite) {
+					<-time.After(time.Second)
+					s.FailNow("worker failed")
+				})
+				tc.wait(s)
+
+				s.Equal(time.Second, time.Since(start))
+				s.Equal([]string{tc.want}, tb.fatals)
+			})
+		})
+	}
+}
+
+func (s *goSuite) TestAwaitSucceedsInWorker() {
+	s.Synctest(func(s *goSuite) {
+		finished := make(chan struct{})
+		s.Go(func(s *goSuite) {
+			start := time.Now()
+			opts := []await.Option{await.Timeout(time.Second), await.PollFixed(time.Millisecond)}
+			s.Await(func(s *goSuite) {
+				s.Equal(time.Millisecond, time.Since(start))
+			}, opts...)
+			s.AwaitTrue(func() bool {
+				return time.Since(start) == 2*time.Millisecond
+			}, opts...)
+			close(finished)
+		})
+		s.Rcv(finished)
+	})
+}
+
+func (s *goSuite) TestAwaitTimeoutInWorkerWakesBody() {
+	for _, tc := range []struct {
+		name   string
+		await  func(*goSuite, await.Option)
+		report string
+	}{
+		{
+			name: "Await",
+			await: func(s *goSuite, timeout await.Option) {
+				s.Await(func(s *goSuite) { s.Fail("not ready") }, timeout)
+			},
+			report: "Require",
+		},
+		{
+			name: "AwaitTrue",
+			await: func(s *goSuite, timeout await.Option) {
+				s.AwaitTrue(func() bool { return false }, timeout)
+			},
+			report: "RequireTrue",
+		},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				tb := &goRecordingTB{TB: s.T()}
+				s.testState.tb = tb
+				continued := false
+				start := time.Now()
+				s.Go(func(s *goSuite) {
+					tc.await(s, await.Timeout(time.Second))
+					continued = true
+				})
+
+				s.Rcv(make(chan int))
+				elapsed := time.Since(start)
+				s.waitForGoroutines()
+				s.Equal(time.Second, elapsed)
+				s.False(continued)
+				s.True(tb.Failed())
+				s.NotEmpty(tb.errors)
+				s.Contains(tb.errors[len(tb.errors)-1], tc.report+": condition not satisfied after 1s")
+				s.Equal([]string{"context ended while waiting to receive from channel: context canceled"}, tb.fatals)
+			})
+		})
+	}
+}
+
+func (s *goSuite) TestWorkerRejectsSubtestsAndSynctest() {
+	for _, tc := range []struct {
+		name        string
+		call        func(*goSuite, func(*goSuite))
+		instruction string
+	}{
+		{
+			name:        "Run",
+			call:        func(s *goSuite, fn func(*goSuite)) { s.Run("child", fn) },
+			instruction: "start subtests in the test body",
+		},
+		{
+			name:        "RunSequential",
+			call:        func(s *goSuite, fn func(*goSuite)) { s.RunSequential("child", fn) },
+			instruction: "start subtests in the test body",
+		},
+		{
+			name:        "Synctest",
+			call:        (*goSuite).Synctest,
+			instruction: "start the bubble in the test body",
+		},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				tb := &goRecordingTB{TB: s.T()}
+				s.testState.tb = tb
+				called, continued := false, false
+				start := time.Now()
+				s.Go(func(s *goSuite) {
+					tc.call(s, func(*goSuite) { called = true })
+					continued = true
+				})
+
+				s.Rcv(make(chan int))
+				elapsed := time.Since(start)
+				s.waitForGoroutines()
+				s.Zero(elapsed)
+				s.False(called)
+				s.False(continued)
+				s.True(tb.Failed())
+				s.Equal([]string{fmt.Sprintf("parallelsuite: s.%s cannot be used inside a Go callback; %s", tc.name, tc.instruction)}, tb.errors)
+				s.Equal([]string{"context ended while waiting to receive from channel: context canceled"}, tb.fatals)
+			})
+		})
+	}
+}
+
+type goFailureSuite struct{ Suite[*goFailureSuite] }
+
+const goFailureChildEnv = "PARALLELSUITE_GO_FAILURE_CHILD"
+
+func TestGoFailures(t *testing.T) {
+	Run(t, &goFailureSuite{}, os.Getenv(goFailureChildEnv) == "1")
+}
+
+func (s *goFailureSuite) TestDirectNurseryGoWakesBody(child bool) {
+	if !child {
+		output := s.failureOutput("TestDirectNurseryGoWakesBody")
+		s.Contains(output, "direct worker failed")
+		s.Contains(output, "context ended while waiting to receive from channel: context canceled")
+		return
+	}
+	s.Synctest(func(s *goFailureSuite) {
+		startNurseryWorker(&s.Suite, func(t *nursery.T) {
+			<-time.After(time.Second)
+			t.Fatal("direct worker failed")
+		})
+		s.Rcv(make(chan int))
+	})
+}
+
+func (s *goFailureSuite) TestGoRejectedInAwait(child bool) {
+	if !child {
+		output := s.failureOutput("TestGoRejectedInAwait")
+		s.Equal(2, strings.Count(output, "parallelsuite: s.Go cannot be used inside an Await callback; start the goroutine before Await and wait for it in the body"))
+		s.Equal(2, strings.Count(output, "Require: the test was marked failed directly"))
+		s.Contains(output, "RequireTrue: the test was marked failed directly")
+		s.NotContains(output, "second attempt")
+		s.NotContains(output, "attempt continued after s.Go")
+		s.NotContains(output, "worker started")
+		return
+	}
+	for _, name := range []string{"Await", "AwaitTrueWithAttemptSuite"} {
+		s.Run(name, func(s *goFailureSuite) {
+			s.Synctest(func(s *goFailureSuite) {
+				tb := s.T()
+				attempts := 0
+				s.Await(func(s *goFailureSuite) {
+					startWorker := func() {
+						attempts++
+						if attempts > 1 {
+							tb.Error("second attempt")
+						}
+						s.Go(func(*goFailureSuite) { tb.Error("worker started") }) //nolint:parallelsuitelint // Exercise the runtime rejection.
+						tb.Error("attempt continued after s.Go")
+					}
+					if name == "Await" {
+						startWorker()
+						return
+					}
+					s.AwaitTrue(func() bool {
+						startWorker()
+						return true
+					}, await.Timeout(time.Second))
+				}, await.Timeout(time.Second))
+			})
+		})
+	}
+}
+
+func (s *goFailureSuite) failureOutput(method string) string {
+	s.T().Helper()
+	exe, err := os.Executable()
+	s.NoError(err)
+	cmd := exec.CommandContext(s.Context(), exe, "-test.run=^TestGoFailures$/^"+method+"$")
+	cmd.Env = append(os.Environ(), goFailureChildEnv+"=1")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	s.ErrorAs(err, &exitErr, "%s", output)
+	s.Equal(1, exitErr.ExitCode(), "%s", output)
+	return string(output)
+}
+
+type goTopLevelSuite struct{ Suite[*goTopLevelSuite] }
+
+func TestGoJoinsTopLevel(t *testing.T) {
+	runGoTopLevelSuite(t, &goTopLevelSuite{})
+}
+
+func runGoTopLevelSuite(t *testing.T, root *goTopLevelSuite) {
+	Run(t, root, root)
+}
+
+func (s *goTopLevelSuite) TestJoinBeforeTopLevelCleanup(_ Sequential, root *goTopLevelSuite) {
+	checkJoinedBeforeCleanup(&root.Suite)
+}
+
+func checkJoinedBeforeCleanup[T interface {
+	TestingSuite
+	Context() context.Context
+}](s *Suite[T]) {
+	tb := s.T()
+	tb.Helper()
+	type contextErrors struct {
+		callback error
+		test     error
+	}
+	finished := make(chan contextErrors, 1)
+	tb.Cleanup(func() {
+		select {
+		case errs := <-finished:
+			require.Equal(tb, contextErrors{callback: context.Canceled}, errs)
+		default:
+			require.FailNow(tb, "cleanup ran before the goroutine finished")
+		}
+	})
+	s.Go(func(s T) {
+		ctx := s.Context()
+		<-ctx.Done()
+		finished <- contextErrors{callback: ctx.Err(), test: tb.Context().Err()} //nolint:parallelsuitelint // T is a type parameter without Snd.
+	})
+}
+
+type goRecordingTB struct {
+	testing.TB
+	errors []string
+	fatals []string
+	failed atomic.Bool
+}
+
+func (*goRecordingTB) Helper() {}
+
+func (r *goRecordingTB) Fail() { r.failed.Store(true) }
+
+func (r *goRecordingTB) Failed() bool { return r.failed.Load() }
+
+func (r *goRecordingTB) Errorf(format string, args ...any) {
+	r.Fail()
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+func (r *goRecordingTB) Fatalf(format string, args ...any) {
+	r.fatals = append(r.fatals, fmt.Sprintf(format, args...))
 }
