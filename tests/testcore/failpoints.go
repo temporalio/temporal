@@ -5,7 +5,6 @@ import (
 	"slices"
 	"testing"
 
-	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
@@ -47,16 +46,6 @@ func WithFailpoint[F failpointtest.Injectable](
 		o.dedicatedReason = "failpoint injected at startup"
 		t := o.t
 		o.clusterOptions = append(o.clusterOptions, func(params *testClusterParams) {
-			// Failpoints and the fault injection config are exclusive: a persistence call panics if both
-			// inject faults. A nil config is the default, and it would let -enableFaultInjection add
-			// random faults to a test with a configured failpoint, so an empty config replaces it.
-			if fi := params.FaultInjectionConfig; fi != nil && (len(fi.Targets.DataStores) > 0 || fi.Injector != nil) { //nolint:staticcheck // Injector is deprecated but still injects faults.
-				//nolint:forbidigo // a test that combines both injections is a programming error
-				panic("testcore.WithFailpoint cannot be combined with a fault injection config or injector")
-			}
-			if params.FaultInjectionConfig == nil {
-				params.FaultInjectionConfig = &config.FaultInjection{}
-			}
 			params.Failpoints = append(params.Failpoints, func(registry *failpoint.Registry) {
 				fp := failpointtest.Inject(t, registry, key, opts...)
 				// Release blocked calls before cluster teardown.

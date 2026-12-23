@@ -16,18 +16,18 @@ type (
 	// faultInjectionExecutionStore implements ExecutionStore interface with fault injection.
 	faultInjectionExecutionStore struct {
 		_sourcePersistence.ExecutionStore
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionExecutionStore returns faultInjectionExecutionStore.
 func newFaultInjectionExecutionStore(
 	baseStore _sourcePersistence.ExecutionStore,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionExecutionStore {
 	return &faultInjectionExecutionStore{
 		ExecutionStore: baseStore,
-		generator:      generator,
+		failpoints:     failpoints,
 	}
 }
 
@@ -62,7 +62,7 @@ var executionStoreMethods = []string{
 
 // AddHistoryTasks wraps ExecutionStore.AddHistoryTasks.
 func (d faultInjectionExecutionStore) AddHistoryTasks(ctx context.Context, request *_sourcePersistence.InternalAddHistoryTasksRequest) (err error) {
-	_, err = d.generator.generate(ctx, "AddHistoryTasks", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "AddHistoryTasks", scoped(request), func() error {
 		err = d.ExecutionStore.AddHistoryTasks(ctx, request)
 		return err
 	}, func() any {
@@ -73,7 +73,7 @@ func (d faultInjectionExecutionStore) AddHistoryTasks(ctx context.Context, reque
 
 // AppendHistoryNodes wraps ExecutionStore.AppendHistoryNodes.
 func (d faultInjectionExecutionStore) AppendHistoryNodes(ctx context.Context, request *_sourcePersistence.InternalAppendHistoryNodesRequest) (err error) {
-	_, err = d.generator.generate(ctx, "AppendHistoryNodes", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "AppendHistoryNodes", scoped(request), func() error {
 		err = d.ExecutionStore.AppendHistoryNodes(ctx, request)
 		return err
 	}, func() any {
@@ -84,7 +84,7 @@ func (d faultInjectionExecutionStore) AppendHistoryNodes(ctx context.Context, re
 
 // CompleteHistoryTask wraps ExecutionStore.CompleteHistoryTask.
 func (d faultInjectionExecutionStore) CompleteHistoryTask(ctx context.Context, request *_sourcePersistence.CompleteHistoryTaskRequest) (err error) {
-	_, err = d.generator.generate(ctx, "CompleteHistoryTask", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "CompleteHistoryTask", scoped(request), func() error {
 		err = d.ExecutionStore.CompleteHistoryTask(ctx, request)
 		return err
 	}, func() any {
@@ -95,7 +95,7 @@ func (d faultInjectionExecutionStore) CompleteHistoryTask(ctx context.Context, r
 
 // ConflictResolveWorkflowExecution wraps ExecutionStore.ConflictResolveWorkflowExecution.
 func (d faultInjectionExecutionStore) ConflictResolveWorkflowExecution(ctx context.Context, request *_sourcePersistence.InternalConflictResolveWorkflowExecutionRequest) (err error) {
-	_, err = d.generator.generate(ctx, "ConflictResolveWorkflowExecution", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "ConflictResolveWorkflowExecution", scoped(request), func() error {
 		err = d.ExecutionStore.ConflictResolveWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -107,7 +107,7 @@ func (d faultInjectionExecutionStore) ConflictResolveWorkflowExecution(ctx conte
 // CreateWorkflowExecution wraps ExecutionStore.CreateWorkflowExecution.
 func (d faultInjectionExecutionStore) CreateWorkflowExecution(ctx context.Context, request *_sourcePersistence.InternalCreateWorkflowExecutionRequest) (ip1 *_sourcePersistence.InternalCreateWorkflowExecutionResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "CreateWorkflowExecution", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "CreateWorkflowExecution", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.CreateWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -122,7 +122,7 @@ func (d faultInjectionExecutionStore) CreateWorkflowExecution(ctx context.Contex
 
 // DeleteCurrentWorkflowExecution wraps ExecutionStore.DeleteCurrentWorkflowExecution.
 func (d faultInjectionExecutionStore) DeleteCurrentWorkflowExecution(ctx context.Context, request *_sourcePersistence.DeleteCurrentWorkflowExecutionRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteCurrentWorkflowExecution", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteCurrentWorkflowExecution", scoped(request), func() error {
 		err = d.ExecutionStore.DeleteCurrentWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -133,7 +133,7 @@ func (d faultInjectionExecutionStore) DeleteCurrentWorkflowExecution(ctx context
 
 // DeleteHistoryBranch wraps ExecutionStore.DeleteHistoryBranch.
 func (d faultInjectionExecutionStore) DeleteHistoryBranch(ctx context.Context, request *_sourcePersistence.InternalDeleteHistoryBranchRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteHistoryBranch", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteHistoryBranch", scoped(request), func() error {
 		err = d.ExecutionStore.DeleteHistoryBranch(ctx, request)
 		return err
 	}, func() any {
@@ -144,7 +144,7 @@ func (d faultInjectionExecutionStore) DeleteHistoryBranch(ctx context.Context, r
 
 // DeleteHistoryNodes wraps ExecutionStore.DeleteHistoryNodes.
 func (d faultInjectionExecutionStore) DeleteHistoryNodes(ctx context.Context, request *_sourcePersistence.InternalDeleteHistoryNodesRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteHistoryNodes", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteHistoryNodes", scoped(request), func() error {
 		err = d.ExecutionStore.DeleteHistoryNodes(ctx, request)
 		return err
 	}, func() any {
@@ -155,7 +155,7 @@ func (d faultInjectionExecutionStore) DeleteHistoryNodes(ctx context.Context, re
 
 // DeleteReplicationTaskFromDLQ wraps ExecutionStore.DeleteReplicationTaskFromDLQ.
 func (d faultInjectionExecutionStore) DeleteReplicationTaskFromDLQ(ctx context.Context, request *_sourcePersistence.DeleteReplicationTaskFromDLQRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteReplicationTaskFromDLQ", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteReplicationTaskFromDLQ", scoped(request), func() error {
 		err = d.ExecutionStore.DeleteReplicationTaskFromDLQ(ctx, request)
 		return err
 	}, func() any {
@@ -166,7 +166,7 @@ func (d faultInjectionExecutionStore) DeleteReplicationTaskFromDLQ(ctx context.C
 
 // DeleteWorkflowExecution wraps ExecutionStore.DeleteWorkflowExecution.
 func (d faultInjectionExecutionStore) DeleteWorkflowExecution(ctx context.Context, request *_sourcePersistence.DeleteWorkflowExecutionRequest) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteWorkflowExecution", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteWorkflowExecution", scoped(request), func() error {
 		err = d.ExecutionStore.DeleteWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -177,7 +177,7 @@ func (d faultInjectionExecutionStore) DeleteWorkflowExecution(ctx context.Contex
 
 // ForkHistoryBranch wraps ExecutionStore.ForkHistoryBranch.
 func (d faultInjectionExecutionStore) ForkHistoryBranch(ctx context.Context, request *_sourcePersistence.InternalForkHistoryBranchRequest) (err error) {
-	_, err = d.generator.generate(ctx, "ForkHistoryBranch", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "ForkHistoryBranch", scoped(request), func() error {
 		err = d.ExecutionStore.ForkHistoryBranch(ctx, request)
 		return err
 	}, func() any {
@@ -189,7 +189,7 @@ func (d faultInjectionExecutionStore) ForkHistoryBranch(ctx context.Context, req
 // GetAllHistoryTreeBranches wraps ExecutionStore.GetAllHistoryTreeBranches.
 func (d faultInjectionExecutionStore) GetAllHistoryTreeBranches(ctx context.Context, request *_sourcePersistence.GetAllHistoryTreeBranchesRequest) (ip1 *_sourcePersistence.InternalGetAllHistoryTreeBranchesResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetAllHistoryTreeBranches", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetAllHistoryTreeBranches", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetAllHistoryTreeBranches(ctx, request)
 		return err
 	}, func() any {
@@ -205,7 +205,7 @@ func (d faultInjectionExecutionStore) GetAllHistoryTreeBranches(ctx context.Cont
 // GetCurrentExecution wraps ExecutionStore.GetCurrentExecution.
 func (d faultInjectionExecutionStore) GetCurrentExecution(ctx context.Context, request *_sourcePersistence.GetCurrentExecutionRequest) (ip1 *_sourcePersistence.InternalGetCurrentExecutionResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetCurrentExecution", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetCurrentExecution", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetCurrentExecution(ctx, request)
 		return err
 	}, func() any {
@@ -221,7 +221,7 @@ func (d faultInjectionExecutionStore) GetCurrentExecution(ctx context.Context, r
 // GetHistoryTasks wraps ExecutionStore.GetHistoryTasks.
 func (d faultInjectionExecutionStore) GetHistoryTasks(ctx context.Context, request *_sourcePersistence.GetHistoryTasksRequest) (ip1 *_sourcePersistence.InternalGetHistoryTasksResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetHistoryTasks", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetHistoryTasks", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetHistoryTasks(ctx, request)
 		return err
 	}, func() any {
@@ -237,7 +237,7 @@ func (d faultInjectionExecutionStore) GetHistoryTasks(ctx context.Context, reque
 // GetHistoryTreeContainingBranch wraps ExecutionStore.GetHistoryTreeContainingBranch.
 func (d faultInjectionExecutionStore) GetHistoryTreeContainingBranch(ctx context.Context, request *_sourcePersistence.InternalGetHistoryTreeContainingBranchRequest) (ip1 *_sourcePersistence.InternalGetHistoryTreeContainingBranchResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetHistoryTreeContainingBranch", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetHistoryTreeContainingBranch", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetHistoryTreeContainingBranch(ctx, request)
 		return err
 	}, func() any {
@@ -253,7 +253,7 @@ func (d faultInjectionExecutionStore) GetHistoryTreeContainingBranch(ctx context
 // GetReplicationTasksFromDLQ wraps ExecutionStore.GetReplicationTasksFromDLQ.
 func (d faultInjectionExecutionStore) GetReplicationTasksFromDLQ(ctx context.Context, request *_sourcePersistence.GetReplicationTasksFromDLQRequest) (ip1 *_sourcePersistence.InternalGetReplicationTasksFromDLQResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetReplicationTasksFromDLQ", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetReplicationTasksFromDLQ", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetReplicationTasksFromDLQ(ctx, request)
 		return err
 	}, func() any {
@@ -269,7 +269,7 @@ func (d faultInjectionExecutionStore) GetReplicationTasksFromDLQ(ctx context.Con
 // GetWorkflowExecution wraps ExecutionStore.GetWorkflowExecution.
 func (d faultInjectionExecutionStore) GetWorkflowExecution(ctx context.Context, request *_sourcePersistence.GetWorkflowExecutionRequest) (ip1 *_sourcePersistence.InternalGetWorkflowExecutionResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetWorkflowExecution", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetWorkflowExecution", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.GetWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -285,7 +285,7 @@ func (d faultInjectionExecutionStore) GetWorkflowExecution(ctx context.Context, 
 // IsReplicationDLQEmpty wraps ExecutionStore.IsReplicationDLQEmpty.
 func (d faultInjectionExecutionStore) IsReplicationDLQEmpty(ctx context.Context, request *_sourcePersistence.GetReplicationTasksFromDLQRequest) (b1 bool, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "IsReplicationDLQEmpty", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "IsReplicationDLQEmpty", scoped(request), func() error {
 		b1, err = d.ExecutionStore.IsReplicationDLQEmpty(ctx, request)
 		return err
 	}, func() any {
@@ -301,7 +301,7 @@ func (d faultInjectionExecutionStore) IsReplicationDLQEmpty(ctx context.Context,
 // ListConcreteExecutions wraps ExecutionStore.ListConcreteExecutions.
 func (d faultInjectionExecutionStore) ListConcreteExecutions(ctx context.Context, request *_sourcePersistence.ListConcreteExecutionsRequest) (ip1 *_sourcePersistence.InternalListConcreteExecutionsResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ListConcreteExecutions", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ListConcreteExecutions", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.ListConcreteExecutions(ctx, request)
 		return err
 	}, func() any {
@@ -316,7 +316,7 @@ func (d faultInjectionExecutionStore) ListConcreteExecutions(ctx context.Context
 
 // PutReplicationTaskToDLQ wraps ExecutionStore.PutReplicationTaskToDLQ.
 func (d faultInjectionExecutionStore) PutReplicationTaskToDLQ(ctx context.Context, request *_sourcePersistence.PutReplicationTaskToDLQRequest) (err error) {
-	_, err = d.generator.generate(ctx, "PutReplicationTaskToDLQ", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "PutReplicationTaskToDLQ", scoped(request), func() error {
 		err = d.ExecutionStore.PutReplicationTaskToDLQ(ctx, request)
 		return err
 	}, func() any {
@@ -327,7 +327,7 @@ func (d faultInjectionExecutionStore) PutReplicationTaskToDLQ(ctx context.Contex
 
 // RangeCompleteHistoryTasks wraps ExecutionStore.RangeCompleteHistoryTasks.
 func (d faultInjectionExecutionStore) RangeCompleteHistoryTasks(ctx context.Context, request *_sourcePersistence.RangeCompleteHistoryTasksRequest) (err error) {
-	_, err = d.generator.generate(ctx, "RangeCompleteHistoryTasks", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "RangeCompleteHistoryTasks", scoped(request), func() error {
 		err = d.ExecutionStore.RangeCompleteHistoryTasks(ctx, request)
 		return err
 	}, func() any {
@@ -338,7 +338,7 @@ func (d faultInjectionExecutionStore) RangeCompleteHistoryTasks(ctx context.Cont
 
 // RangeDeleteReplicationTaskFromDLQ wraps ExecutionStore.RangeDeleteReplicationTaskFromDLQ.
 func (d faultInjectionExecutionStore) RangeDeleteReplicationTaskFromDLQ(ctx context.Context, request *_sourcePersistence.RangeDeleteReplicationTaskFromDLQRequest) (err error) {
-	_, err = d.generator.generate(ctx, "RangeDeleteReplicationTaskFromDLQ", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "RangeDeleteReplicationTaskFromDLQ", scoped(request), func() error {
 		err = d.ExecutionStore.RangeDeleteReplicationTaskFromDLQ(ctx, request)
 		return err
 	}, func() any {
@@ -350,7 +350,7 @@ func (d faultInjectionExecutionStore) RangeDeleteReplicationTaskFromDLQ(ctx cont
 // ReadHistoryBranch wraps ExecutionStore.ReadHistoryBranch.
 func (d faultInjectionExecutionStore) ReadHistoryBranch(ctx context.Context, request *_sourcePersistence.InternalReadHistoryBranchRequest) (ip1 *_sourcePersistence.InternalReadHistoryBranchResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadHistoryBranch", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ReadHistoryBranch", scoped(request), func() error {
 		ip1, err = d.ExecutionStore.ReadHistoryBranch(ctx, request)
 		return err
 	}, func() any {
@@ -365,7 +365,7 @@ func (d faultInjectionExecutionStore) ReadHistoryBranch(ctx context.Context, req
 
 // SetWorkflowExecution wraps ExecutionStore.SetWorkflowExecution.
 func (d faultInjectionExecutionStore) SetWorkflowExecution(ctx context.Context, request *_sourcePersistence.InternalSetWorkflowExecutionRequest) (err error) {
-	_, err = d.generator.generate(ctx, "SetWorkflowExecution", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "SetWorkflowExecution", scoped(request), func() error {
 		err = d.ExecutionStore.SetWorkflowExecution(ctx, request)
 		return err
 	}, func() any {
@@ -376,7 +376,7 @@ func (d faultInjectionExecutionStore) SetWorkflowExecution(ctx context.Context, 
 
 // UpdateWorkflowExecution wraps ExecutionStore.UpdateWorkflowExecution.
 func (d faultInjectionExecutionStore) UpdateWorkflowExecution(ctx context.Context, request *_sourcePersistence.InternalUpdateWorkflowExecutionRequest) (err error) {
-	_, err = d.generator.generate(ctx, "UpdateWorkflowExecution", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpdateWorkflowExecution", scoped(request), func() error {
 		err = d.ExecutionStore.UpdateWorkflowExecution(ctx, request)
 		return err
 	}, func() any {

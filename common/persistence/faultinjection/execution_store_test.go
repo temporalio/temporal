@@ -18,6 +18,6 @@ func (runAlreadyExistsCheckingStore) SupportsCheckRunAlreadyExists() bool {
 
 func TestFaultInjectionExecutionStore_SupportsCheckRunAlreadyExists(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	require.True(t, newFaultInjectionExecutionStore(runAlreadyExistsCheckingStore{mockp.NewMockExecutionStore(ctrl)}, nil).SupportsCheckRunAlreadyExists())
-	require.False(t, newFaultInjectionExecutionStore(mockp.NewMockExecutionStore(ctrl), nil).SupportsCheckRunAlreadyExists())
+	require.True(t, newFaultInjectionExecutionStore(runAlreadyExistsCheckingStore{mockp.NewMockExecutionStore(ctrl)}, storeFailpoints{}).SupportsCheckRunAlreadyExists())
+	require.False(t, newFaultInjectionExecutionStore(mockp.NewMockExecutionStore(ctrl), storeFailpoints{}).SupportsCheckRunAlreadyExists())
 }

@@ -9,15 +9,13 @@ import (
 
 // cliFlags contains the feature flags for functional tests
 var cliFlags struct {
-	persistenceType      string
-	persistenceDriver    string
-	enableFaultInjection string
+	persistenceType   string
+	persistenceDriver string
 }
 
 func init() {
 	flag.StringVar(&cliFlags.persistenceType, "persistenceType", "sql", "type of persistence - [nosql or sql]")
 	flag.StringVar(&cliFlags.persistenceDriver, "persistenceDriver", sqlplugin.PluginNameSQLite, "driver of nosql/sql - [cassandra, mysql8, postgres12, sqlite]")
-	flag.StringVar(&cliFlags.enableFaultInjection, "enableFaultInjection", "", "enable global fault injection")
 }
 
 func UseSQLVisibility() bool {

@@ -16,18 +16,18 @@ type (
 	// faultInjectionShardStore implements ShardStore interface with fault injection.
 	faultInjectionShardStore struct {
 		_sourcePersistence.ShardStore
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionShardStore returns faultInjectionShardStore.
 func newFaultInjectionShardStore(
 	baseStore _sourcePersistence.ShardStore,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionShardStore {
 	return &faultInjectionShardStore{
 		ShardStore: baseStore,
-		generator:  generator,
+		failpoints: failpoints,
 	}
 }
 
@@ -40,7 +40,7 @@ var shardStoreMethods = []string{
 
 // AssertShardOwnership wraps ShardStore.AssertShardOwnership.
 func (d faultInjectionShardStore) AssertShardOwnership(ctx context.Context, request *_sourcePersistence.AssertShardOwnershipRequest) (err error) {
-	_, err = d.generator.generate(ctx, "AssertShardOwnership", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "AssertShardOwnership", scoped(request), func() error {
 		err = d.ShardStore.AssertShardOwnership(ctx, request)
 		return err
 	}, func() any {
@@ -52,7 +52,7 @@ func (d faultInjectionShardStore) AssertShardOwnership(ctx context.Context, requ
 // GetOrCreateShard wraps ShardStore.GetOrCreateShard.
 func (d faultInjectionShardStore) GetOrCreateShard(ctx context.Context, request *_sourcePersistence.InternalGetOrCreateShardRequest) (ip1 *_sourcePersistence.InternalGetOrCreateShardResponse, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetOrCreateShard", scoped(request)).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetOrCreateShard", scoped(request), func() error {
 		ip1, err = d.ShardStore.GetOrCreateShard(ctx, request)
 		return err
 	}, func() any {
@@ -67,7 +67,7 @@ func (d faultInjectionShardStore) GetOrCreateShard(ctx context.Context, request 
 
 // UpdateShard wraps ShardStore.UpdateShard.
 func (d faultInjectionShardStore) UpdateShard(ctx context.Context, request *_sourcePersistence.InternalUpdateShardRequest) (err error) {
-	_, err = d.generator.generate(ctx, "UpdateShard", scoped(request)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpdateShard", scoped(request), func() error {
 		err = d.ShardStore.UpdateShard(ctx, request)
 		return err
 	}, func() any {

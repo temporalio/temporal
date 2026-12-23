@@ -60,53 +60,53 @@ func FailpointWrapper(store config.DataStoreName, method string) failpoint.Wrapp
 	return wrapper
 }
 
-// failpointFaultInjector fires the before key of a store method and, when that injects nothing,
-// leaves the after key to fire once the method returned. It is nil without a registry. Failpoints and the
-// other injection of the config or of an injector are exclusive: a call panics if a failpoint or rule
-// applies to its store method while otherInjection is true.
-func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) faultInjector {
-	if registry == nil {
-		return nil
+type storeFailpoints struct {
+	registry *failpoint.Registry
+	store    config.DataStoreName
+}
+
+// invoke fires the before key and, when that injects nothing, runs the store method and fires
+// the after key. It reports whether the after hook replaced the result so the wrapper can clear
+// its response.
+func (f storeFailpoints) invoke(
+	ctx context.Context,
+	method string,
+	request any,
+	op func() error,
+	response func() any,
+) (replaced bool, err error) {
+	// Building the scope costs, so skip it while the registry is empty.
+	if f.registry == nil || !f.registry.Configured() {
+		return false, op()
 	}
-	return func(ctx context.Context, target config.FaultInjectionTarget) *fault {
-		// Building the scope costs, so skip it while the registry is empty.
-		if !registry.Configured() {
-			return nil
-		}
-		wrapper, ok := failpointWrappers[target.Store][target.Method]
-		if !ok {
-			return nil
-		}
-		before, after := wrapper.Before(), wrapper.After()
-		hasBefore := before.HasCandidates(registry)
-		if !hasBefore && !after.HasCandidates(registry) {
-			return nil
-		}
-		if otherInjection {
-			//nolint:forbidigo // using both injections is a programming error
-			panic("faultinjection: failpoints and the faultInjection config or injector cannot inject faults together; use only one")
-		}
-		var rs persistence.RequestScope
-		if request, ok := target.Request.(persistence.ScopedRequest); ok {
-			rs = request.RequestScope()
-		}
-		scope := failpointscope.NamespaceScope(namespace.ID(rs.NamespaceID))
-		if rs.ShardID != 0 {
-			scope = append(scope, failpointscope.ShardID.Is(strconv.FormatInt(int64(rs.ShardID), 10)))
-		}
-		if hasBefore {
-			if err := before.FailWith(ctx, registry, target.Request, scope...); err != nil {
-				return &fault{err: withRequestShardID(err, rs.ShardID)}
-			}
-		}
-		if !after.HasCandidates(registry) {
-			return nil
-		}
-		return &fault{after: func(response any, callErr error) error {
-			result := failpoint.Result[any]{Request: target.Request, Response: response, Err: callErr}
-			return withRequestShardID(after.FailWith(ctx, registry, result, scope...), rs.ShardID)
-		}}
+	wrapper := failpointWrappers[f.store][method]
+	before, after := wrapper.Before(), wrapper.After()
+	hasBefore := before.HasCandidates(f.registry)
+	if !hasBefore && !after.HasCandidates(f.registry) {
+		return false, op()
 	}
+	var rs persistence.RequestScope
+	if scoped, ok := request.(persistence.ScopedRequest); ok {
+		rs = scoped.RequestScope()
+	}
+	scope := failpointscope.NamespaceScope(namespace.ID(rs.NamespaceID))
+	if rs.ShardID != 0 {
+		scope = append(scope, failpointscope.ShardID.Is(strconv.FormatInt(int64(rs.ShardID), 10)))
+	}
+	if hasBefore {
+		if err := before.FailWith(ctx, f.registry, request, scope...); err != nil {
+			return false, withRequestShardID(err, rs.ShardID)
+		}
+	}
+	if !after.HasCandidates(f.registry) {
+		return false, op()
+	}
+	callErr := op()
+	result := failpoint.Result[any]{Request: request, Response: response(), Err: callErr}
+	if err := after.FailWith(ctx, f.registry, result, scope...); err != nil {
+		return true, withRequestShardID(err, rs.ShardID)
+	}
+	return false, callErr
 }
 
 // scopedPointer is a pointer to a request type that declares its scope.

@@ -37,10 +37,10 @@ func errorRules(key string, scope failpoint.Matcher, err error) failpoint.RuleSe
 
 // newFactory returns a fault injection factory over a mock data store factory, and the mock and its
 // controller for the expectations of the test.
-func (s *injectorSuite) newFactory(registry *failpoint.Registry) (*faultinjection.FaultInjectionDataStoreFactory, *mock.MockDataStoreFactory, *gomock.Controller) {
+func (s *injectorSuite) newFactory(registry *failpoint.Registry) (persistence.DataStoreFactory, *mock.MockDataStoreFactory, *gomock.Controller) {
 	ctrl := gomock.NewController(s.T())
 	baseFactory := mock.NewMockDataStoreFactory(ctrl)
-	return faultinjection.NewFaultInjectionDatastoreFactory(nil, baseFactory, registry), baseFactory, ctrl
+	return faultinjection.NewDataStoreFactory(baseFactory, registry), baseFactory, ctrl
 }
 
 // executionStore returns the execution store of a fault injection factory over a mock store.
@@ -276,4 +276,24 @@ func (s *injectorSuite) TestBeforeHookReceivesQueueMessageID() {
 
 	queue, _ := s.queue(registry)
 	s.ErrorIs(queue.DeleteMessageFromDLQ(s.Context(), messageID), errInjected)
+}
+
+// Tests that we propagate errors from the base data store factory when creating a QueueV2
+func (s *injectorSuite) TestDataStoreFactoryCreateErr() {
+	factory, baseFactory, ctrl := s.newFactory(failpoint.NewRegistry())
+	errCreate := errors.New("error creating QueueV2")
+	baseQueue := mock.NewMockQueueV2(ctrl)
+	gomock.InOrder(
+		baseFactory.EXPECT().NewQueueV2().Return(nil, errCreate),
+		baseFactory.EXPECT().NewQueueV2().Return(baseQueue, nil),
+	)
+
+	_, err := factory.NewQueueV2()
+	s.ErrorIs(err, errCreate)
+	queue, err := factory.NewQueueV2()
+	s.NoError(err)
+
+	cached, err := factory.NewQueueV2()
+	s.NoError(err)
+	s.Same(queue, cached, "NewQueueV2 should cache previous result")
 }

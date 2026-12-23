@@ -17,18 +17,18 @@ type (
 	// faultInjectionQueue implements Queue interface with fault injection.
 	faultInjectionQueue struct {
 		_sourcePersistence.Queue
-		generator *storeFaultInjector
+		failpoints storeFailpoints
 	}
 )
 
 // newFaultInjectionQueue returns faultInjectionQueue.
 func newFaultInjectionQueue(
 	baseStore _sourcePersistence.Queue,
-	generator *storeFaultInjector,
+	failpoints storeFailpoints,
 ) *faultInjectionQueue {
 	return &faultInjectionQueue{
-		Queue:     baseStore,
-		generator: generator,
+		Queue:      baseStore,
+		failpoints: failpoints,
 	}
 }
 
@@ -50,7 +50,7 @@ var queueMethods = []string{
 
 // DeleteMessageFromDLQ wraps Queue.DeleteMessageFromDLQ.
 func (d faultInjectionQueue) DeleteMessageFromDLQ(ctx context.Context, messageID int64) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteMessageFromDLQ", messageID).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteMessageFromDLQ", messageID, func() error {
 		err = d.Queue.DeleteMessageFromDLQ(ctx, messageID)
 		return err
 	}, func() any {
@@ -61,7 +61,7 @@ func (d faultInjectionQueue) DeleteMessageFromDLQ(ctx context.Context, messageID
 
 // DeleteMessagesBefore wraps Queue.DeleteMessagesBefore.
 func (d faultInjectionQueue) DeleteMessagesBefore(ctx context.Context, messageID int64) (err error) {
-	_, err = d.generator.generate(ctx, "DeleteMessagesBefore", messageID).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "DeleteMessagesBefore", messageID, func() error {
 		err = d.Queue.DeleteMessagesBefore(ctx, messageID)
 		return err
 	}, func() any {
@@ -72,7 +72,7 @@ func (d faultInjectionQueue) DeleteMessagesBefore(ctx context.Context, messageID
 
 // EnqueueMessage wraps Queue.EnqueueMessage.
 func (d faultInjectionQueue) EnqueueMessage(ctx context.Context, blob *commonpb.DataBlob) (err error) {
-	_, err = d.generator.generate(ctx, "EnqueueMessage", blob).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "EnqueueMessage", blob, func() error {
 		err = d.Queue.EnqueueMessage(ctx, blob)
 		return err
 	}, func() any {
@@ -84,7 +84,7 @@ func (d faultInjectionQueue) EnqueueMessage(ctx context.Context, blob *commonpb.
 // EnqueueMessageToDLQ wraps Queue.EnqueueMessageToDLQ.
 func (d faultInjectionQueue) EnqueueMessageToDLQ(ctx context.Context, blob *commonpb.DataBlob) (i1 int64, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "EnqueueMessageToDLQ", blob).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "EnqueueMessageToDLQ", blob, func() error {
 		i1, err = d.Queue.EnqueueMessageToDLQ(ctx, blob)
 		return err
 	}, func() any {
@@ -100,7 +100,7 @@ func (d faultInjectionQueue) EnqueueMessageToDLQ(ctx context.Context, blob *comm
 // GetAckLevels wraps Queue.GetAckLevels.
 func (d faultInjectionQueue) GetAckLevels(ctx context.Context) (ip1 *_sourcePersistence.InternalQueueMetadata, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetAckLevels", nil).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetAckLevels", nil, func() error {
 		ip1, err = d.Queue.GetAckLevels(ctx)
 		return err
 	}, func() any {
@@ -116,7 +116,7 @@ func (d faultInjectionQueue) GetAckLevels(ctx context.Context) (ip1 *_sourcePers
 // GetDLQAckLevels wraps Queue.GetDLQAckLevels.
 func (d faultInjectionQueue) GetDLQAckLevels(ctx context.Context) (ip1 *_sourcePersistence.InternalQueueMetadata, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "GetDLQAckLevels", nil).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "GetDLQAckLevels", nil, func() error {
 		ip1, err = d.Queue.GetDLQAckLevels(ctx)
 		return err
 	}, func() any {
@@ -131,7 +131,7 @@ func (d faultInjectionQueue) GetDLQAckLevels(ctx context.Context) (ip1 *_sourceP
 
 // Init wraps Queue.Init.
 func (d faultInjectionQueue) Init(ctx context.Context, blob *commonpb.DataBlob) (err error) {
-	_, err = d.generator.generate(ctx, "Init", blob).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "Init", blob, func() error {
 		err = d.Queue.Init(ctx, blob)
 		return err
 	}, func() any {
@@ -142,7 +142,7 @@ func (d faultInjectionQueue) Init(ctx context.Context, blob *commonpb.DataBlob) 
 
 // RangeDeleteMessagesFromDLQ wraps Queue.RangeDeleteMessagesFromDLQ.
 func (d faultInjectionQueue) RangeDeleteMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64) (err error) {
-	_, err = d.generator.generate(ctx, "RangeDeleteMessagesFromDLQ", firstMessageID).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "RangeDeleteMessagesFromDLQ", firstMessageID, func() error {
 		err = d.Queue.RangeDeleteMessagesFromDLQ(ctx, firstMessageID, lastMessageID)
 		return err
 	}, func() any {
@@ -154,7 +154,7 @@ func (d faultInjectionQueue) RangeDeleteMessagesFromDLQ(ctx context.Context, fir
 // ReadMessages wraps Queue.ReadMessages.
 func (d faultInjectionQueue) ReadMessages(ctx context.Context, lastMessageID int64, maxCount int) (qpa1 []*_sourcePersistence.QueueMessage, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadMessages", lastMessageID).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ReadMessages", lastMessageID, func() error {
 		qpa1, err = d.Queue.ReadMessages(ctx, lastMessageID, maxCount)
 		return err
 	}, func() any {
@@ -170,7 +170,7 @@ func (d faultInjectionQueue) ReadMessages(ctx context.Context, lastMessageID int
 // ReadMessagesFromDLQ wraps Queue.ReadMessagesFromDLQ.
 func (d faultInjectionQueue) ReadMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64, pageSize int, pageToken []byte) (qpa1 []*_sourcePersistence.QueueMessage, ba1 []byte, err error) {
 	var replaced bool
-	replaced, err = d.generator.generate(ctx, "ReadMessagesFromDLQ", firstMessageID).inject(func() error {
+	replaced, err = d.failpoints.invoke(ctx, "ReadMessagesFromDLQ", firstMessageID, func() error {
 		qpa1, ba1, err = d.Queue.ReadMessagesFromDLQ(ctx, firstMessageID, lastMessageID, pageSize, pageToken)
 		return err
 	}, func() any {
@@ -186,7 +186,7 @@ func (d faultInjectionQueue) ReadMessagesFromDLQ(ctx context.Context, firstMessa
 
 // UpdateAckLevel wraps Queue.UpdateAckLevel.
 func (d faultInjectionQueue) UpdateAckLevel(ctx context.Context, metadata *_sourcePersistence.InternalQueueMetadata) (err error) {
-	_, err = d.generator.generate(ctx, "UpdateAckLevel", scoped(metadata)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpdateAckLevel", scoped(metadata), func() error {
 		err = d.Queue.UpdateAckLevel(ctx, metadata)
 		return err
 	}, func() any {
@@ -197,7 +197,7 @@ func (d faultInjectionQueue) UpdateAckLevel(ctx context.Context, metadata *_sour
 
 // UpdateDLQAckLevel wraps Queue.UpdateDLQAckLevel.
 func (d faultInjectionQueue) UpdateDLQAckLevel(ctx context.Context, metadata *_sourcePersistence.InternalQueueMetadata) (err error) {
-	_, err = d.generator.generate(ctx, "UpdateDLQAckLevel", scoped(metadata)).inject(func() error {
+	_, err = d.failpoints.invoke(ctx, "UpdateDLQAckLevel", scoped(metadata), func() error {
 		err = d.Queue.UpdateDLQAckLevel(ctx, metadata)
 		return err
 	}, func() any {

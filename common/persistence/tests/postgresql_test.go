@@ -715,7 +715,6 @@ func (p *PostgreSQLSuite) TestPostgreSQLTestClusterDropsDatabaseWithOpenConnecti
 		environment.GetPostgreSQLPort(),
 		cfg.ConnectAttributes,
 		"",
-		nil,
 		log.NewTestLogger(),
 	)
 	testCluster.DropDatabase()
