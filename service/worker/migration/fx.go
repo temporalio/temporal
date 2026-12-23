@@ -54,6 +54,7 @@ type (
 
 	replicationWorkerComponent struct {
 		initParams
+		adminClient adminservice.AdminServiceClient
 	}
 
 	// shardedWorkerComponent registers the sharded force-replication
@@ -71,10 +72,14 @@ var Module = fx.Options(
 	fx.Provide(workflowVerifierProvider),
 )
 
-func NewResult(params initParams) fxResult {
-	return fxResult{
-		Component: &replicationWorkerComponent{initParams: params},
+func NewResult(params initParams) (fxResult, error) {
+	localAdmin, err := localAdminClient(params)
+	if err != nil {
+		return fxResult{}, err
 	}
+	return fxResult{
+		Component: &replicationWorkerComponent{initParams: params, adminClient: localAdmin},
+	}, nil
 }
 
 // NewShardedResult constructs the sharded WorkerComponent.
@@ -191,6 +196,7 @@ func (wc *replicationWorkerComponent) activities() *activities {
 		NamespaceRegistry:                wc.NamespaceRegistry,
 		HistoryClient:                    wc.HistoryClient,
 		frontendClient:                   wc.FrontendClient,
+		adminClient:                      wc.adminClient,
 		clientFactory:                    wc.ClientFactory,
 		clientBean:                       wc.ClientBean,
 		namespaceReplicationQueue:        wc.NamespaceReplicationQueue,
@@ -206,16 +212,22 @@ func (wc *replicationWorkerComponent) activities() *activities {
 	}
 }
 
-// newShardedActivities builds the activity set used only by the sharded
-// workflow workers. The local admin client is cached by ClientBean at startup.
-// Routing through the bean (rather than constructing a fresh wrapper via
-// NewLocalAdminClientWithTimeout) reuses the same retry+metric wrapper
-// every other consumer in the process sees.
-func newShardedActivities(params initParams) (*shardedActivities, error) {
+// localAdminClient reuses the retry and metric wrapper cached by ClientBean.
+func localAdminClient(params initParams) (adminservice.AdminServiceClient, error) {
 	localCluster := params.ClusterMetadata.GetCurrentClusterName()
 	localAdmin, err := params.ClientBean.GetRemoteAdminClient(localCluster)
 	if err != nil {
 		return nil, fmt.Errorf("migration: local admin client missing from ClientBean for cluster %q: %w", localCluster, err)
+	}
+	return localAdmin, nil
+}
+
+// newShardedActivities builds the activity set used only by the sharded
+// workflow workers.
+func newShardedActivities(params initParams) (*shardedActivities, error) {
+	localAdmin, err := localAdminClient(params)
+	if err != nil {
+		return nil, err
 	}
 	return &shardedActivities{activities: &activities{
 		HistoryShardCount:                params.PersistenceConfig.NumHistoryShards,
