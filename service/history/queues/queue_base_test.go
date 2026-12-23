@@ -527,6 +527,131 @@ func (s *queueBaseSuite) TestNewQueueBase_RangeCompleteBelowPersistedState() {
 	}
 }
 
+func (s *queueBaseSuite) TestCheckPoint_RangeCompleteBelowPersistedState() {
+	testCases := []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "enabled", enabled: true},
+		{name: "disabled", enabled: false},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			persistedWatermark := tasks.NewKey(time.Now().UTC().Truncate(time.Millisecond), 0)
+			inMemoryWatermark := tasks.NewKey(persistedWatermark.FireTime.Add(time.Minute), 0)
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{
+					ShardId: 0,
+					RangeId: 10,
+					QueueStates: map[int32]*persistencespb.QueueState{
+						int32(tasks.CategoryIDTimer): ToPersistenceQueueState(&queueState{
+							readerScopes:                 map[int64][]Scope{},
+							exclusiveReaderHighWatermark: persistedWatermark,
+						}, false),
+					},
+				},
+				s.config,
+			)
+			mockShard.Resource.ClusterMetadata.EXPECT().GetAllClusterInfo().Return(cluster.TestAllClusterInfo).AnyTimes()
+			s.options.RangeCompleteBelowPersistedState = dynamicconfig.GetBoolPropertyFn(tc.enabled)
+
+			base := s.newQueueBase(mockShard, tasks.CategoryTimer, nil)
+			base.checkpointTimer = time.NewTimer(s.options.CheckpointInterval())
+			// The queue has read past the persisted state, as it does between shard info writes.
+			base.nonReadableScope = NewScope(NewRange(inMemoryWatermark, tasks.MaximumKey), predicates.Universal[tasks.Task]())
+
+			expectedWatermark := inMemoryWatermark
+			if tc.enabled {
+				expectedWatermark = persistedWatermark
+			}
+			mockShard.Resource.ExecutionMgr.EXPECT().RangeCompleteHistoryTasks(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.RangeCompleteHistoryTasksRequest) error {
+					s.True(request.ExclusiveMaxTaskKey.FireTime.Equal(expectedWatermark.FireTime))
+					return nil
+				},
+			).Times(1)
+			mockShard.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+			base.checkpoint()
+
+			s.Equal(expectedWatermark, base.exclusiveDeletionHighWatermark)
+		})
+	}
+}
+
+func (s *queueBaseSuite) TestPersistedQueueStateMinKey() {
+	readerWatermark := tasks.NewKey(time.Unix(0, 3000).UTC(), 0)
+	scopeMin := tasks.NewKey(time.Unix(0, 2000).UTC(), 0)
+	groupRangeMin := tasks.NewKey(time.Unix(0, 1000).UTC(), 0)
+	rangeFrom := func(minKey tasks.Key) *persistencespb.QueueSliceRange {
+		return &persistencespb.QueueSliceRange{
+			InclusiveMin: ToPersistenceTaskKey(minKey),
+			ExclusiveMax: ToPersistenceTaskKey(readerWatermark),
+		}
+	}
+
+	testCases := []struct {
+		name     string
+		state    *persistencespb.QueueState
+		expected tasks.Key
+	}{
+		{
+			name:     "no persisted state",
+			state:    nil,
+			expected: tasks.MinimumKey,
+		},
+		{
+			name: "reader watermark only",
+			state: &persistencespb.QueueState{
+				ExclusiveReaderHighWatermark: ToPersistenceTaskKey(readerWatermark),
+			},
+			expected: readerWatermark,
+		},
+		{
+			name: "scope below reader watermark",
+			state: &persistencespb.QueueState{
+				ExclusiveReaderHighWatermark: ToPersistenceTaskKey(readerWatermark),
+				ReaderStates: map[int64]*persistencespb.QueueReaderState{
+					DefaultReaderId: {Scopes: []*persistencespb.QueueSliceScope{{Range: rangeFrom(scopeMin)}}},
+				},
+			},
+			expected: scopeMin,
+		},
+		{
+			name: "predicate group range below scopes",
+			state: &persistencespb.QueueState{
+				ExclusiveReaderHighWatermark: ToPersistenceTaskKey(readerWatermark),
+				ReaderStates: map[int64]*persistencespb.QueueReaderState{
+					DefaultReaderId: {Scopes: []*persistencespb.QueueSliceScope{{Range: rangeFrom(scopeMin)}}},
+					DefaultReaderId + 1: {PredicateGroups: []*persistencespb.QueueSlicePredicateGroup{
+						{Ranges: []*persistencespb.QueueSliceRange{rangeFrom(groupRangeMin)}},
+					}},
+				},
+			},
+			expected: groupRangeMin,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			queueStates := map[int32]*persistencespb.QueueState{}
+			if tc.state != nil {
+				queueStates[int32(tasks.CategoryIDTimer)] = tc.state
+			}
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{ShardId: 0, RangeId: 10, QueueStates: queueStates},
+				s.config,
+			)
+			base := &queueBase{shard: mockShard, category: tasks.CategoryTimer}
+
+			s.Equal(tc.expected, base.persistedQueueStateMinKey())
+		})
+	}
+}
+
 func (s *queueBaseSuite) TestNewQueueBase_RecordsPredicateResolutionLossOnRead() {
 	scopeWith := func(predicate *persistencespb.Predicate, minTaskID, maxTaskID int64) *persistencespb.QueueSliceScope {
 		return &persistencespb.QueueSliceScope{

@@ -207,6 +207,9 @@ func newTestContext(t *resourcetest.Test, eventsCache events.Cache, config Conte
 		},
 	)
 	ctx.taskKeyManager.setRangeID(config.ShardInfo.RangeId)
+	// loadShardMetadata records the loaded shard info as persisted. The test context skips loading, so record
+	// config.ShardInfo instead, otherwise GetPersistedQueueState would return nothing.
+	ctx.persistedQueueStates = ctx.copyShardInfo(config.ShardInfo).GetQueueStates()
 	ctx.handoverTracker = NewDefaultHandoverTrackerFactory()(HandoverTrackerParams{
 		ClusterMetadata:         clusterMetadata,
 		GetMaxReplicationTaskID: ctx.getMaxReplicationTaskID,

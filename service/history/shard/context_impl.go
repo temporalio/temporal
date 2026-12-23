@@ -142,6 +142,15 @@ type (
 		tasksCompletedSinceLastUpdate int
 		shardInfo                     *persistencespb.ShardInfo
 
+		// persistedQueueStates holds the queue states of the newest shard info known to be in persistence, which
+		// is what a new shard owner would load. It must not share maps with shardInfo, which is modified in place.
+		persistedQueueStates map[int32]*persistencespb.QueueState
+
+		// shardInfoWriteMu serializes shard info writes in updateShardInfo. Each write copies shardInfo while
+		// holding it, so concurrent updates reach persistence in copy order and an older copy never overwrites a
+		// newer one. ioSemaphore alone serializes them only when ShardIOConcurrency is 1.
+		shardInfoWriteMu sync.Mutex
+
 		// All methods of the taskKeyManager, except the completionFn returned by
 		// setAndTrackTaskKeys, must be invoked within rwLock.
 		// NOTE: The completionFn must be invoked outside rwLock because when
@@ -374,6 +383,18 @@ func (s *ContextImpl) GetQueueState(
 	// need to make a deep copy, in case UpdateReplicationQueueReaderState does a partial update
 	blob, _ := s.payloadSerializer.QueueStateToBlob(queueState)
 	queueState, _ = s.payloadSerializer.QueueStateFromBlob(blob)
+	return queueState, ok
+}
+
+// GetPersistedQueueState returns the category's queue state as of the newest shard info known to be in
+// persistence.
+func (s *ContextImpl) GetPersistedQueueState(
+	category tasks.Category,
+) (*persistencespb.QueueState, bool) {
+	s.rLock()
+	defer s.rUnlock()
+
+	queueState, ok := s.persistedQueueStates[int32(category.ID())]
 	return queueState, ok
 }
 
@@ -1327,6 +1348,7 @@ func (s *ContextImpl) renewRangeLocked(isStealing bool) error {
 		tag.ShardRangeID(updatedShardInfo.RangeId),
 		tag.PreviousShardRangeID(s.shardInfo.RangeId),
 	)
+	s.persistedQueueStates = updatedShardInfo.GetQueueStates()
 
 	s.shardInfo = trimShardInfo(s.config, s.clusterMetadata.GetAllClusterInfo(), s.copyShardInfo(updatedShardInfo))
 	s.taskKeyManager.setRangeID(s.shardInfo.RangeId)
@@ -1385,6 +1407,44 @@ func (s *ContextImpl) updateShardInfo(
 	s.lastUpdated = now
 	s.tasksCompletedSinceLastUpdate = 0
 
+	s.wUnlock()
+
+	if err := s.ioSemaphoreAcquire(s.lifecycleCtx); err != nil {
+		return err
+	}
+	defer s.ioSemaphoreRelease()
+
+	// Acquire shardInfoWriteMu to serialize shard info updates in case if ShardIOConcurrency > 1
+	s.shardInfoWriteMu.Lock()
+	defer s.shardInfoWriteMu.Unlock()
+
+	request := s.newUpdateShardRequest()
+
+	ctx, cancel := s.newIOContext()
+	defer cancel()
+
+	err := s.persistenceShardManager.UpdateShard(ctx, request)
+	s.wLock()
+	defer s.wUnlock()
+	if err != nil {
+		// revert update shard properties so that operation can be retried
+		s.lastUpdated = previousLastUpdate
+		s.tasksCompletedSinceLastUpdate = prevTasksCompletedSinceLastUpdate
+		return s.handleWriteErrorLocked(request.PreviousRangeID, err)
+	}
+	// If renewRangeLocked wrote a shard info after this copy was taken, it already recorded newer queue states.
+	if s.shardInfo.GetRangeId() == request.PreviousRangeID {
+		s.persistedQueueStates = request.ShardInfo.GetQueueStates()
+	}
+
+	return nil
+}
+
+// newUpdateShardRequest builds the request that writes a copy of shardInfo.
+func (s *ContextImpl) newUpdateShardRequest() *persistence.UpdateShardRequest {
+	s.rLock()
+	defer s.rUnlock()
+
 	updatedShardInfo := trimShardInfo(s.config, s.clusterMetadata.GetAllClusterInfo(), s.copyShardInfo(s.shardInfo))
 
 	metrics.ShardInfoSize.With(s.metricsHandler).Record(int64(updatedShardInfo.Size()))
@@ -1401,31 +1461,10 @@ func (s *ContextImpl) updateShardInfo(
 		metrics.QueueStateSizeTotal.With(s.metricsHandler).Record(sizeBytes, categoryTag)
 	}
 
-	request := &persistence.UpdateShardRequest{
+	return &persistence.UpdateShardRequest{
 		ShardInfo:       updatedShardInfo,
 		PreviousRangeID: s.shardInfo.GetRangeId(),
 	}
-	s.wUnlock()
-
-	if err := s.ioSemaphoreAcquire(s.lifecycleCtx); err != nil {
-		return err
-	}
-	defer s.ioSemaphoreRelease()
-
-	ctx, cancel := s.newIOContext()
-	defer cancel()
-
-	err := s.persistenceShardManager.UpdateShard(ctx, request)
-	if err != nil {
-		s.wLock()
-		defer s.wUnlock()
-		// revert update shard properties so that operation can be retried
-		s.lastUpdated = previousLastUpdate
-		s.tasksCompletedSinceLastUpdate = prevTasksCompletedSinceLastUpdate
-		return s.handleWriteErrorLocked(request.PreviousRangeID, err)
-	}
-
-	return nil
 }
 
 type immediateBacklogRange struct {
@@ -2086,6 +2125,7 @@ func (s *ContextImpl) loadShardMetadata(ownershipChanged *bool) error {
 	defer s.wUnlock()
 
 	s.shardInfo = shardInfo
+	s.persistedQueueStates = s.copyShardInfo(shardInfo).GetQueueStates()
 	s.remoteClusterInfos = remoteClusterInfos
 	s.taskKeyManager.setTaskMinScheduledTime(taskMinScheduledTime)
 
