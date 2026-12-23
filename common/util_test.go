@@ -20,6 +20,8 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"google.golang.org/grpc/codes"
@@ -803,6 +805,45 @@ func TestIsRetryableRPCErrorWrapping(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, IsRetryableRPCError(tc.err))
+		})
+	}
+}
+
+func TestCheckEventBlobSizeLimit(t *testing.T) {
+	check := func(size, warnLimit, errorLimit int) error {
+		return CheckEventBlobSizeLimit(
+			size, warnLimit, errorLimit,
+			"namespace", "workflow-id", "run-id",
+			metrics.NoopMetricsHandler, log.NewNoopLogger(), "test-operation",
+		)
+	}
+
+	testCases := []struct {
+		name       string
+		size       int
+		warnLimit  int
+		errorLimit int
+		expectErr  bool
+	}{
+		{name: "below both limits", size: 10, warnLimit: 100, errorLimit: 200},
+		{name: "at warn limit", size: 100, warnLimit: 100, errorLimit: 200},
+		{name: "above warn limit, below error limit", size: 150, warnLimit: 100, errorLimit: 200},
+		{name: "at error limit", size: 200, warnLimit: 100, errorLimit: 200},
+		{name: "above error limit", size: 201, warnLimit: 100, errorLimit: 200, expectErr: true},
+		// The error limit must be enforced independently of the warn limit, even when an
+		// operator configures an error limit that is lower than the (default) warn limit.
+		{name: "error limit below warn limit, size below error limit", size: 40, warnLimit: 100, errorLimit: 50},
+		{name: "error limit below warn limit, size above error limit but below warn limit", size: 60, warnLimit: 100, errorLimit: 50, expectErr: true},
+		{name: "error limit below warn limit, size above both", size: 150, warnLimit: 100, errorLimit: 50, expectErr: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := check(tc.size, tc.warnLimit, tc.errorLimit)
+			if tc.expectErr {
+				require.ErrorIs(t, err, ErrBlobSizeExceedsLimit)
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }
