@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -85,6 +86,7 @@ type Driver struct {
 	// startRequests records the RequestId of every StartWorkflowExecution RPC, and
 	// metricsCapture the scheduler's metrics; together they back the start ledger.
 	startRequests  map[string]struct{}
+	startLog       *[]StartRecord
 	metricsCapture *metricstest.Capture
 	// rpcMu guards actionRPCs and startRequests: InvokerExecuteTask issues
 	// starts from concurrent goroutines.
@@ -212,6 +214,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 	// ExecuteTask takes (the action-budget invariant).
 	actionRPCs := new(int)
 	startRequests := make(map[string]struct{})
+	startLog := &[]StartRecord{}
 	rpcMu := &sync.Mutex{}
 	countAction := func() {
 		rpcMu.Lock()
@@ -225,6 +228,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 			countAction()
 			rpcMu.Lock()
 			startRequests[req.GetRequestId()] = struct{}{}
+			*startLog = append(*startLog, StartRecord{WorkflowID: req.GetWorkflowId(), At: ts.Now().UTC()})
 			rpcMu.Unlock()
 			return &workflowservice.StartWorkflowExecutionResponse{RunId: "run-id"}, nil
 		}).AnyTimes()
@@ -276,6 +280,7 @@ func newDriverScaffold(t *testing.T, opts ...DriverOption) (*Driver, *driverConf
 		dispatchedSideEffects: make(map[*tasks.ChasmTask]struct{}),
 		actionRPCs:            actionRPCs,
 		startRequests:         startRequests,
+		startLog:              startLog,
 		rpcMu:                 rpcMu,
 		metricsCapture:        capture,
 		maxSideEffectLag:      cfg.maxLag,
@@ -654,6 +659,59 @@ func (d *Driver) Patch(patch *schedulepb.SchedulePatch) error {
 		d.AfterStep(d)
 	}
 	return err
+}
+
+// Update replaces the schedule through the production Scheduler.Update path.
+// Like Patch, it returns the scheduler's error without failing the test.
+func (d *Driver) Update(schedule *schedulepb.Schedule) error {
+	d.T.Helper()
+	engineCtx := chasm.NewEngineContext(context.Background(), d.Engine)
+	_, err := d.Engine.UpdateComponent(engineCtx, d.ref, func(mctx chasm.MutableContext, c chasm.Component) error {
+		s, ok := c.(*scheduler.Scheduler)
+		if !ok {
+			return fmt.Errorf("root component is %T, want *scheduler.Scheduler", c)
+		}
+		_, uerr := s.Update(mctx, &schedulerpb.UpdateScheduleRequest{
+			NamespaceId: NamespaceID,
+			FrontendRequest: &workflowservice.UpdateScheduleRequest{
+				Namespace:  Namespace,
+				ScheduleId: ScheduleID,
+				Schedule:   schedule,
+			},
+		})
+		return uerr
+	})
+	if err == nil && d.AfterStep != nil {
+		d.AfterStep(d)
+	}
+	return err
+}
+
+// RunUntil fires every task due at or before t, in order, then moves the clock to t.
+func (d *Driver) RunUntil(t time.Time) {
+	d.T.Helper()
+	for {
+		fireTime, have := d.nextFireTime()
+		if !have || fireTime.After(t) {
+			break
+		}
+		d.Step()
+	}
+	d.advanceTo(t)
+}
+
+// StartRecord is one StartWorkflowExecution RPC: its workflow ID and the clock
+// time it was issued.
+type StartRecord struct {
+	WorkflowID string
+	At         time.Time
+}
+
+// Starts returns every StartWorkflowExecution RPC made so far, in issue order.
+func (d *Driver) Starts() []StartRecord {
+	d.rpcMu.Lock()
+	defer d.rpcMu.Unlock()
+	return slices.Clone(*d.startLog)
 }
 
 // Pause pauses the schedule via Patch.

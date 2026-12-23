@@ -18,6 +18,7 @@ type (
 		CanceledTerminatedCountAsFailures bool          // Whether cancelled+terminated count for pause-on-failure
 		MaxActionsPerExecution            int           // Limits the number of actions (startWorkflow, terminate/cancel) taken by ExecuteTask in a single iteration
 		EnableGeneratorJitterFix          bool          // Preserve pending jittered actions across empty generator wakeups; disable to restore the legacy cursor behavior.
+		EnableGeneratorMutationJitterFix  bool          // Preserve pending jittered actions across Update/Patch and pause/unpause; only effective with EnableGeneratorJitterFix. TODO: remove once validated in production.
 		EnablePendingStartIdleFix         bool          // Count pending starts as activity when calculating idle expiration. Disabling does not rewind persisted LastEventTime.
 		EnableVersioningOverride          bool          // Whether to forward versioning overrides to started workflows
 		IdleTime                          time.Duration // How long to keep schedules after they're done
@@ -96,6 +97,7 @@ var (
 		MaxActionsPerExecution:            5,
 		EnableVersioningOverride:          true,
 		EnableGeneratorJitterFix:          true,
+		EnableGeneratorMutationJitterFix:  true,
 		EnablePendingStartIdleFix:         true,
 		IdleTime:                          7 * 24 * time.Hour,
 		EventLogMaxEntries:                30,
