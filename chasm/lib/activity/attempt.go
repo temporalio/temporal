@@ -391,12 +391,7 @@ func (a *Activity) OnWorkflowPaused(ctx chasm.MutableContext) error {
 // OnWorkflowUnpaused recreates a dispatch that may have been discarded during parent pause.
 func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	if TransitionStarted.Possible(a) {
-		attempt := a.LastAttempt.Get(ctx)
-		if dispatchTime := attempt.GetDispatchTime(); dispatchTime != nil && dispatchTime.AsTime().After(ctx.Now(a)) {
-			ctx.AddTask(a, chasm.TaskAttributes{ScheduledTime: dispatchTime.AsTime()}, a.newActivityDispatchTask(ctx))
-			return
-		}
-		a.reissueDispatch(ctx, attempt)
+		a.reissueDispatch(ctx, a.LastAttempt.Get(ctx))
 	}
 }
 
@@ -437,7 +432,7 @@ func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 
 // reissueDispatchAndScheduleToStart re-emits the ActivityDispatchTask and ScheduleToStart timeout task for
 // a SCHEDULED activity. Retries retain their selected dispatch time, including after unpause.
-// First attempts dispatch now, lifted to honor any pending start_delay.
+// First attempts honor the start delay and any remaining reset or unpause jitter.
 func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) {
 	dispatchTime := a.reissueDispatch(ctx, attempt)
 	attempt.DispatchTime = timestamppb.New(dispatchTime)
@@ -459,8 +454,11 @@ func (a *Activity) reissueDispatch(ctx chasm.MutableContext, attempt *activitypb
 	} else if retryDispatchTime := dispatchTimeForRetry(attempt); retryDispatchTime != nil {
 		dispatchTime = retryDispatchTime.AsTime()
 	} else {
-		dispatchTime = a.dispatchTimeRespectingStartDelay(ctx.Now(a))
+		// Reset and unpause can schedule even the first attempt in the future.
+		earliest := util.MaxTime(ctx.Now(a), timestamp.TimeValue(attempt.GetDispatchTime()))
+		dispatchTime = a.dispatchTimeRespectingStartDelay(earliest)
 	}
+
 	ctx.AddTask(
 		a,
 		chasm.TaskAttributes{ScheduledTime: dispatchTime},

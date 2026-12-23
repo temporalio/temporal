@@ -687,6 +687,18 @@ func (a *Activity) applyActivityOptionsUpdate(
 		return err
 	}
 
+	// Clear the saved dispatch time if it came from the old start delay.
+	// Preserve a later dispatch time selected by reset or unpause jitter.
+	startDelayShortened := options.GetStartDelay().AsDuration() < a.GetStartDelay().AsDuration()
+	if startDelayShortened &&
+		a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED &&
+		a.GetFirstAttemptStartedTime() == nil {
+		attempt := a.LastAttempt.Get(ctx)
+		if attempt.GetDispatchTime().AsTime().Equal(a.firstDispatchTime()) {
+			attempt.DispatchTime = nil
+		}
+	}
+
 	a.applyActivityOptions(options)
 	return nil
 }

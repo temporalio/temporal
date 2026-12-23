@@ -1101,6 +1101,104 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 	}
 }
 
+func TestUpdateOptionsFirstAttemptDispatch(t *testing.T) {
+	t.Parallel()
+
+	const (
+		updateAt         = 10 * time.Second
+		jitteredDispatch = 40 * time.Second
+		startDelay       = time.Minute
+	)
+	for _, tc := range []struct {
+		name              string
+		previouslyStarted bool
+		delay             time.Duration
+		dispatch          time.Duration
+		newDelay          *durationpb.Duration
+		expected          time.Duration
+	}{
+		{
+			name:              "heartbeat update after reset",
+			previouslyStarted: true,
+			dispatch:          jitteredDispatch,
+			expected:          jitteredDispatch,
+		},
+		{
+			name:     "heartbeat update after unpause before first pickup",
+			dispatch: jitteredDispatch,
+			expected: jitteredDispatch,
+		},
+		{
+			name:     "elapsed jitter dispatches now",
+			dispatch: updateAt - time.Second,
+			expected: updateAt,
+		},
+		{
+			name:     "clear start delay",
+			delay:    startDelay,
+			dispatch: startDelay,
+			newDelay: durationpb.New(0),
+			expected: updateAt,
+		},
+		{
+			name:     "shorter start delay preserves later jitter",
+			delay:    30 * time.Second,
+			dispatch: jitteredDispatch,
+			newDelay: durationpb.New(20 * time.Second),
+			expected: jitteredDispatch,
+		},
+		{
+			name:     "longer start delay takes precedence over jitter",
+			delay:    30 * time.Second,
+			dispatch: jitteredDispatch,
+			newDelay: durationpb.New(startDelay),
+			expected: startDelay,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := newOperatorCommandTestContext(t)
+			ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(updateAt) }
+			activityContextFromChasm(ctx).config.StartDelayEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+			// Use the dispatch time already selected by reset or unpause so the test never samples jitter.
+			a := &Activity{
+				ActivityState: &activitypb.ActivityState{
+					Status:                 activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED,
+					ScheduleTime:           timestamppb.New(defaultTime),
+					StartDelay:             durationpb.New(tc.delay),
+					ScheduleToStartTimeout: durationpb.New(time.Minute),
+					StartToCloseTimeout:    durationpb.New(time.Minute),
+				},
+				LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{
+					Count:        1,
+					DispatchTime: timestamppb.New(defaultTime.Add(tc.dispatch)),
+				}),
+			}
+			if tc.previouslyStarted {
+				a.FirstAttemptStartedTime = timestamppb.New(defaultTime)
+			}
+
+			options := &apiactivitypb.ActivityOptions{HeartbeatTimeout: durationpb.New(20 * time.Second)}
+			path := "heartbeat_timeout"
+			if tc.newDelay != nil {
+				options = &apiactivitypb.ActivityOptions{StartDelay: tc.newDelay}
+				path = "start_delay"
+			}
+
+			_, err := a.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{
+				FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{
+					ActivityOptions: options,
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{path}},
+				},
+			})
+			require.NoError(t, err)
+			requireUpdatedDispatch(t, a, ctx, defaultTime.Add(tc.expected))
+		})
+	}
+}
+
 // Options updates retain the selected dispatch time unless the governing retry policy changes.
 // A recalculated retry that is already due dispatches now, with a fresh schedule-to-start timeout.
 func TestUpdateOptionsRetryScheduling(t *testing.T) {
@@ -1202,27 +1300,31 @@ func TestUpdateOptionsRetryScheduling(t *testing.T) {
 						},
 					})
 					require.NoError(t, err)
-					dispatchTime := defaultTime.Add(testCase.expectedDispatch)
-					require.Equal(t, dispatchTime, attempt.GetDispatchTime().AsTime())
-
-					var dispatches, timeouts int
-					for _, task := range ctx.Tasks {
-						switch task.Payload.(type) {
-						case *activitypb.ActivityDispatchTask:
-							dispatches++
-							require.Equal(t, dispatchTime, task.Attributes.ScheduledTime)
-						case *activitypb.ScheduleToStartTimeoutTask:
-							timeouts++
-							require.Equal(t, dispatchTime.Add(a.GetScheduleToStartTimeout().AsDuration()), task.Attributes.ScheduledTime)
-						default:
-						}
-					}
-					require.Equal(t, 1, dispatches)
-					require.Equal(t, 1, timeouts)
+					requireUpdatedDispatch(t, a, ctx, defaultTime.Add(testCase.expectedDispatch))
 				})
 			}
 		})
 	}
+}
+
+func requireUpdatedDispatch(t *testing.T, a *Activity, ctx *chasm.MockMutableContext, dispatchTime time.Time) {
+	t.Helper()
+	require.Equal(t, dispatchTime, a.LastAttempt.Get(ctx).GetDispatchTime().AsTime())
+
+	var dispatches, timeouts int
+	for _, task := range ctx.Tasks {
+		switch task.Payload.(type) {
+		case *activitypb.ActivityDispatchTask:
+			dispatches++
+			require.Equal(t, dispatchTime, task.Attributes.ScheduledTime)
+		case *activitypb.ScheduleToStartTimeoutTask:
+			timeouts++
+			require.Equal(t, dispatchTime.Add(a.GetScheduleToStartTimeout().AsDuration()), task.Attributes.ScheduledTime)
+		default:
+		}
+	}
+	require.Equal(t, 1, dispatches)
+	require.Equal(t, 1, timeouts)
 }
 
 func TestHandoffRetryOptionsUpdate(t *testing.T) {
