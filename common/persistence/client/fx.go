@@ -208,7 +208,9 @@ func DataStoreFactoryProvider(
 		logger.Fatal("invalid config: one of cassandra, sql, or custom datastore params must be specified")
 	}
 
-	if defaultStoreCfg.FaultInjection != nil || failpointRegistry != nil {
+	// A custom datastore is wrapped only when fault injection is configured for it: its factory may
+	// expect its own store types, which the wrapper hides.
+	if defaultStoreCfg.FaultInjection != nil || (failpointRegistry != nil && defaultStoreCfg.CustomDataStoreConfig == nil) {
 		dataStoreFactory = faultinjection.NewFaultInjectionDatastoreFactory(defaultStoreCfg.FaultInjection, dataStoreFactory, failpointRegistry)
 	}
 
