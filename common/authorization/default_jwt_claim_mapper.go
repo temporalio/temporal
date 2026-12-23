@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/primitives"
 )
 
@@ -17,6 +18,8 @@ const (
 	defaultPermissionsClaimName = "permissions"
 	authorizationBearer         = "bearer"
 	headerSubject               = "sub"
+	claimEmail                  = "email"
+	claimEmailVerified          = "email_verified"
 	permissionScopeSystem       = primitives.SystemLocalNamespace
 	permissionRead              = "read"
 	permissionWrite             = "write"
@@ -32,6 +35,7 @@ type defaultJWTClaimMapper struct {
 	permissionsRegex     *regexp.Regexp
 	matchNamespaceIndex  int
 	matchRoleIndex       int
+	roleRules            []config.RoleRule
 }
 
 func NewDefaultJWTClaimMapper(provider TokenKeyProvider, cfg *config.Authorization, logger log.Logger) ClaimMapper {
@@ -68,7 +72,31 @@ func NewDefaultJWTClaimMapper(provider TokenKeyProvider, cfg *config.Authorizati
 		permissionsRegex:     permissionsRegex,
 		matchNamespaceIndex:  namespaceIndex,
 		matchRoleIndex:       roleIndex,
+		roleRules:            validRoleRules(cfg.RoleRules, logger),
 	}
+}
+
+func validRoleRules(rules []config.RoleRule, logger log.Logger) []config.RoleRule {
+	valid := make([]config.RoleRule, 0, len(rules))
+	for _, rule := range rules {
+		matchers := 0
+		if rule.Equals != "" {
+			matchers++
+		}
+		if len(rule.In) > 0 {
+			matchers++
+		}
+		if rule.Contains != "" {
+			matchers++
+		}
+		if rule.Claim == "" || len(rule.Grant) == 0 || matchers != 1 {
+			logger.Warn(fmt.Sprintf("ignoring invalid role rule for claim %q: "+
+				"claim and grant must be non-empty with exactly one of equals, in or contains set", rule.Claim))
+			continue
+		}
+		valid = append(valid, rule)
+	}
+	return valid
 }
 
 var _ ClaimMapper = (*defaultJWTClaimMapper)(nil)
@@ -106,7 +134,73 @@ func (a *defaultJWTClaimMapper) GetClaims(authInfo *AuthInfo) (*Claims, error) {
 			return nil, err
 		}
 	}
+	for _, rule := range a.roleRules {
+		if !a.matchRoleRule(rule, jwtClaims) {
+			continue
+		}
+		grant := make([]any, 0, len(rule.Grant))
+		for _, p := range rule.Grant {
+			grant = append(grant, p)
+		}
+		err := a.extractPermissions(grant, &claims)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &claims, nil
+}
+
+func (a *defaultJWTClaimMapper) matchRoleRule(rule config.RoleRule, jwtClaims jwt.MapClaims) bool {
+	if rule.Claim == claimEmail {
+		verified, ok := jwtClaims[claimEmailVerified].(bool)
+		if !ok || !verified {
+			a.logger.Debug("role rule did not match: email is not verified",
+				tag.NewStringTag("claim", rule.Claim))
+			return false
+		}
+	}
+	value, ok := jwtClaims[rule.Claim]
+	if !ok {
+		a.logger.Debug("role rule did not match: claim is missing",
+			tag.NewStringTag("claim", rule.Claim))
+		return false
+	}
+	switch {
+	case rule.Equals != "":
+		claimValue, ok := value.(string)
+		if !ok {
+			a.logger.Debug("role rule did not match: claim is not a string",
+				tag.NewStringTag("claim", rule.Claim))
+			return false
+		}
+		return claimValue == rule.Equals
+	case len(rule.In) > 0:
+		claimValue, ok := value.(string)
+		if !ok {
+			a.logger.Debug("role rule did not match: claim is not a string",
+				tag.NewStringTag("claim", rule.Claim))
+			return false
+		}
+		for _, candidate := range rule.In {
+			if claimValue == candidate {
+				return true
+			}
+		}
+		return false
+	default:
+		claimValues, ok := value.([]any)
+		if !ok {
+			a.logger.Debug("role rule did not match: claim is not an array",
+				tag.NewStringTag("claim", rule.Claim))
+			return false
+		}
+		for _, element := range claimValues {
+			if elementValue, ok := element.(string); ok && elementValue == rule.Contains {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 func (a *defaultJWTClaimMapper) extractPermissions(permissions []any, claims *Claims) error {
