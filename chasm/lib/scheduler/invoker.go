@@ -119,8 +119,16 @@ func (i *Invoker) recordProcessBufferResult(ctx chasm.MutableContext, result *pr
 
 	// Update internal state.
 	i.BufferedStarts = starts
-	i.CancelWorkflows = append(i.GetCancelWorkflows(), result.cancelWorkflows...)
-	i.TerminateWorkflows = append(i.GetTerminateWorkflows(), result.terminateWorkflows...)
+	// A pending termination supersedes cancellation for the same run, including
+	// requests queued by earlier ProcessBuffer tasks.
+	pendingStops := make(map[string]struct{})
+	keepFirstStop := func(wf *commonpb.WorkflowExecution) bool {
+		_, exists := pendingStops[wf.GetRunId()]
+		pendingStops[wf.GetRunId()] = struct{}{}
+		return !exists
+	}
+	i.TerminateWorkflows = util.FilterSlice(append(i.GetTerminateWorkflows(), result.terminateWorkflows...), keepFirstStop)
+	i.CancelWorkflows = util.FilterSlice(append(i.GetCancelWorkflows(), result.cancelWorkflows...), keepFirstStop)
 	i.LastProcessedTime = timestamppb.New(ctx.Now(i))
 
 	// Re-arm tasks if this call changed state, or if the LastProcessedTime advance
