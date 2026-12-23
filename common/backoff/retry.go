@@ -53,52 +53,10 @@ func ThrottleRetryContext(
 	policy RetryPolicy,
 	isRetryable IsRetryable,
 ) error {
-	var err error
-	var next time.Duration
-
-	if isRetryable == nil {
-		isRetryable = func(error) bool { return true }
-	}
-
-	deadline, hasDeadline := ctx.Deadline()
-
-	timeSrc := clock.NewRealTimeSource()
-	r := NewRetrier(policy, timeSrc)
-	t := NewRetrier(throttleRetryPolicy, timeSrc)
-	for ctx.Err() == nil {
-		if err = operation(ctx); err == nil {
-			return nil
-		}
-
-		if next = r.NextBackOff(err); next == done {
-			return err
-		}
-
-		if err == ctx.Err() || !isRetryable(err) {
-			return err
-		}
-
-		if _, ok := err.(*serviceerror.ResourceExhausted); ok {
-			next = max(next, t.NextBackOff(err))
-		}
-
-		if hasDeadline && timeSrc.Now().Add(next).After(deadline) {
-			break
-		}
-
-		timer := time.NewTimer(next)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-		}
-	}
-	// always return the last error we got from operation, even if it is not useful
-	// this retry utility does not have enough information to do any filtering/mapping
-	if err != nil {
-		return err
-	}
-	return ctx.Err()
+	_, err := throttleRetryContextWithTimeSource(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, operation(ctx)
+	}, policy, isRetryable, clock.NewRealTimeSource())
+	return err
 }
 
 // ThrottleRetryContextWithReturn is a context and resource aware version of Retry.
@@ -111,6 +69,19 @@ func ThrottleRetryContextWithReturn[T any](
 	policy RetryPolicy,
 	isRetryable IsRetryable,
 ) (T, error) {
+	return throttleRetryContextWithTimeSource(ctx, fn, policy, isRetryable, clock.NewRealTimeSource())
+}
+
+// throttleRetryContextWithTimeSource uses one clock for elapsed time, deadline
+// comparisons and timers. Callers supplying a fake clock must keep explicit
+// context deadline timestamps in the same time domain.
+func throttleRetryContextWithTimeSource[T any](
+	ctx context.Context,
+	fn func(context.Context) (T, error),
+	policy RetryPolicy,
+	isRetryable IsRetryable,
+	timeSrc clock.TimeSource,
+) (T, error) {
 	var zero T
 	var result T
 	var err error
@@ -122,7 +93,6 @@ func ThrottleRetryContextWithReturn[T any](
 
 	deadline, hasDeadline := ctx.Deadline()
 
-	timeSrc := clock.NewRealTimeSource()
 	r := NewRetrier(policy, timeSrc)
 	t := NewRetrier(throttleRetryPolicy, timeSrc)
 	for ctx.Err() == nil {
@@ -147,9 +117,9 @@ func ThrottleRetryContextWithReturn[T any](
 			break
 		}
 
-		timer := time.NewTimer(next)
+		ch, timer := timeSrc.NewTimer(next)
 		select {
-		case <-timer.C:
+		case <-ch:
 		case <-ctx.Done():
 			timer.Stop()
 		}
