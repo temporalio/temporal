@@ -103,7 +103,7 @@ func (s *TDBGDynamicConfigSuite) TestGetVerboseTaskTypePrecedences(_ parallelsui
 	}
 
 	for _, testCase := range testCases {
-		s.Run(testCase.name, func(s *TDBGDynamicConfigSuite) {
+		s.RunSequential(testCase.name, func(s *TDBGDynamicConfigSuite) {
 			t := s.T()
 			var stdout bytes.Buffer
 			var stderr bytes.Buffer

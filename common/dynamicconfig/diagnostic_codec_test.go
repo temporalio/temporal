@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/retrypolicy"
 )
 
 func TestParseAliasedConstraintsJSON(t *testing.T) {
@@ -188,6 +189,21 @@ func TestMarshalConfigValueMapYAML(t *testing.T) {
 			log.NewNoopLogger(),
 		)
 		require.Equal(t, params, FrontendPersistenceDynamicRateLimitingParams.Get(collection)())
+	})
+
+	t.Run("typed retry settings round trip", func(t *testing.T) {
+		key := DefaultActivityRetryPolicy.Key()
+		settings := retrypolicy.DefaultDefaultRetrySettings
+		settings.InitialInterval = 10 * time.Minute
+		encodedValues, err := MarshalConfigValueMapYAML(ConfigValueMap{
+			key: {{Value: settings}},
+		})
+		require.NoError(t, err)
+
+		loadedValues := LoadYamlFile(encodedValues)
+		require.Empty(t, loadedValues.Errors)
+		collection := NewCollection(StaticClient{key: loadedValues.Map[key]}, log.NewNoopLogger())
+		require.Equal(t, settings, DefaultActivityRetryPolicy.Get(collection)("test-namespace"))
 	})
 
 	t.Run("repository config round trip", func(t *testing.T) {

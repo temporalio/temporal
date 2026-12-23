@@ -67,7 +67,7 @@ func IsRetryableFailure(failure *failurepb.Failure, nonRetryableTypes []string) 
 // are if it is not specified on an Activity or for any unset fields
 // if a policy is explicitly set on a workflow
 type DefaultRetrySettings struct {
-	InitialInterval            time.Duration `mapstructure:"InitialIntervalInSeconds"`
+	InitialInterval            time.Duration `mapstructure:"InitialIntervalInSeconds" yaml:"InitialIntervalInSeconds"`
 	MaximumIntervalCoefficient float64
 	BackoffCoefficient         float64
 	MaximumAttempts            int32
