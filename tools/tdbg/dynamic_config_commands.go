@@ -206,9 +206,12 @@ func formatVerboseDynamicConfigValue(
 
 func writeDynamicConfigYAMLField(output *strings.Builder, name string, value string) {
 	value = strings.TrimSuffix(value, "\n")
-	if !strings.ContainsRune(value, '\n') {
-		fmt.Fprintf(output, "%s: %s\n", name, value)
-		return
+	var document yaml.Node
+	if !strings.ContainsRune(value, '\n') && yaml.Unmarshal([]byte(value), &document) == nil {
+		if len(document.Content) == 0 || document.Content[0].Kind == yaml.ScalarNode || document.Content[0].Style&yaml.FlowStyle != 0 {
+			fmt.Fprintf(output, "%s: %s\n", name, value)
+			return
+		}
 	}
 
 	fmt.Fprintf(output, "%s:\n", name)

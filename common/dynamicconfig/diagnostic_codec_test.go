@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/primitives/timestamp"
 )
@@ -112,6 +113,32 @@ func TestMarshalValueYAML(t *testing.T) {
 			require.Equal(t, testCase.duration, parsedValue)
 		})
 	}
+}
+
+func TestMarshalValueYAMLExponentialRetryPolicy(t *testing.T) {
+	t.Parallel()
+
+	policy := backoff.NewExponentialRetryPolicy(2 * time.Second).
+		WithMaximumInterval(time.Hour).
+		WithBackoffCoefficient(3).
+		WithExpirationInterval(4 * time.Minute).
+		WithMaximumAttempts(5)
+	data, err := MarshalValueYAML(policy)
+	require.NoError(t, err)
+	require.YAMLEq(t, `
+initialInterval: 2s
+maxInterval: 1h0m0s
+backoffCoefficient: 3
+expirationInterval: 4m0s
+maximumAttempts: 5
+`, string(data))
+}
+
+func TestMarshalValueYAMLRejectsOpaqueStruct(t *testing.T) {
+	t.Parallel()
+
+	_, err := MarshalValueYAML(&struct{ interval time.Duration }{interval: time.Second})
+	require.ErrorContains(t, err, "cannot display effective value")
 }
 
 func TestMarshalConfigValueMapYAML(t *testing.T) {

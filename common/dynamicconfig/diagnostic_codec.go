@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -73,7 +74,31 @@ func ParseAliasedConstraintsJSON(input string) (Constraints, error) {
 // MarshalValueYAML encodes a dynamic config value as YAML. It applies only to diagnostic
 // serialization.
 func MarshalValueYAML(value any) ([]byte, error) {
-	return marshalYAML(value)
+	if provider, ok := value.(interface{ DiagnosticValue() any }); ok {
+		return marshalYAML(provider.DiagnosticValue())
+	}
+	data, err := marshalYAML(value)
+	if err != nil || string(data) != "{}\n" {
+		return data, err
+	}
+	if _, ok := value.(yaml.Marshaler); ok {
+		return data, nil
+	}
+
+	// YAML silently encodes structs with only unexported fields as empty mappings.
+	valueType := reflect.TypeOf(value)
+	for valueType.Kind() == reflect.Pointer {
+		valueType = valueType.Elem()
+	}
+	if valueType.Kind() == reflect.Struct && valueType.NumField() > 0 {
+		for field := range valueType.Fields() {
+			if field.IsExported() {
+				return data, nil
+			}
+		}
+		return nil, fmt.Errorf("cannot display effective value of type %T", value)
+	}
+	return data, nil
 }
 
 // MarshalConstrainedValuesYAML encodes configured values for one dynamic config key as YAML. It

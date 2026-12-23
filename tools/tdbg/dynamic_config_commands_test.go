@@ -269,6 +269,33 @@ effectiveValue:
 	require.Equal(t, "line\n\n", decoded.EffectiveValue)
 }
 
+func TestFormatVerboseDynamicConfigValueSingleEntryCollections(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  any
+	}{
+		{name: "sequence", value: "- experiment\n", want: []any{"experiment"}},
+		{name: "mapping", value: "foo: bar\n", want: map[string]any{"foo": "bar"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			output := formatVerboseDynamicConfigValue("test.key", "{}", &adminservice.GetDynamicConfigValueResponse{
+				Value:             []byte(tt.value),
+				ConstrainedValues: []byte("[]\n"),
+			})
+			var decoded struct {
+				EffectiveValue any `yaml:"effectiveValue"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+			require.Equal(t, tt.want, decoded.EffectiveValue)
+		})
+	}
+}
+
 func TestDescribeDynamicConfigSetting(t *testing.T) {
 	adminClient := &dynamicConfigAdminClient{}
 	var output bytes.Buffer
@@ -346,13 +373,11 @@ func TestDynamicConfigHelpShowsAliasUsage(t *testing.T) {
 	}
 }
 
+//parallelize:ignore CLI apps share mutable flag definitions.
 func TestDumpDynamicConfigValues(t *testing.T) {
-	t.Parallel()
 
 	for _, name := range []string{"stdout", "file"} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
 			adminClient := &dynamicConfigAdminClient{}
 			var stdout bytes.Buffer
 			var stderr bytes.Buffer
@@ -393,8 +418,8 @@ func TestDumpDynamicConfigValues(t *testing.T) {
 	}
 }
 
+//parallelize:ignore CLI apps share mutable flag definitions.
 func TestDumpDynamicConfigValuesReturnsServerError(t *testing.T) {
-	t.Parallel()
 	filename := filepath.Join(t.TempDir(), "dynamic-config.yaml")
 	adminClient := &dynamicConfigAdminClient{
 		dumpError: status.Error(
