@@ -675,6 +675,57 @@ func (s *contextSuite) TestHandoverNamespace() {
 	s.False(ok)
 }
 
+// A write that passed the handover check before the namespace entered handover can still be in
+// flight (task keys assigned, not yet persisted) when the handover watermark is recorded. The
+// watermark must cover that write's replication task. Otherwise the remote cluster can ack the
+// watermark, and the failover can complete, before it receives the write.
+func (s *contextSuite) TestHandoverNamespace_WatermarkCoversInFlightWrite() {
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
+
+	inFlightTask := &tasks.HistoryReplicationTask{
+		WorkflowKey: tests.WorkflowKey,
+	}
+	completeFn, err := s.mockShard.taskKeyManager.setAndTrackTaskKeys(map[tasks.Category][]tasks.Task{
+		tasks.CategoryReplication: {inFlightTask},
+	})
+	s.NoError(err)
+
+	namespaceEntry := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: tests.NamespaceID.String(), Name: tests.Namespace.String()},
+		&persistencespb.NamespaceConfig{
+			Retention: timestamp.DurationFromDays(1),
+		},
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: cluster.TestCurrentClusterName,
+			Clusters: []string{
+				cluster.TestCurrentClusterName,
+				cluster.TestAlternativeClusterName,
+			},
+			State: enumspb.REPLICATION_STATE_HANDOVER,
+		},
+		tests.Version,
+	)
+	s.mockShard.UpdateHandoverNamespace(namespaceEntry, false)
+
+	_, handoverNS, err := s.mockShard.GetReplicationStatus([]string{})
+	s.NoError(err)
+	handoverInfo, ok := handoverNS[namespaceEntry.Name().String()]
+	s.True(ok)
+	s.GreaterOrEqual(handoverInfo.HandoverReplicationTaskId, inFlightTask.GetTaskID(),
+		"handover watermark must cover the in-flight write's replication task")
+
+	// The remote cluster can't read (and ack) past the in-flight task until the write completes.
+	s.LessOrEqual(
+		s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
+		inFlightTask.GetTaskID(),
+	)
+	completeFn(nil)
+	s.Greater(
+		s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID,
+		handoverInfo.HandoverReplicationTaskId,
+	)
+}
+
 func (s *contextSuite) TestUpdateGetRemoteClusterInfo_Legacy_8_4() {
 	clusterMetadata := cluster.NewMockMetadata(s.controller)
 	clusterMetadata.EXPECT().GetClusterID().Return(cluster.TestCurrentClusterInitialFailoverVersion).AnyTimes()
