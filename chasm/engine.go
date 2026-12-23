@@ -180,8 +180,8 @@ type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struc
 //     function as output rather than as an error.
 //   - Reads and PollComponent waiters see the transition while the execution is cached, so a
 //     waiter can see state that is later lost.
-//   - Immediate pure tasks run during the transition. Scheduled pure tasks can run from memory
-//     when the archetype sets [SpeculativeOptions.EnableTasks].
+//   - Immediate pure tasks run during the transition. Scheduled pure tasks and side-effect tasks
+//     can run from memory when the archetype sets [SpeculativeOptions.EnableTasks].
 //   - Ref returns ErrSpeculativeComponentRef for a component the transition created until it is persisted.
 //   - Replication sees the transition once it is persisted.
 func WithSpeculative() TransitionOption {
@@ -362,7 +362,8 @@ func UpdateWithStartExecution[C RootComponent, I any, O any](
 //
 // It returns the result, along with the new component reference. The returned reference may be
 // nil when updateFn deletes the component in the same transaction and the component is not the
-// root component, or on the [WithRequestID] dedup rejection (along with a FailedPrecondition error).
+// root component, when a [WithSpeculative] transition created the component and it isn't persisted
+// yet, or on the [WithRequestID] dedup rejection (along with a FailedPrecondition error).
 func UpdateComponent[C any, R []byte | ComponentRef, I any, O any](
 	ctx context.Context,
 	r R,
