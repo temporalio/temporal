@@ -2,16 +2,17 @@ package mixedbrain
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"strconv"
-	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/temporalio/omes/devserver"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -23,26 +24,87 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func configureSharedSQLite(t *testing.T) {
+// The main test owns the process except while its chaos goroutine is running.
+type serverProcess struct {
+	ctx     context.Context
+	name    string
+	binary  string
+	env     []string
+	logFile *os.File
+	cancel  context.CancelFunc
+	exited  <-chan error
+}
+
+func startServerProcess(t *testing.T, name, binary, logPath string, env []string) *serverProcess {
 	t.Helper()
-	dir := t.TempDir()
 
-	// Both server processes must use the same files; in-memory databases are process-local.
-	setDefaultEnv(t, "DBNAME", filepath.Join(dir, "temporal.db"))
-	setDefaultEnv(t, "VISIBILITY_DBNAME", filepath.Join(dir, "temporal_visibility.db"))
-
-	// Devserver forces SQLITE_MODE=memory and SQLITE_CACHE=shared after inheriting our env.
-	// Override those expressions in a copy of the server template while keeping its port and cluster settings.
-	configTemplate, err := os.ReadFile(filepath.Join(sourceRoot(), "common", "config", "config_template_embedded.yaml"))
+	file, err := os.Create(logPath)
 	require.NoError(t, err)
-	configTemplate = []byte(strings.NewReplacer(
-		`(env "SQLITE_MODE")`, `"rwc"`,
-		`(env "SQLITE_CACHE")`, `"private"`,
-	).Replace(string(configTemplate)))
+	process := &serverProcess{ctx: t.Context(), name: name, binary: binary, env: env, logFile: file}
+	t.Cleanup(func() {
+		if err := process.stop(); err != nil {
+			t.Error(err)
+		}
+		_ = file.Close()
+	})
+	require.NoError(t, process.start(), "start %s server", name)
+	return process
+}
 
-	configPath := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(configPath, configTemplate, 0600))
-	t.Setenv("TEMPORAL_SERVER_CONFIG_FILE_PATH", configPath)
+func (p *serverProcess) start() error {
+	ctx, cancel := context.WithCancel(p.ctx)
+	cmd := exec.CommandContext(ctx, p.binary, "--allow-no-auth", "start")
+	cmd.Env = p.env
+	cmd.Stdout = p.logFile
+	cmd.Stderr = p.logFile
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 15 * time.Second
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return err
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	p.cancel = cancel
+	p.exited = exited
+	return nil
+}
+
+func (p *serverProcess) stop() error {
+	if p.exited == nil {
+		return nil
+	}
+	defer p.cancel()
+	exited := p.exited
+	p.exited = nil
+
+	var err error
+	select {
+	case err = <-exited:
+		if p.ctx.Err() == nil {
+			return fmt.Errorf("%s server exited unexpectedly: %v (logs: %s)", p.name, err, p.logFile.Name())
+		}
+	default:
+		p.cancel()
+		err = <-exited
+	}
+	if err == nil || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signal() == syscall.SIGTERM {
+			return nil
+		}
+	}
+	return fmt.Errorf("stop %s server: %w (logs: %s)", p.name, err, p.logFile.Name())
+}
+
+func (p *serverProcess) restart() error {
+	if err := p.stop(); err != nil {
+		return err
+	}
+	return p.start()
 }
 
 func registerNamespace(t *testing.T, conn *grpc.ClientConn, namespace string) {
@@ -90,73 +152,59 @@ func createNexusEndpoint(t *testing.T, conn *grpc.ClientConn, endpointName, name
 	}, retryTimeout, time.Second, "failed to create nexus endpoint %s", endpointName)
 }
 
-func startDevServer(t *testing.T, name, logPath string, opts devserver.Options) (*devserver.Server, *os.File) {
+// waitForClusterFormation waits until the server sees every membership port in the cluster.
+func waitForClusterFormation(t *testing.T, conn *grpc.ClientConn, timeout time.Duration, servers ...portSet) {
 	t.Helper()
-
-	f, err := os.Create(logPath)
-	require.NoError(t, err)
-
-	var srv *devserver.Server
-	t.Cleanup(func() {
-		if srv != nil {
-			_ = srv.Stop()
-		}
-	})
-	t.Cleanup(func() { _ = f.Close() })
-
-	opts.Output = f
-	srv, err = devserver.Start(t.Context(), opts)
-	require.NoError(t, err, "start %s server", name)
-
-	return srv, f
+	require.NoError(t, waitForClusterFormationErr(t.Context(), conn, timeout, servers...))
 }
 
-// waitForClusterFormation waits until the server's reachable members include
-// all membership ports from all provided servers, confirming the servers
-// discovered each other. Reachable members use raw ringpop addresses (membership ports).
-func waitForClusterFormation(t *testing.T, conn *grpc.ClientConn, timeout time.Duration, servers ...devserver.Ports) {
-	t.Helper()
+func waitForClusterFormationErr(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration, servers ...portSet) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	client := adminservice.NewAdminServiceClient(conn)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 
-	require.Eventually(t, func() bool {
-		resp, err := client.DescribeCluster(t.Context(), &adminservice.DescribeClusterRequest{})
+	for {
+		if clusterFormed(ctx, client, servers) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for cluster formation: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func clusterFormed(ctx context.Context, client adminservice.AdminServiceClient, servers []portSet) bool {
+	resp, err := client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+	if err != nil {
+		return false
+	}
+	seen := make(map[int]bool)
+	for _, member := range resp.GetMembershipInfo().GetReachableMembers() {
+		_, portStr, err := net.SplitHostPort(member)
 		if err != nil {
-			return false
+			continue
 		}
-		membership := resp.GetMembershipInfo()
-		if membership == nil {
-			return false
-		}
-
-		seen := map[int]bool{}
-		for _, member := range membership.GetReachableMembers() {
-			_, portStr, err := net.SplitHostPort(member)
-			if err != nil {
-				continue
-			}
-			port, err := strconv.Atoi(portStr)
-			if err != nil {
-				continue
-			}
+		port, err := strconv.Atoi(portStr)
+		if err == nil {
 			seen[port] = true
 		}
-
-		for _, server := range servers {
-			for _, port := range []int{
-				server.FrontendMembership,
-				server.HistoryMembership,
-				server.MatchingMembership,
-				server.WorkerMembership,
-			} {
-				if !seen[port] {
-					t.Logf("Waiting for cluster formation: port %d not yet visible", port)
-					return false
-				}
+	}
+	for _, server := range servers {
+		for _, port := range []int{
+			server.frontendMembership, server.historyMembership,
+			server.matchingMembership, server.workerMembership,
+		} {
+			if !seen[port] {
+				return false
 			}
 		}
-		return true
-	}, timeout, time.Second, "cluster did not form within %v", timeout)
+	}
+	return true
 }
 
 func requireServerAlive(t *testing.T, name, address string) {

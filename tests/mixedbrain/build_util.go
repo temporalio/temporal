@@ -74,6 +74,31 @@ func fetchPreviousMinorTag(t *testing.T) string {
 	return "v" + version.String()
 }
 
+func buildServer(t *testing.T, srcDir string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "make", "temporal-server")
+	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=auto")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build server binary in %s:\n%s", srcDir, out)
+	return filepath.Join(srcDir, "temporal-server")
+}
+
+func downloadAndBuildReleaseServer(t *testing.T, workDir string) string {
+	t.Helper()
+	tag := fetchPreviousMinorTag(t)
+	t.Logf("Release tag: %s (current server version: %s)", tag, headers.ServerVersion)
+	repoDir := filepath.Join(workDir, "temporal-release")
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		_ = os.RemoveAll(repoDir)
+		out, err := exec.CommandContext(t.Context(),
+			"git", "clone", "--depth=1", "--branch", tag, temporalRepo, repoDir,
+		).CombinedOutput()
+		require.NoError(collect, err, "clone release server:\n%s", out)
+	}, retryTimeout, 2*time.Second, "git clone release server")
+	return buildServer(t, repoDir)
+}
+
 // downloadAndBuildOmes clones omes main into workDir/omes and builds its
 // CLI into outputPath. We clone instead of going through the module cache so
 // the build resolves omes's transitive deps independently of this module's
