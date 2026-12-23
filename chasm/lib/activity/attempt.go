@@ -177,16 +177,9 @@ func (a *Activity) recordScheduleToStartOrCloseTimeoutFailure(
 	message string,
 	cause *failurepb.Failure,
 ) error {
-	failure := &failurepb.Failure{
-		Message: message,
-		Cause:   cause,
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
-			TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
-				TimeoutType:          timeoutType,
-				LastHeartbeatDetails: a.lastHeartbeatDetails(ctx),
-			},
-		},
-	}
+	failure := commonfailure.NewTimeoutFailure(message, timeoutType)
+	failure.Cause = cause
+	failure.GetTimeoutFailureInfo().LastHeartbeatDetails = a.lastHeartbeatDetails(ctx)
 
 	a.Outcome.Get(ctx).Variant = &activitypb.ActivityOutcome_Failed_{
 		Failed: &activitypb.ActivityOutcome_Failed{
@@ -400,9 +393,10 @@ func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	}
 }
 
-// RescheduleOnWorkflowReset applies workflow reset time to a reconstructed scheduled activity.
+// RescheduleOnWorkflowReset dispatches a reconstructed scheduled activity at the workflow reset time.
+// Like legacy workflow activities, it keeps the original schedule time, so the ScheduleToClose deadline
+// and the scheduled time reported to workers do not move.
 func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
-	a.ScheduleTime = timestamppb.New(resetTime)
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Stamp++
 	attempt.DispatchTime = timestamppb.New(resetTime)
@@ -634,10 +628,7 @@ func (a *Activity) scheduleToCloseDeadline() time.Time {
 }
 
 func createActivityTimeoutFailure(timeoutType enumspb.TimeoutType) *failurepb.Failure {
-	return &failurepb.Failure{
-		Message:     fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()),
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{TimeoutType: timeoutType}},
-	}
+	return commonfailure.NewTimeoutFailure(fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()), timeoutType)
 }
 
 func retryTypeForFailure(optionsPresent, handedOff bool) activitypb.ActivityRetryType {

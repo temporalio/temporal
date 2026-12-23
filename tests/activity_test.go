@@ -2225,7 +2225,7 @@ func (s *ActivityTestSuite) TestResetReconstructsEmbeddedActivityWithFeatureDisa
 	})
 	require.NoError(t, err, "a recovered Activity with handoff options can report handoff when admission is disabled")
 	require.False(t, originalScheduleTime.IsZero())
-	require.True(t, task.GetScheduledTime().AsTime().After(originalScheduleTime), "reset must rebase the scheduled activity time")
+	require.Equal(t, originalScheduleTime, task.GetScheduledTime().AsTime(), "reset must keep the original scheduled activity time, like a legacy workflow activity")
 	_, err = client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: reset.GetRunId(), ActivityId: a.activityID,
 		ActivityOptions: &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Hour)},
@@ -3440,7 +3440,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID}})
 		require.NoError(t, err)
 		require.Empty(t, description.GetPendingActivities())
-		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
+		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, tv.ClientIdentity())
 	})
 
 	for _, testCase := range []struct {
@@ -4374,7 +4374,7 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			require.Zero(t, taskQueueBacklog(t), "Matching must discard the force-completed activity")
 		}, await.Timeout(activityDriverTimeout), await.PollFixed(activityDriverPollInterval))
 
-		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, "")
+		finishWorkflow(s, env, wf.runID, wf.pollWorkflow(), result, 1, tv.ClientIdentity())
 	})
 
 	s.Run("ScheduleToCloseBeforeRetryPickup", func(s *ActivityTestSuite) {
