@@ -47,6 +47,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/clock"
@@ -2609,6 +2610,48 @@ func (s *matchingEngineSuite) TestCreatePollActivityTaskQueueResponse_ActivityAt
 			s.Equal(tc.wantActivityTaskStamp, token.GetActivityAttemptStamp())
 		})
 	}
+}
+
+func TestActivityTaskTokenPreRelease(t *testing.T) {
+	t.Parallel()
+
+	tv := testvars.New(t)
+	dcClient := dynamicconfig.NewMemoryClient()
+	clearOverride := dcClient.OverrideSetting(concurrency.PreRelease, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: tv.NamespaceName().String()},
+		Value:       concurrency.PreReleaseOptions{Mode: concurrency.PreReleaseModeOff},
+	}})
+	t.Cleanup(clearOverride)
+	dc := dynamicconfig.NewCollection(dcClient, log.NewNoopLogger())
+	engine := &matchingEngineImpl{config: NewConfig(dc), tokenSerializer: tasktoken.NewSerializer()}
+
+	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{NamespaceId: tv.NamespaceID().String()}, nil, 0, nil)
+	task.namespace = tv.NamespaceName()
+	task.limiters = []fc.Limiter{{Type: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: "limiter"}}
+	readiness := fc.NewReadiness(clock.NewRealTimeSource(), nil, fc.NewReadinessConfig(dc))
+	task.fcTx = readiness.NewTx(tv.NamespaceID(), task, nil)
+	t.Cleanup(task.fcTx.Close)
+	started := &historyservice.RecordActivityTaskStartedResponse{
+		ScheduledEvent: &historypb.HistoryEvent{
+			Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+				ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+					ActivityId: tv.ActivityID(),
+				},
+			},
+		},
+	}
+
+	resp := engine.createPollActivityTaskQueueResponse(task, started, metrics.NoopMetricsHandler)
+	token, err := engine.tokenSerializer.Deserialize(resp.GetTaskToken())
+	require.NoError(t, err)
+	require.Empty(t, token.GetLimiters())
+
+	clearOverride()
+	resp = engine.createPollActivityTaskQueueResponse(task, started, metrics.NoopMetricsHandler)
+	token, err = engine.tokenSerializer.Deserialize(resp.GetTaskToken())
+	require.NoError(t, err)
+	require.Len(t, token.GetLimiters(), 1)
+	protorequire.ProtoEqual(t, task.fcTx.LimiterRefs()[0], token.GetLimiters()[0])
 }
 
 func (s *matchingEngineSuite) TestPollWithExpiredContext() {
