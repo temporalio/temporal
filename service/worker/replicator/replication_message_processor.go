@@ -101,8 +101,8 @@ func newReplicationMessageProcessor(
 		metricsHandler:               metricsHandler.WithTags(metrics.OperationTag(metrics.NamespaceReplicationTaskScope)),
 		applyOutcomeMetricsHandler:   metricsHandler,
 		retryPolicyForTask:           retryPolicyForTask,
-		lastProcessedMessageID:       -1,
-		lastRetrievedMessageID:       -1,
+		lastProcessedMessageID:       persistence.EmptyQueueMessageID,
+		lastRetrievedMessageID:       persistence.EmptyQueueMessageID,
 		done:                         make(chan struct{}),
 		namespaceReplicationQueue:    namespaceReplicationQueue,
 		matchingClient:               matchingClient,
@@ -128,6 +128,7 @@ type (
 		metricsHandler               metrics.Handler
 		applyOutcomeMetricsHandler   metrics.Handler
 		retryPolicyForTask           func(*replicationspb.ReplicationTask) backoff.RetryPolicy
+		ownsQueue                    bool
 		lastProcessedMessageID       int64
 		lastRetrievedMessageID       int64
 		done                         chan struct{}
@@ -181,13 +182,26 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 	// processing will be protected by version check.
 	info, err := p.serviceResolver.Lookup(p.sourceCluster)
 	if err != nil {
+		p.ownsQueue = false
 		p.logger.Info("Failed to lookup host info. Skip current run")
 		return
 	}
 
 	if info.Identity() != p.hostInfo.Identity() {
+		p.ownsQueue = false
 		p.logger.Debug("Worker not responsible for source cluster", tag.ClusterName(p.sourceCluster))
 		return
+	}
+
+	if !p.ownsQueue {
+		p.logger.Info("Acquired namespace replication queue ownership",
+			tag.TargetCluster(p.currentCluster),
+			tag.Int64("cached-last-retrieved-message-id", p.lastRetrievedMessageID),
+			tag.Int64("cached-last-processed-message-id", p.lastProcessedMessageID))
+		// The previous owner may have advanced the source's persisted ack level.
+		p.lastRetrievedMessageID = persistence.EmptyQueueMessageID
+		p.lastProcessedMessageID = persistence.EmptyQueueMessageID
+		p.ownsQueue = true
 	}
 
 	ctx, cancel := rpc.NewContextWithTimeoutAndVersionHeaders(fetchTaskRequestTimeout)
