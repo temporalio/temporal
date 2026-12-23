@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -133,7 +134,13 @@ func (h *operationInvocationTaskHandler) Execute(
 	if args.scheduleToCloseTimeout > 0 {
 		opTimeout = min(args.scheduleToCloseTimeout-elapsed, opTimeout)
 	}
-	header := buildRequestHeader(args.header)
+	header := make(nexus.Header, 2)
+	for key, value := range args.header {
+		if strings.EqualFold(key, nexus.HeaderOperationTimeout) {
+			header.Set(nexus.HeaderOperationTimeout, value)
+			break
+		}
+	}
 	// Set the operation timeout header if not already set.
 	if opTimeoutHeader := header.Get(nexus.HeaderOperationTimeout); opTimeout != maxDuration && opTimeoutHeader == "" {
 		header.Set(nexus.HeaderOperationTimeout, commonnexus.FormatDuration(opTimeout))
@@ -230,7 +237,7 @@ func (h *operationInvocationTaskHandler) Execute(
 // buildRequestHeader returns a copy of the supplied header, or a new map if nil.
 func buildRequestHeader(header map[string]string) nexus.Header {
 	if header == nil {
-		return make(nexus.Header, 2) // To set the failure support and timeout headers.
+		return make(nexus.Header)
 	}
 	return nexus.Header(maps.Clone(header))
 }

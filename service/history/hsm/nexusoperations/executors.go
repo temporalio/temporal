@@ -854,7 +854,7 @@ func (e taskExecutor) executeCancelationTask(ctx context.Context, env hsm.Enviro
 			header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 		}
 		startTime = time.Now()
-		callErr = handle.Cancel(callCtx, nexus.CancelOperationOptions{Header: header})
+		callErr = handle.Cancel(callCtx, nexus.CancelOperationOptions{Header: header}, nil)
 	}
 	failureSource := failureSourceFromContext(callCtx)
 	methodTag := metrics.NexusMethodTag("CancelOperation")
@@ -1349,7 +1349,7 @@ func (e taskExecutor) startViaHTTP(
 	args startArgs,
 	options nexus.StartOperationOptions,
 ) (*nexusrpc.ClientStartOperationResponse[*commonpb.Payload], error) {
-	rawResult, callErr := client.StartOperation(ctx, args.operation, args.payload, options)
+	rawResult, callErr := client.StartOperation(ctx, args.operation, args.payload, options, nil)
 
 	var result *nexusrpc.ClientStartOperationResponse[*commonpb.Payload]
 	if callErr == nil {
