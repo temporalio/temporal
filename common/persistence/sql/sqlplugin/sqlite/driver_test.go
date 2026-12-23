@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -14,7 +15,7 @@ import (
 func TestIsDupEntryError(t *testing.T) {
 	t.Parallel()
 
-	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?mode=rwc&cache=private&_pragma=busy_timeout(0)"
+	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?mode=rwc&cache=private&_pragma=busy_timeout(0)&_pragma=foreign_keys(1)"
 	conn, err := sqlx.Connect(goSQLDriverName, dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -22,7 +23,8 @@ func TestIsDupEntryError(t *testing.T) {
 	_, err = conn.Exec(`CREATE TABLE t (
 		id INTEGER PRIMARY KEY,
 		uniq TEXT UNIQUE,
-		nn TEXT NOT NULL
+		nn TEXT NOT NULL CHECK (nn <> ''),
+		parent_id INTEGER REFERENCES t(id)
 	)`)
 	require.NoError(t, err)
 	_, err = conn.Exec(`INSERT INTO t (id, uniq, nn) VALUES (1, 'a', 'x')`)
@@ -53,6 +55,18 @@ func TestIsDupEntryError(t *testing.T) {
 			name:     "not null",
 			sql:      `INSERT INTO t (id, uniq) VALUES (3, 'c')`,
 			wantCode: sqlite3.SQLITE_CONSTRAINT_NOTNULL,
+			wantDup:  false,
+		},
+		{
+			name:     "check",
+			sql:      `INSERT INTO t (id, uniq, nn) VALUES (3, 'c', '')`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_CHECK,
+			wantDup:  false,
+		},
+		{
+			name:     "foreign key",
+			sql:      `INSERT INTO t (id, uniq, nn, parent_id) VALUES (3, 'c', 'y', 99)`,
+			wantCode: sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY,
 			wantDup:  false,
 		},
 		{
@@ -94,6 +108,10 @@ func TestIsDupEntryError(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.wantCode, sqlErr.Code())
 			require.Equal(t, tc.wantDup, d.IsDupEntryError(execErr))
+			require.Equal(t, tc.wantDup, d.IsDupEntryError(fmt.Errorf("insert failed: %w", execErr)))
 		})
 	}
+
+	require.False(t, d.IsDupEntryError(nil))
+	require.False(t, d.IsDupEntryError(errors.New("boom")))
 }
