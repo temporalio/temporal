@@ -16,7 +16,7 @@ type (
 		Name                   string
 		GoArgs                 string
 		ConstraintCombinations []constraintCombination
-		PropertyFnArgs         []string
+		PropertyFnArgs         string
 	}
 
 	constraintCombination []constraintField
@@ -85,24 +85,20 @@ var (
 			},
 			{
 				Name:                   "Namespace",
-				PropertyFnArgs:         []string{"constraints.Namespace"},
+				PropertyFnArgs:         "constraints.Namespace",
 				GoArgs:                 "namespace string",
 				ConstraintCombinations: []constraintCombination{{namespace}, {}},
 			},
 			{
 				Name:                   "NamespaceID",
-				PropertyFnArgs:         []string{"namespace.ID(constraints.NamespaceID)"},
+				PropertyFnArgs:         "namespace.ID(constraints.NamespaceID)",
 				GoArgs:                 "namespaceID namespace.ID",
 				ConstraintCombinations: []constraintCombination{{namespaceID}, {}},
 			},
 			{
-				Name:   "TaskQueue",
-				GoArgs: "namespace string, taskQueue string, taskQueueType enumspb.TaskQueueType",
-				PropertyFnArgs: []string{
-					"constraints.Namespace",
-					"constraints.TaskQueueName",
-					"constraints.TaskQueueType",
-				},
+				Name:           "TaskQueue",
+				GoArgs:         "namespace string, taskQueue string, taskQueueType enumspb.TaskQueueType",
+				PropertyFnArgs: "constraints.Namespace, constraints.TaskQueueName, constraints.TaskQueueType",
 				// A task-queue-name-only filter applies to a single task queue name across all
 				// namespaces, with higher precedence than a namespace-only filter. This is intended to
 				// be used by the default partition count and is probably not useful otherwise.
@@ -116,19 +112,19 @@ var (
 			},
 			{
 				Name:                   "ShardID",
-				PropertyFnArgs:         []string{"constraints.ShardID"},
+				PropertyFnArgs:         "constraints.ShardID",
 				GoArgs:                 "shardID int32",
 				ConstraintCombinations: []constraintCombination{{shardID}, {}},
 			},
 			{
 				Name:                   "TaskType",
-				PropertyFnArgs:         []string{"constraints.TaskType"},
+				PropertyFnArgs:         "constraints.TaskType",
 				GoArgs:                 "taskType enumsspb.TaskType",
 				ConstraintCombinations: []constraintCombination{{historyTaskType}, {}},
 			},
 			{
 				Name:           "Destination",
-				PropertyFnArgs: []string{"constraints.Namespace", "constraints.Destination"},
+				PropertyFnArgs: "constraints.Namespace, constraints.Destination",
 				GoArgs:         "namespace string, destination string",
 				ConstraintCombinations: []constraintCombination{
 					{namespace, destination},
@@ -139,7 +135,7 @@ var (
 			},
 			{
 				Name:                   "ChasmTaskType",
-				PropertyFnArgs:         []string{"constraints.ChasmTaskType"},
+				PropertyFnArgs:         "constraints.ChasmTaskType",
 				GoArgs:                 "chasmTaskType string",
 				ConstraintCombinations: []constraintCombination{{chasmTaskType}, {}},
 			},

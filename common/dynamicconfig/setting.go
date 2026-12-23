@@ -39,6 +39,7 @@ type (
 		Validate(v any) error
 
 		// for internal use:
+		effectiveValue(*Collection, Constraints) any
 		dispatchUpdate(*Collection, any, []ConstrainedValue)
 	}
 

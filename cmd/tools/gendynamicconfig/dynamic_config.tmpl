@@ -52,24 +52,6 @@ func (p Precedence) ConstraintDescription() string {
 	}
 }
 
-func (p Precedence) buildPropertyFnArgs(constraints Constraints) ([]reflect.Value, bool) {
-	switch p {
-{{- range $P := .Precedences}}
-	case Precedence{{$P.Name}}:
-{{- if $P.PropertyFnArgs}}
-		return []reflect.Value{
-{{- range $Arg := $P.PropertyFnArgs}}
-			reflect.ValueOf({{$Arg}}),
-{{- end}}
-		}, true
-{{- else}}
-		return nil, true
-{{- end}}
-{{- end}}
-	default:
-		return nil, false
-	}
-}
 {{$Precedences := .Precedences }}
 {{- range $T :=.Types}}
 {{- range $P := $Precedences}}
@@ -138,6 +120,14 @@ func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
 func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s {{$P.Name}}TypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)({{$P.PropertyFnArgs}})
+}
+
+func (s {{$P.Name}}TypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)({{$P.PropertyFnArgs}})
 }
 
 func (s {{$P.Name}}TypedSetting[T]) WithDefault(v T) {{$P.Name}}TypedSetting[T] {

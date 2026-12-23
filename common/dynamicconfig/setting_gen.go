@@ -85,45 +85,6 @@ func (p Precedence) ConstraintDescription() string {
 	}
 }
 
-func (p Precedence) buildPropertyFnArgs(constraints Constraints) ([]reflect.Value, bool) {
-	switch p {
-	case PrecedenceGlobal:
-		return nil, true
-	case PrecedenceNamespace:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.Namespace),
-		}, true
-	case PrecedenceNamespaceID:
-		return []reflect.Value{
-			reflect.ValueOf(namespace.ID(constraints.NamespaceID)),
-		}, true
-	case PrecedenceTaskQueue:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.Namespace),
-			reflect.ValueOf(constraints.TaskQueueName),
-			reflect.ValueOf(constraints.TaskQueueType),
-		}, true
-	case PrecedenceShardID:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.ShardID),
-		}, true
-	case PrecedenceTaskType:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.TaskType),
-		}, true
-	case PrecedenceDestination:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.Namespace),
-			reflect.ValueOf(constraints.Destination),
-		}, true
-	case PrecedenceChasmTaskType:
-		return []reflect.Value{
-			reflect.ValueOf(constraints.ChasmTaskType),
-		}, true
-	default:
-		return nil, false
-	}
-}
 
 type GlobalBoolSetting = GlobalTypedSetting[bool]
 type GlobalBoolConstrainedDefaultSetting = GlobalTypedConstrainedDefaultSetting[bool]
@@ -1005,6 +966,14 @@ func (s GlobalTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	return err
 }
 
+func (s GlobalTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)()
+}
+
+func (s GlobalTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)()
+}
+
 func (s GlobalTypedSetting[T]) WithDefault(v T) GlobalTypedSetting[T] {
 	newS := s
 	newS.def = v
@@ -1143,6 +1112,14 @@ func (s NamespaceTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
 func (s NamespaceTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s NamespaceTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace)
+}
+
+func (s NamespaceTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace)
 }
 
 func (s NamespaceTypedSetting[T]) WithDefault(v T) NamespaceTypedSetting[T] {
@@ -1285,6 +1262,14 @@ func (s NamespaceIDTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	return err
 }
 
+func (s NamespaceIDTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(namespace.ID(constraints.NamespaceID))
+}
+
+func (s NamespaceIDTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(namespace.ID(constraints.NamespaceID))
+}
+
 func (s NamespaceIDTypedSetting[T]) WithDefault(v T) NamespaceIDTypedSetting[T] {
 	newS := s
 	newS.def = v
@@ -1423,6 +1408,14 @@ func (s TaskQueueTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
 func (s TaskQueueTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s TaskQueueTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.TaskQueueName, constraints.TaskQueueType)
+}
+
+func (s TaskQueueTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.TaskQueueName, constraints.TaskQueueType)
 }
 
 func (s TaskQueueTypedSetting[T]) WithDefault(v T) TaskQueueTypedSetting[T] {
@@ -1589,6 +1582,14 @@ func (s ShardIDTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	return err
 }
 
+func (s ShardIDTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ShardID)
+}
+
+func (s ShardIDTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ShardID)
+}
+
 func (s ShardIDTypedSetting[T]) WithDefault(v T) ShardIDTypedSetting[T] {
 	newS := s
 	newS.def = v
@@ -1729,6 +1730,14 @@ func (s TaskTypeTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	return err
 }
 
+func (s TaskTypeTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.TaskType)
+}
+
+func (s TaskTypeTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.TaskType)
+}
+
 func (s TaskTypeTypedSetting[T]) WithDefault(v T) TaskTypeTypedSetting[T] {
 	newS := s
 	newS.def = v
@@ -1867,6 +1876,14 @@ func (s DestinationTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type {
 func (s DestinationTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s DestinationTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.Destination)
+}
+
+func (s DestinationTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.Namespace, constraints.Destination)
 }
 
 func (s DestinationTypedSetting[T]) WithDefault(v T) DestinationTypedSetting[T] {
@@ -2027,6 +2044,14 @@ func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) ValueType() reflect.Type
 func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) Validate(v any) error {
 	_, err := s.convert(v)
 	return err
+}
+
+func (s ChasmTaskTypeTypedSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ChasmTaskType)
+}
+
+func (s ChasmTaskTypeTypedConstrainedDefaultSetting[T]) effectiveValue(c *Collection, constraints Constraints) any {
+	return s.Get(c)(constraints.ChasmTaskType)
 }
 
 func (s ChasmTaskTypeTypedSetting[T]) WithDefault(v T) ChasmTaskTypeTypedSetting[T] {
