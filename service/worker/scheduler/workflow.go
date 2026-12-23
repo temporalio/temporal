@@ -78,8 +78,10 @@ const (
 	MigrationHandoffFixes = 13
 	// update the desired time for a buffered start when refresh discovers the prior action completed
 	RefreshCompletionDesiredTime = 14
+	// apply update and patch signals in receipt order without dropping earlier patches
+	ProcessSignalsInOrder = 15
 	// LatestSchedulerWorkflowVersion is the newest workflow behavior this binary can activate.
-	LatestSchedulerWorkflowVersion SchedulerWorkflowVersion = RefreshCompletionDesiredTime
+	LatestSchedulerWorkflowVersion SchedulerWorkflowVersion = ProcessSignalsInOrder
 )
 
 const (
@@ -157,9 +159,10 @@ type (
 		watchingFuture     workflow.Future
 
 		// Signal requests
-		pendingPatch  *schedulepb.SchedulePatch
-		pendingUpdate *schedulespb.FullUpdateRequest
-		forceCAN      bool
+		pendingPatch   *schedulepb.SchedulePatch
+		pendingUpdate  *schedulespb.FullUpdateRequest
+		pendingSignals []pendingSignal
+		forceCAN       bool
 
 		uuidBatch []string
 
@@ -167,6 +170,11 @@ type (
 		// in a single SideEffect
 		nextTimeCacheV1 map[time.Time]GetNextTimeResult
 		nextTimeCacheV2 *schedulespb.NextTimeCache
+	}
+
+	pendingSignal struct {
+		patch  *schedulepb.SchedulePatch
+		update *schedulespb.FullUpdateRequest
 	}
 
 	TweakablePolicies struct {
@@ -358,7 +366,7 @@ func (s *scheduler) run() error {
 		} else {
 			suggestContinueAsNew = suggestContinueAsNew || info.GetContinueAsNewSuggested() || s.forceCAN
 		}
-		if suggestContinueAsNew && s.pendingUpdate == nil && s.pendingPatch == nil {
+		if suggestContinueAsNew && !s.hasPendingSignals() {
 			break
 		}
 
@@ -464,10 +472,10 @@ func (s *scheduler) run() error {
 		if exp := s.getRetentionExpiration(nextWakeup); !exp.IsZero() && !exp.After(s.now()) {
 			return nil
 		}
-		if suggestContinueAsNew && s.pendingUpdate == nil && s.pendingPatch == nil && s.hasMinVersion(CANAfterSignals) {
-			// If suggestContinueAsNew was true but we had a pending update or patch, we would
-			// not break above, but process the update/patch. Now that we're done, we should
-			// break here to do CAN. (pendingUpdate and pendingPatch should always be nil here,
+		if suggestContinueAsNew && !s.hasPendingSignals() && s.hasMinVersion(CANAfterSignals) {
+			// If suggestContinueAsNew was true but we had pending signals, we would
+			// not break above, but process them. Now that we're done, we should
+			// break here to do CAN. (All pending signals should be drained here;
 			// the check above is just being defensive.)
 			break
 		}
@@ -895,14 +903,10 @@ func (s *scheduler) sleep(nextWakeup time.Time) {
 	sel := workflow.NewSelector(s.ctx)
 
 	upCh := workflow.GetSignalChannel(s.ctx, SignalNameUpdate)
-	sel.AddReceive(upCh, func(ch workflow.ReceiveChannel, _ bool) {
-		ch.Receive(s.ctx, &s.pendingUpdate)
-	})
+	sel.AddReceive(upCh, s.handleUpdateSignal)
 
 	reqCh := workflow.GetSignalChannel(s.ctx, SignalNamePatch)
-	sel.AddReceive(reqCh, func(ch workflow.ReceiveChannel, _ bool) {
-		ch.Receive(s.ctx, &s.pendingPatch)
-	})
+	sel.AddReceive(reqCh, s.handlePatchSignal)
 
 	refreshCh := workflow.GetSignalChannel(s.ctx, SignalNameRefresh)
 	sel.AddReceive(refreshCh, s.handleRefreshSignal)
@@ -1164,6 +1168,26 @@ func (s *scheduler) processUpdate(req *schedulespb.FullUpdateRequest) {
 	s.incSeqNo()
 }
 
+func (s *scheduler) handleUpdateSignal(ch workflow.ReceiveChannel, _ bool) {
+	if !s.hasMinVersion(ProcessSignalsInOrder) {
+		ch.Receive(s.ctx, &s.pendingUpdate)
+		return
+	}
+	var update *schedulespb.FullUpdateRequest
+	ch.Receive(s.ctx, &update)
+	s.pendingSignals = append(s.pendingSignals, pendingSignal{update: update})
+}
+
+func (s *scheduler) handlePatchSignal(ch workflow.ReceiveChannel, _ bool) {
+	if !s.hasMinVersion(ProcessSignalsInOrder) {
+		ch.Receive(s.ctx, &s.pendingPatch)
+		return
+	}
+	var patch *schedulepb.SchedulePatch
+	ch.Receive(s.ctx, &patch)
+	s.pendingSignals = append(s.pendingSignals, pendingSignal{patch: patch})
+}
+
 func (s *scheduler) handleRefreshSignal(ch workflow.ReceiveChannel, _ bool) {
 	ch.Receive(s.ctx, nil)
 	s.logger.Debug("got refresh signal")
@@ -1232,7 +1256,23 @@ func (s *scheduler) processSignals() bool {
 		s.pendingUpdate = nil
 		scheduleChanged = true
 	}
+	if !s.hasMinVersion(ProcessSignalsInOrder) {
+		return scheduleChanged
+	}
+	for _, signal := range s.pendingSignals {
+		if signal.patch != nil {
+			s.processPatch(signal.patch)
+		} else if signal.update != nil {
+			s.processUpdate(signal.update)
+			scheduleChanged = true
+		}
+	}
+	s.pendingSignals = nil
 	return scheduleChanged
+}
+
+func (s *scheduler) hasPendingSignals() bool {
+	return s.pendingPatch != nil || s.pendingUpdate != nil || len(s.pendingSignals) > 0
 }
 
 // Returns up to `n` future action times.
@@ -1728,7 +1768,20 @@ func (s *scheduler) startWorkflow(
 	}
 	for {
 		var res schedulespb.StartWorkflowResponse
-		err := workflow.ExecuteLocalActivity(ctx, s.a.StartWorkflow, req).Get(s.ctx, &res)
+		startFuture := workflow.ExecuteLocalActivity(ctx, s.a.StartWorkflow, req)
+		if s.hasMinVersion(ProcessSignalsInOrder) {
+			selector := workflow.NewSelector(s.ctx)
+			selector.AddFuture(startFuture, func(_ workflow.Future) {})
+			selector.AddReceive(workflow.GetSignalChannel(s.ctx, SignalNameUpdate), s.handleUpdateSignal)
+			selector.AddReceive(workflow.GetSignalChannel(s.ctx, SignalNamePatch), s.handlePatchSignal)
+			for !startFuture.IsReady() {
+				selector.Select(s.ctx)
+			}
+			for selector.HasPending() {
+				selector.Select(s.ctx)
+			}
+		}
+		err := startFuture.Get(s.ctx, &res)
 		var appErr *temporal.ApplicationError
 		var details rateLimitedDetails
 		if errors.As(err, &appErr) && appErr.Type() == rateLimitedErrorType && appErr.Details(&details) == nil {
