@@ -214,6 +214,7 @@ func (t *transferQueueActiveTaskExecutor) processReleaseLimiterTask(
 				_, errs[i] = t.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 					NamespaceId:  task.NamespaceID,
 					Key:          limiter.GetKey(),
+					RunId:        limiter.GetRunId(),
 					ReleaseSlots: []string{limiter.GetSlotId()},
 				})
 			default:

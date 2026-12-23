@@ -219,6 +219,8 @@ message LimiterRef {
   string key = 2;
   // Identifier for the reserved or committed slot. Empty for limiters that don't allocate slots.
   string slot_id = 3;
+  // Run id of the limiter execution, if known, so the release can address it directly.
+  string run_id = 4;
 }
 
 // LimiterHint carries a matching node's latest knowledge of a flow control limiter's state, so
@@ -228,6 +230,9 @@ message LimiterHint {
   string key = 2;
   int64 generation = 3;
   int32 available_slots_hint = 4;
+  // Run id of the limiter execution the state came from. Generations of different runs aren't
+  // comparable, so receivers ignore hints from a run other than the one they know about.
+  string run_id = 5;
 }
 
 // LimiterHints is passed back from a parent partition to a child partition in a grpc trailer

@@ -46,7 +46,7 @@ func TestBatchingClient(t *testing.T) {
 		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 			callCount++
 			batchedRequests <- req
-			res := &fcpb.ConcurrencyServiceBatchResponse{Generation: 42, AvailableSlotsHint: 7}
+			res := &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 42, AvailableSlotsHint: 7}
 			for _, slotID := range req.ReserveSlots {
 				res.ReserveSuccess = append(res.ReserveSuccess, slotID == "reserve-1")
 			}
@@ -62,7 +62,7 @@ func TestBatchingClient(t *testing.T) {
 			IdleTime: time.Minute,
 		},
 		clock.NewRealTimeSource(),
-		func(namespaceID, key string, generation int64, availableSlots int32) {
+		func(namespaceID, key string, generation int64, availableSlots int32, _ string) {
 			hints = append(hints, fmt.Sprintf("%s/%s/%d/%d", namespaceID, key, generation, availableSlots))
 			hintCount.Add(1)
 		},
@@ -249,9 +249,9 @@ func TestBatchingClientCallOptionsBypassBatching(t *testing.T) {
 		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 			callCount++
 			require.Len(t, opts, 1)
-			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 42, ReserveSuccess: []bool{true}}, nil
+			return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 42, ReserveSuccess: []bool{true}}, nil
 		}},
-		hintHandler: func(_, _ string, generation int64, _ int32) {
+		hintHandler: func(_, _ string, generation int64, _ int32, _ string) {
 			hintGeneration = generation
 		},
 	}
@@ -262,6 +262,30 @@ func TestBatchingClientCallOptionsBypassBatching(t *testing.T) {
 	require.Zero(t, res.Generation)
 	require.Equal(t, []bool{true}, res.ReserveSuccess)
 	require.Equal(t, 1, callCount)
+}
+
+func TestBatchingClientSkipsHintForMissingLimiter(t *testing.T) {
+	hintCount := 0
+	client := NewBatchingClient(
+		&testClient{batch: func(
+			_ context.Context,
+			_ *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			// no run id: the limiter doesn't exist
+			return &fcpb.ConcurrencyServiceBatchResponse{CommitSuccess: []bool{false}}, nil
+		}},
+		streambatcher.BatcherOptions{MaxItems: 1, IdleTime: time.Minute},
+		clock.NewRealTimeSource(),
+		func(_, _ string, _ int64, _ int32, _ string) { hintCount++ },
+	)
+
+	res, err := client.Batch(t.Context(), &fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"slot"}})
+	require.NoError(t, err)
+	require.Equal(t, []bool{false}, res.GetCommitSuccess())
+	_, err = client.Batch(t.Context(), &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"slot"}}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	require.Zero(t, hintCount)
 }
 
 func TestBatchingClientDoesNotCombineDifferentLimiters(t *testing.T) {

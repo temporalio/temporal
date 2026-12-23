@@ -348,6 +348,7 @@ func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
 			Key:                fcManager.wholeQueueConcurrencyLimiterKey(),
 			Generation:         2,
 			AvailableSlotsHint: 0,
+			RunId:              "run-1",
 		}}})
 		require.NoError(t, err)
 		mockClient := matchingservicemock.NewMockMatchingServiceClient(s.controller)
