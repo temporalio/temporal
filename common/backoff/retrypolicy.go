@@ -137,6 +137,26 @@ func (p *ExponentialRetryPolicy) WithMaximumAttempts(maximumAttempts int) *Expon
 	return p
 }
 
+// DiagnosticValue returns the effective settings for diagnostic output.
+func (p *ExponentialRetryPolicy) DiagnosticValue() any {
+	if p == nil {
+		return nil
+	}
+	return struct {
+		InitialInterval    time.Duration `yaml:"initialInterval"`
+		MaxInterval        time.Duration `yaml:"maxInterval"`
+		BackoffCoefficient float64       `yaml:"backoffCoefficient"`
+		ExpirationInterval time.Duration `yaml:"expirationInterval"`
+		MaximumAttempts    int           `yaml:"maximumAttempts"`
+	}{
+		InitialInterval:    p.initialInterval,
+		MaxInterval:        p.maximumInterval,
+		BackoffCoefficient: p.backoffCoefficient,
+		ExpirationInterval: p.expirationInterval,
+		MaximumAttempts:    p.maximumAttempts,
+	}
+}
+
 // ComputeNextDelay returns the next delay interval.  This is used by Retrier to delay calling the operation again
 func (p *ExponentialRetryPolicy) ComputeNextDelay(elapsedTime time.Duration, numAttempts int, _ error) time.Duration {
 	// Check to see if we ran out of maximum number of attempts
