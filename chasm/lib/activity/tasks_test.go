@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/retrypolicy"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -585,6 +586,63 @@ func TestTimeoutTaskTerminalFailure(t *testing.T) {
 
 func TestHandoffTimeoutTasks(t *testing.T) {
 	t.Parallel()
+
+	// Dispatch and pickup can race the start-to-close timer while a handoff retry is queued.
+	t.Run("RedispatchBeforeTimerRuns", func(t *testing.T) {
+		for _, testCase := range []struct {
+			name     string
+			offset   time.Duration
+			disabled bool
+			expired  bool
+		}{
+			{name: "before deadline", offset: -time.Nanosecond},
+			{name: "at deadline", expired: true},
+			{name: "after deadline", offset: time.Second, expired: true},
+			{name: "start to close disabled", offset: time.Second, disabled: true},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				a, ctx := newHandoffRetryTestActivity(t)
+				attempt := a.LastAttempt.Get(ctx)
+				state := attempt.GetHandoffState()
+				deadline := state.GetStartToCloseStartedTime().AsTime().Add(a.GetStartToCloseTimeout().AsDuration())
+				if testCase.disabled {
+					a.StartToCloseTimeout = nil
+				}
+
+				retryState, err := a.tryReschedule(ctx, retryEvent{failure: &failurepb.Failure{Message: "submission failed"}})
+				require.NoError(t, err)
+				require.Equal(t, enumspb.RETRY_STATE_IN_PROGRESS, retryState)
+				require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_HANDOFF, attempt.GetPendingRetryType())
+
+				now := deadline.Add(testCase.offset)
+				ctx.HandleNow = func(chasm.Component) time.Time { return now }
+				request := &historyservice.RecordActivityTaskStartedRequest{
+					Stamp:     attempt.GetStamp(),
+					RequestId: "retry-pickup",
+				}
+				valid, err := a.IsDispatchTaskValid(ctx, request.GetStamp())
+				require.NoError(t, err)
+				require.Equal(t, !testCase.expired, valid)
+
+				response, err := a.HandleStarted(ctx, request)
+				if testCase.expired {
+					require.ErrorAs(t, err, new(*serviceerrors.ObsoleteMatchingTask))
+					require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, a.GetStatus())
+					require.NoError(t, a.handleTimeout(ctx, enumspb.TIMEOUT_TYPE_START_TO_CLOSE))
+					require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY, attempt.GetPendingRetryType())
+					return
+				}
+
+				require.NoError(t, err)
+
+				// Retrying an accepted pickup after the deadline must return the original response.
+				now = deadline.Add(time.Second)
+				duplicate, err := a.HandleStarted(ctx, request)
+				require.NoError(t, err)
+				protorequire.ProtoEqual(t, response, duplicate)
+			})
+		}
+	})
 
 	// Start-to-close expiry during handoff backoff schedules an activity retry and invalidates superseded tasks.
 	t.Run("StartToCloseDuringRedispatch", func(t *testing.T) {
