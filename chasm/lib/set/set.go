@@ -1,8 +1,7 @@
 package set
 
 import (
-	"maps"
-	"slices"
+	"fmt"
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
@@ -17,8 +16,8 @@ func (m Mutation[K]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
 }
 
-// Set is a CHASM component holding unique keys. Update is idempotent, and a key in both Add and
-// Remove of one mutation ends up absent. Read returns keys in ascending byte order.
+// Set is a CHASM component holding unique values. Update is idempotent, and a value in both Add and
+// Remove of one mutation ends up absent. Read returns values in the order they were first added.
 type Set[K comparable] interface {
 	chasm.Component
 
@@ -26,49 +25,93 @@ type Set[K comparable] interface {
 	Read(ctx chasm.Context) ([]K, error)
 }
 
-var _ Set[string] = (*stringSet)(nil)
+var _ Set[string] = (*set[string])(nil)
 
-// stringSet stores every key in one node, so each change rewrites the whole set.
-type stringSet struct {
+// set stores every value in one node, so each change rewrites the whole set. Only strings are supported for now.
+// Supporting another primitive type means converting it to and from bytes in encode and decode, and registering its
+// set type.
+type set[K comparable] struct {
 	chasm.UnimplementedComponent
-	*setpb.StringSetState
+	*setpb.SetState
 }
 
+// NewStringSet returns an empty set of strings. Only registered set types can be stored, so there is one
+// constructor per type.
 func NewStringSet() Set[string] {
-	return newStringSet()
+	return newSet[string]()
 }
 
-func newStringSet() *stringSet {
-	return &stringSet{StringSetState: &setpb.StringSetState{}}
+func newSet[K comparable]() *set[K] {
+	return &set[K]{SetState: &setpb.SetState{}}
 }
 
-func (s *stringSet) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+func (s *set[K]) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
 }
 
-func (s *stringSet) Update(_ chasm.MutableContext, mutation Mutation[string]) error {
-	keys := make(map[string]struct{}, len(s.Keys))
-	for _, key := range s.Keys {
-		keys[string(key)] = struct{}{}
+func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
+	removed := make(map[K]struct{}, len(mutation.Remove))
+	for _, value := range mutation.Remove {
+		removed[value] = struct{}{}
 	}
-	for _, key := range mutation.Add {
-		keys[key] = struct{}{}
+	kept := make(map[K]struct{}, len(s.Values)+len(mutation.Add))
+	values := make([][]byte, 0, len(s.Values)+len(mutation.Add))
+	keep := func(value K, data []byte) {
+		if _, ok := removed[value]; ok {
+			return
+		}
+		if _, ok := kept[value]; ok {
+			return
+		}
+		kept[value] = struct{}{}
+		values = append(values, data)
 	}
-	for _, key := range mutation.Remove {
-		delete(keys, key)
+	for _, data := range s.Values {
+		value, err := decode[K](data)
+		if err != nil {
+			return err
+		}
+		keep(value, data)
 	}
-
-	s.Keys = nil
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		s.Keys = append(s.Keys, []byte(key))
+	for _, value := range mutation.Add {
+		data, err := encode(value)
+		if err != nil {
+			return err
+		}
+		keep(value, data)
 	}
+	s.Values = values
 	return nil
 }
 
-func (s *stringSet) Read(_ chasm.Context) ([]string, error) {
-	keys := make([]string, len(s.Keys))
-	for i, key := range s.Keys {
-		keys[i] = string(key)
+func (s *set[K]) Read(_ chasm.Context) ([]K, error) {
+	values := make([]K, len(s.Values))
+	for i, data := range s.Values {
+		value, err := decode[K](data)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = value
 	}
-	return keys, nil
+	return values, nil
+}
+
+// encode returns the bytes stored for value.
+func encode[K comparable](value K) ([]byte, error) {
+	switch v := any(value).(type) {
+	case string:
+		return []byte(v), nil
+	}
+	return nil, fmt.Errorf("set values of type %T are not supported", value)
+}
+
+// decode returns the value stored as data.
+func decode[K comparable](data []byte) (K, error) {
+	var value K
+	switch v := any(&value).(type) {
+	case *string:
+		*v = string(data)
+		return value, nil
+	}
+	return value, fmt.Errorf("set values of type %T are not supported", value)
 }

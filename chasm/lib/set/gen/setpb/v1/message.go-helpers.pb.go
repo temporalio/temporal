@@ -5,35 +5,35 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Marshal an object of type StringSetState to the protobuf v3 wire format
-func (val *StringSetState) Marshal() ([]byte, error) {
+// Marshal an object of type SetState to the protobuf v3 wire format
+func (val *SetState) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type StringSetState from the protobuf v3 wire format
-func (val *StringSetState) Unmarshal(buf []byte) error {
+// Unmarshal an object of type SetState from the protobuf v3 wire format
+func (val *SetState) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *StringSetState) Size() int {
+func (val *SetState) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two StringSetState values are equivalent by recursively
+// Equal returns whether two SetState values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *StringSetState) Equal(that interface{}) bool {
+func (this *SetState) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *StringSetState
+	var that1 *SetState
 	switch t := that.(type) {
-	case *StringSetState:
+	case *SetState:
 		that1 = t
-	case StringSetState:
+	case SetState:
 		that1 = &t
 	default:
 		return false
