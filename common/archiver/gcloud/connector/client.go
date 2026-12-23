@@ -174,6 +174,9 @@ func (s *storageWrapper) QueryWithFilters(ctx context.Context, URI archiver.URI,
 		if err == iterator.Done {
 			return resultSet, true, currentPos, nil
 		}
+		if err != nil {
+			return nil, false, currentPos, err
+		}
 
 		if isPageCompleted(pageSize, len(resultSet)) {
 			return resultSet, false, currentPos, err

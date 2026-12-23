@@ -404,6 +404,12 @@ func TestQueryWithFiltersPagination(t *testing.T) {
 			pages:    []page{{[]string{"first"}, false, 1}, {[]string{"second"}, true, 2}},
 		},
 		{
+			name:     "multiple records per page",
+			names:    []string{"skip", "first", "skip", "second", "third"},
+			pageSize: 2,
+			pages:    []page{{[]string{"first", "second"}, false, 2}, {[]string{"third"}, true, 3}},
+		},
+		{
 			name:     "exactly one page",
 			names:    []string{"first"},
 			pageSize: 1,
@@ -514,4 +520,22 @@ func (s *clientSuite) TestNoGRPCUsage() {
 	}
 
 	s.True(checkedClientFile, "should have checked client.go for gRPC usage")
+}
+
+func TestQueryWithFiltersIteratorError(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	client := connector.NewMockGcloudStorageClient(controller)
+	bucket := connector.NewMockBucketHandleWrapper(controller)
+	objects := connector.NewMockObjectIteratorWrapper(controller)
+	client.EXPECT().Bucket("bucket").Return(bucket)
+	bucket.EXPECT().Objects(t.Context(), gomock.Any()).Return(objects)
+	iteratorErr := errors.New("storage unavailable")
+	objects.EXPECT().Next().Return(nil, iteratorErr)
+	wrapper, err := connector.NewClientWithParams(client)
+	require.NoError(t, err)
+	uri, err := archiver.NewURI("gs://bucket/archive")
+	require.NoError(t, err)
+	_, _, _, err = wrapper.QueryWithFilters(t.Context(), uri, "prefix", 1, 0, nil)
+	require.ErrorIs(t, err, iteratorErr)
 }
