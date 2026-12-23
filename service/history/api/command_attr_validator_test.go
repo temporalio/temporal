@@ -358,6 +358,50 @@ func (s *commandAttrValidatorSuite) TestValidateCrossNamespaceCall_LocalToLocal(
 	s.Nil(err)
 }
 
+func (s *commandAttrValidatorSuite) TestValidateCancelExternalWorkflowExecutionAttributesSameIDInDifferentNamespace() {
+	namespaceEntry := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: s.testNamespaceID.String()},
+		nil,
+		cluster.TestCurrentClusterName,
+	)
+	targetNamespaceEntry := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: s.testTargetNamespaceID.String()},
+		nil,
+		cluster.TestCurrentClusterName,
+	)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(s.testNamespaceID).Return(namespaceEntry, nil)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(s.testTargetNamespaceID).Return(targetNamespaceEntry, nil)
+
+	const childID = "child-workflow-id"
+	initiatedChildren := map[InitiatedChildExecution]struct{}{
+		{NamespaceID: s.testTargetNamespaceID, WorkflowID: childID}: {},
+	}
+	cancelAttributes := &commandpb.RequestCancelExternalWorkflowExecutionCommandAttributes{
+		WorkflowId:        childID,
+		ChildWorkflowOnly: true,
+	}
+
+	cause, err := s.validator.ValidateCancelExternalWorkflowExecutionAttributes(
+		s.testNamespaceID,
+		"parent-workflow-id",
+		s.testNamespaceID,
+		initiatedChildren,
+		cancelAttributes,
+	)
+	s.NoError(err)
+	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
+
+	cause, err = s.validator.ValidateCancelExternalWorkflowExecutionAttributes(
+		s.testNamespaceID,
+		"parent-workflow-id",
+		s.testTargetNamespaceID,
+		initiatedChildren,
+		cancelAttributes,
+	)
+	s.Error(err)
+	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES, cause)
+}
+
 func (s *commandAttrValidatorSuite) TestValidateCrossNamespaceCall_LocalToEffectiveLocal_SameCluster() {
 	namespaceEntry := namespace.NewLocalNamespaceForTest(
 		&persistencespb.NamespaceInfo{Name: s.testNamespaceID.String()},
