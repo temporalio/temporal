@@ -1171,20 +1171,6 @@ func (c *metricClient) RespondActivityTaskCompletedById(
 	return c.client.RespondActivityTaskCompletedById(ctx, request, opts...)
 }
 
-func (c *metricClient) RespondActivityTaskCompletedWithStart(
-	ctx context.Context,
-	request *workflowservice.RespondActivityTaskCompletedWithStartRequest,
-	opts ...grpc.CallOption,
-) (_ *workflowservice.RespondActivityTaskCompletedWithStartResponse, retError error) {
-
-	metricsHandler, startTime := c.startMetricsRecording(ctx, "FrontendClientRespondActivityTaskCompletedWithStart")
-	defer func() {
-		c.finishMetricsRecording(metricsHandler, startTime, retError)
-	}()
-
-	return c.client.RespondActivityTaskCompletedWithStart(ctx, request, opts...)
-}
-
 func (c *metricClient) RespondActivityTaskFailed(
 	ctx context.Context,
 	request *workflowservice.RespondActivityTaskFailedRequest,

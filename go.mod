@@ -233,3 +233,5 @@ tool (
 
 // Use the local testx; consumers of the server ignore this replace (see .github/workflows/testx-bump.yml).
 replace go.temporal.io/testx => ./common/testx
+
+replace go.temporal.io/api => github.com/ratdaddy/temporal-api-go v0.0.0-20261222212003-b8d5fe078a22
