@@ -68,6 +68,8 @@ type batchProcessorConfig struct {
 	// allNamespaces is set for a refresh tasks admin batch across all namespaces, which lists executions
 	// through the Visibility Admin API instead of in targetNamespace.
 	allNamespaces bool
+	// adminRefresh uses the Visibility Admin API for refresh tasks in one namespace or all namespaces.
+	adminRefresh bool
 }
 
 // batchWorkerProcessor defines the interface for different worker processor types
@@ -89,9 +91,8 @@ type page struct {
 	// single-namespace admin batches use these fields.
 	//
 	// crossNamespaceExecutionInfos holds results from the Visibility Admin API
-	// for admin tasks across all namespaces (currently only task refresh).
-	// Each result includes the target namespace ID and archetype ID needed to
-	// route the task.
+	// for admin task refreshes. Each result includes the target namespace ID and
+	// archetype ID needed to route the task.
 	// Only one execution slice is populated per page.
 	executionInfos               []*workflowpb.WorkflowExecutionInfo
 	targetExecutionInfo          []*commonpb.Execution
@@ -309,8 +310,8 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 
 	concurrency := int(math.Max(1, float64(config.concurrency)))
 	fetchNextPage := func(pageToken []byte, pageNumber int) (*page, error) {
-		if config.allNamespaces {
-			return fetchAllNamespacesPage(ctx, a.AdminClient, config, pageToken, pageNumber)
+		if config.adminRefresh {
+			return fetchAdminRefreshPage(ctx, a.AdminClient, config, pageToken, pageNumber)
 		}
 		return fetchPage(ctx, sdkClient, config, pageToken, pageNumber)
 	}
@@ -512,6 +513,7 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 	var visibilityQuery string
 	var executions []*commonpb.WorkflowExecution
 	var targetExecutions []*commonpb.Execution
+	_, adminRefresh := batchParams.GetAdminRequest().GetOperation().(*adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation)
 
 	// Admin batch uses the host level rate limiter which applies across all namespaces and all admin batch workflows.
 	rateLimiter := quotas.RequestRateLimiter(a.AdminBatcherRateLimiter)
@@ -538,9 +540,12 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 		if len(visibilityQuery) > 0 {
 			var count int64
 			var err error
-			if allNamespaces(batchParams) {
+			if adminRefresh {
 				var resp *adminservice.CountExecutionsResponse
-				resp, err = a.AdminClient.CountExecutions(ctx, &adminservice.CountExecutionsRequest{Query: visibilityQuery})
+				resp, err = a.AdminClient.CountExecutions(ctx, &adminservice.CountExecutionsRequest{
+					Namespace: targetNS,
+					Query:     visibilityQuery,
+				})
 				if err == nil {
 					count = resp.GetCount()
 				}
@@ -601,6 +606,7 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 		initialExecutions:       executions,
 		initialTargetExecutions: targetExecutions,
 		allNamespaces:           allNamespaces(batchParams),
+		adminRefresh:            adminRefresh,
 	}
 
 	// Create a wrapper for the task processor
