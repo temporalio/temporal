@@ -13,7 +13,9 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
@@ -25,14 +27,17 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/persistence/serialization"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/history/consts"
+	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/queues/queuestest"
+	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
@@ -882,6 +887,83 @@ func (s *executableSuite) TestExecute_DontSendToDLQAfterMaxAttemptsExpectedError
 	s.Error(executable.Execute())
 	s.Error(executable.HandleErr(err))
 	s.Empty(queueWriter.EnqueueTaskRequests)
+}
+
+// TestExecuteRetriedWriteTerminalFailure verifies how the queue classifies the error of a task whose shard write was
+// retried. A task that was throttled last must not count as an unexpected failure, even if an earlier attempt of the
+// write may have committed.
+func (s *executableSuite) TestExecuteRetriedWriteTerminalFailure() {
+	unavailableErr := serviceerror.NewUnavailable("connection lost during commit")
+	testCases := []struct {
+		name     string
+		attempts []error
+		terminal bool
+	}{
+		{"RateLimited", []error{persistence.ErrPersistenceSystemLimitExceeded}, false},
+		{"UnavailableThenRateLimited", []error{unavailableErr, persistence.ErrPersistenceSystemLimitExceeded}, false},
+		{"DataLossThenRateLimited", []error{serviceerror.NewDataLoss("corrupted"), persistence.ErrPersistenceSystemLimitExceeded}, false},
+		{"UnavailableEveryTime", []error{unavailableErr, unavailableErr}, true},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			executionManager := persistence.NewMockExecutionManager(s.controller)
+			for _, err := range tc.attempts {
+				executionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).Return(err)
+			}
+			shardContext := shard.NewStubContext(
+				s.controller,
+				shard.ContextConfigOverrides{
+					ShardInfo:       &persistencespb.ShardInfo{ShardId: 1, RangeId: 1},
+					Config:          tests.NewDynamicConfig(),
+					Registry:        s.mockNamespaceRegistry,
+					ClusterMetadata: s.mockClusterMetadata,
+					ExecutionManager: persistence.NewExecutionPersistenceRetryableClient(
+						executionManager,
+						backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+						persistenceclient.IsPersistenceTransientError,
+					),
+				},
+				nil,
+			)
+			defer shardContext.StopForTest()
+			engine := historyi.NewMockEngine(s.controller)
+			engine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
+			engine.EXPECT().Stop().AnyTimes()
+			shardContext.SetEngineForTesting(engine)
+			shardContext.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			queueWriter := &queuestest.FakeQueueWriter{}
+			executable := s.newTestExecutable(func(p *params) {
+				p.dlqWriter = queues.NewDLQWriter(queueWriter, metrics.NoopMetricsHandler, log.NewTestLogger(), s.mockNamespaceRegistry, s.chasmRegistry)
+				p.dlqEnabled = func() bool { return true }
+				p.maxUnexpectedErrorAttempts = func() int { return 1 }
+			})
+			s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).DoAndReturn(
+				func(ctx context.Context, _ queues.Executable) queues.ExecuteResponse {
+					return queues.ExecuteResponse{
+						ExecutedAsActive: true,
+						ExecutionErr: shardContext.AddTasks(ctx, &persistence.AddHistoryTasksRequest{
+							ShardID:     shardContext.GetShardID(),
+							NamespaceID: tests.NamespaceID.String(),
+							WorkflowID:  tests.WorkflowID,
+							Tasks: map[tasks.Category][]tasks.Task{
+								tasks.CategoryTransfer: {tasks.NewFakeTask(tests.WorkflowKey, tasks.CategoryTransfer, time.Time{})},
+							},
+						}),
+					}
+				})
+
+			err := executable.HandleErr(executable.Execute())
+			s.Require().Error(err)
+			s.Require().Equal(tc.terminal, errors.Is(err, queues.ErrTerminalTaskFailure), "HandleErr returned %v", err)
+			s.Require().Empty(queueWriter.EnqueueTaskRequests)
+			if tc.terminal {
+				// The next execution writes the task to the DLQ.
+				s.Require().NoError(executable.Execute())
+				s.Require().Len(queueWriter.EnqueueTaskRequests, 1)
+			}
+		})
+	}
 }
 
 func (s *executableSuite) TestExecute_SendToDLQAfterMaxAttemptsThenDisableDropCorruption() {

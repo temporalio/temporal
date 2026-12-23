@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,13 +21,18 @@ import (
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/searchattribute/sadefs"
@@ -35,6 +41,8 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/api/startworkflow"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -167,6 +175,120 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution() {
 		s.ErrorAs(err, &alreadyStarted)
 		s.Nil(we2)
 	})
+}
+
+// createInDoubtThenRateLimited returns a fault for the store's CreateWorkflowExecution. The first attempt to create the
+// given workflow returns Unavailable, and the rate limiter rejects the retry of that write. Later writes succeed.
+func createInDoubtThenRateLimited(workflowID string) func(context.Context, *persistence.InternalCreateWorkflowExecutionRequest) error {
+	var attempts atomic.Int32
+	return func(_ context.Context, request *persistence.InternalCreateWorkflowExecutionRequest) error {
+		if request.NewWorkflowSnapshot.WorkflowID != workflowID {
+			return nil
+		}
+		switch attempts.Add(1) {
+		case 1:
+			return serviceerror.NewUnavailable("injected: connection lost during commit")
+		case 2:
+			return persistence.ErrPersistenceSystemLimitExceeded
+		default:
+			return nil
+		}
+	}
+}
+
+// TestStartWorkflowInDoubtWriteThenRateLimited verifies that the history service reports the rate limit when the retry
+// of a create that may have committed is rate limited, so that the frontend retries and the caller does not see it.
+func (s *WorkflowTestSuite) TestStartWorkflowInDoubtWriteThenRateLimited() {
+	signalWithStartRequest := func(env *testcore.TestEnv, tv *testvars.TestVars) *workflowservice.SignalWithStartWorkflowExecutionRequest {
+		return &workflowservice.SignalWithStartWorkflowExecutionRequest{
+			RequestId:    uuid.NewString(),
+			Namespace:    env.Namespace().String(),
+			WorkflowId:   tv.WorkflowID(),
+			WorkflowType: tv.WorkflowType(),
+			TaskQueue:    tv.TaskQueue(),
+			SignalName:   "signal",
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		history  func(*WorkflowTestSuite, *testcore.TestEnv, *testvars.TestVars) error
+		frontend func(*WorkflowTestSuite, *testcore.TestEnv, *testvars.TestVars) error
+	}{
+		{
+			name: "StartWorkflow",
+			history: func(s *WorkflowTestSuite, env *testcore.TestEnv, tv *testvars.TestVars) error {
+				_, err := env.GetTestCluster().HistoryClient().StartWorkflowExecution(s.Context(),
+					common.CreateHistoryStartWorkflowRequest(env.NamespaceID().String(), startWorkflowRequest(env, tv), nil, nil, time.Now()))
+				return err
+			},
+			frontend: func(s *WorkflowTestSuite, env *testcore.TestEnv, tv *testvars.TestVars) error {
+				_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), startWorkflowRequest(env, tv))
+				return err
+			},
+		},
+		{
+			name: "SignalWithStart",
+			history: func(s *WorkflowTestSuite, env *testcore.TestEnv, tv *testvars.TestVars) error {
+				_, err := env.GetTestCluster().HistoryClient().SignalWithStartWorkflowExecution(s.Context(),
+					&historyservice.SignalWithStartWorkflowExecutionRequest{
+						NamespaceId:            env.NamespaceID().String(),
+						SignalWithStartRequest: signalWithStartRequest(env, tv),
+					})
+				return err
+			},
+			frontend: func(s *WorkflowTestSuite, env *testcore.TestEnv, tv *testvars.TestVars) error {
+				_, err := env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), signalWithStartRequest(env, tv))
+				return err
+			},
+		},
+	} {
+		s.Run(tc.name+"/HistoryError", func(s *WorkflowTestSuite) {
+			env := testcore.NewEnv(s.T(), testcore.WithHistoryShardCount(1))
+			env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()).
+				CallWith(createInDoubtThenRateLimited(env.Tv().WorkflowID()))
+			err := tc.history(s, env, env.Tv())
+			s.Equal(codes.ResourceExhausted, serviceerror.ToStatus(err).Code(), "history returned %v", err)
+		})
+		s.Run(tc.name+"/FrontendRetries", func(s *WorkflowTestSuite) {
+			env := testcore.NewEnv(s.T(), testcore.WithHistoryShardCount(1))
+			env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()).
+				CallWith(createInDoubtThenRateLimited(env.Tv().WorkflowID()))
+			s.NoError(tc.frontend(s, env, env.Tv()))
+		})
+	}
+}
+
+// TestFirstWorkflowTaskAfterLostCreateReply verifies that the first workflow task is dispatched without waiting for the
+// transfer queue's fallback poll when the store creates the workflow, but persistence gets no reply and its retry fails
+// on the run that the first attempt created.
+func (s *WorkflowTestSuite) TestFirstWorkflowTaskAfterLostCreateReply() {
+	env := testcore.NewEnv(s.T(),
+		testcore.WithHistoryShardCount(1),
+		testcore.WithDynamicConfig(dynamicconfig.TransferProcessorMaxPollInterval, time.Hour),
+	)
+	tv := env.Tv()
+	var replies atomic.Int32
+	env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").After()).
+		CallWith(func(_ context.Context, result failpoint.Result[any]) error {
+			request, ok := result.Request.(*persistence.InternalCreateWorkflowExecutionRequest)
+			if ok && request.NewWorkflowSnapshot.WorkflowID == tv.WorkflowID() && replies.Add(1) == 1 {
+				return serviceerror.NewUnavailable("injected: connection lost after commit")
+			}
+			return nil
+		})
+
+	runID := mustStartWorkflow(env, tv)
+	s.GreaterOrEqual(replies.Load(), int32(2), "persistence must retry the create")
+	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
+	defer cancel()
+	task, err := env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: tv.TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+	})
+	s.NoError(err)
+	s.NotEmpty(task.GetTaskToken(), "the first workflow task was not dispatched")
+	s.Equal(runID, task.GetWorkflowExecution().GetRunId())
 }
 
 // TestStartWorkflowExecution_RunIDDedup covers EnableCrossRunRequestIDDedup.

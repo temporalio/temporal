@@ -616,7 +616,8 @@ func (c *ContextImpl) CreateWorkflowExecution(
 		NewWorkflowEvents:   newWorkflowEvents,
 	}
 
-	_, err := createWorkflowExecution(
+	// If a failed write may have committed, the shard notifies every queue after it has reacquired itself.
+	_, _, err := createWorkflowExecution(
 		ctx,
 		shardContext,
 		newMutableState.GetCurrentVersion(),

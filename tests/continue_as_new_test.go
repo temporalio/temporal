@@ -2,9 +2,11 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,17 +19,26 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/sql"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -1493,4 +1504,255 @@ func (s *ContinueAsNewTestSuite) TestResetOfNonCurrentRunAfterContinueAsNew_Firs
 	s.False(we2.Started)
 	s.Equal(resetRunID, we2.RunId)
 	s.Equal(originalRunID, we2.FirstExecutionRunId)
+}
+
+// inDoubtContinueAsNew simulates a continue-as-new transaction whose commit outcome the client did not
+// learn: the first UpdateWorkflowExecution attempt returns Unavailable, and its transaction commits later,
+// when release is called. While the transaction is open it holds the row locks that a SQL database would
+// hold, so later writes to the workflow, and shard row updates, wait for it. Reads don't wait.
+type inDoubtContinueAsNew struct {
+	workflowID string
+	// onFirstAttempt is called before the first attempt returns.
+	onFirstAttempt func()
+	// secondAttemptErr is returned to the persistence client's retry of the write, if it gets to the store.
+	secondAttemptErr error
+	store            persistence.ExecutionStore
+
+	mu           sync.Mutex
+	attempts     int
+	request      *persistence.InternalUpdateWorkflowExecutionRequest
+	shardUpdates int // shard row updates that arrived while the transaction was open
+
+	secondAttemptDone chan struct{}
+	release           func()
+	committed         chan struct{}
+	commitErr         error
+}
+
+func newInDoubtContinueAsNew(secondAttemptErr error) *inDoubtContinueAsNew {
+	c := &inDoubtContinueAsNew{
+		onFirstAttempt:    func() {},
+		secondAttemptErr:  secondAttemptErr,
+		secondAttemptDone: make(chan struct{}),
+		committed:         make(chan struct{}),
+	}
+	c.release = sync.OnceFunc(func() {
+		c.commitErr = c.store.UpdateWorkflowExecution(context.Background(), c.request)
+		close(c.committed)
+	})
+	return c
+}
+
+func (c *inDoubtContinueAsNew) open() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.request != nil
+}
+
+func (c *inDoubtContinueAsNew) beforeUpdateWorkflowExecution(
+	_ context.Context,
+	request *persistence.InternalUpdateWorkflowExecutionRequest,
+) error {
+	if request.UpdateWorkflowMutation.WorkflowID != c.workflowID {
+		return nil
+	}
+	c.mu.Lock()
+	attempt := 0
+	if c.attempts < 2 && request.NewWorkflowSnapshot != nil {
+		c.attempts++
+		attempt = c.attempts
+	}
+	if attempt == 1 {
+		c.request = request
+	}
+	open := c.request != nil
+	c.mu.Unlock()
+
+	switch {
+	case attempt == 1:
+		c.onFirstAttempt()
+		return serviceerror.NewUnavailable("injected: connection lost during commit")
+	case attempt == 2:
+		close(c.secondAttemptDone)
+		return c.secondAttemptErr
+	case open:
+		// Wait for the row locks.
+		<-c.committed
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (c *inDoubtContinueAsNew) beforeUpdateShard(context.Context, *persistence.InternalUpdateShardRequest) error {
+	if !c.open() {
+		return nil
+	}
+	select {
+	case <-c.committed:
+	default:
+		c.mu.Lock()
+		c.shardUpdates++
+		c.mu.Unlock()
+		c.release()
+	}
+	return nil
+}
+
+// TestFirstWorkflowTaskAfterInDoubtContinueAsNew verifies that the new run's first workflow task is dispatched
+// exactly once when the continue-as-new transaction commits after its first persistence attempt reported an
+// unknown outcome. The cases differ only in the error that the persistence client's retry gets.
+func (s *ContinueAsNewTestSuite) TestFirstWorkflowTaskAfterInDoubtContinueAsNew() {
+	cases := []struct {
+		name             string
+		secondAttemptErr error
+		// lowerSizeLimit makes the retry exceed the transaction size limit, so that it does not get to the store.
+		lowerSizeLimit bool
+	}{
+		{
+			name:             "RetryOutcomeUnknown",
+			secondAttemptErr: serviceerror.NewUnavailable("injected: connection refused"),
+		},
+		{
+			name:             "RetryRejectedByRateLimiter",
+			secondAttemptErr: persistence.ErrPersistenceSystemLimitExceeded,
+		},
+		{
+			name:           "RetryExceedsLoweredSizeLimit",
+			lowerSizeLimit: true,
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func(s *ContinueAsNewTestSuite) {
+			const pollTimeout = 5 * time.Second
+			inDoubt := newInDoubtContinueAsNew(tc.secondAttemptErr)
+			env := testcore.NewEnv(s.T(),
+				testcore.WithHistoryShardCount(1),
+				testcore.WithFailpoint(
+					faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before(),
+					func(fp *failpoint.FaultFailpoint) { fp.CallWith(inDoubt.beforeUpdateShard) },
+					failpointtest.MayNotFire(),
+				),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+				testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+				// Schedule the new run's first workflow task without a backoff timer.
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, time.Duration(0)),
+				// Only a shard acquisition updates the shard row during the test.
+				testcore.WithDynamicConfig(dynamicconfig.ShardFirstUpdateInterval, time.Hour),
+				testcore.WithDynamicConfig(dynamicconfig.ShardUpdateMinInterval, time.Hour),
+				// Run the transfer queue's fallback poll and its checkpoint many times in the observation window.
+				testcore.WithDynamicConfig(dynamicconfig.TransferProcessorMaxPollInterval, time.Second),
+				testcore.WithDynamicConfig(dynamicconfig.TransferProcessorUpdateAckInterval, time.Second),
+			)
+			persistenceCfg := env.GetTestCluster().TestBase().DefaultTestCluster.Config()
+			sqlCfg := persistenceCfg.DataStores[persistenceCfg.DefaultStore].SQL
+			if sqlCfg == nil {
+				s.T().Skip("simulates the row locks of SQL persistence")
+			}
+			storeFactory := sql.NewFactory(*sqlCfg, resolver.NewNoopResolver(), env.GetTestCluster().ClusterName(),
+				env.Logger, metrics.NoopMetricsHandler, serialization.NewSerializer())
+			defer storeFactory.Close()
+			store, err := storeFactory.NewExecutionStore()
+			s.NoError(err)
+
+			tv := env.Tv()
+			otherTV := tv.WithWorkflowIDNumber(2).WithTaskQueueNumber(2)
+			inDoubt.store = store
+			inDoubt.workflowID = tv.WorkflowID()
+			env.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "UpdateWorkflowExecution").Before()).
+				CallWith(inDoubt.beforeUpdateWorkflowExecution)
+
+			poll := func(tv *testvars.TestVars) *workflowservice.PollWorkflowTaskQueueResponse {
+				ctx, cancel := context.WithTimeout(s.Context(), pollTimeout)
+				defer cancel()
+				resp, err := env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: tv.TaskQueue(),
+					Identity:  tv.WorkerIdentity(),
+				})
+				if err != nil {
+					s.Error(ctx.Err(), "poll failed before its timeout: %v", err)
+					return nil
+				}
+				if len(resp.GetTaskToken()) == 0 {
+					return nil
+				}
+				return resp
+			}
+
+			firstRunID := mustStartWorkflow(env, tv)
+			task := poll(tv)
+			s.NotNil(task)
+			restoreSizeLimit := func() {}
+			if tc.lowerSizeLimit {
+				inDoubt.onFirstAttempt = func() {
+					restoreSizeLimit = env.OverrideDynamicConfig(dynamicconfig.TransactionSizeLimit, 1)
+				}
+			}
+			respondDone := make(chan error, 1)
+			go func() {
+				_, err := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: task.GetTaskToken(),
+					Identity:  tv.WorkerIdentity(),
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+						Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+							ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+								WorkflowType: tv.WorkflowType(),
+								TaskQueue:    tv.TaskQueue(),
+							},
+						},
+					}},
+				})
+				respondDone <- err
+			}()
+			if tc.lowerSizeLimit {
+				respondErr := s.Rcv(respondDone)
+				restoreSizeLimit()
+				s.Snd(respondDone, respondErr)
+			} else {
+				s.Rcv(inDoubt.secondAttemptDone)
+			}
+
+			// Another workflow's task has a higher transfer task ID in the same shard. Its dispatch means that the
+			// transfer queue has read past the new run's task, unless the queue waits for the open transaction.
+			mustStartWorkflow(env, otherTV)
+			s.NotNil(poll(otherTV), "the shard still dispatches other workflows")
+			inDoubt.mu.Lock()
+			shardUpdates := inDoubt.shardUpdates
+			inDoubt.mu.Unlock()
+			s.T().Logf("%s: shard row updates while the transaction was open: %d", tc.name, shardUpdates)
+
+			inDoubt.release()
+			s.Rcv(inDoubt.committed)
+			s.NoError(inDoubt.commitErr)
+			s.T().Logf("%s: RespondWorkflowTaskCompleted returned: %v", tc.name, s.Rcv(respondDone))
+
+			newRun := &commonpb.WorkflowExecution{
+				WorkflowId: tv.WorkflowID(),
+				RunId:      inDoubt.request.NewWorkflowSnapshot.ExecutionState.GetRunId(),
+			}
+			s.NotEqual(firstRunID, newRun.GetRunId())
+
+			task = poll(tv)
+			s.NotNil(task, "the new run's first workflow task was not dispatched")
+			s.Equal(newRun.GetRunId(), task.GetWorkflowExecution().GetRunId())
+			s.Equal(int32(1), task.GetAttempt())
+			s.Equal(1, shardUpdates, "the shard was re-acquired once")
+
+			_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: task.GetTaskToken(),
+				Identity:  tv.WorkerIdentity(),
+			})
+			s.NoError(err)
+			s.Nil(poll(tv), "the workflow task was dispatched twice")
+			s.EqualHistoryEvents(`
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted`, env.RequireHistory(s, newRun))
+		})
+	}
 }

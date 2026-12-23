@@ -65,7 +65,7 @@ func (t *TransactionImpl) CreateWorkflowExecution(
 		return 0, err
 	}
 
-	resp, err := createWorkflowExecution(
+	resp, possiblySucceeded, err := createWorkflowExecution(
 		ctx,
 		t.shard,
 		newWorkflowFailoverVersion,
@@ -79,7 +79,7 @@ func (t *TransactionImpl) CreateWorkflowExecution(
 		},
 		isWorkflow,
 	)
-	if persistence.OperationPossiblySucceeded(err) {
+	if possiblySucceeded {
 		NotifyOnExecutionSnapshot(engine, archetypeID, newWorkflowSnapshot)
 	}
 	if err != nil {
@@ -114,7 +114,7 @@ func (t *TransactionImpl) ConflictResolveWorkflowExecution(
 		return 0, 0, 0, err
 	}
 
-	resp, err := conflictResolveWorkflowExecution(
+	resp, possiblySucceeded, err := conflictResolveWorkflowExecution(
 		ctx,
 		t.shard,
 		resetWorkflowFailoverVersion,
@@ -134,7 +134,7 @@ func (t *TransactionImpl) ConflictResolveWorkflowExecution(
 		},
 		isWorkflow,
 	)
-	if persistence.OperationPossiblySucceeded(err) {
+	if possiblySucceeded {
 		NotifyOnExecutionSnapshot(engine, archetypeID, resetWorkflowSnapshot)
 		NotifyOnExecutionSnapshot(engine, archetypeID, newWorkflowSnapshot)
 		NotifyOnExecutionMutation(engine, archetypeID, currentWorkflowMutation)
@@ -182,7 +182,7 @@ func (t *TransactionImpl) UpdateWorkflowExecution(
 	if err != nil {
 		return 0, 0, err
 	}
-	resp, err := updateWorkflowExecution(
+	resp, possiblySucceeded, err := updateWorkflowExecution(
 		ctx,
 		t.shard,
 		currentWorkflowFailoverVersion,
@@ -200,7 +200,7 @@ func (t *TransactionImpl) UpdateWorkflowExecution(
 		},
 		isWorkflow,
 	)
-	if persistence.OperationPossiblySucceeded(err) {
+	if possiblySucceeded {
 		NotifyOnExecutionMutation(engine, archetypeID, currentWorkflowMutation)
 		NotifyOnExecutionSnapshot(engine, archetypeID, newWorkflowSnapshot)
 	}
@@ -232,13 +232,13 @@ func (t *TransactionImpl) SetWorkflowExecution(
 	if err != nil {
 		return err
 	}
-	_, err = setWorkflowExecution(ctx, t.shard, &persistence.SetWorkflowExecutionRequest{
+	_, possiblySucceeded, err := setWorkflowExecution(ctx, t.shard, &persistence.SetWorkflowExecutionRequest{
 		ShardID: t.shard.GetShardID(),
 		// RangeID , this is set by shard context
 		ArchetypeID:         archetypeID,
 		SetWorkflowSnapshot: *workflowSnapshot,
 	})
-	if persistence.OperationPossiblySucceeded(err) {
+	if possiblySucceeded {
 		NotifyOnExecutionSnapshot(engine, archetypeID, workflowSnapshot)
 	}
 	if err != nil {
@@ -361,13 +361,16 @@ func appendHistoryEvents(
 	return int64(resp), err
 }
 
+// createWorkflowExecution and the other functions that write through the shard return whether the write may have
+// committed, and the error of its last attempt. The error alone does not tell whether an earlier attempt may have
+// committed.
 func createWorkflowExecution(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
 	mutableStateFailoverVersion int64,
 	request *persistence.CreateWorkflowExecutionRequest,
 	isWorkflow bool,
-) (*persistence.CreateWorkflowExecutionResponse, error) {
+) (_ *persistence.CreateWorkflowExecutionResponse, possiblySucceeded bool, _ error) {
 
 	resp, err := shardContext.CreateWorkflowExecution(ctx, request)
 	if err != nil {
@@ -379,7 +382,7 @@ func createWorkflowExecution(
 			*serviceerror.ResourceExhausted:
 			// it is possible that workflow already exists and caller need to apply
 			// workflow ID reuse policy, or the error is resource exhausted.
-			return nil, err
+			return nil, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err)
 		default:
 			shardContext.GetLogger().Error(
 				"Persistent store operation Failure",
@@ -389,7 +392,7 @@ func createWorkflowExecution(
 				tag.StoreOperationCreateWorkflowExecution,
 				tag.Error(err),
 			)
-			return nil, err
+			return nil, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err)
 		}
 	}
 
@@ -413,7 +416,7 @@ func createWorkflowExecution(
 			),
 		)
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func conflictResolveWorkflowExecution(
@@ -424,7 +427,7 @@ func conflictResolveWorkflowExecution(
 	currentWorkflowFailoverVersion *int64,
 	request *persistence.ConflictResolveWorkflowExecutionRequest,
 	isWorkflow bool,
-) (*persistence.ConflictResolveWorkflowExecutionResponse, error) {
+) (_ *persistence.ConflictResolveWorkflowExecutionResponse, possiblySucceeded bool, _ error) {
 
 	resp, err := shardContext.ConflictResolveWorkflowExecution(ctx, request)
 	if err != nil {
@@ -436,7 +439,7 @@ func conflictResolveWorkflowExecution(
 			tag.StoreOperationConflictResolveWorkflowExecution,
 			tag.Error(err),
 		)
-		return nil, err
+		return nil, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err)
 	}
 
 	if namespaceEntry, err := shardContext.GetNamespaceRegistry().GetNamespaceByID(
@@ -473,7 +476,7 @@ func conflictResolveWorkflowExecution(
 			),
 		)
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func getWorkflowExecution(
@@ -521,7 +524,7 @@ func updateWorkflowExecution(
 	newWorkflowFailoverVersion *int64,
 	request *persistence.UpdateWorkflowExecutionRequest,
 	isWorkflow bool,
-) (*persistence.UpdateWorkflowExecutionResponse, error) {
+) (_ *persistence.UpdateWorkflowExecutionResponse, possiblySucceeded bool, _ error) {
 
 	resp, err := shardContext.UpdateWorkflowExecution(ctx, request)
 	if err != nil {
@@ -533,7 +536,7 @@ func updateWorkflowExecution(
 			tag.StoreOperationUpdateWorkflowExecution,
 			tag.Error(err),
 		)
-		return nil, err
+		return nil, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err)
 	}
 
 	if namespaceEntry, err := shardContext.GetNamespaceRegistry().GetNamespaceByID(
@@ -565,14 +568,14 @@ func updateWorkflowExecution(
 		)
 	}
 
-	return resp, nil
+	return resp, true, nil
 }
 
 func setWorkflowExecution(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
 	request *persistence.SetWorkflowExecutionRequest,
-) (*persistence.SetWorkflowExecutionResponse, error) {
+) (_ *persistence.SetWorkflowExecutionResponse, possiblySucceeded bool, _ error) {
 
 	resp, err := shardContext.SetWorkflowExecution(ctx, request)
 	if err != nil {
@@ -584,9 +587,9 @@ func setWorkflowExecution(
 			tag.StoreOperationUpdateWorkflowExecution,
 			tag.Error(err),
 		)
-		return nil, err
+		return nil, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err)
 	}
-	return resp, nil
+	return resp, true, nil
 }
 
 func NotifyOnExecutionSnapshot(

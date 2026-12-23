@@ -19,6 +19,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/limiter"
@@ -26,7 +27,9 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testhooks"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
@@ -87,6 +90,123 @@ func (s *contextSuite) SetupTest() {
 		limiter.NewKeyedBytesLimiter(),
 		testhooks.TestHooks{},
 	)
+}
+
+// TestCreateWorkflowExecutionRetriedWrite verifies that a create that persistence retried returns the error of the last
+// attempt, whose type callers and the RPC boundary use, and that it notifies the queues only after a success.
+func (s *contextSuite) TestCreateWorkflowExecutionRetriedWrite() {
+	inDoubtErr := serviceerror.NewUnavailable("connection lost during commit")
+	outcomes := []struct {
+		name     string
+		attempts []error
+		// reacquired is whether the shard must learn that the write may have committed.
+		reacquired bool
+	}{
+		{"InDoubtThenRateLimited", []error{inDoubtErr, persistence.ErrPersistenceSystemLimitExceeded}, true},
+		{"InDoubtThenSizeLimitExceeded", []error{inDoubtErr, &persistence.TransactionSizeLimitError{Msg: "transaction too large"}}, true},
+		{"InDoubtEveryTime", []error{inDoubtErr, inDoubtErr}, true},
+		{"InDoubtThenCurrentConditionFailed", []error{inDoubtErr, &persistence.CurrentWorkflowConditionFailedError{Msg: "condition failed"}}, true},
+		{"InDoubtThenWorkflowConditionFailed", []error{inDoubtErr, &persistence.WorkflowConditionFailedError{Msg: "condition failed"}}, true},
+		{"CurrentConditionFailed", []error{&persistence.CurrentWorkflowConditionFailedError{Msg: "condition failed"}}, false},
+		{"RateLimited", []error{persistence.ErrPersistenceSystemLimitExceeded}, false},
+		{"InDoubtThenSuccess", []error{inDoubtErr, nil}, false},
+	}
+	modes := []struct {
+		name                 string
+		mode                 persistence.CreateWorkflowMode
+		prevRunID            string
+		prevLastWriteVersion int64
+	}{
+		{"BrandNew", persistence.CreateWorkflowModeBrandNew, "", 0},
+		{"UpdateCurrent", persistence.CreateWorkflowModeUpdateCurrent, "previous-run-id", 1},
+		{"BypassCurrent", persistence.CreateWorkflowModeBypassCurrent, "", 0},
+	}
+	s.mockShard.Resource.ClusterMetadata.EXPECT().IsVersionFromSameCluster(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+	for _, mode := range modes {
+		for _, outcome := range outcomes {
+			s.Run(mode.name+"/"+outcome.name, func() {
+				controller := gomock.NewController(s.T())
+				executionManager := persistence.NewMockExecutionManager(controller)
+				var calls []any
+				for _, err := range outcome.attempts {
+					calls = append(calls, executionManager.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {
+							s.Require().Equal(mode.mode, request.Mode)
+							s.Require().Equal(mode.prevRunID, request.PreviousRunID)
+							return tests.CreateWorkflowExecutionResponse, err
+						}))
+				}
+				gomock.InOrder(calls...)
+
+				newTasks := map[tasks.Category][]tasks.Task{
+					tasks.CategoryTransfer: {tasks.NewFakeTask(tests.WorkflowKey, tasks.CategoryTransfer, time.Time{})},
+				}
+				engine := historyi.NewMockEngine(controller)
+				engine.EXPECT().Stop().AnyTimes()
+				if outcome.attempts[len(outcome.attempts)-1] == nil {
+					engine.EXPECT().NotifyNewTasks(newTasks)
+				}
+				shardContext := shard.NewStubContext(
+					controller,
+					shard.ContextConfigOverrides{
+						ShardInfo:       &persistencespb.ShardInfo{ShardId: 1, RangeId: 1},
+						Config:          tests.NewDynamicConfig(),
+						Registry:        s.mockShard.Resource.NamespaceCache,
+						ClusterMetadata: s.mockShard.Resource.ClusterMetadata,
+						ExecutionManager: persistence.NewExecutionPersistenceRetryableClient(
+							executionManager,
+							backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+							persistenceclient.IsPersistenceTransientError,
+						),
+					},
+					engine,
+				)
+				defer shardContext.StopForTest()
+				shardContext.SetEngineForTesting(engine)
+				reacquired := make(chan struct{}, 1)
+				if outcome.reacquired {
+					// The shard notifies every queue after it re-acquires.
+					engine.EXPECT().NotifyNewTasks(gomock.Not(gomock.Eq(newTasks))).AnyTimes()
+					shardContext.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(context.Context, *persistence.UpdateShardRequest) error {
+							reacquired <- struct{}{}
+							return nil
+						})
+				}
+
+				mutableState := historyi.NewMockMutableState(controller)
+				mutableState.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
+				mutableState.EXPECT().IsWorkflow().Return(true).AnyTimes()
+				mutableState.EXPECT().GetNamespaceEntry().Return(tests.LocalNamespaceEntry).AnyTimes()
+				mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+
+				err := s.workflowContext.CreateWorkflowExecution(
+					context.Background(),
+					shardContext,
+					mode.mode,
+					mode.prevRunID,
+					mode.prevLastWriteVersion,
+					mutableState,
+					&persistence.WorkflowSnapshot{
+						ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+							NamespaceId: tests.NamespaceID.String(),
+							WorkflowId:  tests.WorkflowID,
+						},
+						ExecutionState: &persistencespb.WorkflowExecutionState{RunId: tests.RunID},
+						Tasks:          newTasks,
+					},
+					nil,
+					historyi.TransactionPolicyPassive,
+				)
+				if outcome.reacquired {
+					await.RequireTrue(s.T(), func() bool { return len(reacquired) == 1 },
+						await.Timeout(2*time.Second), await.Messagef("the shard was not re-acquired"))
+				}
+				// The caller must get the same error value, because callers use type switches on it.
+				s.Require().Equal(outcome.attempts[len(outcome.attempts)-1], err)
+			})
+		}
+	}
 }
 
 func (s *contextSuite) TestMergeReplicationTasks_NoNewRun() {

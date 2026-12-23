@@ -13,6 +13,9 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
@@ -29,7 +32,13 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
+	"go.temporal.io/server/common/persistence/mock"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/testing/await"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
@@ -193,6 +202,177 @@ func (s *contextSuite) TestAddTasks_Success() {
 
 	err := s.mockShard.AddTasks(context.Background(), addTasksRequest)
 	s.NoError(err)
+}
+
+// TestAddTasksRetriedWrite verifies that the shard keeps its queue readers behind a write that may have committed,
+// until it re-acquires the shard, that it does not re-acquire the shard after other failures, and that the caller gets
+// the error of the last attempt.
+func (s *contextSuite) TestAddTasksRetriedWrite() {
+	inDoubtErr := serviceerror.NewUnavailable("connection lost during commit")
+	dataLossErr := serviceerror.NewDataLoss("corrupted")
+	conditionErr := &persistence.ConditionFailedError{Msg: "condition failed"}
+	rateLimitedErr := persistence.ErrPersistenceSystemLimitExceeded
+
+	testCases := []struct {
+		name string
+		// attempts has the result of each attempt. The rate limiter rejects an attempt that has rateLimitedErr.
+		attempts   []error
+		reacquired bool
+		notified   bool
+	}{
+		{"InDoubtThenRateLimited", []error{inDoubtErr, rateLimitedErr}, true, true},
+		{"DataLossThenRateLimited", []error{dataLossErr, rateLimitedErr}, true, true},
+		{"InDoubtEveryTime", []error{inDoubtErr, inDoubtErr}, true, true},
+		{"InDoubtThenSuccess", []error{inDoubtErr, nil}, false, true},
+		{"InDoubtThenConditionFailed", []error{inDoubtErr, conditionErr}, true, true},
+		{"RateLimited", []error{rateLimitedErr}, false, false},
+		{"ConditionFailed", []error{conditionErr}, false, false},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			rateLimiter := quotas.NewMockRequestRateLimiter(s.controller)
+			for _, err := range tc.attempts {
+				rateLimiter.EXPECT().Allow(gomock.Any(), gomock.Any()).Return(err != rateLimitedErr)
+				if err != rateLimitedErr {
+					s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).Return(err)
+				}
+			}
+			s.mockShard.executionManager = persistence.NewExecutionPersistenceRetryableClient(
+				persistence.NewExecutionPersistenceRateLimitedClient(
+					s.mockExecutionManager,
+					rateLimiter,
+					quotas.NoopRequestRateLimiter,
+					quotas.NoopRequestRateLimiter,
+					log.NewNoopLogger(),
+				),
+				backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+				persistenceclient.IsPersistenceTransientError,
+			)
+
+			task := tasks.NewFakeTask(
+				definition.NewWorkflowKey(tests.NamespaceID.String(), tests.WorkflowID, tests.RunID),
+				tasks.CategoryTransfer,
+				time.Time{},
+			)
+			newTasks := map[tasks.Category][]tasks.Task{tasks.CategoryTransfer: {task}}
+			if tc.reacquired {
+				// The shard notifies every queue after it re-acquires.
+				s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Not(gomock.Eq(newTasks))).AnyTimes()
+			}
+			if tc.notified {
+				s.mockHistoryEngine.EXPECT().NotifyNewTasks(newTasks)
+			}
+			watermarks := make(chan tasks.Key, 1)
+			if tc.reacquired {
+				s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(context.Context, *persistence.UpdateShardRequest) error {
+						// The shard holds its lock during this call.
+						watermarks <- s.mockShard.taskKeyManager.getExclusiveReaderHighWatermark(tasks.CategoryTransfer)
+						return nil
+					})
+			}
+
+			err := s.mockShard.AddTasks(context.Background(), &persistence.AddHistoryTasksRequest{
+				ShardID:     s.mockShard.GetShardID(),
+				NamespaceID: tests.NamespaceID.String(),
+				WorkflowID:  tests.WorkflowID,
+				Tasks:       newTasks,
+			})
+			s.Equal(tc.attempts[len(tc.attempts)-1], err)
+
+			if tc.reacquired {
+				await.RequireTrue(s.T(), func() bool { return len(watermarks) == 1 },
+					await.Timeout(5*time.Second), await.Messagef("the shard was not re-acquired"))
+				s.Equal(task.GetKey(), <-watermarks)
+			} else {
+				s.mockShard.rLock()
+				s.Equal(contextStateAcquired, s.mockShard.state)
+				s.mockShard.rUnlock()
+			}
+			// The watermark read waits for an acquisition that is in progress.
+			s.Positive(s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryTransfer).CompareTo(task.GetKey()))
+		})
+	}
+}
+
+// TestCreateWorkflowExecutionSizeLimitLoweredDuringRetry verifies that the shard keeps its queue readers behind a
+// write that may have committed when the retry of that write exceeds a transaction size limit that was lowered after
+// the first attempt.
+func (s *contextSuite) TestCreateWorkflowExecutionSizeLimitLoweredDuringRetry() {
+	serializer := serialization.NewSerializer()
+	branchUtil := persistence.NewHistoryBranchUtil(serializer)
+	branchToken, err := branchUtil.NewHistoryBranch("", "", "", tests.RunID, nil, nil, 0, 0, 0)
+	s.NoError(err)
+
+	sizeLimit := 1 << 20
+	store := mock.NewMockExecutionStore(s.controller)
+	store.EXPECT().GetName().Return("mock").AnyTimes()
+	store.EXPECT().GetHistoryBranchUtil().Return(branchUtil).AnyTimes()
+	store.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *persistence.InternalCreateWorkflowExecutionRequest) (*persistence.InternalCreateWorkflowExecutionResponse, error) {
+			sizeLimit = 1
+			return nil, serviceerror.NewUnavailable("connection lost during commit")
+		})
+	s.mockShard.executionManager = persistence.NewExecutionPersistenceRetryableClient(
+		persistence.NewExecutionManager(
+			store,
+			serializer,
+			nil,
+			log.NewNoopLogger(),
+			func() int { return sizeLimit },
+			dynamicconfig.GetBoolPropertyFn(false),
+		),
+		backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+		persistenceclient.IsPersistenceTransientError,
+	)
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
+	watermarks := make(chan tasks.Key, 1)
+	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *persistence.UpdateShardRequest) error {
+			// The shard holds its lock during this call.
+			watermarks <- s.mockShard.taskKeyManager.getExclusiveReaderHighWatermark(tasks.CategoryTransfer)
+			return nil
+		}).AnyTimes()
+
+	task := &tasks.WorkflowTask{WorkflowKey: tests.WorkflowKey, TaskQueue: "task-queue", ScheduledEventID: 2}
+	_, err = s.mockShard.CreateWorkflowExecution(context.Background(), &persistence.CreateWorkflowExecutionRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		Mode:        persistence.CreateWorkflowModeBrandNew,
+		ArchetypeID: chasm.WorkflowArchetypeID,
+		NewWorkflowSnapshot: persistence.WorkflowSnapshot{
+			ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+				NamespaceId:    tests.NamespaceID.String(),
+				WorkflowId:     tests.WorkflowID,
+				ExecutionStats: &persistencespb.ExecutionStats{},
+				VersionHistories: versionhistory.NewVersionHistories(
+					versionhistory.NewVersionHistory(branchToken, []*historyspb.VersionHistoryItem{
+						versionhistory.NewVersionHistoryItem(1, 1),
+					}),
+				),
+			},
+			ExecutionState: &persistencespb.WorkflowExecutionState{
+				RunId:           tests.RunID,
+				CreateRequestId: "request-id",
+				State:           enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+				Status:          enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			},
+			Tasks: map[tasks.Category][]tasks.Task{tasks.CategoryTransfer: {task}},
+		},
+		NewWorkflowEvents: []*persistence.WorkflowEvents{{
+			NamespaceID: tests.NamespaceID.String(),
+			WorkflowID:  tests.WorkflowID,
+			RunID:       tests.RunID,
+			BranchToken: branchToken,
+			Events:      []*historypb.HistoryEvent{{EventId: 1, Version: 1}},
+			TxnID:       1,
+		}},
+	})
+	var sizeLimitErr *persistence.TransactionSizeLimitError
+	s.ErrorAs(persistence.LastAttemptError(err), &sizeLimitErr)
+	await.RequireTrue(s.T(), func() bool { return len(watermarks) == 1 },
+		await.Timeout(5*time.Second), await.Messagef("the shard was not re-acquired"))
+	s.Equal(task.GetKey(), <-watermarks)
 }
 
 func (s *contextSuite) TestDeleteWorkflowExecution_Success() {
@@ -543,6 +723,77 @@ func (s *contextSuite) TestDeleteWorkflowExecution_DeleteVisibilityTaskNotificti
 	)
 	s.Error(err)
 	s.Equal(tasks.DeleteWorkflowExecutionStageVisibility|tasks.DeleteWorkflowExecutionStageReplication, stage)
+}
+
+// TestDeleteWorkflowExecutionRetriedAddTasks verifies that the delete path notifies the queues about tasks that may
+// have been committed, and returns the error of the last attempt.
+func (s *contextSuite) TestDeleteWorkflowExecutionRetriedAddTasks() {
+	gomock.InOrder(
+		s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).
+			Return(serviceerror.NewUnavailable("connection lost during commit")),
+		s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).
+			Return(persistence.ErrPersistenceSystemLimitExceeded),
+	)
+	s.mockShard.executionManager = persistence.NewExecutionPersistenceRetryableClient(
+		s.mockExecutionManager,
+		backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+		persistenceclient.IsPersistenceTransientError,
+	)
+	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	notified := false
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(newTasks map[tasks.Category][]tasks.Task) {
+		for _, task := range newTasks[tasks.CategoryVisibility] {
+			if _, ok := task.(*tasks.DeleteExecutionVisibilityTask); ok {
+				notified = true
+			}
+		}
+	}).MinTimes(1)
+
+	stage := tasks.DeleteWorkflowExecutionStageNone
+	err := s.mockShard.DeleteWorkflowExecution(
+		context.Background(),
+		definition.NewWorkflowKey(tests.NamespaceID.String(), tests.WorkflowID, tests.RunID),
+		chasm.WorkflowArchetypeID,
+		tests.Version,
+		[]byte("branchToken"),
+		0,
+		time.Time{},
+		time.Time{},
+		time.Time{},
+		&stage,
+		false,
+	)
+	s.Equal(persistence.ErrPersistenceSystemLimitExceeded, err)
+	s.True(notified)
+	s.Equal(tasks.DeleteWorkflowExecutionStageNone, stage)
+}
+
+// TestAddTasksRetriedWriteOwnershipLost verifies that the shard stops, instead of re-acquiring itself from its new
+// owner, when the retry of a write that may have committed finds that another host owns the shard.
+func (s *contextSuite) TestAddTasksRetriedWriteOwnershipLost() {
+	ownershipErr := &persistence.ShardOwnershipLostError{ShardID: s.shardID}
+	gomock.InOrder(
+		s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).
+			Return(serviceerror.NewUnavailable("connection lost during commit")),
+		s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).Return(ownershipErr),
+	)
+	s.mockShard.executionManager = persistence.NewExecutionPersistenceRetryableClient(
+		s.mockExecutionManager,
+		backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2),
+		persistenceclient.IsPersistenceTransientError,
+	)
+
+	err := s.mockShard.AddTasks(context.Background(), &persistence.AddHistoryTasksRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		NamespaceID: tests.NamespaceID.String(),
+		WorkflowID:  tests.WorkflowID,
+		Tasks: map[tasks.Category][]tasks.Task{
+			tasks.CategoryVisibility: {&tasks.DeleteExecutionVisibilityTask{}},
+		},
+	})
+	s.Equal(ownershipErr, err)
+	s.False(s.mockShard.IsValid())
+	s.True(s.mockShard.stoppedForOwnershipLost())
 }
 
 func (s *contextSuite) TestAcquireShardOwnershipLostErrorIsNotRetried() {
