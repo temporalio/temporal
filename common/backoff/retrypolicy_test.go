@@ -3,6 +3,7 @@ package backoff
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -388,4 +389,17 @@ func createRetrier(policy RetryPolicy) (Retrier, *clock.EventTimeSource) {
 func getNextBackoffRange(duration time.Duration) (time.Duration, time.Duration) {
 	rangeMin := time.Duration(0.8 * float64(duration))
 	return rangeMin, duration
+}
+
+func (s *RetryPolicySuite) TestConstantAndErrorDependentDelayBoundaries() {
+	for _, delay := range []time.Duration{1, 1<<53 + 1, math.MaxInt64} {
+		constant := NewConstantDelayRetryPolicy(delay)
+		dependent := NewErrorDependentRetryPolicy(func(error) time.Duration { return delay })
+		s.Equal(delay, constant.ComputeNextDelay(0, 1, nil))
+		s.Equal(delay, dependent.ComputeNextDelay(0, 1, nil))
+	}
+	constant := NewConstantDelayRetryPolicy(time.Duration(math.MaxInt64)).WithJitter(0.1)
+	for range 100 {
+		s.Equal(time.Duration(math.MaxInt64), constant.ComputeNextDelay(0, 1, nil))
+	}
 }
