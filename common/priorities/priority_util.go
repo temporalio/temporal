@@ -2,6 +2,7 @@ package priorities
 
 import (
 	"cmp"
+	"math"
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
@@ -41,8 +42,19 @@ func ValidateFairnessKey(key string) error {
 	return nil
 }
 
+// ValidateFairnessWeight validates a fairness weight override, which must be set.
 func ValidateFairnessWeight(weight float32) error {
-	if weight <= 0 {
+	if weight <= 0 || math.IsNaN(float64(weight)) {
+		return ErrInvalidFairnessWeight
+	}
+	return nil
+}
+
+// ValidatePriorityFairnessWeight validates the fairness weight on a Priority, where 0 means
+// the default weight. NaN is rejected explicitly because it compares false against everything,
+// so it would pass a plain `weight < 0` check.
+func ValidatePriorityFairnessWeight(weight float32) error {
+	if weight < 0 || math.IsNaN(float64(weight)) {
 		return ErrInvalidFairnessWeight
 	}
 	return nil
@@ -55,8 +67,6 @@ func Validate(p *commonpb.Priority) error {
 		return ErrInvalidPriority
 	} else if err := ValidateFairnessKey(p.FairnessKey); err != nil {
 		return err
-	} else if p.FairnessWeight < 0 {
-		return ErrInvalidFairnessWeight
 	}
-	return nil
+	return ValidatePriorityFairnessWeight(p.FairnessWeight)
 }
