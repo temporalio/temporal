@@ -625,9 +625,24 @@ func AdminListGossipMembers(c *cli.Context, clientFactory ClientFactory) error {
 	return nil
 }
 
+// parseClusterMemberRole maps a role flag value ("all", "frontend", ...) to its enum; "all" selects every role.
+func parseClusterMemberRole(flag string) (enumsspb.ClusterMemberRole, error) {
+	if flag == "" || strings.EqualFold(flag, string(primitives.AllServices)) {
+		return enumsspb.CLUSTER_MEMBER_ROLE_UNSPECIFIED, nil
+	}
+	role, err := StringToEnum("CLUSTER_MEMBER_ROLE_"+flag, enumsspb.ClusterMemberRole_value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --%s %q: expected all, frontend, history, matching or worker", FlagClusterMembershipRole, flag)
+	}
+	return enumsspb.ClusterMemberRole(role), nil
+}
+
 // AdminListClusterMembers outputs a list of cluster members
 func AdminListClusterMembers(c *cli.Context, clientFactory ClientFactory) error {
-	role, _ := StringToEnum(c.String(FlagClusterMembershipRole), enumsspb.ClusterMemberRole_value)
+	role, err := parseClusterMemberRole(c.String(FlagClusterMembershipRole))
+	if err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	heartbeatSince, err := parseTime(c.String(FlagHeartbeatedWithin), now, now)
 	if err != nil {
@@ -640,7 +655,7 @@ func AdminListClusterMembers(c *cli.Context, clientFactory ClientFactory) error 
 	defer cancel()
 
 	req := &adminservice.ListClusterMembersRequest{
-		Role:                enumsspb.ClusterMemberRole(role),
+		Role:                role,
 		LastHeartbeatWithin: durationpb.New(heartbeat),
 	}
 
