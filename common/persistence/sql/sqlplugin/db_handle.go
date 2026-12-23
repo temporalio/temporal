@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -155,17 +156,32 @@ func (h *DatabaseHandle) Conn() Conn {
 }
 
 func (h *DatabaseHandle) ConvertError(err error) error {
-	if h.needsRefresh(err) ||
+	if h.isConnectionError(err) {
+		h.reconnect(true)
+		return serviceerror.NewUnavailablef("database connection lost: %s", err.Error())
+	}
+	return err
+}
+
+// ConvertErrorContext is like ConvertError, but for operations that ran with ctx. If ctx is already
+// done, a connection error is most likely a result of the cancellation, which database/sql handles by
+// discarding that one connection. In that case the pool is left alone and the error wraps ctx.Err(),
+// so callers can tell it apart from a database outage.
+func (h *DatabaseHandle) ConvertErrorContext(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && h.isConnectionError(err) {
+		return fmt.Errorf("%w: %v", ctxErr, err)
+	}
+	return h.ConvertError(err)
+}
+
+func (h *DatabaseHandle) isConnectionError(err error) bool {
+	return err != nil && (h.needsRefresh(err) ||
 		errors.Is(err, driver.ErrBadConn) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNREFUSED) {
-		h.reconnect(true)
-		return serviceerror.NewUnavailablef("database connection lost: %s", err.Error())
-	}
-	return err
+		errors.Is(err, syscall.ECONNREFUSED))
 }
 
 func (invalidConn) Rebind(query string) string {
