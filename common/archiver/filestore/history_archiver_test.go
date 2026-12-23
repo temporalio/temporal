@@ -437,6 +437,23 @@ func (s *historyArchiverSuite) TestGet_Fail_FileNotExist() {
 	s.IsType(&serviceerror.NotFound{}, err)
 }
 
+func (s *historyArchiverSuite) TestGet_Fail_HistoryNotExist() {
+	historyArchiver := s.newTestHistoryArchiver(nil)
+	request := &archiver.GetHistoryRequest{
+		NamespaceID: testNamespaceID,
+		WorkflowID:  testWorkflowID,
+		RunID:       "run-without-archived-history",
+		PageSize:    testPageSize,
+	}
+	URI, err := archiver.NewURI("file://" + s.testGetDirectory)
+	s.NoError(err)
+	response, err := historyArchiver.Get(context.Background(), URI, request)
+	s.Nil(response)
+	var notFound *serviceerror.NotFound
+	s.ErrorAs(err, &notFound)
+	s.ErrorContains(err, archiver.ErrHistoryNotExist.Error())
+}
+
 func (s *historyArchiverSuite) TestGet_Success_PickHighestVersion() {
 	historyArchiver := s.newTestHistoryArchiver(nil)
 	request := &archiver.GetHistoryRequest{
