@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 )
 
@@ -323,13 +325,31 @@ func (d *RPCFactory) CreateRemoteFrontendGRPCConnectionPool(rpcAddress string) g
 	return newPool
 }
 
+// remoteFrontendHostPort returns the host:port part of rpcAddress. The address is either a plain host:port or a gRPC
+// target URI such as "passthrough:///host:port". See https://github.com/grpc/grpc/blob/master/doc/naming.md.
+func remoteFrontendHostPort(rpcAddress string) (string, error) {
+	if !strings.Contains(rpcAddress, "://") {
+		return rpcAddress, nil
+	}
+	target, err := url.Parse(rpcAddress)
+	if err != nil {
+		return "", err
+	}
+	return resolver.Target{URL: *target}.Endpoint(), nil
+}
+
 func (d *RPCFactory) dialRemoteFrontendGRPCConnection(rpcAddress string) *grpc.ClientConn {
+	hostPort, err := remoteFrontendHostPort(rpcAddress)
+	if err != nil {
+		d.logger.Fatal("Unable to parse rpcAddress for remote cluster", tag.Address(rpcAddress), tag.Error(err))
+		return nil
+	}
+
 	var tlsClientConfig *tls.Config
-	var err error
 	if d.tlsFactory != nil {
-		hostname, _, err2 := net.SplitHostPort(rpcAddress)
-		if err2 != nil {
-			d.logger.Fatal("Invalid rpcAddress for remote cluster", tag.Error(err2))
+		hostname, _, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			d.logger.Fatal("Invalid rpcAddress for remote cluster", tag.Address(rpcAddress), tag.Error(err))
 			return nil
 		}
 		tlsClientConfig, err = d.tlsFactory.GetRemoteClusterClientConfig(hostname)
@@ -349,7 +369,7 @@ func (d *RPCFactory) dialRemoteFrontendGRPCConnection(rpcAddress string) *grpc.C
 		fetch := func(ctx context.Context) (string, error) {
 			var token string
 			if d.tokenProvider != nil {
-				t, err := d.tokenProvider.GetToken(ctx, rpcAddress)
+				t, err := d.tokenProvider.GetToken(ctx, hostPort)
 				if err != nil {
 					return "", err
 				}
