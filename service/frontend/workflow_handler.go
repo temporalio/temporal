@@ -3166,6 +3166,38 @@ func (wh *WorkflowHandler) ShutdownWorker(ctx context.Context, request *workflow
 
 	// Unload sticky task queue (required - error fails shutdown)
 	// TODO: update poller info to indicate poller was shut down (pass identity/reason along)
+	// The sticky partition may be owned by a host with no normal partitions.
+	// Mark the worker shut down there before unloading the sticky queue.
+	if wh.config.EnableCancelWorkerPollsOnShutdown(request.GetNamespace()) &&
+		request.GetWorkerInstanceKey() != "" && request.GetStickyTaskQueue() != "" {
+		// Leave time for the required unload even if the best-effort cancellation stalls.
+		cancelTimeout := 5 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline) / 2; remaining < cancelTimeout {
+				cancelTimeout = remaining
+			}
+		}
+		cancelCtx, cancel := context.WithTimeout(ctx, cancelTimeout)
+		_, err := wh.matchingClient.CancelOutstandingWorkerPolls(cancelCtx, &matchingservice.CancelOutstandingWorkerPollsRequest{
+			NamespaceId: namespaceID.String(),
+			TaskQueue: &taskqueuepb.TaskQueue{
+				Name: request.GetStickyTaskQueue(),
+				Kind: enumspb.TASK_QUEUE_KIND_STICKY,
+			},
+			TaskQueueType:     enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			WorkerInstanceKey: request.GetWorkerInstanceKey(),
+			WorkerIdentity:    request.GetIdentity(),
+		})
+		cancel()
+		if err != nil {
+			wh.logger.Warn("Failed to cancel sticky polls for worker.",
+				tag.WorkflowNamespace(request.GetNamespace()),
+				tag.TaskQueueName(request.GetStickyTaskQueue()),
+				tag.String("worker-instance-key", request.GetWorkerInstanceKey()),
+				tag.Error(err))
+		}
+	}
+
 	_, unloadError := wh.matchingClient.ForceUnloadTaskQueuePartition(ctx, &matchingservice.ForceUnloadTaskQueuePartitionRequest{
 		NamespaceId: namespaceID.String(),
 		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
