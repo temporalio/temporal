@@ -192,6 +192,7 @@ func rejectVersionChangeForSessionBinding(ms historyi.MutableState, mergedOverri
 		after = &workflowpb.WorkflowExecutionVersioningInfo{}
 	}
 	after.VersioningOverride = mergedOverride
+	workflow.EndTransitionIfPinned(after)
 	if !workflow.GetEffectiveDeployment(before).Equal(workflow.GetEffectiveDeployment(after)) ||
 		workflow.GetEffectiveVersioningBehavior(before) != workflow.GetEffectiveVersioningBehavior(after) {
 		// TODO (Shivam): Single-session bindings do not follow versioning changes yet (MTC-934).

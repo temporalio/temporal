@@ -365,6 +365,19 @@ func GetEffectiveVersioningBehavior(versioningInfo *workflowpb.WorkflowExecution
 	return versioningInfo.GetBehavior()
 }
 
+// EndTransitionIfPinned removes the ongoing transition if the workflow is pinned, by its override or its own behavior. Call
+// it after an override update: the effective deployment and behavior ignore the override as long as there is a transition.
+func EndTransitionIfPinned(versioningInfo *workflowpb.WorkflowExecutionVersioningInfo) {
+	behavior := versioningInfo.GetBehavior()
+	if override := versioningInfo.GetVersioningOverride(); override != nil {
+		behavior = worker_versioning.ExtractVersioningBehaviorFromOverride(override)
+	}
+	if behavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
+		versioningInfo.DeploymentTransition = nil //nolint:staticcheck // SA1019: worker versioning v0.30
+		versioningInfo.VersionTransition = nil
+	}
+}
+
 // ShouldReapplyEvent returns true if the event should be reapplied to the workflow execution.
 func ShouldReapplyEvent(stateMachineRegistry *hsm.Registry, event *historypb.HistoryEvent) bool {
 	switch event.GetEventType() { // nolint:exhaustive

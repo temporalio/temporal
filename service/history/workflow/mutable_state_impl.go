@@ -6554,33 +6554,27 @@ func (ms *MutableStateImpl) updateVersioningOverride(
 		ms.GetExecutionInfo().WorkerDeploymentName = ""
 	}
 
+	// If there is an ongoing transition and the workflow is pinned after the update, we remove the transition so that tasks
+	// from this workflow (including the pending WFT that initiated the transition) can run on the pinned deployment as soon
+	// as possible.
+	//
+	// If we did NOT remove the transition, we would have to keep the pending WFT scheduled per the transition's
+	// deployment, so that when the task is started it can run on the transition's target deployment, complete,
+	// and thereby complete the transition. If there is anything wrong with the transition's target deployment,
+	// the transition could hang due to the task being stuck, or the transition could fail if the WFT fails.
+	// Basically, WF might be stuck in a transition loop, and user wants to pin it to the previous build to move
+	// it out of the loop. If we don't remove the transition, it will still be stuck.
+	//
+	// If the workflow is still unpinned after the update, we keep the transition and do not reschedule the WFT: the
+	// outstanding WFT on the transition's target queue will be started on the transition's target deployment. Most likely
+	// this matches user's intention because they want the workflow to do the transition. Even if we removed the transition,
+	// the rescheduled task will be redirected by Matching to the old transition's deployment again, and it will start the
+	// same transition in the workflow. So removing the transition would not make a difference and would in fact add some
+	// extra work for the server.
+	EndTransitionIfPinned(ms.GetExecutionInfo().GetVersioningInfo())
 	if !proto.Equal(ms.GetEffectiveDeployment(), previousEffectiveDeployment) ||
 		ms.GetEffectiveVersioningBehavior() != previousEffectiveVersioningBehavior {
 		// TODO (carly) part 2: if safe mode, do replay test on new deployment if deployment changed, if fail, revert changes and abort
-		// If there is an ongoing transition, we remove it so that tasks from this workflow (including the pending WFT
-		// that initiated the transition) can run on our override deployment as soon as possible.
-		//
-		// We only have to think about the case where the workflow is unpinned, since if the workflow is pinned, no
-		// transition will start.
-		//
-		// If we did NOT remove the transition, we would have to keep the pending WFT scheduled per the transition's
-		// deployment, so that when the task is started it can run on the transition's target deployment, complete,
-		// and thereby complete the transition. If there is anything wrong with the transition's target deployment,
-		// the transition could hang due to the task being stuck, or the transition could fail if the WFT fails.
-		// Basically, WF might be stuck in a transition loop, and user wants to pin it to the previous build to move
-		// it out of the loop. If we don't remove the transition, it will still be stuck.
-		//
-		// It is possible for there to be an ongoing transition and an override that both result in the same effective
-		// behavior and effective deployment. In that case, we would not hit the code path to remove the transition or
-		// reschedule the WFT. For this to happen, the existing behavior and the override would both have to be unpinned.
-		// If we don't remove the transition or reschedule pending tasks, the outstanding WFT on the transition's
-		// target queue will be started on the transition's target deployment. Most likely this matches user's intention
-		// because they add the unpinned override, they want to workflow to do the transition. Even if we removed the
-		// transition, the rescheduled task will be redirected by Matching to the old transition's deployment again,
-		// and it will start the same transition in the workflow. So removing the transition would not make a difference
-		// and would in fact add some extra work for the server.
-		ms.executionInfo.GetVersioningInfo().DeploymentTransition = nil
-		ms.executionInfo.GetVersioningInfo().VersionTransition = nil
 
 		// If effective deployment or behavior change, we need to reschedule any pending tasks, because History will reject
 		// the task's start request if the task is being started by a poller that is not from the workflow's effective

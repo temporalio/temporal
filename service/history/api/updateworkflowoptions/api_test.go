@@ -649,6 +649,14 @@ func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 		Behavior:          enumspb.VERSIONING_BEHAVIOR_PINNED,
 		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "d", BuildId: "b1"},
 	}
+	// The auto-upgrade workflow is in a transition from build b1 to build b2.
+	movingToB2 := &workflowpb.WorkflowExecutionVersioningInfo{
+		Behavior:          enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE,
+		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "d", BuildId: "b1"},
+		VersionTransition: &workflowpb.DeploymentVersionTransition{
+			DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "d", BuildId: "b2"},
+		},
+	}
 	single := &persistencespb.SessionState{ExclusiveWorker: true}
 	multi := &persistencespb.SessionState{}
 	priority := &commonpb.Priority{PriorityKey: 2}
@@ -687,6 +695,12 @@ func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask, noChange: true},
 		{name: "binding, priority only", sessionState: single, current: pinnedOnB1,
 			options: &workflowpb.WorkflowExecutionOptions{Priority: priority}, mask: &fieldmaskpb.FieldMask{Paths: []string{"priority"}}},
+		{name: "pin to the previous version during a transition", sessionState: single, current: movingToB2,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b1")}, mask: versioningMask, rejected: true},
+		{name: "pin to the transition target", sessionState: single, current: movingToB2,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b2")}, mask: versioningMask, rejected: true},
+		{name: "auto-upgrade override during a transition", sessionState: single, current: movingToB2,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: autoUpgrade}, mask: versioningMask},
 		{name: "not bound, pin to another version", current: pinnedOnB1,
 			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b2")}, mask: versioningMask},
 	}

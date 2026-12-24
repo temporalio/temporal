@@ -1889,6 +1889,62 @@ func (s *mutableStateSuite) TestOverride_BaseDeploymentUpdatedOnCompletion() {
 	s.verifyOverrides(baseBehavior, enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED, deployment2, nil)
 }
 
+func (s *mutableStateSuite) TestOverride_DuringTransition() {
+	pinned, autoUpgrade := enumspb.VERSIONING_BEHAVIOR_PINNED, enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE
+	testCases := []struct {
+		name               string
+		baseBehavior       enumspb.VersioningBehavior
+		overrideBefore     *workflowpb.VersioningOverride // set before the transition starts
+		override           *workflowpb.VersioningOverride // set during the transition, nil removes overrideBefore
+		expectedDeployment *deploymentpb.Deployment
+		expectedTransition bool
+	}{
+		{name: "pin to the previous version", baseBehavior: autoUpgrade, override: pinnedOptions1.GetVersioningOverride(),
+			expectedDeployment: deployment1},
+		{name: "pin to the transition target", baseBehavior: autoUpgrade, override: pinnedOptions2.GetVersioningOverride(),
+			expectedDeployment: deployment2},
+		{name: "one-time override", baseBehavior: autoUpgrade, override: oneTimeOverride(deployment3),
+			expectedDeployment: deployment3},
+		{name: "remove override from a pinned workflow", baseBehavior: pinned, overrideBefore: unpinnedOptions.GetVersioningOverride(),
+			expectedDeployment: deployment1},
+		{name: "auto-upgrade override", baseBehavior: autoUpgrade, override: unpinnedOptions.GetVersioningOverride(),
+			expectedDeployment: deployment2, expectedTransition: true},
+		{name: "remove override from an auto-upgrade workflow", baseBehavior: autoUpgrade, overrideBefore: unpinnedOptions.GetVersioningOverride(),
+			expectedDeployment: deployment2, expectedTransition: true},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.Assertions = require.New(s.T())
+			s.createMutableStateWithVersioningBehavior(tc.baseBehavior, deployment1, &taskqueuepb.TaskQueue{Name: "tq"})
+			if tc.overrideBefore != nil {
+				_, err := s.mutableState.AddWorkflowExecutionOptionsUpdatedEvent(
+					tc.overrideBefore, false, "", nil, nil, uuid.NewString(), nil, nil, false, nil)
+				s.NoError(err)
+			}
+			_, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+			s.NoError(err)
+			s.NoError(s.mutableState.StartDeploymentTransition(deployment2, 0))
+			s.verifyEffectiveDeployment(deployment2, autoUpgrade)
+			stampBefore := s.mutableState.GetExecutionInfo().GetWorkflowTaskStamp()
+
+			_, err = s.mutableState.AddWorkflowExecutionOptionsUpdatedEvent(
+				tc.override, tc.override == nil, "", nil, nil, uuid.NewString(), nil, nil, false, nil)
+			s.NoError(err)
+
+			if tc.expectedTransition {
+				s.verifyEffectiveDeployment(tc.expectedDeployment, autoUpgrade)
+				s.NotNil(s.mutableState.GetDeploymentTransition())
+				s.Equal(stampBefore, s.mutableState.GetExecutionInfo().GetWorkflowTaskStamp())
+			} else {
+				s.verifyEffectiveDeployment(tc.expectedDeployment, pinned)
+				s.Nil(s.mutableState.GetDeploymentTransition())
+				// The pending workflow task is rescheduled so that it goes to the pinned version.
+				s.Greater(s.mutableState.GetExecutionInfo().GetWorkflowTaskStamp(), stampBefore)
+			}
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestOneTimeOverrideClearedAfterTargetWorkflowTaskCompletion() {
 	tq := &taskqueuepb.TaskQueue{Name: "tq"}
 	s.createMutableStateWithVersioningBehavior(enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, deployment1, tq)
