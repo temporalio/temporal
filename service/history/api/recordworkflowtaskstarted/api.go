@@ -507,7 +507,7 @@ func CreateRecordWorkflowTaskStartedResponse(
 		Messages:                   rawResp.Messages,
 		Version:                    rawResp.Version,
 		NextPageToken:              rawResp.NextPageToken,
-		LocalWorkflowExecution:     rawResp.GetLocalWorkflowExecution(),
+		LocalWorkflowExecution:     rawResp.LocalWorkflowExecution,
 	}, nil
 }
 

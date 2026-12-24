@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"go.opentelemetry.io/otel/trace"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -72,10 +73,10 @@ type (
 	// TaskCompletionBuffer holds the intermediate pages of a single in-progress
 	// pagination of RespondWorkflowTaskCompleted requests.
 	TaskCompletionBuffer struct {
-		pages     map[int32]historyi.WorkflowTaskCompletionPayload
-		totalSize int64 // cumulative size of buffered payloads
-		identity  workflowTaskIdentity
-		namespace string
+		pages     map[int32][]*commandpb.Command // page_number (0-based) -> commands
+		totalSize int64                          // cumulative size of buffered commands
+		identity  workflowTaskIdentity           // the workflow task this buffer belongs to
+		namespace string                         // namespace name
 	}
 
 	// TestHookUpdateExecutionRequest is passed only to the test-only
@@ -247,7 +248,7 @@ func (c *ContextImpl) reconcileTaskCompletionBuffer() {
 	}
 }
 
-// AppendTaskCompletionPage buffers the payload of an intermediate page.
+// AppendTaskCompletionPage buffers the commands of an intermediate page
 func (c *ContextImpl) AppendTaskCompletionPage(
 	schedID int64,
 	attempt int32,
@@ -272,7 +273,7 @@ func (c *ContextImpl) AppendTaskCompletionPage(
 	newPagination := c.taskCompletionBuffer == nil
 	if newPagination {
 		c.taskCompletionBuffer = &TaskCompletionBuffer{
-			pages:     make(map[int32]historyi.WorkflowTaskCompletionPayload),
+			pages:     make(map[int32][]*commandpb.Command),
 			identity:  identity,
 			namespace: nsName,
 		}
@@ -282,7 +283,7 @@ func (c *ContextImpl) AppendTaskCompletionPage(
 		return nil
 	}
 
-	pageBytes := taskCompletionPageBytes(request)
+	pageBytes := taskCompletionPageBytes(request.Commands)
 
 	// Apply per-workflow task limit
 	perWorkflowLimitBytes := int64(c.config.WorkflowTaskCompletionBufferSizeLimit(nsName))
@@ -325,20 +326,18 @@ func (c *ContextImpl) AppendTaskCompletionPage(
 		metrics.WorkflowTaskCompletionBufferInflightBytes.With(c.metricsHandler).Record(float64(used))
 	}
 
-	c.taskCompletionBuffer.pages[request.GetPageNumber()] = historyi.WorkflowTaskCompletionPayload{
-		Commands:         request.GetCommands(),
-		ActivityHandoffs: request.GetLocalExecutionActivityHandoffs(),
-	}
+	c.taskCompletionBuffer.pages[request.GetPageNumber()] = request.Commands
 	c.taskCompletionBuffer.totalSize += pageBytes
 	return nil
 }
 
-// taskCompletionPageBytes counts the wire bytes for the fields retained by the buffer.
-func taskCompletionPageBytes(request *workflowservice.RespondWorkflowTaskCompletedRequest) int64 {
-	return int64(proto.Size(&workflowservice.RespondWorkflowTaskCompletedRequest{
-		Commands:                       request.GetCommands(),
-		LocalExecutionActivityHandoffs: request.GetLocalExecutionActivityHandoffs(),
-	}))
+// taskCompletionPageBytes is the wire size of a page's commands.
+func taskCompletionPageBytes(cmds []*commandpb.Command) int64 {
+	var total int64
+	for _, cmd := range cmds {
+		total += int64(proto.Size(cmd))
+	}
+	return total
 }
 
 // validatePageRequest validates a pagination request for both the intermediate
@@ -356,32 +355,17 @@ func validatePageRequest(request *workflowservice.RespondWorkflowTaskCompletedRe
 		return serviceerror.NewInvalidArgumentf(
 			"workflow task completion pagination supports at most %d pages", maxWorkflowTaskCompletionPages)
 	}
-	if request.GetIntermediatePage() && len(request.GetCommands()) == 0 {
-		return serviceerror.NewInvalidArgument("intermediate workflow task page must carry at least one command")
-	}
-	handoffs := request.GetLocalExecutionActivityHandoffs()
-	if len(handoffs) == 0 {
-		return nil
-	}
-	scheduled := make(map[string]struct{}, len(handoffs))
-	for _, command := range request.GetCommands() {
-		if command.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED {
-			if id := command.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().GetActivityId(); id != "" {
-				scheduled[id] = struct{}{}
-			}
-		}
-	}
-	for _, handoff := range handoffs {
-		if _, ok := scheduled[handoff.GetActivityId()]; !ok {
-			return serviceerror.NewInvalidArgumentf(
-				"local execution Activity handoff for %q must be on the same page as its schedule command", handoff.GetActivityId())
-		}
+	// An intermediate page with no commands is currently not practical.
+	if request.GetIntermediatePage() && len(request.Commands) == 0 {
+		return serviceerror.NewInvalidArgument(
+			"intermediate workflow task page must carry at least one command")
 	}
 	return nil
 }
 
-// GetMergedTaskCompletionPages combines the buffered pages and the final page in
-// order, then clears the buffer.
+// GetMergedTaskCompletionPages concatenates the buffered intermediate pages
+// (0..finalPageNumber-1) in order, clears the buffer, and returns the merged
+// commands to be prepended to the final page's own commands.
 //
 // On success the buffer's bytes stay reserved in the pagination limiter until
 // the caller invokes the returned release func, which it does once the
@@ -396,7 +380,7 @@ func (c *ContextImpl) GetMergedTaskCompletionPages(
 	schedID int64,
 	attempt int32,
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
-) (*historyi.WorkflowTaskCompletionPayload, func(), error) {
+) ([]*commandpb.Command, func(), error) {
 	if request.GetIntermediatePage() {
 		return nil, nil, serviceerror.NewInternal(
 			"GetMergedTaskCompletionPages: expected final page")
@@ -420,48 +404,23 @@ func (c *ContextImpl) GetMergedTaskCompletionPages(
 			"workflow task completion buffer lost for scheduled event %d attempt %d", schedID, attempt)
 	}
 	// Every page in 0..finalPageNumber-1 must be present. A gap means a page was
-	// lost or never sent; merging anyway would silently drop commands or handoffs.
-	var merged historyi.WorkflowTaskCompletionPayload
-	var handedOff map[string]struct{}
-	for page := range finalPageNumber + 1 {
-		payload, ok := buffer.pages[page]
-		if page == finalPageNumber {
-			payload = historyi.WorkflowTaskCompletionPayload{
-				Commands:         request.GetCommands(),
-				ActivityHandoffs: request.GetLocalExecutionActivityHandoffs(),
-			}
-		} else if !ok {
+	// lost or never sent; merging anyway would silently drop commands.
+	merged := make([]*commandpb.Command, 0, len(buffer.pages))
+	for page := range finalPageNumber {
+		cmds, ok := buffer.pages[page]
+		if !ok {
 			release()
 			metrics.WorkflowTaskCompletionBufferLost.With(c.metricsHandler).Record(1, metrics.ReasonTag(metrics.BufferLostReasonMissingPage))
 			return nil, nil, serviceerror.NewWorkflowTaskCompletionBufferLostf(
 				"workflow task completion buffer missing page %d of %d", page, finalPageNumber)
 		}
-		// An Activity ID can be reused once an earlier invocation resolves.
-		// Do not let a later schedule take over a handoff paired with an earlier one.
-		if len(handedOff) != 0 {
-			for _, command := range payload.Commands {
-				id := command.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().GetActivityId()
-				if _, ok := handedOff[id]; ok && command.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED {
-					release()
-					return nil, nil, serviceerror.NewInvalidArgumentf(
-						"local execution Activity handoff for %q is not on the page of its latest schedule command", id)
-				}
-			}
-		}
-		if len(payload.ActivityHandoffs) != 0 && handedOff == nil {
-			handedOff = make(map[string]struct{}, len(payload.ActivityHandoffs))
-		}
-		for _, handoff := range payload.ActivityHandoffs {
-			handedOff[handoff.GetActivityId()] = struct{}{}
-		}
-		merged.Commands = append(merged.Commands, payload.Commands...)
-		merged.ActivityHandoffs = append(merged.ActivityHandoffs, payload.ActivityHandoffs...)
+		merged = append(merged, cmds...)
 	}
 	// Total completion size = buffered intermediate pages plus the final page (which
 	// is never buffered, so it must be added explicitly)
 	metrics.WorkflowTaskCompletionPaginatedBytes.With(c.metricsHandler).Record(
-		buffer.totalSize + taskCompletionPageBytes(request))
-	return &merged, release, nil
+		buffer.totalSize + taskCompletionPageBytes(request.Commands))
+	return merged, release, nil
 }
 
 func (c *ContextImpl) GetArchetypeID() chasm.ArchetypeID {

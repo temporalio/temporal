@@ -324,6 +324,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	return response, err
 }
 
+//revive:disable:cyclomatic grandfathered
 func (handler *workflowTaskCompletedHandler) applyCommand(
 	ctx context.Context,
 	command *commandpb.Command,
@@ -364,6 +365,9 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
 		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 		historyEvent, err = handler.handleLocalExecutionCommand(ctx, command)
+
+	case enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY:
+		err = handler.queueLocalExecutionActivityHandoff(command.GetHandoffLocalExecutionActivityCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		historyEvent, err = handler.handleCommandRecordMarker(ctx, command.GetRecordMarkerCommandAttributes())

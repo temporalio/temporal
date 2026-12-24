@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -152,10 +153,6 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	weContext := workflowLease.GetContext()
 	ms := workflowLease.GetMutableState()
 	currentWorkflowTask := ms.GetWorkflowTaskByID(token.GetScheduledEventId())
-	payload := historyi.WorkflowTaskCompletionPayload{
-		Commands:         request.GetCommands(),
-		ActivityHandoffs: request.GetLocalExecutionActivityHandoffs(),
-	}
 
 	if len(request.Commands) == 0 {
 		// Context metadata is automatically set during mutable state transaction close. For RespondWorkflowTaskCompleted
@@ -305,7 +302,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 	// When pagination is enabled, buffer intermediate pages and merge them into the final page
 	// before continuing through the normal workflow task completion path.
-	paginationResp, merged, releasePagination, err := handler.applyTaskCompletionPagination(weContext, token, request, nsName)
+	paginationResp, mergedCommands, releasePagination, err := handler.applyTaskCompletionPagination(weContext, token, request, nsName)
 	if releasePagination != nil {
 		// Keep the merged pages reserved in the pagination limiter until the transaction
 		// is persisted, so the limiter also bounds the memory held while persisting
@@ -318,10 +315,12 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		return paginationResp, err
 	}
 
-	if merged != nil {
-		payload = *merged
+	// `commands` is the effective list of commands to execute including ones from
+	// paginated requests. `request.Commands` is left unchanged.
+	commands := request.Commands
+	if len(mergedCommands) > 0 {
+		commands = append(mergedCommands, request.Commands...)
 	}
-	commands := payload.Commands
 
 	limits := historyi.WorkflowTaskCompletionLimits{
 		MaxResetPoints:              handler.config.MaxAutoResetPoints(nsName),
@@ -446,6 +445,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				"auto-upgrade versioning behavior is not supported on single-session workers: set the pinned behavior on "+
 					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
 			false)
+	} else if localExecution, rejection := prepareLocalExecution(
+		commands, request, currentWorkflowTask, completedEvent, ms,
+	); rejection != nil {
+		wtFailedCause = rejection
 	} else {
 		namespace := namespaceEntry.Name()
 		workflowSizeChecker := newWorkflowSizeChecker(
@@ -491,22 +494,16 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			handler.versionCache,
 		)
 
-		if usesLocalExecution(payload, request.GetSdkMetadata()) {
-			if err := workflowTaskHandler.prepareLocalExecution(currentWorkflowTask, completedEvent, request.GetTaskToken(), payload.ActivityHandoffs); err != nil {
-				return nil, err
-			}
-		}
-		if !workflowTaskHandler.stopProcessing {
-			if responseMutations, err = workflowTaskHandler.handleCommands(
-				ctx,
-				commands,
-				collection.NewIndexedTakeList(
-					request.Messages,
-					func(msg *protocolpb.Message) string { return msg.Id },
-				),
-			); err != nil {
-				return nil, err
-			}
+		workflowTaskHandler.localExecution = localExecution
+		if responseMutations, err = workflowTaskHandler.handleCommands(
+			ctx,
+			commands,
+			collection.NewIndexedTakeList(
+				request.Messages,
+				func(msg *protocolpb.Message) string { return msg.Id },
+			),
+		); err != nil {
+			return nil, err
 		}
 
 		// Worker must respond with Update Accepted or Update Rejected message on every Update Requested
@@ -535,7 +532,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 		// failMessage is not used by workflowTaskHandlerCallbacks
 		activityNotStartedCancelled = workflowTaskHandler.activityNotStartedCancelled
-		if localExecution := workflowTaskHandler.localExecution; localExecution != nil {
+		if localExecution != nil {
 			undeliveredLocalOutcome = localExecution.undeliveredOutcome
 		}
 		// continueAsNewTimerTasks is not used by workflowTaskHandlerCallbacks
@@ -921,14 +918,15 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 // applyTaskCompletionPagination handles pagination of RespondWorkflowTaskCompleted requests before the
 // request proceeds through the normal completion path:
 //   - intermediate pages are buffered on the cached workflow context
-//   - for the final page all commands and handoffs are returned together with
-//     releaseBuffer, which the caller invokes after the transaction is persisted.
+//   - for the final page the buffered intermediate pages are returned as mergedCommands,
+//     to be merged ahead of the page's own commands by the caller, together with
+//     releaseBuffer, which the caller invokes after the transaction is persisted
 func (handler *WorkflowTaskCompletedHandler) applyTaskCompletionPagination(
 	weContext historyi.WorkflowContext,
 	token *tokenspb.Task,
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
 	nsName string,
-) (resp *historyservice.RespondWorkflowTaskCompletedResponse, payload *historyi.WorkflowTaskCompletionPayload, releaseBuffer func(), err error) {
+) (resp *historyservice.RespondWorkflowTaskCompletedResponse, mergedCommands []*commandpb.Command, releaseBuffer func(), err error) {
 	if !handler.config.EnableWorkflowTaskCompletionPagination(nsName) {
 		if request.GetIntermediatePage() || request.GetPageNumber() > 0 {
 			return nil, nil, nil, serviceerror.NewFailedPreconditionf(
@@ -950,8 +948,14 @@ func (handler *WorkflowTaskCompletedHandler) applyTaskCompletionPagination(
 		}
 		return &historyservice.RespondWorkflowTaskCompletedResponse{}, nil, nil, nil
 	case request.GetPageNumber() > 0:
-		payload, releaseBuffer, err := weContext.GetMergedTaskCompletionPages(schedID, attempt, request)
-		return nil, payload, releaseBuffer, err
+		// Final page: return the buffered intermediate pages so the caller can merge
+		// them ahead of this page's own commands.
+		mergedCommands, releaseBuffer, err := weContext.GetMergedTaskCompletionPages(schedID, attempt, request)
+		if err != nil {
+			// Buffer lost (e.g. the context was evicted between pages).
+			return nil, nil, nil, err
+		}
+		return nil, mergedCommands, releaseBuffer, nil
 	}
 
 	return nil, nil, nil, nil
@@ -1061,7 +1065,7 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 		StartedTime:                matchingResp.StartedTime,
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
-		LocalWorkflowExecution:     matchingResp.GetLocalWorkflowExecution(),
+		LocalWorkflowExecution:     matchingResp.LocalWorkflowExecution,
 	}
 
 	return resp, nil
