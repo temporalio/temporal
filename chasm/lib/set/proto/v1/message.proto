@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.set.proto.v1;
+
+option go_package = "go.temporal.io/server/chasm/lib/set/gen/setpb;setpb";
+
+// SetState stores the full contents of a set.
+message SetState {
+  // Unique values in the order they were first added. Stored as bytes because values, such as activity
+  // task tokens, may hold arbitrary bytes, which a proto string field rejects as invalid UTF-8.
+  repeated bytes values = 1;
+}
