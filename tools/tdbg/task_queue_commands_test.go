@@ -3,6 +3,7 @@ package tdbg
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -119,8 +120,102 @@ type taskQueueCommandTestSuite struct {
 	app        *cli.App
 }
 
-// TestDescribeTaskQueuePartitionWithArgs tests that the cli accepts the various arguments for
-// --describe-task-queue-partition
+func assertTaskQueuePartitionNamespaceFlags(
+	t *testing.T,
+	subcommand string,
+	newRecordingClient func(onRequest func(namespace string)) *testClient,
+) {
+	t.Helper()
+
+	namespaceTestCases := []struct {
+		name              string
+		envNamespace      string
+		args              []string
+		expectedNamespace string
+		expectedErr       string
+	}{
+		{
+			name:              "default namespace",
+			args:              []string{"tdbg", "taskqueue", subcommand, "--task-queue", "test"},
+			expectedNamespace: "default",
+		},
+		{
+			name:              "subcommand --namespace",
+			args:              []string{"tdbg", "taskqueue", subcommand, "--namespace", "custom-ns", "--task-queue", "test"},
+			expectedNamespace: "custom-ns",
+		},
+		{
+			name:              "subcommand -n",
+			args:              []string{"tdbg", "taskqueue", subcommand, "-n", "custom-ns", "--task-queue", "test"},
+			expectedNamespace: "custom-ns",
+		},
+		{
+			name:              "global --namespace",
+			args:              []string{"tdbg", "--namespace", "custom-ns", "taskqueue", subcommand, "--task-queue", "test"},
+			expectedNamespace: "custom-ns",
+		},
+		{
+			name:              "global -n",
+			args:              []string{"tdbg", "-n", "custom-ns", "taskqueue", subcommand, "--task-queue", "test"},
+			expectedNamespace: "custom-ns",
+		},
+		{
+			name:              "subcommand --namespace overrides global --namespace",
+			args:              []string{"tdbg", "--namespace", "global-ns", "taskqueue", subcommand, "--namespace", "sub-ns", "--task-queue", "test"},
+			expectedNamespace: "sub-ns",
+		},
+		{
+			name:              "TEMPORAL_CLI_NAMESPACE env var",
+			envNamespace:      "env-ns",
+			args:              []string{"tdbg", "taskqueue", subcommand, "--task-queue", "test"},
+			expectedNamespace: "env-ns",
+		},
+		{
+			name:        "empty subcommand --namespace",
+			args:        []string{"tdbg", "taskqueue", subcommand, "--namespace", "", "--task-queue", "test"},
+			expectedErr: "option is required: namespace",
+		},
+		{
+			name:        "unknown --namespace-id flag",
+			args:        []string{"tdbg", "taskqueue", subcommand, "--namespace-id", "some-id", "--task-queue", "test"},
+			expectedErr: "flag provided but not defined: -namespace-id",
+		},
+	}
+
+	for _, tc := range namespaceTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envNamespace != "" {
+				t.Setenv("TEMPORAL_CLI_NAMESPACE", tc.envNamespace)
+			}
+
+			var gotNamespace string
+			var called bool
+			client := newRecordingClient(func(namespace string) {
+				called = true
+				gotNamespace = namespace
+			})
+			app := NewCliApp(func(params *Params) {
+				params.ClientFactory = client
+				params.Writer = io.Discard
+				params.ErrWriter = io.Discard
+			})
+			app.ExitErrHandler = func(context *cli.Context, err error) {}
+
+			err := app.Run(tc.args)
+			if tc.expectedErr != "" {
+				require.ErrorContains(t, err, tc.expectedErr)
+				require.False(t, called)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, called)
+			require.Equal(t, tc.expectedNamespace, gotNamespace)
+		})
+	}
+}
+
+// TestDescribeTaskQueuePartition tests that the cli accepts the various arguments for
+// describe-task-queue-partition
 func (s *taskQueueCommandTestSuite) TestDescribeTaskQueuePartition() {
 	describeTQPartitionTests := make([]AdminTests, len(testCases))
 	copy(describeTQPartitionTests, testCases) // creating local copy before appending new test cases
@@ -151,14 +246,29 @@ func (s *taskQueueCommandTestSuite) TestDescribeTaskQueuePartition() {
 	for _, test := range describeTQPartitionTests {
 		cliCommand := append(baseCommand, test.inputFlags...)
 		resp := s.app.Run(cliCommand)
-		if resp != nil {
+		if test.err != nil {
 			s.ErrorContainsf(resp, test.err.Error(), "error present")
+		} else {
+			s.NoError(resp)
 		}
 	}
+
+	assertTaskQueuePartitionNamespaceFlags(
+		s.T(),
+		"describe-task-queue-partition",
+		func(onRequest func(namespace string)) *testClient {
+			return &testClient{
+				describeTaskQueuePartitionFn: func(request *adminservice.DescribeTaskQueuePartitionRequest) (*adminservice.DescribeTaskQueuePartitionResponse, error) {
+					onRequest(request.GetNamespace())
+					return &adminservice.DescribeTaskQueuePartitionResponse{}, nil
+				},
+			}
+		},
+	)
 }
 
-// TestForceUnloadTaskQueuePartitionWithArgs tests that the cli accepts the various arguments for
-// --force-unload-task-queue-partition
+// TestForceUnloadTaskQueuePartition tests that the cli accepts the various arguments for
+// force-unload-task-queue-partition
 func (s *taskQueueCommandTestSuite) TestForceUnloadTaskQueuePartition() {
 	baseCommand := []string{"tdbg", "taskqueue", "force-unload-task-queue-partition",
 		"--task-queue", "test"}
@@ -166,10 +276,25 @@ func (s *taskQueueCommandTestSuite) TestForceUnloadTaskQueuePartition() {
 	for _, test := range testCases {
 		cliCommand := append(baseCommand, test.inputFlags...)
 		resp := s.app.Run(cliCommand)
-		if resp != nil {
+		if test.err != nil {
 			s.ErrorContainsf(resp, test.err.Error(), "error present")
+		} else {
+			s.NoError(resp)
 		}
 	}
+
+	assertTaskQueuePartitionNamespaceFlags(
+		s.T(),
+		"force-unload-task-queue-partition",
+		func(onRequest func(namespace string)) *testClient {
+			return &testClient{
+				forceUnloadTaskQueuePartitionFn: func(request *adminservice.ForceUnloadTaskQueuePartitionRequest) (*adminservice.ForceUnloadTaskQueuePartitionResponse, error) {
+					onRequest(request.GetNamespace())
+					return &adminservice.ForceUnloadTaskQueuePartitionResponse{}, nil
+				},
+			}
+		},
+	)
 }
 
 // TestGetTaskQueueUserData tests that the cli accepts the various arguments for get-user-data.

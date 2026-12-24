@@ -91,10 +91,22 @@ func AdminListTaskQueueTasks(c *cli.Context, clientFactory ClientFactory) error 
 	return nil
 }
 
+// getNamespaceOption reads --namespace from the current subcommand when set,
+// falling back to ancestor contexts so global --namespace, -n, TEMPORAL_CLI_NAMESPACE, and the default still apply.
+func getNamespaceOption(c *cli.Context) (string, error) {
+	if c.IsSet(FlagNamespace) {
+		return getRequiredOption(c, FlagNamespace)
+	}
+	if lineage := c.Lineage(); len(lineage) > 1 {
+		return getRequiredOption(lineage[1], FlagNamespace)
+	}
+	return getRequiredOption(c, FlagNamespace)
+}
+
 // AdminDescribeTaskQueuePartition displays task queue partition information
 func AdminDescribeTaskQueuePartition(c *cli.Context, clientFactory ClientFactory) error {
 	// extracting the namespace
-	namespace, err := getRequiredOption(c, FlagNamespace)
+	namespace, err := getNamespaceOption(c)
 	if err != nil {
 		return err
 	}
@@ -229,7 +241,7 @@ func AdminGetTaskQueueUserData(c *cli.Context, clientFactory ClientFactory) erro
 // AdminForceUnloadTaskQueuePartition forcefully unloads a task queue partition
 func AdminForceUnloadTaskQueuePartition(c *cli.Context, clientFactory ClientFactory) error {
 	// extracting the namespace
-	namespace, err := getRequiredOption(c, FlagNamespace)
+	namespace, err := getNamespaceOption(c)
 	if err != nil {
 		return err
 	}
