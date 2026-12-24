@@ -381,20 +381,26 @@ func (r emptyResolver) Resolve(string) []string { return r }
 // See the MySQL counterpart: buildDSN indexed Resolve(...)[0] and panicked
 // when a custom ServiceResolver returned no addresses. It must return an error.
 func TestBuildDSN_ResolverReturnsNoAddresses(t *testing.T) {
-	for _, r := range []emptyResolver{nil, {}} {
-		cfg := &config.SQL{
-			User:         "testuser",
-			Password:     "testpass",
-			ConnectAddr:  "postgres.service:5432",
-			DatabaseName: "testdb",
+	configs := map[string]config.SQL{
+		"tcp": {},
+		// A Unix socket with a host override still takes the port from the resolved address.
+		"unix with host override": {ConnectProtocol: "unix", ConnectAttributes: map[string]string{"host": "/run/postgresql"}},
+	}
+	for name, base := range configs {
+		for _, r := range []emptyResolver{nil, {}} {
+			cfg := base
+			cfg.User = "testuser"
+			cfg.Password = "testpass"
+			cfg.ConnectAddr = "postgres.service:5432"
+			cfg.DatabaseName = "testdb"
+			var (
+				out string
+				err error
+			)
+			require.NotPanics(t, func() { out, err = buildDSN(&cfg, r) }, "%s: resolver returned %#v", name, []string(r))
+			require.Error(t, err, "%s: resolver returned %#v", name, []string(r))
+			require.ErrorContains(t, err, cfg.ConnectAddr, name)
+			require.Empty(t, out, name)
 		}
-		var (
-			out string
-			err error
-		)
-		require.NotPanics(t, func() { out, err = buildDSN(cfg, r) }, "resolver returned %#v", []string(r))
-		require.Error(t, err, "resolver returned %#v", []string(r))
-		require.ErrorContains(t, err, cfg.ConnectAddr)
-		require.Empty(t, out)
 	}
 }
