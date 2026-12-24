@@ -68,7 +68,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.opentelemetry.io/proto/otlp v1.11.0
-	go.temporal.io/api v1.64.6-0.20261214192202-870a9983c75f
+	go.temporal.io/api v1.64.7-0.20261224013020-e774e19f69b6
 	go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475
 	go.temporal.io/sdk v1.53.0
 	go.temporal.io/testx v0.0.0-20261222184754-b56f78e9bffe

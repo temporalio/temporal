@@ -531,6 +531,7 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication()
 		nil,
 		0,
 		nil,
+		false,
 	)
 	s.NoError(err)
 	s.NotNil(s.mutableState.GetStartedWorkflowTask())
@@ -3156,6 +3157,7 @@ func (s *mutableStateSuite) prepareTransientWorkflowTaskCompletionFirstBatchAppl
 		nil,
 		int64(0),
 		nil,
+		false,
 	)
 	s.Nil(err)
 	s.NotNil(wt)
@@ -3214,6 +3216,7 @@ func (s *mutableStateSuite) prepareTransientWorkflowTaskCompletionFirstBatchAppl
 		nil,
 		int64(0),
 		nil,
+		false,
 	)
 	s.Nil(err)
 	s.NotNil(wt)

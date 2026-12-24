@@ -75,6 +75,7 @@ type (
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
 		eagerActivityCandidates             []eagerActivityCandidate
+		localExecution                      *localExecutionCommands
 
 		// validation
 		attrValidator                  *api.CommandAttrValidator
@@ -212,6 +213,16 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 		}
 	}
 
+	if handler.localExecution != nil {
+		mutation, err := handler.finishLocalExecution()
+		if err != nil || handler.stopProcessing {
+			return nil, err
+		}
+		if mutation != nil {
+			mutations = append(mutations, mutation)
+		}
+	}
+
 	eagerActivityMutations, err := handler.handleEagerActivityCandidates(ctx)
 	if err != nil || handler.stopProcessing {
 		return nil, err
@@ -273,8 +284,47 @@ func (handler *workflowTaskCompletedHandler) rejectUnprocessedUpdates(
 	// All updates which were sent on this WT are processed by worker or rejected by server.
 }
 
-//revive:disable:cyclomatic grandfathered
 func (handler *workflowTaskCompletedHandler) handleCommand(
+	ctx context.Context,
+	command *commandpb.Command,
+	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
+) (*handleCommandResponse, error) {
+	s := handler.localExecution
+	if s == nil {
+		return handler.applyCommand(ctx, command, msgs)
+	}
+	if command.GetLocalExecutionActivationIndex() != 0 {
+		switch command.GetCommandType() {
+		case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
+			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_CANCEL_TIMER:
+		default:
+			return nil, handler.badLocalExecution("only local execution outcomes can supply an activation index")
+		}
+	}
+	var eventTime time.Time
+	if offset, local := localExecutionCommandOffset(command); local {
+		t, ok := s.offsetTime(offset)
+		if !ok || t.After(s.completedTime) {
+			return nil, handler.badLocalExecution("invalid local execution command time")
+		}
+		eventTime = t
+	} else if command.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
+		s.timers[command.GetCancelTimerCommandAttributes().GetTimerId()] != common.EmptyEventID {
+		eventTime = s.completedTime
+	}
+	if eventTime.IsZero() {
+		return handler.applyCommand(ctx, command, msgs)
+	}
+	var response *handleCommandResponse
+	err := handler.mutableState.WithLocalExecutionHistoryEvents(eventTime, func() error {
+		var err error
+		response, err = handler.applyCommand(ctx, command, msgs)
+		return err
+	})
+	return response, err
+}
+
+func (handler *workflowTaskCompletedHandler) applyCommand(
 	ctx context.Context,
 	command *commandpb.Command,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
@@ -290,7 +340,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	// all the way down but it requires a bigger refactor of the mutable state interface.
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes())
+		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), false)
 
 	case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 		historyEvent, err = handler.handleCommandCompleteWorkflow(ctx, command.GetCompleteWorkflowExecutionCommandAttributes())
@@ -305,10 +355,15 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandStartTimer(ctx, command.GetStartTimerCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
-		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes())
+		historyEvent, err = handler.handleCommandRequestCancelActivity(command.GetRequestCancelActivityTaskCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
-		historyEvent, err = handler.handleCommandCancelTimer(ctx, command.GetCancelTimerCommandAttributes())
+		historyEvent, err = handler.cancelTimer(ctx, command.GetCancelTimerCommandAttributes(), command.GetLocalExecutionActivationIndex())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED,
+		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
+		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
+		historyEvent, err = handler.handleLocalExecutionCommand(ctx, command)
 
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		historyEvent, err = handler.handleCommandRecordMarker(ctx, command.GetRecordMarkerCommandAttributes())
@@ -335,47 +390,10 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		return nil, handler.handleCommandProtocolMessage(ctx, command.GetProtocolMessageCommandAttributes(), msgs)
 
 	default:
-		// TODO: need to handle migration between HSM and CHASM
-
-		handlerOpts := chasmworkflow.CommandHandlerOptions{
-			WorkflowTaskCompletedEventID: handler.workflowTaskCompletedID,
-		}
-		validator := commandValidator{sizeChecker: handler.sizeLimitChecker, commandType: command.GetCommandType()}
-
-		// Try CHASM command handler first, fall back to HSM if not supported.
-		handledByCHASM := false
-		if handler.mutableState.ChasmEnabled() {
-			if chasmHandler, ok := handler.chasmWorkflowRegistry.CommandHandler(command.GetCommandType()); ok {
-				chasmWorkflow, chasmCtx, chasmErr := handler.mutableState.ChasmWorkflowComponent(ctx)
-				if chasmErr != nil {
-					return nil, chasmErr
-				}
-				err = chasmHandler(chasmCtx, chasmWorkflow, validator, command, handlerOpts)
-				// Fall back to the HSM handler either when the command type is not supported by CHASM (disabled
-				// feature flag) or when the targeted entity is not owned by the CHASM tree (e.g. an operation
-				// scheduled in HSM before the flag was flipped on).
-				handledByCHASM = !errors.Is(err, chasmworkflow.ErrCommandNotSupported) &&
-					!errors.Is(err, chasmworkflow.ErrCommandTargetNotFound)
-			}
-		}
-		if !handledByCHASM {
-			hsmHandler, ok := handler.commandHandlerRegistry.Handler(command.GetCommandType())
-			if !ok {
-				return nil, serviceerror.NewInvalidArgumentf("Unknown command type: %v", command.GetCommandType())
-			}
-			err = hsmHandler(ctx, handler.mutableState, validator, handlerOpts.WorkflowTaskCompletedEventID, command)
-		}
-
-		if failWFTErr, ok := errors.AsType[chasmworkflow.FailWorkflowTaskError](err); ok {
-			if failWFTErr.TerminateWorkflow {
-				return nil, handler.terminateWorkflow(failWFTErr.Cause, failWFTErr)
-			}
-			return nil, handler.failWorkflowTask(failWFTErr.Cause, failWFTErr)
-		}
-		return nil, err
+		return nil, handler.handleRegisteredCommand(ctx, command)
 	}
 
-	if err != nil {
+	if err != nil || handler.stopProcessing {
 		return nil, err
 	}
 
@@ -386,6 +404,46 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent.EventGroupMarkers = command.EventGroupMarkers
 	}
 	return response, nil
+}
+
+func (handler *workflowTaskCompletedHandler) handleRegisteredCommand(ctx context.Context, command *commandpb.Command) error {
+	// TODO: need to handle migration between HSM and CHASM
+	handlerOpts := chasmworkflow.CommandHandlerOptions{
+		WorkflowTaskCompletedEventID: handler.workflowTaskCompletedID,
+	}
+	validator := commandValidator{sizeChecker: handler.sizeLimitChecker, commandType: command.GetCommandType()}
+
+	// Try CHASM command handler first, fall back to HSM if not supported.
+	var err error
+	handledByCHASM := false
+	if handler.mutableState.ChasmEnabled() {
+		if chasmHandler, ok := handler.chasmWorkflowRegistry.CommandHandler(command.GetCommandType()); ok {
+			chasmWorkflow, chasmCtx, chasmErr := handler.mutableState.ChasmWorkflowComponent(ctx)
+			if chasmErr != nil {
+				return chasmErr
+			}
+			err = chasmHandler(chasmCtx, chasmWorkflow, validator, command, handlerOpts)
+			// Fall back to the HSM handler either when the command type is not supported by CHASM (disabled
+			// feature flag) or when the targeted entity is not owned by the CHASM tree (e.g. an operation
+			// scheduled in HSM before the flag was flipped on).
+			handledByCHASM = !errors.Is(err, chasmworkflow.ErrCommandNotSupported) &&
+				!errors.Is(err, chasmworkflow.ErrCommandTargetNotFound)
+		}
+	}
+	if !handledByCHASM {
+		hsmHandler, ok := handler.commandHandlerRegistry.Handler(command.GetCommandType())
+		if !ok {
+			return serviceerror.NewInvalidArgumentf("Unknown command type: %v", command.GetCommandType())
+		}
+		err = hsmHandler(ctx, handler.mutableState, validator, handlerOpts.WorkflowTaskCompletedEventID, command)
+	}
+	if failWFTErr, ok := errors.AsType[chasmworkflow.FailWorkflowTaskError](err); ok {
+		if failWFTErr.TerminateWorkflow {
+			return handler.terminateWorkflow(failWFTErr.Cause, failWFTErr)
+		}
+		return handler.failWorkflowTask(failWFTErr.Cause, failWFTErr)
+	}
+	return err
 }
 
 func (handler *workflowTaskCompletedHandler) handleMessage(
@@ -467,6 +525,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	ctx context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
+	local bool,
 ) (*historypb.HistoryEvent, *handleCommandResponse, error) {
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
@@ -552,8 +611,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
+	if local && (attr.GetRequestEagerExecution() || attr.GetTaskQueue().GetName() != executionInfo.GetTaskQueue() ||
+		(versioningUsed && !attr.GetUseWorkflowBuildId())) {
+		return nil, nil, handler.badLocalExecution("Activity routing is not eligible for local execution")
+	}
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
-	bypassActivityTaskGeneration := eagerStartActivity
+	bypassActivityTaskGeneration := eagerStartActivity || local
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
 		bypassActivityTaskGeneration = true
 		eagerStartActivity = false
@@ -568,6 +631,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
 	}
 
+	if local {
+		handler.localExecution.activities[attr.GetActivityId()] = event.GetEventId()
+	} else if handler.localExecution != nil {
+		delete(handler.localExecution.activities, attr.GetActivityId())
+	}
 	if !eagerStartActivity {
 		return event, &handleCommandResponse{}, nil
 	}
@@ -750,10 +818,11 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 	}
 
 	activityTask := &workflowservice.PollActivityTaskQueueResponse{
-		ActivityId:   attr.ActivityId,
-		ActivityType: attr.ActivityType,
-		Header:       attr.Header,
-		Input:        attr.Input,
+		ActivityId:       attr.ActivityId,
+		ActivityType:     attr.ActivityType,
+		ScheduledEventId: ai.GetScheduledEventId(),
+		Header:           attr.Header,
+		Input:            attr.Input,
 		WorkflowExecution: &commonpb.WorkflowExecution{
 			WorkflowId: executionInfo.WorkflowId,
 			RunId:      runID,
@@ -799,7 +868,6 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
-	_ context.Context,
 	attr *commandpb.RequestCancelActivityTaskCommandAttributes,
 ) (*historypb.HistoryEvent, error) {
 	if err := handler.validateCommandAttr(
@@ -809,79 +877,74 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 	); err != nil || handler.stopProcessing {
 		return nil, err
 	}
-
-	scheduledEventID := attr.GetScheduledEventId()
-	actCancelReqEvent, ai, err := handler.mutableState.AddActivityTaskCancelRequestedEvent(
-		handler.workflowTaskCompletedID,
-		scheduledEventID,
-		handler.identity,
-	)
-	if err != nil {
-		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
+	actCancelReqEvent, ai, err := handler.addActivityCancelRequested(attr.GetScheduledEventId())
+	if err != nil || handler.stopProcessing {
+		return nil, err
 	}
-	if ai != nil {
-		// If ai is nil, the activity has already been canceled/completed/timedout. The cancel request
-		// will be recorded in the history, but no further action will be taken.
-		if ai.StartedEventId == common.EmptyEventID {
-			// We haven't started the activity yet, we can cancel the activity right away and
-			// schedule a workflow task to ensure the workflow makes progress.
-			_, err = handler.mutableState.AddActivityTaskCanceledEvent(
-				ai.ScheduledEventId,
-				ai.StartedEventId,
-				actCancelReqEvent.GetEventId(),
-				payloads.EncodeString(activityCancellationMsgActivityNotStarted),
-				handler.identity,
-			)
-			if err != nil {
-				return nil, err
-			}
-			handler.activityNotStartedCancelled = true
-		} else if ai.WorkerControlTaskQueue != "" {
-			if ai.StartedClock == nil {
-				// StartedClock is nil when the activity is not currently running on a worker
-				// (e.g., in retry backoff, or started before this feature was deployed).
-				// Skip cancel command; the activity will time out normally.
-				handler.logger.Info("Skipping worker cancel command: activity not currently started",
-					tag.WorkflowNamespaceID(handler.mutableState.GetWorkflowKey().NamespaceID),
-					tag.WorkflowID(handler.mutableState.GetWorkflowKey().WorkflowID),
-					tag.WorkflowRunID(handler.mutableState.GetWorkflowKey().RunID),
-					tag.WorkflowScheduledEventID(ai.ScheduledEventId),
-				)
-			} else {
-				// Activity has started and worker supports Nexus control tasks - collect for batched dispatch.
-				taskToken, err := handler.tokenSerializer.Serialize(tasktoken.NewActivityTaskToken(
-					handler.mutableState.GetNamespaceEntry().ID().String(),
-					handler.mutableState.GetWorkflowKey().WorkflowID,
-					handler.mutableState.GetWorkflowKey().RunID,
-					ai.ScheduledEventId,
-					ai.ActivityId,
-					ai.ActivityType.GetName(),
-					ai.Attempt,
-					ai.StartedClock,
-					ai.Version,
-					ai.StartVersion,
-					nil,
-					0,
-				))
-				if err != nil {
-					return nil, err
-				}
-				if handler.pendingWorkerCommandsByControlQueue == nil {
-					handler.pendingWorkerCommandsByControlQueue = make(map[string][]*workerpb.WorkerCommand)
-				}
-				handler.pendingWorkerCommandsByControlQueue[ai.WorkerControlTaskQueue] = append(
-					handler.pendingWorkerCommandsByControlQueue[ai.WorkerControlTaskQueue],
-					&workerpb.WorkerCommand{
-						Type: &workerpb.WorkerCommand_CancelActivity{
-							CancelActivity: &workerpb.CancelActivityCommand{
-								TaskToken: taskToken,
-							},
-						},
-					},
-				)
-			}
+	if ai == nil {
+		// The request is still recorded when the Activity already reached a terminal state.
+		return actCancelReqEvent, nil
+	}
+	if ai.StartedEventId == common.EmptyEventID {
+		// An unstarted attempt can be canceled without waiting for a worker acknowledgment.
+		_, err := handler.mutableState.AddActivityTaskCanceledEvent(
+			ai.ScheduledEventId,
+			ai.StartedEventId,
+			actCancelReqEvent.GetEventId(),
+			payloads.EncodeString(activityCancellationMsgActivityNotStarted),
+			handler.identity,
+		)
+		if err != nil {
+			return nil, err
 		}
+		handler.activityNotStartedCancelled = true
+		return actCancelReqEvent, nil
 	}
+
+	if ai.WorkerControlTaskQueue == "" {
+		return actCancelReqEvent, nil
+	}
+	if ai.StartedClock == nil {
+		// Activities started before control tasks were introduced can time out normally.
+		handler.logger.Info("Skipping worker cancel command: activity not currently started",
+			tag.WorkflowNamespaceID(handler.mutableState.GetWorkflowKey().NamespaceID),
+			tag.WorkflowID(handler.mutableState.GetWorkflowKey().WorkflowID),
+			tag.WorkflowRunID(handler.mutableState.GetWorkflowKey().RunID),
+			tag.WorkflowScheduledEventID(ai.ScheduledEventId),
+		)
+		return actCancelReqEvent, nil
+	}
+
+	taskToken, err := handler.tokenSerializer.Serialize(tasktoken.NewActivityTaskToken(
+		handler.mutableState.GetNamespaceEntry().ID().String(),
+		handler.mutableState.GetWorkflowKey().WorkflowID,
+		handler.mutableState.GetWorkflowKey().RunID,
+		ai.ScheduledEventId,
+		ai.ActivityId,
+		ai.ActivityType.GetName(),
+		ai.Attempt,
+		ai.StartedClock,
+		ai.Version,
+		ai.StartVersion,
+		nil,
+		0,
+	))
+	if err != nil {
+		return nil, err
+	}
+	if handler.pendingWorkerCommandsByControlQueue == nil {
+		handler.pendingWorkerCommandsByControlQueue = make(map[string][]*workerpb.WorkerCommand)
+	}
+	handler.pendingWorkerCommandsByControlQueue[ai.WorkerControlTaskQueue] = append(
+		handler.pendingWorkerCommandsByControlQueue[ai.WorkerControlTaskQueue],
+		&workerpb.WorkerCommand{
+			Type: &workerpb.WorkerCommand_CancelActivity{
+				CancelActivity: &workerpb.CancelActivityCommand{
+					TaskToken: taskToken,
+				},
+			},
+		},
+	)
 	return actCancelReqEvent, nil
 }
 
@@ -914,6 +977,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartTimer(
 	event, _, err := handler.mutableState.AddTimerStartedEvent(handler.workflowTaskCompletedID, attr)
 	if err != nil {
 		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID, err)
+	}
+	if attr.GetLocalExecutionStartTimeOffset() != nil {
+		handler.localExecution.timers[attr.GetTimerId()] = event.GetEventId()
+	} else if handler.localExecution != nil {
+		delete(handler.localExecution.timers, attr.GetTimerId())
 	}
 	return event, nil
 }

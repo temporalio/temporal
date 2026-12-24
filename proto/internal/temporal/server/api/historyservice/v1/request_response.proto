@@ -329,6 +329,8 @@ message RecordWorkflowTaskStartedResponse {
   //          as raw_history_bytes (field 21) will be the only field used.
   temporal.api.history.v1.History raw_history = 20 [deprecated = true];
   repeated bytes raw_history_bytes = 21;
+  // The local execution offer recorded when this Workflow Task attempt started.
+  bool local_workflow_execution = 22;
 }
 
 // RecordWorkflowTaskStartedResponseWithRawHistory is wire-compatible with RecordWorkflowTaskStartedResponse.
@@ -373,6 +375,7 @@ message RecordWorkflowTaskStartedResponseWithRawHistory {
   // instead of a proto-decoded History. This avoids matching service having to decode history.
   repeated bytes raw_history = 20 [deprecated = true];
   repeated bytes raw_history_bytes = 21;
+  bool local_workflow_execution = 22;
 }
 
 message RecordActivityTaskStartedRequest {
@@ -438,6 +441,7 @@ message RespondWorkflowTaskCompletedResponse {
   repeated temporal.api.workflowservice.v1.PollActivityTaskQueueResponse activity_tasks = 2;
   int64 reset_history_event_id = 3;
   temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse new_workflow_task = 4;
+  repeated temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.AdoptedActivityTask adopted_activity_tasks = 5;
 }
 
 message RespondWorkflowTaskFailedRequest {

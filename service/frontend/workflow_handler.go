@@ -1235,6 +1235,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
 		PollerScalingDecision:      matchingResp.PollerScalingDecision,
+		LocalWorkflowExecution:     matchingResp.GetLocalWorkflowExecution(),
 	}, nil
 }
 
@@ -1293,9 +1294,10 @@ func (wh *WorkflowHandler) RespondWorkflowTaskCompleted(
 	}
 
 	return &workflowservice.RespondWorkflowTaskCompletedResponse{
-		WorkflowTask:        response.NewWorkflowTask,
-		ActivityTasks:       response.ActivityTasks,
-		ResetHistoryEventId: response.ResetHistoryEventId,
+		WorkflowTask:         response.GetNewWorkflowTask(),
+		ActivityTasks:        response.ActivityTasks,
+		ResetHistoryEventId:  response.ResetHistoryEventId,
+		AdoptedActivityTasks: response.AdoptedActivityTasks,
 	}, nil
 }
 

@@ -120,6 +120,8 @@ message WorkflowExecutionInfo {
   // (-- api-linter: core::0140::prepositions=disabled
   //     aip.dev/not-precedent: "since" is needed here. --)
   int32 workflow_task_attempts_since_last_success = 111;
+  // The local execution offer for the current started Workflow Task attempt.
+  bool workflow_task_local_workflow_execution = 122;
 
   bool cancel_requested = 29;
   string cancel_request_id = 32;

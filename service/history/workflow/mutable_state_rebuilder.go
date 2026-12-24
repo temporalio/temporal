@@ -272,6 +272,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				attributes.GetWorkerVersion(),
 				attributes.GetBuildIdRedirectCounter(),
 				attributes.GetSuggestContinueAsNewReasons(),
+				attributes.GetLocalWorkflowExecution(),
 			)
 			if err != nil {
 				return nil, err

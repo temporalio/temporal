@@ -1173,6 +1173,10 @@ func (ms *MutableStateImpl) SetHistoryBuilder(hBuilder *historybuilder.HistoryBu
 	ms.hBuilder = hBuilder
 }
 
+func (ms *MutableStateImpl) WithLocalExecutionHistoryEvents(eventTime time.Time, record func() error) error {
+	return ms.hBuilder.WithLocalExecutionHistoryEvents(eventTime, record)
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,
@@ -4076,10 +4080,11 @@ func (ms *MutableStateImpl) ApplyWorkflowTaskStartedEvent(
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
+	localWorkflowExecution bool,
 ) (*historyi.WorkflowTaskInfo, error) {
 	return ms.workflowTaskManager.ApplyWorkflowTaskStartedEvent(workflowTask, version, scheduledEventID,
 		startedEventID, requestID, timestamp, suggestContinueAsNew, historySizeBytes, versioningStamp, redirectCounter,
-		suggestContinueAsNewReasons)
+		suggestContinueAsNewReasons, localWorkflowExecution)
 }
 
 // TODO (alex-update): 	Transient needs to be renamed to "TransientOrSpeculative"
@@ -7280,6 +7285,22 @@ func (ms *MutableStateImpl) RetryActivity(
 	ai *persistencespb.ActivityInfo,
 	activityFailure *failurepb.Failure,
 ) (enumspb.RetryState, error) {
+	return ms.retryActivity(ai, activityFailure, time.Time{})
+}
+
+func (ms *MutableStateImpl) RetryLocalExecutionActivity(
+	ai *persistencespb.ActivityInfo,
+	activityFailure *failurepb.Failure,
+	failureTime time.Time,
+) (enumspb.RetryState, error) {
+	return ms.retryActivity(ai, activityFailure, failureTime)
+}
+
+func (ms *MutableStateImpl) retryActivity(
+	ai *persistencespb.ActivityInfo,
+	activityFailure *failurepb.Failure,
+	failureTime time.Time,
+) (enumspb.RetryState, error) {
 	opTag := tag.WorkflowActionActivityTaskRetry
 	if err := ms.checkMutability(opTag); err != nil {
 		return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
@@ -7346,9 +7367,11 @@ func (ms *MutableStateImpl) RetryActivity(
 		retryMaxInterval = durationpb.New(*delay)
 	}
 
-	now := ms.timeSource.Now().In(time.UTC)
+	if failureTime.IsZero() {
+		failureTime = ms.Now().UTC()
+	}
 	retryBackoff, retryState := nextBackoffInterval(
-		ms.timeSource.Now().In(time.UTC),
+		failureTime,
 		ai.Attempt,
 		ai.RetryMaximumAttempts,
 		ai.RetryInitialInterval,
@@ -7362,7 +7385,7 @@ func (ms *MutableStateImpl) RetryActivity(
 	}
 
 	err := ms.updateActivityInfoForRetries(ai,
-		now.Add(retryBackoff),
+		failureTime.Add(retryBackoff),
 		ai.Attempt+1,
 		activityFailure)
 	if err != nil {
@@ -10368,6 +10391,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			SuggestContinueAsNew:        incoming.WorkflowTaskSuggestContinueAsNew,
 			SuggestContinueAsNewReasons: incoming.WorkflowTaskSuggestContinueAsNewReasons,
 			HistorySizeBytes:            incoming.WorkflowTaskHistorySizeBytes,
+			LocalWorkflowExecution:      incoming.WorkflowTaskLocalWorkflowExecution,
 			BuildId:                     incoming.WorkflowTaskBuildId,
 			BuildIdRedirectCounter:      incoming.WorkflowTaskBuildIdRedirectCounter,
 		})
@@ -10406,6 +10430,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskSuggestContinueAsNew,
 			&info.WorkflowTaskSuggestContinueAsNewReasons,
 			&info.WorkflowTaskHistorySizeBytes,
+			&info.WorkflowTaskLocalWorkflowExecution,
 			&info.WorkflowTaskBuildId,
 			&info.WorkflowTaskBuildIdRedirectCounter,
 			&info.VersionHistories,
