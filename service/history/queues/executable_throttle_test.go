@@ -20,22 +20,17 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-// ThrottleKeyOf exposes the budget a task is parked on to the queues_test package, which
-// asserts it but cannot reach the field.
-func ThrottleKeyOf(e Executable) ThrottleKey {
-	return e.(*executableImpl).throttleKey
+func ThrottleCauseOf(e Executable) enumspb.ResourceExhaustedCause {
+	return e.(*executableImpl).throttleCause
 }
 
 func newThrottleTestExecutable(ctrl *gomock.Controller, state *ThrottleState) *executableImpl {
 	task := tasks.NewMockTask(ctrl)
 	task.EXPECT().GetNamespaceID().Return("ns-1-id").AnyTimes()
-	registry := namespace.NewMockRegistry(ctrl)
-	registry.EXPECT().GetNamespaceName(namespace.ID("ns-1-id")).Return(namespace.Name("ns-1"), nil).AnyTimes()
 	return &executableImpl{
 		Task:                task,
 		priority:            ctasks.PriorityHigh,
 		throttleState:       state,
-		namespaceRegistry:   registry,
 		chasmMetricsHandler: metrics.NoopMetricsHandler,
 	}
 }
@@ -51,8 +46,8 @@ func TestExecutable_RejectionUnderAnotherBudgetChargesTheIssuingClass(t *testing
 		enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
-	issuing := NewThrottleKey(enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, "ns-1")
-	require.Equal(t, issuing, e.throttleKey)
+	issuing := apsKey("ns-1-id")
+	require.Equal(t, issuing.Cause, e.throttleCause)
 
 	// ...and the rescheduler then releases it from that class.
 	allowed, _ := state.Admit(issuing)
@@ -79,8 +74,8 @@ func TestExecutable_BusyWorkflowDoesNotChargeTheIssuingClass(t *testing.T) {
 		enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
-	issuing := NewThrottleKey(enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, "ns-1")
-	require.Equal(t, issuing, e.throttleKey)
+	issuing := apsKey("ns-1-id")
+	require.Equal(t, issuing.Cause, e.throttleCause)
 
 	// ...and the rescheduler then releases it from that class.
 	allowed, _ := state.Admit(issuing)
@@ -109,27 +104,25 @@ func TestExecutable_DoesNotClassifyWhileTheControllerIsOff(t *testing.T) {
 		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
 	)
 
-	require.Equal(t, ThrottleKey{}, e.throttleKey)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, e.throttleCause)
 	require.Zero(t, throttleLen(state))
 }
 
-// A namespace the registry cannot name has no budget to pace against.
-func TestExecutable_UnresolvedNamespaceStaysUngoverned(t *testing.T) {
+func TestExecutableClassifiesByNamespaceIDWithoutName(t *testing.T) {
+	t.Parallel()
 	ctrl := gomock.NewController(t)
 	state, _ := newTestThrottleState(defaultThrottleOverrides())
 	e := newThrottleTestExecutable(ctrl, state)
-	registry := namespace.NewMockRegistry(ctrl)
-	registry.EXPECT().GetNamespaceName(gomock.Any()).
-		Return(namespace.EmptyName, serviceerror.NewNamespaceNotFound("ns-1-id")).AnyTimes()
-	e.namespaceRegistry = registry
 
-	e.reportThrottle(
-		enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT,
-		enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
-	)
+	key := apsKey("ns-1-id")
+	require.True(t, admitOK(state, key))
+	e.SetThrottleAdmitted(true)
+	e.throttleCause = key.Cause
 
-	require.Equal(t, ThrottleKey{}, e.throttleKey)
-	require.Zero(t, throttleLen(state))
+	e.reportThrottle(key.Cause, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE)
+
+	_, rejections := throttleCounters(state, key)
+	require.Equal(t, int64(1), rejections)
 }
 
 func newOutboundTestExecutable(t *testing.T, timeSource clock.TimeSource, source, destination, group string) (*executableImpl, *MockExecutor) {
@@ -155,10 +148,6 @@ func newOutboundTestExecutable(t *testing.T, timeSource clock.TimeSource, source
 	return executable.(*executableImpl), executor
 }
 
-func outboundTestChannel(e Executable) TaskChannelKey {
-	return TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
-}
-
 func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 	t.Parallel()
 	options := defaultThrottleOverrides()
@@ -166,8 +155,7 @@ func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 	state, timeSource := newTestThrottleState(options)
 	timeSource.Advance(time.Second)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	scheduler.EXPECT().TaskChannelKeyFn().Return(outboundTestChannel).AnyTimes()
-	rescheduler := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	executable, executor := newOutboundTestExecutable(t, timeSource, "caller", "endpoint", "invocation")
 	executable.throttleState = state
 	executable.scheduler, executable.rescheduler = scheduler, rescheduler
@@ -199,11 +187,8 @@ func TestOutboundCallerRPSRetainsTaskAndPacesRetries(t *testing.T) {
 			require.Zero(t, rescheduler.Len())
 		}
 	}
-	key := executable.throttleKey
-	require.Equal(t, ThrottleKey{
-		Cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
-		NamespaceName: "caller-name", Destination: "endpoint",
-	}, key)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, executable.throttleCause)
+	key := NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint")
 	releases, rejections := throttleCounters(state, key)
 	require.Equal(t, int64(1), releases)
 	require.Equal(t, int64(1), rejections)

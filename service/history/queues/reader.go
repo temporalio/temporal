@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -519,7 +520,7 @@ func (r *ReaderImpl) submit(
 	// task fire time backward. Need to account for that when submitting the task.
 	fireTime := executable.GetKey().FireTime.Add(common.ScheduledTaskMinPrecision)
 	if now.Before(fireTime) {
-		r.rescheduler.Add(executable, fireTime, ThrottleKey{})
+		r.rescheduler.Add(executable, fireTime, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED)
 		return
 	}
 

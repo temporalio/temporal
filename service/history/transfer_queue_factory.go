@@ -126,6 +126,7 @@ func (f *transferQueueFactory) CreateQueue(
 
 	rescheduler := queues.NewRescheduler(
 		shardScheduler,
+		queues.RescheduleKeyFn,
 		shardContext.GetTimeSource(),
 		logger,
 		metricsHandler,

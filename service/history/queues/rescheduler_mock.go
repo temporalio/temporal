@@ -13,6 +13,7 @@ import (
 	reflect "reflect"
 	time "time"
 
+	enums "go.temporal.io/api/enums/v1"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -41,15 +42,15 @@ func (m *MockRescheduler) EXPECT() *MockReschedulerMockRecorder {
 }
 
 // Add mocks base method.
-func (m *MockRescheduler) Add(task Executable, rescheduleTime time.Time, throttleKey ThrottleKey) {
+func (m *MockRescheduler) Add(task Executable, rescheduleTime time.Time, throttleCause enums.ResourceExhaustedCause) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Add", task, rescheduleTime, throttleKey)
+	m.ctrl.Call(m, "Add", task, rescheduleTime, throttleCause)
 }
 
 // Add indicates an expected call of Add.
-func (mr *MockReschedulerMockRecorder) Add(task, rescheduleTime, throttleKey any) *gomock.Call {
+func (mr *MockReschedulerMockRecorder) Add(task, rescheduleTime, throttleCause any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Add", reflect.TypeOf((*MockRescheduler)(nil).Add), task, rescheduleTime, throttleKey)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Add", reflect.TypeOf((*MockRescheduler)(nil).Add), task, rescheduleTime, throttleCause)
 }
 
 // Len mocks base method.

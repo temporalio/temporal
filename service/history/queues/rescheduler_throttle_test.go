@@ -59,12 +59,10 @@ func newTestRescheduler(
 	t.Helper()
 
 	scheduler := NewMockScheduler(ctrl)
-	scheduler.EXPECT().TaskChannelKeyFn().Return(
-		func(e Executable) TaskChannelKey { return TaskChannelKey{NamespaceID: e.GetNamespaceID()} },
-	).AnyTimes()
 
 	r := NewRescheduler(
 		scheduler,
+		func(e Executable) RescheduleKey { return RescheduleKey{NamespaceID: e.GetNamespaceID()} },
 		timeSource,
 		log.NewTestLogger(),
 		metrics.NoopMetricsHandler,
@@ -77,15 +75,15 @@ func newTestRescheduler(
 
 // addThrottled parks a task the way the executable does: with the class it last failed under.
 func addThrottled(r *reschedulerImpl, e *throttledExecutable, at time.Time) {
-	key := ThrottleKey{}
+	cause := enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED
 	if e.known {
-		key = e.key
+		cause = e.key.Cause
 	}
-	r.Add(e, at, key)
+	r.Add(e, at, cause)
 }
 
-func apsKey(namespaceName namespace.Name) ThrottleKey {
-	return NewThrottleKey(enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, namespaceName)
+func apsKey(namespaceID namespace.ID) ThrottleKey {
+	return NewThrottleKey(namespaceID, enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, "")
 }
 
 func TestReschedule_ThrottledClassDoesNotBlockHealthyClass(t *testing.T) {
@@ -280,10 +278,7 @@ func TestReschedule_HighPriorityGetsBudgetFirst(t *testing.T) {
 	timeSource.Update(now)
 
 	scheduler := NewMockScheduler(ctrl)
-	scheduler.EXPECT().TaskChannelKeyFn().Return(func(e Executable) TaskChannelKey {
-		return TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
-	}).AnyTimes()
-	r := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	r := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	r.timerGate = &recordingGate{fireCh: make(chan struct{}, 1)}
 
 	key := apsKey("ns-1")
@@ -349,10 +344,7 @@ func TestReschedule_ControllerOffDrainsEveryPriority(t *testing.T) {
 	timeSource.Update(now)
 
 	scheduler := NewMockScheduler(ctrl)
-	scheduler.EXPECT().TaskChannelKeyFn().Return(func(e Executable) TaskChannelKey {
-		return TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: e.GetPriority()}
-	}).AnyTimes()
-	r := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	r := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	r.timerGate = &recordingGate{fireCh: make(chan struct{}, 1)}
 
 	// Parked under a budget, but the controller is off, so nothing is gated.
@@ -389,10 +381,11 @@ func TestReschedule_NilControllerStillDispatchesClassedWork(t *testing.T) {
 	timeSource.Update(now)
 
 	scheduler := NewMockScheduler(ctrl)
-	scheduler.EXPECT().TaskChannelKeyFn().Return(
-		func(e Executable) TaskChannelKey { return TaskChannelKey{NamespaceID: e.GetNamespaceID()} },
-	).AnyTimes()
-	r := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, nil)
+	r := NewRescheduler(
+		scheduler,
+		func(e Executable) RescheduleKey { return RescheduleKey{NamespaceID: e.GetNamespaceID()} },
+		timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, nil,
+	)
 	r.timerGate = &recordingGate{fireCh: make(chan struct{}, 1)}
 
 	e := newThrottledExecutable(ctrl, apsKey("ns-1"), true)
@@ -401,7 +394,7 @@ func TestReschedule_NilControllerStillDispatchesClassedWork(t *testing.T) {
 	r.Lock()
 	require.Len(t, r.pqMap, 1)
 	for key := range r.pqMap {
-		require.NotEqual(t, ThrottleKey{}, key.Throttle, "the class key must carry the cause")
+		require.NotEqual(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, key.ThrottleCause, "the class key must carry the cause")
 	}
 	r.Unlock()
 
@@ -411,8 +404,7 @@ func TestReschedule_NilControllerStillDispatchesClassedWork(t *testing.T) {
 	require.False(t, e.admitted, "a task the controller never metered must not be marked")
 }
 
-// A priority PriorityOrder does not name must still drain. Without the trailing band its
-// tasks sit in the queue forever, which is how TaskChannelKeyFn returning a zero key hangs.
+// Tasks with priorities outside PriorityOrder still need to drain.
 func TestReschedule_UnnamedPriorityStillDrains(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	state, stateClock := newTestThrottleState(defaultThrottleOverrides())
@@ -424,10 +416,13 @@ func TestReschedule_UnnamedPriorityStillDrains(t *testing.T) {
 	require.NotContains(t, ctasks.PriorityName, unnamed)
 
 	scheduler := NewMockScheduler(ctrl)
-	scheduler.EXPECT().TaskChannelKeyFn().Return(func(e Executable) TaskChannelKey {
-		return TaskChannelKey{NamespaceID: e.GetNamespaceID(), Priority: unnamed}
-	}).AnyTimes()
-	r := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	r := NewRescheduler(
+		scheduler,
+		func(e Executable) RescheduleKey {
+			return RescheduleKey{NamespaceID: e.GetNamespaceID(), Priority: unnamed}
+		},
+		timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state,
+	)
 	r.timerGate = &recordingGate{fireCh: make(chan struct{}, 1)}
 
 	e := newThrottledExecutable(ctrl, apsKey("ns-1"), true)
@@ -446,8 +441,7 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 	options.initialRate = 1
 	state, timeSource := newTestThrottleState(options)
 	scheduler := NewMockScheduler(gomock.NewController(t))
-	scheduler.EXPECT().TaskChannelKeyFn().Return(outboundTestChannel)
-	rescheduler := NewRescheduler(scheduler, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
+	rescheduler := NewRescheduler(scheduler, RescheduleKeyFn, timeSource, log.NewTestLogger(), metrics.NoopMetricsHandler, state)
 	for _, identity := range []struct{ source, destination, group string }{
 		{"caller", "endpoint", "nexusoperations.Invocation"},
 		{"caller", "endpoint", "nexusoperations.Cancelation"},
@@ -467,15 +461,12 @@ func TestOutboundCallerRPSBudgetScope(t *testing.T) {
 			executable.Task = task
 		}
 		executable.reportThrottle(enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE)
-		rescheduler.Add(executable, timeSource.Now(), executable.throttleKey)
+		rescheduler.Add(executable, timeSource.Now(), executable.throttleCause)
 		if identity.source != "caller" || identity.destination != "endpoint" {
 			scheduler.EXPECT().TrySubmit(executable).Return(true)
 		}
 	}
-	require.True(t, admitOK(state, ThrottleKey{
-		Cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
-		NamespaceName: "caller-name", Destination: "endpoint",
-	}))
+	require.True(t, admitOK(state, NewThrottleKey("caller", enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT, "endpoint")))
 	rescheduler.reschedule()
 	require.Equal(t, 3, rescheduler.Len())
 	for remaining := 2; remaining >= 0; remaining-- {

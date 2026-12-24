@@ -98,6 +98,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 
 	rescheduler := queues.NewRescheduler(
 		shardScheduler,
+		queues.RescheduleKeyFn,
 		shard.GetTimeSource(),
 		logger,
 		metricsHandler,

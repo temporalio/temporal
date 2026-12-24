@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/callbacks"
 	commonlinks "go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/softassert"
@@ -713,7 +714,7 @@ func (o *Operation) DestinationThrottled(ctx chasm.Context) bool {
 	//nolint:revive // unchecked-type-assertion: intentional panic on missing context value
 	opCtx := ctx.Value(OperationContextKey).(*OperationContext)
 	return opCtx.DestinationThrottled != nil &&
-		opCtx.DestinationThrottled(ctx.NamespaceEntry().Name(), taskDestination(o.Endpoint))
+		opCtx.DestinationThrottled(namespace.ID(ctx.ExecutionKey().NamespaceID), taskDestination(o.Endpoint))
 }
 
 func (o *Operation) buildExecutionInfo(ctx chasm.Context) *nexuspb.NexusOperationExecutionInfo {
