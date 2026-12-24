@@ -3257,8 +3257,8 @@ func getSessionWorkerQueuesDrainer(
 				},
 			})
 			cancel()
-			// Known limitation: a failed drain is not retried, so tasks already queued for this worker wait until their
-			// workflow's run timeout. To be addressed in public preview.
+			// Known limitation: the client retries a transient error at most once. If the drain still fails, tasks already
+			// queued for this worker wait until their workflow's run timeout. To be addressed in public preview.
 			if err != nil {
 				logger.Warn("Failed to drain the queue of an expired multi-session worker",
 					tag.WorkflowNamespaceID(nsID.String()), tag.TaskQueueName(workerQueue), tag.Error(err))

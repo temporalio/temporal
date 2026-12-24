@@ -233,7 +233,7 @@ func WorkersRegistryProvider(
 	metricsHandler metrics.Handler,
 	serviceConfig *Config,
 	eventLogger otellog.Logger,
-	matchingClient resource.MatchingRawClient,
+	matchingClient resource.MatchingClient,
 	logger log.Logger,
 ) workers.Registry {
 	return workers.NewRegistry(lc, workers.RegistryParams{
