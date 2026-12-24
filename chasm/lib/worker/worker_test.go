@@ -116,26 +116,6 @@ func TestReplicatedNamespaceHeartbeatOnlyRenewsLease(t *testing.T) {
 	require.Len(t, ctx.Tasks, 1)
 }
 
-func TestWorkerBindingByteLimit(t *testing.T) {
-	t.Parallel()
-	tree := newTestTree(t)
-	heartbeatContext := &chasm.MockMutableContext{}
-	configureHeartbeatContext(t, heartbeatContext)
-	tree.backend.HandleGetNamespaceEntry = heartbeatContext.HandleNamespaceEntry
-	config := heartbeatContext.GoCtx.Value(configContextKey{}).(*Config)
-	config.MaxBindingBytesPerWorker = func(string) int { return 4 }
-	ctx := chasm.NewMutableContext(heartbeatContext.GoCtx, tree.root)
-	component, err := tree.root.Component(ctx, chasm.ComponentRef{})
-	require.NoError(t, err)
-	req := newGroupHeartbeatRequest("group", "worker")
-	req.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: 1}
-	reportBindings(req.FrontendRequest.WorkerHeartbeat[0], &workerpb.TaskBinding{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: []byte("abc")})
-	response, err := component.(*WorkerGroup).recordHeartbeat(ctx, req)
-	require.ErrorAs(t, err, new(*serviceerror.ResourceExhausted))
-	require.Nil(t, response)
-	require.Zero(t, component.(*WorkerGroup).GetAcceptedHeartbeatVersion())
-}
-
 func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) {
 	t.Helper()
 	const namespaceName = "test-namespace"
@@ -143,7 +123,6 @@ func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) {
 		return namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: namespaceName}, nil, "active")
 	}
 	config := &Config{
-		MaxBindingBytesPerWorker: func(string) int { return 1 << 20 },
 		MinHeartbeatTimeout: func(ns string) time.Duration {
 			require.Equal(t, namespaceName, ns)
 			return time.Minute

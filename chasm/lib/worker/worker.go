@@ -17,7 +17,6 @@ import (
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common/namespace"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -143,9 +142,6 @@ func (g *WorkerGroup) recordHeartbeat(
 	if err := g.applyActivityBindings(ctx, mutations); err != nil {
 		return nil, err
 	}
-	if err := g.checkBindingSizes(ctx, mutations, config.MaxBindingBytesPerWorker(ns.Name().String())); err != nil {
-		return nil, err
-	}
 	if version != nil {
 		// The report is cumulative from the SDK's last ACK, which may lag the server's version.
 		if len(g.GetHeartbeatAckKey()) == 0 {
@@ -157,29 +153,6 @@ func (g *WorkerGroup) recordHeartbeat(
 		response.AckToken = bytes.Clone(g.GetHeartbeatAckToken())
 	}
 	return response, nil
-}
-
-// Only workers touched by this report can have grown.
-func (g *WorkerGroup) checkBindingSizes(ctx chasm.Context, mutations map[string]set.Mutation[string], limit int) error {
-	for key := range mutations {
-		field, exists := g.ActivitySets[key]
-		if !exists {
-			continue
-		}
-		keys, err := field.Get(ctx).Read(ctx)
-		if err != nil {
-			return err
-		}
-		var size int
-		for _, token := range keys {
-			size += protowire.SizeTag(1) + protowire.SizeBytes(len(token))
-		}
-		if size > limit {
-			return serviceerror.NewResourceExhaustedf(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_STORAGE_LIMIT,
-				"activity bindings for one worker (%d bytes) exceed the %d-byte limit", size, limit)
-		}
-	}
-	return nil
 }
 
 func heartbeatReplay(state *workerstatepb.WorkerGroupState, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {

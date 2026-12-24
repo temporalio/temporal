@@ -230,9 +230,8 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 	t.Helper()
 	h := newHandler()
 	config := &Config{
-		MaxBindingBytesPerWorker: func(string) int { return 1 << 20 },
-		MinHeartbeatTimeout:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
-		GroupRetention:           dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
+		MinHeartbeatTimeout: dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
+		GroupRetention:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
