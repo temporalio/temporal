@@ -359,32 +359,23 @@ func GetEffectiveVersioningBehavior(versioningInfo *workflowpb.WorkflowExecution
 		return enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED
 	} else if t := versioningInfo.GetVersionTransition(); t != nil {
 		return enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE
-	}
-	return getVersioningBehaviorIgnoringTransition(versioningInfo)
-}
-
-// getVersioningBehaviorIgnoringTransition returns the current behavior as if there were no ongoing transition.
-func getVersioningBehaviorIgnoringTransition(versioningInfo *workflowpb.WorkflowExecutionVersioningInfo) enumspb.VersioningBehavior {
-	if override := versioningInfo.GetVersioningOverride(); override != nil {
+	} else if override := versioningInfo.GetVersioningOverride(); override != nil {
 		return worker_versioning.ExtractVersioningBehaviorFromOverride(override)
 	}
 	return versioningInfo.GetBehavior()
 }
 
-// OverrideChangesVersioning returns true if an override update moves the workflow to another version or behavior. before
-// and after must differ only in their versioning override, and both must still hold the ongoing transition, if any.
-func OverrideChangesVersioning(before, after *workflowpb.WorkflowExecutionVersioningInfo) bool {
-	if !GetEffectiveDeployment(before).Equal(GetEffectiveDeployment(after)) ||
-		GetEffectiveVersioningBehavior(before) != GetEffectiveVersioningBehavior(after) {
-		return true
+// EndTransitionIfPinned removes the ongoing transition if the workflow is pinned, by its override or its own behavior. Call
+// it after an override update: the effective deployment and behavior ignore the override as long as there is a transition.
+func EndTransitionIfPinned(versioningInfo *workflowpb.WorkflowExecutionVersioningInfo) {
+	behavior := versioningInfo.GetBehavior()
+	if override := versioningInfo.GetVersioningOverride(); override != nil {
+		behavior = worker_versioning.ExtractVersioningBehaviorFromOverride(override)
 	}
-	// During a transition the effective deployment and behavior are the transition's, so they do not show that the
-	// workflow is now pinned. Pinning ends the transition. An update of other options, such as priority, applies the
-	// same override again and must not end it.
-	inTransition := after.GetVersionTransition() != nil || after.GetDeploymentTransition() != nil //nolint:staticcheck // SA1019: worker versioning v0.30
-	return inTransition &&
-		!proto.Equal(before.GetVersioningOverride(), after.GetVersioningOverride()) &&
-		getVersioningBehaviorIgnoringTransition(after) == enumspb.VERSIONING_BEHAVIOR_PINNED
+	if behavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
+		versioningInfo.DeploymentTransition = nil //nolint:staticcheck // SA1019: worker versioning v0.30
+		versioningInfo.VersionTransition = nil
+	}
 }
 
 // ShouldReapplyEvent returns true if the event should be reapplied to the workflow execution.
