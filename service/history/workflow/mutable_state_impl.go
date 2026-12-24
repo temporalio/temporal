@@ -10725,10 +10725,11 @@ func (ms *MutableStateImpl) GetShouldUseRampingVersion() bool {
 type activityRescheduleReason int
 
 const (
-	// activityRescheduleForDeploymentTransition reissues every activity that is not started.
+	// activityRescheduleForDeploymentTransition reissues every activity that is not started. An activity scheduled in the
+	// future, such as a retry in backoff, keeps its schedule time and gets a new timer.
 	activityRescheduleForDeploymentTransition activityRescheduleReason = iota
-	// activityRescheduleForSessionMove reissues only ready workflow-session activities, so they follow the session
-	// location. Their schedule time and timers are unchanged.
+	// activityRescheduleForSessionMove does the same for workflow-session activities that are not paused, so they follow the
+	// session location. Their schedule time is unchanged.
 	activityRescheduleForSessionMove
 )
 
@@ -10741,37 +10742,38 @@ func (ms *MutableStateImpl) reschedulePendingActivities(reason activityReschedul
 	}
 	for _, ai := range ms.GetPendingActivityInfos() {
 		if ai.StartedEventId != common.EmptyEventID {
-			// TODO: skip task generation also when activity is in backoff period
 			// activity already started
 			continue
 		}
-		// A session move reissues only ready workflow-session activities.
+		// A session move reissues only workflow-session activities.
 		// Skipped activities are dispatched later to the worker the workflow is bound to at that time:
 		//   - not a workflow-session activity: routed by its own task queue, and not dealt with here
 		//   - paused: unpause dispatches it to the new current location.
-		//   - in retry backoff: its retry timer dispatches it to the new current location. Only retries back off; a first
-		//     attempt with a future ScheduledTime (shifted by a deployment transition) is ready and is reissued.
 		//
 		// TODO (Shivam): Stale session activity copies left on the previous sticky queue are never
 		// collected when the activity has no schedule-to-start timeout, since the task queue scavenger
 		// only deletes expired tasks. Bound their expiry in Matching or scavenge abandoned session queues.
 		if reason == activityRescheduleForSessionMove &&
-			(ai.GetSessionState().GetWorkflowSession() == nil || ai.GetPaused() ||
-				(ai.GetAttempt() > 1 && ai.GetScheduledTime().AsTime().After(ms.Now()))) {
+			(ai.GetSessionState().GetWorkflowSession() == nil || ai.GetPaused()) {
 			continue
 		}
+		// A retry in backoff, or a reset or unpaused activity with jitter, is sent by a timer at its scheduled time.
+		waitsForTimer := ai.GetScheduledTime().AsTime().After(ms.Now())
 
 		// need to update stamp so the passive side regenerate the task
 		err := ms.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, state historyi.MutableState) error {
 			info.Stamp++
 			switch reason {
 			case activityRescheduleForDeploymentTransition:
+				if waitsForTimer {
+					return nil
+				}
 				// Updating scheduled time because we don't want the time spent on the transition wft to
 				// be considered in the schedule-to-start latency calculation.
 				// This is specifically needed for the cases that the activity is blocked not because of a
 				// backlog but because of an ongoing transition. See ActivityStartDuringTransition error usage.
-
-				info.ScheduledTime = timestamppb.New(info.ScheduledTime.AsTime().Add(wftScheduleToClose))
+				// Cap it at the current time: an activity scheduled in the future is treated as waiting for its timer.
+				info.ScheduledTime = timestamppb.New(util.MinTime(info.ScheduledTime.AsTime().Add(wftScheduleToClose), ms.Now()))
 				// This ensures the schedule to start timer task is regenerate so we don't miss the timout.
 				info.TimerTaskStatus &^= TimerTaskStatusCreatedScheduleToStart
 			case activityRescheduleForSessionMove:
@@ -10784,12 +10786,16 @@ func (ms *MutableStateImpl) reschedulePendingActivities(reason activityReschedul
 		if err != nil {
 			return err
 		}
-		if reason == activityRescheduleForSessionMove && WaitsForSessionBinding(ms, ai) {
+		switch {
+		case waitsForTimer:
+			// The new stamp made the pending timer obsolete.
+			err = ms.taskGenerator.GenerateActivityRetryTasks(ai)
+		case reason == activityRescheduleForSessionMove && WaitsForSessionBinding(ms, ai):
 			// Unbound: the new stamp only invalidates the queued copies; the next binding reissues the activity.
-			continue
+		default:
+			// we only need to resend the activities to matching, no need to update timer tasks.
+			err = ms.taskGenerator.GenerateActivityTasks(ai.ScheduledEventId)
 		}
-		// we only need to resend the activities to matching, no need to update timer tasks.
-		err = ms.taskGenerator.GenerateActivityTasks(ai.ScheduledEventId)
 		if err != nil {
 			return err
 		}

@@ -1488,6 +1488,33 @@ func (s *WorkflowSessionVersioningSuite) TestVersioningOverrideReleasesBinding()
 }
 
 /*
+TestVersioningOverrideDuringActivityRetryBackoff tests that a session activity keeps its retry when a versioning override
+unbinds the workflow during the retry backoff:
+ 1. Worker A binds the session and fails the session activity, which backs off.
+ 2. An auto-upgrade override unbinds the workflow, and session worker B binds it before the backoff ends.
+ 3. B gets the retry on its sticky queue.
+*/
+func (s *WorkflowSessionVersioningSuite) TestVersioningOverrideDuringActivityRetryBackoff() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
+	command := e.scheduleSessionActivity("session-activity")
+	command.GetScheduleActivityTaskCommandAttributes().RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(8 * time.Second)}
+	e.registerStickyActivityPoller("A")
+	e.registerStickyPoller("A")
+	e.bindToAWith(5*time.Second, command)
+	s.Equal(int32(1), e.failActivityAs("A", e.stickyQueue("A")).GetAttempt())
+
+	s.NoError(updateVersioningOverride(s.T(), e.env, e.tv.WorkflowExecution(), autoUpgradeOverride()))
+	e.requireBoundTo("")
+	// B is alive on its activity queue, so the retry pushed to it does not unbind the workflow.
+	e.registerStickyActivityPoller("B")
+	e.signal()
+	e.completeOn("B", e.tv.TaskQueue(), 10*time.Second)
+	e.requireBoundTo("B")
+
+	s.Equal(int32(2), e.completeActivityAs("B", e.stickyQueue("B")).GetAttempt())
+}
+
+/*
 TestWorkflowSessionRejectsResetStickyTaskQueue tests that resetting the sticky queue does not release a multi-session
 binding:
  1. Worker A binds the session and is alive on its sticky queue.

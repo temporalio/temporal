@@ -4623,6 +4623,46 @@ func (s *Versioning3Suite) TestVersionedQueueUnload() {
 	env.validateBacklogCount(s, tv1, tqTypeWf, 0)
 }
 
+// TestOverrideDuringActivityRetryBackoff verifies that a pin during an activity's retry backoff sends the retry to the
+// pinned version, and not before the backoff ends.
+func (s *Versioning3Suite) TestOverrideDuringActivityRetryBackoff() {
+	env := s.setupEnv()
+	const backoff = 5 * time.Second
+
+	tv1 := env.Tv().WithBuildIDNumber(1)
+	tv2 := tv1.WithBuildIDNumber(2)
+
+	env.setTaskQueueRouting(s, tv1, 1, tv1, nil, tv2)
+	env.startWorkflow(s, tv1, nil)
+	env.pollWftAndHandle(s, tv1, false, nil,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.NotNil(task)
+			response := env.respondWftWithActivities(tv1, tv1, false, vbUnpinned, "activity")
+			activity := response.GetCommands()[0].GetScheduleActivityTaskCommandAttributes()
+			activity.ScheduleToCloseTimeout = durationpb.New(time.Minute)
+			activity.ScheduleToStartTimeout = durationpb.New(time.Minute)
+			activity.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(backoff)}
+			return response, nil
+		})
+
+	var failedAt time.Time
+	env.pollActivityAndHandle(s, tv1, nil,
+		func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+			s.NotNil(task)
+			failedAt = time.Now()
+			return nil, errors.New("intentional activity failure")
+		})
+	env.updateVersioningOverride(s, tv1.WorkflowExecution(), s.makePinnedOverride(tv2))
+
+	env.pollActivityAndHandle(s, tv2, nil,
+		func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+			s.NotNil(task)
+			s.Equal(int32(2), task.GetAttempt())
+			s.GreaterOrEqual(time.Since(failedAt), backoff)
+			return env.respondActivity(), nil
+		})
+}
+
 func (s *Versioning3Suite) TestTransitionDuringTransientTask_WithoutSignal() {
 	env := s.setupEnv(
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
