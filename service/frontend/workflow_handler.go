@@ -1235,7 +1235,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
 		PollerScalingDecision:      matchingResp.PollerScalingDecision,
-		LocalTimersAndActivities:   matchingResp.GetLocalTimersAndActivities(),
+		LocalWorkflowExecution:     matchingResp.GetLocalWorkflowExecution(),
 	}, nil
 }
 

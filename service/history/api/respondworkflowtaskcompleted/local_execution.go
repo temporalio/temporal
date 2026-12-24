@@ -78,8 +78,8 @@ func (handler *workflowTaskCompletedHandler) prepareLocalExecution(
 	taskToken []byte,
 	handoffs []*workflowservice.LocalExecutionActivityHandoff,
 ) error {
-	if !task.LocalTimersAndActivities || handler.mutableState.IsWorkflowExecutionStatusPaused() {
-		return handler.badLocalExecution("local timers and Activities are not enabled for this Workflow Task")
+	if !task.LocalWorkflowExecution || handler.mutableState.IsWorkflowExecutionStatusPaused() {
+		return handler.badLocalExecution("local workflow execution is not enabled for this Workflow Task")
 	}
 	if completed.GetWorkflowTaskCompletedEventAttributes() == nil || task.StartedTime.IsZero() {
 		return handler.badLocalExecution("local execution commands require a persisted Workflow Task completion")

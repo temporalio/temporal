@@ -4080,11 +4080,11 @@ func (ms *MutableStateImpl) ApplyWorkflowTaskStartedEvent(
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
-	localTimersAndActivities bool,
+	localWorkflowExecution bool,
 ) (*historyi.WorkflowTaskInfo, error) {
 	return ms.workflowTaskManager.ApplyWorkflowTaskStartedEvent(workflowTask, version, scheduledEventID,
 		startedEventID, requestID, timestamp, suggestContinueAsNew, historySizeBytes, versioningStamp, redirectCounter,
-		suggestContinueAsNewReasons, localTimersAndActivities)
+		suggestContinueAsNewReasons, localWorkflowExecution)
 }
 
 // TODO (alex-update): 	Transient needs to be renamed to "TransientOrSpeculative"
@@ -10391,7 +10391,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			SuggestContinueAsNew:        incoming.WorkflowTaskSuggestContinueAsNew,
 			SuggestContinueAsNewReasons: incoming.WorkflowTaskSuggestContinueAsNewReasons,
 			HistorySizeBytes:            incoming.WorkflowTaskHistorySizeBytes,
-			LocalTimersAndActivities:    incoming.WorkflowTaskLocalTimersAndActivities,
+			LocalWorkflowExecution:      incoming.WorkflowTaskLocalWorkflowExecution,
 			BuildId:                     incoming.WorkflowTaskBuildId,
 			BuildIdRedirectCounter:      incoming.WorkflowTaskBuildIdRedirectCounter,
 		})
@@ -10430,7 +10430,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskSuggestContinueAsNew,
 			&info.WorkflowTaskSuggestContinueAsNewReasons,
 			&info.WorkflowTaskHistorySizeBytes,
-			&info.WorkflowTaskLocalTimersAndActivities,
+			&info.WorkflowTaskLocalWorkflowExecution,
 			&info.WorkflowTaskBuildId,
 			&info.WorkflowTaskBuildIdRedirectCounter,
 			&info.VersionHistories,

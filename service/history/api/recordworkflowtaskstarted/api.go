@@ -507,7 +507,7 @@ func CreateRecordWorkflowTaskStartedResponse(
 		Messages:                   rawResp.Messages,
 		Version:                    rawResp.Version,
 		NextPageToken:              rawResp.NextPageToken,
-		LocalTimersAndActivities:   rawResp.GetLocalTimersAndActivities(),
+		LocalWorkflowExecution:     rawResp.GetLocalWorkflowExecution(),
 	}, nil
 }
 
@@ -541,7 +541,7 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	response.StartedTime = timestamppb.New(workflowTask.StartedTime)
 	response.Version = workflowTask.Version
 	response.Clock = workflowTask.StartedClock
-	response.LocalTimersAndActivities = workflowTask.LocalTimersAndActivities
+	response.LocalWorkflowExecution = workflowTask.LocalWorkflowExecution
 
 	// TODO (alex-update): Transient needs to be renamed to "TransientOrSpeculative"
 	response.TransientWorkflowTask = ms.GetTransientWorkflowTaskInfo(workflowTask, identity)

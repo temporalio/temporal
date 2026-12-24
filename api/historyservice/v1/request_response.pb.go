@@ -1501,9 +1501,9 @@ type RecordWorkflowTaskStartedResponse struct {
 	RawHistory      *v17.History `protobuf:"bytes,20,opt,name=raw_history,json=rawHistory,proto3" json:"raw_history,omitempty"`
 	RawHistoryBytes [][]byte     `protobuf:"bytes,21,rep,name=raw_history_bytes,json=rawHistoryBytes,proto3" json:"raw_history_bytes,omitempty"`
 	// The local execution offer recorded when this Workflow Task attempt started.
-	LocalTimersAndActivities bool `protobuf:"varint,22,opt,name=local_timers_and_activities,json=localTimersAndActivities,proto3" json:"local_timers_and_activities,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	LocalWorkflowExecution bool `protobuf:"varint,22,opt,name=local_workflow_execution,json=localWorkflowExecution,proto3" json:"local_workflow_execution,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *RecordWorkflowTaskStartedResponse) Reset() {
@@ -1677,9 +1677,9 @@ func (x *RecordWorkflowTaskStartedResponse) GetRawHistoryBytes() [][]byte {
 	return nil
 }
 
-func (x *RecordWorkflowTaskStartedResponse) GetLocalTimersAndActivities() bool {
+func (x *RecordWorkflowTaskStartedResponse) GetLocalWorkflowExecution() bool {
 	if x != nil {
-		return x.LocalTimersAndActivities
+		return x.LocalWorkflowExecution
 	}
 	return false
 }
@@ -1726,11 +1726,11 @@ type RecordWorkflowTaskStartedResponseWithRawHistory struct {
 	// instead of a proto-decoded History. This avoids matching service having to decode history.
 	//
 	// Deprecated: Marked as deprecated in temporal/server/api/historyservice/v1/request_response.proto.
-	RawHistory               [][]byte `protobuf:"bytes,20,rep,name=raw_history,json=rawHistory,proto3" json:"raw_history,omitempty"`
-	RawHistoryBytes          [][]byte `protobuf:"bytes,21,rep,name=raw_history_bytes,json=rawHistoryBytes,proto3" json:"raw_history_bytes,omitempty"`
-	LocalTimersAndActivities bool     `protobuf:"varint,22,opt,name=local_timers_and_activities,json=localTimersAndActivities,proto3" json:"local_timers_and_activities,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	RawHistory             [][]byte `protobuf:"bytes,20,rep,name=raw_history,json=rawHistory,proto3" json:"raw_history,omitempty"`
+	RawHistoryBytes        [][]byte `protobuf:"bytes,21,rep,name=raw_history_bytes,json=rawHistoryBytes,proto3" json:"raw_history_bytes,omitempty"`
+	LocalWorkflowExecution bool     `protobuf:"varint,22,opt,name=local_workflow_execution,json=localWorkflowExecution,proto3" json:"local_workflow_execution,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *RecordWorkflowTaskStartedResponseWithRawHistory) Reset() {
@@ -1904,9 +1904,9 @@ func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetRawHistoryBytes() [
 	return nil
 }
 
-func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetLocalTimersAndActivities() bool {
+func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetLocalWorkflowExecution() bool {
 	if x != nil {
-		return x.LocalTimersAndActivities
+		return x.LocalWorkflowExecution
 	}
 	return false
 }
@@ -11117,7 +11117,8 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x05stamp\x18\v \x01(\x05R\x05stamp\x12A\n" +
 	"\x1dtask_dispatch_revision_number\x18\f \x01(\x03R\x1ataskDispatchRevisionNumber\x12o\n" +
 	"\x19target_deployment_version\x18\r \x01(\v23.temporal.api.deployment.v1.WorkerDeploymentVersionR\x17targetDeploymentVersion\x12H\n" +
-	"\blimiters\x18\x0e \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:$\x92\xc4\x03 *\x1eworkflow_execution.workflow_idJ\x04\b\x04\x10\x05\"\x83\v\n" +
+	"\blimiters\x18\x0e \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:$\x92\xc4\x03 *\x1eworkflow_execution.workflow_idJ\x04\b\x04\x10\x05\"\xfe\n" +
+	"\n" +
 	"!RecordWorkflowTaskStartedResponse\x12I\n" +
 	"\rworkflow_type\x18\x01 \x01(\v2$.temporal.api.common.v1.WorkflowTypeR\fworkflowType\x129\n" +
 	"\x19previous_started_event_id\x18\x02 \x01(\x03R\x16previousStartedEventId\x12,\n" +
@@ -11139,12 +11140,12 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x0fnext_page_token\x18\x13 \x01(\fR\rnextPageToken\x12E\n" +
 	"\vraw_history\x18\x14 \x01(\v2 .temporal.api.history.v1.HistoryB\x02\x18\x01R\n" +
 	"rawHistory\x12*\n" +
-	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x12=\n" +
-	"\x1blocal_timers_and_activities\x18\x16 \x01(\bR\x18localTimersAndActivities\x1a`\n" +
+	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x128\n" +
+	"\x18local_workflow_execution\x18\x16 \x01(\bR\x16localWorkflowExecution\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
 	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\n" +
-	"\x10\v\"\xfd\n" +
+	"\x10\v\"\xf8\n" +
 	"\n" +
 	"/RecordWorkflowTaskStartedResponseWithRawHistory\x12I\n" +
 	"\rworkflow_type\x18\x01 \x01(\v2$.temporal.api.common.v1.WorkflowTypeR\fworkflowType\x129\n" +
@@ -11167,8 +11168,8 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x0fnext_page_token\x18\x13 \x01(\fR\rnextPageToken\x12#\n" +
 	"\vraw_history\x18\x14 \x03(\fB\x02\x18\x01R\n" +
 	"rawHistory\x12*\n" +
-	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x12=\n" +
-	"\x1blocal_timers_and_activities\x18\x16 \x01(\bR\x18localTimersAndActivities\x1a`\n" +
+	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x128\n" +
+	"\x18local_workflow_execution\x18\x16 \x01(\bR\x16localWorkflowExecution\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
 	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\n" +

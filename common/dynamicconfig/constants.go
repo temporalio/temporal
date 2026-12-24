@@ -2132,10 +2132,10 @@ See DynamicRateLimitingParams comments for more details.`,
 		`EnableWorkflowTaskCompletionPagination enables the pagination of RespondWorkflowTaskCompleted requests.
 		When false, paginated requests (the ones with intermediate_page set to true) are rejected.`,
 	)
-	EnableLocalTimersAndActivities = NewNamespaceBoolSetting(
-		"history.enableLocalTimersAndActivities",
+	EnableLocalWorkflowExecution = NewNamespaceBoolSetting(
+		"history.enableLocalWorkflowExecution",
 		false,
-		`EnableLocalTimersAndActivities lets History offer local execution of timers and regular Activities when it starts a Workflow Task.
+		`EnableLocalWorkflowExecution lets History offer local execution of timers and regular Activities when it starts a Workflow Task.
 		Enable it only on unversioned queues that do not depend on Matching to enforce Activity dispatch limits or placement.
 		Disabling it stops new offers without revoking offers for tasks already started.`,
 	)

@@ -1061,7 +1061,7 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 		StartedTime:                matchingResp.StartedTime,
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
-		LocalTimersAndActivities:   matchingResp.GetLocalTimersAndActivities(),
+		LocalWorkflowExecution:     matchingResp.GetLocalWorkflowExecution(),
 	}
 
 	return resp, nil

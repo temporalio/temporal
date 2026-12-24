@@ -179,7 +179,7 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
-	localTimersAndActivities bool,
+	localWorkflowExecution bool,
 ) (*historyi.WorkflowTaskInfo, error) {
 	// When this function is called from ApplyEvents, workflowTask is nil.
 	// It is safe to look up the workflow task as it does not have to deal with transient workflow task case.
@@ -221,7 +221,7 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 		SuggestContinueAsNew:        suggestContinueAsNew,
 		SuggestContinueAsNewReasons: suggestContinueAsNewReasons,
 		HistorySizeBytes:            historySizeBytes,
-		LocalTimersAndActivities:    localTimersAndActivities,
+		LocalWorkflowExecution:      localWorkflowExecution,
 		BuildIdRedirectCounter:      redirectCounter,
 		Stamp:                       m.ms.GetExecutionInfo().GetWorkflowTaskStamp(),
 	}
@@ -597,14 +597,14 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 	// Create WorkflowTaskStartedEvent only if WorkflowTaskScheduledEvent was created.
 	// (it wasn't created for transient/speculative WT).
 	var startedEvent *historypb.HistoryEvent
-	var localTimersAndActivities bool
+	var localWorkflowExecution bool
 	if workflowTaskScheduledEventCreated {
 		// Only offer local execution when the start and its offer are durable.
-		enabled := m.ms.config.EnableLocalTimersAndActivities
+		enabled := m.ms.config.EnableLocalWorkflowExecution
 		namespaceName := m.ms.namespaceEntry.Name().String()
 		// A single offer enables both timers and Activities. Withhold it when either
 		// would bypass server time skipping, session binding, or Matching's eager dispatch grant.
-		localTimersAndActivities = enabled != nil && enabled(namespaceName) &&
+		localWorkflowExecution = enabled != nil && enabled(namespaceName) &&
 			!m.ms.IsWorkflowExecutionStatusPaused() &&
 			m.ms.executionInfo.GetTimeSkippingInfo() == nil &&
 			sessionInfo == nil && m.ms.SessionWorkerQueue() == "" &&
@@ -622,7 +622,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 			suggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
 			sessionInfo,
-			localTimersAndActivities,
+			localWorkflowExecution,
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		startedEventID = startedEvent.GetEventId()
@@ -646,7 +646,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 		versioningStamp,
 		redirectCounter,
 		suggestContinueAsNewReasons,
-		localTimersAndActivities,
+		localWorkflowExecution,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1202,7 +1202,7 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 	m.ms.executionInfo.WorkflowTaskSuggestContinueAsNew = workflowTask.SuggestContinueAsNew
 	m.ms.executionInfo.WorkflowTaskSuggestContinueAsNewReasons = workflowTask.SuggestContinueAsNewReasons
 	m.ms.executionInfo.WorkflowTaskHistorySizeBytes = workflowTask.HistorySizeBytes
-	m.ms.executionInfo.WorkflowTaskLocalTimersAndActivities = workflowTask.LocalTimersAndActivities
+	m.ms.executionInfo.WorkflowTaskLocalWorkflowExecution = workflowTask.LocalWorkflowExecution
 	m.ms.executionInfo.WorkflowTaskBuildId = workflowTask.BuildId
 	m.ms.executionInfo.WorkflowTaskBuildIdRedirectCounter = workflowTask.BuildIdRedirectCounter
 
@@ -1341,7 +1341,7 @@ func (m *workflowTaskStateMachine) getWorkflowTaskInfo() *historyi.WorkflowTaskI
 		SuggestContinueAsNew:        m.ms.executionInfo.WorkflowTaskSuggestContinueAsNew,
 		SuggestContinueAsNewReasons: m.ms.executionInfo.WorkflowTaskSuggestContinueAsNewReasons,
 		HistorySizeBytes:            m.ms.executionInfo.WorkflowTaskHistorySizeBytes,
-		LocalTimersAndActivities:    m.ms.executionInfo.WorkflowTaskLocalTimersAndActivities,
+		LocalWorkflowExecution:      m.ms.executionInfo.WorkflowTaskLocalWorkflowExecution,
 		BuildId:                     m.ms.executionInfo.WorkflowTaskBuildId,
 		BuildIdRedirectCounter:      m.ms.executionInfo.WorkflowTaskBuildIdRedirectCounter,
 		ScheduleToStartTimeoutTask:  m.ms.GetWorkflowTaskScheduleToStartTimeoutTask(),

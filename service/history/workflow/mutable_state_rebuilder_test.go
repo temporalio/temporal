@@ -1085,10 +1085,10 @@ func (s *stateBuilderSuite) TestApplyEvents_EventTypeWorkflowTaskStarted() {
 		EventTime: timestamppb.New(now),
 		EventType: evenType,
 		Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{
-			ScheduledEventId:         scheduledEventID,
-			RequestId:                workflowTaskRequestID,
-			SessionInfo:              sessionInfo,
-			LocalTimersAndActivities: true,
+			ScheduledEventId:       scheduledEventID,
+			RequestId:              workflowTaskRequestID,
+			SessionInfo:            sessionInfo,
+			LocalWorkflowExecution: true,
 		}},
 	}
 	wt := &historyi.WorkflowTaskInfo{

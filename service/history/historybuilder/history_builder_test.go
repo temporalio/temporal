@@ -688,7 +688,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 
 				TargetWorkerDeploymentVersionChanged: true,
 				SessionInfo:                          sessionInfo,
-				LocalTimersAndActivities:             true,
+				LocalWorkflowExecution:               true,
 			},
 		},
 	}, event)

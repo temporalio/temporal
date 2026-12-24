@@ -160,7 +160,7 @@ func (s *localExecutionSuite) TestAdoptsAndCancelsLater() {
 
 	nextTask := response.GetWorkflowTask()
 	require.NotNil(t, nextTask)
-	require.True(t, nextTask.GetLocalTimersAndActivities())
+	require.True(t, nextTask.GetLocalWorkflowExecution())
 	events := localExecutionHistory(t, env, execution)
 	scheduled := events[4]
 	require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, scheduled.GetEventType())
@@ -608,11 +608,11 @@ func (s *localExecutionSuite) TestAdvertisesOnEagerStart() {
 			t := s.T()
 			options := tc.options
 			if tc.localEnabled {
-				options = append(options, testcore.WithDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, true))
+				options = append(options, testcore.WithDynamicConfig(dynamicconfig.EnableLocalWorkflowExecution, true))
 			}
 			env := testcore.NewEnv(t, options...)
 			task := startEagerLocalExecutionWorkflow(t, env, tc.timeSkipping)
-			require.Equal(t, tc.wantOffer, task.GetLocalTimersAndActivities())
+			require.Equal(t, tc.wantOffer, task.GetLocalWorkflowExecution())
 		})
 	}
 }
@@ -620,9 +620,9 @@ func (s *localExecutionSuite) TestAdvertisesOnEagerStart() {
 func (s *localExecutionSuite) TestOfferIsFixedAtTaskStart() {
 	t := s.T()
 	env, _, execution, offered := startLocalExecutionWorkflow(t, testcore.WithDedicatedCluster())
-	require.True(t, offered.GetHistory().GetEvents()[2].GetWorkflowTaskStartedEventAttributes().GetLocalTimersAndActivities())
+	require.True(t, offered.GetHistory().GetEvents()[2].GetWorkflowTaskStartedEventAttributes().GetLocalWorkflowExecution())
 
-	env.OverrideDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, false)
+	env.OverrideDynamicConfig(dynamicconfig.EnableLocalWorkflowExecution, false)
 	// Reload the in-flight task from persistence before completing it under the new config.
 	env.CloseShard(env.NamespaceID().String(), execution.GetWorkflowId())
 	request := localExecutionCompletion(env, offered, startLocalExecutionTimer(time.Hour), cancelLocalExecutionTimer())
@@ -632,14 +632,14 @@ func (s *localExecutionSuite) TestOfferIsFixedAtTaskStart() {
 	require.NoError(t, err)
 	notOffered := response.GetWorkflowTask()
 	require.NotEmpty(t, notOffered.GetTaskToken())
-	require.False(t, notOffered.GetLocalTimersAndActivities())
+	require.False(t, notOffered.GetLocalWorkflowExecution())
 
-	env.OverrideDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, true)
-	require.True(t, startEagerLocalExecutionWorkflow(t, env, nil).GetLocalTimersAndActivities(),
+	env.OverrideDynamicConfig(dynamicconfig.EnableLocalWorkflowExecution, true)
+	require.True(t, startEagerLocalExecutionWorkflow(t, env, nil).GetLocalWorkflowExecution(),
 		"the new setting must be in effect before completing the already-started task")
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t),
 		localExecutionCompletion(env, notOffered, startLocalExecutionTimer(time.Hour)))
-	require.ErrorContains(t, err, "local timers and Activities are not enabled for this Workflow Task")
+	require.ErrorContains(t, err, "local workflow execution is not enabled for this Workflow Task")
 }
 
 func startEagerLocalExecutionWorkflow(t *testing.T, env *testcore.TestEnv, timeSkipping *commonpb.TimeSkippingConfig) *workflowservice.PollWorkflowTaskQueueResponse {
@@ -660,7 +660,7 @@ func startEagerLocalExecutionWorkflow(t *testing.T, env *testcore.TestEnv, timeS
 
 func startLocalExecutionWorkflow(t *testing.T, options ...testcore.TestOption) (*testcore.TestEnv, *taskqueuepb.TaskQueue, *commonpb.WorkflowExecution, *workflowservice.PollWorkflowTaskQueueResponse) {
 	t.Helper()
-	env := testcore.NewEnv(t, append([]testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableLocalTimersAndActivities, true)}, options...)...)
+	env := testcore.NewEnv(t, append([]testcore.TestOption{testcore.WithDynamicConfig(dynamicconfig.EnableLocalWorkflowExecution, true)}, options...)...)
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 	client := env.FrontendClient()
@@ -674,7 +674,7 @@ func startLocalExecutionWorkflow(t *testing.T, options ...testcore.TestOption) (
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, task.GetTaskToken())
-	require.True(t, task.GetLocalTimersAndActivities())
+	require.True(t, task.GetLocalWorkflowExecution())
 	return env, queue, &commonpb.WorkflowExecution{WorkflowId: id, RunId: workflow.GetRunId()}, task
 }
 
