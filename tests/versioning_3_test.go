@@ -4623,6 +4623,61 @@ func (s *Versioning3Suite) TestVersionedQueueUnload() {
 	env.validateBacklogCount(s, tv1, tqTypeWf, 0)
 }
 
+func (s *Versioning3Suite) TestPinDuringTransition_RunningTaskFails() {
+	s.testPinDuringTransition(true)
+}
+
+func (s *Versioning3Suite) TestPinDuringTransition_TaskAlreadyFailed() {
+	s.testPinDuringTransition(false)
+}
+
+// testPinDuringTransition verifies that a user can rescue a workflow from a broken new version: v2 fails the task that
+// moves the workflow from v1 to v2, the user pins the workflow back to v1, and v1 gets the retry.
+func (s *Versioning3Suite) testPinDuringTransition(pinWhileTaskRuns bool) {
+	env := s.setupEnv()
+
+	tv1 := env.Tv().WithBuildIDNumber(1)
+	tv2 := tv1.WithBuildIDNumber(2)
+	execution := tv1.WorkflowExecution()
+	override := s.makePinnedOverride(tv1)
+
+	env.setTaskQueueRouting(s, tv1, 1, tv1, nil, tv2)
+	env.startWorkflow(s, tv1, nil)
+	env.pollWftAndHandle(s, tv1, false, nil,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.NotNil(task)
+			return env.respondEmptyWft(tv1, false, vbUnpinned), nil
+		})
+
+	env.setTaskQueueRouting(s, tv1, 2, tv2, nil, tv1)
+	env.triggerNormalWFT(s, tv1, execution)
+	task := env.pollWorkflowTask(s, tv2)
+	env.verifyWorkflowVersioning(s, tv1, vbUnpinned, tv1.Deployment(), nil, tv2.DeploymentVersionTransition())
+
+	if pinWhileTaskRuns {
+		env.updateVersioningOverride(s, execution, override)
+	}
+	_, err := env.FrontendClient().RespondWorkflowTaskFailed(s.Context(), &workflowservice.RespondWorkflowTaskFailedRequest{
+		Namespace:         env.Namespace().String(),
+		TaskToken:         task.GetTaskToken(),
+		Cause:             enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+		Identity:          tv2.WorkerIdentity(),
+		DeploymentOptions: tv2.WorkerDeploymentOptions(true),
+	})
+	s.NoError(err)
+	if !pinWhileTaskRuns {
+		env.updateVersioningOverride(s, execution, override)
+	}
+
+	env.pollWftAndHandle(s, tv1, false, nil,
+		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			s.NotNil(task)
+			env.verifyWorkflowVersioning(s, tv1, vbUnpinned, tv1.Deployment(), override, nil)
+			return env.respondEmptyWft(tv1, false, vbUnpinned), nil
+		})
+	env.verifyWorkflowVersioning(s, tv1, vbUnpinned, tv1.Deployment(), override, nil)
+}
+
 func (s *Versioning3Suite) TestTransitionDuringTransientTask_WithoutSignal() {
 	env := s.setupEnv(
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),

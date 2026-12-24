@@ -187,13 +187,17 @@ func rejectVersionChangeForSessionBinding(ms historyi.MutableState, mergedOverri
 		return nil
 	}
 	before := ms.GetExecutionInfo().GetVersioningInfo()
+	// During a transition the bound worker already runs the transition's version, so a pin to that version keeps it.
+	if pinned := worker_versioning.GetOverridePinnedVersion(mergedOverride); pinned != nil && before.GetVersionTransition() != nil &&
+		worker_versioning.DeploymentFromExternalDeploymentVersion(pinned).Equal(workflow.GetEffectiveDeployment(before)) {
+		return nil
+	}
 	after := common.CloneProto(before)
 	if after == nil {
 		after = &workflowpb.WorkflowExecutionVersioningInfo{}
 	}
 	after.VersioningOverride = mergedOverride
-	if !workflow.GetEffectiveDeployment(before).Equal(workflow.GetEffectiveDeployment(after)) ||
-		workflow.GetEffectiveVersioningBehavior(before) != workflow.GetEffectiveVersioningBehavior(after) {
+	if workflow.OverrideChangesVersioning(before, after) {
 		// TODO (Shivam): Single-session bindings do not follow versioning changes yet (MTC-934).
 		return serviceerror.NewInvalidArgument("versioning override would change the version of a workflow bound to a single-session worker")
 	}

@@ -6488,8 +6488,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionOptionsUpdatedEvent(event *his
 func (ms *MutableStateImpl) updateVersioningOverride(
 	override *workflowpb.VersioningOverride,
 ) (bool, error) {
-	previousEffectiveDeployment := ms.GetEffectiveDeployment()
-	previousEffectiveVersioningBehavior := ms.GetEffectiveVersioningBehavior()
+	previousVersioningInfo := common.CloneProto(ms.GetExecutionInfo().GetVersioningInfo())
 	var requestReschedulePendingWorkflowTask bool
 
 	if override != nil {
@@ -6554,8 +6553,7 @@ func (ms *MutableStateImpl) updateVersioningOverride(
 		ms.GetExecutionInfo().WorkerDeploymentName = ""
 	}
 
-	if !proto.Equal(ms.GetEffectiveDeployment(), previousEffectiveDeployment) ||
-		ms.GetEffectiveVersioningBehavior() != previousEffectiveVersioningBehavior {
+	if OverrideChangesVersioning(previousVersioningInfo, ms.GetExecutionInfo().GetVersioningInfo()) {
 		// TODO (carly) part 2: if safe mode, do replay test on new deployment if deployment changed, if fail, revert changes and abort
 		// If there is an ongoing transition, we remove it so that tasks from this workflow (including the pending WFT
 		// that initiated the transition) can run on our override deployment as soon as possible.
