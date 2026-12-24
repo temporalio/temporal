@@ -8390,30 +8390,67 @@ func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
 	})
 }
 
-// TestDrainExpiredSessionWorker tests that only a multi-session worker's expiry drains its workflow and activity queues.
+// TestDrainExpiredSessionWorker tests that only a multi-session worker's expiry drains its workflow and activity queues,
+// unless the current owner of the namespace's worker registry still knows the worker.
 func TestDrainExpiredSessionWorker(t *testing.T) {
 	t.Parallel()
-	client := matchingservicemock.NewMockMatchingServiceClient(gomock.NewController(t))
-	drain := getSessionWorkerQueuesDrainer(client, log.NewNoopLogger())
-
-	drain("ns", &workerpb.WorkerHeartbeat{TaskQueue: "tq"})
-	// A single-session worker's queue is exclusively assigned, so its tasks wait for its replacement.
-	drain("ns", &workerpb.WorkerHeartbeat{WorkerInstanceKey: "worker-queue", TaskQueue: "tq", SessionOptions: &sessionpb.WorkerSessionOptions{
-		Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{}},
-	}})
-
-	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
-		client.EXPECT().DrainSessionWorkerQueue(gomock.Any(), protomock.Eq(&matchingservice.DrainSessionWorkerQueueRequest{
-			NamespaceId: "ns",
-			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
-				TaskQueue: "tq", TaskQueueType: taskType,
-				PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: "worker-queue"},
-			},
-		})).Return(&matchingservice.DrainSessionWorkerQueueResponse{}, nil)
-	}
-	drain("ns", &workerpb.WorkerHeartbeat{WorkerInstanceKey: "worker-queue", TaskQueue: "tq", SessionOptions: &sessionpb.WorkerSessionOptions{
+	multiSession := &sessionpb.WorkerSessionOptions{
 		Admission: &sessionpb.WorkerSessionOptions_MultiSession{MultiSession: &sessionpb.MultiSessionOptions{}},
-	}})
+	}
+	// A single-session worker's queue is exclusively assigned, so its tasks wait for its replacement.
+	singleSession := &sessionpb.WorkerSessionOptions{
+		Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{}},
+	}
+	for _, tc := range []struct {
+		name           string
+		sessionOptions *sessionpb.WorkerSessionOptions
+		describeErr    error
+		outcome        string
+	}{
+		{name: "no session options"},
+		{name: "single-session worker", sessionOptions: singleSession},
+		{name: "alive on the current owner", sessionOptions: multiSession, outcome: sessionWorkerExpiryCheckKnownByOwner},
+		{name: "unknown worker", sessionOptions: multiSession, describeErr: serviceerror.NewNotFound("worker"), outcome: sessionWorkerExpiryCheckNotFound},
+		{name: "unknown namespace", sessionOptions: multiSession, describeErr: serviceerror.NewNamespaceNotFound("ns"), outcome: sessionWorkerExpiryCheckNotFound},
+		{name: "owner unreachable", sessionOptions: multiSession, describeErr: serviceerror.NewUnavailable("owner"), outcome: sessionWorkerExpiryCheckFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := matchingservicemock.NewMockMatchingServiceClient(gomock.NewController(t))
+			if tc.sessionOptions.GetMultiSession() != nil {
+				client.EXPECT().DescribeWorker(gomock.Any(), protomock.Eq(&matchingservice.DescribeWorkerRequest{
+					NamespaceId: "ns",
+					Request:     &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: "worker-queue"},
+				})).Return(&matchingservice.DescribeWorkerResponse{}, tc.describeErr)
+			}
+			if tc.describeErr != nil {
+				for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+					client.EXPECT().DrainSessionWorkerQueue(gomock.Any(), protomock.Eq(&matchingservice.DrainSessionWorkerQueueRequest{
+						NamespaceId: "ns",
+						TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+							TaskQueue: "tq", TaskQueueType: taskType,
+							PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: "worker-queue"},
+						},
+					})).Return(&matchingservice.DrainSessionWorkerQueueResponse{}, nil)
+				}
+			}
+
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			defer metricsHandler.StopCapture(capture)
+			getSessionWorkerQueuesDrainer(client, metricsHandler, log.NewNoopLogger())("ns", &workerpb.WorkerHeartbeat{
+				WorkerInstanceKey: "worker-queue", TaskQueue: "tq", SessionOptions: tc.sessionOptions,
+			})
+
+			checks := capture.SnapshotMetric(metrics.SessionWorkerExpiryCheckCounter.Name())
+			if tc.outcome == "" {
+				require.Empty(t, checks)
+				return
+			}
+			require.Len(t, checks, 1)
+			require.Equal(t, tc.outcome, checks[0].Tags["outcome"])
+		})
+	}
 }
 
 /*

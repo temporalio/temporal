@@ -1969,6 +1969,10 @@ var (
 		"session_query_fallback",
 		WithDescription("Queries on a workflow bound to a dead multi-session worker, answered from the normal task queue; the workflow stays bound until the drain or a task moves it."),
 	)
+	SessionWorkerExpiryCheckCounter = NewCounterDef(
+		"session_worker_expiry_check",
+		WithDescription("Counts multi-session workers that stopped heartbeating to this host. Before draining one, the host asks the current owner of the worker registry about it. Outcomes: known_by_owner (worker moved to a different owner, not drained), not_found (drained), failed (owner did not answer, drained)."),
+	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",
 		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),

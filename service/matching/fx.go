@@ -237,7 +237,7 @@ func WorkersRegistryProvider(
 	logger log.Logger,
 ) workers.Registry {
 	return workers.NewRegistry(lc, workers.RegistryParams{
-		OnExpired:                  getSessionWorkerQueuesDrainer(matchingClient, logger),
+		OnExpired:                  getSessionWorkerQueuesDrainer(matchingClient, metricsHandler, logger),
 		NumBuckets:                 serviceConfig.WorkerRegistryNumBuckets,
 		TTL:                        serviceConfig.WorkerRegistryEntryTTL,
 		MinEvictAge:                serviceConfig.WorkerRegistryMinEvictAge,
