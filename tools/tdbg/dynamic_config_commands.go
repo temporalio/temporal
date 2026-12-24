@@ -78,6 +78,7 @@ func newDynamicConfigCommands(clientFactory ClientFactory) []*cli.Command {
 		},
 		{
 			Name:      "dump",
+			Aliases:   []string{"dump-configured"},
 			Usage:     "Dump all configured dynamic config values",
 			UsageText: "tdbg dynamic-config dump [command options]\ntdbg dc dump [command options]",
 			Flags: []cli.Flag{
