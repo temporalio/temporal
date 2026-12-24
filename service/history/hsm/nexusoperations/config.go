@@ -82,10 +82,11 @@ var DisallowedOperationHeaders = dynamicconfig.NewGlobalTypedSettingWithConverte
 		if err != nil {
 			return nil, err
 		}
+		lowered := make([]string, len(keys))
 		for i, k := range keys {
-			keys[i] = strings.ToLower(k)
+			lowered[i] = strings.ToLower(k)
 		}
-		return keys, nil
+		return lowered, nil
 	},
 	[]string{
 		"request-timeout",
