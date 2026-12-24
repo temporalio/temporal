@@ -88,12 +88,16 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.DescribeClusterResponse]():                              {},
 	reflect.TypeFor[*adminservice.DescribeDLQJobRequest]():                                {},
 	reflect.TypeFor[*adminservice.DescribeDLQJobResponse]():                               {},
+	reflect.TypeFor[*adminservice.DescribeDynamicConfigSettingRequest]():                  {},
+	reflect.TypeFor[*adminservice.DescribeDynamicConfigSettingResponse]():                 {},
 	reflect.TypeFor[*adminservice.DescribeHistoryHostRequest]():                           {},
 	reflect.TypeFor[*adminservice.DescribeHistoryHostResponse]():                          {},
 	reflect.TypeFor[*adminservice.DescribeMutableStateRequest]():                          {},
 	reflect.TypeFor[*adminservice.DescribeMutableStateResponse]():                         {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionRequest]():                    {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionResponse]():                   {},
+	reflect.TypeFor[*adminservice.DumpDynamicConfigValuesRequest]():                       {},
+	reflect.TypeFor[*adminservice.DumpDynamicConfigValuesResponse]():                      {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionRequest]():                 {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionResponse]():                {},
 	reflect.TypeFor[*adminservice.GenerateLastHistoryReplicationTasksRequest]():           {},
@@ -104,6 +108,8 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.GetDLQReplicationMessagesResponse]():                    {},
 	reflect.TypeFor[*adminservice.GetDLQTasksRequest]():                                   {},
 	reflect.TypeFor[*adminservice.GetDLQTasksResponse]():                                  {},
+	reflect.TypeFor[*adminservice.GetDynamicConfigValueRequest]():                         {},
+	reflect.TypeFor[*adminservice.GetDynamicConfigValueResponse]():                        {},
 	reflect.TypeFor[*adminservice.GetNamespaceReplicationMessagesRequest]():               {},
 	reflect.TypeFor[*adminservice.GetNamespaceReplicationMessagesResponse]():              {},
 	reflect.TypeFor[*adminservice.GetNamespaceRequest]():                                  {},
@@ -381,6 +387,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 					return err
 				}
 			}
+		case *adminservice.DumpDynamicConfigValuesResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Values", "temporal.server.api.adminservice.v1.DumpDynamicConfigValuesResponse.values"), o.GetValues()); err != nil {
+				return err
+			}
 		case *adminservice.GetDLQMessagesResponse:
 			if o == nil {
 				continue
@@ -419,6 +436,20 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				if err := w.visit(ctx, p.field("DlqTasks", "temporal.server.api.adminservice.v1.GetDLQTasksResponse.dlq_tasks").index(i), v); err != nil {
 					return err
 				}
+			}
+		case *adminservice.GetDynamicConfigValueResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Value", "temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.value"), o.GetValue()); err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("ConstrainedValues", "temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.constrained_values"), o.GetConstrainedValues()); err != nil {
+				return err
 			}
 		case *adminservice.GetNamespaceReplicationMessagesResponse:
 			if o == nil {
@@ -1758,11 +1789,14 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.DescribeClusterResponse,
 			*adminservice.DescribeDLQJobRequest,
 			*adminservice.DescribeDLQJobResponse,
+			*adminservice.DescribeDynamicConfigSettingRequest,
+			*adminservice.DescribeDynamicConfigSettingResponse,
 			*adminservice.DescribeHistoryHostRequest,
 			*adminservice.DescribeHistoryHostResponse,
 			*adminservice.DescribeMutableStateRequest,
 			*adminservice.DescribeTaskQueuePartitionRequest,
 			*adminservice.DescribeTaskQueuePartitionResponse,
+			*adminservice.DumpDynamicConfigValuesRequest,
 			*adminservice.ForceUnloadTaskQueuePartitionRequest,
 			*adminservice.ForceUnloadTaskQueuePartitionResponse,
 			*adminservice.GenerateLastHistoryReplicationTasksRequest,
@@ -1770,6 +1804,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.GetDLQMessagesRequest,
 			*adminservice.GetDLQReplicationMessagesRequest,
 			*adminservice.GetDLQTasksRequest,
+			*adminservice.GetDynamicConfigValueRequest,
 			*adminservice.GetNamespaceReplicationMessagesRequest,
 			*adminservice.GetNamespaceRequest,
 			*adminservice.GetNamespaceResponse,

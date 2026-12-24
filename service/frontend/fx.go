@@ -908,6 +908,7 @@ func AdminHandlerProvider(
 	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
 	deliveryPolicy nsreplication.DeliveryPolicy,
 	nsHandler *namespaceHandler,
+	dynamicConfig *dynamicconfig.Collection,
 ) *AdminHandler {
 	args := NewAdminHandlerArgs{
 		persistenceConfig,
@@ -939,6 +940,7 @@ func AdminHandlerProvider(
 		repairPolicy,
 		schedulerClient,
 		metricsHandler,
+		dynamicConfig,
 		taskCategoryRegistry,
 		matchingClient,
 		deliveryPolicy,
