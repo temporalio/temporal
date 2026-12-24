@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 var (
@@ -18,29 +19,38 @@ func (s *server) helper() *failpoint.Registry { return s.reg }
 
 func scope() string { return "" }
 
+func callCallback(s server, key testonlyfailpoint.ValueKey[func()], tenant testonlyfailpoint.Dimension, name string) {
+	testonlyfailpoint.Call(context.Background(), key, s.reg)
+	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(name))
+	testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(scope())) // want `argument of Call runs even without the test_dep build tag`
+	if testonlyfailpoint.Enabled {
+		testonlyfailpoint.Call(context.Background(), key, s.reg, tenant.Is(scope()))
+	}
+}
+
 // Accepted forms.
 
 func andLeft(s *server) bool {
-	return s.reg != nil && sw.Trip(s.reg)
+	return s.reg != nil && sw.Trip(context.Background(), s.reg)
 }
 
 func nilOnLeft(s *server) bool {
-	return nil != s.reg && sw.ForScope(scope()).Trip(s.reg)
+	return nil != s.reg && sw.ForScope(scope()).Trip(context.Background(), s.reg)
 }
 
 func orLeft(s *server) bool {
-	return s.reg == nil || sw.Trip(s.reg)
+	return s.reg == nil || sw.Trip(context.Background(), s.reg)
 }
 
 func boundInIf(s *server) {
-	if r := s.reg; r != nil && sw.ForScope(scope()).Trip(r) {
+	if r := s.reg; r != nil && sw.ForScope(scope()).Trip(context.Background(), r) {
 		return
 	}
 }
 
 func enclosingIf(s *server) error {
 	if s.reg != nil {
-		if sw.Trip(s.reg) {
+		if sw.Trip(context.Background(), s.reg) {
 			return nil
 		}
 	}
@@ -49,7 +59,7 @@ func enclosingIf(s *server) error {
 
 func enclosingIfParens(s *server) {
 	if (s.reg != nil) && true {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -57,7 +67,7 @@ func elseBranch(s *server) {
 	if s.reg == nil {
 		return
 	} else {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -65,13 +75,13 @@ func elseBranchNonTerminating(s *server) {
 	if s.reg == nil {
 		scope()
 	} else {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
 func negated(s *server) {
 	if !(s.reg == nil) {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -79,15 +89,22 @@ func earlyExit(s *server, other bool) {
 	if s.reg == nil || other {
 		return
 	}
-	sw.Trip(s.reg)
-	sw.Trip(s.reg)
+	sw.Trip(context.Background(), s.reg)
+	sw.Trip(context.Background(), s.reg)
 }
 
 func earlyExitNilOnLeft(s *server) {
 	if nil == s.reg {
 		panic("no registry")
 	}
-	sw.Trip(s.reg)
+	sw.Trip(context.Background(), s.reg)
+}
+
+func earlyExitParenthesizedPanic(ctx context.Context, r *failpoint.Registry) {
+	if r == nil {
+		(panic)("no registry")
+	}
+	sw.Trip(ctx, r)
 }
 
 func earlyExitInLoop(s *server, n int) {
@@ -95,7 +112,7 @@ func earlyExitInLoop(s *server, n int) {
 		if s.reg == nil {
 			continue
 		}
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -105,7 +122,7 @@ func earlyExitInSwitch(s *server, n int) {
 		if s.reg == nil {
 			break
 		}
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -114,14 +131,14 @@ func earlyExitNestedBlock(s *server, ok bool) {
 		return
 	}
 	if ok {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
 func guardInLoopBody(regs []*failpoint.Registry) {
 	for _, r := range regs {
 		if r != nil {
-			sw.Trip(r)
+			sw.Trip(context.Background(), r)
 		}
 	}
 }
@@ -130,19 +147,19 @@ func closureNeverReassigned(r *failpoint.Registry) func() bool {
 	if r == nil {
 		return nil
 	}
-	return func() bool { return sw.Trip(r) }
+	return func() bool { return sw.Trip(context.Background(), r) }
 }
 
 func goroutineNeverReassigned(r *failpoint.Registry) {
 	if r != nil {
-		go func() { sw.Trip(r) }()
+		go func() { sw.Trip(context.Background(), r) }()
 	}
 }
 
 func assignedBeforeGuard(s *server) {
 	s.reg = &failpoint.Registry{}
 	if s.reg != nil {
-		sw.Trip(s.reg)
+		sw.Trip(context.Background(), s.reg)
 	}
 }
 
@@ -153,7 +170,7 @@ func otherMethodsIgnored(o failpoint.Other) bool {
 // Reported forms.
 
 func unguarded(s *server) bool {
-	return sw.ForScope(scope()).Trip(s.reg) // want `must be guarded by .s\.reg != nil.`
+	return sw.ForScope(scope()).Trip(context.Background(), s.reg) // want `must be guarded by .s\.reg != nil.`
 }
 
 func unguardedFail(ctx context.Context, r *failpoint.Registry) error {
@@ -172,36 +189,36 @@ func guardedFail(ctx context.Context, r *failpoint.Registry) error {
 }
 
 func differentExpression(s *server, r *failpoint.Registry) bool {
-	return r != nil && sw.Trip(s.reg) // want `must be guarded`
+	return r != nil && sw.Trip(context.Background(), s.reg) // want `must be guarded`
 }
 
 func guardOnOtherField(s, t *server) bool {
-	return t.reg != nil && sw.Trip(s.reg) // want `must be guarded`
+	return t.reg != nil && sw.Trip(context.Background(), s.reg) // want `must be guarded`
 }
 
 func callInGuardedExpression(s *server) bool {
-	return s.helper() != nil && sw.Trip(s.helper()) // want `cannot be matched to a guard`
+	return s.helper() != nil && sw.Trip(context.Background(), s.helper()) // want `cannot be matched to a guard`
 }
 
 func orWrongSide(r *failpoint.Registry) bool {
-	return r != nil || sw.Trip(r) // want `must be guarded`
+	return r != nil || sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func andRight(r *failpoint.Registry) bool {
-	return sw.Trip(r) && r != nil // want `must be guarded`
+	return sw.Trip(context.Background(), r) && r != nil // want `must be guarded`
 }
 
 func ifElseWrongBranch(r *failpoint.Registry) {
 	if r != nil {
 		return
 	} else {
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
 }
 
 func ifBodyOfNilCheck(r *failpoint.Registry) {
 	if r == nil {
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
 }
 
@@ -209,25 +226,33 @@ func nonTerminatingNilCheck(r *failpoint.Registry) {
 	if r == nil {
 		scope()
 	}
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
+}
+
+func shadowedPanic(ctx context.Context, r *failpoint.Registry) {
+	panic := func(string) {}
+	if r == nil {
+		panic("no registry")
+	}
+	sw.Trip(ctx, r) // want `must be guarded`
 }
 
 func orExitWithoutRegistry(r *failpoint.Registry, other bool) {
 	if r != nil || other {
 		return
 	}
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func andExit(r *failpoint.Registry, other bool) {
 	if r == nil && other {
 		return
 	}
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func exitAfterCall(r *failpoint.Registry) {
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 	if r == nil {
 		return
 	}
@@ -239,7 +264,7 @@ func exitInSiblingBlock(r *failpoint.Registry, ok bool) {
 			return
 		}
 	}
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func shadowed(s *server) {
@@ -247,14 +272,14 @@ func shadowed(s *server) {
 	if r != nil {
 		r := &failpoint.Registry{}
 		_ = r
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
 }
 
 func shadowedByParameter(r *failpoint.Registry) {
 	if r != nil {
 		func(r *failpoint.Registry) {
-			sw.Trip(r) // want `must be guarded`
+			sw.Trip(context.Background(), r) // want `must be guarded`
 		}(nil)
 	}
 }
@@ -264,7 +289,7 @@ func reassignedAfterGuard(r *failpoint.Registry, other *failpoint.Registry) {
 		return
 	}
 	r = other
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func reassignedPrefix(s *server, other *server) {
@@ -272,20 +297,62 @@ func reassignedPrefix(s *server, other *server) {
 		return
 	}
 	s = other
-	sw.Trip(s.reg) // want `must be guarded`
+	sw.Trip(context.Background(), s.reg) // want `must be guarded`
 }
 
 func reassignedInCondition(r, other *failpoint.Registry) {
 	if r != nil {
 		r = other
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
+}
+
+func reassignedAfterConditionCheck(ctx context.Context, r *failpoint.Registry) {
+	if r != nil && resetAndContinue(&r) {
+		sw.Trip(ctx, r) // want `must be guarded`
+	}
+}
+
+func reassignedInAndChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r != nil && resetAndContinue(&r) && sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedInOrChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r == nil || !resetAndContinue(&r) || sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedOnShortCircuitPath(ctx context.Context, r *failpoint.Registry) {
+	if (r != nil && resetAndContinue(&r)) || r != nil {
+		sw.Trip(ctx, r) // want `must be guarded`
+	}
+}
+
+func reassignedBeforeEarlyExit(ctx context.Context, r *failpoint.Registry) {
+	if r == nil || !resetAndContinue(&r) {
+		return
+	}
+	sw.Trip(ctx, r) // want `must be guarded`
+}
+
+func reassignedBeforeConditionCheck(ctx context.Context, r *failpoint.Registry) {
+	if resetAndContinue(&r) && r != nil {
+		sw.Trip(ctx, r)
+	}
+}
+
+func recheckedInAndChain(ctx context.Context, r *failpoint.Registry) bool {
+	return r != nil && resetAndContinue(&r) && r != nil && sw.Trip(ctx, r)
+}
+
+func resetAndContinue(r **failpoint.Registry) bool {
+	*r = nil
+	return true
 }
 
 func addressTaken(r *failpoint.Registry) {
 	if r != nil {
 		reset(&r)
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 	}
 }
 
@@ -296,7 +363,7 @@ func reassignedLaterInLoop(r, other *failpoint.Registry, n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		sw.Trip(r) // want `must be guarded`
+		sw.Trip(context.Background(), r) // want `must be guarded`
 		r = other
 	}
 }
@@ -305,14 +372,14 @@ func reassignedAfterClosure(r *failpoint.Registry) func() bool {
 	if r == nil {
 		return nil
 	}
-	f := func() bool { return sw.Trip(r) } // want `must be guarded`
+	f := func() bool { return sw.Trip(context.Background(), r) } // want `must be guarded`
 	r = nil
 	return f
 }
 
 func reassignedAfterGoroutine(r *failpoint.Registry) {
 	if r != nil {
-		go func() { sw.Trip(r) }() // want `must be guarded`
+		go func() { sw.Trip(context.Background(), r) }() // want `must be guarded`
 		r = nil
 	}
 }
@@ -321,7 +388,7 @@ func reassignedAfterGoroutine(r *failpoint.Registry) {
 func multiLine(r *failpoint.Registry) bool {
 	if // want `must be guarded`
 	true &&
-		sw.Trip(r) {
+		sw.Trip(context.Background(), r) {
 		return true
 	}
 	return false
@@ -329,7 +396,7 @@ func multiLine(r *failpoint.Registry) bool {
 
 func multiLineGuarded(r *failpoint.Registry) bool {
 	if r != nil &&
-		sw.Trip(r) {
+		sw.Trip(context.Background(), r) {
 		return true
 	}
 	return false
@@ -343,7 +410,7 @@ func reguardedAfterReassignment(r, other *failpoint.Registry) {
 	if r == nil {
 		return
 	}
-	sw.Trip(r)
+	sw.Trip(context.Background(), r)
 }
 
 func reassignedInElse(r, other *failpoint.Registry) {
@@ -352,7 +419,7 @@ func reassignedInElse(r, other *failpoint.Registry) {
 	} else {
 		r = other
 	}
-	sw.Trip(r) // want `must be guarded`
+	sw.Trip(context.Background(), r) // want `must be guarded`
 }
 
 func guardedWrap(r *failpoint.Registry, call func() (int, error)) (int, error) {

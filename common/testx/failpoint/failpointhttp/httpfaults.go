@@ -33,7 +33,12 @@ type Wrapper struct {
 	scope    func(*http.Request) failpoint.Scope
 }
 
+// NewWrapper creates a wrapper for HTTP client calls. failpoint.FromCtx acts like a nil registry.
+// Wrappers need a concrete registry, and failpointlint reports FromCtx.
 func NewWrapper(registry *failpoint.Registry, scope func(*http.Request) failpoint.Scope) Wrapper {
+	if registry == failpoint.FromCtx {
+		return Wrapper{}
+	}
 	return Wrapper{registry: registry, scope: scope}
 }
 
@@ -71,12 +76,18 @@ func (w Wrapper) Wrap(inner Caller) Caller {
 			called = true
 			response, callErr := inner(req)
 			if response != nil {
+				if response.Body != nil && !reflect.ValueOf(response.Body).Comparable() {
+					response.Body = &bodyTracker{response.Body}
+				}
 				originalBody = response.Body
 			}
 			return response, callErr
 		}, scope...)
 	}
 }
+
+// bodyTracker gives a noncomparable body a stable identity across after callbacks.
+type bodyTracker struct{ io.ReadCloser }
 
 // closeBody closes body, if there is one, and joins a failure to err.
 func closeBody(body io.Closer, err error) error {

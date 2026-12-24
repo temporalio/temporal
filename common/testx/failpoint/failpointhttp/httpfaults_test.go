@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,35 @@ type trackingBody struct {
 func (b *trackingBody) Close() error {
 	b.closed = true
 	return b.closeErr
+}
+
+type noncomparableBody struct {
+	*trackingBody
+	_ []byte
+}
+
+func (s *wrapSuite) TestFromCtxPassesRequestAndResultThrough() {
+	registry := failpoint.NewRegistry()
+	fault := failpointtest.Inject(s.T(), registry, failpointhttp.Call.Before(), failpointtest.MayNotFire())
+	fault.Return(errors.New("injected"))
+	req := s.request()
+	req = req.WithContext(failpoint.WithRegistry(req.Context(), registry))
+	wantResponse := &http.Response{StatusCode: http.StatusOK}
+	wantErr := errors.New("transport error")
+	marker := failpoint.FromCtx
+	wrapper := failpointhttp.NewWrapper(marker, nil)
+	s.Nil(wrapper.Wrap(nil))
+	var runs int
+	wrapped := wrapper.Wrap(func(got *http.Request) (*http.Response, error) {
+		runs++
+		s.Same(req, got)
+		return wantResponse, wantErr
+	})
+
+	resp, err := wrapped(req)
+	s.Same(wantResponse, resp)
+	s.ErrorIs(err, wantErr)
+	s.Equal(1, runs)
 }
 
 func (s *wrapSuite) TestNilRegistryPassesRequestAndResultThrough() {
@@ -120,6 +150,50 @@ func (s *wrapSuite) TestResponseBodyReplacedByCallback() {
 	}
 }
 
+func (s *wrapSuite) TestNoncomparableResponseBody() {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "fault configured for another scope"},
+		{name: "callback replaces the body", replace: true},
+	} {
+		s.Run(tc.name, func(s *wrapSuite) {
+			registry := failpoint.NewRegistry()
+			body := &trackingBody{Reader: strings.NewReader("response")}
+			original := &http.Response{Body: noncomparableBody{trackingBody: body}}
+			wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+				return original, nil
+			})
+			if tc.replace {
+				failpointtest.Inject(s.T(), registry, failpointhttp.Call.After()).CallWith(
+					func(_ context.Context, result failpointhttp.Result) error {
+						result.Response.Body = http.NoBody
+						return nil
+					})
+			} else {
+				path := failpoint.NewDimension("path")
+				fault := failpoint.New(failpointhttp.Call.After())
+				fault.Return(errors.New("injected"))
+				registry.Set(fault, path.Matches("/another"))
+			}
+
+			resp, err := wrapped(s.request())
+			s.NoError(err)
+			s.Equal(tc.replace, body.closed)
+			if tc.replace {
+				s.Equal(http.NoBody, resp.Body)
+			} else {
+				contents, err := io.ReadAll(resp.Body)
+				s.NoError(err)
+				s.Equal("response", string(contents))
+				s.NoError(resp.Body.Close())
+				s.True(body.closed)
+			}
+		})
+	}
+}
+
 func (s *wrapSuite) TestResponseFaultClosesBodyAndReplacesResult() {
 	registry := failpoint.NewRegistry()
 	injectedErr := errors.New("injected")
@@ -170,6 +244,7 @@ func (s *wrapSuite) TestResponseBodyOwnership() {
 			resp, err := wrapped(s.request())
 			s.NoError(err)
 			s.Same(original, resp)
+			s.Same(body, resp.Body)
 			s.False(body.closed)
 		})
 	}
