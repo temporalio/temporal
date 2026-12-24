@@ -25,6 +25,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -32,6 +33,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -618,6 +620,41 @@ func TestWorkflowSessionDrainMovesQueuedWorkflowTask(t *testing.T) {
 				e.requireSessionActivityOn(e.stickyQueue(pickup.worker))
 			})
 		}
+	}
+}
+
+// WorkflowSessionDrainSuite tests draining a dead worker's queues when a call to Matching fails.
+type WorkflowSessionDrainSuite struct {
+	parallelsuite.Suite[*WorkflowSessionDrainSuite]
+}
+
+func TestWorkflowSessionDrainSuite(t *testing.T) {
+	parallelsuite.Run(t, &WorkflowSessionDrainSuite{})
+}
+
+/*
+TestRetriesFailedCall tests a drain whose first call to Matching fails:
+ 1. Worker A binds the session and dies with a session activity queued on its sticky queue.
+ 2. A shuts down, or its heartbeats stop until Matching evicts it. The first call to drain A's activity queue fails.
+ 3. The call is retried, so the queue is drained and the workflow is unbound. Nothing else would move the activity.
+*/
+func (s *WorkflowSessionDrainSuite) TestRetriesFailedCall() {
+	for _, tc := range sessionWorkerStopCases() {
+		s.Run(tc.name, func(s *WorkflowSessionDrainSuite) {
+			e := newSessionMoveEnv(s.T(), 10*time.Second, tc.envOptions...)
+			e.registerStickyActivityPoller("A")
+			e.bindToA(time.Second)
+			e.awaitQueuedOn("A", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+			e.env.InjectFailpoint(grpcfaults.UnaryCall.Before(),
+				testcore.OnEndpoint(matchingservice.MatchingService_DrainSessionWorkerQueue_FullMethodName)).
+				Return(serviceerror.NewUnavailable("injected drain failure"), failpoint.Once,
+					failpoint.When(func(req *matchingservice.DrainSessionWorkerQueueRequest) bool {
+						return req.GetTaskQueuePartition().GetTaskQueueType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY
+					}))
+
+			tc.stop(e, "A")
+			e.awaitUnbound()
+		})
 	}
 }
 
