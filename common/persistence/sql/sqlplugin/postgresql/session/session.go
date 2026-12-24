@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	dsnFmt = "postgres://%v:%v@%v/%v?%v"
+	dsnFmt = "postgres://%s@%s/%s?%s"
 )
 
 const (
@@ -106,13 +106,13 @@ func buildDSN(
 		return "", err
 	}
 	// pgx follows libpq and requires spaces to be encoded as %20 in connection URIs.
-	escapedPassword := strings.ReplaceAll(url.QueryEscape(password), "+", "%20")
-	databaseName := strings.ReplaceAll(cfg.DatabaseName, " ", "%20")
+	// Escape ? and # so database names cannot inject query parameters or fragments,
+	// while keeping pre-encoded %20 sequences intact for existing callers.
+	databaseName := strings.NewReplacer(" ", "%20", "?", "%3F", "#", "%23").Replace(cfg.DatabaseName)
 	query := strings.ReplaceAll(attributes.Encode(), "+", "%20")
 	return fmt.Sprintf(
 		dsnFmt,
-		cfg.User,
-		escapedPassword,
+		url.UserPassword(cfg.User, password).String(),
 		urlHostPort,
 		databaseName,
 		query,
