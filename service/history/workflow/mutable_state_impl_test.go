@@ -37,6 +37,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -52,6 +53,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/transitionhistory"
@@ -60,6 +62,7 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
 	ctasks "go.temporal.io/server/common/tasks"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -223,6 +226,8 @@ func (s *mutableStateSuite) SetupTest() {
 	s.namespaceEntry = tests.GlobalNamespaceEntry
 	s.mockShard.Resource.NamespaceCache.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(s.namespaceEntry, nil).AnyTimes()
 	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(s.namespaceEntry.IsGlobalNamespace(), s.namespaceEntry.FailoverVersion(tests.WorkflowID)).Return(cluster.TestCurrentClusterName).AnyTimes()
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(false, common.EmptyVersion).Return(cluster.TestCurrentClusterName).AnyTimes()
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, cluster.TestAlternativeClusterInitialFailoverVersion+cluster.TestFailoverVersionIncrement).Return(cluster.TestAlternativeClusterName).AnyTimes()
 	s.mockShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
 	s.mockShard.Resource.ClusterMetadata.EXPECT().GetClusterID().Return(int64(1)).AnyTimes()
 	s.testScope = s.mockShard.Resource.MetricsScope.(tally.TestScope)
@@ -451,6 +456,88 @@ func (s *mutableStateSuite) requireReleaseLimiterTask(limiters []*taskqueuespb.L
 	releaseTask, ok := transferTasks[0].(*tasks.ReleaseLimiterTask)
 	s.Require().True(ok)
 	protorequire.ProtoElementsMatch(s.T(), limiters, releaseTask.Limiters)
+}
+
+func (s *mutableStateSuite) TestWorkflowTaskStartedClockLifecycle() {
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	s.createVersionedMutableStateWithCompletedWFT(tq)
+
+	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.NoError(err)
+	s.Nil(wft.StartedClock)
+	_, wft, err = s.mutableState.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID,
+		"",
+		tq,
+		"",
+		worker_versioning.StampFromBuildId("b1"),
+		nil,
+		nil,
+		false,
+		nil,
+		0,
+		"",
+		nil,
+	)
+	s.NoError(err)
+	s.NotNil(wft.StartedClock)
+	protorequire.ProtoEqual(s.T(), wft.StartedClock, s.mutableState.GetExecutionInfo().GetWorkflowTaskStartedClock())
+	protorequire.ProtoEqual(s.T(), wft.StartedClock, s.mutableState.GetStartedWorkflowTask().StartedClock)
+
+	_, err = s.mutableState.AddWorkflowTaskTimedOutEvent(wft)
+	s.NoError(err)
+	s.Nil(s.mutableState.GetExecutionInfo().GetWorkflowTaskStartedClock())
+}
+
+func (s *mutableStateSuite) TestSyncExecutionInfoReplicatesWorkflowTaskStartedClock() {
+	sourceClock := &clockspb.VectorClock{ClusterId: 2, ShardId: 1, Clock: 42}
+	incoming := common.CloneProto(s.mutableState.GetExecutionInfo())
+	incoming.WorkflowTaskScheduledEventId = 5
+	incoming.WorkflowTaskStartedEventId = 6
+	incoming.WorkflowTaskStartedTime = timestamppb.New(time.Unix(100, 0))
+	incoming.WorkflowTaskAttempt = 1
+	incoming.WorkflowTaskVersion = 7
+	incoming.WorkflowTaskStartedClock = sourceClock
+	incoming.WorkflowTaskLastUpdateVersionedTransition = &persistencespb.VersionedTransition{
+		NamespaceFailoverVersion: 7,
+		TransitionCount:          10,
+	}
+	key := s.mutableState.GetWorkflowKey()
+
+	s.NoError(s.mutableState.syncExecutionInfo(s.mutableState.executionInfo, incoming, false))
+
+	sourceToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, incoming)
+	s.NoError(err)
+	replicatedToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, s.mutableState.GetExecutionInfo())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), sourceToken, replicatedToken)
+}
+
+func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication() {
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	s.createVersionedMutableStateWithCompletedWFT(tq)
+	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.NoError(err)
+
+	wft, err = s.mutableState.ApplyWorkflowTaskStartedEvent(
+		wft,
+		wft.Version,
+		wft.ScheduledEventID,
+		wft.ScheduledEventID+1,
+		"request-id",
+		time.Now(),
+		false,
+		0,
+		nil,
+		0,
+		nil,
+	)
+	s.NoError(err)
+	s.NotNil(s.mutableState.GetStartedWorkflowTask())
+	s.Nil(wft.StartedClock)
+	token, err := tasktoken.RebuildCurrentWorkflowTaskToken(s.mutableState.GetWorkflowKey(), s.mutableState.GetExecutionInfo())
+	s.ErrorContains(err, "workflow task started clock is missing")
+	s.Nil(token)
 }
 
 func (s *mutableStateSuite) TestWorkflowTaskWorkerControlQueueLifecycle() {
@@ -2801,6 +2888,62 @@ func (s *mutableStateSuite) TestTransientWorkflowTaskStart_CurrentVersionChanged
 	s.Equal("tq", attrs.TaskQueue.Name)
 }
 
+// After losing active, the old active must only write to flush buffered events; otherwise its write
+// lands on a branch that loses to the new active.
+func (s *mutableStateSuite) TestStartTransactionHandleWorkflowTaskFailover_ActiveToPassive() {
+	version := int64(2000)
+	newVersion := version + 1
+	s.mockShard.Resource.ClusterMetadata.EXPECT().ClusterNameForFailoverVersion(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ bool, v int64) string {
+			if v == newVersion {
+				return cluster.TestAlternativeClusterName
+			}
+			return cluster.TestCurrentClusterName
+		}).AnyTimes()
+
+	for _, tc := range []struct {
+		name     string
+		buffered bool
+	}{
+		{name: "NoBufferedEvents"},
+		{name: "BufferedEvents", buffered: true},
+	} {
+		s.Run(tc.name, func() {
+			workflowID, runID := "wf-"+uuid.NewString(), uuid.NewString()
+			s.mutableState = TestGlobalMutableState(s.mockShard, s.mockEventsCache, s.logger, version, workflowID, runID)
+			_, _ = s.prepareTransientWorkflowTaskCompletionFirstBatchApplied(version, workflowID, runID)
+			versionHistory, err := versionhistory.GetCurrentVersionHistory(s.mutableState.GetExecutionInfo().GetVersionHistories())
+			s.NoError(err)
+			s.NoError(versionhistory.AddOrUpdateVersionHistoryItem(versionHistory, &historyspb.VersionHistoryItem{
+				EventId: s.mutableState.GetNextEventID() - 1,
+				Version: version,
+			}))
+			if tc.buffered {
+				s.NoError(s.mutableState.UpdateCurrentVersion(version, true))
+				_, err = s.mutableState.AddWorkflowExecutionSignaled("signal", &commonpb.Payloads{}, "identity", &commonpb.Header{}, "", nil)
+				s.NoError(err)
+				// Persist the buffer, as a load after failover reads buffered events from the DB.
+				_, _, err = s.mutableState.CloseTransactionAsMutation(s.T().Context(), historyi.TransactionPolicyActive)
+				s.NoError(err)
+				s.True(s.mutableState.HasBufferedEvents())
+			}
+			startedTask := s.mutableState.GetStartedWorkflowTask()
+			s.NotNil(startedTask)
+
+			// The namespace failed over to the other cluster.
+			s.NoError(s.mutableState.UpdateCurrentVersion(newVersion, true))
+			flushBeforeReady, err := s.mutableState.startTransactionHandleWorkflowTaskFailover()
+			s.NoError(err)
+
+			s.Equal(tc.buffered, flushBeforeReady)
+			if !tc.buffered {
+				s.Equal(startedTask.ScheduledEventID, s.mutableState.GetStartedWorkflowTask().ScheduledEventID)
+				s.Equal(newVersion, s.mutableState.GetCurrentVersion())
+			}
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestNewMutableStateInChain() {
 	executionTimerTaskStatuses := []int32{
 		TimerTaskStatusNone,
@@ -3477,6 +3620,115 @@ func (s *mutableStateSuite) TestApplyWorkflowExecutionStartedEvent_PersistsChasm
 	}
 }
 
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventDualWritesRequestIDDuringTransition() {
+	registry := chasm.NewRegistry(s.logger)
+	s.NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.NoError(registry.Register(chasmcallback.NewNilLibrary()))
+	s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableCHASMWorkflowRootOnStart = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+
+	for _, tc := range []struct {
+		name                  string
+		enableCHASMCallbacks  bool
+		enableUpdateCallbacks bool
+		wantCHASMRequestID    bool
+	}{
+		{
+			name:                  "CHASM update callbacks enabled",
+			enableCHASMCallbacks:  true,
+			enableUpdateCallbacks: true,
+			wantCHASMRequestID:    true,
+		},
+		{
+			name:                  "CHASM callbacks disabled",
+			enableUpdateCallbacks: true,
+		},
+		{
+			name:                 "Update callbacks disabled",
+			enableCHASMCallbacks: true,
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockConfig.EnableCHASMCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableCHASMCallbacks)
+			s.mockConfig.EnableWorkflowUpdateCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableUpdateCallbacks)
+			ms := NewMutableState(
+				s.mockShard,
+				s.mockEventsCache,
+				s.logger,
+				s.namespaceEntry,
+				tests.WorkflowID,
+				tests.RunID,
+				time.Now().UTC(),
+			)
+			_, err := ms.AddWorkflowExecutionStartedEvent(
+				&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+				&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+			)
+			s.NoError(err)
+
+			const (
+				updateID  = "transition-update-id"
+				requestID = "transition-request-id"
+			)
+			acceptedRequest := &updatepb.Request{
+				Meta:      &updatepb.Meta{UpdateId: updateID},
+				RequestId: requestID,
+				CompletionCallbacks: []*commonpb.Callback{{
+					Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+				}},
+			}
+			_, err = ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, acceptedRequest)
+			s.NoError(err)
+
+			_, legacyRequestIDFound := ms.GetExecutionState().GetRequestIds()[requestID]
+			s.True(legacyRequestIDFound)
+			wf, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+			s.NoError(err)
+			reference, found := wf.CallbackAttachmentEventReference(chasmCtx, updateID, requestID)
+			s.Equal(tc.wantCHASMRequestID, found)
+			if tc.wantCHASMRequestID {
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, reference.EventType)
+			}
+
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventAlwaysReconstructsLegacyRequestID() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any())
+	s.mockConfig.EnableCHASMCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableWorkflowUpdateCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	const (
+		updateID  = "replay-update-id"
+		requestID = "replay-request-id"
+	)
+	event := &historypb.HistoryEvent{
+		EventId:   2,
+		EventTime: timestamppb.Now(),
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{
+			WorkflowExecutionUpdateAcceptedEventAttributes: &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+				ProtocolInstanceId: updateID,
+				AcceptedRequest: &updatepb.Request{
+					Meta:      &updatepb.Meta{UpdateId: updateID},
+					RequestId: requestID,
+					CompletionCallbacks: []*commonpb.Callback{{
+						Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+					}},
+				},
+			},
+		},
+	}
+	s.NoError(s.mutableState.ApplyWorkflowExecutionUpdateAcceptedEvent(event))
+	s.Contains(s.mutableState.GetExecutionState().GetRequestIds(), requestID)
+}
+
 // TestGetNexusUpdateCompletion_TransientReadErrorPropagated verifies that we correctly propagate
 // an update completion event read error if the event was actually recorded in-memory.
 func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropagated() {
@@ -3541,6 +3793,69 @@ func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropa
 	var unavailableErr *serviceerror.Unavailable
 	s.Equal(nexusrpc.CompleteOperationOptions{}, opts)
 	s.ErrorAs(err, &unavailableErr, "expect transientErr to be propagated back to caller")
+}
+
+func (s *mutableStateSuite) TestGetNexusUpdateCompletionPreservesOutcomeOnBacklinkReadError() {
+	ctx := s.T().Context()
+	ms := s.enableChasmCallbacks(10)
+	s.Require().NoError(s.mockShard.ChasmRegistry().Register(chasmcallback.NewNilLibrary()))
+	const updateID, requestID = "update-id", "request-id"
+
+	_, err := ms.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+	)
+	s.Require().NoError(err)
+	accepted, err := ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, &updatepb.Request{
+		Meta:                &updatepb.Meta{UpdateId: updateID},
+		RequestId:           requestID,
+		CompletionCallbacks: testCompletionCallbacks(1),
+	})
+	s.Require().NoError(err)
+	completed, err := ms.AddWorkflowExecutionUpdateCompletedEvent(accepted.GetEventId(), &updatepb.Response{
+		Meta:    &updatepb.Meta{UpdateId: updateID},
+		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: testPayloads}},
+	})
+	s.Require().NoError(err)
+	_, _, err = ms.CloseTransactionAsMutation(ctx, historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.mockEventsCache.EXPECT().GetEvent(
+		gomock.Any(), gomock.Any(),
+		gomock.Cond(func(key events.EventKey) bool { return key.EventID == completed.GetEventId() }),
+		gomock.Any(), gomock.Any(),
+	).Return(completed, nil).Times(2)
+
+	// Remove the legacy mirror so only the CHASM lookup can return the reference.
+	delete(ms.executionState.RequestIds, requestID)
+	workflowLink := &commonpb.Link_WorkflowEvent{
+		Namespace:  ms.GetNamespaceEntry().Name().String(),
+		WorkflowId: ms.executionInfo.GetWorkflowId(),
+		RunId:      ms.executionState.GetRunId(),
+	}
+	attachmentLink := common.CloneProto(workflowLink)
+	attachmentLink.Reference = &commonpb.Link_WorkflowEvent_RequestIdRef{
+		RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
+			RequestId: requestID,
+			EventType: accepted.GetEventType(),
+		},
+	}
+	opts, err := ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(attachmentLink), opts.Links[0])
+
+	// An empty registry cannot resolve the Workflow component, but the outcome is still available.
+	registry := chasm.NewRegistry(s.logger)
+	ms.chasmTree = chasm.NewEmptyTree(registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	_, _, lookupErr := ms.ChasmWorkflowComponentReadOnly(ctx)
+	s.Require().Error(lookupErr)
+
+	opts, err = ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(workflowLink), opts.Links[0])
 }
 
 func (s *mutableStateSuite) TestApplyActivityTaskStartedEvent() {
@@ -3664,7 +3979,8 @@ func (s *mutableStateSuite) TestAddContinueAsNewEvent_Default() {
 TestAddContinueAsNewEventInheritsSessionInfo tests the binding the next run of a workflow bound to a multi-session
 worker takes:
  1. Continue-as-new on the same task queue records the binding on the new run's started event and binds the new run.
- 2. A cron run starts unbound: nothing is recorded and the new run is not bound.
+ 2. A cron run, or a run that upgrades on continue-as-new, starts unbound: nothing is recorded and the new run is not
+    bound.
 */
 func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 	s.mockEventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&historypb.HistoryEvent{}, nil).AnyTimes()
@@ -3675,11 +3991,13 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 		}
 	}).AnyTimes()
 	for _, tc := range []struct {
-		name      string
-		initiator enumspb.ContinueAsNewInitiator
-		inherited *sessionpb.SessionInfo
+		name            string
+		initiator       enumspb.ContinueAsNewInitiator
+		initialBehavior enumspb.ContinueAsNewVersioningBehavior
+		inherited       *sessionpb.SessionInfo
 	}{
 		{name: "continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, inherited: &sessionpb.SessionInfo{WorkerQueue: "X"}},
+		{name: "upgrade on continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, initialBehavior: enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE},
 		{name: "cron", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE},
 	} {
 		s.Run(tc.name, func() {
@@ -3687,7 +4005,7 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			dbState.BufferedEvents = nil
 			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, tests.LocalNamespaceEntry, dbState, 123)
 			s.Require().NoError(err)
-			s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 			completedEvent, err := ms.AddWorkflowTaskCompletedEvent(
 				ms.GetStartedWorkflowTask(), &workflowservice.RespondWorkflowTaskCompletedRequest{}, workflowTaskCompletionLimits)
 			s.Require().NoError(err)
@@ -3695,8 +4013,9 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			newRunStartEvent = nil
 			_, newRun, err := ms.AddContinueAsNewEvent(context.Background(), completedEvent.GetEventId(), "",
 				&commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
-					WorkflowRunTimeout: ms.GetExecutionInfo().WorkflowRunTimeout,
-					Initiator:          tc.initiator,
+					WorkflowRunTimeout:        ms.GetExecutionInfo().WorkflowRunTimeout,
+					Initiator:                 tc.initiator,
+					InitialVersioningBehavior: tc.initialBehavior,
 				}, nil)
 			s.Require().NoError(err)
 
@@ -11507,23 +11826,19 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 /*
 TestSetStickyTaskQueuePreservesExclusiveBinding tests writes to a workflow bound to a single-session worker:
  1. Bind the workflow to the single-session worker S.
- 2. Write the same binding, a different queue, a multi-session binding, or a clear.
- 3. Rewriting the same binding is a no-op; anything else fails with Internal. The binding, sticky queue S and the
-    normal workflow task queue are kept every time.
+ 2. The worker asks for its own queue S, or for another queue.
+ 3. Asking for S is a no-op; another queue fails with Internal. The binding, sticky queue S and the normal workflow
+    task queue are kept every time.
 */
 func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
 	t.Parallel()
-	single := &persistencespb.SessionState{ExclusiveWorker: true}
 	for _, tc := range []struct {
 		name    string
 		queue   string
-		state   *persistencespb.SessionState
 		wantErr bool
 	}{
-		{name: "same binding", queue: "S", state: single},
-		{name: "different queue", queue: "other", state: single, wantErr: true},
-		{name: "multi-session binding", queue: "S", state: &persistencespb.SessionState{}, wantErr: true},
-		{name: "cleared", wantErr: true},
+		{name: "same queue", queue: "S"},
+		{name: "different queue", queue: "other", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -11534,7 +11849,7 @@ func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
 			}
 			require.NoError(t, ms.BindExclusiveWorker("S"))
 
-			err := ms.setStickyTaskQueueAndBinding(tc.queue, durationpb.New(time.Second), tc.state)
+			err := ms.SetStickyTaskQueue(tc.queue, durationpb.New(time.Second))
 			if tc.wantErr {
 				var internal *serviceerror.Internal
 				require.ErrorAs(t, err, &internal)
@@ -11574,7 +11889,7 @@ func TestSetStickyTaskQueue(t *testing.T) {
 	t.Run("multi-session binding", func(t *testing.T) {
 		t.Parallel()
 		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-		require.NoError(t, ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{}))
+		ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{})
 		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
 		require.NoError(t, ms.SetStickyTaskQueue("X", durationpb.New(time.Second)))
 		require.Equal(t, "X", ms.SessionWorkerQueue())
@@ -11590,9 +11905,9 @@ func TestSetStickyTaskQueue(t *testing.T) {
 
 /*
 TestClearStickyTaskQueue tests that the clear reason decides only what happens to a multi-session binding:
-1. A workflow that is not bound is cleared for every reason, as on main, and reports false when nothing was sticky.
-2. A multi-session binding is kept for a task failure, a disabled cache or a state rebuild, and released otherwise.
-3. A single-session binding is never cleared.
+ 1. A workflow that is not bound is cleared for every reason, as on main, and reports false when nothing was sticky.
+ 2. A multi-session binding is kept for a task failure, a disabled cache or a state rebuild, and released otherwise.
+ 3. A single-session binding is only cleared by an unbind (bound worker lost).
 */
 func TestClearStickyTaskQueue(t *testing.T) {
 	t.Parallel()
@@ -11631,7 +11946,7 @@ func TestClearStickyTaskQueue(t *testing.T) {
 			require.Nil(t, unbound.executionInfo.GetStickyScheduleToStartTimeout())
 
 			multi := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-			require.NoError(t, multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 			require.Equal(t, !keepsMultiSession, multi.ClearStickyTaskQueue(reason))
 			if keepsMultiSession {
 				require.Equal(t, "X", multi.SessionWorkerQueue())
@@ -11645,9 +11960,9 @@ func TestClearStickyTaskQueue(t *testing.T) {
 				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
 			}
 			require.NoError(t, single.BindExclusiveWorker("S"))
-			require.False(t, single.ClearStickyTaskQueue(reason))
-			require.Equal(t, "S", single.SessionWorkerQueue())
-			require.True(t, single.HasExclusiveBinding())
+			released := reason == historyi.StickyClearForBoundWorkerLost
+			require.Equal(t, released, single.ClearStickyTaskQueue(reason))
+			require.Equal(t, !released, single.HasExclusiveBinding())
 		})
 	}
 }
@@ -11992,7 +12307,7 @@ func (s *mutableStateSuite) TestNonExclusiveBindingSurvivesWorkflowTaskFailures(
 			},
 		})
 	s.Require().NoError(err)
-	s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+	ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
 	requireSessionOnX := func() {
 		s.Equal("X", ms.SessionWorkerQueue())
 		s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
@@ -12146,14 +12461,17 @@ func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Nothin
 }
 
 /*
-TestUpdateNonExclusiveWorkerBinding tests how a task start changes a non-exclusive binding:
+TestUpdateWorkerBinding tests how a task start or an unbind changes the workflow's binding:
  1. Set the session state and sticky queue the workflow had.
- 2. Apply the starting poller's session options and instance key, with one ready session activity pending.
+ 2. Apply the starting poller's session options and instance key (none for an unbind), with one ready session activity
+    pending.
  3. A bind or unbind sets the binding and the sticky queue (the worker's instance key, or none) and invalidates the
     activity's queued copy; a bind also sends it to the new worker, while an unbind leaves it waiting for the next
-    binding. A single-session poller or binding fails with Internal. Everything else changes nothing.
+    binding. An exclusive binding is unbound the same way, even after a completed workflow task, and counted with
+    session_admission_mode single. A single-session poller or a bind over an exclusive binding fails with Internal.
+    Everything else changes nothing.
 */
-func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
+func (s *mutableStateSuite) TestUpdateWorkerBinding() {
 	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
 		MultiSession: &sessionpb.MultiSessionOptions{},
 	}}
@@ -12189,6 +12507,8 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 		{name: "exclusive binding fails", options: multiSession, workerInstanceKey: "Y", sessionState: single,
 			stickyTaskQueue:  "S",
 			wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "exclusive binding is unbound", sessionState: single, stickyTaskQueue: "S", completedWorkflowTask: true,
+			wantUpdated: true, wantReschedule: true, wantUnbound: true},
 		{name: "single-session poller fails", wantErr: true, options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
 		}}, workerInstanceKey: "k"},
@@ -12207,7 +12527,7 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			defer metricsHandler.StopCapture(capture)
 			s.mutableState.metricsHandler = metricsHandler
 
-			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey)
+			updated, err := s.mutableState.UpdateWorkerBinding(tc.options, tc.workerInstanceKey)
 
 			if tc.wantErr {
 				var internal *serviceerror.Internal
@@ -12243,6 +12563,11 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			if tc.wantUnbound {
 				s.Require().Len(unbinds, 1)
 				s.Equal(int64(1), unbinds[0].Value)
+				mode := "multi"
+				if tc.sessionState.GetExclusiveWorker() {
+					mode = "single"
+				}
+				s.Equal(mode, unbinds[0].Tags["session_admission_mode"])
 			} else {
 				s.Empty(unbinds)
 			}
@@ -12307,7 +12632,8 @@ func (s *mutableStateSuite) TestSessionInfo() {
 TestApplySessionInfo tests replaying a history event's binding:
  1. The workflow starts with some binding, or none.
  2. Applying the event's binding replaces a multi-session binding; no binding unbinds a bound workflow and leaves an
-    unbound one, including its ordinary sticky queue, alone. Replacing an exclusive binding fails with Internal.
+    unbound one, including its ordinary sticky queue, alone. An exclusive binding is replaced the same way: history
+    already records that the workflow was unbound from its single-session worker.
  3. The sticky queue is the bound worker's queue, with no sticky timeout.
 */
 func (s *mutableStateSuite) TestApplySessionInfo() {
@@ -12320,7 +12646,6 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 		info             *sessionpb.SessionInfo
 		wantSessionState *persistencespb.SessionState
 		wantSticky       string
-		wantErr          bool
 	}{
 		{name: "no binding unbinds a bound workflow", sessionState: multi, stickyTaskQueue: "X"},
 		{name: "no binding leaves an unbound workflow alone", stickyTaskQueue: "W", wantSticky: "W"},
@@ -12330,21 +12655,18 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}, wantSessionState: single, wantSticky: "S"},
 		{name: "history moves a non-exclusive binding", sessionState: multi, stickyTaskQueue: "X",
 			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
-		{name: "history cannot replace an exclusive binding", sessionState: single, stickyTaskQueue: "S",
-			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "history moves an exclusive binding to another single-session worker", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S2"}, wantSessionState: single, wantSticky: "S2"},
+		{name: "history replaces an exclusive binding", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
+		{name: "no binding unbinds an exclusive binding", sessionState: single, stickyTaskQueue: "S"},
 	} {
 		s.Run(tc.name, func() {
 			s.SetupTest()
 			s.mutableState.executionInfo.SessionState = common.CloneProto(tc.sessionState)
 			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
 
-			err := s.mutableState.ApplySessionInfo(tc.info)
-			if tc.wantErr {
-				var internal *serviceerror.Internal
-				s.Require().ErrorAs(err, &internal)
-			} else {
-				s.Require().NoError(err)
-			}
+			s.Require().NoError(s.mutableState.ApplySessionInfo(tc.info))
 
 			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
 			s.Require().Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())

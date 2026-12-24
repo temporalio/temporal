@@ -14,21 +14,21 @@ type concurrencyTx struct {
 	slotID              string // generated lazily, use getSlotID
 	configUpdate        *taskqueuepb.ConcurrencyLimit
 	configUpdateVersion int64
-	pri                 wakePriority
 	checkSeq            int64
+	task                fcTask // for priority and SlotOwner
 }
 
 func newConcurrencyTx(
 	cs *concurrencyState,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
-	pri wakePriority,
+	task fcTask,
 ) *concurrencyTx {
 	return &concurrencyTx{
 		cs:                  cs,
 		configUpdate:        configUpdate,
 		configUpdateVersion: configUpdateVersion,
-		pri:                 pri,
+		task:                task,
 	}
 }
 
@@ -44,7 +44,7 @@ func (ct *concurrencyTx) getSlotID() string {
 
 func (ct *concurrencyTx) check(cb ReadinessCallback) error {
 	var err error
-	ct.checkSeq, err = ct.cs.check(cb, ct.pri)
+	ct.checkSeq, err = ct.cs.check(cb, makeWakePriority(ct.task.PriorityAndAge()))
 	return err
 }
 
@@ -53,7 +53,7 @@ func (ct *concurrencyTx) cancelCheck() {
 }
 
 func (ct *concurrencyTx) reserve(ctx context.Context) error {
-	return ct.cs.reserve(ctx, ct.getSlotID(), ct.configUpdate, ct.configUpdateVersion)
+	return ct.cs.reserve(ctx, ct.getSlotID(), ct.task.SlotOwner(), ct.configUpdate, ct.configUpdateVersion)
 }
 
 func (ct *concurrencyTx) commit(ctx context.Context) error {
@@ -65,6 +65,22 @@ func (ct *concurrencyTx) cancelReserve(ctx context.Context) {
 }
 
 func (ct *concurrencyTx) close() {
+	ct.cs.unpin()
+}
+
+func (ct *concurrencyTx) hint() *taskqueuespb.LimiterHint {
+	return ct.cs.getSlotsHint()
+}
+
+func (ct *concurrencyTx) applyHint(hint *taskqueuespb.LimiterHint) {
+	if hint.GetLimiterType() != enumsspb.LIMITER_TYPE_CONCURRENCY || hint.GetKey() != ct.cs.limiterKey() {
+		return
+	}
+	if hint.GetAvailableSlotsHint() < 0 {
+		// invalid: negative tokens would never block in check
+		return
+	}
+	ct.cs.reportSlotsHint(hint.GetGeneration(), hint.GetAvailableSlotsHint(), notifyAsync)
 }
 
 func (ct *concurrencyTx) ref() *taskqueuespb.LimiterRef {

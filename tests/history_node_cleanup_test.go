@@ -267,7 +267,7 @@ func captureCurrentBranchToken(ctx context.Context, t *testing.T, env *testcore.
 // waitForMutableStateGone polls until GetWorkflowExecution returns NotFound for the given runID.
 func waitForMutableStateGone(ctx context.Context, t *testing.T, env *testcore.TestEnv, shardID int32, execMgr persistence.ExecutionManager, workflowID, runID string) {
 	t.Helper()
-	await.Requiref(ctx, t, func(t *await.T) {
+	await.Require(ctx, t, func(t *await.T) {
 		_, err := execMgr.GetWorkflowExecution(t.Context(), &persistence.GetWorkflowExecutionRequest{
 			ShardID:     shardID,
 			NamespaceID: env.NamespaceID().String(),
@@ -276,6 +276,6 @@ func waitForMutableStateGone(ctx context.Context, t *testing.T, env *testcore.Te
 			ArchetypeID: chasm.WorkflowArchetypeID,
 		})
 		require.True(t, common.IsNotFoundError(err), "expected NotFound, got %v", err)
-	}, 10*time.Second, 100*time.Millisecond,
-		"timed out waiting for mutable state of run %s to be deleted", runID)
+	}, await.Timeout(10*time.Second),
+		await.Messagef("timed out waiting for mutable state of run %s to be deleted", runID))
 }

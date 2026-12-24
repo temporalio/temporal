@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/simplelimiter"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type RateLimitManagerSuite struct {
@@ -319,4 +320,80 @@ func (s *RateLimitManagerSuite) TestFractionScaling_ZeroFraction() {
 	rps, source := rlm.GetEffectiveRPSAndSource()
 	s.InDelta(0.0, rps, 0.0)
 	s.Equal(enumspb.RATE_LIMIT_SOURCE_API, source)
+}
+
+func TestUserDataRateLimitChangeDoesNotNotify(t *testing.T) {
+	t.Parallel()
+	r := &rateLimitManager{
+		userDataManager: &mockUserDataManager{
+			data: &persistencespb.VersionedTaskQueueUserData{
+				Data: &persistencespb.TaskQueueUserData{
+					PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+						int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+							Config: &taskqueuepb.TaskQueueConfig{
+								QueueRateLimit: &taskqueuepb.RateLimitConfig{
+									RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 20},
+								},
+								FairnessKeysRateLimitDefault: &taskqueuepb.RateLimitConfig{
+									RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 4},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		perKeyReady:   cache.New(100, nil),
+		timeSource:    clock.NewEventTimeSource().Update(time.Now()),
+		config:        &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }},
+		taskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		adminNsRate:   100, adminTqRate: 100, numReadPartitions: 2,
+		effectiveRPS: 100, wholeQueueLimit: simplelimiter.MakeParams(100, defaultBurstDuration),
+	}
+	notifications := 0
+	r.onRateLimitChanged = func() { notifications++ }
+
+	r.UserDataChanged()
+
+	require.Equal(t, simplelimiter.MakeParams(10, defaultBurstDuration), *r.GetWholeQueueLimit())
+	require.Equal(t, simplelimiter.MakeParams(2, defaultBurstDuration), r.GetPerKeyLimit(nil))
+	require.Zero(t, notifications)
+}
+
+func TestRateLimitChangeNotifications(t *testing.T) {
+	t.Parallel()
+	r := &rateLimitManager{
+		timeSource:  clock.NewEventTimeSource().Update(time.Now()),
+		config:      &taskQueueConfig{RateLimitFraction: func() float64 { return 1 }, FairnessKeyRateLimitCacheSize: func() int { return 100 }},
+		adminNsRate: 100, adminTqRate: 100, numReadPartitions: 1,
+		effectiveRPS: 100, wholeQueueLimit: simplelimiter.MakeParams(100, defaultBurstDuration),
+	}
+	notifications := 0
+	r.onRateLimitChanged = func() {
+		notifications++
+		// Callers can read the new parameters: notification must run outside r.mu.
+		_ = r.GetWholeQueueLimit()
+	}
+	workerRate := func(rate float64) *pollMetadata {
+		return &pollMetadata{taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rate)}}
+	}
+	for _, tc := range []struct {
+		name   string
+		update func()
+		want   int
+	}{
+		{"worker stops dispatch", func() { r.InjectWorkerRPS(workerRate(0)) }, 1},
+		{"same worker rate", func() { r.InjectWorkerRPS(workerRate(0)) }, 1},
+		{"worker resumes dispatch", func() { r.InjectWorkerRPS(workerRate(10)) }, 2},
+		{"namespace cap", func() { r.setAdminNsRate(5) }, 3},
+		{"task queue cap", func() { r.setAdminTqRate(4) }, 4},
+		{"partition count unchanged effective rate", func() { r.setNumReadPartitions(2) }, 4},
+		{"partition count reduces rate", func() { r.setNumReadPartitions(4) }, 5},
+		{"worker removes rate", func() { r.InjectWorkerRPS(nil) }, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.update()
+			require.Equal(t, tc.want, notifications)
+		})
+	}
 }

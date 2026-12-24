@@ -3378,3 +3378,74 @@ func TestStartAdminBatchOperationRejectsInvalidAllNamespacesQuery(t *testing.T) 
 		})
 	}
 }
+
+func (s *adminHandlerSuite) TestDeleteWorkflowExecutionNamespaceResolution() {
+	for _, tc := range []struct {
+		name            string
+		namespace       string
+		namespaceID     string
+		expectsRegistry bool
+		wantNamespaceID string
+		wantErr         string
+	}{
+		{
+			// The registry is not consulted. It cannot resolve a deleted namespace.
+			name:            "ID only",
+			namespaceID:     s.namespaceID.String(),
+			wantNamespaceID: s.namespaceID.String(),
+		},
+		{
+			name:            "name and matching ID",
+			namespace:       s.namespace.String(),
+			namespaceID:     s.namespaceID.String(),
+			expectsRegistry: true,
+			wantNamespaceID: s.namespaceID.String(),
+		},
+		{
+			name:            "name and mismatched ID",
+			namespace:       s.namespace.String(),
+			namespaceID:     "deadd0d0-c001-face-d00d-111111111111",
+			expectsRegistry: true,
+			wantErr:         "different namespaces",
+		},
+		{
+			name:    "neither name nor ID",
+			wantErr: "Namespace is not set",
+		},
+	} {
+		s.Run(tc.name, func() {
+			if tc.expectsRegistry {
+				s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
+			}
+			if tc.wantNamespaceID != "" {
+				s.mockHistoryClient.EXPECT().ForceDeleteWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(
+						_ context.Context,
+						req *historyservice.ForceDeleteWorkflowExecutionRequest,
+						_ ...grpc.CallOption,
+					) (*historyservice.ForceDeleteWorkflowExecutionResponse, error) {
+						s.Require().Equal(tc.wantNamespaceID, req.GetNamespaceId())
+						return &historyservice.ForceDeleteWorkflowExecutionResponse{
+							Response: &adminservice.DeleteWorkflowExecutionResponse{},
+						}, nil
+					})
+			}
+
+			resp, err := s.handler.DeleteWorkflowExecution(context.Background(), &adminservice.DeleteWorkflowExecutionRequest{
+				Namespace:   tc.namespace,
+				NamespaceId: tc.namespaceID,
+				Execution:   &commonpb.WorkflowExecution{WorkflowId: "wf-id"},
+			})
+
+			if tc.wantErr != "" {
+				var invalidArgument *serviceerror.InvalidArgument
+				s.Require().ErrorAs(err, &invalidArgument)
+				s.Require().ErrorContains(err, tc.wantErr)
+				s.Require().Nil(resp)
+				return
+			}
+			s.Require().NoError(err)
+			protorequire.ProtoEqual(s.T(), &adminservice.DeleteWorkflowExecutionResponse{}, resp)
+		})
+	}
+}
