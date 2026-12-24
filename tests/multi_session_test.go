@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -31,7 +32,10 @@ import (
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
+	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/tests/testcore"
+	"go.uber.org/fx/fxtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -380,12 +384,40 @@ func (e *sessionMoveEnv) awaitEvicted(worker string) {
 func (e *sessionMoveEnv) recordHeartbeat(worker string) {
 	_, err := e.env.FrontendClient().RecordWorkerHeartbeat(e.t.Context(), &workflowservice.RecordWorkerHeartbeatRequest{
 		Namespace: e.env.Namespace().String(), Identity: "worker-" + worker,
-		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
-			WorkerInstanceKey: e.instanceKey(worker), TaskQueue: e.tv.TaskQueue().GetName(), Status: enumspb.WORKER_STATUS_RUNNING,
-			SessionOptions: multiSessionWorkerOptions(),
-		}},
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{e.heartbeat(worker)},
 	})
 	require.NoError(e.t, err)
+}
+
+// heartbeat is worker's heartbeat as a running multi-session worker.
+func (e *sessionMoveEnv) heartbeat(worker string) *workerpb.WorkerHeartbeat {
+	return &workerpb.WorkerHeartbeat{
+		WorkerInstanceKey: e.instanceKey(worker), TaskQueue: e.tv.TaskQueue().GetName(), Status: enumspb.WORKER_STATUS_RUNNING,
+		SessionOptions: multiSessionWorkerOptions(),
+	}
+}
+
+// expireOnFormerOwner records worker's heartbeat on a Matching host that no longer owns the namespace's worker
+// registry, and waits until that host evicts it. The test cluster has a single Matching host, so the former owner is a
+// second registry, built as Matching builds its own and calling the cluster's Matching.
+func (e *sessionMoveEnv) expireOnFormerOwner(worker string) {
+	config := matching.NewConfig(dynamicconfig.NewNoopCollection())
+	config.WorkerRegistryEntryTTL = dynamicconfig.GetDurationPropertyFn(time.Second)
+	config.WorkerRegistryEvictionInterval = dynamicconfig.GetDurationPropertyFn(time.Second)
+	lifecycle := fxtest.NewLifecycle(e.t)
+	formerOwner := matching.WorkersRegistryProvider(
+		lifecycle, metrics.NoopMetricsHandler, config, wideevents.NoopLogger(),
+		e.env.GetTestCluster().MatchingClient(), e.env.Logger,
+	)
+	lifecycle.RequireStart()
+	e.t.Cleanup(func() { lifecycle.RequireStop() })
+
+	formerOwner.RecordWorkerHeartbeats(e.env.NamespaceID(), e.env.Namespace(), nil, []*workerpb.WorkerHeartbeat{e.heartbeat(worker)})
+	await.Require(e.t.Context(), e.t, func(t *await.T) {
+		_, err := formerOwner.DescribeWorker(e.env.NamespaceID(), e.instanceKey(worker))
+		var notFound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notFound)
+	})
 }
 
 // requireNoWorkflowTaskWithoutSessions requires that a worker without session options polling the normal queue gets no
@@ -584,6 +616,54 @@ func TestWorkflowSessionDrainHoldsQueuedActivity(t *testing.T) {
 			})
 		}
 	}
+}
+
+// WorkflowSessionFormerRegistryOwnerSuite tests a multi-session worker that expires on a Matching host that no longer
+// owns the namespace's worker registry.
+type WorkflowSessionFormerRegistryOwnerSuite struct {
+	parallelsuite.Suite[*WorkflowSessionFormerRegistryOwnerSuite]
+}
+
+func TestWorkflowSessionFormerRegistryOwnerSuite(t *testing.T) {
+	parallelsuite.Run(t, &WorkflowSessionFormerRegistryOwnerSuite{})
+}
+
+/*
+TestHealthyWorkerIsNotDrained tests a healthy worker whose heartbeats now go to the registry's new owner:
+ 1. Worker A binds the session, a session activity is queued on its sticky queue, and the current owner has A's heartbeat.
+ 2. The former owner still holds an old heartbeat of A, and evicts it once the TTL passes.
+ 3. A's queues are not drained: the workflow stays bound to A, no workflow task is scheduled on the normal queue, and
+    the activity is delivered on A's sticky queue.
+*/
+func (s *WorkflowSessionFormerRegistryOwnerSuite) TestHealthyWorkerIsNotDrained() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
+	e.registerStickyActivityPoller("A")
+	e.bindToA(time.Second)
+	e.awaitQueuedOn("A", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	e.recordHeartbeat("A")
+
+	e.expireOnFormerOwner("A")
+
+	err := e.pollWorkflowTask("B", e.tv.TaskQueue(), 5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		s.FailNow("the workflow must not move off worker A, which is still alive")
+		return nil, nil
+	})
+	s.Error(err)
+	e.requireBoundTo("A")
+	e.requireSessionActivityOn(e.stickyQueue("A"))
+}
+
+// TestDeadWorkerIsDrained tests a worker that died just before the registry moved. The new owner never heard from it, so
+// only the former owner can drain its queues.
+func (s *WorkflowSessionFormerRegistryOwnerSuite) TestDeadWorkerIsDrained() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
+	e.registerStickyActivityPoller("A")
+	e.bindToA(time.Second)
+	e.awaitQueuedOn("A", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+
+	e.expireOnFormerOwner("A")
+
+	e.awaitUnbound()
 }
 
 /*

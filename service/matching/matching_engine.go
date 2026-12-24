@@ -3235,10 +3235,18 @@ func (e *matchingEngineImpl) ForceUnloadTaskQueuePartition(
 	return &matchingservice.ForceUnloadTaskQueuePartitionResponse{WasLoaded: wasLoaded}, nil
 }
 
+// Outcomes of checking an expired multi-session worker, recorded on SessionWorkerExpiryCheckCounter.
+const (
+	sessionWorkerExpiryCheckKnownByOwner = "known_by_owner"
+	sessionWorkerExpiryCheckNotFound     = "not_found"
+	sessionWorkerExpiryCheckFailed       = "failed"
+)
+
 // getSessionWorkerQueuesDrainer returns a function that drains the queues of a multi-session worker whose heartbeats
-// stopped.
+// stopped, unless the current owner of the namespace's worker registry still knows the worker.
 func getSessionWorkerQueuesDrainer(
 	client matchingservice.MatchingServiceClient,
+	metricsHandler metrics.Handler,
 	logger log.Logger,
 ) func(namespace.ID, *workerpb.WorkerHeartbeat) {
 	return func(nsID namespace.ID, hb *workerpb.WorkerHeartbeat) {
@@ -3246,6 +3254,33 @@ func getSessionWorkerQueuesDrainer(
 		workerQueue := hb.GetWorkerInstanceKey()
 		if hb.GetSessionOptions().GetMultiSession() == nil || workerQueue == "" || hb.GetSessionOptions().GetSingleSession() != nil {
 			return
+		}
+		// When a namespace's worker registry moves to another pod, this pod's copy expires while the worker heartbeats to
+		// the new owner. So ask the registry's owner first, and skip the drain if it knows the worker.
+		// The current pod continues to drain if:
+		//   - the registry never moved, so this pod is still the owner and has just removed the worker.
+		//   - the worker died before its first heartbeat to the new owner, so only this pod knows it is gone.
+		//   - the new owner restarted or changed again and has no heartbeat from the worker yet. The worker may be healthy.
+		//   - the new owner can't be reached, so the worker's state is unknown.
+		// The last two may drain a healthy worker. That only moves its workflows, but a missed drain leaves them stuck.
+		describeCtx, cancelDescribe := context.WithTimeout(context.Background(), ioTimeout)
+		_, err := client.DescribeWorker(describeCtx, &matchingservice.DescribeWorkerRequest{
+			NamespaceId: nsID.String(),
+			Request:     &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: workerQueue},
+		})
+		cancelDescribe()
+		_, namespaceMissing := errors.AsType[*serviceerror.NamespaceNotFound](err)
+		checks := metrics.SessionWorkerExpiryCheckCounter.With(metricsHandler)
+		switch {
+		case err == nil:
+			checks.Record(1, metrics.OutcomeTag(sessionWorkerExpiryCheckKnownByOwner))
+			return
+		case common.IsNotFoundError(err) || namespaceMissing:
+			checks.Record(1, metrics.OutcomeTag(sessionWorkerExpiryCheckNotFound))
+		default:
+			checks.Record(1, metrics.OutcomeTag(sessionWorkerExpiryCheckFailed))
+			logger.Warn("Failed to check if an expired multi-session worker is still alive, draining its queues",
+				tag.WorkflowNamespaceID(nsID.String()), tag.TaskQueueName(workerQueue), tag.Error(err))
 		}
 		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 			ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
