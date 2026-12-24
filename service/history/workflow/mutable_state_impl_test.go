@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -12373,12 +12374,46 @@ func (s *mutableStateSuite) activityTransferTasks() []*tasks.ActivityTask {
 	return activityTasks
 }
 
+// requireSentActivities requires a transfer task with the current stamp for each activity, and no other activity task.
+func (s *mutableStateSuite) requireSentActivities(activities ...*persistencespb.ActivityInfo) {
+	expected := make(map[int64]int32, len(activities))
+	for _, ai := range activities {
+		expected[ai.ScheduledEventId] = ai.Stamp
+	}
+	sent := s.activityTransferTasks()
+	s.Len(sent, len(activities))
+	actual := make(map[int64]int32, len(sent))
+	for _, task := range sent {
+		actual[task.ScheduledEventID] = task.Stamp
+	}
+	s.Equal(expected, actual)
+}
+
+// requireActivityRetryTimers requires a retry timer with the current stamp at the scheduled time of each activity, and no
+// other retry timer.
+func (s *mutableStateSuite) requireActivityRetryTimers(activities ...*persistencespb.ActivityInfo) {
+	var timers []*tasks.ActivityRetryTimerTask
+	for _, task := range s.mutableState.InsertTasks[tasks.CategoryTimer] {
+		if timer, ok := task.(*tasks.ActivityRetryTimerTask); ok {
+			timers = append(timers, timer)
+		}
+	}
+	s.Len(timers, len(activities))
+	for _, ai := range activities {
+		s.True(slices.ContainsFunc(timers, func(timer *tasks.ActivityRetryTimerTask) bool {
+			return timer.EventID == ai.ScheduledEventId && timer.Stamp == ai.Stamp &&
+				timer.VisibilityTimestamp.Equal(ai.ScheduledTime.AsTime())
+		}), ai.ActivityId)
+	}
+}
+
 /*
 TestReschedulePendingActivitiesForSessionMove tests which pending activities follow a session move:
- 1. Add one ready session activity and one activity for each case that must be left alone.
- 2. Reschedule for a session move: only ready session activities get a new stamp and a transfer task carrying
-    it, including a first attempt whose ScheduledTime a deployment transition moved forward.
- 3. Everything else keeps its stamp, so its existing tasks and timers stay valid, and no schedule time moves.
+ 1. Add one ready session activity and one activity for each other case.
+ 2. Reschedule for a session move: ready session activities get a new stamp and a transfer task carrying it.
+ 3. A retry in backoff and a first attempt scheduled in the future get a new stamp and a timer carrying it, but are not
+    sent yet.
+ 4. Everything else keeps its stamp, so its existing tasks and timers stay valid, and no schedule time moves.
 */
 func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove() {
 	now := s.mutableState.Now()
@@ -12393,48 +12428,46 @@ func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove() {
 	inRetryBackoff := s.addSessionTestActivity(14, true)
 	inRetryBackoff.Attempt = 2
 	inRetryBackoff.ScheduledTime = timestamppb.New(now.Add(time.Hour))
-	shiftedFirstAttempt := s.addSessionTestActivity(15, true)
-	shiftedFirstAttempt.ScheduledTime = timestamppb.New(now.Add(time.Hour))
-	untouched := []*persistencespb.ActivityInfo{notInSession, started, paused, inRetryBackoff}
+	futureFirstAttempt := s.addSessionTestActivity(15, true)
+	futureFirstAttempt.ScheduledTime = timestamppb.New(now.Add(time.Hour))
+	untouched := []*persistencespb.ActivityInfo{notInSession, started, paused}
 	untouchedStamps := make([]int32, len(untouched))
 	for i, ai := range untouched {
 		untouchedStamps[i] = ai.Stamp
 	}
 	readyStamp, readyScheduledTime := ready.Stamp, ready.ScheduledTime.AsTime()
-	shiftedStamp := shiftedFirstAttempt.Stamp
+	backoffStamp, futureStamp := inRetryBackoff.Stamp, futureFirstAttempt.Stamp
 
 	s.Require().NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
 
 	s.Equal(readyStamp+1, ready.Stamp)
 	s.Equal(readyScheduledTime, ready.ScheduledTime.AsTime(), "a session move keeps the schedule time")
-	s.Equal(shiftedStamp+1, shiftedFirstAttempt.Stamp, "a first attempt is never in retry backoff")
+	s.Equal(backoffStamp+1, inRetryBackoff.Stamp)
+	s.Equal(futureStamp+1, futureFirstAttempt.Stamp)
+	s.Equal(now.Add(time.Hour).UTC(), inRetryBackoff.ScheduledTime.AsTime())
+	s.Equal(now.Add(time.Hour).UTC(), futureFirstAttempt.ScheduledTime.AsTime())
 	for i, ai := range untouched {
 		s.Equal(untouchedStamps[i], ai.Stamp, ai.ActivityId)
 	}
-	activityTasks := s.activityTransferTasks()
-	s.Len(activityTasks, 2)
-	for _, task := range activityTasks {
-		switch task.ScheduledEventID {
-		case ready.ScheduledEventId:
-			s.Equal(ready.Stamp, task.Stamp)
-		case shiftedFirstAttempt.ScheduledEventId:
-			s.Equal(shiftedFirstAttempt.Stamp, task.Stamp)
-		default:
-			s.Failf("unexpected activity task", "scheduled event ID %d", task.ScheduledEventID)
-		}
-	}
+	s.requireSentActivities(ready)
+	s.requireActivityRetryTimers(inRetryBackoff, futureFirstAttempt)
 }
 
 // TestReschedulePendingActivitiesForSessionMove_Unbound tests that a session move to no worker only invalidates the
-// queued copies of ready session activities: they get a new stamp but no task, and wait for the next binding.
+// queued copies of ready session activities: they get a new stamp but no task, and wait for the next binding. A retry in
+// backoff still gets a timer, in case a worker binds the workflow before the backoff ends.
 func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Unbound() {
 	ready := s.addSessionTestActivity(10, true)
+	inRetryBackoff := s.addSessionTestActivity(11, true)
+	inRetryBackoff.Attempt = 2
+	inRetryBackoff.ScheduledTime = timestamppb.New(s.mutableState.Now().Add(time.Hour))
 	stampBefore := ready.Stamp
 
 	s.Require().NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
 
 	s.Equal(stampBefore+1, ready.Stamp)
 	s.Empty(s.activityTransferTasks())
+	s.requireActivityRetryTimers(inRetryBackoff)
 }
 
 func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_NothingToReschedule() {
@@ -12458,6 +12491,47 @@ func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Nothin
 			s.Empty(s.activityTransferTasks())
 		})
 	}
+}
+
+/*
+TestReschedulePendingActivitiesForDeploymentTransition tests when a versioning change sends pending activities:
+ 1. Add a ready first attempt, an overdue retry, a retry in backoff, and a first attempt scheduled in the future, as a
+    reset with jitter leaves it.
+ 2. Reschedule for a deployment transition whose workflow task took a minute. The two scheduled in the future keep their
+    schedule time and get a timer with the new stamp. The others are sent now, and their schedule time moves by that
+    minute, but not past the current time.
+ 3. A session move right after sends the overdue retry again: it does not look like it is in backoff.
+*/
+func (s *mutableStateSuite) TestReschedulePendingActivitiesForDeploymentTransition() {
+	now := s.mutableState.Now().UTC()
+	future := now.Add(time.Hour)
+	s.mutableState.executionInfo.SessionState = &persistencespb.SessionState{}
+	s.mutableState.executionInfo.StickyTaskQueue = "X"
+	ready := s.addSessionTestActivity(10, true)
+	ready.ScheduledTime = timestamppb.New(now.Add(-time.Hour))
+	overdueRetry := s.addSessionTestActivity(11, true)
+	overdueRetry.Attempt = 2
+	overdueRetry.ScheduledTime = timestamppb.New(now.Add(-time.Second))
+	inRetryBackoff := s.addSessionTestActivity(12, true)
+	inRetryBackoff.Attempt = 2
+	inRetryBackoff.ScheduledTime = timestamppb.New(future)
+	futureFirstAttempt := s.addSessionTestActivity(13, true)
+	futureFirstAttempt.ScheduledTime = timestamppb.New(future)
+	backoffStamp := inRetryBackoff.Stamp
+
+	s.NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForDeploymentTransition, time.Minute))
+
+	s.requireSentActivities(ready, overdueRetry)
+	s.requireActivityRetryTimers(inRetryBackoff, futureFirstAttempt)
+	s.Equal(backoffStamp+1, inRetryBackoff.Stamp)
+	s.Equal(future, inRetryBackoff.ScheduledTime.AsTime())
+	s.Equal(future, futureFirstAttempt.ScheduledTime.AsTime())
+	s.Equal(now.Add(time.Minute-time.Hour), ready.ScheduledTime.AsTime())
+	s.False(overdueRetry.ScheduledTime.AsTime().After(s.mutableState.Now()))
+
+	s.mutableState.InsertTasks = make(map[tasks.Category][]tasks.Task)
+	s.NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
+	s.requireSentActivities(ready, overdueRetry)
 }
 
 /*
