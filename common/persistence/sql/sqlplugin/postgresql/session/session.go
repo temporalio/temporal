@@ -119,10 +119,21 @@ func buildDSN(
 	), nil
 }
 
+// resolveConnectAddr returns the first address the resolver gives for connectAddr. See the
+// MySQL session: a custom ServiceResolver may return no addresses, and indexing [0]
+// panicked instead of returning this error.
+func resolveConnectAddr(cfg *config.SQL, r resolver.ServiceResolver) (string, error) {
+	addrs := r.Resolve(cfg.ConnectAddr)
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("persistence service resolver returned no addresses for %q", cfg.ConnectAddr)
+	}
+	return addrs[0], nil
+}
+
 // configureDSNHost sets the socket host when needed and returns the URL's host:port field.
 func configureDSNHost(cfg *config.SQL, r resolver.ServiceResolver, attributes url.Values) (string, error) {
 	if cfg.ConnectProtocol != "unix" {
-		return r.Resolve(cfg.ConnectAddr)[0], nil
+		return resolveConnectAddr(cfg, r)
 	}
 
 	hasHostOverride := attributes.Has("host")
@@ -137,7 +148,7 @@ func configureDSNHost(cfg *config.SQL, r resolver.ServiceResolver, attributes ur
 		return "", nil
 	case hasHostOverride:
 		// The socket can use the port from the resolved address.
-		return r.Resolve(cfg.ConnectAddr)[0], nil
+		return resolveConnectAddr(cfg, r)
 	default:
 		return "", errors.New("for a Unix connection, set connectAddr to the absolute PostgreSQL socket directory, for example /run/postgresql")
 	}

@@ -372,3 +372,35 @@ type mockServiceResolver struct {
 func (m *mockServiceResolver) Resolve(addr string) []string {
 	return []string{m.addr}
 }
+
+// emptyResolver resolves every service to the given (possibly empty) list.
+type emptyResolver []string
+
+func (r emptyResolver) Resolve(string) []string { return r }
+
+// See the MySQL counterpart: buildDSN indexed Resolve(...)[0] and panicked
+// when a custom ServiceResolver returned no addresses. It must return an error.
+func TestBuildDSN_ResolverReturnsNoAddresses(t *testing.T) {
+	configs := map[string]config.SQL{
+		"tcp": {},
+		// A Unix socket with a host override still takes the port from the resolved address.
+		"unix with host override": {ConnectProtocol: "unix", ConnectAttributes: map[string]string{"host": "/run/postgresql"}},
+	}
+	for name, base := range configs {
+		for _, r := range []emptyResolver{nil, {}} {
+			cfg := base
+			cfg.User = "testuser"
+			cfg.Password = "testpass"
+			cfg.ConnectAddr = "postgres.service:5432"
+			cfg.DatabaseName = "testdb"
+			var (
+				out string
+				err error
+			)
+			require.NotPanics(t, func() { out, err = buildDSN(&cfg, r) }, "%s: resolver returned %#v", name, []string(r))
+			require.Error(t, err, "%s: resolver returned %#v", name, []string(r))
+			require.ErrorContains(t, err, cfg.ConnectAddr, name)
+			require.Empty(t, out, name)
+		}
+	}
+}
