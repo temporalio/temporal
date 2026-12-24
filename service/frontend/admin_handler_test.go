@@ -82,6 +82,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"gopkg.in/yaml.v3"
 )
 
 type (
@@ -219,6 +220,17 @@ func (s *adminHandlerSuite) SetupTest() {
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
 		nil, // metricsHandler
+		dynamicconfig.NewCollection(
+			dynamicconfig.StaticClient{
+				dynamicconfig.WorkflowTimeSkippingEnabled.Key(): []dynamicconfig.ConstrainedValue{
+					{
+						Constraints: dynamicconfig.Constraints{Namespace: s.namespace.String()},
+						Value:       true,
+					},
+				},
+			},
+			s.mockResource.GetLogger(),
+		),
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
 		nsreplication.NewDefaultDeliveryPolicy(),
@@ -464,6 +476,221 @@ func (s *adminHandlerSuite) TestApplyNamespaceMutationIgnoresTypedUnknownMapEnco
 	})
 	s.Require().NoError(err)
 	s.Equal(adminservice.ApplyNamespaceMutationResponse_OUTCOME_SHADOW_MATCH, response.GetOutcome())
+}
+
+type dynamicConfigReadFunc func(dynamicconfig.Key) []dynamicconfig.ConstrainedValue
+
+func (f dynamicConfigReadFunc) GetValue(key dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+	return f(key)
+}
+
+func (s *adminHandlerSuite) TestGetDynamicConfigValue() {
+	s.Run("records recovered panics", func() {
+		metricsHandler := metrics.NewMockHandler(s.controller)
+		counter := metrics.NewMockCounterIface(s.controller)
+		metricsHandler.EXPECT().Counter(metrics.ServicePanic.Name()).Return(counter)
+		counter.EXPECT().Record(int64(1))
+		handler := AdminHandler{logger: log.NewNoopLogger(), metricsHandler: metricsHandler}
+
+		_, err := handler.GetDynamicConfigValue(s.T().Context(), &adminservice.GetDynamicConfigValueRequest{
+			Key: dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+		})
+		s.Require().ErrorAs(err, new(*serviceerror.Internal))
+	})
+
+	s.Run("returns effective and configured values", func() {
+		response, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
+			Key:                      dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+			Constraints:              fmt.Sprintf(`{"namespace":%q}`, s.namespace),
+			IncludeConstrainedValues: true,
+		})
+		s.Require().NoError(err)
+		s.Require().Equal([]byte("true\n"), response.GetValue())
+		s.Require().Equal("[]Constraints{{Namespace: namespace}, {}}", response.GetConstraintDescription())
+		requireYAMLEqual(s.T(), fmt.Sprintf(`
+			- constraints:
+			    namespace: %q
+			  value: true
+		`, s.namespace), response.GetConstrainedValues())
+	})
+
+	s.Run("uses one snapshot for effective and configured values", func() {
+		key := dynamicconfig.DynamicConfigSubscriptionPollInterval.Key()
+		reads := 0
+		client := dynamicConfigReadFunc(func(dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+			reads++
+			return []dynamicconfig.ConstrainedValue{{Value: time.Duration(reads) * time.Second}}
+		})
+		logger := log.NewNoopLogger()
+		handler := AdminHandler{
+			logger:         logger,
+			metricsHandler: metrics.NoopMetricsHandler,
+			dynamicConfig:  dynamicconfig.NewCollection(client, logger),
+		}
+
+		response, err := handler.GetDynamicConfigValue(s.T().Context(), &adminservice.GetDynamicConfigValueRequest{
+			Key:                      key.String(),
+			IncludeConstrainedValues: true,
+		})
+		s.Require().NoError(err)
+		s.Require().Equal(1, reads)
+		s.Require().Equal("1s\n", string(response.GetValue()))
+		requireYAMLEqual(s.T(), "- constraints: {}\n  value: 1s\n", response.GetConstrainedValues())
+	})
+
+	s.Run("returns compiled default", func() {
+		response, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
+			Key:         dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+			Constraints: `{"namespace":"other-namespace"}`,
+		})
+		s.Require().NoError(err)
+		s.Require().Equal([]byte("false\n"), response.GetValue())
+		s.Require().Empty(response.GetConstrainedValues())
+	})
+
+	for _, testCase := range []struct {
+		name        string
+		constraints string
+	}{
+		{name: "unknown constraint", constraints: `{"unknown":"value"}`},
+		{name: "malformed constraints", constraints: `{shardId: one}`},
+		{name: "null constraints", constraints: `null`},
+	} {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			response, err := s.handler.GetDynamicConfigValue(t.Context(), &adminservice.GetDynamicConfigValueRequest{
+				Key:         dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+				Constraints: testCase.constraints,
+			})
+			require.Nil(t, response)
+			require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code())
+		})
+	}
+
+	s.Run("ignores unused constraints", func() {
+		response, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
+			Key:         dynamicconfig.WorkflowTimeSkippingEnabled.Key().String(),
+			Constraints: fmt.Sprintf(`{"namespace":%q,"taskQueueName":"queue-a"}`, s.namespace),
+		})
+		s.Require().NoError(err)
+		s.Require().Equal([]byte("true\n"), response.GetValue())
+	})
+
+	s.Run("rejects unknown key", func() {
+		_, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
+			Key: "unknown-key",
+		})
+		s.Require().Error(err)
+		var invalidArgument *serviceerror.InvalidArgument
+		s.Require().ErrorAs(err, &invalidArgument)
+	})
+
+	s.Run("encodes duration value", func() {
+		key := dynamicconfig.DynamicConfigSubscriptionPollInterval.Key()
+		s.handler.dynamicConfig = dynamicconfig.NewCollection(
+			dynamicconfig.StaticClient{key: 90 * time.Second},
+			s.mockResource.GetLogger(),
+		)
+
+		response, err := s.handler.GetDynamicConfigValue(context.Background(), &adminservice.GetDynamicConfigValueRequest{
+			Key:                      key.String(),
+			IncludeConstrainedValues: true,
+		})
+		s.Require().NoError(err)
+		s.Require().Equal("1m30s\n", string(response.GetValue()))
+		requireYAMLEqual(s.T(), `
+			- constraints: {}
+			  value: 1m30s
+		`, response.GetConstrainedValues())
+	})
+}
+
+func requireYAMLEqual(t *testing.T, expected string, actual []byte) {
+	t.Helper()
+	var expectedValue any
+	require.NoError(t, yaml.Unmarshal([]byte(strings.ReplaceAll(expected, "\t", "")), &expectedValue))
+	var actualValue any
+	require.NoError(t, yaml.Unmarshal(actual, &actualValue))
+	require.Equal(t, expectedValue, actualValue)
+}
+
+func (s *adminHandlerSuite) TestDescribeDynamicConfigSetting() {
+	response, err := s.handler.DescribeDynamicConfigSetting(
+		context.Background(),
+		&adminservice.DescribeDynamicConfigSettingRequest{
+			Key: "admin.matchingNamespaceTaskqueueToPartitionDispatchRate",
+		},
+	)
+	s.Require().NoError(err)
+	s.ProtoEqual(&adminservice.DescribeDynamicConfigSettingResponse{
+		Key:       "admin.matchingNamespaceTaskqueueToPartitionDispatchRate",
+		ValueType: "float64",
+		ConstraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, " +
+			"{Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, " +
+			"{Namespace: namespace}, {}}",
+	}, response)
+}
+
+func (s *adminHandlerSuite) TestDescribeDynamicConfigSettingInvalidRequest() {
+	for _, testCase := range []struct {
+		name    string
+		request *adminservice.DescribeDynamicConfigSettingRequest
+		message string
+	}{
+		{name: "nil request", message: "Request is nil."},
+		{
+			name:    "empty key",
+			request: &adminservice.DescribeDynamicConfigSettingRequest{},
+			message: "dynamic config key is not set",
+		},
+		{
+			name:    "unregistered key",
+			request: &adminservice.DescribeDynamicConfigSettingRequest{Key: "test.describe-unregistered"},
+			message: `unregistered dynamic config key "test.describe-unregistered"`,
+		},
+	} {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			response, err := s.handler.DescribeDynamicConfigSetting(t.Context(), testCase.request)
+			require.Nil(t, response)
+			require.EqualError(t, err, testCase.message)
+			require.Equal(t, codes.InvalidArgument, serviceerror.ToStatus(err).Code())
+		})
+	}
+}
+
+func (s *adminHandlerSuite) TestDumpDynamicConfigValues() {
+	s.Run("returns configured values", func() {
+		response, err := s.handler.DumpDynamicConfigValues(
+			s.T().Context(),
+			&adminservice.DumpDynamicConfigValuesRequest{},
+		)
+		s.Require().NoError(err)
+		loadedValues := dynamicconfig.LoadYamlFile(response.GetValues())
+		s.Require().Empty(loadedValues.Errors)
+		s.Require().Equal([]dynamicconfig.ConstrainedValue{{
+			Constraints: dynamicconfig.Constraints{Namespace: s.namespace.String()},
+			Value:       true,
+		}}, loadedValues.Map[dynamicconfig.WorkflowTimeSkippingEnabled.Key()])
+	})
+
+	s.Run("returns marshal error", func() {
+		s.handler.dynamicConfig = dynamicconfig.NewCollection(
+			dynamicconfig.StaticClient{dynamicconfig.MakeKey("invalid"): make(chan struct{})},
+			s.mockResource.GetLogger(),
+		)
+
+		_, err := s.handler.DumpDynamicConfigValues(
+			s.T().Context(),
+			&adminservice.DumpDynamicConfigValuesRequest{},
+		)
+		s.Require().EqualError(
+			err,
+			`unable to encode dynamic config values: cannot marshal type: chan struct {}`,
+		)
+		var internal *serviceerror.Internal
+		s.Require().ErrorAs(err, &internal)
+	})
 }
 
 func (s *adminHandlerSuite) Test_RemoveRemoteCluster_Success() {
