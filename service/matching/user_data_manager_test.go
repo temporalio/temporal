@@ -29,6 +29,8 @@ import (
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
@@ -341,6 +343,53 @@ func TestUserData_LoadOnInit_OnlyOnceWhenNoData(t *testing.T) {
 
 	m.Stop()
 	m.goroGroup.Wait() // ensure gomock doesn't complain about calls after the test returns
+}
+
+func TestUserData_LoadOnInit_LogsTimestampOnlyWithClock(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		userData      *persistencespb.VersionedTaskQueueUserData
+		wantTimestamp bool
+	}{
+		{name: "no user data", userData: nil, wantTimestamp: false},
+		{name: "user data with clock", userData: &persistencespb.VersionedTaskQueueUserData{Version: 1, Data: mkUserData(1)}, wantTimestamp: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			controller := gomock.NewController(t)
+			dbq := newTestUnversionedPhysicalQueueKey(defaultNamespaceId, defaultRootTqID, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 0)
+			tqCfg := defaultTqmTestOpts(controller)
+			tqCfg.dbq = dbq
+
+			m := createUserDataManager(t, controller, tqCfg)
+			core, logs := observer.New(zap.InfoLevel)
+			m.logger = log.NewZapLogger(zap.New(core))
+
+			if tc.userData != nil {
+				require.NoError(t, m.store.UpdateTaskQueueUserData(context.Background(),
+					&persistence.UpdateTaskQueueUserDataRequest{
+						NamespaceID: defaultNamespaceId,
+						Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+							defaultRootTqID: {UserData: tc.userData},
+						},
+					}))
+			}
+
+			m.Start()
+			require.NoError(t, m.WaitUntilInitialized(context.Background()))
+			m.Stop()
+			m.goroGroup.Wait()
+
+			entries := logs.FilterMessage("loaded user data from db").All()
+			require.Len(t, entries, 1)
+			_, hasTimestamp := entries[0].ContextMap()["timestamp"]
+			require.Equal(t, tc.wantTimestamp, hasTimestamp)
+		})
+	}
 }
 
 func TestUserData_FetchesOnInit(t *testing.T) {
