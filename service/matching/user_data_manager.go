@@ -443,8 +443,12 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 	tags := []tag.Tag{
 		tag.UserDataVersion(response.UserData.GetVersion()),
 		tag.Int64("expected-user-data-version", m.userData.GetVersion()),
-		tag.Timestamp(hybrid_logical_clock.UTC(response.UserData.GetData().GetClock())),
-		tag.Time("expected-user-data-timestamp", hybrid_logical_clock.UTC(m.userData.GetData().GetClock())),
+	}
+	if clock := response.UserData.GetData().GetClock(); clock != nil {
+		tags = append(tags, tag.Timestamp(hybrid_logical_clock.UTC(clock)))
+	}
+	if clock := m.userData.GetData().GetClock(); clock != nil {
+		tags = append(tags, tag.Time("expected-user-data-timestamp", hybrid_logical_clock.UTC(clock)))
 	}
 
 	if response.UserData.GetVersion() < m.userData.GetVersion() {
@@ -907,9 +911,11 @@ func (m *userDataManagerImpl) callerInfoContext(ctx context.Context) context.Con
 }
 
 func (m *userDataManagerImpl) logNewUserData(message string, data *persistencespb.VersionedTaskQueueUserData, tags ...tag.Tag) {
-	m.logger.Info(message,
-		append(tags,
-			tag.UserDataVersion(data.GetVersion()),
-			tag.Timestamp(hybrid_logical_clock.UTC(data.GetData().GetClock())),
-		)...)
+	tags = append(tags, tag.UserDataVersion(data.GetVersion()))
+	// A task queue without user data has no clock. Leave the timestamp out
+	// rather than log the Unix epoch, which log pipelines read as a 1970 event.
+	if clock := data.GetData().GetClock(); clock != nil {
+		tags = append(tags, tag.Timestamp(hybrid_logical_clock.UTC(clock)))
+	}
+	m.logger.Info(message, tags...)
 }
