@@ -305,6 +305,7 @@ func NewEngineWithShardContext(
 			historyEngImpl.eventsReapplier,
 			serializer,
 			logger,
+			historyEngImpl.workflowResendScheduler,
 		)
 		historyEngImpl.nDCHistoryImporter = ndc.NewHistoryImporter(
 			shard,
@@ -325,6 +326,7 @@ func NewEngineWithShardContext(
 			logger,
 			shard.GetEventLogger(),
 			testHooks,
+			historyEngImpl.workflowResendScheduler,
 		)
 		historyEngImpl.nDCHSMStateReplicator = ndc.NewHSMStateReplicator(
 			shard,

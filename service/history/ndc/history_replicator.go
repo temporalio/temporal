@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -126,10 +127,11 @@ func NewHistoryReplicator(
 	eventsReapplier EventsReapplier,
 	eventSerializer serialization.Serializer,
 	logger log.Logger,
+	resendScheduler workflowresend.Scheduler,
 ) *HistoryReplicatorImpl {
 
 	logger = log.With(logger, tag.ComponentHistoryReplicator)
-	transactionMgr := NewTransactionManager(shardContext, workflowCache, eventsReapplier, logger, false)
+	transactionMgr := newTransactionManager(shardContext, workflowCache, eventsReapplier, logger, false, resendScheduler)
 	replicator := &HistoryReplicatorImpl{
 		shardContext:      shardContext,
 		clusterMetadata:   shardContext.GetClusterMetadata(),

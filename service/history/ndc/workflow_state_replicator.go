@@ -45,6 +45,7 @@ import (
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/historybuilder"
@@ -102,6 +103,7 @@ func NewWorkflowStateReplicator(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	testHooks testhooks.TestHooks,
+	resendScheduler workflowresend.Scheduler,
 ) *WorkflowStateReplicatorImpl {
 
 	logger = log.With(logger, tag.ComponentWorkflowStateReplicator)
@@ -112,7 +114,7 @@ func NewWorkflowStateReplicator(
 		clusterMetadata:              shardContext.GetClusterMetadata(),
 		executionMgr:                 shardContext.GetExecutionManager(),
 		historySerializer:            eventSerializer,
-		transactionMgr:               NewTransactionManager(shardContext, workflowCache, eventsReapplier, logger, false),
+		transactionMgr:               newTransactionManager(shardContext, workflowCache, eventsReapplier, logger, false, resendScheduler),
 		persistenceRateLimiter:       persistenceRateLimiter,
 		persistenceRateLimiterConfig: shardContext.GetConfig().HistoryReplicationRateLimiter,
 		logger:                       logger,

@@ -1273,6 +1273,18 @@ var (
 	ChildWorkflowCompletionRecoveryChainMismatch = NewCounterDef("child_workflow_completion_recovery_chain_mismatch")
 	// WorkflowResendSchedulerAtCapacity counts host-level workflow resends rejected at the concurrency limit.
 	WorkflowResendSchedulerAtCapacity = NewCounterDef("workflow_resend_scheduler_at_capacity")
+	// ReplicationNewRunAlreadyExists counts replicated updates of the current run that skipped creating
+	// a new run because the new run was already persisted.
+	ReplicationNewRunAlreadyExists = NewCounterDef("replication_new_run_already_exists")
+	// LatestRunReplicationRequestAttempts counts requests sent to the active cluster to replicate a
+	// workflow's latest run.
+	LatestRunReplicationRequestAttempts = NewCounterDef("latest_run_replication_request_attempts")
+	// LatestRunReplicationRequestSkipped counts latest-run requests that found one for the same workflow in flight.
+	LatestRunReplicationRequestSkipped = NewCounterDef("latest_run_replication_request_skipped")
+	// LatestRunReplicationRequestFailures counts latest-run requests that failed.
+	LatestRunReplicationRequestFailures = NewCounterDef("latest_run_replication_request_failures")
+	// LatestRunReplicationRequestLimited counts latest-run requests rejected at the host-level concurrency limit.
+	LatestRunReplicationRequestLimited = NewCounterDef("latest_run_replication_request_limited")
 	// ReplicationOrphanedHistoryBranch tracks cases where history branch cleanup was skipped on error
 	// to avoid deleting successfully written history. These orphaned branches will be cleaned up by GC.
 	ReplicationOrphanedHistoryBranch = NewCounterDef("replication_orphaned_history_branch")
