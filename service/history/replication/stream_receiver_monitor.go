@@ -32,6 +32,7 @@ type (
 	StreamReceiverMonitorImpl struct {
 		ProcessToolBox
 		executableTaskConverter ExecutableTaskConverter
+		receiverFactory         StreamReceiverFactory
 		enableStreaming         bool
 
 		status       int32
@@ -54,11 +55,13 @@ type (
 func NewStreamReceiverMonitor(
 	processToolBox ProcessToolBox,
 	executableTaskConverter ExecutableTaskConverter,
+	receiverFactory StreamReceiverFactory,
 	enableStreaming bool,
 ) *StreamReceiverMonitorImpl {
 	return &StreamReceiverMonitorImpl{
 		ProcessToolBox:          processToolBox,
 		executableTaskConverter: executableTaskConverter,
+		receiverFactory:         receiverFactory,
 		enableStreaming:         enableStreaming,
 
 		status:       streamStatusInitialized,
@@ -284,7 +287,7 @@ func (m *StreamReceiverMonitorImpl) doReconcileOutboundStreams(
 	}
 	for streamKey := range streamKeys {
 		if _, ok := m.outboundStreams[streamKey]; !ok {
-			stream := NewStreamReceiver(
+			stream := m.receiverFactory.NewStreamReceiver(
 				m.ProcessToolBox,
 				m.executableTaskConverter,
 				streamKey.Client,
@@ -412,7 +415,9 @@ func (m *StreamReceiverMonitorImpl) fillStatusMap(statusMap map[ClusterShardKeyP
 			}
 			continue
 		}
-		if len(readerState.Scopes) == 3 {
+		// A lane stream sender saves its lanes after the overall, HIGH and LOW scopes, and keeps
+		// the overall and HIGH scopes at or before every lane's resume point.
+		if len(readerState.Scopes) >= 3 {
 			statusMap[ClusterShardKeyPair{Client: clientKey, Server: serverKey}] = &streamStatus{
 				defaultAckLevel:      readerState.Scopes[0].Range.InclusiveMin.TaskId,
 				highPriorityAckLevel: readerState.Scopes[1].Range.InclusiveMin.TaskId,

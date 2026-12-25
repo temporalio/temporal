@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
@@ -80,6 +81,7 @@ func (s *streamReceiverMonitorSuite) SetupTest() {
 	s.streamReceiverMonitor = NewStreamReceiverMonitor(
 		processToolBox,
 		NewExecutableTaskConverter(processToolBox),
+		NewStreamReceiverFactory(),
 		true,
 	)
 	streamClient := adminservicemock.NewMockAdminService_StreamWorkflowReplicationMessagesClient(s.controller)
@@ -412,6 +414,7 @@ func (s *streamReceiverMonitorSuite) TestStop_SkipsInboundStreamsWhenFlagDisable
 			Logger:          log.NewNoopLogger(),
 			DLQWriter:       NoopDLQWriter{},
 		}),
+		NewStreamReceiverFactory(),
 		true,
 	)
 
@@ -465,6 +468,30 @@ func (s *streamReceiverMonitorSuite) TestDoReconcileOutboundStreams_Add() {
 	}]
 	s.True(ok)
 	s.True(stream.IsValid())
+}
+
+func (s *streamReceiverMonitorSuite) TestDoReconcileOutboundStreams_UsesReceiverFactory() {
+	clientKey := NewClusterShardKey(int32(cluster.TestCurrentClusterInitialFailoverVersion), rand.Int31())
+	serverKey := NewClusterShardKey(int32(cluster.TestAlternativeClusterInitialFailoverVersion), rand.Int31())
+	streamKey := ClusterShardKeyPair{Client: clientKey, Server: serverKey}
+
+	stream := NewMockStreamReceiver(s.controller)
+	stream.EXPECT().Start()
+	stream.EXPECT().Stop().AnyTimes()
+	receiverFactory := NewMockStreamReceiverFactory(s.controller)
+	receiverFactory.EXPECT().NewStreamReceiver(
+		s.streamReceiverMonitor.ProcessToolBox,
+		s.streamReceiverMonitor.executableTaskConverter,
+		clientKey,
+		serverKey,
+	).Return(stream)
+	s.streamReceiverMonitor.receiverFactory = receiverFactory
+
+	s.streamReceiverMonitor.doReconcileOutboundStreams(map[ClusterShardKeyPair]struct{}{streamKey: {}})
+
+	s.streamReceiverMonitor.Lock()
+	defer s.streamReceiverMonitor.Unlock()
+	s.Equal(map[ClusterShardKeyPair]StreamReceiver{streamKey: stream}, s.streamReceiverMonitor.outboundStreams)
 }
 
 func (s *streamReceiverMonitorSuite) TestDoReconcileOutboundStreams_Remove() {
@@ -657,6 +684,57 @@ func (s *streamReceiverMonitorSuite) TestGenerateStatusMap_Success() {
 	}, statusMap)
 }
 
+func (s *streamReceiverMonitorSuite) TestGenerateStatusMap_TieredStack() {
+	tieredKey := ClusterShardKeyPair{
+		Client: NewClusterShardKey(2, 1),
+		Server: NewClusterShardKey(1, 1),
+	}
+	laneKey := ClusterShardKeyPair{
+		Client: NewClusterShardKey(3, 1),
+		Server: NewClusterShardKey(1, 1),
+	}
+	readerID := func(key ClusterShardKeyPair) int64 {
+		return shard.ReplicationReaderIDFromClusterShardID(int64(key.Client.ClusterID), key.Client.ShardID)
+	}
+	shardContext := historyi.NewMockShardContext(s.controller)
+	engine := historyi.NewMockEngine(s.controller)
+	engine.EXPECT().GetMaxReplicationTaskInfo().Return(int64(1000), time.Now())
+	// A lane stream sender saves its default lane's position and then each lane after the
+	// overall, HIGH and LOW scopes.
+	shardContext.EXPECT().GetQueueState(tasks.CategoryReplication).Return(&persistencespb.QueueState{
+		ReaderStates: map[int64]*persistencespb.QueueReaderState{
+			readerID(tieredKey): {Scopes: []*persistencespb.QueueSliceScope{
+				universalReaderScope(100), universalReaderScope(200), universalReaderScope(300),
+			}},
+			readerID(laneKey): {Scopes: []*persistencespb.QueueSliceScope{
+				universalReaderScope(400), universalReaderScope(400), universalReaderScope(600),
+				universalReaderScope(700),
+				queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 400), nil),
+			}},
+		},
+	}, true)
+	s.shardController.EXPECT().GetShardByID(int32(1)).Return(shardContext, nil)
+	shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
+
+	statusMap := s.streamReceiverMonitor.generateStatusMap(map[ClusterShardKeyPair]struct{}{tieredKey: {}, laneKey: {}})
+	s.Equal(map[ClusterShardKeyPair]*streamStatus{
+		tieredKey: {
+			defaultAckLevel:      100,
+			highPriorityAckLevel: 200,
+			lowPriorityAckLevel:  300,
+			maxReplicationTaskId: 1000,
+			isTieredStackEnabled: true,
+		},
+		laneKey: {
+			defaultAckLevel:      400,
+			highPriorityAckLevel: 400,
+			lowPriorityAckLevel:  600,
+			maxReplicationTaskId: 1000,
+			isTieredStackEnabled: true,
+		},
+	}, statusMap)
+}
+
 func (s *streamReceiverMonitorSuite) TestEvaluateStreamStatus() {
 	s.clusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, gomock.Any()).Return("some cluster name").AnyTimes()
 	keyPair := &ClusterShardKeyPair{
@@ -800,7 +878,7 @@ func (s *streamReceiverMonitorSuite) TestMonitorStreamStatus_RecoversPanic() {
 func (s *streamReceiverMonitorSuite) TestStreamReceiverMonitorProvider_GlobalNamespace() {
 	for _, globalNamespaceEnabled := range []bool{true, false} {
 		s.clusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(globalNamespaceEnabled)
-		monitor := streamReceiverMonitorProvider(s.processToolBox, NewExecutableTaskConverter(s.processToolBox))
+		monitor := streamReceiverMonitorProvider(s.processToolBox, NewExecutableTaskConverter(s.processToolBox), NewStreamReceiverFactory())
 		s.Equal(globalNamespaceEnabled, monitor.(*StreamReceiverMonitorImpl).enableStreaming)
 	}
 }
