@@ -3,19 +3,29 @@ package ndc
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/adminservicemock/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
 	"go.uber.org/mock/gomock"
 )
@@ -54,7 +64,7 @@ func (s *transactionMgrForExistingWorkflowSuite) SetupTest() {
 
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
 	mockTaskRefresher.EXPECT().Refresh(gomock.Any(), gomock.Any(), false).Return(nil).AnyTimes()
-	s.updateMgr = newNDCTransactionMgrForExistingWorkflow(s.mockShard, s.mockTransactionMgr, false, mockTaskRefresher)
+	s.updateMgr = newNDCTransactionMgrForExistingWorkflow(s.mockShard, s.mockTransactionMgr, false, mockTaskRefresher, nil)
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TearDownTest() {
@@ -63,6 +73,9 @@ func (s *transactionMgrForExistingWorkflowSuite) TearDownTest() {
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NoRebuild_CurrentWorkflowGuaranteed() {
 	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
 
 	isWorkflowRebuilt := false
 
@@ -86,6 +99,7 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	newWorkflow.EXPECT().GetReleaseFn().Return(newReleaseFn).AnyTimes()
 
 	targetMutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(true).AnyTimes()
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, false)
 
 	targetContext.EXPECT().UpdateWorkflowExecutionWithNewAsPassive(
 		gomock.Any(),
@@ -149,6 +163,7 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	}).AnyTimes()
 	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(currentRunID, nil)
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, false)
 
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(true, nil)
 	currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
@@ -225,6 +240,7 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	}).AnyTimes()
 	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(currentRunID, nil)
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, false)
 
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(true, nil)
 	currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).AnyTimes()
@@ -751,6 +767,7 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 		RunId: targetRunID,
 	}).AnyTimes()
 	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(targetRunID, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, false)
 
 	targetContext.EXPECT().ConflictResolveWorkflowExecution(
 		gomock.Any(),
@@ -820,6 +837,7 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	}).AnyTimes()
 	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(currentRunID, nil)
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, false)
 
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(true, nil)
 	currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
@@ -1001,4 +1019,308 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.True(targetReleaseCalled)
 	s.True(newReleaseCalled)
 	s.True(currentReleaseCalled)
+}
+
+func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NoRebuild_CurrentWorkflowGuaranteed_NewRunExists_RequestsLatestRun() {
+	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+
+	targetWorkflow, targetContext, targetMutableState := s.newMockWorkflow()
+	newWorkflow, _, newMutableState := s.newMockWorkflow()
+
+	targetMutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(true).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, true)
+	scheduler := s.expectLatestRunRequest(namespaceID, workflowID)
+
+	// The new run is not created, and the target still has to own the current record.
+	targetContext.EXPECT().UpdateWorkflowExecutionWithNew(
+		gomock.Any(),
+		s.mockShard,
+		persistence.UpdateWorkflowModeUpdateCurrent,
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		historyi.TransactionPolicyPassive,
+		(*historyi.TransactionPolicy)(nil),
+	).Return(nil)
+
+	err := s.updateMgr.dispatchForExistingWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
+	s.NoError(err)
+	s.Equal([]definition.WorkflowKey{definition.NewWorkflowKey(namespaceID.String(), workflowID, "")}, scheduler.keys)
+}
+
+func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NoRebuild_NotCurrent_NewRunExists_SkipsNewRun() {
+	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+	targetRunID := "some random run ID"
+	currentRunID := "other random runID"
+
+	targetWorkflow, targetContext, targetMutableState := s.newMockWorkflow()
+	newWorkflow, _, newMutableState := s.newMockWorkflow()
+	currentWorkflow, currentContext, currentMutableState := s.newMockWorkflow()
+
+	targetMutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(false).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: targetRunID,
+	}).AnyTimes()
+	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(currentRunID, nil)
+	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, true)
+	scheduler := s.expectLatestRunRequest(namespaceID, workflowID)
+
+	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(true, nil)
+	currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).AnyTimes()
+	targetWorkflow.EXPECT().Revive(gomock.Any(), gomock.Any()).Return(nil)
+
+	targetContext.EXPECT().ConflictResolveWorkflowExecution(
+		gomock.Any(),
+		s.mockShard,
+		persistence.ConflictResolveWorkflowModeUpdateCurrent,
+		targetMutableState,
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		currentContext,
+		currentMutableState,
+		historyi.TransactionPolicyPassive,
+		(*historyi.TransactionPolicy)(nil),
+		historyi.TransactionPolicyPassive.Ptr(),
+	).Return(nil)
+
+	err := s.updateMgr.dispatchForExistingWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
+	s.NoError(err)
+	s.Equal([]definition.WorkflowKey{definition.NewWorkflowKey(namespaceID.String(), workflowID, "")}, scheduler.keys)
+}
+
+func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_Rebuild_IsCurrent_NewRunExists_SkipsNewRun() {
+	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+	targetRunID := "some random run ID"
+
+	targetWorkflow, targetContext, targetMutableState := s.newMockWorkflow()
+	newWorkflow, _, newMutableState := s.newMockWorkflow()
+
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: targetRunID,
+	}).AnyTimes()
+	s.mockTransactionMgr.EXPECT().GetCurrentWorkflowRunID(ctx, namespaceID, workflowID, chasm.WorkflowArchetypeID).Return(targetRunID, nil)
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, true)
+	scheduler := s.expectLatestRunRequest(namespaceID, workflowID)
+
+	targetContext.EXPECT().ConflictResolveWorkflowExecution(
+		gomock.Any(),
+		s.mockShard,
+		persistence.ConflictResolveWorkflowModeUpdateCurrent,
+		targetMutableState,
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		historyi.TransactionPolicyPassive,
+		(*historyi.TransactionPolicy)(nil),
+		(*historyi.TransactionPolicy)(nil),
+	).Return(nil)
+
+	err := s.updateMgr.dispatchForExistingWorkflow(ctx, true, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
+	s.NoError(err)
+	s.Equal([]definition.WorkflowKey{definition.NewWorkflowKey(namespaceID.String(), workflowID, "")}, scheduler.keys)
+}
+
+func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NewRunExists_RequestDisabled_SkipsRequest() {
+	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+
+	targetWorkflow, targetContext, targetMutableState := s.newMockWorkflow()
+	newWorkflow, _, newMutableState := s.newMockWorkflow()
+
+	targetMutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(true).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, true)
+	scheduler := &inlineResendScheduler{}
+	s.updateMgr.resendScheduler = scheduler
+	mockRegistry := namespace.NewMockRegistry(s.controller)
+	mockRegistry.EXPECT().GetNamespaceByID(namespaceID).Return(s.passiveNamespaceEntry(namespaceID), nil)
+	s.mockShard.EXPECT().GetNamespaceRegistry().Return(mockRegistry)
+	s.mockShard.EXPECT().GetConfig().Return(tests.NewDynamicConfig()).AnyTimes()
+
+	targetContext.EXPECT().UpdateWorkflowExecutionWithNew(
+		gomock.Any(),
+		s.mockShard,
+		persistence.UpdateWorkflowModeUpdateCurrent,
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		historyi.TransactionPolicyPassive,
+		(*historyi.TransactionPolicy)(nil),
+	).Return(nil)
+
+	err := s.updateMgr.dispatchForExistingWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
+	s.NoError(err)
+	s.Empty(scheduler.keys)
+}
+
+func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NewRunExists_FailoverBeforeRequestRuns_SkipsRequest() {
+	ctx := context.Background()
+
+	namespaceID := namespace.ID("some random namespace ID")
+	workflowID := "some random workflow ID"
+
+	targetWorkflow, targetContext, targetMutableState := s.newMockWorkflow()
+	newWorkflow, _, newMutableState := s.newMockWorkflow()
+
+	targetMutableState.EXPECT().IsCurrentWorkflowGuaranteed().Return(true).AnyTimes()
+	targetMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	s.expectNewRunExistence(newMutableState, namespaceID, workflowID, true)
+	scheduler := &inlineResendScheduler{}
+	s.updateMgr.resendScheduler = scheduler
+
+	config := tests.NewDynamicConfig()
+	config.EnableLatestRunReplicationRequest = dynamicconfig.GetBoolPropertyFn(true)
+	failedOverEntry := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: namespaceID.String(), Name: "some random namespace name"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: "passive",
+			Clusters:          []string{"active", "passive"},
+		},
+		2,
+	)
+	mockRegistry := namespace.NewMockRegistry(s.controller)
+	gomock.InOrder(
+		mockRegistry.EXPECT().GetNamespaceByID(namespaceID).Return(s.passiveNamespaceEntry(namespaceID), nil),
+		mockRegistry.EXPECT().GetNamespaceByID(namespaceID).Return(failedOverEntry, nil),
+	)
+	mockClusterMetadata := cluster.NewMockMetadata(s.controller)
+	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("passive").AnyTimes()
+	s.mockShard.EXPECT().GetNamespaceRegistry().Return(mockRegistry).Times(2)
+	s.mockShard.EXPECT().GetConfig().Return(config).AnyTimes()
+	s.mockShard.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
+	s.mockShard.EXPECT().GetLifecycleContext().Return(context.Background())
+
+	targetContext.EXPECT().UpdateWorkflowExecutionWithNew(
+		gomock.Any(),
+		s.mockShard,
+		persistence.UpdateWorkflowModeUpdateCurrent,
+		(historyi.WorkflowContext)(nil),
+		(historyi.MutableState)(nil),
+		historyi.TransactionPolicyPassive,
+		(*historyi.TransactionPolicy)(nil),
+	).Return(nil)
+
+	err := s.updateMgr.dispatchForExistingWorkflow(ctx, false, chasm.WorkflowArchetypeID, targetWorkflow, newWorkflow)
+	s.NoError(err)
+	s.Equal([]definition.WorkflowKey{definition.NewWorkflowKey(namespaceID.String(), workflowID, "")}, scheduler.keys)
+}
+
+// newMockWorkflow returns a mock workflow with its context and mutable state and a no-op release function.
+func (s *transactionMgrForExistingWorkflowSuite) newMockWorkflow() (*MockWorkflow, *historyi.MockWorkflowContext, *historyi.MockMutableState) {
+	mockWorkflow := NewMockWorkflow(s.controller)
+	mockContext := historyi.NewMockWorkflowContext(s.controller)
+	mockMutableState := historyi.NewMockMutableState(s.controller)
+	mockWorkflow.EXPECT().GetContext().Return(mockContext).AnyTimes()
+	mockWorkflow.EXPECT().GetMutableState().Return(mockMutableState).AnyTimes()
+	mockWorkflow.EXPECT().GetReleaseFn().Return(historyi.ReleaseWorkflowContextFunc(func(error) {})).AnyTimes()
+	return mockWorkflow, mockContext, mockMutableState
+}
+
+// expectNewRunExistence sets up the new run's identity and the persistence check for its existence.
+func (s *transactionMgrForExistingWorkflowSuite) expectNewRunExistence(
+	newMutableState *historyi.MockMutableState,
+	namespaceID namespace.ID,
+	workflowID string,
+	exists bool,
+) {
+	newRunID := "some random new run ID"
+	newMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	newMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: newRunID,
+	}).AnyTimes()
+	s.mockTransactionMgr.EXPECT().CheckWorkflowExists(gomock.Any(), namespaceID, workflowID, newRunID, chasm.WorkflowArchetypeID).Return(exists, nil)
+}
+
+// expectLatestRunRequest enables latest-run requests on the update manager and expects one request to the
+// active cluster for workflowID. The returned scheduler records the submitted keys.
+func (s *transactionMgrForExistingWorkflowSuite) expectLatestRunRequest(
+	namespaceID namespace.ID,
+	workflowID string,
+) *inlineResendScheduler {
+	scheduler := &inlineResendScheduler{}
+	s.updateMgr.resendScheduler = scheduler
+
+	config := tests.NewDynamicConfig()
+	config.EnableLatestRunReplicationRequest = dynamicconfig.GetBoolPropertyFn(true)
+	mockRegistry := namespace.NewMockRegistry(s.controller)
+	mockRegistry.EXPECT().GetNamespaceByID(namespaceID).Return(s.passiveNamespaceEntry(namespaceID), nil).Times(2)
+	mockClusterMetadata := cluster.NewMockMetadata(s.controller)
+	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("passive").AnyTimes()
+	mockAdminClient := adminservicemock.NewMockAdminServiceClient(s.controller)
+	mockAdminClient.EXPECT().GenerateLastHistoryReplicationTasks(gomock.Any(), protomock.Eq(&adminservice.GenerateLastHistoryReplicationTasksRequest{
+		Namespace:      "some random namespace name",
+		Execution:      &commonpb.WorkflowExecution{WorkflowId: workflowID},
+		TargetClusters: []string{"passive"},
+		ArchetypeId:    chasm.WorkflowArchetypeID,
+	})).Return(&adminservice.GenerateLastHistoryReplicationTasksResponse{}, nil)
+
+	s.mockShard.EXPECT().GetNamespaceRegistry().Return(mockRegistry).Times(2)
+	s.mockShard.EXPECT().GetConfig().Return(config).AnyTimes()
+	s.mockShard.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
+	s.mockShard.EXPECT().GetLifecycleContext().Return(context.Background())
+	s.mockShard.EXPECT().GetRemoteAdminClient("active").Return(mockAdminClient, nil)
+	return scheduler
+}
+
+// passiveNamespaceEntry returns a global namespace that is active on cluster "active" and replicated to
+// cluster "passive".
+func (s *transactionMgrForExistingWorkflowSuite) passiveNamespaceEntry(namespaceID namespace.ID) *namespace.Namespace {
+	return namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: namespaceID.String(), Name: "some random namespace name"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: "active",
+			Clusters:          []string{"active", "passive"},
+		},
+		1,
+	)
+}
+
+// inlineResendScheduler accepts every job and runs it before TrySubmit returns.
+type inlineResendScheduler struct {
+	keys []definition.WorkflowKey
+}
+
+func (s *inlineResendScheduler) TrySubmit(
+	ctx context.Context,
+	key definition.WorkflowKey,
+	_ time.Duration,
+	run func(context.Context),
+) workflowresend.SubmitResult {
+	s.keys = append(s.keys, key)
+	run(ctx)
+	return workflowresend.SubmitResultAccepted
 }

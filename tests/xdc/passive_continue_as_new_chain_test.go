@@ -5,8 +5,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commandpb "go.temporal.io/api/command/v1"
@@ -62,24 +62,154 @@ func (s *passiveContinueAsNewChainSuite) TearDownSuite() {
 type wedgedPassive struct {
 	ctx             context.Context
 	active, passive *testcore.TestCluster
+	nsName          string
+	parentTV        *testvars.TestVars
 	workflowID      string
 	p2, p4          string
 	describe        func(cluster *testcore.TestCluster, wid, rid string) (*persistencespb.WorkflowMutableState, error)
 	forceReplicate  func(wid, rid string)
-	capture         *metricstest.Capture
-	applyErrors     func() []string
+	// continueLatestRunAsNew makes a running P4 continue as new on the active cluster and returns the
+	// new run's ID.
+	continueLatestRunAsNew func() string
+	capture                *metricstest.Capture
+	applyErrors            func() []string
+}
+
+// chainOptions shapes the chain that buildWedgedPassive runs on the active cluster.
+type chainOptions struct {
+	// latestRunRunning leaves P4 running and idle instead of completing it.
+	latestRunRunning bool
+	// When holdLatestRun is set, the active cluster's first conversion of a P4 replication task closes
+	// latestRunHeld, waits until holdLatestRun is closed, and then sends its result to latestRunConverted,
+	// which needs a buffer of one.
+	holdLatestRun, latestRunHeld chan struct{}
+	latestRunConverted           chan *replicationspb.ReplicationTask
 }
 
 // TestOutOfOrderChainRunningStubBecomesCurrent reproduces the 2026-12-24 s-a7009 incident. The passive
 // receives a continue-as-new chain out of order: first a closed run that has a successor, then an
 // earlier run whose replication carries the next run's first event batch. The passive builds a
-// RUNNING stub of that next run from only that batch and makes it current. Every later apply of the
-// stub's run must also create its successor, which already exists on the passive, so the apply never
-// succeeds and a child's standby close verification can never complete.
+// RUNNING stub of that next run from only that batch and makes it current. Later applies of the stub's
+// run carry its successor, which already exists on the passive. They skip creating it, so the stub
+// converges. Without a latest-run request, the passive keeps the stub's run as current and lacks P4.
 func (s *passiveContinueAsNewChainSuite) TestOutOfOrderChainRunningStubBecomesCurrent() {
-	w := s.buildWedgedPassive()
+	t := s.T()
+	w := s.buildWedgedPassive(chainOptions{})
 	w.forceReplicate(w.workflowID, w.p2)
-	w.requireP2Converges(s.T())
+	w.requireP2Converges(t)
+
+	current, err := w.describe(w.passive, w.workflowID, "")
+	require.NoError(t, err)
+	require.Equal(t, w.p2, current.GetExecutionState().GetRunId())
+	_, err = w.describe(w.passive, w.workflowID, w.p4)
+	var notFound *serviceerror.NotFound
+	require.ErrorAs(t, err, &notFound)
+}
+
+// TestOutOfOrderChainRequestsLatestRun checks that the passive asks the active cluster for the chain's
+// latest run after an apply skips an existing successor, and that the latest run becomes current.
+func (s *passiveContinueAsNewChainSuite) TestOutOfOrderChainRequestsLatestRun() {
+	t := s.T()
+	t.Cleanup(s.clusters[1].OverrideDynamicConfig(t, dynamicconfig.EnableLatestRunReplicationRequest, true))
+	w := s.buildWedgedPassive(chainOptions{})
+	w.forceReplicate(w.workflowID, w.p2)
+	w.requireP2Converges(t)
+
+	activeP4, err := w.describe(w.active, w.workflowID, w.p4)
+	require.NoError(t, err)
+	await.Require(w.ctx, t, func(t *await.T) {
+		current, err := w.describe(w.passive, w.workflowID, "")
+		t.Require().NoError(err)
+		t.Require().Equal(w.p4, current.GetExecutionState().GetRunId())
+		t.Require().Equal(activeP4.GetExecutionState().GetStatus(), current.GetExecutionState().GetStatus())
+		t.Require().Equal(activeP4.GetNextEventId(), current.GetNextEventId())
+	}, replicationAwait)
+	require.NotEmpty(t, w.capture.SnapshotMetric(metrics.LatestRunReplicationRequestAttempts.Name()))
+	require.Empty(t, w.capture.SnapshotMetric(metrics.LatestRunReplicationRequestFailures.Name()))
+}
+
+// TestOutOfOrderLiveChainRequestsLatestRun covers a chain whose latest run is still running and idle on
+// the active cluster, so no further replication of it is generated. After the latest-run request, the
+// passive holds that run as current and running, so after a failover a start with the same workflow ID
+// is rejected.
+func (s *passiveContinueAsNewChainSuite) TestOutOfOrderLiveChainRequestsLatestRun() {
+	t := s.T()
+	t.Cleanup(s.clusters[1].OverrideDynamicConfig(t, dynamicconfig.EnableLatestRunReplicationRequest, true))
+	w := s.buildWedgedPassive(chainOptions{latestRunRunning: true})
+	w.forceReplicate(w.workflowID, w.p2)
+	w.requireP2Converges(t)
+
+	activeP4, err := w.describe(w.active, w.workflowID, w.p4)
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, activeP4.GetExecutionState().GetStatus())
+	await.Require(w.ctx, t, func(t *await.T) {
+		current, err := w.describe(w.passive, w.workflowID, "")
+		t.Require().NoError(err)
+		t.Require().Equal(w.p4, current.GetExecutionState().GetRunId())
+		t.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, current.GetExecutionState().GetStatus())
+		t.Require().Equal(activeP4.GetNextEventId(), current.GetNextEventId())
+	}, replicationAwait)
+
+	s.failover(w.nsName, 0, w.passive.ClusterName(), 2)
+	_, err = w.passive.FrontendClient().StartWorkflowExecution(w.ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:    w.nsName,
+		RequestId:    uuid.NewString(),
+		WorkflowId:   w.workflowID,
+		WorkflowType: w.parentTV.WorkflowType(),
+		TaskQueue:    w.parentTV.TaskQueue(),
+	})
+	var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+	require.ErrorAs(t, err, &alreadyStarted)
+	require.Equal(t, w.p4, alreadyStarted.RunId)
+}
+
+// TestOutOfOrderLiveChainContinuesAsNewDuringRequest covers P4 continuing as new to P5 after the active
+// cluster generated the latest-run task for P4 but before it converted and sent the task. The passive
+// receives the closed P4 with P5's first event batch and builds a stub of P5. P5's own replication then
+// arrives, so P5 ends current and complete on the passive.
+func (s *passiveContinueAsNewChainSuite) TestOutOfOrderLiveChainContinuesAsNewDuringRequest() {
+	t := s.T()
+	t.Cleanup(s.clusters[1].OverrideDynamicConfig(t, dynamicconfig.EnableLatestRunReplicationRequest, true))
+	hold, held, converted := make(chan struct{}), make(chan struct{}), make(chan *replicationspb.ReplicationTask, 1)
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	w := s.buildWedgedPassive(chainOptions{
+		latestRunRunning:   true,
+		holdLatestRun:      hold,
+		latestRunHeld:      held,
+		latestRunConverted: converted,
+	})
+	w.forceReplicate(w.workflowID, w.p2)
+	select {
+	case <-held:
+	case <-w.ctx.Done():
+		t.Fatal("the active cluster never converted a P4 replication task")
+	}
+
+	p5 := w.continueLatestRunAsNew()
+	release()
+	select {
+	case task := <-converted:
+		// The held task was converted after P4 continued as new, so it carries P5's first event batch.
+		artifact := task.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
+		require.Equal(t, p5, artifact.GetNewRunInfo().GetRunId())
+	case <-w.ctx.Done():
+		t.Fatal("the held P4 replication task was never converted")
+	}
+	w.requireP2Converges(t)
+
+	activeP5, err := w.describe(w.active, w.workflowID, p5)
+	require.NoError(t, err)
+	await.Require(w.ctx, t, func(t *await.T) {
+		current, err := w.describe(w.passive, w.workflowID, "")
+		t.Require().NoError(err)
+		t.Require().Equal(p5, current.GetExecutionState().GetRunId())
+		t.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, current.GetExecutionState().GetStatus())
+		t.Require().Equal(activeP5.GetNextEventId(), current.GetNextEventId())
+		passiveP4, err := w.describe(w.passive, w.workflowID, w.p4)
+		t.Require().NoError(err)
+		t.Require().Equal(enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, passiveP4.GetExecutionState().GetStatus())
+	}, replicationAwait)
 }
 
 // TestWedgedPassiveRecoversAfterLatestRunReplicated checks the production mitigation on code without a
@@ -88,7 +218,7 @@ func (s *passiveContinueAsNewChainSuite) TestOutOfOrderChainRunningStubBecomesCu
 // successor.
 func (s *passiveContinueAsNewChainSuite) TestWedgedPassiveRecoversAfterLatestRunReplicated() {
 	t := s.T()
-	w := s.buildWedgedPassive()
+	w := s.buildWedgedPassive(chainOptions{})
 	w.forceReplicate(w.workflowID, w.p4)
 	await.Require(w.ctx, t, func(t *await.T) {
 		current, err := w.describe(w.passive, w.workflowID, "")
@@ -105,7 +235,8 @@ func (s *passiveContinueAsNewChainSuite) TestWedgedPassiveRecoversAfterLatestRun
 	require.Equal(t, w.p4, current.GetExecutionState().GetRunId())
 }
 
-func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
+// buildWedgedPassive runs the chain on the active cluster and leaves the passive in the incident state.
+func (s *passiveContinueAsNewChainSuite) buildWedgedPassive(opts chainOptions) *wedgedPassive {
 	t := s.T()
 	ctx := testcore.NewContext(t.Context())
 	active, passive := s.clusters[0], s.clusters[1]
@@ -138,7 +269,7 @@ func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
 		CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
 		Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
 			StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
-				Namespace: nsName, WorkflowId: childTV.WorkflowID(), WorkflowType: childTV.WorkflowType(),
+				WorkflowId: childTV.WorkflowID(), WorkflowType: childTV.WorkflowType(),
 				TaskQueue: childTV.TaskQueue(), ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
 			},
 		},
@@ -186,7 +317,11 @@ func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
 		}
 	}
 	p3 := handle(parentTV, fixed(continueAsNew))
-	p4 := handle(parentTV, fixed(complete))
+	p4Commands := complete
+	if opts.latestRunRunning {
+		p4Commands = nil
+	}
+	p4 := handle(parentTV, fixed(p4Commands))
 	require.Len(t, map[string]struct{}{p1: {}, p2: {}, p3: {}, p4: {}}, 4)
 	t.Logf("chain on active: P1=%s P2=%s P3=%s P4=%s, child run=%s", p1, p2, p3, p4, childRunID)
 
@@ -214,9 +349,23 @@ func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
 	// Shape artifacts on the active to match what the incident's passive received:
 	//   - P3 arrives without its successor P4 (s-a7009 had 50bb23df but never db6de1bf).
 	//   - The child's close is not marked acked, so the passive verifies it against its parent.
+	var holdOnce sync.Once
 	t.Cleanup(active.InjectHook(t, testhooks.NewHook(
 		testhooks.HistoryReplicationTaskConversionInterceptor,
 		func(task tasks.Task, convert func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error) {
+			if opts.holdLatestRun != nil && task.GetWorkflowID() == workflowID && task.GetRunID() == p4 {
+				isHeldTask := false
+				holdOnce.Do(func() {
+					close(opts.latestRunHeld)
+					<-opts.holdLatestRun
+					isHeldTask = true
+				})
+				if isHeldTask {
+					result, err := convert()
+					opts.latestRunConverted <- result
+					return result, err
+				}
+			}
 			result, err := convert()
 			artifact := result.GetSyncVersionedTransitionTaskAttributes().GetVersionedTransitionArtifact()
 			if err != nil || artifact == nil {
@@ -227,6 +376,7 @@ func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
 				artifact.NewRunInfo = nil
 			case task.GetWorkflowID() == childTV.WorkflowID():
 				artifact.IsCloseTransferTaskAcked = false
+			default:
 			}
 			return result, err
 		},
@@ -302,9 +452,25 @@ func (s *passiveContinueAsNewChainSuite) buildWedgedPassive() *wedgedPassive {
 		t.Require().NotEmpty(capture.SnapshotMetric(metrics.ParentWorkflowResendAttempts.Name()), "no parent resend attempt on the passive yet")
 	}, replicationAwait)
 
+	continueLatestRunAsNew := func() string {
+		t.Helper()
+		_, err := active.FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace:         nsName,
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: p4},
+			SignalName:        "continue-as-new",
+			Identity:          "test",
+		})
+		require.NoError(t, err)
+		require.Equal(t, p4, handle(parentTV, fixed(continueAsNew)))
+		current, err := describe(active, workflowID, "")
+		require.NoError(t, err)
+		require.NotEqual(t, p4, current.GetExecutionState().GetRunId())
+		return current.GetExecutionState().GetRunId()
+	}
+
 	return &wedgedPassive{
-		ctx: ctx, active: active, passive: passive, workflowID: workflowID, p2: p2, p4: p4,
-		describe: describe, forceReplicate: forceReplicate, capture: capture,
+		ctx: ctx, active: active, passive: passive, nsName: nsName, parentTV: parentTV, workflowID: workflowID, p2: p2, p4: p4,
+		describe: describe, forceReplicate: forceReplicate, continueLatestRunAsNew: continueLatestRunAsNew, capture: capture,
 		applyErrors: func() []string {
 			applyErrorsMu.Lock()
 			defer applyErrorsMu.Unlock()
@@ -318,25 +484,21 @@ func (w *wedgedPassive) requireP2Converges(t *testing.T) {
 	t.Helper()
 	activeP2, err := w.describe(w.active, w.workflowID, w.p2)
 	require.NoError(t, err)
-	var passiveP2 *persistencespb.WorkflowMutableState
-	for deadline := time.Now().Add(replicationWaitTime); ; time.Sleep(replicationCheckInterval) {
-		passiveP2, err = w.describe(w.passive, w.workflowID, w.p2)
-		require.NoError(t, err)
-		if passiveP2.GetExecutionState().GetStatus() == activeP2.GetExecutionState().GetStatus() &&
-			passiveP2.GetNextEventId() == activeP2.GetNextEventId() {
-			return
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-	}
-	applyErrors := w.applyErrors()
-	t.Fatalf("P2 never converged on the passive: active status=%s nextEventId=%d, passive status=%s nextEventId=%d\n"+
-		"parent resend failures on passive: %d\nparent replication apply errors on passive (%d), first: %s",
-		activeP2.GetExecutionState().GetStatus(), activeP2.GetNextEventId(),
-		passiveP2.GetExecutionState().GetStatus(), passiveP2.GetNextEventId(),
-		len(w.capture.SnapshotMetric(metrics.ParentWorkflowResendFailures.Name())),
-		len(applyErrors), firstOr(applyErrors, "<none>"))
+	await.Require(w.ctx, t, func(t *await.T) {
+		passiveP2, err := w.describe(w.passive, w.workflowID, w.p2)
+		t.Require().NoError(err)
+		applyErrors := w.applyErrors()
+		t.Require().Truef(
+			passiveP2.GetExecutionState().GetStatus() == activeP2.GetExecutionState().GetStatus() &&
+				passiveP2.GetNextEventId() == activeP2.GetNextEventId(),
+			"P2 never converged on the passive: active status=%s nextEventId=%d, passive status=%s nextEventId=%d\n"+
+				"parent resend failures on passive: %d\nparent replication apply errors on passive (%d), first: %s",
+			activeP2.GetExecutionState().GetStatus(), activeP2.GetNextEventId(),
+			passiveP2.GetExecutionState().GetStatus(), passiveP2.GetNextEventId(),
+			len(w.capture.SnapshotMetric(metrics.ParentWorkflowResendFailures.Name())),
+			len(applyErrors), firstOr(applyErrors, "<none>"),
+		)
+	}, replicationAwait)
 }
 
 func firstOr(values []string, fallback string) string {

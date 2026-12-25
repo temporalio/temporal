@@ -3226,6 +3226,14 @@ verification may resend a missing child workflow in the background from the acti
 disabled, verification remains local-only. StandbyTaskMissingEventsResendDelay plus
 ReplicationTaskApplyTimeout should remain below StandbyTaskMissingEventsDiscardDelay.`,
 	)
+	EnableLatestRunReplicationRequest = NewGlobalBoolSetting(
+		"history.enableLatestRunReplicationRequest",
+		false,
+		`EnableLatestRunReplicationRequest controls whether a passive cluster asks the active cluster to
+replicate a workflow's current run after applying a replicated run whose continue-as-new successor was
+already persisted. Without the request, the passive keeps the older run as current until the latest run
+changes again on the active cluster. Requests share the host-level workflow resend limit.`,
+	)
 	EnableChildWorkflowCompletionRecovery = NewNamespaceBoolSetting(
 		"history.enableChildWorkflowCompletionRecovery",
 		true,

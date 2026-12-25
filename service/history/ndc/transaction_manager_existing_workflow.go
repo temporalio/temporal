@@ -5,14 +5,19 @@ package ndc
 import (
 	"context"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/rpc"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 )
@@ -33,6 +38,7 @@ type (
 		transactionMgr              TransactionManager
 		bypassVersionSemanticsCheck bool
 		taskRefresher               workflow.TaskRefresher
+		resendScheduler             workflowresend.Scheduler
 	}
 )
 
@@ -43,6 +49,7 @@ func newNDCTransactionMgrForExistingWorkflow(
 	transactionMgr TransactionManager,
 	bypassVersionSemanticsCheck bool,
 	taskRefresher workflow.TaskRefresher,
+	resendScheduler workflowresend.Scheduler,
 ) *nDCTransactionMgrForExistingWorkflowImpl {
 
 	return &nDCTransactionMgrForExistingWorkflowImpl{
@@ -50,6 +57,7 @@ func newNDCTransactionMgrForExistingWorkflow(
 		transactionMgr:              transactionMgr,
 		bypassVersionSemanticsCheck: bypassVersionSemanticsCheck,
 		taskRefresher:               taskRefresher,
+		resendScheduler:             resendScheduler,
 	}
 }
 
@@ -251,18 +259,137 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) updateAsCurrent(
 	ctx context.Context,
 	targetWorkflow Workflow,
 	newWorkflow Workflow,
+	archetypeID chasm.ArchetypeID,
 ) error {
 
 	if newWorkflow == nil {
 		return targetWorkflow.GetContext().UpdateWorkflowExecutionAsPassive(ctx, r.shardContext)
 	}
 
-	return targetWorkflow.GetContext().UpdateWorkflowExecutionWithNewAsPassive(
+	newWorkflowExists, err := r.newWorkflowExists(ctx, newWorkflow, archetypeID)
+	if err != nil {
+		return err
+	}
+	if !newWorkflowExists {
+		return targetWorkflow.GetContext().UpdateWorkflowExecutionWithNewAsPassive(
+			ctx,
+			r.shardContext,
+			newWorkflow.GetContext(),
+			newWorkflow.GetMutableState(),
+		)
+	}
+
+	// The update mode stays UpdateCurrent, so the write still requires the target to own the current
+	// record.
+	err = targetWorkflow.GetContext().UpdateWorkflowExecutionWithNew(
 		ctx,
 		r.shardContext,
-		newWorkflow.GetContext(),
-		newWorkflow.GetMutableState(),
+		persistence.UpdateWorkflowModeUpdateCurrent,
+		nil,
+		nil,
+		historyi.TransactionPolicyPassive,
+		nil,
 	)
+	if err != nil {
+		return err
+	}
+	r.requestLatestRunReplication(ctx, targetWorkflow, archetypeID)
+	return nil
+}
+
+// newWorkflowExists reports whether the new run carried by a transaction is already persisted. A resend
+// or a replicated snapshot of the new run can persist it before the run that continued as new to it is
+// applied.
+func (r *nDCTransactionMgrForExistingWorkflowImpl) newWorkflowExists(
+	ctx context.Context,
+	newWorkflow Workflow,
+	archetypeID chasm.ArchetypeID,
+) (bool, error) {
+	newExecutionInfo := newWorkflow.GetMutableState().GetExecutionInfo()
+	return r.transactionMgr.CheckWorkflowExists(
+		ctx,
+		namespace.ID(newExecutionInfo.GetNamespaceId()),
+		newExecutionInfo.GetWorkflowId(),
+		newWorkflow.GetMutableState().GetExecutionState().GetRunId(),
+		archetypeID,
+	)
+}
+
+// requestLatestRunReplication asks the active cluster to replicate the workflow's current run to this
+// cluster. It is called after an as-current transaction skipped a new run that already existed. That
+// new run is newer than the run that is now current here, so this cluster lacks the later runs of the
+// chain. Their replication does not arrive unless the latest run changes again on the active cluster.
+func (r *nDCTransactionMgrForExistingWorkflowImpl) requestLatestRunReplication(
+	ctx context.Context,
+	targetWorkflow Workflow,
+	archetypeID chasm.ArchetypeID,
+) {
+	executionInfo := targetWorkflow.GetMutableState().GetExecutionInfo()
+	namespaceID := namespace.ID(executionInfo.GetNamespaceId())
+	workflowID := executionInfo.GetWorkflowId()
+	namespaceEntry, err := r.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespaceID)
+	if err != nil {
+		return
+	}
+	metricsHandler := r.shardContext.GetMetricsHandler().WithTags(metrics.NamespaceTag(namespaceEntry.Name().String()))
+	metrics.ReplicationNewRunAlreadyExists.With(metricsHandler).Record(1)
+	if r.resendScheduler == nil || !r.shardContext.GetConfig().EnableLatestRunReplicationRequest() {
+		return
+	}
+	currentClusterName := r.shardContext.GetClusterMetadata().GetCurrentClusterName()
+	routingKey := namespace.RoutingKey{ID: workflowID}
+	activeClusterName := namespaceEntry.ActiveClusterName(routingKey)
+	if activeClusterName == currentClusterName {
+		return
+	}
+
+	request := &adminservice.GenerateLastHistoryReplicationTasksRequest{
+		Namespace:      namespaceEntry.Name().String(),
+		Execution:      &commonpb.WorkflowExecution{WorkflowId: workflowID},
+		TargetClusters: []string{currentClusterName},
+		ArchetypeId:    archetypeID,
+	}
+	// The context is detached from the replication task, which ends before the job runs, and rooted at
+	// the shard lifecycle so the job stops with the shard.
+	jobCtx := rpc.CopyContextValues(r.shardContext.GetLifecycleContext(), ctx)
+	submitResult := r.resendScheduler.TrySubmit(
+		jobCtx,
+		definition.NewWorkflowKey(namespaceID.String(), workflowID, ""),
+		r.shardContext.GetConfig().ReplicationTaskApplyTimeout(),
+		func(ctx context.Context) {
+			// The namespace can fail over between submission and run. The request is then skipped,
+			// because activeClusterName no longer holds the authoritative state.
+			latestEntry, err := r.shardContext.GetNamespaceRegistry().GetNamespaceByID(namespaceID)
+			if err != nil || latestEntry.ActiveClusterName(routingKey) != activeClusterName {
+				return
+			}
+			metrics.LatestRunReplicationRequestAttempts.With(metricsHandler).Record(1)
+			adminClient, err := r.shardContext.GetRemoteAdminClient(activeClusterName)
+			if err == nil {
+				_, err = adminClient.GenerateLastHistoryReplicationTasks(ctx, request)
+			}
+			if err != nil {
+				metrics.LatestRunReplicationRequestFailures.With(metricsHandler).Record(1)
+				r.shardContext.GetThrottledLogger().Warn(
+					"Failed to request replication of the latest run",
+					tag.WorkflowNamespaceID(namespaceID.String()),
+					tag.WorkflowID(workflowID),
+					tag.SourceCluster(activeClusterName),
+					tag.Error(err),
+				)
+			}
+		},
+	)
+	switch submitResult {
+	case workflowresend.SubmitResultDuplicate:
+		metrics.LatestRunReplicationRequestSkipped.With(metricsHandler).Record(1)
+	case workflowresend.SubmitResultAtCapacity:
+		metrics.LatestRunReplicationRequestLimited.With(metricsHandler).Record(1)
+	case workflowresend.SubmitResultFailed:
+		metrics.LatestRunReplicationRequestFailures.With(metricsHandler).Record(1)
+	default:
+		// Accepted work records its attempt when it starts.
+	}
 }
 
 // suppressTargetPolicy suppresses the target workflow by the current workflow and returns the
@@ -399,6 +526,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 	currentWorkflow Workflow,
 	targetWorkflow Workflow,
 	newWorkflow Workflow,
+	archetypeID chasm.ArchetypeID,
 ) error {
 
 	var err error
@@ -420,7 +548,14 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 	var newWorkflowPolicy *historyi.TransactionPolicy
 	var newContext historyi.WorkflowContext
 	var newMutableState historyi.MutableState
+	newWorkflowExists := false
 	if newWorkflow != nil {
+		newWorkflowExists, err = r.newWorkflowExists(ctx, newWorkflow, archetypeID)
+		if err != nil {
+			return err
+		}
+	}
+	if newWorkflow != nil && !newWorkflowExists {
 		newContext = newWorkflow.GetContext()
 		newMutableState = newWorkflow.GetMutableState()
 		if err := newWorkflow.Revive(ctx, r.taskRefresher); err != nil {
@@ -429,7 +564,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 		newWorkflowPolicy = historyi.TransactionPolicyPassive.Ptr()
 	}
 
-	return targetWorkflow.GetContext().ConflictResolveWorkflowExecution(
+	err = targetWorkflow.GetContext().ConflictResolveWorkflowExecution(
 		ctx,
 		r.shardContext,
 		persistence.ConflictResolveWorkflowModeUpdateCurrent,
@@ -442,12 +577,20 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) suppressCurrentAndUpdateAsCur
 		newWorkflowPolicy,
 		currentWorkflowPolicy.Ptr(),
 	)
+	if err != nil {
+		return err
+	}
+	if newWorkflowExists {
+		r.requestLatestRunReplication(ctx, targetWorkflow, archetypeID)
+	}
+	return nil
 }
 
 func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsCurrent(
 	ctx context.Context,
 	targetWorkflow Workflow,
 	newWorkflow Workflow,
+	archetypeID chasm.ArchetypeID,
 ) error {
 
 	targetWorkflowPolicy := historyi.TransactionPolicyPassive
@@ -455,13 +598,21 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsCurrent(
 	var newWorkflowPolicy *historyi.TransactionPolicy
 	var newContext historyi.WorkflowContext
 	var newMutableState historyi.MutableState
+	var err error
+	newWorkflowExists := false
 	if newWorkflow != nil {
+		newWorkflowExists, err = r.newWorkflowExists(ctx, newWorkflow, archetypeID)
+		if err != nil {
+			return err
+		}
+	}
+	if newWorkflow != nil && !newWorkflowExists {
 		newContext = newWorkflow.GetContext()
 		newMutableState = newWorkflow.GetMutableState()
 		newWorkflowPolicy = historyi.TransactionPolicyPassive.Ptr()
 	}
 
-	return targetWorkflow.GetContext().ConflictResolveWorkflowExecution(
+	err = targetWorkflow.GetContext().ConflictResolveWorkflowExecution(
 		ctx,
 		r.shardContext,
 		persistence.ConflictResolveWorkflowModeUpdateCurrent,
@@ -474,6 +625,13 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsCurrent(
 		newWorkflowPolicy,
 		nil,
 	)
+	if err != nil {
+		return err
+	}
+	if newWorkflowExists {
+		r.requestLatestRunReplication(ctx, targetWorkflow, archetypeID)
+	}
+	return nil
 }
 
 func (r *nDCTransactionMgrForExistingWorkflowImpl) conflictResolveAsZombie(
@@ -578,6 +736,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) executeTransaction(
 			ctx,
 			targetWorkflow,
 			newWorkflow,
+			archetypeID,
 		)
 
 	case nDCTransactionPolicyUpdateAsZombie:
@@ -595,6 +754,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) executeTransaction(
 			currentWorkflow,
 			targetWorkflow,
 			newWorkflow,
+			archetypeID,
 		)
 
 	case nDCTransactionPolicyConflictResolveAsCurrent:
@@ -602,6 +762,7 @@ func (r *nDCTransactionMgrForExistingWorkflowImpl) executeTransaction(
 			ctx,
 			targetWorkflow,
 			newWorkflow,
+			archetypeID,
 		)
 
 	case nDCTransactionPolicyConflictResolveAsZombie:

@@ -141,6 +141,7 @@ func (s *workflowReplicatorSuite) SetupTest() {
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 }
 
@@ -911,6 +912,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1005,6 +1007,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_DifferentBra
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1093,6 +1096,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_SameBranch_S
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1192,6 +1196,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_FirstTask_Ca
 		s.logger,
 		eventCapture,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -1280,6 +1285,7 @@ func (s *workflowReplicatorSuite) Test_ReplicateVersionedTransition_MutationProv
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2073,6 +2079,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithSnapshot_S
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2154,6 +2161,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_WithMutation_S
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2230,6 +2238,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_InvalidArtifac
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 
 	versionedTransitionArtifact := &replicationspb.VersionedTransitionArtifact{}
@@ -2258,6 +2267,7 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_CreateWorkflow
 		s.logger,
 		nil,
 		testhooks.NewTestHooks(),
+		nil,
 	)
 	mockTransactionManager := NewMockTransactionManager(s.controller)
 	mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
@@ -2347,6 +2357,7 @@ func (s *workflowReplicatorSuite) TestHandleFirstReplicationTaskDuplicateDeletes
 				s.logger,
 				eventCapture,
 				testhooks.NewTestHooks(),
+				nil,
 			)
 			mockTransactionManager := NewMockTransactionManager(s.controller)
 			mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)

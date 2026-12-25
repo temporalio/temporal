@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
@@ -159,6 +160,19 @@ func NewTransactionManager(
 	logger log.Logger,
 	bypassVersionSemanticsCheck bool,
 ) *transactionMgrImpl {
+	return newTransactionManager(shardContext, workflowCache, eventsReapplier, logger, bypassVersionSemanticsCheck, nil)
+}
+
+// newTransactionManager creates a transaction manager that submits requests for a workflow's latest run
+// to resendScheduler. A nil resendScheduler disables those requests.
+func newTransactionManager(
+	shardContext historyi.ShardContext,
+	workflowCache wcache.Cache,
+	eventsReapplier EventsReapplier,
+	logger log.Logger,
+	bypassVersionSemanticsCheck bool,
+	resendScheduler workflowresend.Scheduler,
+) *transactionMgrImpl {
 
 	transactionMgr := &transactionMgrImpl{
 		shardContext:      shardContext,
@@ -181,7 +195,7 @@ func NewTransactionManager(
 	}
 	taskRefresher := workflow.NewTaskRefresher(shardContext)
 	transactionMgr.createMgr = newTransactionMgrForNewWorkflow(shardContext, transactionMgr, bypassVersionSemanticsCheck, taskRefresher)
-	transactionMgr.updateMgr = newNDCTransactionMgrForExistingWorkflow(shardContext, transactionMgr, bypassVersionSemanticsCheck, taskRefresher)
+	transactionMgr.updateMgr = newNDCTransactionMgrForExistingWorkflow(shardContext, transactionMgr, bypassVersionSemanticsCheck, taskRefresher, resendScheduler)
 	return transactionMgr
 }
 
