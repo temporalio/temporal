@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.uber.org/goleak"
 )
 
 func TestFinalizer(t *testing.T) {
@@ -86,6 +87,8 @@ func TestFinalizer(t *testing.T) {
 		})
 
 		t.Run("returns once timeout has been reached", func(t *testing.T) {
+			defer goleak.VerifyNone(t)
+
 			timeout := 50 * time.Millisecond
 			mh := metricstest.NewCaptureHandler()
 			f := newFinalizer(mh)
