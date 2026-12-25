@@ -680,6 +680,31 @@ func (s *MatcherDataSuite) TestRefreshLimitersUnblocksQueuedTask() {
 	result.task.fcTx.Close()
 }
 
+// TestRefreshLimitersUpdatesPerKeyLimit verifies that a per-key limit change reaches tasks already
+// in the matcher. It can change without a user data change, e.g. when the partition count changes.
+func (s *MatcherDataSuite) TestRefreshLimitersUpdatesPerKeyLimit() {
+	rate := s.fcm.rateLimitManager
+	rate.SetFairnessKeyRateLimitDefaultForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	rate.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+
+	task := s.newBacklogTaskWithPriority(1, 0, nil, &commonpb.Priority{FairnessKey: "key1"})
+	s.Require().NoError(s.md.EnqueueTaskNoWait(task))
+	polled := make(chan *matchResult, 1)
+	ctx := s.T().Context()
+	go func() { polled <- s.pollContext(ctx, nil) }()
+	s.waitForPollers(1)
+
+	rate.SetFairnessKeyRateLimitDefaultForTesting(1, enumspb.RATE_LIMIT_SOURCE_API)
+	rate.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	s.md.RefreshLimiters()
+	s.ts.Advance(time.Second)
+
+	result := await.Rcv(s.T(), polled)
+	s.Require().NoError(result.ctxErr)
+	s.Same(task, result.task)
+	result.task.fcTx.Close()
+}
+
 func (s *MatcherDataSuite) TestOrder() {
 	t1 := s.newBacklogTaskWithPriority(1, 0, nil, &commonpb.Priority{PriorityKey: 1})
 	t2 := s.newBacklogTaskWithPriority(2, 0, nil, &commonpb.Priority{PriorityKey: 2})

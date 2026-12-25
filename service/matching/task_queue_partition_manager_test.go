@@ -1097,6 +1097,54 @@ func latestLogicalBacklogAge(snap map[string][]*metricstest.CapturedRecording, w
 	return latest, found
 }
 
+func (s *PartitionManagerTestSuite) TestPartitionScaleChangeRefreshesLimiters() {
+	const rps = 20
+	pm, userData, queue := s.newPartitionManagerForRateChange()
+	// The partition count only matters with a limit set via API or by workers. UserDataChanged
+	// on the rate limit manager alone doesn't notify queues.
+	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueRateLimit: &taskqueuepb.RateLimitConfig{RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps}},
+			}},
+		},
+	}}
+	pm.rateLimitManager.UserDataChanged()
+	s.Require().NotEqual(8, pm.rateLimitManager.GetNumReadPartitionsForTesting())
+
+	queue.EXPECT().RefreshLimiters().Do(func() {
+		s.Equal(8, pm.rateLimitManager.GetNumReadPartitionsForTesting())
+		s.requireQueueRateLimit(pm.rateLimitManager, rps)
+	}).Times(1)
+
+	scale := &taskqueuespb.PartitionScaleInfo{Read: 8, Write: 8}
+	userData.setPartitionScale(scale)
+	s.T().Cleanup(func() { userData.setPartitionScale(nil) })
+	pm.ephemeralDataChanged(&taskqueuespb.EphemeralData{Scale: scale})
+}
+
+func (s *PartitionManagerTestSuite) TestEphemeralDataChanged_StickyIgnoresScale() {
+	f, err := tqid.NewTaskQueueFamily(namespaceID, taskQueueName)
+	s.Require().NoError(err)
+	sticky := f.TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition("sticky-name")
+	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	tqConfig := newTaskQueueConfig(sticky.TaskQueue(), s.partitionMgr.engine.config, s.ns.Name())
+	scale := &taskqueuespb.PartitionScaleInfo{Read: 8, Write: 8}
+	userData := &mockUserDataManager{scaleInfo: scale}
+	pm, err := newTaskQueuePartitionManager(s.partitionMgr.engine, s.ns, sticky, tqConfig, logger, logger, metrics.NoopMetricsHandler, userData)
+	s.Require().NoError(err)
+	pm.rateLimitManager.Start()
+	defer pm.rateLimitManager.Stop()
+	// pm is never initialized, and sticky partitions wait for initialization before handling
+	// backlog data. Fail initialization so that ephemeralDataChanged returns.
+	pm.defaultQueueFuture.Set(nil, errors.New("not initialized"))
+	configured := pm.rateLimitManager.GetNumReadPartitionsForTesting()
+
+	// sticky queues receive the normal workflow queue's ephemeral data, including its scale
+	pm.ephemeralDataChanged(&taskqueuespb.EphemeralData{Scale: scale})
+	s.Equal(configured, pm.rateLimitManager.GetNumReadPartitionsForTesting())
+}
+
 // addRoutingConfigUserData sets up deployment user data with a current version and an optional
 // ramping version. Pass "" for rampingBuildID to omit ramping. Note, this only adds the routing config
 // for the Workflow Task Queue Type.
@@ -3049,6 +3097,12 @@ func (m *mockUserDataManager) PartitionScale() *taskqueuespb.PartitionScaleInfo 
 	m.Lock()
 	defer m.Unlock()
 	return m.scaleInfo
+}
+
+func (m *mockUserDataManager) setPartitionScale(scaleInfo *taskqueuespb.PartitionScaleInfo) {
+	m.Lock()
+	defer m.Unlock()
+	m.scaleInfo = scaleInfo
 }
 
 func (m *mockUserDataManager) updateVersioningData(data *persistencespb.VersioningData) {

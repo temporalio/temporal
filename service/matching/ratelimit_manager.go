@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"cmp"
 	"math"
 	"sync"
 	"time"
@@ -23,17 +24,21 @@ type (
 		timeSource      clock.TimeSource
 
 		// Sources of the effective RPS.
-		workerRPS                   *float64 // RPS set by worker at the time of polling, if available.
-		apiConfigRPS                *float64 // RPS set via API, if available.
-		fairnessKeyRateLimitDefault *float64 // per-partition fairnessKeyRateLimitDefault set via API, if available
-		adminNsRate                 float64
-		adminTqRate                 float64
-		numReadPartitions           int
+		workerRPS               *float64 // RPS set by worker at the time of polling, if available.
+		apiConfigRPS            *float64 // RPS set via API, if available.
+		apiFairnessKeyRPS       *float64 // Per-key default RPS for the whole queue set via API, if available.
+		adminNsRate             float64
+		adminTqRate             float64
+		configNumReadPartitions int // read partition count from dynamic config
+		scaledNumReadPartitions int // read partition count from dynamic partition scaling, 0 if not set
+		numReadPartitions       int // scaledNumReadPartitions if set, otherwise configNumReadPartitions
 
 		// Derived from the above sources.
 		effectiveRPS    float64                 // Min of api/worker set RPS and system defaults. Always reflects the per-partition wise task queue RPS.
 		systemRPS       float64                 // Min of partition level dispatch rates times the number of read partitions.
 		rateLimitSource enumspb.RateLimitSource // Source of the rate limit, can be set via API, worker or system default.
+		// Per-partition share of apiFairnessKeyRPS, scaled the same way as effectiveRPS. Nil if not set.
+		fairnessKeyRateLimitDefault *float64
 		// Derived from the `defaultTaskDispatchRPS`.
 		// Fairness tasks rate limiter.
 		wholeQueueLimit simplelimiter.Params
@@ -93,8 +98,9 @@ func (r *rateLimitManager) Start() {
 	r.cancels = append(r.cancels, cancel)
 	r.adminTqRate, cancel = r.config.AdminNamespaceTaskQueueToPartitionRateSub(r.setAdminTqRate)
 	r.cancels = append(r.cancels, cancel)
-	r.numReadPartitions, cancel = r.config.NumReadPartitionsSub(r.setNumReadPartitions)
+	r.configNumReadPartitions, cancel = r.config.NumReadPartitionsSub(r.setNumReadPartitions)
 	r.cancels = append(r.cancels, cancel)
+	r.numReadPartitions = r.configNumReadPartitions
 	r.computeEffectiveRPSAndSourceLocked()
 	r.updateSimpleRateLimitWithBurstLocked(defaultBurstDuration)
 }
@@ -122,18 +128,46 @@ func (r *rateLimitManager) setAdminTqRate(rps float64) {
 func (r *rateLimitManager) setNumReadPartitions(val int) {
 	r.mu.Lock()
 	// Defaulting to 1 partition if misconfigured
-	r.numReadPartitions = max(val, 1)
-	changed := r.computeAndApplyRateLimitLocked()
+	r.configNumReadPartitions = max(val, 1)
+	changed := r.updateNumReadPartitionsLocked()
 	r.mu.Unlock()
 	if changed && r.onRateLimitChanged != nil {
 		r.onRateLimitChanged()
 	}
 }
 
+// PartitionScaleChanged updates the read partition count from dynamic partition scaling, which
+// takes precedence over dynamic config while the scale info is valid. Ephemeral data change
+// notifications can run out of order, so the scale info is read here under mu rather than passed
+// in: whichever call runs last reads the latest scale info.
+func (r *rateLimitManager) PartitionScaleChanged() {
+	r.mu.Lock()
+	r.scaledNumReadPartitions = 0
+	if scale := r.userDataManager.PartitionScale(); validPartitionScale(scale) {
+		r.scaledNumReadPartitions = int(scale.GetRead())
+	}
+	changed := r.updateNumReadPartitionsLocked()
+	r.mu.Unlock()
+	if changed && r.onRateLimitChanged != nil {
+		r.onRateLimitChanged()
+	}
+}
+
+// updateNumReadPartitionsLocked returns true if the limiter parameters changed.
+func (r *rateLimitManager) updateNumReadPartitionsLocked() bool {
+	numReadPartitions := cmp.Or(r.scaledNumReadPartitions, r.configNumReadPartitions)
+	if numReadPartitions == r.numReadPartitions {
+		return false
+	}
+	r.numReadPartitions = numReadPartitions
+	return r.computeAndApplyRateLimitLocked()
+}
+
 // Computes the effectiveRPS and its source by evaluating all possible rate limit configurations.
 // - If an API-level RPS is configured, effectiveRPS = min(system default RPS, API-configured RPS)
 // - Else if a worker-level RPS is configured, effectiveRPS = min(system default RPS, worker-configured RPS)
 // - Otherwise, fall back to the system default RPS from dynamic config.
+// It also computes the per-partition fairness key default from the API-configured one.
 func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
 
 	var (
@@ -162,6 +196,13 @@ func (r *rateLimitManager) computeEffectiveRPSAndSourceLocked() {
 	} else {
 		r.effectiveRPS = r.systemRPS
 		r.rateLimitSource = enumspb.RATE_LIMIT_SOURCE_SYSTEM
+	}
+
+	if r.apiFairnessKeyRPS == nil {
+		r.fairnessKeyRateLimitDefault = nil
+	} else if perKey := *r.apiFairnessKeyRPS * fraction / float64(r.numReadPartitions); r.fairnessKeyRateLimitDefault == nil || *r.fairnessKeyRateLimitDefault != perKey {
+		// Only allocate on change: this runs on every poll.
+		r.fairnessKeyRateLimitDefault = new(perKey)
 	}
 }
 
@@ -261,13 +302,10 @@ func (r *rateLimitManager) trySetRPSFromUserDataLocked() {
 	}
 	fairnessKeyRateLimitDefault := config.GetFairnessKeysRateLimitDefault()
 	if fairnessKeyRateLimitDefault.GetRateLimit() == nil {
-		r.fairnessKeyRateLimitDefault = nil
+		r.apiFairnessKeyRPS = nil
 	} else {
-		// Maintain the fairnessKeyRateLimitDefault as per-partition rate, scaled by the same
-		// fraction applied to the whole-queue effectiveRPS.
-		fraction := r.config.RateLimitFraction()
-		val := float64(fairnessKeyRateLimitDefault.GetRateLimit().GetRequestsPerSecond()) * fraction / float64(r.numReadPartitions)
-		r.fairnessKeyRateLimitDefault = &val
+		val := float64(fairnessKeyRateLimitDefault.GetRateLimit().GetRequestsPerSecond())
+		r.apiFairnessKeyRPS = &val
 	}
 	fairnessWeightOverrides := config.GetFairnessWeightOverrides()
 	r.perKeyOverrides = fairnessWeightOverrides
