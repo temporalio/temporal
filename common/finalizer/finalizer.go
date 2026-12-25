@@ -118,7 +118,7 @@ func (f *Finalizer) Run(
 	pool := goro.NewAdaptivePool(cclock.NewRealTimeSource(), 5, 15, 10*time.Millisecond, 10)
 	defer pool.Stop()
 
-	completionChannel := make(chan struct{})
+	completionChannel := make(chan struct{}, totalCount)
 	go func() {
 		for _, callback := range f.callbacks {
 			// NOTE: Once `pool.Stop` is called, any remaining calls to `pool.Do` will do nothing.
