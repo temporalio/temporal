@@ -319,6 +319,7 @@ func (r *ActivityStateReplicatorImpl) syncSingleActivityState(
 			&persistencespb.ActivityInfo{
 				Version: activitySyncInfo.GetVersion(),
 				Attempt: activitySyncInfo.GetAttempt(),
+				Stamp:   activitySyncInfo.GetStamp(),
 			},
 		),
 	); err != nil {
