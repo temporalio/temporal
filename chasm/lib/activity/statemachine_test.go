@@ -485,16 +485,25 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 	testCases := []struct {
 		attemptCount   int32
 		expectedReason activitypb.DispatchReason
+		futureRetry    bool
 	}{
 		{attemptCount: 1, expectedReason: activitypb.DISPATCH_REASON_IMMEDIATE},
 		{attemptCount: 3, expectedReason: activitypb.DISPATCH_REASON_RETRY},
+		{attemptCount: 2, expectedReason: activitypb.DISPATCH_REASON_RETRY, futureRetry: true},
 	}
 
 	for _, tc := range testCases {
-		t.Run(fmt.Sprintf("attempt=%d", tc.attemptCount), func(t *testing.T) {
+		t.Run(fmt.Sprintf("attempt=%d/future-retry=%t", tc.attemptCount, tc.futureRetry), func(t *testing.T) {
 			ctx := &chasm.MockMutableContext{}
 			ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime }
 			attemptState := &activitypb.ActivityAttemptState{Count: tc.attemptCount, Stamp: 7}
+			expectedDispatchTime := defaultTime
+			if tc.futureRetry {
+				completionTime := defaultTime.Add(-10 * time.Minute)
+				attemptState.CompleteTime = timestamppb.New(completionTime)
+				attemptState.CurrentRetryInterval = durationpb.New(time.Hour)
+				expectedDispatchTime = completionTime.Add(time.Hour)
+			}
 			activity := &Activity{
 				ActivityState: &activitypb.ActivityState{
 					Status:       activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED,
@@ -519,6 +528,7 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 			require.Equal(t, tc.attemptCount, attemptState.GetCount())
 			require.Len(t, ctx.Tasks, 1)
 			dispatchTask := ctx.Tasks[0].Payload.(*activitypb.ActivityDispatchTask)
+			require.Equal(t, expectedDispatchTime, ctx.Tasks[0].Attributes.ScheduledTime)
 			require.Equal(t, int32(9), dispatchTask.GetStamp())
 			require.Equal(t, tc.expectedReason, dispatchTask.GetDispatchReason())
 			valid, err = handler.Validate(ctx, activity, chasm.TaskInvocation{}, dispatchTask)
@@ -550,13 +560,10 @@ func TestTransitionStarted(t *testing.T) {
 		Outcome:     chasm.NewDataField(ctx, outcome),
 	}
 
-	componentRef := []byte("test-component-ref")
 	err := TransitionStarted.Apply(activity, ctx, &historyservice.RecordActivityTaskStartedRequest{
 		PollRequest: &workflowservice.PollActivityTaskQueueRequest{
-			Identity:               "test-worker",
-			WorkerControlTaskQueue: "test-control-queue",
+			Identity: "test-worker",
 		},
-		ComponentRef: componentRef,
 		// TODO: change this and serverside once versioning is supported in SAA.
 		// LastDeploymentVersion represents the worker that actually accepted the task,
 		// than when it's scheduled. WFA derives it from PollRequest via
@@ -574,8 +581,6 @@ func TestTransitionStarted(t *testing.T) {
 	require.Equal(t, defaultTime, attemptState.StartedTime.AsTime())
 	require.Equal(t, headers.ClientNameGoSDK, attemptState.SdkName)
 	require.Equal(t, temporal.SDKVersion, attemptState.SdkVersion)
-	require.Equal(t, componentRef, attemptState.ComponentRef)
-	require.Equal(t, "test-control-queue", attemptState.WorkerControlTaskQueue)
 
 	deploymentVersion := attemptState.GetLastDeploymentVersion()
 	require.Equal(t, "test-deployment", deploymentVersion.GetDeploymentName())
@@ -812,10 +817,11 @@ func TestTransitionTimedOutRetryWindowExhaustedChainsPriorFailure(t *testing.T) 
 }
 
 type testActivityCompletionStore struct {
+	*Activity
 	verify func()
 }
 
-func (s *testActivityCompletionStore) RecordCompleted(ctx chasm.MutableContext, applyFn func(chasm.MutableContext) error) error {
+func (s *testActivityCompletionStore) OnActivityClosed(ctx chasm.MutableContext, _ *Activity, _ CloseEvent, applyFn func(chasm.MutableContext) error) error {
 	if err := applyFn(ctx); err != nil {
 		return err
 	}
@@ -827,7 +833,7 @@ func TestTerminalTransitionClearsHandoffStateWithParentStore(t *testing.T) {
 	a, ctx := newHandoffRetryTestActivity(t)
 	state := a.LastAttempt.Get(ctx).GetHandoffState()
 	stamp := state.GetStartToCloseStamp()
-	store := &testActivityCompletionStore{verify: func() {
+	store := &testActivityCompletionStore{Activity: a, verify: func() {
 		require.NotNil(t, a.Outcome.Get(ctx).GetSuccessful())
 		require.Nil(t, state.GetStartToCloseStartedTime())
 		require.Nil(t, state.GetStartToCloseTaskDispatchTime())
@@ -835,8 +841,8 @@ func TestTerminalTransitionClearsHandoffStateWithParentStore(t *testing.T) {
 	}}
 	a.Store = chasm.NewMockParentPtr[ActivityStore](store)
 	err := TransitionCompleted.Apply(a, ctx, completeEvent{
-		req:         &historyservice.RespondActivityTaskCompletedRequest{CompleteRequest: &workflowservice.RespondActivityTaskCompletedRequest{}},
-		baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler,
+		req:             &historyservice.RespondActivityTaskCompletedRequest{CompleteRequest: &workflowservice.RespondActivityTaskCompletedRequest{}},
+		enrichedHandler: metrics.NoopMetricsHandler,
 	})
 	require.NoError(t, err)
 }
@@ -848,7 +854,7 @@ func TestTerminalTransitionsClearHandoffState(t *testing.T) {
 			state := a.LastAttempt.Get(ctx).GetHandoffState()
 			stamp := state.GetStartToCloseStamp()
 			called := false
-			a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{verify: func() {
+			a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{Activity: a, verify: func() {
 				called = true
 				require.Nil(t, state.GetStartToCloseStartedTime())
 				require.Nil(t, state.GetStartToCloseTaskDispatchTime())
@@ -857,9 +863,9 @@ func TestTerminalTransitionsClearHandoffState(t *testing.T) {
 			var err error
 			switch name {
 			case "completed":
-				err = TransitionCompleted.Apply(a, ctx, completeEvent{req: &historyservice.RespondActivityTaskCompletedRequest{}, baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler})
+				err = TransitionCompleted.Apply(a, ctx, completeEvent{req: &historyservice.RespondActivityTaskCompletedRequest{}, enrichedHandler: metrics.NoopMetricsHandler})
 			case "failed":
-				err = TransitionFailed.Apply(a, ctx, failedEvent{req: &historyservice.RespondActivityTaskFailedRequest{}, baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler})
+				err = TransitionFailed.Apply(a, ctx, failedEvent{req: &historyservice.RespondActivityTaskFailedRequest{}, enrichedHandler: metrics.NoopMetricsHandler})
 			case "canceled":
 				a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED
 				err = TransitionCanceled.Apply(a, ctx, cancelEvent{metricsHandler: metrics.NoopMetricsHandler})
@@ -881,8 +887,8 @@ func TestTerminalOutcomeFailurePreservesHandoffState(t *testing.T) {
 	state := a.LastAttempt.Get(ctx).GetHandoffState()
 	stamp := state.GetStartToCloseStamp()
 	called := false
-	a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{verify: func() { called = true }})
-	err := a.recordTerminalOutcome(ctx, func(chasm.MutableContext) error { return errors.New("outcome failed") })
+	a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{Activity: a, verify: func() { called = true }})
+	err := a.applyClose(ctx, a.StoreOrSelf(ctx), CloseEvent{}, func(chasm.MutableContext) error { return errors.New("outcome failed") })
 	require.ErrorContains(t, err, "outcome failed")
 	require.False(t, called)
 	require.NotNil(t, state.GetStartToCloseStartedTime())
@@ -914,6 +920,8 @@ func TestTransitionCompleted(t *testing.T) {
 
 	controller := gomock.NewController(t)
 	baseHandler := metrics.NewMockHandler(controller)
+	ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+	baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskCompletedScope)).Return(baseHandler)
 	enrichedHandler := metrics.NewMockHandler(controller)
 
 	timerStartToCloseLatency := metrics.NewMockTimerIface(controller)
@@ -941,7 +949,6 @@ func TestTransitionCompleted(t *testing.T) {
 
 	err := TransitionCompleted.Apply(activity, ctx, completeEvent{
 		req:             req,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	})
 	require.NoError(t, err)
@@ -986,6 +993,8 @@ func TestTransitionCompleted_ForceCompleteWithNoAttempt(t *testing.T) {
 
 			controller := gomock.NewController(t)
 			baseHandler := metrics.NewMockHandler(controller)
+			ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+			baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskCompletedScope)).Return(baseHandler)
 			enrichedHandler := metrics.NewMockHandler(controller)
 
 			// No attempt was ever started, so ActivityStartToCloseLatency must not be recorded.
@@ -1012,7 +1021,6 @@ func TestTransitionCompleted_ForceCompleteWithNoAttempt(t *testing.T) {
 
 			err := TransitionCompleted.Apply(activity, ctx, completeEvent{
 				req:             req,
-				baseHandler:     baseHandler,
 				enrichedHandler: enrichedHandler,
 			})
 			require.NoError(t, err)
@@ -1051,6 +1059,8 @@ func TestTransitionFailed(t *testing.T) {
 
 	controller := gomock.NewController(t)
 	baseHandler := metrics.NewMockHandler(controller)
+	ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+	baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskFailedScope)).Return(baseHandler)
 	enrichedHandler := metrics.NewMockHandler(controller)
 
 	timerStartToCloseLatency := metrics.NewMockTimerIface(controller)
@@ -1083,7 +1093,6 @@ func TestTransitionFailed(t *testing.T) {
 	err := TransitionFailed.Apply(activity, ctx, failedEvent{
 		req:             req,
 		retryState:      enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	})
 
@@ -1545,12 +1554,12 @@ func TestHandoffLifecycle(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
-		name               string
-		status             activitypb.ActivityExecutionStatus
-		awaitingCompletion bool
-		keepPaused         bool
-		retainTime         bool
-		apply              func(*Activity, chasm.MutableContext) error
+		name       string
+		status     activitypb.ActivityExecutionStatus
+		handedOff  bool
+		keepPaused bool
+		retainTime bool
+		apply      func(*Activity, chasm.MutableContext) error
 	}{
 		{
 			name:   "applied reset",
@@ -1560,27 +1569,27 @@ func TestHandoffLifecycle(t *testing.T) {
 			},
 		},
 		{
-			name:               "deferred reset to paused",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
-			awaitingCompletion: true,
-			keepPaused:         true,
+			name:       "deferred reset to paused",
+			status:     activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
+			handedOff:  true,
+			keepPaused: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionResetAttemptFailedToPaused.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
 		},
 		{
-			name:               "deferred reset to scheduled",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
-			awaitingCompletion: true,
+			name:      "deferred reset to scheduled",
+			status:    activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
+			handedOff: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionResetAttemptFailedToScheduled.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
 		},
 		{
-			name:               "full pause retains handoff time",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED,
-			awaitingCompletion: true,
-			retainTime:         true,
+			name:       "full pause retains handoff time",
+			status:     activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED,
+			handedOff:  true,
+			retainTime: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionAttemptFailedWhilePauseRequested.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
@@ -1593,15 +1602,15 @@ func TestHandoffLifecycle(t *testing.T) {
 			handoffTime := timestamppb.New(defaultTime.Add(-time.Minute))
 			a := &Activity{
 				ActivityState: &activitypb.ActivityState{
-					Status:             test.status,
-					AwaitingCompletion: test.awaitingCompletion,
-					ResetShouldPause:   test.keepPaused,
-					HandoffTime:        handoffTime,
+					Status:           test.status,
+					HandedOff:        test.handedOff,
+					ResetShouldPause: test.keepPaused,
+					HandoffTime:      handoffTime,
 				},
 				LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 1}),
 			}
 			require.NoError(t, test.apply(a, ctx))
-			require.False(t, a.GetAwaitingCompletion())
+			require.False(t, a.GetHandedOff())
 			if test.retainTime {
 				require.Same(t, handoffTime, a.GetHandoffTime())
 			} else {
@@ -1734,7 +1743,7 @@ func TestHandoffUnpauseStartsFreshStartToCloseWindow(t *testing.T) {
 	originalStart := attempt.GetHandoffState().GetStartToCloseStartedTime().AsTime()
 	originalStamp := attempt.GetHandoffState().GetStartToCloseStamp()
 
-	_, err := a.handlePauseRequested(ctx, &activitypb.PauseActivityExecutionRequest{FrontendRequest: &workflowservice.PauseActivityExecutionRequest{}})
+	_, err := a.Pause(ctx, &activitypb.PauseActivityExecutionRequest{FrontendRequest: &workflowservice.PauseActivityExecutionRequest{}})
 	require.NoError(t, err)
 
 	_, err = a.tryReschedule(ctx, retryEvent{failure: &failurepb.Failure{Message: "submission failed"}})
@@ -1745,7 +1754,7 @@ func TestHandoffUnpauseStartsFreshStartToCloseWindow(t *testing.T) {
 
 	// Unpause after the old timeout would have expired; pickup must get the full new window.
 	now = originalStart.Add(2 * a.GetStartToCloseTimeout().AsDuration())
-	_, err = a.handleUnpauseRequested(ctx, &activitypb.UnpauseActivityExecutionRequest{FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{}})
+	_, err = a.Unpause(ctx, &activitypb.UnpauseActivityExecutionRequest{FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{}})
 	require.NoError(t, err)
 
 	ctx.Tasks = nil

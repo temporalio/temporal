@@ -34,7 +34,7 @@ func Invoke(
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			mutableState := workflowLease.GetMutableState()
 			var err error
-			response, activityMetrics, err = processUnpauseActivityRequest(shardContext, mutableState, request)
+			response, activityMetrics, err = processUnpauseActivityRequest(ctx, mutableState, request)
 			if err != nil {
 				return nil, err
 			}
@@ -70,7 +70,7 @@ func Invoke(
 }
 
 func processUnpauseActivityRequest(
-	shardContext historyi.ShardContext,
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	request *historyservice.UnpauseActivityRequest,
 ) (*historyservice.UnpauseActivityResponse, []workflow.ActivityMetricsInfo, error) {
@@ -109,19 +109,24 @@ func processUnpauseActivityRequest(
 			return nil, nil, consts.ErrActivityNotFound
 		}
 
-		if !ai.Paused {
-			// do nothing
+		if !ai.GetPaused() {
 			continue
 		}
-
-		if err := workflow.UnpauseActivity(
-			mutableState, ai,
-			frontendRequest.GetResetAttempts(),
-			frontendRequest.GetResetHeartbeat(),
-			frontendRequest.GetJitter().AsDuration()); err != nil {
+		chasmOwned, err := workflow.IsChasmOwnedActivity(ctx, mutableState, ai.GetScheduledEventId())
+		if err != nil {
 			return nil, nil, err
 		}
-		activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		err = workflow.UnpauseActivity(
+			ctx, mutableState, ai,
+			frontendRequest.GetResetAttempts(),
+			frontendRequest.GetResetHeartbeat(),
+			frontendRequest.GetJitter().AsDuration(), frontendRequest.GetIdentity(), request.GetReason(), request.GetRequestId())
+		if err != nil {
+			return nil, nil, err
+		}
+		if !chasmOwned {
+			activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		}
 	}
 
 	return &historyservice.UnpauseActivityResponse{}, activityMetrics, nil

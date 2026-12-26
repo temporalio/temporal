@@ -1824,6 +1824,22 @@ func (mr *MockMutableStateMockRecorder) ChasmWorkflowComponentReadOnly(ctx any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ChasmWorkflowComponentReadOnly", reflect.TypeOf((*MockMutableState)(nil).ChasmWorkflowComponentReadOnly), ctx)
 }
 
+// ChasmWorkflowForActivity mocks base method.
+func (m *MockMutableState) ChasmWorkflowForActivity(ctx context.Context, scheduledEventID int64) (*workflow1.Workflow, chasm.MutableContext, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ChasmWorkflowForActivity", ctx, scheduledEventID)
+	ret0, _ := ret[0].(*workflow1.Workflow)
+	ret1, _ := ret[1].(chasm.MutableContext)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ChasmWorkflowForActivity indicates an expected call of ChasmWorkflowForActivity.
+func (mr *MockMutableStateMockRecorder) ChasmWorkflowForActivity(ctx, scheduledEventID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ChasmWorkflowForActivity", reflect.TypeOf((*MockMutableState)(nil).ChasmWorkflowForActivity), ctx, scheduledEventID)
+}
+
 // CheckResettable mocks base method.
 func (m *MockMutableState) CheckResettable() error {
 	m.ctrl.T.Helper()
@@ -3626,18 +3642,18 @@ func (mr *MockMutableStateMockRecorder) RemoveSpeculativeWorkflowTaskTimeoutTask
 }
 
 // RetryActivity mocks base method.
-func (m *MockMutableState) RetryActivity(ai *persistence.ActivityInfo, arg1 *failure.Failure) (enums.RetryState, error) {
+func (m *MockMutableState) RetryActivity(ctx context.Context, ai *persistence.ActivityInfo, arg2 *failure.Failure) (enums.RetryState, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RetryActivity", ai, arg1)
+	ret := m.ctrl.Call(m, "RetryActivity", ctx, ai, arg2)
 	ret0, _ := ret[0].(enums.RetryState)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RetryActivity indicates an expected call of RetryActivity.
-func (mr *MockMutableStateMockRecorder) RetryActivity(ai, arg1 any) *gomock.Call {
+func (mr *MockMutableStateMockRecorder) RetryActivity(ctx, ai, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), ai, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), ctx, ai, arg2)
 }
 
 // SessionInfo mocks base method.

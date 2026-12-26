@@ -52,12 +52,6 @@ func (a *Activity) UpdateActivityExecutionOptions(
 			"cannot update options while a deferred Reset(RestoreOriginalOptions) is pending")
 	}
 
-	if frontendReq.GetRestoreOriginal() {
-		if err := validateOriginalOptionsRestorable(a.GetOriginalOptions()); err != nil {
-			return nil, err
-		}
-	}
-
 	updateFields := map[string]struct{}{}
 	if mask := frontendReq.GetUpdateMask(); mask != nil {
 		updateFields = util.ParseFieldMask(mask)
@@ -229,9 +223,18 @@ func (a *Activity) mergeActivityOptions(
 	return ao, nil
 }
 
-func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request *activitypb.RequestCancelActivityExecutionRequest) (
+func (a *Activity) RequestCancel(ctx chasm.MutableContext, request *activitypb.RequestCancelActivityExecutionRequest) (
 	*activitypb.RequestCancelActivityExecutionResponse, error,
 ) {
+	return a.RequestCancelWithOwner(ctx, request, nil)
+}
+
+// RequestCancelWithOwner lets the workflow supply the owner before CHASM initializes the parent pointer.
+func (a *Activity) RequestCancelWithOwner(
+	ctx chasm.MutableContext,
+	request *activitypb.RequestCancelActivityExecutionRequest,
+	owner ActivityStore,
+) (*activitypb.RequestCancelActivityExecutionResponse, error) {
 	req := request.GetFrontendRequest()
 	newReqID := req.GetRequestId()
 	existingReqID := a.GetCancelState().GetRequestId()
@@ -261,11 +264,21 @@ func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request
 		return nil, err
 	}
 
+	if owner == nil {
+		owner = a.StoreOrSelf(ctx)
+	}
+
 	// Transition to Canceled if no attempt in progress; otherwise wait for worker response.
 	if !isInStartedState {
-		metricsHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCanceledScope)
+		enrichedHandler := a.enrichedMetricsHandlerWithOwner(
+			ctx,
+			metrics.HistoryRespondActivityTaskCanceledScope,
+			owner,
+		)
 		err := TransitionCanceled.Apply(a, ctx, cancelEvent{
-			metricsHandler: metricsHandler,
+			owner:          owner,
+			identity:       req.GetIdentity(),
+			metricsHandler: withUnversionedWorkerDeploymentMetricTags(enrichedHandler),
 			fromStatus:     originalStatus,
 			details: &commonpb.Payloads{
 				Payloads: []*commonpb.Payload{
@@ -277,18 +290,13 @@ func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request
 			return nil, err
 		}
 	} else {
-		actCtx := activityContextFromChasm(ctx)
-		if actCtx.config.EnableCancelActivityWorkerCommand(ctx.NamespaceEntry().Name().String()) {
-			a.addWorkerCommandDispatchTask(ctx, &activitypb.WorkerCommandDispatchTask{
-				Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
-			})
-		}
+		owner.OnActivityCancelRequested(ctx, a)
 	}
 
 	return &activitypb.RequestCancelActivityExecutionResponse{}, nil
 }
 
-func (a *Activity) handlePauseRequested(ctx chasm.MutableContext, req *activitypb.PauseActivityExecutionRequest) (
+func (a *Activity) Pause(ctx chasm.MutableContext, req *activitypb.PauseActivityExecutionRequest) (
 	*activitypb.PauseActivityExecutionResponse, error,
 ) {
 	// Deduplicate a replay of a request that already paused this activity, even if the
@@ -324,7 +332,7 @@ func (a *Activity) handlePauseRequested(ctx chasm.MutableContext, req *activityp
 	return &activitypb.PauseActivityExecutionResponse{}, nil
 }
 
-func (a *Activity) handleUnpauseRequested(ctx chasm.MutableContext, req *activitypb.UnpauseActivityExecutionRequest) (
+func (a *Activity) Unpause(ctx chasm.MutableContext, req *activitypb.UnpauseActivityExecutionRequest) (
 	_ *activitypb.UnpauseActivityExecutionResponse, retErr error,
 ) {
 	frontendReq := req.GetFrontendRequest()
@@ -362,9 +370,9 @@ func (a *Activity) handleUnpauseRequested(ctx chasm.MutableContext, req *activit
 	return &activitypb.UnpauseActivityExecutionResponse{}, nil
 }
 
-// isPaused reports whether the activity is currently paused (waiting) or has a pending pause request
+// IsPaused reports whether the activity is currently paused (waiting) or has a pending pause request
 // (worker still running).
-func (a *Activity) isPaused() bool {
+func (a *Activity) IsPaused() bool {
 	switch a.GetStatus() {
 	case activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED,
 		activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED:
@@ -410,7 +418,7 @@ func (a *Activity) clearHeartbeatDetails(ctx chasm.MutableContext) {
 	}
 }
 
-// handleReset handles the activity execution reset.
+// Reset handles the activity execution reset.
 //
 // For SCHEDULED and PAUSED activities (no worker running): re-dispatches at attempt 1. Any pending
 // retry backoff is discarded (reset clears CurrentRetryInterval), but a pending start_delay is
@@ -428,7 +436,7 @@ func (a *Activity) clearHeartbeatDetails(ctx chasm.MutableContext) {
 // takes effect on the new attempt 1.
 //
 // For CANCEL_REQUESTED activities: rejected with FailedPrecondition; cancel takes precedence.
-func (a *Activity) handleReset(
+func (a *Activity) Reset(
 	ctx chasm.MutableContext,
 	req *activitypb.ResetActivityExecutionRequest,
 ) (_ *activitypb.ResetActivityExecutionResponse, retErr error) {
@@ -449,13 +457,16 @@ func (a *Activity) handleReset(
 		return nil, a.errClosed()
 	}
 
+	var original *apiactivitypb.ActivityOptions
 	if frontendReq.GetRestoreOriginalOptions() {
-		if err := validateOriginalOptionsRestorable(a.GetOriginalOptions()); err != nil {
+		var err error
+		original, err = a.originalActivityOptions(ctx)
+		if err != nil {
 			return nil, err
 		}
 
-		if a.GetHandoffOptions() == nil && a.GetOriginalOptions().GetHandoffOptions() != nil &&
-			!activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+		if a.GetHandoffOptions() == nil && original.GetHandoffOptions() != nil &&
+			!a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 			return nil, serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 		}
 	}
@@ -472,19 +483,16 @@ func (a *Activity) handleReset(
 		return nil, serviceerror.NewFailedPrecondition("cannot reset an activity with a pending reset")
 	case activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED:
 		return a.deferResetWhileRunning(ctx, frontendReq, metricsHandler)
-	case activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED:
-		// No worker is running; restore takes effect immediately.
-		if frontendReq.GetRestoreOriginalOptions() {
-			a.restoreOriginalOptions(ctx)
+	case activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED:
+		if original != nil {
+			a.applyActivityOptions(original)
+			a.reissueScheduleToClose(ctx)
 		}
-		if frontendReq.GetKeepPaused() {
+		if a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED && frontendReq.GetKeepPaused() {
 			return a.resetKeepPaused(ctx, frontendReq, metricsHandler)
 		}
-		// No keepPaused: perform an immediate reset. restoreOriginalOptions (if requested) already
-		// ran above, so skip it in resetImmediately to avoid restoring twice.
-		return a.resetImmediately(ctx, frontendReq, metricsHandler, false)
-	case activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED:
-		return a.resetImmediately(ctx, frontendReq, metricsHandler, frontendReq.GetRestoreOriginalOptions())
+
+		return a.resetImmediately(ctx, frontendReq, metricsHandler)
 	default:
 		return nil, serviceerror.NewFailedPrecondition("activity execution is not running")
 	}
@@ -551,11 +559,7 @@ func (a *Activity) resetImmediately(
 	ctx chasm.MutableContext,
 	frontendReq *workflowservice.ResetActivityExecutionRequest,
 	metricsHandler metrics.Handler,
-	restore bool,
 ) (*activitypb.ResetActivityExecutionResponse, error) {
-	if restore {
-		a.restoreOriginalOptions(ctx)
-	}
 	resetTime := ctx.Now(a)
 	if jitter := frontendReq.GetJitter().AsDuration(); jitter > 0 {
 		resetTime = resetTime.Add(time.Duration(rand.Int63n(int64(jitter)))) //nolint:gosec
@@ -571,31 +575,31 @@ func (a *Activity) resetImmediately(
 }
 
 // applyDeferredOptionRestore applies a Reset(RestoreOriginalOptions) that was deferred because a
-// worker was running an attempt at reset time (see handleReset).
-func (a *Activity) applyDeferredOptionRestore(ctx chasm.MutableContext) {
+// worker was running an attempt at reset time (see Reset).
+func (a *Activity) applyDeferredOptionRestore(ctx chasm.MutableContext) error {
 	if !a.ResetRestoreOptions {
-		return
+		return nil
 	}
+
+	original, err := a.originalActivityOptions(ctx)
+	if err != nil {
+		return err
+	}
+
 	a.ResetRestoreOptions = false
-	a.restoreOriginalOptions(ctx)
+	a.applyActivityOptions(original)
+	a.reissueScheduleToClose(ctx)
+	return nil
 }
 
 // applyDeferredHeartbeatClear applies a Reset(ResetHeartbeat) that was deferred because a worker was
-// running an attempt at reset time (see handleReset).
+// running an attempt at reset time (see Reset).
 func (a *Activity) applyDeferredHeartbeatClear(ctx chasm.MutableContext) {
 	if !a.ResetShouldClearHeartbeat {
 		return
 	}
 	a.ResetShouldClearHeartbeat = false
 	a.clearHeartbeatDetails(ctx)
-}
-
-// restoreOriginalOptions resets the activity's options to the values it was originally scheduled
-// with and reissues the ScheduleToClose timer at the resulting deadline. start_delay is restored
-// only if the activity has never started.
-func (a *Activity) restoreOriginalOptions(ctx chasm.MutableContext) {
-	a.applyActivityOptions(a.originalActivityOptions())
-	a.reissueScheduleToClose(ctx)
 }
 
 // pendingRetryType distinguishes an old main retry from an initial queue wait or a live delivery.
@@ -613,15 +617,23 @@ func (a *Activity) pendingRetryType(attempt *activitypb.ActivityAttemptState) ac
 	return attempt.GetPendingRetryType()
 }
 
-func (a *Activity) originalActivityOptions() *apiactivitypb.ActivityOptions {
-	options := common.CloneProto(a.GetOriginalOptions())
+func (a *Activity) originalActivityOptions(ctx chasm.Context) (*apiactivitypb.ActivityOptions, error) {
+	original, err := a.StoreOrSelf(ctx).LoadOriginalOptions(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOriginalOptionsRestorable(original); err != nil {
+		return nil, err
+	}
+
+	options := common.CloneProto(original)
 
 	// Restoring start delay after pickup would shift the schedule-to-close deadline.
 	if a.GetFirstAttemptStartedTime() != nil {
 		options.StartDelay = common.CloneProto(a.GetStartDelay())
 	}
 
-	return options
+	return options, nil
 }
 
 func (a *Activity) applyActivityOptions(options *apiactivitypb.ActivityOptions) {
@@ -653,19 +665,19 @@ func (a *Activity) applyActivityOptionsUpdate(
 		(replaceHandoff && incoming != nil && (hadHandoffOptions || incoming.GetRetryPolicy() != nil))
 
 	var options *apiactivitypb.ActivityOptions
+	var err error
 	if req.GetRestoreOriginal() {
-		options = a.originalActivityOptions()
+		options, err = a.originalActivityOptions(ctx)
 	} else {
-		var err error
 		options, err = a.mergeActivityOptions(ctx, req)
-		if err != nil {
-			return err
-		}
+	}
+	if err != nil {
+		return err
 	}
 
 	// Check new opt-in admission before changing execution state.
 	willHaveHandoffOptions := options.GetHandoffOptions() != nil
-	if !hadHandoffOptions && willHaveHandoffOptions && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+	if !hadHandoffOptions && willHaveHandoffOptions && !a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 		return serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 	}
 
@@ -767,7 +779,7 @@ func (a *Activity) handoffStateForOptionsUpdate(ctx chasm.Context, willHaveHando
 	taskStartedAt := timestamp.TimeValue(attempt.GetStartedTime())
 	startToCloseStartedAt := timestamp.TimeValue(state.GetStartToCloseStartedTime())
 
-	if a.GetAwaitingCompletion() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
+	if a.GetHandedOff() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
 		return 0, time.Time{}, serviceerror.NewInternal("activity completion phase has no active delivery or handoff time")
 	}
 

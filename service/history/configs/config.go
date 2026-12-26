@@ -91,6 +91,7 @@ type Config struct {
 	EnablePrincipalPropagation                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	MaxCallbacksPerWorkflow                    dynamicconfig.IntPropertyFnWithNamespaceFilter
 	EnableChasm                                dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	WorkflowActivityHandoffEnabled             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCHASMSkipPersistence                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCHASMSkipCleanUpdates                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	VerifyCHASMSkipCleanUpdates                dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -586,6 +587,7 @@ func NewConfig(
 		EnablePrincipalPropagation:                 dynamicconfig.EnablePrincipalPropagation.Get(dc),
 		MaxCallbacksPerWorkflow:                    dynamicconfig.MaxCallbacksPerWorkflow.Get(dc),
 		EnableChasm:                                dynamicconfig.EnableChasm.Get(dc),
+		WorkflowActivityHandoffEnabled:             dynamicconfig.WorkflowActivityHandoffEnabled.Get(dc),
 		EnableCHASMSkipPersistence:                 dynamicconfig.EnableCHASMSkipPersistence.Get(dc),
 		EnableCHASMSkipCleanUpdates:                dynamicconfig.EnableCHASMSkipCleanUpdates.Get(dc),
 		VerifyCHASMSkipCleanUpdates:                dynamicconfig.VerifyCHASMSkipCleanUpdates.Get(dc),

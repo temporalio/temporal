@@ -39,7 +39,7 @@ func TestRequestDeduplicationAfterTerminalState(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handleCancellationRequested(ctx, &activitypb.RequestCancelActivityExecutionRequest{
+		_, err := activity.RequestCancel(ctx, &activitypb.RequestCancelActivityExecutionRequest{
 			FrontendRequest: &workflowservice.RequestCancelActivityExecutionRequest{
 				RequestId: requestID,
 			},
@@ -59,7 +59,7 @@ func TestRequestDeduplicationAfterTerminalState(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handleCancellationRequested(ctx, &activitypb.RequestCancelActivityExecutionRequest{
+		_, err := activity.RequestCancel(ctx, &activitypb.RequestCancelActivityExecutionRequest{
 			FrontendRequest: &workflowservice.RequestCancelActivityExecutionRequest{
 				RequestId: "new-request-id",
 			},
@@ -139,7 +139,7 @@ func TestRequestDeduplicationAfterTerminalState(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handlePauseRequested(ctx, &activitypb.PauseActivityExecutionRequest{
+		_, err := activity.Pause(ctx, &activitypb.PauseActivityExecutionRequest{
 			FrontendRequest: &workflowservice.PauseActivityExecutionRequest{
 				RequestId: requestID,
 			},
@@ -159,7 +159,7 @@ func TestRequestDeduplicationAfterTerminalState(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handlePauseRequested(ctx, &activitypb.PauseActivityExecutionRequest{
+		_, err := activity.Pause(ctx, &activitypb.PauseActivityExecutionRequest{
 			FrontendRequest: &workflowservice.PauseActivityExecutionRequest{
 				RequestId: "new-request-id",
 			},
@@ -227,7 +227,7 @@ func TestHandleCancellationRequestedDirectCancelMetrics(t *testing.T) {
 				Outcome: chasm.NewDataField(ctx, &activitypb.ActivityOutcome{}),
 			}
 
-			_, err := activity.handleCancellationRequested(ctx, &activitypb.RequestCancelActivityExecutionRequest{
+			_, err := activity.RequestCancel(ctx, &activitypb.RequestCancelActivityExecutionRequest{
 				FrontendRequest: &workflowservice.RequestCancelActivityExecutionRequest{Reason: "test"},
 			})
 			require.NoError(t, err)
@@ -307,7 +307,7 @@ func TestHandlePauseRequestedDedupBeforeValidation(t *testing.T) {
 				},
 			}
 
-			_, err := activity.handlePauseRequested(
+			_, err := activity.Pause(
 				&chasm.MockMutableContext{},
 				&activitypb.PauseActivityExecutionRequest{
 					FrontendRequest: &workflowservice.PauseActivityExecutionRequest{
@@ -335,7 +335,7 @@ func TestHandleUnpauseRequestedRequestID(t *testing.T) {
 			LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 3}),
 		}
 
-		_, err := activity.handleUnpauseRequested(ctx, &activitypb.UnpauseActivityExecutionRequest{
+		_, err := activity.Unpause(ctx, &activitypb.UnpauseActivityExecutionRequest{
 			FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{
 				RequestId: "unpause-request-id",
 			},
@@ -353,7 +353,7 @@ func TestHandleUnpauseRequestedRequestID(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handleUnpauseRequested(ctx, &activitypb.UnpauseActivityExecutionRequest{
+		_, err := activity.Unpause(ctx, &activitypb.UnpauseActivityExecutionRequest{
 			FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{
 				RequestId: "unpause-request-id",
 			},
@@ -372,7 +372,7 @@ func TestHandleUnpauseRequestedRequestID(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handleUnpauseRequested(ctx, &activitypb.UnpauseActivityExecutionRequest{
+		_, err := activity.Unpause(ctx, &activitypb.UnpauseActivityExecutionRequest{
 			FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{
 				RequestId: "failed-unpause-request-id",
 			},
@@ -395,7 +395,7 @@ func TestHandleResetRequestID(t *testing.T) {
 			LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 3}),
 		}
 
-		_, err := activity.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{
+		_, err := activity.Reset(ctx, &activitypb.ResetActivityExecutionRequest{
 			FrontendRequest: &workflowservice.ResetActivityExecutionRequest{
 				RequestId: "reset-request-id",
 			},
@@ -415,7 +415,7 @@ func TestHandleResetRequestID(t *testing.T) {
 			LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 3}),
 		}
 
-		_, err := activity.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{
+		_, err := activity.Reset(ctx, &activitypb.ResetActivityExecutionRequest{
 			FrontendRequest: &workflowservice.ResetActivityExecutionRequest{
 				RequestId: "reset-request-id",
 			},
@@ -435,7 +435,7 @@ func TestHandleResetRequestID(t *testing.T) {
 			},
 		}
 
-		_, err := activity.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{
+		_, err := activity.Reset(ctx, &activitypb.ResetActivityExecutionRequest{
 			FrontendRequest: &workflowservice.ResetActivityExecutionRequest{
 				RequestId: "failed-reset-request-id",
 			},
@@ -742,7 +742,7 @@ func TestHandleReset_RestoreOriginalOptions_RejectsMissingOriginalOptions(t *tes
 		LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{}),
 	}
 
-	_, err := activity.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{
+	_, err := activity.Reset(ctx, &activitypb.ResetActivityExecutionRequest{
 		FrontendRequest: &workflowservice.ResetActivityExecutionRequest{
 			ActivityId:             "act",
 			RestoreOriginalOptions: true,
@@ -792,7 +792,7 @@ func TestHandoffTimeoutUpdates(t *testing.T) {
 
 			a.HandoffOptions.HeartbeatTimeout = durationpb.New(20 * time.Second)
 			a.HeartbeatTimeout = durationpb.New(30 * time.Second)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if testCase.handedOff {
 				a.HandoffTime = timestamppb.New(defaultTime.Add(20 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(40 * time.Second) }
@@ -925,7 +925,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			setup: func(a *Activity, ctx *chasm.MockMutableContext) {
 				a.HandoffOptions = nil
 				a.LastAttempt.Get(ctx).HandoffState = nil
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(10 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(60 * time.Second) }
 			},
@@ -937,7 +937,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				// The current pickup differs from both the first pickup and accepted handoff.
 				a.LastAttempt.Get(ctx).StartedTime = timestamppb.New(defaultTime.Add(5 * time.Second))
 				a.HeartbeatTimeout = durationpb.New(20 * time.Second)
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(7 * time.Second))
 			},
 		},
@@ -975,7 +975,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			options: &apiactivitypb.ActivityOptions{},
 			setup: func(a *Activity, _ *chasm.MockMutableContext) {
 				a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(time.Second))
 			},
 		},
@@ -1073,7 +1073,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				}
 			}
 
-			require.Equal(t, testCase.expectedCompletion, a.GetAwaitingCompletion())
+			require.Equal(t, testCase.expectedCompletion, a.GetHandedOff())
 			protorequire.ProtoEqual(t, beforeState.GetHandoffTime(), a.GetHandoffTime())
 			protorequire.ProtoEqual(t, beforeState.GetOriginalOptions(), a.GetOriginalOptions())
 
@@ -1174,7 +1174,7 @@ func TestUpdateOptionsRetryScheduling(t *testing.T) {
 					ctx.HandleNow = func(chasm.Component) time.Time { return now }
 					if testCase.unpause {
 						a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
-						_, err := a.handleUnpauseRequested(ctx, &activitypb.UnpauseActivityExecutionRequest{
+						_, err := a.Unpause(ctx, &activitypb.UnpauseActivityExecutionRequest{
 							FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{},
 						})
 						require.NoError(t, err)
@@ -1373,6 +1373,8 @@ func TestHandoffRetryOptionsUpdate(t *testing.T) {
 func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 	t.Parallel()
 
+	t.Run("WorkflowOwner", testWorkflowHandoffOptionsAdmissionUsesOwner)
+
 	for _, testCase := range []struct {
 		name                                 string
 		update, enabled, waiting, keepPaused bool
@@ -1410,7 +1412,7 @@ func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 			if testCase.update {
 				_, err = a.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{ActivityId: "activity", RestoreOriginal: true}})
 			} else {
-				_, err = a.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true, KeepPaused: testCase.keepPaused}})
+				_, err = a.Reset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true, KeepPaused: testCase.keepPaused}})
 			}
 
 			if !testCase.enabled {
@@ -1463,7 +1465,7 @@ func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 		_, err := a.UpdateActivityExecutionOptions(ctx, request)
 		require.NoError(t, err)
 
-		_, err = a.handleReset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true}})
+		_, err = a.Reset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true}})
 		require.NoError(t, err)
 		_, err = a.tryReschedule(ctx, retryEvent{failure: &failurepb.Failure{Message: "worker yielded"}})
 		require.NoError(t, err)
@@ -1480,4 +1482,62 @@ func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 		protorequire.ProtoEqual(t, beforeAttempt, a.LastAttempt.Get(ctx))
 		require.Empty(t, ctx.Tasks)
 	})
+}
+
+type workflowHandoffAdmissionTestStore struct {
+	*Activity
+	enabled bool
+}
+
+func (s *workflowHandoffAdmissionTestStore) HandoffEnabled(chasm.Context) bool {
+	return s.enabled
+}
+
+func testWorkflowHandoffOptionsAdmissionUsesOwner(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name              string
+		standaloneEnabled bool
+		workflowEnabled   bool
+		reset             bool
+	}{
+		{name: "update rejects workflow when both are disabled"},
+		{name: "update allows workflow when standalone is disabled", workflowEnabled: true},
+		{name: "update rejects workflow when standalone is enabled", standaloneEnabled: true},
+		{name: "update allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true},
+		{name: "reset rejects workflow when both are disabled", reset: true},
+		{name: "reset allows workflow when standalone is disabled", workflowEnabled: true, reset: true},
+		{name: "reset rejects workflow when standalone is enabled", standaloneEnabled: true, reset: true},
+		{name: "reset allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, ctx := newHandoffRetryTestActivity(t)
+			a.OriginalOptions = &apiactivitypb.ActivityOptions{
+				TaskQueue:              common.CloneProto(a.GetTaskQueue()),
+				ScheduleToCloseTimeout: common.CloneProto(a.GetScheduleToCloseTimeout()),
+				StartToCloseTimeout:    common.CloneProto(a.GetStartToCloseTimeout()),
+				RetryPolicy:            common.CloneProto(a.GetRetryPolicy()),
+				HandoffOptions:         common.CloneProto(a.GetHandoffOptions()),
+			}
+			a.HandoffOptions = nil
+			a.LastAttempt.Get(ctx).HandoffState = nil
+			a.Store = chasm.NewMockParentPtr[ActivityStore](&workflowHandoffAdmissionTestStore{Activity: a, enabled: tc.workflowEnabled})
+			activityContextFromChasm(ctx).config.StandaloneHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+			before := common.CloneProto(a.ActivityState)
+			var err error
+			if tc.reset {
+				_, err = a.Reset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true}})
+			} else {
+				_, err = a.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{ActivityId: "activity", RestoreOriginal: true}})
+			}
+			if tc.workflowEnabled {
+				require.NoError(t, err)
+			} else {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				protorequire.ProtoEqual(t, before, a.ActivityState)
+			}
+		})
+	}
 }

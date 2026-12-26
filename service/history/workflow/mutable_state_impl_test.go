@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -37,6 +38,8 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmactivitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
@@ -81,6 +84,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/testx/softassert"
+	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -4254,7 +4258,7 @@ func (s *mutableStateSuite) TestRetryActivity_TruncateRetryableFailure() {
 
 	prevStamp := activityInfo.Stamp
 
-	retryState, err := s.mutableState.RetryActivity(activityInfo, activityFailure)
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), activityInfo, activityFailure)
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -4330,7 +4334,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeLimit() {
 	var full, cut int
 	for i := range 20 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		retryState, err := s.mutableState.RetryActivity(ai, activityFailure)
+		retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, activityFailure)
 		s.NoError(err)
 		s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -4364,7 +4368,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeLimitDisabled(
 	activityFailure := stackHeavyActivityFailure(1500)
 	for i := range 10 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		_, err := s.mutableState.RetryActivity(ai, activityFailure)
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ai, activityFailure)
 		s.NoError(err)
 		s.Equal(activityFailure.StackTrace, ai.RetryLastFailure.StackTrace)
 	}
@@ -4379,12 +4383,12 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizeAfterReset() {
 	s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 0 }
 
 	ai := s.scheduleAndStartActivity("activity-0")
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	s.Greater(s.mutableState.activityFailureSize, 1500)
 	s.assertActivityFailureSizeConsistent()
 
-	s.NoError(ResetActivity(context.Background(), s.mutableState, "activity-0", false, false, false, 0))
+	s.NoError(ResetActivity(context.Background(), s.mutableState, "activity-0", false, false, false, 0, "", ""))
 	s.Nil(ai.RetryLastFailure)
 	s.Zero(s.mutableState.activityFailureSize)
 	s.assertActivityFailureSizeConsistent()
@@ -4404,7 +4408,7 @@ func (s *mutableStateSuite) TestRetryActivity_AggregateFailureSizePausedPath() {
 	// Sizes grow then shrink, so the subtraction is exercised in both directions
 	prevStored := 0
 	for i, stackBytes := range []int{200, 900, 300} {
-		retryState, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(stackBytes))
+		retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(stackBytes))
 		s.NoError(err)
 		s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -4434,7 +4438,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 	s.assertActivityFailureSizeConsistent()
 
 	// First failure.
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	afterFirst := s.mutableState.activityFailureSize
 	s.Greater(afterFirst, 1500)
@@ -4445,7 +4449,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 		ai, ai.ScheduledEventId, uuid.NewString(), "worker-identity", nil, nil, nil, "", nil,
 	)
 	s.NoError(err)
-	retryState, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(2500))
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(2500))
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 	s.Greater(s.mutableState.activityFailureSize, afterFirst)
@@ -4461,7 +4465,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeAccounting() {
 
 	// A second activity's failure, then deleting it.
 	other := s.scheduleAndStartActivity("activity-1")
-	_, err = s.mutableState.RetryActivity(other, stackHeavyActivityFailure(1500))
+	_, err = s.mutableState.RetryActivity(s.T().Context(), other, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	s.Greater(s.mutableState.activityFailureSize, 1500)
 	s.assertActivityFailureSizeConsistent()
@@ -4478,7 +4482,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeFreshLoad() {
 
 	for i := range 3 {
 		ai := s.scheduleAndStartActivity(fmt.Sprintf("activity-%d", i))
-		_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 		s.NoError(err)
 	}
 	expected := s.mutableState.activityFailureSize
@@ -4504,7 +4508,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeStateReplicationApply() {
 	s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 0 }
 
 	ai := s.scheduleAndStartActivity("activity-0")
-	_, err := s.mutableState.RetryActivity(ai, stackHeavyActivityFailure(1500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), ai, stackHeavyActivityFailure(1500))
 	s.NoError(err)
 	before := s.mutableState.activityFailureSize
 	s.Greater(before, 1500)
@@ -4573,7 +4577,7 @@ func (s *mutableStateSuite) TestActivityFailureSizeReplicationReplacesFailure() 
 	// A second activity holds a failure throughout, so the total is never just the activity under test
 	// and a counter that resets rather than adjusts would show up.
 	other := s.scheduleAndStartActivity("activity-1")
-	_, err := s.mutableState.RetryActivity(other, stackHeavyActivityFailure(500))
+	_, err := s.mutableState.RetryActivity(s.T().Context(), other, stackHeavyActivityFailure(500))
 	s.NoError(err)
 	otherSize := other.RetryLastFailure.Size()
 
@@ -4636,7 +4640,7 @@ func (s *mutableStateSuite) TestRetryActivity_PausedIncrementsStamp() {
 	activityInfo.Paused = true
 	prevStamp := activityInfo.Stamp
 
-	retryState, err := s.mutableState.RetryActivity(activityInfo, &failurepb.Failure{Message: "activity failure"})
+	retryState, err := s.mutableState.RetryActivity(s.T().Context(), activityInfo, &failurepb.Failure{Message: "activity failure"})
 	s.NoError(err)
 	s.Equal(enumspb.RETRY_STATE_IN_PROGRESS, retryState)
 
@@ -4716,7 +4720,7 @@ func (s *mutableStateSuite) TestRetryActivity_WorkflowRuleExpirationUsesRealTime
 			_, err = ms.AddActivityTaskStartedEvent(ai, ai.ScheduledEventId, uuid.NewString(), "worker", nil, nil, nil, "", nil)
 			check.NoError(err)
 
-			_, err = ms.RetryActivity(ai, &failurepb.Failure{Message: "activity failure"})
+			_, err = ms.RetryActivity(s.T().Context(), ai, &failurepb.Failure{Message: "activity failure"})
 			check.NoError(err)
 
 			updated, ok := ms.GetActivityInfo(ai.ScheduledEventId)
@@ -6651,6 +6655,7 @@ func (s *mutableStateSuite) TestCloseTransactionTrackTombstones() {
 						DeletedNodes: map[string]struct{}{deletedNodePath: {}},
 					}, nil),
 				)
+				mutableState.(*MutableStateImpl).pendingActivityInfoIDs = nil
 				mutableState.(*MutableStateImpl).chasmTree = mockChasmTree
 
 				return tombstone, nil
@@ -6793,6 +6798,7 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_Workf
 
 	// Switch to a mock CHASM tree
 	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.pendingActivityInfoIDs = nil
 	mutableState.chasmTree = mockChasmTree
 
 	// Is workflow, should not generate retention task
@@ -9542,6 +9548,7 @@ func (s *mutableStateSuite) TestCloseTransaction_ChasmTreeReceivesPrincipal() {
 			s.NoError(err)
 
 			mockChasmTree := historyi.NewMockChasmTree(s.controller)
+			mutableState.pendingActivityInfoIDs = nil
 			mutableState.chasmTree = mockChasmTree
 			mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 			mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
@@ -11654,11 +11661,12 @@ func (s *mutableStateSuite) TestFlagSkipDurationUpdateInPassive() {
 func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() {
 	// newChasmTree installs a real workflow CHASM tree whose initial state is already persisted, so any
 	// dirtiness observed afterwards comes from the hook under test.
-	newChasmTree := func(withOperation bool) *chasm.Node {
+	newChasmTree := func(withOperation, withActivity bool) *chasm.Node {
 		registry := chasm.NewRegistry(s.logger)
 		s.NoError(registry.Register(&chasm.CoreLibrary{}))
 		s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
 		s.NoError(registry.Register(chasmnexus.NewNilLibrary()))
+		s.NoError(registry.Register(chasmactivity.NewNilLibrary()))
 
 		tree := chasm.NewEmptyTree(registry, s.mutableState, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
 		s.mutableState.chasmTree = tree
@@ -11670,6 +11678,10 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 			wf.Operations = chasm.Map[int64, *chasmnexus.Operation]{
 				5: chasm.NewComponentField(mutableCtx, op),
 			}
+		}
+		if withActivity {
+			child := chasmactivity.NewEmbeddedActivity(mutableCtx, &commonpb.ActivityType{Name: "activity-type"}, timestamppb.New(time.Unix(100, 0)), &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}})
+			wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{5: chasm.NewComponentField(mutableCtx, child)}
 		}
 		s.NoError(tree.SetRootComponent(wf))
 		_, err := tree.CloseTransaction(context.Background(), true)
@@ -11684,7 +11696,15 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 	}
 
 	s.Run("ClosingWithOperationDirtiesTree", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
+		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
+
+		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
+		s.True(tree.IsStateDirty())
+	})
+
+	s.Run("ClosingWithActivityDirtiesTree", func() {
+		tree := newChasmTree(false, true)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -11692,7 +11712,7 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 	})
 
 	s.Run("ClosingWithoutOperationsSkipsWithoutSkipPersistence", func() {
-		tree := newChasmTree(false)
+		tree := newChasmTree(false, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -11704,7 +11724,7 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 		s.mockConfig.EnableCHASMSkipPersistence = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 		defer func() { s.mockConfig.EnableCHASMSkipPersistence = originalSkipPersistence }()
 
-		tree := newChasmTree(false)
+		tree := newChasmTree(false, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -11717,7 +11737,7 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 	})
 
 	s.Run("StillRunning", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -11725,7 +11745,7 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 	})
 
 	s.Run("AlreadyClosedInDB", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyActive))
@@ -11733,7 +11753,7 @@ func (s *mutableStateSuite) TestCloseTransactionMarkChasmWorkflowDirtyOnClose() 
 	})
 
 	s.Run("PassivePolicy", func() {
-		tree := newChasmTree(true)
+		tree := newChasmTree(true, false)
 		setState(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED)
 
 		s.NoError(s.mutableState.closeTransactionMarkChasmWorkflowDirtyOnClose(context.Background(), historyi.TransactionPolicyPassive))
@@ -12181,6 +12201,7 @@ func (s *mutableStateSuite) TestStorageUsage_PassiveThenActive() {
 	local := common.CloneProto(mutableState.GetExecutionInfo().GetExecutionStats().GetStorageUsage())
 
 	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.pendingActivityInfoIDs = nil
 	mutableState.chasmTree = mockChasmTree
 	mockChasmTree.EXPECT().IsStateDirty().Return(false).AnyTimes()
 	mockChasmTree.EXPECT().ArchetypeID().Return(chasm.WorkflowArchetypeID).AnyTimes()
@@ -12766,4 +12787,301 @@ func (s *mutableStateSuite) TestStickyScheduleToStartTimeoutForBoundWorkflow() {
 			s.Equal(tc.wantTimeout, timeout.AsDuration())
 		})
 	}
+}
+
+func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
+	originalAssertions := s.Assertions
+	defer func() {
+		s.Assertions = originalAssertions
+	}()
+
+	s.Run("PauseRuleUsesCurrentAttemptAndTaskQueue", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalNamespace := s.mutableState.namespaceEntry
+		defer func() {
+			s.mutableState.namespaceEntry = originalNamespace
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		ai := s.scheduleAndStartActivity("embedded")
+		originalQueue := ai.GetTaskQueue()
+		s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{
+				Id:   s.namespaceEntry.ID().String(),
+				Name: s.namespaceEntry.Name().String(),
+			},
+			&persistencespb.NamespaceConfig{WorkflowRules: map[string]*rulespb.WorkflowRule{
+				"attempt-limit": {Spec: &rulespb.WorkflowRuleSpec{
+					Id: "attempt-limit",
+					Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{
+						ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{
+							Predicate: "Attempts = 3 AND TaskQueue = 'updated-queue' AND ActivityState = 'Started'",
+						},
+					},
+					Actions: []*rulespb.WorkflowRuleAction{
+						{
+							Variant: &rulespb.WorkflowRuleAction_ActivityPause{
+								ActivityPause: &rulespb.WorkflowRuleAction_ActionActivityPause{},
+							},
+						},
+					},
+				}},
+			}}, cluster.TestCurrentClusterName,
+		)
+
+		// The workflow still stores the original queue after the CHASM activity moves.
+		ai.RetryLastFailure = nil
+		attempt := chasm.WorkflowActivityAttempt{
+			TaskActive:    true,
+			Attempt:       3,
+			TaskQueue:     "updated-queue",
+			StartedTime:   ai.GetStartedTime(),
+			ScheduledTime: ai.GetScheduledTime(),
+			LastFailure:   &failurepb.Failure{Message: "external system overload"},
+		}
+
+		allowed, err := s.mutableState.PrepareWorkflowActivity(context.Background(), ai.ScheduledEventId, attempt)
+		r.NoError(err)
+		r.False(allowed)
+		r.True(ai.Paused)
+		r.Equal(originalQueue, ai.GetTaskQueue())
+		r.Nil(ai.RetryLastFailure)
+	})
+
+	// CHASM-backed and ordinary activities share the workflow-wide limit on stored retry failures.
+	s.Run("SharedFailureBudget", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalLimit := s.mockConfig.MutableStateActivityFailureTotalSizeLimitError
+		defer func() {
+			s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = originalLimit
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		retained := stackHeavyActivityFailure(1500)
+		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
+
+		ordinary := s.scheduleAndStartActivity("ordinary")
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ordinary, retained)
+		r.NoError(err)
+
+		embedded := s.scheduleAndStartActivity("embedded")
+		stored, err := s.mutableState.RetainWorkflowActivityFailure(embedded.ScheduledEventId, nil, retained)
+		r.NoError(err)
+		r.Equal(retained.Size(), stored.Size())
+		r.Nil(embedded.RetryLastFailure, "the child owns the failure; the parent must not duplicate it")
+		r.Equal(2*retained.Size(), s.mutableState.activityFailureSize)
+
+		next := s.scheduleAndStartActivity("another-ordinary")
+		_, err = s.mutableState.RetryActivity(s.T().Context(), next, retained)
+		r.NoError(err)
+		r.LessOrEqual(next.RetryLastFailure.Size(), minRetainedActivityFailureSize)
+
+		replacement := stackHeavyActivityFailure(200)
+		updated, err := s.mutableState.RetainWorkflowActivityFailure(embedded.ScheduledEventId, stored, replacement)
+		r.NoError(err)
+		r.Equal(replacement.Size(), updated.Size())
+		r.Equal(
+			ordinary.RetryLastFailure.Size()+next.RetryLastFailure.Size()+updated.Size(),
+			s.mutableState.activityFailureSize,
+		)
+	})
+
+	// Reload must count failures stored in both parent activity records and CHASM children.
+	s.Run("FailureBudgetAfterReload", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalLimit := s.mockConfig.MutableStateActivityFailureTotalSizeLimitError
+		originalEnableChasm := s.mockConfig.EnableChasm
+		originalRegistry := s.mockShard.ChasmRegistry()
+		defer func() {
+			s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = originalLimit
+			s.mockConfig.EnableChasm = originalEnableChasm
+			s.mockShard.SetChasmRegistry(originalRegistry)
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		retained := stackHeavyActivityFailure(1500)
+		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
+
+		ordinary := s.scheduleAndStartActivity("ordinary")
+		_, err := s.mutableState.RetryActivity(s.T().Context(), ordinary, retained)
+		r.NoError(err)
+
+		chasmActivity := s.scheduleAndStartActivity("chasm")
+		stored, err := s.mutableState.RetainWorkflowActivityFailure(chasmActivity.ScheduledEventId, nil, retained)
+		r.NoError(err)
+		r.Nil(chasmActivity.RetryLastFailure)
+		expectedSize := ordinary.RetryLastFailure.Size() + stored.Size()
+		r.Equal(expectedSize, s.mutableState.activityFailureSize)
+
+		registry := chasm.NewRegistry(s.logger)
+		r.NoError(registry.Register(&chasm.CoreLibrary{}))
+		r.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+		r.NoError(registry.Register(chasmactivity.NewNilLibrary()))
+		s.mockShard.SetChasmRegistry(registry)
+		s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+		tree := chasm.NewEmptyTree(
+			registry,
+			s.mutableState,
+			chasm.DefaultPathEncoder,
+			s.logger,
+			metrics.NoopMetricsHandler,
+		)
+		s.mutableState.chasmTree = tree
+		ctx := chasm.NewMutableContext(context.Background(), tree)
+		workflow := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(s.mutableState))
+		child := chasmactivity.NewEmbeddedActivity(
+			ctx,
+			chasmActivity.GetActivityType(),
+			chasmActivity.GetScheduledTime(),
+			&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
+		)
+		child.LastAttempt.Get(ctx).LastFailureDetails = &chasmactivitypb.ActivityAttemptState_LastFailureDetails{
+			Failure: stored,
+		}
+		workflow.Activities = chasm.Map[int64, *chasmactivity.Activity]{
+			chasmActivity.ScheduledEventId: chasm.NewComponentField(ctx, child),
+		}
+		r.NoError(tree.SetRootComponent(workflow))
+		_, err = tree.CloseTransaction(context.Background(), true)
+		r.NoError(err)
+
+		reloaded, err := NewMutableStateFromDB(
+			s.mockShard,
+			s.mockEventsCache,
+			s.logger,
+			s.namespaceEntry,
+			s.mutableState.CloneToProto(),
+			123,
+		)
+		r.NoError(err)
+		r.Equal(expectedSize, reloaded.activityFailureSize)
+
+		// Replication replaces the child failure and must adjust the shared total.
+		replicatedFailure := stackHeavyActivityFailure(1200)
+		child.LastAttempt.Get(ctx).LastFailureDetails.Failure = replicatedFailure
+		_, err = tree.CloseTransaction(context.Background(), true)
+		r.NoError(err)
+		incoming := s.mutableState.CloneToProto()
+		mutationReplica, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, reloaded.CloneToProto(), 123)
+		r.NoError(err)
+		previousNodes := reloaded.CloneToProto().GetChasmNodes()
+		for path, node := range incoming.GetChasmNodes() {
+			if !proto.Equal(node, previousNodes[path]) {
+				node.Metadata.LastUpdateVersionedTransition = &persistencespb.VersionedTransition{
+					NamespaceFailoverVersion: 1, TransitionCount: 99,
+				}
+			}
+		}
+		fromSnapshot, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, incoming, 123)
+		r.NoError(err)
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), fromSnapshot.activityFailureSize)
+		r.NoError(reloaded.ApplySnapshot(incoming))
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), reloaded.activityFailureSize)
+		r.NoError(mutationReplica.ApplyMutation(&persistencespb.WorkflowMutableStateMutation{
+			ExecutionInfo: incoming.GetExecutionInfo(), ExecutionState: incoming.GetExecutionState(),
+			UpdatedChasmNodes: incoming.GetChasmNodes(),
+		}))
+		r.Equal(ordinary.RetryLastFailure.Size()+replicatedFailure.Size(), mutationReplica.activityFailureSize)
+
+		// Replacing the CHASM failure must enforce the combined limit after reload.
+		updated, err := reloaded.RetainWorkflowActivityFailure(
+			chasmActivity.ScheduledEventId,
+			replicatedFailure,
+			stackHeavyActivityFailure(1800),
+		)
+		r.NoError(err)
+		r.LessOrEqual(updated.Size(), minRetainedActivityFailureSize)
+		r.Equal(ordinary.RetryLastFailure.Size()+updated.Size(), reloaded.activityFailureSize)
+	})
+}
+
+// setupChasmActivityForRecovery tests the interaction between workflow mutable state and a CHASM activity.
+func (s *mutableStateSuite) setupChasmActivityForRecovery() (*persistencespb.ActivityInfo, *chasmworkflow.Workflow, *chasmactivity.Activity, chasm.MutableContext) {
+	originalEnableChasm := s.mockConfig.EnableChasm
+	originalRegistry := s.mockShard.ChasmRegistry()
+	s.T().Cleanup(func() {
+		s.mockConfig.EnableChasm = originalEnableChasm
+		s.mockShard.SetChasmRegistry(originalRegistry)
+	})
+
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	ai := s.scheduleAndStartActivity("chasm-recovery")
+	ai.Paused = true
+
+	registry := chasm.NewRegistry(s.logger)
+	s.Require().NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.Require().NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	app := fx.New(fx.NopLogger, fx.Supply(registry, dynamicconfig.NewNoopCollection()), chasmactivity.FrontendModule)
+	s.Require().NoError(app.Err())
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	tree := chasm.NewEmptyTree(registry, s.mutableState, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	s.mutableState.chasmTree = tree
+	ctx := chasm.NewMutableContext(context.Background(), tree)
+	wf := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(s.mutableState))
+	child := chasmactivity.NewEmbeddedActivity(ctx, ai.GetActivityType(), ai.GetScheduledTime(), &activitypb.ActivityOptions{
+		HandoffOptions:      &activitypb.HandoffOptions{},
+		StartToCloseTimeout: durationpb.New(time.Minute),
+	})
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
+	wf.Activities = chasm.Map[int64, *chasmactivity.Activity]{ai.GetScheduledEventId(): chasm.NewComponentField(ctx, child)}
+	s.Require().NoError(tree.SetRootComponent(wf))
+	return ai, wf, child, ctx
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutActiveAttempt() {
+	ai, wf, _, ctx := s.setupChasmActivityForRecovery()
+	workerToken, err := wf.ActivityTaskToken(ctx, ai.GetScheduledEventId())
+	s.Require().NoError(err)
+	s.Empty(workerToken, "an activity without an active worker task must not generate a cancel token")
+
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ai.WorkerControlTaskQueue = "old-worker-queue"
+	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
+	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
+	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
+	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a child without an active task must not produce a worker cancel command")
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseSkipsChasmActivityWithoutControlQueue() {
+	ai, _, child, _ := s.setupChasmActivityForRecovery()
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ai.StartedClock = &clockspb.VectorClock{ShardId: 1, Clock: 1}
+	ai.WorkerControlTaskQueue = ""
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_STARTED
+	outboundBefore := len(s.mutableState.InsertTasks[tasks.CategoryOutbound])
+	s.Require().NoError(s.mutableState.GenerateActivityCancelCommandsForClose())
+	s.Len(s.mutableState.InsertTasks[tasks.CategoryOutbound], outboundBefore, "a heartbeat-only worker must not receive a worker control command")
+}
+
+func (s *mutableStateSuite) TestWorkflowPauseAndUnpauseRegeneratesChasmDispatch() {
+	ai, _, child, ctx := s.setupChasmActivityForRecovery()
+	child.Status = chasmactivitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+	ai.Paused = false
+	ai.StartedEventId = common.EmptyEventID
+	previousStamp := child.LastAttempt.Get(ctx).GetStamp()
+	_, err := s.mutableState.UpdateWorkflowStateStatus(enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING)
+	s.Require().NoError(err)
+	_, err = s.mutableState.AddWorkflowExecutionPausedEvent("operator", "test", "pause-request")
+	s.Require().NoError(err)
+	s.Greater(child.LastAttempt.Get(ctx).GetStamp(), previousStamp, "workflow pause must invalidate queued CHASM pickups")
+	valid, err := child.IsDispatchTaskValid(ctx, previousStamp)
+	s.Require().NoError(err)
+	s.False(valid)
+	_, err = s.mutableState.AddWorkflowExecutionUnpausedEvent("operator", "test", "unpause-request")
+	s.Require().NoError(err)
+	valid, err = child.IsDispatchTaskValid(ctx, previousStamp)
+	s.Require().NoError(err)
+	s.False(valid, "pre-pause pickup must remain stale after workflow unpause")
+	valid, err = child.IsDispatchTaskValid(ctx, child.LastAttempt.Get(ctx).GetStamp())
+	s.Require().NoError(err)
+	s.True(valid, "the reissued pickup must be eligible after workflow unpause")
 }

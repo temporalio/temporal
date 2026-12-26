@@ -241,6 +241,7 @@ func (b *EventFactory) CreateActivityTaskScheduledEvent(
 		ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
 			WorkflowTaskCompletedEventId: workflowTaskCompletedEventID,
 			ActivityId:                   command.ActivityId,
+			HandoffOptions:               command.GetHandoffOptions(),
 			ActivityType:                 command.ActivityType,
 			TaskQueue:                    command.TaskQueue,
 			Header:                       command.Header,

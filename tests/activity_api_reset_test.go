@@ -8,18 +8,23 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/chasm/lib/activity/model"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 type ActivityApiResetClientTestSuite struct {
@@ -193,6 +198,52 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_AfterRetry(apiNam
 	var out string
 	err = workflowRun.Get(ctx, &out)
 	s.NoError(err)
+}
+
+func (s *workflowActivityOperatorSuite) TestDeferredRestoreAfterHandoffFeatureDisabled() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	excluded := []string{"permanent-handoff-error"}
+	cfg := activityConfig{
+		MaxAttempts: 3,
+		HandoffOptions: &activitypb.HandoffOptions{
+			RetryPolicy: &commonpb.RetryPolicy{NonRetryableErrorTypes: excluded},
+		},
+	}
+	a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+	client := env.FrontendClient()
+	_, err := client.UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+		ActivityOptions: &activitypb.ActivityOptions{}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
+		RequestId: "remove-before-deferred-restore",
+	})
+	require.NoError(t, err)
+	require.Nil(t, a.handoffInfo(t).options)
+	reset := &workflowservice.ResetActivityExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+		RestoreOriginalOptions: true, RequestId: "accepted-deferred-restore",
+	}
+	_, err = client.ResetActivityExecution(a.testContext(), reset)
+	require.NoError(t, err)
+	env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.WorkflowActivityHandoffEnabled, []dynamicconfig.ConstrainedValue{{
+		Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false,
+	}})
+	_, err = client.ResetActivityExecution(a.testContext(), reset)
+	require.NoError(t, err, "replaying an accepted deferred restore must not require new admission")
+	require.Nil(t, a.handoffInfo(t).options, "the replay must not apply the deferred restore early")
+	_, err = client.RespondActivityTaskFailed(a.testContext(), &workflowservice.RespondActivityTaskFailedRequest{
+		Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(),
+		Failure: &failurepb.Failure{Message: "yield for reset", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}}},
+	})
+	require.NoError(t, err, "the token accepted before disablement must remain valid")
+	require.NotNil(t, a.handoffInfo(t).options, "the previously accepted deferred restore must not be readmitted")
+	task := a.pollForTask(t, activityDriverTimeout)
+	require.NotEmpty(t, task.GetTaskToken())
+	require.Equal(t, excluded, task.GetHandoffOptions().GetRetryPolicy().GetNonRetryableErrorTypes())
+	_, err = client.RespondActivityTaskCompleted(a.testContext(), &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+	})
+	require.NoError(t, err)
 }
 
 func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhileRunning(apiName string) {

@@ -38,6 +38,24 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestWorkflowActivityAttemptUsesLatestFailure(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	a := NewEmbeddedActivity(ctx, &commonpb.ActivityType{Name: "activity"}, timestamppb.New(time.Unix(100, 0)), &apiactivitypb.ActivityOptions{})
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Count = 2
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "first failure"},
+	}
+	require.Equal(t, "first failure", a.WorkflowActivityAttempt(ctx).LastFailure.GetMessage())
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "latest failure"},
+	}
+	projected := a.WorkflowActivityAttempt(ctx)
+	require.Equal(t, int32(2), projected.Attempt)
+	require.Equal(t, "latest failure", projected.LastFailure.GetMessage())
+}
+
 func TestSearchAttributesIncludesExecutionTime(t *testing.T) {
 	testTime := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	testCases := []struct {
@@ -339,11 +357,13 @@ func TestHandleStarted(t *testing.T) {
 
 			// Create request
 			request := &historyservice.RecordActivityTaskStartedRequest{
-				Stamp:     tc.requestStamp,
-				RequestId: tc.requestID,
+				Stamp:        tc.requestStamp,
+				RequestId:    tc.requestID,
+				ComponentRef: []byte("test-component-ref"),
 				PollRequest: &workflowservice.PollActivityTaskQueueRequest{
-					Namespace: "test-namespace",
-					Identity:  "poll-worker-identity",
+					Namespace:              "test-namespace",
+					Identity:               "poll-worker-identity",
+					WorkerControlTaskQueue: "test-control-queue",
 				},
 			}
 
@@ -352,6 +372,8 @@ func TestHandleStarted(t *testing.T) {
 
 			tc.checkOutcome(t, response, err)
 			if tc.expectLastWorker {
+				require.Equal(t, request.GetComponentRef(), attemptState.GetComponentRef())
+				require.Equal(t, request.GetPollRequest().GetWorkerControlTaskQueue(), attemptState.GetWorkerControlTaskQueue())
 				require.Equal(t, "poll-worker-identity", attemptState.GetLastWorkerIdentity())
 				protorequire.ProtoEqual(t, &commonpb.Principal{Type: "jwt", Name: "poll-worker"}, attemptState.GetLastWorkerPrincipal())
 			}
@@ -1480,10 +1502,12 @@ func TestHandleHandoff(t *testing.T) {
 	t.Parallel()
 
 	for _, testCase := range []struct {
-		name   string
-		status activitypb.ActivityExecutionStatus
+		name     string
+		status   activitypb.ActivityExecutionStatus
+		disabled bool
 	}{
 		{name: "without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED},
+		{name: "disabled without handoff options", status: activitypb.ACTIVITY_EXECUTION_STATUS_STARTED, disabled: true},
 		{name: "pending pause", status: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED},
 		{name: "pending cancellation", status: activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED},
 		{name: "pending reset", status: activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED},
@@ -1499,7 +1523,7 @@ func TestHandleHandoff(t *testing.T) {
 					config: &Config{
 						BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false),
 						EnablePrincipalPropagation:  dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
-						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!testCase.disabled),
 					},
 				}),
 			}}
@@ -1518,15 +1542,21 @@ func TestHandleHandoff(t *testing.T) {
 			input.Request.NamespaceId = "other-namespace-id"
 			_, err = act.HandleHandoff(ctx, input)
 			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-			require.False(t, act.GetAwaitingCompletion())
+			require.False(t, act.GetHandedOff())
 			require.Nil(t, act.GetHandoffTime())
 
 			// A valid task token records handoff without changing the status or activity attempt.
 			input.Request.NamespaceId = "namespace-id"
 			result, err := act.HandleHandoff(ctx, input)
+			if testCase.disabled {
+				require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
+				require.Nil(t, result)
+				require.False(t, act.GetHandedOff())
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, result.NewlyRecorded)
-			require.True(t, act.GetAwaitingCompletion())
+			require.True(t, act.GetHandedOff())
 			require.Equal(t, defaultTime, act.GetHandoffTime().AsTime())
 			require.Equal(t, testCase.status, act.GetStatus())
 			require.Empty(t, ctx.Tasks, "reporting alone must not restart legacy timers")
@@ -1599,7 +1629,7 @@ func TestHandleHandoffRejectsInvalidTask(t *testing.T) {
 			result, err := act.HandleHandoff(ctx, input)
 			require.ErrorAs(t, err, new(*serviceerror.NotFound))
 			require.Nil(t, result)
-			require.False(t, act.GetAwaitingCompletion())
+			require.False(t, act.GetHandedOff())
 			require.Nil(t, act.GetHandoffTime())
 		})
 	}
@@ -1648,7 +1678,7 @@ func TestReportedTimeoutDoesNotConvertToScheduleToClose(t *testing.T) {
 			t.Parallel()
 
 			a, ctx := newHandoffRetryTestActivity(t)
-			a.AwaitingCompletion = handedOff
+			a.HandedOff = handedOff
 			// Prevent another retry without firing a server timeout; the reported failure must remain unchanged.
 			a.ScheduleToCloseTimeout = durationpb.New(ctx.Now(a).Sub(a.GetScheduleTime().AsTime()) + time.Second)
 			timeoutType := enumspb.TIMEOUT_TYPE_START_TO_HANDOFF

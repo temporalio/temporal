@@ -449,8 +449,8 @@ func TestHandoffStateByResultStatus(t *testing.T) {
 	} {
 		t.Run(tc.status.String(), func(t *testing.T) {
 			t.Parallel()
-			state := AbstractState{Status: tc.status, AwaitingCompletion: true, HandoffStartToCloseStarted: true}
-			want := AbstractState{Status: tc.status, AwaitingCompletion: tc.awaitingCompletion, HandoffStartToCloseStarted: tc.startToCloseStarted}
+			state := AbstractState{Status: tc.status, HandedOff: true, HandoffStartToCloseStarted: true}
+			want := AbstractState{Status: tc.status, HandedOff: tc.awaitingCompletion, HandoffStartToCloseStarted: tc.startToCloseStarted}
 			event := Heartbeat
 			if tc.status == Scheduled || tc.status == Paused {
 				event = UpdateOptions

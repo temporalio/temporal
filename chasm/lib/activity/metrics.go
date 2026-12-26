@@ -6,7 +6,6 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
@@ -52,6 +51,14 @@ func (a *Activity) baseMetricsHandler(ctx chasm.Context, operation string) metri
 
 // enrichedMetricsHandler adds standard activity tags in addition to the operation tag.
 func (a *Activity) enrichedMetricsHandler(ctx chasm.Context, operation string) metrics.Handler {
+	return a.enrichedMetricsHandlerWithOwner(ctx, operation, a.StoreOrSelf(ctx))
+}
+
+func (a *Activity) enrichedMetricsHandlerWithOwner(
+	ctx chasm.Context,
+	operation string,
+	owner ActivityStore,
+) metrics.Handler {
 	namespaceName := ctx.NamespaceEntry().Name()
 	// activityContextFromChasm panics if the context value is missing; this is intentional and
 	// indicates a library registration bug rather than a runtime error.
@@ -65,7 +72,7 @@ func (a *Activity) enrichedMetricsHandler(ctx chasm.Context, operation string) m
 		breakdownMetricsByTaskQueue(namespaceName.String(), taskQueueFamily, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
 		operation,
 		a.GetActivityType().GetName(),
-		WorkflowTypeTag,
+		owner.WorkflowTypeName(),
 		enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED,
 	)
 }
@@ -119,9 +126,7 @@ func (a *Activity) emitHeartbeatMetrics(ctx chasm.Context, details *commonpb.Pay
 
 func (a *Activity) emitOnCompletedMetrics(
 	ctx chasm.Context,
-	baseHandler metrics.Handler,
 	enrichedHandler metrics.Handler,
-	result *commonpb.Payloads,
 	attemptWasStarted bool,
 ) {
 	attempt := a.LastAttempt.Get(ctx)
@@ -136,14 +141,11 @@ func (a *Activity) emitOnCompletedMetrics(
 	metrics.ActivityScheduleToCloseLatency.With(enrichedHandler).Record(scheduleToCloseLatency)
 
 	metrics.ActivitySuccess.With(enrichedHandler).Record(1)
-	emitPayloadSizeMetric(baseHandler, result.Size())
 }
 
 func (a *Activity) emitOnFailedMetrics(
 	ctx chasm.Context,
-	baseHandler metrics.Handler,
 	enrichedHandler metrics.Handler,
-	failure *failurepb.Failure,
 ) {
 	attempt := a.LastAttempt.Get(ctx)
 	startedTime := attempt.GetStartedTime().AsTime()
@@ -156,7 +158,6 @@ func (a *Activity) emitOnFailedMetrics(
 
 	metrics.ActivityTaskFail.With(enrichedHandler).Record(1)
 	metrics.ActivityFail.With(enrichedHandler).Record(1)
-	emitPayloadSizeMetric(baseHandler, failure.Size())
 }
 
 func (a *Activity) emitOnTerminatedMetrics(

@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -49,8 +50,6 @@ func ValidateAndNormalizeStandaloneActivity(
 	}
 
 	if options.GetHandoffOptions() != nil {
-		// TODO: Reuse shared handoff timeout validation for opted-in workflow activities when WFA
-		// handoff is supported, preserving workflow-specific limits.
 		defaults := getDefaultActivityRetrySettings(namespaceName.String())
 		return validateAndNormalizeHandoffOptions(options, &defaults)
 	}
@@ -58,7 +57,7 @@ func ValidateAndNormalizeStandaloneActivity(
 	return validateAndNormalizeTimeouts(activityID, activityType, durationpb.New(0), options)
 }
 
-// ValidateAndNormalizeEmbeddedActivity validates and normalizes the attributes for an embedded activity.
+// ValidateAndNormalizeEmbeddedActivity validates and normalizes workflow activity attributes.
 func ValidateAndNormalizeEmbeddedActivity(
 	activityID string,
 	activityType string,
@@ -74,6 +73,30 @@ func ValidateAndNormalizeEmbeddedActivity(
 		return err
 	}
 
+	if options.GetHandoffOptions() != nil {
+		err := validateActivityAttributes(
+			activityID,
+			activityType,
+			getDefaultActivityRetrySettings,
+			maxIDLengthLimit,
+			namespaceName,
+			options,
+			priority,
+		)
+		if err != nil {
+			return err
+		}
+
+		defaults := getDefaultActivityRetrySettings(namespaceName.String())
+		if err := validateAndNormalizeHandoffOptions(options, &defaults); err != nil {
+			return err
+		}
+
+		capActivityTimeouts(options, runTimeout)
+
+		return nil
+	}
+
 	return validateAndNormalizeActivityAttributes(
 		activityID,
 		activityType,
@@ -86,7 +109,7 @@ func ValidateAndNormalizeEmbeddedActivity(
 }
 
 // ValidateAndNormalizeActivityAttributes validates and normalizes the common activity request attributes.
-// This validation is shared by both standalone and embedded activities.
+// This validation is shared by standalone and workflow activities.
 // IMPORTANT: this method mutates the input params; in cases where it's critical to maintain immutability
 // (i.e., when incoming request can potentially be retried), clone the params first before passing it in.
 //
@@ -232,22 +255,8 @@ func validateAndNormalizeTimeouts(
 		return serviceerror.NewInvalidArgumentf("a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=%s ActivityType=%s",
 			activityID, activityType)
 	}
-	// ensure activity timeout never exceeds runTimeout
-	if runTimeout.AsDuration() > 0 {
-		runTimeoutDur := runTimeout.AsDuration()
-		if options.ScheduleToCloseTimeout.AsDuration() > runTimeoutDur {
-			options.ScheduleToCloseTimeout = runTimeout
-		}
-		if options.ScheduleToStartTimeout.AsDuration() > runTimeoutDur {
-			options.ScheduleToStartTimeout = runTimeout
-		}
-		if options.StartToCloseTimeout.AsDuration() > runTimeoutDur {
-			options.StartToCloseTimeout = runTimeout
-		}
-		if options.HeartbeatTimeout.AsDuration() > runTimeoutDur {
-			options.HeartbeatTimeout = runTimeout
-		}
-	}
+
+	capActivityTimeouts(options, runTimeout)
 
 	options.HeartbeatTimeout = timestamp.MinDurationPtr(options.HeartbeatTimeout, options.StartToCloseTimeout)
 
@@ -555,7 +564,7 @@ var supportedActivityOptionsUpdatePaths = map[string]struct{}{
 }
 
 //nolint:revive // cyclomatic: per-field validation of a field-mask update requires explicit handling of each field
-func validateAndNormalizeUpdateActivityExecutionOptionsRequest(
+func ValidateAndNormalizeUpdateActivityExecutionOptionsRequest(
 	req *workflowservice.UpdateActivityExecutionOptionsRequest,
 	getDefaultActivityRetrySettings dynamicconfig.TypedPropertyFnWithNamespaceFilter[retrypolicy.DefaultRetrySettings],
 	maxIDLengthLimit int,
@@ -937,9 +946,10 @@ func validateAndExtractHandoffTaskToken(token *tokenspb.Task) (string, error) {
 			return "", serviceerror.NewInvalidArgument("activity component reference is missing business ID")
 		}
 
-		// Standalone activity task tokens address the activity root, not another component.
-		if ref.GetArchetypeId() != ArchetypeID || len(ref.GetComponentPath()) != 0 {
-			return "", serviceerror.NewInvalidArgument("activity task token must reference the activity root")
+		standalone := ref.GetArchetypeId() == ArchetypeID && len(ref.GetComponentPath()) == 0
+		embedded := ref.GetArchetypeId() == chasm.WorkflowArchetypeID && len(ref.GetComponentPath()) > 0 && token.GetWorkflowId() == ref.GetBusinessId()
+		if !standalone && !embedded {
+			return "", serviceerror.NewInvalidArgument("activity task token does not reference an activity")
 		}
 
 		if ref.GetNamespaceId() != token.GetNamespaceId() {
@@ -956,11 +966,9 @@ func validateAndExtractHandoffTaskToken(token *tokenspb.Task) (string, error) {
 	return businessID, nil
 }
 
-// validateAndNormalizeHandoffOptions normalizes opted-in options in place. Callers clone first and
-// apply any workflow-specific outer bounds before calling. Start-to-close stays disabled when
-// unset, including when schedule-to-close is positive. Phase-only coverage need not bound queue wait.
-// A nil retryDefaults preserves the stored policy; creation and policy replacements supply defaults.
-// Invalid user options return InvalidArgument. A nil projection is a caller error; legacy absence is a no-op.
+// validateAndNormalizeHandoffOptions validates and normalizes handoff options in place.
+// An unset start-to-close timeout stays disabled. Handoff phase timeouts do not limit queue wait.
+// A nil retryDefaults preserves the existing handoff retry policy.
 func validateAndNormalizeHandoffOptions(options *activitypb.ActivityOptions, retryDefaults *retrypolicy.DefaultRetrySettings) error {
 	if options == nil {
 		return serviceerror.NewInternal("activity options projection is nil")
@@ -1116,4 +1124,33 @@ func validateHandoffRetryPolicyUpdate(
 	}
 
 	return nil
+}
+
+// capActivityTimeouts caps enabled activity timeouts at maxTimeout, preserving disabled values.
+func capActivityTimeouts(options *activitypb.ActivityOptions, maxTimeout *durationpb.Duration) {
+	maxTimeoutDuration := maxTimeout.AsDuration()
+	if maxTimeoutDuration <= 0 {
+		return
+	}
+
+	for _, timeout := range []**durationpb.Duration{
+		&options.ScheduleToCloseTimeout,
+		&options.ScheduleToStartTimeout,
+		&options.StartToCloseTimeout,
+		&options.HeartbeatTimeout,
+	} {
+		if (*timeout).AsDuration() > maxTimeoutDuration {
+			*timeout = maxTimeout
+		}
+	}
+
+	if handoff := options.GetHandoffOptions(); handoff != nil {
+		for _, timeout := range []**durationpb.Duration{
+			&handoff.StartToHandoffTimeout,
+			&handoff.HandoffToCloseTimeout,
+			&handoff.HeartbeatTimeout,
+		} {
+			*timeout = capPositive(*timeout, maxTimeout)
+		}
+	}
 }
