@@ -65,6 +65,11 @@ func (s *streamSuite) TestNilRegistry() {
 	s.Nil(failpointgrpc.StreamServerInterceptor(nil, nil))
 }
 
+func (s *streamSuite) TestFromCtxReturnsNilInterceptor() {
+	marker := failpoint.FromCtx
+	s.Nil(failpointgrpc.StreamServerInterceptor(marker, nil))
+}
+
 func (s *streamSuite) TestNoFailpointPassesMessagesAndErrorsThrough() {
 	sendErr, recvErr := errors.New("send"), errors.New("recv")
 	stream := &fakeStream{ctx: s.Context(), sendErr: sendErr, recvErr: recvErr}
@@ -105,17 +110,16 @@ func (s *streamSuite) TestFailpointInstalledAfterStreamOpens() {
 	}
 }
 
-func (s *streamSuite) TestAfterKeyOfFailpointsAddressedAtTheStartOfTheSend() {
-	registry := failpoint.NewRegistry()
-	// An unrelated failpoint makes the registry configured, which must not change what the send sees.
+func (s *streamSuite) TestSendAfterFailpointInstalledDuringSend() {
+	registry := failpointtest.NewRegistry(s.T())
+	// An unrelated failpoint makes the registry configured when the send starts.
 	failpointtest.Inject(s.T(), registry, failpointgrpc.StreamRecv.Before(), failpointtest.MayNotFire())
+	injected := errors.New("injected")
 	after := failpoint.New(failpointgrpc.StreamSend.After())
-	after.Return(errors.New("injected"))
+	after.Return(injected)
 	stream := &fakeStream{ctx: s.Context(), onSend: func() { registry.Set(after, failpoint.AnyScope) }}
 	s.NoError(onStream(registry, nil, stream, func(ss grpc.ServerStream) error {
-		s.NoError(ss.SendMsg("registered during the send"))
-		s.Zero(after.TotalFires())
-		s.Error(ss.SendMsg("registered before the send"))
+		s.ErrorIs(ss.SendMsg("message"), injected)
 		return nil
 	}))
 }
