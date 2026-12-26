@@ -654,7 +654,7 @@ func (s *WorkerDeploymentSuite) TestConflictToken_Describe_SetCurrent_SetRamping
 
 	// Set a new second version and set it as the current version
 	go s.pollFromDeployment(env, secondVersion)
-	_, _ = env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+	_, err = env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
 		Namespace:               env.Namespace().String(),
 		DeploymentName:          env.Tv().DeploymentSeries(),
 		Version:                 secondVersion.DeploymentVersionString(),
