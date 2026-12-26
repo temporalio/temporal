@@ -30,8 +30,10 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -526,6 +528,72 @@ func (s *activityReplicatorStateSuite) TestVersionHistory_Diverge_IncomingLarger
 		common.EmptyVersion,
 	), err)
 	s.False(apply)
+}
+
+func (s *activityReplicatorStateSuite) TestSyncActivityTimerTracksOptionsStamp() {
+	const (
+		version = int64(100)
+		eventID = int64(5)
+	)
+	s.NoError(workflow.RegisterStateMachine(s.mockShard.StateMachineRegistry()))
+	s.mockClusterMetadata.EXPECT().IsVersionFromSameCluster(version, version).Return(true).AnyTimes()
+	s.mockClusterMetadata.EXPECT().GetClusterID().Return(int64(1)).AnyTimes()
+
+	for _, tc := range []struct {
+		name       string
+		localStamp int32
+		wantTimer  bool
+	}{
+		{name: "same nonzero stamp keeps pending heartbeat", localStamp: 1, wantTimer: false},
+		{name: "first stamp change replaces pending heartbeat", localStamp: 0, wantTimer: true},
+	} {
+		s.Run(tc.name, func() {
+			now := time.Now().UTC()
+			ms := workflow.NewMutableState(
+				s.mockShard, s.mockShard.GetEventsCache(), s.logger, tests.GlobalNamespaceEntry, tests.WorkflowID, tests.RunID, now,
+			)
+			history := &historyspb.VersionHistory{Items: []*historyspb.VersionHistoryItem{
+				{EventId: eventID, Version: version},
+			}}
+			ms.GetExecutionInfo().VersionHistories = &historyspb.VersionHistories{
+				Histories: []*historyspb.VersionHistory{history},
+			}
+			activity := &persistencespb.ActivityInfo{
+				Version:          version,
+				ScheduledEventId: eventID,
+				ScheduledTime:    timestamppb.New(now),
+				StartedEventId:   common.TransientEventID,
+				StartedTime:      timestamppb.New(now),
+				Attempt:          1,
+				Stamp:            tc.localStamp,
+				HeartbeatTimeout: durationpb.New(time.Minute),
+			}
+			ms.GetPendingActivityInfos()[eventID] = activity
+			created, err := workflow.NewTimerSequence(ms).CreateNextActivityTimer()
+			s.Require().NoError(err)
+			s.Require().True(created)
+
+			// The passive cluster receives a heartbeat for the same attempt.
+			key := ms.GetWorkflowKey()
+			applied, err := s.nDCActivityStateReplicator.syncSingleActivityState(&key, ms, &historyservice.ActivitySyncInfo{
+				Version:           version,
+				VersionHistory:    history,
+				ScheduledEventId:  eventID,
+				ScheduledTime:     activity.ScheduledTime,
+				StartedEventId:    activity.StartedEventId,
+				StartedTime:       activity.StartedTime,
+				Attempt:           activity.Attempt,
+				Stamp:             1,
+				LastHeartbeatTime: timestamppb.New(now.Add(time.Second)),
+			})
+			s.Require().NoError(err)
+			s.Require().True(applied)
+
+			created, err = workflow.NewTimerSequence(ms).CreateNextActivityTimer()
+			s.Require().NoError(err)
+			s.Require().Equal(tc.wantTimer, created)
+		})
+	}
 }
 
 func (s *activityReplicatorStateSuite) TestSyncActivity_WorkflowNotFound() {
