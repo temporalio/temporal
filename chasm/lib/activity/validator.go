@@ -50,8 +50,6 @@ func ValidateAndNormalizeStandaloneActivity(
 	}
 
 	if options.GetHandoffOptions() != nil {
-		// TODO: Reuse shared handoff timeout validation for opted-in workflow activities when WFA
-		// handoff is supported, preserving workflow-specific limits.
 		defaults := getDefaultActivityRetrySettings(namespaceName.String())
 		return validateAndNormalizeHandoffOptions(options, &defaults)
 	}
@@ -968,11 +966,9 @@ func validateAndExtractHandoffTaskToken(token *tokenspb.Task) (string, error) {
 	return businessID, nil
 }
 
-// validateAndNormalizeHandoffOptions normalizes opted-in options in place. Callers clone first and
-// apply any workflow-specific outer bounds before calling. Start-to-close stays disabled when
-// unset, including when schedule-to-close is positive. Phase-only coverage need not bound queue wait.
-// A nil retryDefaults preserves the stored policy; creation and policy replacements supply defaults.
-// Invalid user options return InvalidArgument. A nil projection is a caller error; legacy absence is a no-op.
+// validateAndNormalizeHandoffOptions validates and normalizes handoff options in place.
+// An unset start-to-close timeout stays disabled. Handoff phase timeouts do not limit queue wait.
+// A nil retryDefaults preserves the existing handoff retry policy.
 func validateAndNormalizeHandoffOptions(options *activitypb.ActivityOptions, retryDefaults *retrypolicy.DefaultRetrySettings) error {
 	if options == nil {
 		return serviceerror.NewInternal("activity options projection is nil")
