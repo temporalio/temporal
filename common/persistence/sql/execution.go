@@ -645,7 +645,17 @@ func (m *sqlExecutionStore) DeleteWorkflowExecution(
 	namespaceID := primitives.MustParseUUID(request.NamespaceID)
 	runID := primitives.MustParseUUID(request.RunID)
 	return m.txExecute(ctx, "DeleteWorkflowExecution", func(tx sqlplugin.Tx) error {
-		_, err := tx.DeleteAllFromChildExecutionInfoMaps(ctx, sqlplugin.ChildExecutionInfoMapsAllFilter{
+		// Like every write to a run, this has to lock the execution row before the other rows.
+		_, err := tx.DeleteFromExecutions(ctx, sqlplugin.ExecutionsFilter{
+			ShardID:     request.ShardID,
+			NamespaceID: namespaceID,
+			WorkflowID:  request.WorkflowID,
+			RunID:       runID,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to execute DeleteFromExecutions: %w", err)
+		}
+		_, err = tx.DeleteAllFromChildExecutionInfoMaps(ctx, sqlplugin.ChildExecutionInfoMapsAllFilter{
 			ShardID:     request.ShardID,
 			NamespaceID: namespaceID,
 			WorkflowID:  request.WorkflowID,
@@ -716,15 +726,6 @@ func (m *sqlExecutionStore) DeleteWorkflowExecution(
 		})
 		if err != nil {
 			return fmt.Errorf("failed to execute DeleteFromBufferedEvents: %w", err)
-		}
-		_, err = tx.DeleteFromExecutions(ctx, sqlplugin.ExecutionsFilter{
-			ShardID:     request.ShardID,
-			NamespaceID: namespaceID,
-			WorkflowID:  request.WorkflowID,
-			RunID:       runID,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to execute DeleteFromExecutions: %w", err)
 		}
 		return nil
 	})

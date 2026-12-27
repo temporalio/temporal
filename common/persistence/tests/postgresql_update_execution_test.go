@@ -613,6 +613,15 @@ func (ps *PostgreSQLSuite) TestPostgreSQLExecutionLockOrder() {
 	}{
 		"update":       {write: update},
 		"stale update": {staleBy: 1, write: update, want: new(*p.WorkflowConditionFailedError)},
+		"deletion": {write: func(*p.UpdateWorkflowExecutionRequest) error {
+			return s.ExecutionManager.DeleteWorkflowExecution(s.Ctx, &p.DeleteWorkflowExecutionRequest{
+				ShardID:     s.ShardID,
+				NamespaceID: s.NamespaceID,
+				WorkflowID:  s.WorkflowID,
+				RunID:       s.RunID,
+				ArchetypeID: chasm.WorkflowArchetypeID,
+			})
+		}},
 	} {
 		ps.Run(name, func() {
 			t := ps.T()
