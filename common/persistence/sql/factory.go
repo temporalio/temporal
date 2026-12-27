@@ -1,6 +1,8 @@
 package sql
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -190,6 +192,14 @@ func (c *DbConn) Get() (sqlplugin.DB, error) {
 	}
 	c.refCnt++
 	return c, nil
+}
+
+// BeginQueuedTx forwards to the plugin, whose optional interfaces are hidden by the embedded DB
+func (c *DbConn) BeginQueuedTx(ctx context.Context) (sqlplugin.QueuedTx, error) {
+	if queuer, ok := c.DB.(sqlplugin.TxQueuer); ok {
+		return queuer.BeginQueuedTx(ctx)
+	}
+	return nil, errors.ErrUnsupported
 }
 
 // ForceClose ignores reference counts and shutsdown the underlying connection pool

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.temporal.io/api/serviceerror"
@@ -335,6 +337,16 @@ func (m *sqlExecutionStore) UpdateWorkflowExecution(
 	ctx context.Context,
 	request *p.InternalUpdateWorkflowExecutionRequest,
 ) error {
+	if queuer, ok := m.DB.(sqlplugin.TxQueuer); ok && !startsNewRun(request) {
+		tx, err := queuer.BeginQueuedTx(ctx)
+		if err == nil {
+			return m.updateWorkflowExecutionQueued(ctx, tx, request)
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return convertSQLError("UpdateWorkflowExecution", "failed to start transaction", err)
+		}
+	}
+
 	// first append history
 	for _, req := range request.UpdateWorkflowNewEvents {
 		if err := m.AppendHistoryNodes(ctx, req); err != nil {
@@ -355,6 +367,57 @@ func (m *sqlExecutionStore) UpdateWorkflowExecution(
 		func(tx sqlplugin.Tx) error {
 			return m.updateWorkflowExecutionTx(ctx, tx, request)
 		})
+}
+
+// startsNewRun is whether the update needs more than the statements of a single existing run.
+func startsNewRun(request *p.InternalUpdateWorkflowExecutionRequest) bool {
+	return request.NewWorkflowSnapshot != nil ||
+		len(request.NewWorkflowNewEvents) > 0 ||
+		slices.ContainsFunc(request.UpdateWorkflowNewEvents, func(events *p.InternalAppendHistoryNodesRequest) bool {
+			return events.IsNewBranch
+		})
+}
+
+// updateWorkflowExecutionQueued appends history and updates mutable state in one transaction of
+// two round trips: all statements, and once their checks have passed, the commit.
+func (m *sqlExecutionStore) updateWorkflowExecutionQueued(
+	ctx context.Context,
+	tx sqlplugin.QueuedTx,
+	request *p.InternalUpdateWorkflowExecutionRequest,
+) error {
+	const operation = "UpdateWorkflowExecution"
+	defer func() { _ = tx.Rollback() }() // does nothing after the commit
+
+	if err := m.sendWorkflowExecutionUpdate(ctx, tx, request); err != nil {
+		return convertTxError(operation, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return convertSQLError(operation, "failed to commit transaction", err)
+	}
+	return nil
+}
+
+func (m *sqlExecutionStore) sendWorkflowExecutionUpdate(
+	ctx context.Context,
+	tx sqlplugin.QueuedTx,
+	request *p.InternalUpdateWorkflowExecutionRequest,
+) error {
+	for _, req := range request.UpdateWorkflowNewEvents {
+		row, err := newHistoryNodeRow(req)
+		if err != nil {
+			return err
+		}
+		if err := m.appendHistoryNode(ctx, tx, row); err != nil {
+			return err
+		}
+	}
+	if err := readLockShard(ctx, tx, request.ShardID, request.RangeID); err != nil {
+		return err
+	}
+	if err := m.updateWorkflowExecutionTx(ctx, tx, request); err != nil {
+		return err
+	}
+	return tx.Send()
 }
 
 func (m *sqlExecutionStore) updateWorkflowExecutionTx(

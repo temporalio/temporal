@@ -3,8 +3,11 @@ package postgresql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/log"
@@ -37,6 +40,7 @@ type db struct {
 
 	handle *sqlplugin.DatabaseHandle
 	tx     *sqlx.Tx
+	queue  *statementQueue // instead of tx in a queuedTx
 }
 
 var _ sqlplugin.DB = (*db)(nil)
@@ -64,6 +68,9 @@ func newDB(
 }
 
 func (pdb *db) conn() sqlplugin.Conn {
+	if pdb.queue != nil {
+		return pdb.queue
+	}
 	if pdb.tx != nil {
 		return pdb.tx
 	}
@@ -82,6 +89,27 @@ func (pdb *db) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 		return nil, pdb.handle.ConvertError(err)
 	}
 	return newDB(pdb.dbKind, pdb.dbName, pdb.dbDriver, pdb.handle, tx, pdb.logger), nil
+}
+
+// BeginQueuedTx starts a transaction that takes two round trips
+func (pdb *db) BeginQueuedTx(ctx context.Context) (sqlplugin.QueuedTx, error) {
+	pool, err := pdb.handle.DB()
+	if err != nil {
+		// This error needs no conversion
+		return nil, err
+	}
+	if _, ok := pool.Driver().(*stdlib.Driver); !ok {
+		return nil, errors.ErrUnsupported
+	}
+	conn, err := pool.Connx(ctx)
+	if err != nil {
+		return nil, pdb.handle.ConvertError(err)
+	}
+	if err := withPGXConn(conn, func(*pgx.Conn) error { return nil }); err != nil {
+		_ = conn.Close()
+		return nil, pdb.handle.ConvertError(err)
+	}
+	return newQueuedTx(ctx, pdb, pool, conn), nil
 }
 
 // Close closes the connection to the mysql db

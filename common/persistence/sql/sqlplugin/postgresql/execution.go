@@ -430,34 +430,31 @@ func (pdb *db) LockCurrentExecutions(
 	ctx context.Context,
 	filter sqlplugin.CurrentExecutionsFilter,
 ) (*sqlplugin.CurrentExecutionsRow, error) {
-	var row sqlplugin.CurrentExecutionsRow
-	var err error
-
 	if err := pdb.assertArchetypeIDSpecified(filter.ArchetypeID); err != nil {
 		return nil, err
 	}
 
-	if filter.ArchetypeID == chasm.WorkflowArchetypeID {
-		err = pdb.GetContext(ctx,
-			&row,
-			lockCurrentExecutionQuery,
-			filter.ShardID,
-			filter.NamespaceID,
-			filter.WorkflowID,
-		)
-	} else {
-		err = pdb.GetContext(ctx,
-			&row,
-			lockCurrentChasmExecutionQuery,
-			filter.ShardID,
-			filter.NamespaceID,
-			filter.WorkflowID,
-			filter.ArchetypeID,
-		)
-	}
-
+	var row sqlplugin.CurrentExecutionsRow
+	query, args := lockCurrentExecutionsQuery(filter)
+	err := pdb.GetContext(ctx, &row, query, args...)
 	row.ArchetypeID = filter.ArchetypeID
 	return &row, err
+}
+
+func lockCurrentExecutionsQuery(filter sqlplugin.CurrentExecutionsFilter) (query string, args []any) {
+	if filter.ArchetypeID == chasm.WorkflowArchetypeID {
+		return lockCurrentExecutionQuery, []any{
+			filter.ShardID,
+			filter.NamespaceID,
+			filter.WorkflowID,
+		}
+	}
+	return lockCurrentChasmExecutionQuery, []any{
+		filter.ShardID,
+		filter.NamespaceID,
+		filter.WorkflowID,
+		filter.ArchetypeID,
+	}
 }
 
 // LockCurrentExecutionsJoinExecutions joins a row in current_executions with executions table and acquires a

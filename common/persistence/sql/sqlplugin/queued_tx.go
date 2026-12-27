@@ -5,6 +5,13 @@ import (
 )
 
 type (
+	// TxQueuer is implemented by plugins that can send several statements in one round trip.
+	TxQueuer interface {
+		// BeginQueuedTx returns errors.ErrUnsupported if the plugin's connections do not support a
+		// QueuedTx. Like that of a sql.Tx, ctx is used until the transaction ends.
+		BeginQueuedTx(ctx context.Context) (QueuedTx, error)
+	}
+
 	// QueuedTx is a Tx that takes two round trips: Send sends the statements queued so far,
 	// and Commit sends the ones queued since then together with the commit.
 	//

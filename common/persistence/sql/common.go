@@ -62,23 +62,28 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
 			m.logger.Error("transaction rollback error", tag.Error(rollBackErr))
 		}
 
-		switch err.(type) {
-		case *persistence.ConditionFailedError,
-			*persistence.CurrentWorkflowConditionFailedError,
-			*persistence.WorkflowConditionFailedError,
-			*serviceerror.NamespaceAlreadyExists,
-			*persistence.ShardOwnershipLostError,
-			*serviceerror.Unavailable,
-			*serviceerror.NotFound:
-			return err
-		default:
-			return convertSQLError(operation, "", err)
-		}
+		return convertTxError(operation, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return convertSQLError(operation, "failed to commit transaction", err)
 	}
 	return nil
+}
+
+// convertTxError converts an error that ended a transaction before its commit.
+func convertTxError(operation string, err error) error {
+	switch err.(type) {
+	case *persistence.ConditionFailedError,
+		*persistence.CurrentWorkflowConditionFailedError,
+		*persistence.WorkflowConditionFailedError,
+		*serviceerror.NamespaceAlreadyExists,
+		*persistence.ShardOwnershipLostError,
+		*serviceerror.Unavailable,
+		*serviceerror.NotFound:
+		return err
+	default:
+		return convertSQLError(operation, "", err)
+	}
 }
 
 // checkStatement calls check with the error of the statement that db was just given. In a queued
