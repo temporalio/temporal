@@ -44,6 +44,7 @@ func (m *sqlExecutionStore) applyWorkflowMutationTx(
 
 	if err := m.updateExecution(ctx,
 		tx,
+		"applyWorkflowMutationTx",
 		namespaceID,
 		workflowID,
 		workflowMutation.ExecutionInfoBlob,
@@ -54,12 +55,7 @@ func (m *sqlExecutionStore) applyWorkflowMutationTx(
 		shardID,
 		workflowMutation.Condition,
 	); err != nil {
-		switch err.(type) {
-		case *p.WorkflowConditionFailedError, *p.ConditionFailedError:
-			return err
-		default:
-			return serviceerror.NewUnavailablef("applyWorkflowMutationTx failed. Failed to update executions row. Erorr: %v", err)
-		}
+		return err
 	}
 
 	if err := applyTasks(ctx,
@@ -200,6 +196,7 @@ func (m *sqlExecutionStore) applyWorkflowSnapshotTxAsReset(
 
 	if err := m.updateExecution(ctx,
 		tx,
+		"applyWorkflowSnapshotTxAsReset",
 		namespaceID,
 		workflowID,
 		workflowSnapshot.ExecutionInfoBlob,
@@ -210,12 +207,7 @@ func (m *sqlExecutionStore) applyWorkflowSnapshotTxAsReset(
 		shardID,
 		workflowSnapshot.Condition,
 	); err != nil {
-		switch err.(type) {
-		case *p.WorkflowConditionFailedError, *p.ConditionFailedError:
-			return err
-		default:
-			return serviceerror.NewUnavailablef("applyWorkflowSnapshotTxAsReset failed. Failed to update executions row. Erorr: %v", err)
-		}
+		return err
 	}
 
 	if err := applyTasks(ctx,
@@ -603,72 +595,67 @@ func createOrUpdateCurrentExecution(
 	return nil
 }
 
+// lockAndCheckExecution locks the execution and checks its version, see checkStatement.
 func lockAndCheckExecution(
 	ctx context.Context,
 	tx sqlplugin.Tx,
-	shardID int32,
-	namespaceID primitives.UUID,
-	workflowID string,
-	runID primitives.UUID,
+	filter sqlplugin.ExecutionsFilter,
+	condition int64,
+	dbRecordVersion int64,
+	convertError func(err error) error,
+) error {
+	var version sqlplugin.ExecutionVersion
+	var err error
+	if queuedTx, ok := tx.(sqlplugin.QueuedTx); ok {
+		err = queuedTx.WriteLockExecutionsInto(ctx, filter, &version)
+	} else {
+		version.DBRecordVersion, version.NextEventID, err = tx.WriteLockExecutions(ctx, filter)
+	}
+	return checkStatement(tx, err, func(err error) error {
+		return convertError(checkExecutionVersion(filter, version, err, condition, dbRecordVersion))
+	})
+}
+
+func checkExecutionVersion(
+	filter sqlplugin.ExecutionsFilter,
+	version sqlplugin.ExecutionVersion,
+	err error,
 	condition int64,
 	dbRecordVersion int64,
 ) error {
-
-	version, nextEventID, err := lockExecution(ctx, tx, shardID, namespaceID, workflowID, runID)
 	if err != nil {
-		return err
+		if err == sql.ErrNoRows {
+			return &p.ConditionFailedError{
+				Msg: fmt.Sprintf("WriteLockExecutions failed. Unable to lock (shard, namespace, workflow, run) = (%v,%v,%v,%v) which does not exist.",
+					filter.ShardID,
+					filter.NamespaceID,
+					filter.WorkflowID,
+					filter.RunID),
+			}
+		}
+		return serviceerror.NewUnavailablef("lockNextEventID failed. Error: %v", err)
 	}
 
 	if dbRecordVersion == 0 {
-		if nextEventID != condition {
+		if version.NextEventID != condition {
 			return &p.WorkflowConditionFailedError{
-				Msg:             fmt.Sprintf("lockAndCheckExecution failed. Next_event_id was %v when it should have been %v.", nextEventID, condition),
-				NextEventID:     nextEventID,
-				DBRecordVersion: version,
+				Msg:             fmt.Sprintf("lockAndCheckExecution failed. Next_event_id was %v when it should have been %v.", version.NextEventID, condition),
+				NextEventID:     version.NextEventID,
+				DBRecordVersion: version.DBRecordVersion,
 			}
 		}
 	} else {
 		dbRecordVersion -= 1
-		if version != dbRecordVersion {
+		if version.DBRecordVersion != dbRecordVersion {
 			return &p.WorkflowConditionFailedError{
-				Msg:             fmt.Sprintf("lockAndCheckExecution failed. DBRecordVersion expected: %v, actually %v.", dbRecordVersion, version),
-				NextEventID:     nextEventID,
-				DBRecordVersion: version,
+				Msg:             fmt.Sprintf("lockAndCheckExecution failed. DBRecordVersion expected: %v, actually %v.", dbRecordVersion, version.DBRecordVersion),
+				NextEventID:     version.NextEventID,
+				DBRecordVersion: version.DBRecordVersion,
 			}
 		}
 	}
 
 	return nil
-}
-
-func lockExecution(
-	ctx context.Context,
-	tx sqlplugin.Tx,
-	shardID int32,
-	namespaceID primitives.UUID,
-	workflowID string,
-	runID primitives.UUID,
-) (int64, int64, error) {
-
-	dbRecordVersion, nextEventID, err := tx.WriteLockExecutions(ctx, sqlplugin.ExecutionsFilter{
-		ShardID:     shardID,
-		NamespaceID: namespaceID,
-		WorkflowID:  workflowID,
-		RunID:       runID,
-	})
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return 0, 0, &p.ConditionFailedError{
-				Msg: fmt.Sprintf("WriteLockExecutions failed. Unable to lock (shard, namespace, workflow, run) = (%v,%v,%v,%v) which does not exist.",
-					shardID,
-					namespaceID,
-					workflowID,
-					runID),
-			}
-		}
-		return 0, 0, serviceerror.NewUnavailablef("lockNextEventID failed. Error: %v", err)
-	}
-	return dbRecordVersion, nextEventID, nil
 }
 
 func createImmediateTasks(
@@ -706,19 +693,7 @@ func createImmediateTasks(
 	}
 
 	result, err := tx.InsertIntoHistoryImmediateTasks(ctx, immediateTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createImmediateTasks failed. Error: %v", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createImmediateTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
-
-	if int(rowsAffected) != len(immediateTasksRows) {
-		return serviceerror.NewUnavailablef("createImmediateTasks failed. Inserted %v instead of %v rows into history_immediate_tasks. Error: %v", rowsAffected, len(immediateTasksRows), err)
-	}
-	return nil
+	return checkTasksInserted(tx, "createImmediateTasks", "history_immediate_tasks", len(immediateTasksRows), result, err)
 }
 
 func createScheduledTasks(
@@ -752,18 +727,7 @@ func createScheduledTasks(
 	}
 
 	result, err := tx.InsertIntoHistoryScheduledTasks(ctx, scheduledTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createScheduledTasks failed. Error: %v", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createScheduledTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
-
-	if int(rowsAffected) != len(scheduledTasks) {
-		return serviceerror.NewUnavailablef("createScheduledTasks failed. Inserted %v instead of %v rows into history_scheduled_tasks. Error: %v", rowsAffected, len(scheduledTasks), err)
-	}
-	return nil
+	return checkTasksInserted(tx, "createScheduledTasks", "history_scheduled_tasks", len(scheduledTasksRows), result, err)
 }
 
 func createTransferTasks(
@@ -788,19 +752,7 @@ func createTransferTasks(
 	}
 
 	result, err := tx.InsertIntoTransferTasks(ctx, transferTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Error: %v", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
-
-	if int(rowsAffected) != len(transferTasks) {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Inserted %v instead of %v rows into transfer_tasks. Error: %v", rowsAffected, len(transferTasks), err)
-	}
-	return nil
+	return checkTasksInserted(tx, "createTransferTasks", "transfer_tasks", len(transferTasksRows), result, err)
 }
 
 func createTimerTasks(
@@ -826,18 +778,7 @@ func createTimerTasks(
 	}
 
 	result, err := tx.InsertIntoTimerTasks(ctx, timerTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTimerTasks failed. Error: %v", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTimerTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
-
-	if int(rowsAffected) != len(timerTasks) {
-		return serviceerror.NewUnavailablef("createTimerTasks failed. Inserted %v instead of %v rows into timer_tasks. Error: %v", rowsAffected, len(timerTasks), err)
-	}
-	return nil
+	return checkTasksInserted(tx, "createTimerTasks", "timer_tasks", len(timerTasksRows), result, err)
 }
 
 func createReplicationTasks(
@@ -862,19 +803,7 @@ func createReplicationTasks(
 	}
 
 	result, err := tx.InsertIntoReplicationTasks(ctx, replicationTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createReplicationTasks failed. Error: %v", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createReplicationTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
-
-	if int(rowsAffected) != len(replicationTasks) {
-		return serviceerror.NewUnavailablef("createReplicationTasks failed. Inserted %v instead of %v rows into transfer_tasks. Error: %v", rowsAffected, len(replicationTasks), err)
-	}
-	return nil
+	return checkTasksInserted(tx, "createReplicationTasks", "replication_tasks", len(replicationTasksRows), result, err)
 }
 
 func createVisibilityTasks(
@@ -899,19 +828,50 @@ func createVisibilityTasks(
 	}
 
 	result, err := tx.InsertIntoVisibilityTasks(ctx, visibilityTasksRows)
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Error: %v", err)
-	}
+	return checkTasksInserted(tx, "createVisibilityTasks", "visibility_tasks", len(visibilityTasksRows), result, err)
+}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Could not verify number of rows inserted. Error: %v", err)
-	}
+func checkTasksInserted(
+	tx sqlplugin.Tx,
+	operation string,
+	table string,
+	numTasks int,
+	result sql.Result,
+	err error,
+) error {
+	return checkStatement(tx, err, func(err error) error {
+		if err != nil {
+			return serviceerror.NewUnavailablef("%s failed. Error: %v", operation, err)
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return serviceerror.NewUnavailablef("%s failed. Could not verify number of rows inserted. Error: %v", operation, err)
+		}
+		if int(rowsAffected) != numTasks {
+			return serviceerror.NewUnavailablef("%s failed. Inserted %v instead of %v rows into %s. Error: %v", operation, rowsAffected, numTasks, table, err)
+		}
+		return nil
+	})
+}
 
-	if int(rowsAffected) != len(visibilityTasksRows) {
-		return serviceerror.NewUnavailablef("createTransferTasks failed. Inserted %v instead of %v rows into transfer_tasks. Error: %v", rowsAffected, len(visibilityTasksRows), err)
+// lockAndCheckCurrentExecution locks the current execution and calls check with its row, see checkStatement.
+func lockAndCheckCurrentExecution(
+	ctx context.Context,
+	tx sqlplugin.Tx,
+	filter sqlplugin.CurrentExecutionsFilter,
+	check func(currentRow *sqlplugin.CurrentExecutionsRow, err error) error,
+) error {
+	var currentRow *sqlplugin.CurrentExecutionsRow
+	var err error
+	if queuedTx, ok := tx.(sqlplugin.QueuedTx); ok {
+		currentRow = &sqlplugin.CurrentExecutionsRow{}
+		err = queuedTx.LockCurrentExecutionsInto(ctx, filter, currentRow)
+	} else {
+		currentRow, err = tx.LockCurrentExecutions(ctx, filter)
 	}
-	return nil
+	return checkStatement(tx, err, func(err error) error {
+		return check(currentRow, err)
+	})
 }
 
 func assertNotCurrentExecution(
@@ -924,20 +884,21 @@ func assertNotCurrentExecution(
 	archetypeID chasm.ArchetypeID,
 	serializer serialization.Serializer,
 ) error {
-	currentRow, err := tx.LockCurrentExecutions(ctx, sqlplugin.CurrentExecutionsFilter{
+	return lockAndCheckCurrentExecution(ctx, tx, sqlplugin.CurrentExecutionsFilter{
 		ShardID:     shardID,
 		NamespaceID: namespaceID,
 		WorkflowID:  workflowID,
 		ArchetypeID: archetypeID,
-	})
-	if err != nil {
-		if err == sql.ErrNoRows {
-			// allow bypassing no current record
-			return nil
+	}, func(currentRow *sqlplugin.CurrentExecutionsRow, err error) error {
+		if err != nil {
+			if err == sql.ErrNoRows {
+				// allow bypassing no current record
+				return nil
+			}
+			return serviceerror.NewUnavailablef("assertCurrentExecution failed. Unable to load current record. Error: %v", err)
 		}
-		return serviceerror.NewUnavailablef("assertCurrentExecution failed. Unable to load current record. Error: %v", err)
-	}
-	return assertRunIDMismatch(runID, currentRow, serializer)
+		return assertRunIDMismatch(runID, currentRow, serializer)
+	})
 }
 
 func assertRunIDAndUpdateCurrentExecution(
@@ -947,8 +908,6 @@ func assertRunIDAndUpdateCurrentExecution(
 	previousRunID primitives.UUID,
 	serializer serialization.Serializer,
 ) error {
-	shouldUpdate := true
-
 	assertFn := func(currentRow *sqlplugin.CurrentExecutionsRow) error {
 		if !bytes.Equal(currentRow.RunID, previousRunID) {
 			executionState, err := workflowExecutionStateFromCurrentExecutionsRow(serializer, currentRow)
@@ -971,24 +930,19 @@ func assertRunIDAndUpdateCurrentExecution(
 				StartTime:           currentRow.StartTime,
 			}
 		}
-		shouldUpdate = !currentExecutionsEqual(currentRow, &row)
-		return nil
+		if currentExecutionsEqual(currentRow, &row) {
+			return nil
+		}
+		return updateCurrentExecution(ctx, tx, row)
 	}
-	if err := assertCurrentExecution(ctx,
+	return assertCurrentExecution(ctx,
 		tx,
 		row.ShardID,
 		row.NamespaceID,
 		row.WorkflowID,
 		row.ArchetypeID,
 		assertFn,
-	); err != nil {
-		return err
-	}
-	if !shouldUpdate {
-		return nil
-	}
-
-	return updateCurrentExecution(ctx, tx, row)
+	)
 }
 
 func currentExecutionsEqual(a, b *sqlplugin.CurrentExecutionsRow) bool {
@@ -1019,16 +973,17 @@ func assertCurrentExecution(
 	assertFn func(currentRow *sqlplugin.CurrentExecutionsRow) error,
 ) error {
 
-	currentRow, err := tx.LockCurrentExecutions(ctx, sqlplugin.CurrentExecutionsFilter{
+	return lockAndCheckCurrentExecution(ctx, tx, sqlplugin.CurrentExecutionsFilter{
 		ShardID:     shardID,
 		NamespaceID: namespaceID,
 		WorkflowID:  workflowID,
 		ArchetypeID: archetypeID,
+	}, func(currentRow *sqlplugin.CurrentExecutionsRow, err error) error {
+		if err != nil {
+			return serviceerror.NewUnavailablef("assertCurrentExecution failed. Unable to load current record. Error: %v", err)
+		}
+		return assertFn(currentRow)
 	})
-	if err != nil {
-		return serviceerror.NewUnavailablef("assertCurrentExecution failed. Unable to load current record. Error: %v", err)
-	}
-	return assertFn(currentRow)
 }
 
 func assertRunIDMismatch(requestRunID primitives.UUID, currentRow *sqlplugin.CurrentExecutionsRow, serializer serialization.Serializer) error {
@@ -1065,17 +1020,21 @@ func updateCurrentExecution(
 	row sqlplugin.CurrentExecutionsRow,
 ) error {
 	result, err := tx.UpdateCurrentExecutions(ctx, &row)
-	if err != nil {
-		return serviceerror.NewUnavailablef("updateCurrentExecution failed. Error: %v", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("updateCurrentExecution failed. Failed to check number of rows updated in current_executions table. Error: %v", err)
-	}
-	if rowsAffected != 1 {
-		return serviceerror.NewUnavailablef("updateCurrentExecution failed. %v rows of current_executions updated instead of 1.", rowsAffected)
-	}
-	return nil
+	// A queued transaction runs this check after the commit. That is safe because it has already
+	// locked the row, so the update cannot miss it.
+	return checkStatement(tx, err, func(err error) error {
+		if err != nil {
+			return serviceerror.NewUnavailablef("updateCurrentExecution failed. Error: %v", err)
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return serviceerror.NewUnavailablef("updateCurrentExecution failed. Failed to check number of rows updated in current_executions table. Error: %v", err)
+		}
+		if rowsAffected != 1 {
+			return serviceerror.NewUnavailablef("updateCurrentExecution failed. %v rows of current_executions updated instead of 1.", rowsAffected)
+		}
+		return nil
+	})
 }
 
 func (m *sqlExecutionStore) buildExecutionRow(
@@ -1171,6 +1130,7 @@ func (m *sqlExecutionStore) createExecution(
 func (m *sqlExecutionStore) updateExecution(
 	ctx context.Context,
 	tx sqlplugin.Tx,
+	operation string,
 	namespaceID string,
 	workflowID string,
 	executionInfo *commonpb.DataBlob,
@@ -1181,6 +1141,15 @@ func (m *sqlExecutionStore) updateExecution(
 	shardID int32,
 	condition int64,
 ) error {
+	convertError := func(err error) error {
+		switch err.(type) {
+		case nil, *p.WorkflowConditionFailedError, *p.ConditionFailedError:
+			return err
+		default:
+			return serviceerror.NewUnavailablef("%s failed. Failed to update executions row. Erorr: %v", operation, err)
+		}
+	}
+
 	row, err := m.buildExecutionRow(
 		namespaceID,
 		workflowID,
@@ -1192,57 +1161,53 @@ func (m *sqlExecutionStore) updateExecution(
 		shardID,
 	)
 	if err != nil {
-		return err
+		return convertError(err)
+	}
+	checkCondition := func() error {
+		return lockAndCheckExecution(ctx, tx, sqlplugin.ExecutionsFilter{
+			ShardID:     shardID,
+			NamespaceID: row.NamespaceID,
+			WorkflowID:  workflowID,
+			RunID:       row.RunID,
+		}, condition, dbRecordVersion, convertError)
 	}
 
 	var result sql.Result
 	conditionalUpdater, supportsConditionalUpdate := tx.(sqlplugin.HistoryExecutionConditionalUpdater)
+	if _, ok := tx.(sqlplugin.QueuedTx); ok {
+		// A conditional update saves a round trip, but does not lock the row if the condition is
+		// false. A queued transaction would still lock the other rows of the run.
+		supportsConditionalUpdate = false
+	}
 	if supportsConditionalUpdate {
 		result, err = conditionalUpdater.UpdateExecutionsWithCondition(ctx, &sqlplugin.ExecutionsUpdate{
 			ExecutionsRow: *row,
 			Condition:     condition,
 		})
 	} else {
-		if err := lockAndCheckExecution(
-			ctx,
-			tx,
-			shardID,
-			row.NamespaceID,
-			workflowID,
-			row.RunID,
-			condition,
-			dbRecordVersion,
-		); err != nil {
+		if err := checkCondition(); err != nil {
 			return err
 		}
 		result, err = tx.UpdateExecutions(ctx, row)
 	}
-	if err != nil {
-		return serviceerror.NewUnavailablef("updateExecution failed. Erorr: %v", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return serviceerror.NewUnavailablef("updateExecution failed. Failed to verify number of rows affected. Erorr: %v", err)
-	}
-	if rowsAffected != 1 {
-		if rowsAffected == 0 && supportsConditionalUpdate {
-			if err := lockAndCheckExecution(
-				ctx,
-				tx,
-				shardID,
-				row.NamespaceID,
-				workflowID,
-				row.RunID,
-				condition,
-				dbRecordVersion,
-			); err != nil {
-				return err
-			}
+	return checkStatement(tx, err, func(err error) error {
+		if err != nil {
+			return convertError(serviceerror.NewUnavailablef("updateExecution failed. Erorr: %v", err))
 		}
-		return serviceerror.NewNotFoundf("updateExecution failed. Affected %v rows updated instead of 1.", rowsAffected)
-	}
-
-	return nil
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return convertError(serviceerror.NewUnavailablef("updateExecution failed. Failed to verify number of rows affected. Erorr: %v", err))
+		}
+		if rowsAffected != 1 {
+			if rowsAffected == 0 && supportsConditionalUpdate {
+				if err := checkCondition(); err != nil {
+					return err
+				}
+			}
+			return convertError(serviceerror.NewNotFoundf("updateExecution failed. Affected %v rows updated instead of 1.", rowsAffected))
+		}
+		return nil
+	})
 }
 
 func workflowExecutionStateFromCurrentExecutionsRow(

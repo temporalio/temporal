@@ -81,6 +81,16 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
 	return nil
 }
 
+// checkStatement calls check with the error of the statement that db was just given. In a queued
+// transaction the statement has not run yet, so check is called once it has been sent.
+func checkStatement(db sqlplugin.TableCRUD, err error, check func(err error) error) error {
+	if queuedTx, ok := db.(sqlplugin.QueuedTx); ok && err == nil {
+		queuedTx.AddCheck(check)
+		return nil
+	}
+	return check(err)
+}
+
 // convertSQLError maps driver errors to persistence errors. Context cancel and
 // deadline must stay unwrap-able so callers can skip retries and error logs on
 // shutdown; other errors become Unavailable.

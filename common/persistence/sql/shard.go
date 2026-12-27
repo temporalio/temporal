@@ -156,21 +156,28 @@ func readLockShard(
 	shardID int32,
 	oldRangeID int64,
 ) error {
-	rangeID, err := tx.ReadLockShards(ctx, sqlplugin.ShardsFilter{
-		ShardID: shardID,
-	})
-	switch err {
-	case nil:
-		if rangeID != oldRangeID {
-			return &persistence.ShardOwnershipLostError{
-				ShardID: shardID,
-				Msg:     fmt.Sprintf("Failed to lock shard. Previous range ID: %v; new range ID: %v", oldRangeID, rangeID),
-			}
-		}
-		return nil
-	case sql.ErrNoRows:
-		return serviceerror.NewUnavailablef("Failed to lock shard with ID %v that does not exist.", shardID)
-	default:
-		return serviceerror.NewUnavailablef("Failed to lock shard with ID: %v. Error: %v", shardID, err)
+	filter := sqlplugin.ShardsFilter{ShardID: shardID}
+	var rangeID int64
+	var err error
+	if queuedTx, ok := tx.(sqlplugin.QueuedTx); ok {
+		err = queuedTx.ReadLockShardsInto(ctx, filter, &rangeID)
+	} else {
+		rangeID, err = tx.ReadLockShards(ctx, filter)
 	}
+	return checkStatement(tx, err, func(err error) error {
+		switch err {
+		case nil:
+			if rangeID != oldRangeID {
+				return &persistence.ShardOwnershipLostError{
+					ShardID: shardID,
+					Msg:     fmt.Sprintf("Failed to lock shard. Previous range ID: %v; new range ID: %v", oldRangeID, rangeID),
+				}
+			}
+			return nil
+		case sql.ErrNoRows:
+			return serviceerror.NewUnavailablef("Failed to lock shard with ID %v that does not exist.", shardID)
+		default:
+			return serviceerror.NewUnavailablef("Failed to lock shard with ID: %v. Error: %v", shardID, err)
+		}
+	})
 }
