@@ -100,7 +100,7 @@ func VersionWorkflow(
 	return versionWorkflowRunner.run(ctx)
 }
 
-func (d *VersionWorkflowRunner) listenToSignals(ctx workflow.Context) {
+func (d *VersionWorkflowRunner) registerSignalHandlers(ctx workflow.Context) {
 	// Fetch signal channels
 	forceCANSignalChannel := workflow.GetSignalChannel(ctx, ForceCANSignalName)
 	drainageStatusSignalChannel := workflow.GetSignalChannel(ctx, SyncDrainageSignalName)
@@ -243,11 +243,6 @@ func (d *VersionWorkflowRunner) listenToSignals(ctx workflow.Context) {
 			d.syncSummary(ctx) // propagate updated ComputeStatus to deployment workflow
 		})
 	}
-
-	// Keep waiting for signals, when it's time to CaN the main goroutine will exit.
-	for {
-		d.signalHandler.signalSelector.Select(ctx)
-	}
 }
 
 func (d *VersionWorkflowRunner) run(ctx workflow.Context) error {
@@ -353,40 +348,7 @@ func (d *VersionWorkflowRunner) run(ctx workflow.Context) error {
 		return err
 	}
 
-	// Listen to signals in a different goroutine to make business logic clearer
-	workflow.Go(ctx, d.listenToSignals)
-
-	// Preserve historical CaN decisions when replay reaches this point without a version marker.
-	// Those runs keep the legacy rules until their next CaN.
-	canLogicVersion := workflow.GetVersion(
-		ctx, "wait-for-pending-propagations", workflow.DefaultVersion, 1,
-	)
-	// Automatic CaN must preserve pending propagation. Force-CaN can bypass it to recover a stuck workflow.
-	err := workflow.Await(ctx, func() bool {
-		handlersFinished := !d.signalHandler.signalSelector.HasPending() &&
-			d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx)
-
-		if canLogicVersion == workflow.DefaultVersion {
-			// Use the old set of conditions only when the workflow code is running on a version before
-			// the changes introduced by "wait-for-pending-propagations" version marker.
-			return (d.deleteVersion && d.asyncPropagationsInProgress == 0) ||
-				(handlersFinished && (d.forceCAN || (d.stateChanged && d.asyncPropagationsInProgress == 0) ||
-					workflow.GetInfo(ctx).GetContinueAsNewSuggested()))
-		}
-
-		if d.deleteVersion {
-			return d.asyncPropagationsInProgress == 0
-		}
-
-		canSkipPropagations := d.forceCAN && d.skipPendingPropagations
-		if d.asyncPropagationsInProgress != 0 && !canSkipPropagations {
-			return false
-		}
-
-		shouldContinueAsNew := d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested()
-		return handlersFinished && shouldContinueAsNew
-	})
-	if err != nil {
+	if err := d.waitForSignalsAndUpdates(ctx); err != nil {
 		return err
 	}
 
@@ -401,6 +363,68 @@ func (d *VersionWorkflowRunner) run(ctx workflow.Context) error {
 		nextArgs.VersionState = d.overrideState
 	}
 	return workflow.NewContinueAsNewError(ctx, WorkerDeploymentVersionWorkflowType, nextArgs)
+}
+
+func (d *VersionWorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
+	selector := d.signalHandler.signalSelector
+	// Preserve historical CaN decisions when replay reaches this point without a version marker.
+	// Those runs keep the legacy rules until their next CaN.
+	canLogicVersion := workflow.GetVersion(
+		ctx, "wait-for-pending-propagations", workflow.DefaultVersion, 1,
+	)
+
+	canDelete := func() bool {
+		return d.deleteVersion && d.asyncPropagationsInProgress == 0
+	}
+	// Automatic CaN must preserve pending propagation. Force-CaN can bypass it to recover a stuck workflow.
+	shouldContinueAsNew := func() bool {
+		if !workflow.AllHandlersFinished(ctx) {
+			return false
+		}
+		if canLogicVersion == workflow.DefaultVersion {
+			return d.forceCAN ||
+				(d.stateChanged && d.asyncPropagationsInProgress == 0) ||
+				workflow.GetInfo(ctx).GetContinueAsNewSuggested()
+		}
+		if d.deleteVersion {
+			return false
+		}
+		canSkipPropagations := d.forceCAN && d.skipPendingPropagations
+		if d.asyncPropagationsInProgress != 0 && !canSkipPropagations {
+			return false
+		}
+		return d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested()
+	}
+
+	if workflow.GetVersion(ctx, "version-inline-signals", workflow.DefaultVersion, 0) == workflow.DefaultVersion {
+		// Preserve signal scheduling for histories recorded before the change.
+		workflow.Go(ctx, func(ctx workflow.Context) {
+			d.registerSignalHandlers(ctx)
+			for {
+				selector.Select(ctx)
+			}
+		})
+		return workflow.Await(ctx, func() bool {
+			handlersFinished := !selector.HasPending() && d.signalHandler.processingSignals == 0
+			return canDelete() || (handlersFinished && shouldContinueAsNew())
+		})
+	}
+
+	// A blocked Select in another coroutine can reserve a signal before its handler runs.
+	// Apply each signal here before deciding whether to snapshot the next run's state.
+	d.registerSignalHandlers(ctx)
+	for {
+		err := workflow.Await(ctx, func() bool {
+			return canDelete() || selector.HasPending() || shouldContinueAsNew()
+		})
+		if err != nil {
+			return err
+		}
+		if canDelete() || !selector.HasPending() {
+			return nil
+		}
+		selector.Select(ctx)
+	}
 }
 
 func (d *VersionWorkflowRunner) validateUpdateVersionMetadata(args *deploymentspb.UpdateVersionMetadataArgs) error {

@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/worker_versioning"
@@ -3080,4 +3081,147 @@ func (s *VersionWorkflowSuite) Test_SyncValidationStatus_FailedValidation() {
 	})
 
 	s.True(s.env.IsWorkflowCompleted())
+}
+
+func (s *VersionWorkflowSuite) Test_DrainageSignalWithFinalUpdate() {
+	tv := testvars.New(s.T())
+	now := timestamppb.New(time.Now().UTC())
+	drainedTime := timestamppb.New(now.AsTime().Add(time.Minute))
+
+	var a *VersionActivities
+	s.env.RegisterActivity(a.StartWorkerDeploymentWorkflow)
+	s.env.OnActivity(a.StartWorkerDeploymentWorkflow, mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.env.OnActivity(a.UpdateWorkerControllerInstance, mock.Anything, mock.Anything).Return(&computepb.ComputeConfigSummary{}, nil).Once()
+
+	var syncedStatuses []enumspb.VersionDrainageStatus
+	s.env.OnSignalExternalWorkflow(
+		mock.Anything,
+		GenerateDeploymentWorkflowID(tv.DeploymentSeries()),
+		"",
+		SyncVersionSummarySignal,
+		mock.Anything,
+	).Return(func(_, _, _, _ string, arg any) error {
+		summary := arg.(*deploymentspb.WorkerDeploymentVersionSummary)
+		syncedStatuses = append(syncedStatuses, summary.GetDrainageInfo().GetStatus())
+		if len(syncedStatuses) == 1 {
+			// Deliver the drainage signal in the same workflow task that finishes the update.
+			s.env.SignalWorkflowSkippingWorkflowTask(SyncDrainageSignalName, &deploymentpb.VersionDrainageInfo{
+				Status:          enumspb.VERSION_DRAINAGE_STATUS_DRAINED,
+				LastCheckedTime: drainedTime,
+			})
+		}
+		return nil
+	}).Maybe()
+
+	updateCompleted := false
+	s.env.RegisterDelayedCallback(func() {
+		s.env.UpdateWorkflow(UpdateVersionComputeConfig, "update-compute", &testsuite.TestUpdateCallback{
+			OnReject: func(err error) { s.Fail("update rejected", "%v", err) },
+			OnComplete: func(_ any, err error) {
+				s.NoError(err)
+				updateCompleted = err == nil
+			},
+		}, &deploymentspb.UpdateComputeConfigArgs{Identity: tv.ClientIdentity()})
+	}, time.Millisecond)
+
+	s.env.ExecuteWorkflow(WorkerDeploymentVersionWorkflowType, &deploymentspb.WorkerDeploymentVersionWorkflowArgs{
+		NamespaceName: tv.NamespaceName().String(),
+		NamespaceId:   tv.NamespaceID().String(),
+		VersionState: &deploymentspb.VersionLocalState{
+			Version: &deploymentspb.WorkerDeploymentVersion{
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
+			},
+			Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING,
+			DrainageInfo: &deploymentpb.VersionDrainageInfo{
+				Status:          enumspb.VERSION_DRAINAGE_STATUS_DRAINING,
+				LastChangedTime: now,
+				LastCheckedTime: now,
+			},
+			SyncBatchSize:             int32(s.workerDeploymentClient.getSyncBatchSize()),
+			StartedDeploymentWorkflow: true,
+		},
+	})
+
+	s.Require().True(updateCompleted)
+	nextState := s.nextRunVersionState()
+	s.Equal(enumspb.VERSION_DRAINAGE_STATUS_DRAINED, nextState.GetDrainageInfo().GetStatus())
+	s.Equal(enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED, nextState.GetStatus())
+	s.Contains(syncedStatuses, enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
+}
+
+func (s *VersionWorkflowSuite) Test_MultipleValidationAndDrainageSignalsWithFinalUpdate() {
+	tv := testvars.New(s.T())
+	now := timestamppb.New(time.Now().UTC())
+	drainedTime := timestamppb.New(now.AsTime().Add(time.Minute))
+	validationTime := now.AsTime().Add(2 * time.Minute)
+
+	var a *VersionActivities
+	s.env.RegisterActivity(a.StartWorkerDeploymentWorkflow)
+	s.env.OnActivity(a.StartWorkerDeploymentWorkflow, mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.env.OnActivity(a.UpdateWorkerControllerInstance, mock.Anything, mock.Anything).Return(&computepb.ComputeConfigSummary{}, nil).Once()
+
+	signalSent := false
+	s.env.OnSignalExternalWorkflow(
+		mock.Anything,
+		GenerateDeploymentWorkflowID(tv.DeploymentSeries()),
+		"",
+		SyncVersionSummarySignal,
+		mock.Anything,
+	).Return(func(_, _, _, _ string, _ any) error {
+		if !signalSent {
+			signalSent = true
+			s.env.SignalWorkflowSkippingWorkflowTask(SyncDrainageSignalName, &deploymentpb.VersionDrainageInfo{
+				Status:          enumspb.VERSION_DRAINAGE_STATUS_DRAINED,
+				LastCheckedTime: drainedTime,
+			})
+			s.env.SignalWorkflowSkippingWorkflowTask(worker_versioning.SignalSyncValidationStatus, wciiface.NewValidationStatusFailed(validationTime, "lambda unreachable"))
+		}
+		return nil
+	}).Maybe()
+
+	updateCompleted := false
+	s.env.RegisterDelayedCallback(func() {
+		s.env.UpdateWorkflow(UpdateVersionComputeConfig, "update-compute", &testsuite.TestUpdateCallback{
+			OnReject: func(err error) { s.Fail("update rejected", "%v", err) },
+			OnComplete: func(_ any, err error) {
+				s.NoError(err)
+				updateCompleted = err == nil
+			},
+		}, &deploymentspb.UpdateComputeConfigArgs{Identity: tv.ClientIdentity()})
+	}, time.Millisecond)
+
+	s.env.ExecuteWorkflow(WorkerDeploymentVersionWorkflowType, &deploymentspb.WorkerDeploymentVersionWorkflowArgs{
+		NamespaceName: tv.NamespaceName().String(),
+		NamespaceId:   tv.NamespaceID().String(),
+		VersionState: &deploymentspb.VersionLocalState{
+			Version: &deploymentspb.WorkerDeploymentVersion{
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
+			},
+			Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING,
+			DrainageInfo: &deploymentpb.VersionDrainageInfo{
+				Status:          enumspb.VERSION_DRAINAGE_STATUS_DRAINING,
+				LastChangedTime: now,
+				LastCheckedTime: now,
+			},
+			SyncBatchSize:             int32(s.workerDeploymentClient.getSyncBatchSize()),
+			StartedDeploymentWorkflow: true,
+		},
+	})
+
+	s.Require().True(updateCompleted)
+	nextState := s.nextRunVersionState()
+	s.Equal(enumspb.VERSION_DRAINAGE_STATUS_DRAINED, nextState.GetDrainageInfo().GetStatus())
+	s.Require().NotNil(nextState.GetComputeStatus().GetProviderValidation())
+	s.Equal("lambda unreachable", nextState.GetComputeStatus().GetProviderValidation().GetErrorMessage())
+}
+
+func (s *VersionWorkflowSuite) nextRunVersionState() *deploymentspb.VersionLocalState {
+	s.T().Helper()
+	var canErr *workflow.ContinueAsNewError
+	s.Require().ErrorAs(s.env.GetWorkflowError(), &canErr)
+	var nextArgs deploymentspb.WorkerDeploymentVersionWorkflowArgs
+	s.Require().NoError(sdk.PreferProtoDataConverter.FromPayloads(canErr.Input, &nextArgs))
+	return nextArgs.GetVersionState()
 }
