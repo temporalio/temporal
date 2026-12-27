@@ -39,6 +39,7 @@ import (
 	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -4492,6 +4493,60 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 			started := event.GetActivityTaskStartedEventAttributes()
 			return started.GetScheduledEventId() == a.scheduledEventID && started.GetAttempt() == 2
 		}), "history must not record a start for the unpicked retry")
+	})
+
+	s.Run("WorkerPrincipalOnlyInHistory", func(s *ActivityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(
+			t,
+			testcore.WithDedicatedCluster(),
+			testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+			testcore.WithDynamicConfig(dynamicconfig.EnableStandaloneActivityPrincipalPropagation, true),
+		)
+
+		principal := &commonpb.Principal{Type: "jwt", Name: "worker-subject"}
+		env.SetOnAuthorize(func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error) {
+			return authorization.Result{Decision: authorization.DecisionAllow, Principal: principal}, nil
+		})
+
+		cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+		a := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+		path := "Activities$" + strconv.FormatInt(a.scheduledEventID, 10) + "$LastAttempt"
+		checkStoredWorker := func(identity string) {
+			t.Helper()
+
+			state, err := env.AdminClient().DescribeMutableState(
+				a.testContext(),
+				&adminservice.DescribeMutableStateRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+				},
+			)
+			require.NoError(t, err)
+
+			node := state.GetDatabaseMutableState().GetChasmNodes()[path]
+			require.NotNil(t, node)
+
+			var attempt activitystatepb.ActivityAttemptState
+			require.NoError(t, serialization.Decode(node.GetData(), &attempt))
+			require.Equal(t, identity, attempt.GetLastWorkerIdentity())
+			require.Nil(t, attempt.GetLastWorkerPrincipal())
+		}
+		checkStoredWorker(env.Tv().WorkerIdentity())
+
+		_, err := env.FrontendClient().RespondActivityTaskHandoff(
+			a.testContext(),
+			&workflowservice.RespondActivityTaskHandoffRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: a.taskResponse().GetTaskToken(),
+				Identity:  "handoff-worker",
+			},
+		)
+		require.NoError(t, err)
+		checkStoredWorker("handoff-worker")
+
+		require.NoError(t, a.rpc(t, model.Complete))
+		protorequire.ProtoEqual(t, principal, a.terminalEvent().GetPrincipal())
 	})
 }
 
