@@ -2346,8 +2346,7 @@ func (s *historyBuilderSuite) TestBufferEvent() {
 		case enumspb.COMMAND_TYPE_UNSPECIFIED, enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE,
 			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED,
 			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED,
-			enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY,
-			enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY:
+			enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 			// Local execution reports reuse ordinary Activity and timer events. Only the
 			// command-driven instance of the event bypasses buffering.
 			continue

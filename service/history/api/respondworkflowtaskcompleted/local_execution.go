@@ -39,15 +39,14 @@ type localExecutionCommands struct {
 
 type localExecutionActivityHandoff struct {
 	scheduledEventID int64
-	attributes       *commandpb.HandoffLocalExecutionActivityCommandAttributes
+	attributes       *commandpb.LocalExecutionActivityHandoff
 }
 
 func usesLocalExecution(commands []*commandpb.Command, metadata *sdkpb.WorkflowTaskCompletedMetadata) bool {
 	for _, cmd := range commands {
 		if _, local := localExecutionCommandOffset(cmd); local ||
 			cmd.GetLocalExecutionActivationIndex() != 0 ||
-			cmd.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
-			cmd.GetCommandType() == enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY {
+			cmd.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY {
 			return true
 		}
 	}
@@ -140,6 +139,29 @@ func (handler *workflowTaskCompletedHandler) badLocalExecution(message string) e
 		localExecutionFailureCause,
 		serviceerror.NewInvalidArgument(message),
 	)
+}
+
+func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityScheduled(
+	ctx context.Context,
+	attr *commandpb.LocalExecutionActivityScheduledCommandAttributes,
+) (*historypb.HistoryEvent, error) {
+	event, _, err := handler.handleCommandScheduleActivity(ctx, attr.GetActivity(), true)
+	if err != nil || handler.stopProcessing {
+		return nil, err
+	}
+	s := handler.localExecution
+	scheduledEventID := event.GetEventId()
+	s.activities[attr.GetActivity().GetActivityId()] = scheduledEventID
+	if handoff := attr.GetHandoff(); handoff != nil {
+		if handoff.GetState() == nil {
+			return nil, handler.badLocalExecution("local Activity handoff is missing its state")
+		}
+		s.handoffs = append(s.handoffs, localExecutionActivityHandoff{
+			scheduledEventID: scheduledEventID,
+			attributes:       handoff,
+		})
+	}
+	return event, nil
 }
 
 func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityCancellation(
@@ -361,8 +383,7 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionCommand(ctx con
 	var err error
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED:
-		event, _, err := handler.handleCommandScheduleActivity(ctx, command.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity(), true)
-		return event, err
+		return handler.handleLocalExecutionActivityScheduled(ctx, command.GetLocalExecutionActivityScheduledCommandAttributes())
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 		return handler.handleLocalExecutionActivityCancellation(command.GetRequestCancelLocalExecutionActivityCommandAttributes())
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED:
@@ -405,24 +426,6 @@ func (handler *workflowTaskCompletedHandler) cancelTimer(
 	return event, err
 }
 
-func (handler *workflowTaskCompletedHandler) queueLocalExecutionActivityHandoff(
-	attr *commandpb.HandoffLocalExecutionActivityCommandAttributes,
-) error {
-	if attr.GetState() == nil {
-		return handler.badLocalExecution("local Activity handoff is missing its state")
-	}
-	ai, err := handler.pendingLocalExecutionActivity(attr.GetActivityId())
-	if err != nil || handler.stopProcessing {
-		return err
-	}
-	s := handler.localExecution
-	s.handoffs = append(s.handoffs, localExecutionActivityHandoff{
-		scheduledEventID: ai.GetScheduledEventId(),
-		attributes:       attr,
-	})
-	return nil
-}
-
 func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTaskResponseMutation, error) {
 	s := handler.localExecution
 	if int(s.lastActivation) != len(s.activations) {
@@ -431,12 +434,11 @@ func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTas
 	workflowRunning := handler.mutableState.IsWorkflowExecutionRunning()
 	var adopted []*workflowservice.RespondWorkflowTaskCompletedResponse_AdoptedActivityTask
 	for _, handoff := range s.handoffs {
-		id := handoff.attributes.GetActivityId()
 		ai, pending := handler.mutableState.GetActivityInfo(handoff.scheduledEventID)
-		if !pending || s.activities[id] != handoff.scheduledEventID {
-			return nil, handler.badLocalExecution("local Activity handoff conflicts with another handoff or a terminal outcome")
+		if !pending {
+			return nil, handler.badLocalExecution("local Activity handoff conflicts with a terminal outcome")
 		}
-		delete(s.activities, id)
+		delete(s.activities, ai.GetActivityId())
 		if !workflowRunning {
 			continue
 		}
@@ -466,12 +468,12 @@ func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTas
 }
 
 func (handler *workflowTaskCompletedHandler) applyLocalExecutionActivityHandoff(
-	ai *persistencespb.ActivityInfo, handoff *commandpb.HandoffLocalExecutionActivityCommandAttributes,
+	ai *persistencespb.ActivityInfo, handoff *commandpb.LocalExecutionActivityHandoff,
 ) (*workflowservice.RespondWorkflowTaskCompletedResponse_AdoptedActivityTask, error) {
 	switch state := handoff.GetState().(type) {
-	case *commandpb.HandoffLocalExecutionActivityCommandAttributes_Running:
+	case *commandpb.LocalExecutionActivityHandoff_Running:
 		return handler.adoptRunningLocalExecutionActivity(ai, state.Running)
-	case *commandpb.HandoffLocalExecutionActivityCommandAttributes_RetryBackoff_:
+	case *commandpb.LocalExecutionActivityHandoff_RetryBackoff_:
 		return nil, handler.adoptLocalExecutionRetry(ai, state.RetryBackoff)
 	default:
 		return nil, handler.badLocalExecution("local Activity handoff is missing its state")
@@ -481,7 +483,7 @@ func (handler *workflowTaskCompletedHandler) applyLocalExecutionActivityHandoff(
 func (handler *workflowTaskCompletedHandler) adoptRunningLocalExecutionActivity(
 	ai *persistencespb.ActivityInfo, running *commandpb.LocalExecutionActivityAttempt,
 ) (*workflowservice.RespondWorkflowTaskCompletedResponse_AdoptedActivityTask, error) {
-	report := enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY.String()
+	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED.String()
 	completedTime := handler.localExecution.completedTime
 	if err := handler.validateLocalExecutionPayload(report, running.GetLastHeartbeatDetails()); err == nil {
 		if err := handler.recordLocalExecutionAttempt(ai, running, completedTime, false, report); err != nil || handler.stopProcessing {
@@ -517,14 +519,14 @@ func (handler *workflowTaskCompletedHandler) adoptRunningLocalExecutionActivity(
 }
 
 func (handler *workflowTaskCompletedHandler) adoptLocalExecutionRetry(
-	ai *persistencespb.ActivityInfo, backoff *commandpb.HandoffLocalExecutionActivityCommandAttributes_RetryBackoff,
+	ai *persistencespb.ActivityInfo, backoff *commandpb.LocalExecutionActivityHandoff_RetryBackoff,
 ) error {
 	failed, ok := handler.localExecution.offsetTime(backoff.GetFailureTimeOffset())
 	if !ok || failed.Before(ai.GetFirstScheduledTime().AsTime()) || failed.After(handler.localExecution.completedTime) ||
 		backoff.GetLastAttempt() < 1 || backoff.GetLastAttempt() == math.MaxInt32 || backoff.GetFailure() == nil {
 		return handler.badLocalExecution("invalid retry backoff in local Activity handoff")
 	}
-	if err := handler.checkLocalExecutionPayload(enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY.String(), backoff.GetFailure(), backoff.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
+	if err := handler.checkLocalExecutionPayload(enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED.String(), backoff.GetFailure(), backoff.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
 		return err
 	}
 	err := handler.mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {

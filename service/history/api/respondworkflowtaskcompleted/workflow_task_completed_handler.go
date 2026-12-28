@@ -366,9 +366,6 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 		historyEvent, err = handler.handleLocalExecutionCommand(ctx, command)
 
-	case enumspb.COMMAND_TYPE_HANDOFF_LOCAL_EXECUTION_ACTIVITY:
-		err = handler.queueLocalExecutionActivityHandoff(command.GetHandoffLocalExecutionActivityCommandAttributes())
-
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		historyEvent, err = handler.handleCommandRecordMarker(ctx, command.GetRecordMarkerCommandAttributes())
 
@@ -635,9 +632,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		return nil, nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_SCHEDULE_ACTIVITY_DUPLICATE_ID, err)
 	}
 
-	if local {
-		handler.localExecution.activities[attr.GetActivityId()] = event.GetEventId()
-	} else if handler.localExecution != nil {
+	if !local && handler.localExecution != nil {
 		delete(handler.localExecution.activities, attr.GetActivityId())
 	}
 	if !eagerStartActivity {
