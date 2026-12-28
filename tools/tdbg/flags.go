@@ -98,6 +98,8 @@ var (
 	FlagEndTime                    = "end-time"
 	FlagConcurrency                = "concurrency"
 	FlagRPS                        = "rps"
+	FlagAll                        = "all"
+	FlagDryRun                     = "dry-run"
 	FlagListRPS                    = "list-rps"
 	FlagDelayThreshold             = "delay-threshold"
 	FlagIncludePaused              = "include-paused"
