@@ -90,19 +90,20 @@ func WrapEventLoop(
 	_ = backoff.ThrottleRetry(ops, streamRetryPolicy, isRetryableError)
 }
 
+// livenessMonitor stops the stream when no signal arrives within timeoutFn x timeoutMultiplier.
+// This check starts at the first signal. Before the first signal, the monitor stops the stream
+// after firstSignalTimeout. A non-positive firstSignalTimeout disables that timeout.
 func livenessMonitor(
 	signalChan <-chan struct{},
+	firstSignalTimeout time.Duration,
 	timeoutFn dynamicconfig.DurationPropertyFn,
 	timeoutMultiplier dynamicconfig.IntPropertyFn,
 	shutdownChan channel.ShutdownOnce,
 	stopStream func(),
 	logger log.Logger,
 ) {
-	select {
-	case <-shutdownChan.Channel():
+	if !waitForFirstSignal(signalChan, firstSignalTimeout, shutdownChan, stopStream, logger) {
 		return
-	case <-signalChan:
-		// Wait for the first message into stream before monitoring.
 	}
 
 	heartbeatTimeout := time.NewTimer(timeoutFn() * time.Duration(timeoutMultiplier()))
@@ -129,6 +130,42 @@ func livenessMonitor(
 				return
 			}
 		}
+	}
+}
+
+// waitForFirstSignal blocks until the first signal arrives and returns true. It returns false
+// if the stream shuts down first. It also returns false if firstSignalTimeout is positive and
+// elapses first, and then it stops the stream. This bounds a stream whose data never reaches the
+// receiver, for example because a proxy holds it behind stalled HTTP/2 flow control.
+func waitForFirstSignal(
+	signalChan <-chan struct{},
+	firstSignalTimeout time.Duration,
+	shutdownChan channel.ShutdownOnce,
+	stopStream func(),
+	logger log.Logger,
+) bool {
+	var timeoutC <-chan time.Time
+	if firstSignalTimeout > 0 {
+		timer := time.NewTimer(firstSignalTimeout)
+		defer timer.Stop()
+		timeoutC = timer.C
+	}
+
+	select {
+	case <-shutdownChan.Channel():
+		return false
+	case <-signalChan:
+		return true
+	case <-timeoutC:
+		select {
+		case <-signalChan:
+			return true
+		default:
+		}
+		logger.Warn("No message received on the replication stream before the first message timeout. Stop the replication stream.",
+			tag.NewDurationTag("first-message-timeout", firstSignalTimeout))
+		stopStream()
+		return false
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,99 @@ func TestWrapEventLoopFn_ReturnShardOwnershipLostError_ShouldStopLoop(t *testing
 		// Test completed within the timeout
 	case <-timer.C:
 		t.Fatal("Test timed out after 5 seconds")
+	}
+}
+
+func TestLivenessMonitorFirstSignalTimeout(t *testing.T) {
+	testCases := []struct {
+		name               string
+		firstSignalTimeout time.Duration
+		livenessTimeout    time.Duration
+		firstSignal        bool
+		elapsed            time.Duration
+		wantStopped        bool
+	}{
+		{
+			name:            "no first signal and timeout disabled keeps the stream",
+			livenessTimeout: time.Minute,
+			elapsed:         24 * time.Hour,
+		},
+		{
+			name:               "no first signal keeps the stream until the timeout",
+			firstSignalTimeout: 2 * time.Minute,
+			livenessTimeout:    time.Hour,
+			elapsed:            2*time.Minute - time.Nanosecond,
+		},
+		{
+			name:               "no first signal stops the stream at the timeout",
+			firstSignalTimeout: 2 * time.Minute,
+			livenessTimeout:    time.Hour,
+			elapsed:            2 * time.Minute,
+			wantStopped:        true,
+		},
+		{
+			name:               "first signal disarms the timeout",
+			firstSignalTimeout: 2 * time.Minute,
+			livenessTimeout:    time.Hour,
+			firstSignal:        true,
+			elapsed:            time.Hour - time.Nanosecond,
+		},
+		{
+			name:               "first signal starts the liveness check",
+			firstSignalTimeout: time.Hour,
+			livenessTimeout:    time.Minute,
+			firstSignal:        true,
+			elapsed:            time.Minute,
+			wantStopped:        true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				signalChan := make(chan struct{}, 1)
+				if tc.firstSignal {
+					signalChan <- struct{}{}
+				}
+				shutdownChan := channel.NewShutdownOnce()
+				var stopCount atomic.Int32
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					livenessMonitor(
+						signalChan,
+						tc.firstSignalTimeout,
+						dynamicconfig.GetDurationPropertyFn(tc.livenessTimeout),
+						dynamicconfig.GetIntPropertyFn(1),
+						shutdownChan,
+						func() { stopCount.Add(1) },
+						log.NewNoopLogger(),
+					)
+				}()
+				returned := func() bool {
+					select {
+					case <-done:
+						return true
+					default:
+						return false
+					}
+				}
+				var wantStopCount int32
+				if tc.wantStopped {
+					wantStopCount = 1
+				}
+
+				time.Sleep(tc.elapsed) //nolint:forbidigo // virtual time
+				synctest.Wait()
+				require.Equal(t, wantStopCount, stopCount.Load())
+				require.Equal(t, tc.wantStopped, returned())
+
+				// Shutdown returns a running monitor without stopping the stream.
+				shutdownChan.Shutdown()
+				synctest.Wait()
+				require.True(t, returned())
+				require.Equal(t, wantStopCount, stopCount.Load())
+			})
+		})
 	}
 }
 

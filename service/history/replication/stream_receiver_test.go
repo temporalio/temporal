@@ -3,6 +3,7 @@ package replication
 import (
 	"math/rand"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -799,6 +800,7 @@ func (s *streamReceiverSuite) TestLivenessMonitor() {
 	s.streamReceiver.recvSignalChan <- struct{}{}
 	livenessMonitor(
 		s.streamReceiver.recvSignalChan,
+		0,
 		dynamicconfig.GetDurationPropertyFn(time.Second),
 		dynamicconfig.GetIntPropertyFn(1),
 		s.streamReceiver.shutdownChan,
@@ -806,6 +808,108 @@ func (s *streamReceiverSuite) TestLivenessMonitor() {
 		s.streamReceiver.logger,
 	)
 	s.False(s.streamReceiver.IsValid())
+}
+
+// TestStreamReceiverFirstMessageTimeout_IdleSender checks that the first message timeout does not
+// stop a stream with no replication traffic. With nothing to send, the sender sends a
+// watermark-only message when the stream opens, then another every
+// ReplicationStreamSendEmptyTaskDuration. The receiver counts these as messages.
+func TestStreamReceiverFirstMessageTimeout_IdleSender(t *testing.T) {
+	const (
+		firstMessageTimeout = 3 * time.Minute
+		emptyTaskInterval   = 30 * time.Second
+	)
+	testCases := []struct {
+		name       string
+		idleSender bool
+		elapsed    time.Duration
+		wantValid  bool
+	}{
+		{
+			name:       "idle sender keeps the stream",
+			idleSender: true,
+			elapsed:    2 * time.Hour,
+			wantValid:  true,
+		},
+		{
+			name:      "silent sender keeps the stream until the timeout",
+			elapsed:   firstMessageTimeout - time.Nanosecond,
+			wantValid: true,
+		},
+		{
+			name:    "silent sender stops the stream at the timeout",
+			elapsed: firstMessageTimeout,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientShardKey := NewClusterShardKey(1, 1)
+				serverShardKey := NewClusterShardKey(2, 1)
+				clusterMetadata := cluster.NewMockMetadata(gomock.NewController(t))
+				clusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, gomock.Any()).Return("source").AnyTimes()
+				clusterMetadata.EXPECT().GetAllClusterInfo().Return(map[string]cluster.ClusterInformation{
+					"target": {Enabled: true, InitialFailoverVersion: int64(clientShardKey.ClusterID)},
+					"source": {Enabled: true, InitialFailoverVersion: int64(serverShardKey.ClusterID)},
+				}).AnyTimes()
+				config := tests.NewDynamicConfig()
+				config.ReplicationStreamReceiverFirstMessageTimeout = dynamicconfig.GetDurationPropertyFn(firstMessageTimeout)
+				config.ReplicationStreamSendEmptyTaskDuration = dynamicconfig.GetDurationPropertyFn(emptyTaskInterval)
+				config.ReplicationStreamReceiverLivenessMultiplier = dynamicconfig.GetIntPropertyFn(2)
+				processToolBox := ProcessToolBox{
+					ClusterMetadata: clusterMetadata,
+					Config:          config,
+					MetricsHandler:  metrics.NoopMetricsHandler,
+					Logger:          log.NewNoopLogger(),
+					DLQWriter:       NoopDLQWriter{},
+				}
+				receiver := NewStreamReceiver(
+					processToolBox,
+					NewExecutableTaskConverter(processToolBox),
+					clientShardKey,
+					serverShardKey,
+				)
+				stream := &mockStream{
+					respChan: make(chan StreamResp[*adminservice.StreamWorkflowReplicationMessagesResponse], 2),
+				}
+				receiver.stream = stream
+
+				// An idle sender has no new tasks, so each message carries the same watermark and no tasks.
+				sendWatermarks := func() {
+					for _, priority := range []enumsspb.TaskPriority{enumsspb.TASK_PRIORITY_HIGH, enumsspb.TASK_PRIORITY_LOW} {
+						stream.respChan <- StreamResp[*adminservice.StreamWorkflowReplicationMessagesResponse]{
+							Resp: &adminservice.StreamWorkflowReplicationMessagesResponse{
+								Attributes: &adminservice.StreamWorkflowReplicationMessagesResponse_Messages{
+									Messages: &replicationspb.WorkflowReplicationMessages{
+										ExclusiveHighWatermark:     100,
+										ExclusiveHighWatermarkTime: timestamppb.New(time.Now()),
+										Priority:                   priority,
+									},
+								},
+							},
+						}
+					}
+				}
+
+				receiver.Start()
+				if tc.idleSender {
+					sendWatermarks()
+				}
+				for range tc.elapsed / emptyTaskInterval {
+					time.Sleep(emptyTaskInterval) //nolint:forbidigo // virtual time
+					if tc.idleSender {
+						sendWatermarks()
+					}
+				}
+				time.Sleep(tc.elapsed % emptyTaskInterval) //nolint:forbidigo // virtual time
+				synctest.Wait()
+				require.Equal(t, tc.wantValid, receiver.IsValid())
+
+				receiver.Stop()
+				close(stream.respChan)
+			})
+		})
+	}
 }
 
 func (s *mockStream) Send(

@@ -3494,6 +3494,21 @@ to persistence. The buffer holds slim queue rows (task metadata, not event paylo
 		3,
 		"ReplicationStreamSendEmptyTask is the multiplier of liveness check interval on stream receiver",
 	)
+	ReplicationStreamReceiverFirstMessageTimeout = NewGlobalDurationSetting(
+		"history.ReplicationStreamReceiverFirstMessageTimeout",
+		0,
+		`ReplicationStreamReceiverFirstMessageTimeout, if greater than 0, is how long a replication
+stream receiver waits for the first message after it starts a stream. If none arrives in time, the
+receiver stops the stream, and the stream receiver monitor opens a new one. The regular receiver
+liveness check (ReplicationStreamSendEmptyTaskDuration x ReplicationReceiverLivenessMultiplier)
+starts only at the first message. Without this timeout, a stream whose data never reaches the
+receiver, for example behind a proxy with stalled HTTP/2 flow control, stays open until
+ReplicationStreamMaxLifetime, and its ack level does not move. The sender's first message is its
+first catch-up task, or a watermark-only message when it has no task to send. The sender retries
+building a task for up to ReplicationStreamSenderErrorRetryExpiration, so use a value at least that
+long. A shorter value can stop a healthy stream again and again while the sender retries its first
+task. The value is read when the stream starts. 0 disables it (default).`,
+	)
 	ReplicationStreamSenderLivenessMultiplier = NewGlobalIntSetting(
 		"history.ReplicationStreamSenderLivenessMultiplier",
 		10,
