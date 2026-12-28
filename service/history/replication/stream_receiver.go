@@ -171,7 +171,7 @@ func (r *StreamReceiverImpl) Start() {
 	go WrapEventLoop(context.Background(), r.recvEventLoop, r.Stop, r.logger, r.MetricsHandler, r.clientShardKey, r.serverShardKey, r.Config)
 	go livenessMonitor(
 		r.recvSignalChan,
-		r.Config.ReplicationStreamReceiverFirstMessageTimeout,
+		r.Config.ReplicationStreamReceiverFirstMessageTimeout(),
 		r.Config.ReplicationStreamSendEmptyTaskDuration,
 		r.Config.ReplicationStreamReceiverLivenessMultiplier,
 		r.shutdownChan,

@@ -138,7 +138,7 @@ func TestLivenessMonitorFirstSignalTimeout(t *testing.T) {
 					defer close(done)
 					livenessMonitor(
 						signalChan,
-						dynamicconfig.GetDurationPropertyFn(tc.firstSignalTimeout),
+						tc.firstSignalTimeout,
 						dynamicconfig.GetDurationPropertyFn(tc.livenessTimeout),
 						dynamicconfig.GetIntPropertyFn(1),
 						shutdownChan,

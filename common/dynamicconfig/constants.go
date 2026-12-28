@@ -3504,9 +3504,10 @@ liveness check (ReplicationStreamSendEmptyTaskDuration x ReplicationReceiverLive
 starts only at the first message. Without this timeout, a stream whose data never reaches the
 receiver, for example behind a proxy with stalled HTTP/2 flow control, stays open until
 ReplicationStreamMaxLifetime, and its ack level does not move. The sender's first message is its
-first catch-up task, or a watermark-only message when it has no task to send. Each later message
-must already arrive within the regular liveness timeout, so a value somewhat longer than that
-timeout is safe. The value is read when the stream starts. 0 disables it (default).`,
+first catch-up task, or a watermark-only message when it has no task to send. The sender retries
+building a task for up to ReplicationStreamSenderErrorRetryExpiration, so use a value at least that
+long. A shorter value can stop a healthy stream again and again while the sender retries its first
+task. The value is read when the stream starts. 0 disables it (default).`,
 	)
 	ReplicationStreamSenderLivenessMultiplier = NewGlobalIntSetting(
 		"history.ReplicationStreamSenderLivenessMultiplier",

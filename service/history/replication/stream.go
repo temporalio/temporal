@@ -92,18 +92,17 @@ func WrapEventLoop(
 
 // livenessMonitor stops the stream when no signal arrives within timeoutFn x timeoutMultiplier.
 // This check starts at the first signal. Before the first signal, the monitor stops the stream
-// after firstSignalTimeoutFn, which it reads once at start. A non-positive value disables that
-// timeout.
+// after firstSignalTimeout. A non-positive firstSignalTimeout disables that timeout.
 func livenessMonitor(
 	signalChan <-chan struct{},
-	firstSignalTimeoutFn dynamicconfig.DurationPropertyFn,
+	firstSignalTimeout time.Duration,
 	timeoutFn dynamicconfig.DurationPropertyFn,
 	timeoutMultiplier dynamicconfig.IntPropertyFn,
 	shutdownChan channel.ShutdownOnce,
 	stopStream func(),
 	logger log.Logger,
 ) {
-	if !waitForFirstSignal(signalChan, firstSignalTimeoutFn(), shutdownChan, stopStream, logger) {
+	if !waitForFirstSignal(signalChan, firstSignalTimeout, shutdownChan, stopStream, logger) {
 		return
 	}
 

@@ -144,7 +144,7 @@ func (s *StreamSenderImpl) Start() {
 		s.recvSignalChan,
 		// The receiver sends nothing until it receives a message, so the sender has no first
 		// message timeout.
-		dynamicconfig.GetDurationPropertyFn(0),
+		0,
 		s.config.ReplicationStreamSyncStatusDuration,
 		s.config.ReplicationStreamSenderLivenessMultiplier,
 		s.shutdownChan,
