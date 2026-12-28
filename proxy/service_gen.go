@@ -228,6 +228,14 @@ func (s *adminServiceProxyServer) MigrateSchedule(ctx context.Context, in0 *admi
 	return s.client.MigrateSchedule(s.reqCtx(ctx), in0)
 }
 
+func (s *adminServiceProxyServer) MigrateWorkerControllerInstance(ctx context.Context, in0 *adminservice.MigrateWorkerControllerInstanceRequest) (*adminservice.MigrateWorkerControllerInstanceResponse, error) {
+	return s.client.MigrateWorkerControllerInstance(s.reqCtx(ctx), in0)
+}
+
+func (s *adminServiceProxyServer) ListWorkerControllerInstances(ctx context.Context, in0 *adminservice.ListWorkerControllerInstancesRequest) (*adminservice.ListWorkerControllerInstancesResponse, error) {
+	return s.client.ListWorkerControllerInstances(s.reqCtx(ctx), in0)
+}
+
 func (s *adminServiceProxyServer) ListExecutions(ctx context.Context, in0 *adminservice.ListExecutionsRequest) (*adminservice.ListExecutionsResponse, error) {
 	return s.client.ListExecutions(s.reqCtx(ctx), in0)
 }
