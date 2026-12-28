@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -16,6 +17,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/chasm/lib/activity"
@@ -862,6 +864,335 @@ func (s *activityParityTestSuite) TestCompleteByID() {
 			})
 		})
 	}
+}
+
+// A CHASM-backed workflow activity records the same activity history as a legacy workflow activity
+// when it closes without a running task or through a server timeout.
+func (s *activityParityTestSuite) TestWorkflowActivityHistory() {
+	const forceCompleter = "force-completer"
+	env := newActivityParityEnv(s.T())
+	workerIdentity := env.Tv().WorkerIdentity()
+	backoff := activityConfig{MaxAttempts: 2, RetryInterval: activityLongDuration}
+	testCases := []struct {
+		name string
+		cfg  activityConfig
+		// trace drives a legacy workflow activity; a CHASM-backed one hands off after each Poll.
+		trace []model.Event
+		// completeByID force-completes the activity after the trace with a distinct identity.
+		completeByID bool
+		expected     []activityHistoryEvent
+	}{
+		{
+			name:  "CancelBeforePickup",
+			cfg:   activityConfig{MaxAttempts: 1},
+			trace: []model.Event{model.RequestCancel},
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, details: "ACTIVITY_ID_NOT_STARTED"},
+			},
+		},
+		{
+			name:  "CancelDuringRetryBackoff",
+			cfg:   backoff,
+			trace: []model.Event{model.Poll, model.FailRetryably, model.RequestCancel},
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, details: "ACTIVITY_ID_NOT_STARTED"},
+			},
+		},
+		{
+			name:         "CompleteByIDBeforePickup",
+			cfg:          activityConfig{MaxAttempts: 1},
+			completeByID: true,
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, attempt: 1, identity: forceCompleter},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED},
+			},
+		},
+		{
+			name:         "CompleteByIDDuringRetryBackoff",
+			cfg:          backoff,
+			trace:        []model.Event{model.Poll, model.FailRetryably},
+			completeByID: true,
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, attempt: 2, identity: forceCompleter},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED},
+			},
+		},
+		{
+			name:  "ScheduleToStartTimeout",
+			cfg:   activityConfig{MaxAttempts: 1},
+			trace: []model.Event{model.ScheduleToStartElapses},
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, failureSource: "Server"},
+			},
+		},
+		{
+			name:  "ScheduleToCloseTimeout",
+			cfg:   activityConfig{MaxAttempts: 1},
+			trace: []model.Event{model.Poll, model.ScheduleToCloseElapses},
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, attempt: 1, identity: workerIdentity, hasRequestID: true},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, failureSource: "Server"},
+			},
+		},
+		{
+			name:  "StartToCloseTimeout",
+			cfg:   activityConfig{MaxAttempts: 1},
+			trace: []model.Event{model.Poll, model.StartToCloseElapses},
+			expected: []activityHistoryEvent{
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, attempt: 1, identity: workerIdentity, hasRequestID: true},
+				{eventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, failureSource: "Server"},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func(s *activityParityTestSuite) {
+			drive := func(t *testing.T, cfg activityConfig, trace []model.Event) []activityHistoryEvent {
+				a := newWFADriver(t, env, cfg).driveTrace(t, trace)
+				if tc.completeByID {
+					_, err := env.FrontendClient().RespondActivityTaskCompletedById(
+						a.testContext(),
+						&workflowservice.RespondActivityTaskCompletedByIdRequest{
+							Namespace:  env.Namespace().String(),
+							WorkflowId: a.workflowID,
+							RunId:      a.runID,
+							ActivityId: a.activityID,
+							Identity:   forceCompleter,
+							Result:     payloads.EncodeString("result"),
+						},
+					)
+					require.NoError(t, err)
+				}
+				a.terminalEvent()
+				return a.activityHistory(t)
+			}
+			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+				t := s.T()
+				require.Equal(t, tc.expected, drive(t, tc.cfg, tc.trace))
+			})
+			s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+				t := s.T()
+				cfg := tc.cfg
+				cfg.HandoffOptions = &activitypb.HandoffOptions{}
+				var trace []model.Event
+				for _, e := range tc.trace {
+					trace = append(trace, e)
+					if e.Type == model.PollType {
+						trace = append(trace, model.Handoff)
+					}
+				}
+				require.Equal(t, tc.expected, drive(t, cfg, trace))
+			})
+		})
+	}
+}
+
+// The legacy UpdateActivityOptions API replaces a CHASM-backed workflow activity's whole retry policy like
+// UpdateActivityExecutionOptions: unset fields take the namespace defaults and the result is validated.
+// Legacy workflow activities keep storing the policy as given.
+func (s *activityParityTestSuite) TestLegacyUpdateReplacesRetryPolicy() {
+	env := newActivityParityEnv(s.T())
+	defaults := retrypolicy.DefaultDefaultRetrySettings
+	testCases := []struct {
+		name      string
+		policy    *commonpb.RetryPolicy
+		expected  *commonpb.RetryPolicy
+		wantError bool
+	}{
+		{
+			name:   "PartialPolicyTakesDefaults",
+			policy: &commonpb.RetryPolicy{MaximumAttempts: 5},
+			expected: &commonpb.RetryPolicy{
+				InitialInterval:    durationpb.New(defaults.InitialInterval),
+				BackoffCoefficient: defaults.BackoffCoefficient,
+				MaximumInterval:    durationpb.New(time.Duration(defaults.MaximumIntervalCoefficient) * defaults.InitialInterval),
+				MaximumAttempts:    5,
+			},
+		},
+		{
+			name:      "InvalidPolicyIsRejected",
+			policy:    &commonpb.RetryPolicy{BackoffCoefficient: 0.5},
+			wantError: true,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func(s *activityParityTestSuite) {
+			t := s.T()
+			a := newWFADriver(t, env, activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}).driveTrace(t, nil)
+			response, err := env.FrontendClient().UpdateActivityOptions(
+				a.testContext(),
+				&workflowservice.UpdateActivityOptionsRequest{
+					Namespace:       env.Namespace().String(),
+					Execution:       &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+					Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: a.activityID},
+					ActivityOptions: &activitypb.ActivityOptions{RetryPolicy: tc.policy},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"retry_policy"}},
+				},
+			)
+			if tc.wantError {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				return
+			}
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.expected, response.GetActivityOptions().GetRetryPolicy())
+			protorequire.ProtoEqual(t, tc.expected, a.pendingActivityInfo(t).GetActivityOptions().GetRetryPolicy())
+		})
+	}
+}
+
+// A workflow reset keeps the original scheduled time and retry expiration visible to callers.
+func (s *activityParityTestSuite) TestWorkflowResetKeepsActivityScheduleTime() {
+	env := newActivityParityEnv(s.T())
+	const scheduleToClose = time.Hour
+	check := func(t *testing.T, cfg activityConfig) {
+		client := env.FrontendClient()
+		ns := env.Namespace().String()
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
+		ctx := a.testContext()
+		execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+		originalScheduledTime := a.scheduledEventTime(t, a.runID)
+
+		// Complete a workflow task after the schedule so the reset recreates the scheduled activity.
+		_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, SignalName: "reset-point",
+		})
+		require.NoError(t, err)
+		workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+		})
+		require.NoError(t, err)
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: workflowTask.GetTaskToken(),
+		})
+		require.NoError(t, err)
+		reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, RequestId: uuid.NewString(),
+			WorkflowTaskFinishEventId: workflowTask.GetStartedEventId() + 1, Reason: "test",
+		})
+		require.NoError(t, err)
+
+		protorequire.ProtoEqual(t, originalScheduledTime, a.scheduledEventTime(t, reset.GetRunId()))
+		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: reset.GetRunId()},
+		})
+		require.NoError(t, err)
+		require.Len(t, description.GetPendingActivities(), 1)
+		require.Equal(t, originalScheduledTime.AsTime().Add(scheduleToClose), description.GetPendingActivities()[0].GetExpirationTime().AsTime())
+
+		task := a.pollForTask(t, activityDriverTimeout)
+		require.NotNil(t, task)
+		require.Equal(t, reset.GetRunId(), task.GetWorkflowExecution().GetRunId())
+		protorequire.ProtoEqual(t, originalScheduledTime, task.GetScheduledTime())
+	}
+	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: scheduleToClose})
+	})
+	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+		check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: scheduleToClose, HandoffOptions: &activitypb.HandoffOptions{}})
+	})
+}
+
+// Workflow reset gives the recreated activity a new timeout task without extending retry expiration.
+func (s *activityParityTestSuite) TestWorkflowResetAfterActivityExpiration() {
+	env := newActivityParityEnv(s.T())
+	resetActivity := func(t *testing.T, cfg activityConfig) (*wfaHandle, time.Time) {
+		t.Helper()
+		client := env.FrontendClient()
+		ns := env.Namespace().String()
+		a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, false)
+		ctx := a.testContext()
+		execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+		_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, SignalName: "reset-point",
+		})
+		require.NoError(t, err)
+		workflowTask, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+		})
+		require.NoError(t, err)
+		_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: workflowTask.GetTaskToken(),
+		})
+		require.NoError(t, err)
+		original := a.terminalEvent()
+		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, original.GetEventType())
+		originalSchedule := a.scheduledEventTime(t, a.runID).AsTime()
+		require.False(t, original.GetEventTime().AsTime().Before(originalSchedule.Add(cfg.ScheduleToClose)))
+		reset, err := client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+			Namespace: ns, WorkflowExecution: execution, RequestId: uuid.NewString(),
+			WorkflowTaskFinishEventId: workflowTask.GetStartedEventId() + 1, Reason: "test",
+		})
+		require.NoError(t, err)
+		a.runID = reset.GetRunId()
+		description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+		})
+		require.NoError(t, err)
+		require.Len(t, description.GetPendingActivities(), 1)
+		require.Equal(t, originalSchedule.Add(cfg.ScheduleToClose), description.GetPendingActivities()[0].GetExpirationTime().AsTime())
+		return a, description.GetWorkflowExecutionInfo().GetStartTime().AsTime()
+	}
+
+	s.Run("RetryExpiration", func(s *activityParityTestSuite) {
+		check := func(t *testing.T, cfg activityConfig) {
+			a, _ := resetActivity(t, cfg)
+			task := a.pollForTask(t, activityDriverTimeout)
+			require.NotNil(t, task)
+			protorequire.ProtoEqual(t, a.scheduledEventTime(t, a.runID), task.GetScheduledTime())
+			_, err := env.FrontendClient().RespondActivityTaskFailed(a.testContext(), &workflowservice.RespondActivityTaskFailedRequest{
+				Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+				Failure: &failurepb.Failure{Message: "retryable", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+					ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "test"},
+				}},
+			})
+			require.NoError(t, err)
+			terminal := a.terminalEvent()
+			require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, terminal.GetEventType())
+			require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, terminal.GetActivityTaskFailedEventAttributes().GetRetryState())
+		}
+		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: activityShortTimeout})
+		})
+		s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+			check(s.T(), activityConfig{MaxAttempts: 2, ScheduleToClose: activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}})
+		})
+	})
+	s.Run("ChasmScheduleToCloseTimer", func(s *activityParityTestSuite) {
+		t := s.T()
+		a, resetTime := resetActivity(t, activityConfig{MaxAttempts: 2, ScheduleToClose: activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}})
+		require.NotNil(t, a.pollForTask(t, activityDriverTimeout))
+		terminal := a.terminalEvent()
+		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, terminal.GetEventType())
+		require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, terminal.GetActivityTaskTimedOutEventAttributes().GetFailure().GetTimeoutFailureInfo().GetTimeoutType())
+		require.False(t, terminal.GetEventTime().AsTime().Before(resetTime.Add(activityShortTimeout)))
+	})
+	s.Run("ChasmScheduleToCloseAfterOptionsUpdate", func(s *activityParityTestSuite) {
+		t := s.T()
+		a, resetTime := resetActivity(t, activityConfig{MaxAttempts: 2, ScheduleToClose: activityShortTimeout, HandoffOptions: &activitypb.HandoffOptions{}})
+		require.NotNil(t, a.pollForTask(t, activityDriverTimeout))
+		updatedTimeout := 2 * activityShortTimeout
+		_, err := env.FrontendClient().UpdateActivityExecutionOptions(a.testContext(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID, ActivityId: a.activityID,
+			ActivityOptions: &activitypb.ActivityOptions{
+				ScheduleToCloseTimeout: durationpb.New(updatedTimeout),
+				StartToCloseTimeout:    durationpb.New(updatedTimeout),
+			},
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"schedule_to_close_timeout", "start_to_close_timeout"}},
+		})
+		require.NoError(t, err)
+		terminal := a.terminalEvent()
+		require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, terminal.GetEventType())
+		require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, terminal.GetActivityTaskTimedOutEventAttributes().GetFailure().GetTimeoutFailureInfo().GetTimeoutType())
+		require.False(t, terminal.GetEventTime().AsTime().Before(resetTime.Add(updatedTimeout)))
+	})
 }
 
 // When a worker fails an attempt it can send a final checkpoint payload to be stored as the last

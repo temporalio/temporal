@@ -29,6 +29,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
@@ -151,7 +152,7 @@ func (s *activityOptionsSuite) TestLegacyActivityHandoffOptions() {
 			Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: ai.GetActivityId()},
 			ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
 			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"handoff_options"}},
-		}, string(tests.NamespaceID), "")
+		}, string(tests.NamespaceID), "", retrypolicy.DefaultRetrySettings{})
 		s.ErrorAs(err, new(*serviceerror.InvalidArgument), "a legacy-owned activity must not opt into handoff through an options update")
 	})
 	s.Run("IgnoresUnselectedOptions", func() {
@@ -172,7 +173,7 @@ func (s *activityOptionsSuite) TestLegacyActivityHandoffOptions() {
 				HandoffOptions: &activitypb.HandoffOptions{}, StartToCloseTimeout: durationpb.New(2 * time.Minute),
 			},
 			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"start_to_close_timeout"}},
-		}, string(tests.NamespaceID), "")
+		}, string(tests.NamespaceID), "", retrypolicy.DefaultRetrySettings{})
 		s.NoError(err)
 	})
 }
@@ -245,7 +246,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsWfNotRunning() {
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(false)
 
-	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 	s.Error(err)
 	s.ErrorAs(err, &consts.ErrWorkflowCompleted)
 }
@@ -267,7 +268,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsWfNoActivity() {
 
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	s.mockMutableState.EXPECT().GetActivityByActivityID(gomock.Any()).Return(nil, false)
-	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 	s.Error(err)
 	s.ErrorAs(err, &consts.ErrActivityNotFound)
 }
@@ -332,7 +333,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsAcceptance() {
 
 	response, _, err := processActivityOptionsRequest(
 		s.T().Context(),
-		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 
 	s.NoError(err)
 	s.NotNil(response)
@@ -434,7 +435,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptionsRejectsInvalidMergedRet
 
 	_, _, err := processActivityOptionsRequest(
 		s.T().Context(),
-		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+		s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 	s.ErrorContains(err, "MaximumInterval cannot be less than InitialInterval")
 }
 
@@ -596,7 +597,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_PerNSTQ_Blocked() {
 	s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	s.mockMutableState.EXPECT().GetActivityByActivityID("activity_id").Return(activityInfo, true)
 
-	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 	s.Error(err)
 	s.Contains(err.Error(), "internal per-namespace task queue")
 }
@@ -631,7 +632,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_PerNSTQ_Allowed() {
 	s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
 	s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
 
-	resp, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "")
+	resp, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId(), "", retrypolicy.DefaultRetrySettings{})
 	s.NoError(err)
 	s.NotNil(resp)
 }
@@ -705,7 +706,7 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_SessionRules() {
 				s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
 			}
 
-			_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request, "", "")
+			_, _, err := processActivityOptionsRequest(s.T().Context(), s.validator, s.mockMutableState, request, "", "", retrypolicy.DefaultRetrySettings{})
 			if tc.wantError != "" {
 				s.ErrorContains(err, tc.wantError)
 			} else {

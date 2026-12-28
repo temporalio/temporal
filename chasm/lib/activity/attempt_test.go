@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/testing/protorequire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -861,7 +862,8 @@ func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 	valid, err = a.IsDispatchTaskValid(ctx, 8)
 	require.NoError(t, err)
 	require.True(t, valid, "the reissued dispatch stamp must remain valid")
-	require.Equal(t, resetTime, a.GetScheduleTime().AsTime())
+	require.Equal(t, resetTime.Add(-time.Hour), a.GetScheduleTime().AsTime(), "the schedule time must not move")
+	require.Equal(t, resetTime, attempt.GetDispatchTime().AsTime())
 	require.Equal(t, int32(8), attempt.GetStamp())
 	require.Equal(t, int32(5), a.GetScheduleToCloseStamp())
 	var dispatches, startTimeouts, closeTimeouts int
@@ -878,7 +880,8 @@ func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 		case *activitypb.ScheduleToCloseTimeoutTask:
 			closeTimeouts++
 			require.Equal(t, int32(5), payload.GetStamp())
-			require.Equal(t, resetTime.Add(10*time.Minute), task.Attributes.ScheduledTime)
+			require.Equal(t, resetTime.Add(10*time.Minute), task.Attributes.ScheduledTime,
+				"ScheduleToClose task must use the workflow reset time")
 		default:
 			t.Fatalf("unexpected task %T", task.Payload)
 		}
@@ -886,6 +889,35 @@ func testRescheduleOnWorkflowResetReissuesScheduledTasks(t *testing.T) {
 	require.Equal(t, 1, dispatches)
 	require.Equal(t, 1, startTimeouts)
 	require.Equal(t, 1, closeTimeouts)
+	require.Equal(t, resetTime.Add(-50*time.Minute), a.scheduleToCloseDeadline(), "retry expiration must retain the original schedule time")
+
+	// A later timeout update must retain the reset time as the timer's anchor.
+	a.ScheduleToCloseTimeout = durationpb.New(20 * time.Minute)
+	ctx.Tasks = nil
+	a.reissueScheduleToClose(ctx)
+	require.Len(t, ctx.Tasks, 1)
+	require.Equal(t, resetTime.Add(20*time.Minute), ctx.Tasks[0].Attributes.ScheduledTime)
+	require.Equal(t, resetTime.Add(-40*time.Minute), a.scheduleToCloseDeadline())
+
+	data, err := proto.Marshal(a.ActivityState)
+	require.NoError(t, err)
+	restoredState := &activitypb.ActivityState{}
+	require.NoError(t, proto.Unmarshal(data, restoredState))
+	restored := &Activity{ActivityState: restoredState}
+	require.Equal(t, resetTime.Add(20*time.Minute), restored.scheduleToCloseTaskDeadline())
+	require.Equal(t, resetTime.Add(-40*time.Minute), restored.scheduleToCloseDeadline())
+}
+
+func TestScheduleToCloseTimerWithoutWorkflowReset(t *testing.T) {
+	ctx := &chasm.MockMutableContext{}
+	scheduledTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	a := &Activity{ActivityState: &activitypb.ActivityState{
+		ScheduleTime: timestamppb.New(scheduledTime), StartDelay: durationpb.New(time.Minute),
+		ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
+	}}
+	a.reissueScheduleToClose(ctx)
+	require.Len(t, ctx.Tasks, 1)
+	require.Equal(t, scheduledTime.Add(11*time.Minute), ctx.Tasks[0].Attributes.ScheduledTime)
 }
 
 func testParentPauseDispatchPreservesRetryAndActiveAttempts(t *testing.T) {

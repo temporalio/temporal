@@ -177,16 +177,9 @@ func (a *Activity) recordScheduleToStartOrCloseTimeoutFailure(
 	message string,
 	cause *failurepb.Failure,
 ) error {
-	failure := &failurepb.Failure{
-		Message: message,
-		Cause:   cause,
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
-			TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{
-				TimeoutType:          timeoutType,
-				LastHeartbeatDetails: a.lastHeartbeatDetails(ctx),
-			},
-		},
-	}
+	failure := commonfailure.NewTimeoutFailure(message, timeoutType)
+	failure.Cause = cause
+	failure.GetTimeoutFailureInfo().LastHeartbeatDetails = a.lastHeartbeatDetails(ctx)
 
 	a.Outcome.Get(ctx).Variant = &activitypb.ActivityOutcome_Failed_{
 		Failed: &activitypb.ActivityOutcome_Failed{
@@ -404,9 +397,11 @@ func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 	}
 }
 
-// RescheduleOnWorkflowReset applies workflow reset time to a reconstructed scheduled activity.
+// RescheduleOnWorkflowReset dispatches a reconstructed scheduled activity at the workflow reset time.
+// It retains the original schedule time for worker responses and retry expiration, while the
+// schedule-to-close timeout task is based on the workflow reset time.
 func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
-	a.ScheduleTime = timestamppb.New(resetTime)
+	a.WorkflowResetTime = timestamppb.New(resetTime)
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Stamp++
 	attempt.DispatchTime = timestamppb.New(resetTime)
@@ -617,7 +612,7 @@ func (a *Activity) dispatchTimeRespectingStartDelay(t time.Time) time.Time {
 // reissueScheduleToClose bumps the ScheduleToCloseStamp and re-emits the ScheduleToClose timeout task
 // at the current deadline.
 func (a *Activity) reissueScheduleToClose(ctx chasm.MutableContext) {
-	if deadline := a.scheduleToCloseDeadline(); !deadline.IsZero() {
+	if deadline := a.scheduleToCloseTaskDeadline(); !deadline.IsZero() {
 		a.ScheduleToCloseStamp++
 		ctx.AddTask(
 			a,
@@ -627,7 +622,17 @@ func (a *Activity) reissueScheduleToClose(ctx chasm.MutableContext) {
 	}
 }
 
-// scheduleToCloseDeadline returns the absolute time at which the ScheduleToClose timeout expires,
+func (a *Activity) scheduleToCloseTaskDeadline() time.Time {
+	if resetTime := a.GetWorkflowResetTime(); resetTime != nil {
+		if timeout := a.GetScheduleToCloseTimeout().AsDuration(); timeout > 0 {
+			return resetTime.AsTime().Add(timeout)
+		}
+		return time.Time{}
+	}
+	return a.scheduleToCloseDeadline()
+}
+
+// scheduleToCloseDeadline returns the original expiration used for retries and Describe,
 // accounting for start delay. Returns zero time if no ScheduleToClose timeout is set.
 func (a *Activity) scheduleToCloseDeadline() time.Time {
 	timeout := a.GetScheduleToCloseTimeout().AsDuration()
@@ -638,10 +643,7 @@ func (a *Activity) scheduleToCloseDeadline() time.Time {
 }
 
 func createActivityTimeoutFailure(timeoutType enumspb.TimeoutType) *failurepb.Failure {
-	return &failurepb.Failure{
-		Message:     fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()),
-		FailureInfo: &failurepb.Failure_TimeoutFailureInfo{TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{TimeoutType: timeoutType}},
-	}
+	return commonfailure.NewTimeoutFailure(fmt.Sprintf(common.FailureReasonActivityTimeout, timeoutType.String()), timeoutType)
 }
 
 func retryTypeForFailure(optionsPresent, handedOff bool) activitypb.ActivityRetryType {

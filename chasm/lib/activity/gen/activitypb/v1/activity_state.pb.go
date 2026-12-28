@@ -394,8 +394,11 @@ type ActivityState struct {
 	// Present when the activity uses separate handoff and external-completion timeout/retry settings.
 	// Initialized from the start request after validation and timeout normalization.
 	HandoffOptions *v12.HandoffOptions `protobuf:"bytes,28,opt,name=handoff_options,json=handoffOptions,proto3" json:"handoff_options,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Workflow reset time used to schedule the schedule-to-close timeout task. If unset, the
+	// original schedule time and start delay determine the timeout task deadline.
+	WorkflowResetTime *timestamppb.Timestamp `protobuf:"bytes,29,opt,name=workflow_reset_time,json=workflowResetTime,proto3" json:"workflow_reset_time,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ActivityState) Reset() {
@@ -620,6 +623,13 @@ func (x *ActivityState) GetHandoffTime() *timestamppb.Timestamp {
 func (x *ActivityState) GetHandoffOptions() *v12.HandoffOptions {
 	if x != nil {
 		return x.HandoffOptions
+	}
+	return nil
+}
+
+func (x *ActivityState) GetWorkflowResetTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.WorkflowResetTime
 	}
 	return nil
 }
@@ -1492,7 +1502,7 @@ var File_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto protor
 
 const file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_rawDesc = "" +
 	"\n" +
-	"@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a9temporal/server/chasm/lib/callback/proto/v1/message.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a(temporal/api/deployment/v1/message.proto\x1a$temporal/api/enums/v1/workflow.proto\x1a%temporal/api/failure/v1/message.proto\x1a#temporal/api/nexus/v1/message.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\x1a'temporal/api/taskqueue/v1/message.proto\"\x91\x10\n" +
+	"@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a9temporal/server/chasm/lib/callback/proto/v1/message.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a(temporal/api/deployment/v1/message.proto\x1a$temporal/api/enums/v1/workflow.proto\x1a%temporal/api/failure/v1/message.proto\x1a#temporal/api/nexus/v1/message.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\x1a'temporal/api/taskqueue/v1/message.proto\"\xdd\x10\n" +
 	"\rActivityState\x12I\n" +
 	"\ractivity_type\x18\x01 \x01(\v2$.temporal.api.common.v1.ActivityTypeR\factivityType\x12C\n" +
 	"\n" +
@@ -1525,7 +1535,8 @@ const file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_rawD
 	"\n" +
 	"handed_off\x18\x1a \x01(\bR\thandedOff\x12=\n" +
 	"\fhandoff_time\x18\x1b \x01(\v2\x1a.google.protobuf.TimestampR\vhandoffTime\x12Q\n" +
-	"\x0fhandoff_options\x18\x1c \x01(\v2(.temporal.api.activity.v1.HandoffOptionsR\x0ehandoffOptions\"\xa7\x01\n" +
+	"\x0fhandoff_options\x18\x1c \x01(\v2(.temporal.api.activity.v1.HandoffOptionsR\x0ehandoffOptions\x12J\n" +
+	"\x13workflow_reset_time\x18\x1d \x01(\v2\x1a.google.protobuf.TimestampR\x11workflowResetTime\"\xa7\x01\n" +
 	"\x13ActivityCancelState\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12=\n" +
@@ -1685,38 +1696,39 @@ var file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_depIdx
 	22, // 16: temporal.server.chasm.lib.activity.proto.v1.ActivityState.callback_metadata:type_name -> temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata
 	19, // 17: temporal.server.chasm.lib.activity.proto.v1.ActivityState.handoff_time:type_name -> google.protobuf.Timestamp
 	23, // 18: temporal.server.chasm.lib.activity.proto.v1.ActivityState.handoff_options:type_name -> temporal.api.activity.v1.HandoffOptions
-	19, // 19: temporal.server.chasm.lib.activity.proto.v1.ActivityCancelState.request_time:type_name -> google.protobuf.Timestamp
-	19, // 20: temporal.server.chasm.lib.activity.proto.v1.ActivityPauseState.pause_time:type_name -> google.protobuf.Timestamp
-	17, // 21: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.current_retry_interval:type_name -> google.protobuf.Duration
-	19, // 22: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.started_time:type_name -> google.protobuf.Timestamp
-	19, // 23: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.complete_time:type_name -> google.protobuf.Timestamp
-	11, // 24: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_failure_details:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails
-	24, // 25: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_worker_principal:type_name -> temporal.api.common.v1.Principal
-	25, // 26: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_deployment_version:type_name -> temporal.api.deployment.v1.WorkerDeploymentVersion
-	19, // 27: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.dispatch_time:type_name -> google.protobuf.Timestamp
-	1,  // 28: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.current_retry_interval_source:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityRetryIntervalSource
-	2,  // 29: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.pending_retry_type:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityRetryType
-	12, // 30: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.handoff_state:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState
-	26, // 31: temporal.server.chasm.lib.activity.proto.v1.ActivityHeartbeatState.details:type_name -> temporal.api.common.v1.Payloads
-	19, // 32: temporal.server.chasm.lib.activity.proto.v1.ActivityHeartbeatState.recorded_time:type_name -> google.protobuf.Timestamp
-	26, // 33: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.input:type_name -> temporal.api.common.v1.Payloads
-	27, // 34: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.header:type_name -> temporal.api.common.v1.Header
-	28, // 35: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
-	29, // 36: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.propagated_nexus_serialization_context:type_name -> temporal.api.nexus.v1.PropagatedSerializationContext
-	13, // 37: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.successful:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Successful
-	14, // 38: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.failed:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Failed
-	30, // 39: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.retry_state:type_name -> temporal.api.enums.v1.RetryState
-	19, // 40: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails.time:type_name -> google.protobuf.Timestamp
-	31, // 41: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails.failure:type_name -> temporal.api.failure.v1.Failure
-	19, // 42: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState.start_to_close_started_time:type_name -> google.protobuf.Timestamp
-	19, // 43: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState.start_to_close_task_dispatch_time:type_name -> google.protobuf.Timestamp
-	26, // 44: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Successful.output:type_name -> temporal.api.common.v1.Payloads
-	31, // 45: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Failed.failure:type_name -> temporal.api.failure.v1.Failure
-	46, // [46:46] is the sub-list for method output_type
-	46, // [46:46] is the sub-list for method input_type
-	46, // [46:46] is the sub-list for extension type_name
-	46, // [46:46] is the sub-list for extension extendee
-	0,  // [0:46] is the sub-list for field type_name
+	19, // 19: temporal.server.chasm.lib.activity.proto.v1.ActivityState.workflow_reset_time:type_name -> google.protobuf.Timestamp
+	19, // 20: temporal.server.chasm.lib.activity.proto.v1.ActivityCancelState.request_time:type_name -> google.protobuf.Timestamp
+	19, // 21: temporal.server.chasm.lib.activity.proto.v1.ActivityPauseState.pause_time:type_name -> google.protobuf.Timestamp
+	17, // 22: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.current_retry_interval:type_name -> google.protobuf.Duration
+	19, // 23: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.started_time:type_name -> google.protobuf.Timestamp
+	19, // 24: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.complete_time:type_name -> google.protobuf.Timestamp
+	11, // 25: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_failure_details:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails
+	24, // 26: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_worker_principal:type_name -> temporal.api.common.v1.Principal
+	25, // 27: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_deployment_version:type_name -> temporal.api.deployment.v1.WorkerDeploymentVersion
+	19, // 28: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.dispatch_time:type_name -> google.protobuf.Timestamp
+	1,  // 29: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.current_retry_interval_source:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityRetryIntervalSource
+	2,  // 30: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.pending_retry_type:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityRetryType
+	12, // 31: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.handoff_state:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState
+	26, // 32: temporal.server.chasm.lib.activity.proto.v1.ActivityHeartbeatState.details:type_name -> temporal.api.common.v1.Payloads
+	19, // 33: temporal.server.chasm.lib.activity.proto.v1.ActivityHeartbeatState.recorded_time:type_name -> google.protobuf.Timestamp
+	26, // 34: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.input:type_name -> temporal.api.common.v1.Payloads
+	27, // 35: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.header:type_name -> temporal.api.common.v1.Header
+	28, // 36: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.user_metadata:type_name -> temporal.api.sdk.v1.UserMetadata
+	29, // 37: temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.propagated_nexus_serialization_context:type_name -> temporal.api.nexus.v1.PropagatedSerializationContext
+	13, // 38: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.successful:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Successful
+	14, // 39: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.failed:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Failed
+	30, // 40: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.retry_state:type_name -> temporal.api.enums.v1.RetryState
+	19, // 41: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails.time:type_name -> google.protobuf.Timestamp
+	31, // 42: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails.failure:type_name -> temporal.api.failure.v1.Failure
+	19, // 43: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState.start_to_close_started_time:type_name -> google.protobuf.Timestamp
+	19, // 44: temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.HandoffState.start_to_close_task_dispatch_time:type_name -> google.protobuf.Timestamp
+	26, // 45: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Successful.output:type_name -> temporal.api.common.v1.Payloads
+	31, // 46: temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Failed.failure:type_name -> temporal.api.failure.v1.Failure
+	47, // [47:47] is the sub-list for method output_type
+	47, // [47:47] is the sub-list for method input_type
+	47, // [47:47] is the sub-list for extension type_name
+	47, // [47:47] is the sub-list for extension extendee
+	0,  // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_init() }
