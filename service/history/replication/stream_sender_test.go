@@ -1400,6 +1400,7 @@ func (s *streamSenderSuite) TestLivenessMonitor() {
 	s.streamSender.recvSignalChan <- struct{}{}
 	livenessMonitor(
 		s.streamSender.recvSignalChan,
+		dynamicconfig.GetDurationPropertyFn(0),
 		dynamicconfig.GetDurationPropertyFn(time.Second),
 		dynamicconfig.GetIntPropertyFn(1),
 		s.streamSender.shutdownChan,

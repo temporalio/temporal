@@ -142,6 +142,9 @@ func (s *StreamSenderImpl) Start() {
 	go WrapEventLoop(s.server.Context(), s.recvEventLoop, s.Stop, s.logger, s.metrics, s.clientShardKey, s.serverShardKey, s.config)
 	go livenessMonitor(
 		s.recvSignalChan,
+		// The receiver sends nothing until it receives a message, so the sender has no first
+		// message timeout.
+		dynamicconfig.GetDurationPropertyFn(0),
 		s.config.ReplicationStreamSyncStatusDuration,
 		s.config.ReplicationStreamSenderLivenessMultiplier,
 		s.shutdownChan,
