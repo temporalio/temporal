@@ -71,14 +71,15 @@ func (a *Activity) eagerActivityTaskData(
 	// This data is used to construct the eager response after the transaction has completed, so
 	// it must not retain mutable state owned by the transaction.
 	return &eagerActivityTaskData{
-		namespaceID:                         request.namespaceID,
-		namespace:                           request.namespace,
-		runID:                               key.RunID,
-		activityType:                        common.CloneProto(a.GetActivityType()),
-		activityID:                          key.BusinessID,
-		header:                              common.CloneProto(requestData.GetHeader()),
-		input:                               common.CloneProto(requestData.GetInput()),
-		heartbeatDetails:                    common.CloneProto(lastHeartbeat.GetDetails()),
+		namespaceID:      request.namespaceID,
+		namespace:        request.namespace,
+		runID:            key.RunID,
+		activityType:     common.CloneProto(a.GetActivityType()),
+		activityID:       key.BusinessID,
+		header:           common.CloneProto(requestData.GetHeader()),
+		input:            common.CloneProto(requestData.GetInput()),
+		heartbeatDetails: common.CloneProto(lastHeartbeat.GetDetails()),
+		// The activity's original schedule time can precede the current attempt's schedule time.
 		scheduledTime:                       common.CloneProto(a.GetScheduleTime()),
 		currentAttemptScheduledTime:         common.CloneProto(scheduledTime),
 		startedTime:                         common.CloneProto(startedTime),

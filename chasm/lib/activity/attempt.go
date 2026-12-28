@@ -394,9 +394,10 @@ func (a *Activity) OnWorkflowUnpaused(ctx chasm.MutableContext) {
 }
 
 // RescheduleOnWorkflowReset dispatches a reconstructed scheduled activity at the workflow reset time.
-// Like legacy workflow activities, it keeps the original schedule time, so the ScheduleToClose deadline
-// and the scheduled time reported to workers do not move.
+// It retains the original schedule time for worker responses and retry expiration, while the
+// schedule-to-close timeout task is based on the workflow reset time.
 func (a *Activity) RescheduleOnWorkflowReset(ctx chasm.MutableContext, resetTime time.Time) {
+	a.WorkflowResetTime = timestamppb.New(resetTime)
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Stamp++
 	attempt.DispatchTime = timestamppb.New(resetTime)
@@ -607,7 +608,7 @@ func (a *Activity) dispatchTimeRespectingStartDelay(t time.Time) time.Time {
 // reissueScheduleToClose bumps the ScheduleToCloseStamp and re-emits the ScheduleToClose timeout task
 // at the current deadline.
 func (a *Activity) reissueScheduleToClose(ctx chasm.MutableContext) {
-	if deadline := a.scheduleToCloseDeadline(); !deadline.IsZero() {
+	if deadline := a.scheduleToCloseTaskDeadline(); !deadline.IsZero() {
 		a.ScheduleToCloseStamp++
 		ctx.AddTask(
 			a,
@@ -617,7 +618,17 @@ func (a *Activity) reissueScheduleToClose(ctx chasm.MutableContext) {
 	}
 }
 
-// scheduleToCloseDeadline returns the absolute time at which the ScheduleToClose timeout expires,
+func (a *Activity) scheduleToCloseTaskDeadline() time.Time {
+	if resetTime := a.GetWorkflowResetTime(); resetTime != nil {
+		if timeout := a.GetScheduleToCloseTimeout().AsDuration(); timeout > 0 {
+			return resetTime.AsTime().Add(timeout)
+		}
+		return time.Time{}
+	}
+	return a.scheduleToCloseDeadline()
+}
+
+// scheduleToCloseDeadline returns the original expiration used for retries and Describe,
 // accounting for start delay. Returns zero time if no ScheduleToClose timeout is set.
 func (a *Activity) scheduleToCloseDeadline() time.Time {
 	timeout := a.GetScheduleToCloseTimeout().AsDuration()

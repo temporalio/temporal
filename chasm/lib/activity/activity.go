@@ -391,6 +391,7 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 		WorkflowNamespace:           namespace,
 		HeartbeatDetails:            lastHeartbeat.GetDetails(),
 		CurrentAttemptScheduledTime: scheduledTime,
+		// The scheduled event records when the activity was first scheduled; the current attempt may be later.
 		ScheduledEvent: &historypb.HistoryEvent{
 			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
 			EventTime: a.GetScheduleTime(),

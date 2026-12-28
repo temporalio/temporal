@@ -181,6 +181,10 @@ message ActivityState {
   // Present when the activity uses separate handoff and external-completion timeout/retry settings.
   // Initialized from the start request after validation and timeout normalization.
   temporal.api.activity.v1.HandoffOptions handoff_options = 28;
+
+  // Workflow reset time used to schedule the schedule-to-close timeout task. If unset, the
+  // original schedule time and start delay determine the timeout task deadline.
+  google.protobuf.Timestamp workflow_reset_time = 29;
 }
 
 message ActivityCancelState {
