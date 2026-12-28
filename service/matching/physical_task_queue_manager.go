@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -34,6 +35,7 @@ import (
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/matching/counter"
 	"go.temporal.io/testx/failpoint"
@@ -917,7 +919,29 @@ func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
+	unbind := c.UnbindSession
+	engine, nsName := c.partitionMgr.engine, c.partitionMgr.ns.Name().String()
+	if engine.config.EnableSessionWorkerQueueDrainEvents(nsName) {
+		partition := c.queue.Partition()
+		events := startSessionWorkerQueueDrainEvents(engine.eventLogger, wideevents.SessionWorkerQueueDrainPayload{
+			Namespace:         nsName,
+			TaskQueue:         partition.TaskQueue().Name(),
+			WorkerInstanceKey: partition.RpcName(),
+			TaskType:          partition.TaskType().String(),
+			DrainID:           uuid.NewString(),
+		}, c.backlogMgr.getDB().getTotalApproximateBacklogCount)
+		unbind = func(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+			err := c.UnbindSession(ctx, task)
+			events.recordUnbind(ctx, task, err)
+			return err
+		}
+		callerOnDone := onDone
+		onDone = func(drained bool) {
+			events.finish(c.tqCtx, c.config.SessionWorkerQueueDrainMaxRatePerSecond(), drained)
+			callerOnDone(drained)
+		}
+	}
+	go c.matcher.drainSessionWorkerQueue(unbind, backlogDrained, onDone)
 }
 
 func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {

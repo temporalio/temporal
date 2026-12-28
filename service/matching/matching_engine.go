@@ -3300,6 +3300,7 @@ func (e *matchingEngineImpl) DrainSessionWorkerQueue(
 
 // Outcomes of a session worker queue drain, recorded on SessionWorkerQueueDrainCounter.
 const (
+	sessionWorkerQueueDrainStarted     = "started"
 	sessionWorkerQueueDrainCompleted   = "completed"
 	sessionWorkerQueueDrainStopped     = "stopped"
 	sessionWorkerQueueDrainStartFailed = "start_failed"

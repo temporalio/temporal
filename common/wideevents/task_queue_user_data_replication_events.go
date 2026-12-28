@@ -3,7 +3,6 @@ package wideevents
 import (
 	"errors"
 	"maps"
-	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/api/serviceerror"
@@ -53,8 +52,7 @@ func (e TaskQueueUserDataReplicationEvent) Attributes() []attribute.KeyValue {
 	}
 	if e.Error != nil {
 		details["error_code"] = TaskQueueUserDataReplicationErrorCode(e.Error).String()
-		msg := e.Error.Error()
-		details["error_message"] = strings.ToValidUTF8(msg[:min(len(msg), 512)], "")
+		details["error_message"] = errorMessage(e.Error)
 	}
 	return NamespaceLifecyclePayload{
 		Phase:       e.Phase,

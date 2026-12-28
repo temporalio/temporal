@@ -63,6 +63,7 @@ type (
 		EnableWorkerConfigEvents                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		EnableWorkerMetricsEvents                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		WorkerMetricsEventInterval               dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		EnableSessionWorkerQueueDrainEvents      dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		WorkerRegistryNumBuckets                 dynamicconfig.IntPropertyFn
 		WorkerRegistryEntryTTL                   dynamicconfig.DurationPropertyFn
 		WorkerRegistryMinEvictAge                dynamicconfig.DurationPropertyFn
@@ -340,6 +341,7 @@ func NewConfig(
 		EnableWorkerConfigEvents:                 dynamicconfig.MatchingEnableWorkerConfigEvents.Get(dc),
 		EnableWorkerMetricsEvents:                dynamicconfig.MatchingEnableWorkerMetricsEvents.Get(dc),
 		WorkerMetricsEventInterval:               dynamicconfig.MatchingWorkerMetricsEventInterval.Get(dc),
+		EnableSessionWorkerQueueDrainEvents:      dynamicconfig.MatchingEnableSessionWorkerQueueDrainEvents.Get(dc),
 		WorkerRegistryNumBuckets:                 dynamicconfig.MatchingWorkerRegistryNumBuckets.Get(dc),
 		WorkerRegistryEntryTTL:                   dynamicconfig.MatchingWorkerRegistryEntryTTL.Get(dc),
 		WorkerRegistryMinEvictAge:                dynamicconfig.MatchingWorkerRegistryMinEvictAge.Get(dc),

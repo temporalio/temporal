@@ -93,20 +93,20 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-type userDataReplicationEventLogger struct {
+type captureEventLogger struct {
 	embedded.Logger
 	records chan otellog.Record
 }
 
-func (l *userDataReplicationEventLogger) Emit(_ context.Context, record otellog.Record) {
+func (l *captureEventLogger) Emit(_ context.Context, record otellog.Record) {
 	l.records <- record
 }
 
-func (l *userDataReplicationEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
+func (l *captureEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
 	return true
 }
 
-func readUserDataReplicationEvent(t *testing.T, logger *userDataReplicationEventLogger, phase string) map[string]any {
+func readUserDataReplicationEvent(t *testing.T, logger *captureEventLogger, phase string) map[string]any {
 	t.Helper()
 	record := await.Rcv(t, logger.records)
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
@@ -128,7 +128,7 @@ func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) 
 
 	controller := gomock.NewController(t)
 	store := persistence.NewMockTaskManager(controller)
-	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	logger := &captureEventLogger{records: make(chan otellog.Record, 2)}
 	engine := &matchingEngineImpl{
 		taskManager: store,
 		eventLogger: logger,
@@ -199,7 +199,7 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 	t.Parallel()
 
 	store := persistence.NewMockTaskManager(gomock.NewController(t))
-	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 4)}
+	logger := &captureEventLogger{records: make(chan otellog.Record, 4)}
 	engine := &matchingEngineImpl{
 		taskManager: store,
 		eventLogger: logger,
@@ -262,7 +262,7 @@ func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
 	registry := namespace.NewMockRegistry(controller)
 	lookupErr := serviceerror.NewUnavailable("namespace lookup failed")
 	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(nil, lookupErr).Times(2)
-	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	logger := &captureEventLogger{records: make(chan otellog.Record, 2)}
 	engine := &matchingEngineImpl{
 		eventLogger:       logger,
 		hostInfoProvider:  host,
@@ -3180,7 +3180,7 @@ func (s *matchingEngineSuite) seedTaskQueueUserData(taskQueue string, data *pers
 }
 
 func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventEmitsDeploymentMerge() {
-	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 1)}
+	logger := &captureEventLogger{records: make(chan otellog.Record, 1)}
 	s.matchingEngine.eventLogger = logger
 	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	taskQueue := testvars.New(s.T()).TaskQueue().GetName()
@@ -8470,8 +8470,16 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 		return pm
 	}
 
-	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
-		s.Run(taskType.String(), func() {
+	for _, tc := range []struct {
+		name          string
+		taskType      enumspb.TaskQueueType
+		eventsEnabled bool
+	}{
+		{name: "workflow", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, eventsEnabled: true},
+		{name: "activity", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, eventsEnabled: true},
+		{name: "events disabled", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+	} {
+		s.Run(tc.name, func() {
 			t := s.T()
 			ctx := t.Context()
 			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
@@ -8481,10 +8489,14 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			capture := metricsHandler.StartCapture()
 			defer metricsHandler.StopCapture(capture)
 			s.matchingEngine.Stop()
-			s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+			config := s.newConfig()
+			config.EnableSessionWorkerQueueDrainEvents = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.eventsEnabled)
+			s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
 			s.matchingEngine.metricsHandler = metricsHandler
+			eventLogger := &captureEventLogger{records: make(chan otellog.Record, 10)}
+			s.matchingEngine.eventLogger = eventLogger
 			s.matchingEngine.Start()
-			require.NoError(t, addTask(ctx, tv, taskType))
+			require.NoError(t, addTask(ctx, tv, tc.taskType))
 
 			release := make(chan struct{})
 			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(&historyservice.UnbindSessionRequest{
@@ -8495,19 +8507,35 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			})
 
 			_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
-				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, taskType),
+				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, tc.taskType),
 			})
 			require.NoError(t, err)
 
-			err = addTask(ctx, tv, taskType)
+			err = addTask(ctx, tv, tc.taskType)
 			require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
 
 			close(release)
-			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, await.PollFixed(50*time.Millisecond))
+			await.RequireTrue(t, func() bool { return loaded(ctx, tv, tc.taskType) == nil }, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
-			require.Len(t, recordings, 1, "a completed drain is counted once")
-			require.Equal(t, sessionWorkerQueueDrainCompleted, recordings[0].Tags["outcome"])
-			require.Equal(t, s.ns.Name().String(), recordings[0].Tags["namespace"])
+			require.Len(t, recordings, 2, "a completed drain is counted once when it starts and once when it ends")
+			require.Equal(t, sessionWorkerQueueDrainStarted, recordings[0].Tags["outcome"])
+			require.Equal(t, sessionWorkerQueueDrainCompleted, recordings[1].Tags["outcome"])
+			require.Equal(t, s.ns.Name().String(), recordings[1].Tags["namespace"])
+
+			if !tc.eventsEnabled {
+				require.Empty(t, eventLogger.records)
+				return
+			}
+			started, completed := readDrainEvent(t, eventLogger), readDrainEvent(t, eventLogger)
+			require.Equal(t, "started", started["status"])
+			require.Equal(t, "completed", completed["status"])
+			require.Equal(t, int64(1), completed["tasks_drained"])
+			require.Equal(t, started["drain_id"], completed["drain_id"])
+			require.NotEmpty(t, started["drain_id"])
+			require.Equal(t, s.ns.Name().String(), started["namespace"])
+			require.Equal(t, tv.TaskQueue().GetName(), started["task_queue"])
+			require.Equal(t, tv.StickyTaskQueue().GetName(), started["worker_instance_key"])
+			require.Equal(t, tc.taskType.String(), started["task_type"])
 		})
 	}
 
@@ -8536,8 +8564,12 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			capture := metricsHandler.StartCapture()
 			defer metricsHandler.StopCapture(capture)
 			s.matchingEngine.Stop()
-			s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+			config := s.newConfig()
+			config.EnableSessionWorkerQueueDrainEvents = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+			s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
 			s.matchingEngine.metricsHandler = metricsHandler
+			eventLogger := &captureEventLogger{records: make(chan otellog.Record, 10)}
+			s.matchingEngine.eventLogger = eventLogger
 			s.matchingEngine.Start()
 			require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Return(nil, tc.unbindErr)
@@ -8548,11 +8580,17 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.NoError(t, err)
 
 			await.RequireTrue(t, func() bool {
-				return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
+				return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 1
 			}, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
-			require.Len(t, recordings, 1)
-			require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
+			require.Len(t, recordings, 2)
+			require.Equal(t, sessionWorkerQueueDrainStarted, recordings[0].Tags["outcome"])
+			require.Equal(t, sessionWorkerQueueDrainStopped, recordings[1].Tags["outcome"])
+			require.Equal(t, "started", readDrainEvent(t, eventLogger)["status"])
+			stopped := readDrainEvent(t, eventLogger)
+			require.Equal(t, "stopped", stopped["status"])
+			require.Equal(t, "namespace_not_active", stopped["stop_reason"])
+			require.Equal(t, tv.WorkflowID(), stopped["last_error_workflow_id"])
 			// A stopped drain keeps the task queued, and the queue takes tasks again.
 			pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 			require.NotNil(t, pm)
@@ -8561,6 +8599,40 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
 		})
 	}
+
+	s.Run("shutdown stops the drain", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		config := s.newConfig()
+		config.EnableSessionWorkerQueueDrainEvents = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
+		eventLogger := &captureEventLogger{records: make(chan otellog.Record, 10)}
+		s.matchingEngine.eventLogger = eventLogger
+		s.matchingEngine.Start()
+		require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		unbinding := make(chan struct{})
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *historyservice.UnbindSessionRequest, _ ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+				close(unbinding)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+		await.Rcv(t, unbinding)
+		s.matchingEngine.Stop()
+
+		require.Equal(t, "started", readDrainEvent(t, eventLogger)["status"])
+		stopped := readDrainEvent(t, eventLogger)
+		require.Equal(t, "stopped", stopped["status"])
+		require.Equal(t, "queue_unloaded", stopped["stop_reason"])
+		require.NotContains(t, stopped, "last_error", "a closing queue is not the workflow's failure")
+	})
 
 	s.Run("zero drain rate stops the drain", func() {
 		t := s.T()
@@ -8571,9 +8643,12 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 		defer metricsHandler.StopCapture(capture)
 		config := s.newConfig()
 		config.SessionWorkerQueueDrainMaxRatePerSecond = dynamicconfig.GetFloatPropertyFnFilteredByTaskQueue(0)
+		config.EnableSessionWorkerQueueDrainEvents = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 		s.matchingEngine.Stop()
 		s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
 		s.matchingEngine.metricsHandler = metricsHandler
+		eventLogger := &captureEventLogger{records: make(chan otellog.Record, 10)}
+		s.matchingEngine.eventLogger = eventLogger
 		s.matchingEngine.Start()
 		require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
@@ -8584,11 +8659,17 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 		require.NoError(t, err)
 
 		await.RequireTrue(t, func() bool {
-			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
+			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 1
 		}, await.PollFixed(50*time.Millisecond))
 		recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
-		require.Len(t, recordings, 1)
-		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
+		require.Len(t, recordings, 2)
+		require.Equal(t, sessionWorkerQueueDrainStarted, recordings[0].Tags["outcome"])
+		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[1].Tags["outcome"])
+		require.Equal(t, "started", readDrainEvent(t, eventLogger)["status"])
+		stopped := readDrainEvent(t, eventLogger)
+		require.Equal(t, "stopped", stopped["status"])
+		require.Equal(t, "zero_drain_rate", stopped["stop_reason"])
+		require.Equal(t, int64(1), stopped["tasks_remaining"])
 		// No unbind was sent, so the task stays queued.
 		pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 		require.NotNil(t, pm)

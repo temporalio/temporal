@@ -3,6 +3,7 @@ package wideevents
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -33,4 +34,10 @@ func jsonAttr(key string, v any) attribute.KeyValue {
 		return attribute.String(key, string(b))
 	}
 	return attribute.String(key, fmt.Sprintf("%v", v))
+}
+
+// errorMessage returns err's message, cut to a size that is safe to store in one field.
+func errorMessage(err error) string {
+	msg := err.Error()
+	return strings.ToValidUTF8(msg[:min(len(msg), 512)], "")
 }
