@@ -19,6 +19,8 @@ import (
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
 	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"go.temporal.io/server/chasm/lib/workercontroller"
+	workercontrollerpb "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
@@ -168,6 +170,7 @@ var Module = fx.Options(
 	fx.Provide(namespacereplicationpb.NewNamespaceReplicationServiceLayeredClient),
 	chasmnexus.FrontendModule,
 	chasmscheduler.Module,
+	workercontroller.ComponentModule,
 	chasmworkflow.Module,
 	chasmcallback.Module,
 	namespacereplication.Module,
@@ -904,6 +907,7 @@ func AdminHandlerProvider(
 	repairPolicy nsreplication.RepairPolicy,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	metricsHandler metrics.Handler,
+	wciClient workercontrollerpb.WorkerControllerInstanceServiceClient,
 	namespaceDLQHandler nsreplication.DLQMessageHandler,
 	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
 	deliveryPolicy nsreplication.DeliveryPolicy,
@@ -939,6 +943,7 @@ func AdminHandlerProvider(
 		repairPolicy,
 		schedulerClient,
 		metricsHandler,
+		wciClient,
 		taskCategoryRegistry,
 		matchingClient,
 		deliveryPolicy,
