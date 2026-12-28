@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -308,4 +309,63 @@ func (s *outboundQueueActiveTaskExecutorSuite) mustGenerateTaskID() int64 {
 	taskID, err := s.mockShard.GenerateTaskID()
 	s.NoError(err)
 	return taskID
+}
+
+type outboundTimeoutTestTask struct{}
+
+// A task type registered with WithOutboundTimeout gets that deadline; others keep the default.
+func (s *outboundQueueActiveTaskExecutorSuite) TestExecute_ChasmTaskTimeout() {
+	lib := chasm.NewMockLibrary(s.controller)
+	lib.EXPECT().Name().Return("timeouttest").AnyTimes()
+	lib.EXPECT().Components().Return(nil).AnyTimes()
+	lib.EXPECT().Tasks().Return([]*chasm.RegistrableTask{
+		chasm.NewRegistrableSideEffectTask("slow", chasm.NewMockSideEffectTaskHandler[any, *outboundTimeoutTestTask](s.controller),
+			chasm.WithOutboundTimeout(2*time.Minute)),
+	}).AnyTimes()
+	lib.EXPECT().NexusServices().Return(nil).AnyTimes()
+	lib.EXPECT().NexusServiceProcessors().Return(nil).AnyTimes()
+	registry := chasm.NewRegistry(s.logger)
+	s.NoError(registry.Register(lib))
+	s.mockShard.SetChasmRegistry(registry)
+	slowID, ok := registry.TaskIDFor(&outboundTimeoutTestTask{})
+	s.True(ok)
+
+	tv := testvars.New(s.T())
+	for _, tc := range []struct {
+		name   string
+		typeID uint32
+		want   time.Duration
+	}{
+		{"registered timeout", slowID, 2 * time.Minute},
+		{"default", slowID + 1, outboundTaskTimeout},
+	} {
+		s.Run(tc.name, func() {
+			task := &tasks.ChasmTask{
+				WorkflowKey: tv.Any().WorkflowKey(),
+				TaskID:      s.mustGenerateTaskID(),
+				Category:    tasks.CategoryOutbound,
+				Destination: tv.Any().String(),
+				Info:        &persistencespb.ChasmTaskInfo{TypeId: tc.typeID, ArchetypeId: tests.ArchetypeID},
+			}
+			var deadline time.Time
+			s.mockWorkflowCache.EXPECT().
+				GetOrCreateChasmExecution(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), tests.ArchetypeID, gomock.Any()).
+				DoAndReturn(func(ctx context.Context, _, _, _, _, _ any) (historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, error) {
+					deadline, _ = ctx.Deadline()
+					return s.mockWorkflowContext, func(error) {}, nil
+				})
+			s.mockWorkflowContext.EXPECT().LoadMutableState(gomock.Any(), gomock.Any()).Return(s.mockMutableState, nil)
+			s.mockMutableState.EXPECT().ChasmTree().Return(s.mockChasmTree)
+			s.mockChasmTree.EXPECT().ExecuteSideEffectTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+			executable := queues.NewMockExecutable(s.controller)
+			executable.EXPECT().GetTask().Return(task).AnyTimes()
+			executable.EXPECT().Attempt().Return(1).AnyTimes()
+			executable.EXPECT().GetWorkflowID().Return("").AnyTimes()
+
+			start := time.Now()
+			result := s.executor.Execute(context.Background(), executable)
+			s.NoError(result.ExecutionErr)
+			s.WithinDuration(start.Add(tc.want), deadline, time.Second)
+		})
+	}
 }

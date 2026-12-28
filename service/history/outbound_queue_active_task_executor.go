@@ -127,7 +127,7 @@ func (e *outboundQueueActiveTaskExecutor) executeChasmSideEffectTask(
 	ctx context.Context,
 	task *tasks.ChasmTask,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, outboundTaskTimeout)
+	ctx, cancel := context.WithTimeout(ctx, e.chasmTaskTimeout(task))
 	defer cancel()
 
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, e.shardContext, e.cache, task)
@@ -154,6 +154,14 @@ func (e *outboundQueueActiveTaskExecutor) executeChasmSideEffectTask(
 		task,
 	)
 	return err
+}
+
+// chasmTaskTimeout is the task type's registered outbound timeout, or the default.
+func (e *outboundQueueActiveTaskExecutor) chasmTaskTimeout(task *tasks.ChasmTask) time.Duration {
+	if rt, ok := e.shardContext.ChasmRegistry().TaskByID(task.Info.GetTypeId()); ok && rt.OutboundTimeout() > 0 {
+		return rt.OutboundTimeout() * debug.TimeoutMultiplier
+	}
+	return outboundTaskTimeout
 }
 
 func (e *outboundQueueActiveTaskExecutor) executeStateMachineTask(
