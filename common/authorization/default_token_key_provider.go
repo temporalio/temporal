@@ -103,7 +103,7 @@ func (a *defaultTokenKeyProvider) RsaKey(alg string, kid string) (*rsa.PublicKey
 }
 
 func (a *defaultTokenKeyProvider) EcdsaKey(alg string, kid string) (*ecdsa.PublicKey, error) {
-	if !strings.EqualFold(alg, jwt.SigningMethodES256.Name) {
+	if !strings.EqualFold(alg, jwt.SigningMethodES256.Name) && !strings.EqualFold(alg, jwt.SigningMethodES384.Name) {
 		return nil, fmt.Errorf("unexpected signing algorithm: %s", alg)
 	}
 
@@ -117,7 +117,7 @@ func (a *defaultTokenKeyProvider) EcdsaKey(alg string, kid string) (*ecdsa.Publi
 }
 
 func (a *defaultTokenKeyProvider) SupportedMethods() []string {
-	return []string{jwt.SigningMethodRS256.Name, jwt.SigningMethodES256.Name}
+	return []string{jwt.SigningMethodRS256.Name, jwt.SigningMethodES256.Name, jwt.SigningMethodES384.Name}
 }
 
 func (a *defaultTokenKeyProvider) timerCallback() {
