@@ -1936,6 +1936,12 @@ an optional feature and also requires a metrics collection system that can handl
 Emitting these events can be expensive. The server controls their emission frequency independently
 of the user-configured SDK heartbeat interval.`,
 	)
+	MatchingEnableSessionWorkerQueueDrainEvents = NewNamespaceBoolSetting(
+		"matching.enableSessionWorkerQueueDrainEvents",
+		false,
+		`MatchingEnableSessionWorkerQueueDrainEvents controls whether to emit session_worker_queue_drain wide events while a dead
+multi-session worker's queue is drained. It is read when a drain starts, so it does not affect drains already running.`,
+	)
 	MatchingEnablePollerAutoscalingMetrics = NewGlobalBoolSetting(
 		"matching.enablePollerAutoscalingMetrics",
 		false,

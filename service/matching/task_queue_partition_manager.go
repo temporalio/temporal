@@ -2134,6 +2134,7 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
 		return
 	}
+	recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainStarted)
 	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
 		if drained {
 			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
