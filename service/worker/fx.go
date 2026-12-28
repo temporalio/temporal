@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/chasm/lib/namespacereplication"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/workercontroller"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
@@ -51,6 +52,8 @@ var Module = fx.Options(
 	deletenamespace.Module,
 	restorenamespace.Module,
 	chasmscheduler.Module,
+	workercontroller.ComponentModule,
+	wciMigrationModule,
 	callback.Module,
 	namespacereplication.Module,
 	scheduler.Module,
@@ -86,6 +89,8 @@ var Module = fx.Options(
 	fx.Provide(HostInfoProvider),
 	fx.Provide(VisibilityManagerConfigProvider),
 	fx.Provide(VisibilityManagerProvider),
+	// WCIs are created here, by the version workflow's activities, so the instance limit counts CHASM ones.
+	fx.Provide(visibility.ChasmVisibilityManagerProvider),
 	fx.Provide(ThrottledLoggerRpsFnProvider),
 	fx.Provide(ConfigProvider),
 	fx.Provide(PersistenceRateLimitingParamsProvider),
