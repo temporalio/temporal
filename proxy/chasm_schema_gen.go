@@ -11,6 +11,7 @@ import (
 	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	proto "google.golang.org/protobuf/proto"
@@ -65,6 +66,11 @@ var chasmComponents = map[uint32]*chasmComponent{
 	1675796142: {
 		fqn:     "flowcontrol.concurrency_limiter",
 		newData: func() proto.Message { return &flowcontrolpb.ConcurrencyState{} },
+		fields:  map[string]chasmField{},
+	},
+	1987605989: {
+		fqn:     "set.string_set",
+		newData: func() proto.Message { return &setpb.SetState{} },
 		fields:  map[string]chasmField{},
 	},
 	2396281733: {
