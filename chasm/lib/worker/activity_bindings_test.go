@@ -69,8 +69,8 @@ func (tt *testTree) read() map[string][]string {
 	component, err := tt.root.Component(ctx, chasm.ComponentRef{})
 	require.NoError(tt.t, err)
 	result := make(map[string][]string)
-	for key, field := range component.(*WorkerGroup).ActivitySets {
-		bindings, err := field.Get(ctx).Read(ctx)
+	for key, activities := range component.(*WorkerGroup).ActivitiesPerWorker {
+		bindings, err := activities.Get(ctx).Read(ctx)
 		require.NoError(tt.t, err)
 		// Sets have no order, so sort to compare.
 		slices.Sort(bindings)
@@ -105,7 +105,7 @@ func TestApplyActivityBindings(t *testing.T) {
 		"worker-3": {Remove: []string{"token-a"}},
 	})
 	require.Equal(t, map[string][]string{"worker-1": {"token-a", "token-b"}}, tree.read())
-	require.Equal(t, []string{"", "ActivitySets", "ActivitySets#worker-1"}, slices.Sorted(maps.Keys(tree.root.Snapshot(nil).Nodes)))
+	require.Equal(t, []string{"", "ActivitiesPerWorker", "ActivitiesPerWorker#worker-1"}, slices.Sorted(maps.Keys(tree.root.Snapshot(nil).Nodes)))
 
 	// Workers are independent: updating one leaves the other unchanged.
 	tree.update(map[string]set.Mutation[string]{

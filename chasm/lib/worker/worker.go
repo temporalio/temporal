@@ -24,8 +24,8 @@ type WorkerGroup struct {
 	chasm.UnimplementedComponent
 	*workerstatepb.WorkerGroupState
 
-	// ActivitySets stores each worker's activity task tokens by worker instance key.
-	ActivitySets chasm.Map[string, set.Set[string]]
+	// ActivitiesPerWorker stores each worker's activity task tokens by worker instance key.
+	ActivitiesPerWorker chasm.Map[string, set.Set[string]]
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -91,18 +91,18 @@ func (g *WorkerGroup) applyActivityBindings(
 		if mutation.IsEmpty() {
 			continue
 		}
-		field, ok := g.ActivitySets[workerKey]
+		activities, ok := g.ActivitiesPerWorker[workerKey]
 		if !ok {
 			if len(mutation.Add) == 0 {
 				continue
 			}
-			if g.ActivitySets == nil {
-				g.ActivitySets = make(chasm.Map[string, set.Set[string]])
+			if g.ActivitiesPerWorker == nil {
+				g.ActivitiesPerWorker = make(chasm.Map[string, set.Set[string]])
 			}
-			field = chasm.NewComponentField(ctx, set.NewStringSet())
-			g.ActivitySets[workerKey] = field
+			activities = chasm.NewComponentField(ctx, set.NewStringSet())
+			g.ActivitiesPerWorker[workerKey] = activities
 		}
-		if err := field.Get(ctx).Update(ctx, mutation); err != nil {
+		if err := activities.Get(ctx).Update(ctx, mutation); err != nil {
 			return err
 		}
 	}
