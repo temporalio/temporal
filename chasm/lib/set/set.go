@@ -1,19 +1,17 @@
 package set
 
 import (
-	"errors"
 	"fmt"
 	"reflect"
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// Value is a type that a Set can store: a Go primitive type other than floating-point and complex numbers, whose
-// equality is unreliable because NaN is not equal to itself, and uintptr.
+// Value is a type that a Set can store. Only strings are supported for now. To support another type, add it here,
+// convert it in encode and decode, and register its set type in the library.
 type Value interface {
-	bool | string | int | int8 | int16 | int32 | int64 | uint | uint8 | uint16 | uint32 | uint64
+	string
 }
 
 type Mutation[K comparable] struct {
@@ -102,21 +100,12 @@ func (s *set[K]) Read(_ chasm.Context) ([]K, error) {
 	return values, nil
 }
 
-// encode returns the bytes stored for value: a string's bytes, one byte for a bool, and a varint for an integer.
+// encode returns the bytes stored for value.
 func encode[K comparable](value K) ([]byte, error) {
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
 	case reflect.String:
 		return []byte(v.String()), nil
-	case reflect.Bool:
-		if v.Bool() {
-			return []byte{1}, nil
-		}
-		return []byte{0}, nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return protowire.AppendVarint(nil, protowire.EncodeZigZag(v.Int())), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return protowire.AppendVarint(nil, v.Uint()), nil
 	default:
 		return nil, fmt.Errorf("set values of type %T are not supported", value)
 	}
@@ -129,38 +118,8 @@ func decode[K comparable](data []byte) (K, error) {
 	switch v.Kind() {
 	case reflect.String:
 		v.SetString(string(data))
-	case reflect.Bool:
-		if len(data) != 1 || data[0] > 1 {
-			return value, invalidValueError(value)
-		}
-		v.SetBool(data[0] == 1)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n, err := decodeVarint(data)
-		i := protowire.DecodeZigZag(n)
-		if err != nil || v.OverflowInt(i) {
-			return value, invalidValueError(value)
-		}
-		v.SetInt(i)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := decodeVarint(data)
-		if err != nil || v.OverflowUint(n) {
-			return value, invalidValueError(value)
-		}
-		v.SetUint(n)
 	default:
 		return value, fmt.Errorf("set values of type %T are not supported", value)
 	}
 	return value, nil
-}
-
-func decodeVarint(data []byte) (uint64, error) {
-	n, length := protowire.ConsumeVarint(data)
-	if length != len(data) {
-		return 0, errors.New("invalid varint")
-	}
-	return n, nil
-}
-
-func invalidValueError(value any) error {
-	return fmt.Errorf("stored set value is not a valid %T", value)
 }

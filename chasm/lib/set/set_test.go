@@ -1,14 +1,12 @@
 package set
 
 import (
-	"math"
 	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -130,39 +128,9 @@ func testRoundTrip[K Value](t *testing.T, values ...K) {
 	require.Equal(t, values[1:], read)
 }
 
-func TestSetStoresPrimitiveValues(t *testing.T) {
+func TestSetStoresValues(t *testing.T) {
 	t.Parallel()
-	testRoundTrip(t, true, false)
 	testRoundTrip(t, "b", "", "a")
-	testRoundTrip(t, 0, -1, math.MaxInt, math.MinInt)
-	testRoundTrip[int8](t, 0, -1, math.MaxInt8, math.MinInt8)
-	testRoundTrip[int16](t, 0, -1, math.MaxInt16, math.MinInt16)
-	testRoundTrip[int32](t, 0, -1, math.MaxInt32, math.MinInt32)
-	testRoundTrip[int64](t, 0, -1, math.MaxInt64, math.MinInt64)
-	testRoundTrip[uint](t, 0, 1, math.MaxUint)
-	testRoundTrip[uint8](t, 0, 1, math.MaxUint8)
-	testRoundTrip[uint16](t, 0, 1, math.MaxUint16)
-	testRoundTrip[uint32](t, 0, 1, math.MaxUint32)
-	testRoundTrip[uint64](t, 0, 1, math.MaxUint64)
-}
-
-func TestSetRejectsInvalidStoredValues(t *testing.T) {
-	t.Parallel()
-	ctx := &chasm.MockMutableContext{}
-	boolSet := newSet[bool]()
-	boolSet.Values = [][]byte{{2}}
-	_, err := boolSet.Read(ctx)
-	require.EqualError(t, err, "stored set value is not a valid bool")
-
-	int8Set := newSet[int8]()
-	int8Set.Values = [][]byte{protowire.AppendVarint(nil, protowire.EncodeZigZag(200))}
-	_, err = int8Set.Read(ctx)
-	require.EqualError(t, err, "stored set value is not a valid int8")
-
-	uint64Set := newSet[uint64]()
-	uint64Set.Values = [][]byte{{1, 2}}
-	_, err = uint64Set.Read(ctx)
-	require.EqualError(t, err, "stored set value is not a valid uint64")
 }
 
 func TestSetRejectsUnsupportedTypes(t *testing.T) {
@@ -183,17 +151,6 @@ func TestLibraryRegistersEveryValueType(t *testing.T) {
 		registered = append(registered, component.GoType())
 	}
 	require.ElementsMatch(t, []reflect.Type{
-		reflect.TypeOf(New[bool]()),
 		reflect.TypeOf(New[string]()),
-		reflect.TypeOf(New[int]()),
-		reflect.TypeOf(New[int8]()),
-		reflect.TypeOf(New[int16]()),
-		reflect.TypeOf(New[int32]()),
-		reflect.TypeOf(New[int64]()),
-		reflect.TypeOf(New[uint]()),
-		reflect.TypeOf(New[uint8]()),
-		reflect.TypeOf(New[uint16]()),
-		reflect.TypeOf(New[uint32]()),
-		reflect.TypeOf(New[uint64]()),
 	}, registered)
 }
