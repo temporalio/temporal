@@ -418,8 +418,8 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 }
 
 // RescheduleActivityTasks reschedules activity attempts after their worker's lease expires.
-// Each attempt is failed with a retryable failure, as if its worker had called RespondActivityTaskFailed.
-// Each workflow's attempts are failed in one update, and each standalone activity's attempt on its own.
+// Each attempt is rescheduled with a retryable failure, as if its worker had reported one.
+// Each workflow's attempts are rescheduled in one update, and each standalone activity's attempt on its own.
 // Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
 // Attempts that fail to reschedule are returned in the response so that the caller can retry them.
 func (h *Handler) RescheduleActivityTasks(
@@ -448,7 +448,7 @@ func (h *Handler) RescheduleActivityTasks(
 	}
 	response := &historyservice.RescheduleActivityTasksResponse{}
 	workflows, standalone := groupRescheduleTokens(tokens)
-	// reschedule fails the attempts at indexes and records them in the response if they may be retried.
+	// reschedule calls fn for the attempts at indexes and records them in the response if they may be retried.
 	reschedule := func(indexes []int, fn func() error) error {
 		err := fn()
 		failed, requestErr := rescheduleResult(ctx, err)
