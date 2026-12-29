@@ -2,11 +2,10 @@ package respondworkflowtaskcompleted
 
 import (
 	"context"
-	"crypto/sha256"
-	"fmt"
 	"math"
 	"time"
 
+	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -27,7 +26,6 @@ import (
 
 type localExecutionCommands struct {
 	startedTime, completedTime time.Time
-	requestID                  string
 	activities                 map[string]int64
 	handoffs                   []localExecutionActivityHandoff
 	timers                     map[string]int64
@@ -65,13 +63,8 @@ func localExecutionCommandOffset(cmd *commandpb.Command) (*durationpb.Duration, 
 	}
 }
 
-func localExecutionRequestID(workflowTaskToken []byte) string {
-	return fmt.Sprintf("local-execution:%x", sha256.Sum256(workflowTaskToken))
-}
-
 func prepareLocalExecution(
 	commands []*commandpb.Command,
-	taskToken []byte,
 	task *historyi.WorkflowTaskInfo,
 	completed *historypb.HistoryEvent,
 	ms historyi.MutableState,
@@ -89,7 +82,6 @@ func prepareLocalExecution(
 	return &localExecutionCommands{
 		startedTime:   task.StartedTime,
 		completedTime: completed.GetEventTime().AsTime(),
-		requestID:     localExecutionRequestID(taskToken),
 		activities:    make(map[string]int64),
 		timers:        make(map[string]int64),
 	}, nil
@@ -248,7 +240,7 @@ func (handler *workflowTaskCompletedHandler) recordLocalExecutionAttempt(
 	stamp := &commonpb.WorkerVersionStamp{UseVersioning: buildID != "", BuildId: buildID}
 	return handler.mutableState.WithLocalExecutionHistoryEvents(started, func() error {
 		_, err := handler.mutableState.AddActivityTaskStartedEvent(
-			ai, ai.GetScheduledEventId(), s.requestID, handler.identity, stamp, nil, nil, handler.workerControlTaskQueue, clock,
+			ai, ai.GetScheduledEventId(), uuid.NewString(), handler.identity, stamp, nil, nil, handler.workerControlTaskQueue, clock,
 		)
 		if err != nil {
 			return err

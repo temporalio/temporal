@@ -446,7 +446,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
 			false)
 	} else if localExecution, rejection := prepareLocalExecution(
-		commands, request.GetTaskToken(), currentWorkflowTask, completedEvent, ms,
+		commands, currentWorkflowTask, completedEvent, ms,
 	); rejection != nil {
 		wtFailedCause = rejection
 	} else {
