@@ -300,9 +300,6 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 			return nil, handler.badLocalExecution("invalid local execution command time")
 		}
 		eventTime = t
-	} else if command.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
-		command.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED {
-		eventTime = s.completedTime
 	}
 	if eventTime.IsZero() {
 		return handler.applyCommand(ctx, command, msgs)
