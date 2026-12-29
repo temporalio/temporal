@@ -72,6 +72,8 @@ func (tt *testTree) read() map[string][]string {
 	for key, field := range component.(*WorkerGroup).ActivitySets {
 		bindings, err := field.Get(ctx).Read(ctx)
 		require.NoError(tt.t, err)
+		// Sets have no order, so sort to compare.
+		slices.Sort(bindings)
 		result[key] = bindings
 	}
 	return result
