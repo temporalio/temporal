@@ -62,7 +62,7 @@ func newExpiredRescheduleBatch(t *testing.T, newTokens func(namespaceID string) 
 	}
 	_, _, err = chasm.UpdateComponent(ctx, groupRef,
 		func(group *WorkerGroup, ctx chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
-			return nil, group.applyActivityBindings(ctx, map[string]set.Mutation[string]{"worker": mutation})
+			return nil, group.applyActivityBindings(ctx, "worker", mutation)
 		}, nil)
 	require.NoError(t, err)
 
