@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
@@ -259,6 +261,41 @@ func (s *authorizerInterceptorSuite) TestIsUnauthorized() {
 	res, err := s.interceptor.Intercept(ctx, describeNamespaceRequest, describeNamespaceInfo, s.handler)
 	s.Nil(res)
 	s.Error(err)
+}
+
+func (s *authorizerInterceptorSuite) TestUnauthorizedIsLogged() {
+	longNamespace := strings.Repeat("n", 2*maxLoggedNamespaceLength)
+
+	testCases := []struct {
+		name            string
+		claims          *Claims
+		namespace       string
+		authErr         error
+		loggedNamespace string
+		loggedSubject   string
+	}{
+		{name: "without claims", namespace: testNamespace, loggedNamespace: testNamespace},
+		{name: "with claims", claims: &Claims{Subject: "alice"}, namespace: testNamespace, loggedNamespace: testNamespace, loggedSubject: "alice"},
+		{name: "hidden as not found", namespace: testNamespace, authErr: NewNotFoundError("not found"), loggedNamespace: testNamespace},
+		{name: "long namespace", namespace: longNamespace, loggedNamespace: longNamespace[:maxLoggedNamespaceLength]},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			logger := log.NewMockLogger(s.controller)
+			logger.EXPECT().Warn("Request unauthorized",
+				tag.Operation(describeNamespaceInfo.FullMethod),
+				tag.WorkflowNamespace(tc.loggedNamespace),
+				tag.NewStringTag("subject", tc.loggedSubject),
+			)
+			s.interceptor.logger = logger
+			s.interceptor.metricsHandler = metrics.NoopMetricsHandler
+			target := &CallTarget{Namespace: tc.namespace, APIName: describeNamespaceInfo.FullMethod}
+			s.mockAuthorizer.EXPECT().Authorize(ctx, tc.claims, target).Return(Result{Decision: DecisionDeny}, tc.authErr)
+
+			_, err := s.interceptor.Authorize(ctx, tc.claims, target)
+			s.Error(err)
+		})
+	}
 }
 
 func (s *authorizerInterceptorSuite) TestIsUnknown() {
