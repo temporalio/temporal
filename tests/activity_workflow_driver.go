@@ -370,8 +370,8 @@ func (a *wfaHandle) activityInfo(t require.TestingT) activityInfo {
 	return info
 }
 
-// terminalOutcome waits for the activity to reach a terminal state and reports it. A workflow activity's
-// terminal status is not in PendingActivities, so it is read from the workflow-result error's cause.
+// terminalOutcome waits for and reports the activity's terminal status. It reads the terminal
+// history event for a directly driven workflow and the workflow result for an SDK-driven workflow.
 func (a *wfaHandle) terminalOutcome(t require.TestingT) activityTerminalOutcome {
 	if a.rawWorkflow {
 		event := a.terminalEvent()

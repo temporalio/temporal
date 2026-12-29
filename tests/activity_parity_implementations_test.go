@@ -15,8 +15,8 @@ type activityImplementation struct {
 }
 
 var (
-	legacyWorkflowActivity = activityImplementation{
-		name: "WorkflowActivity",
+	mutableStateWorkflowActivity = activityImplementation{
+		name: "MutableStateWorkflowActivity",
 		drive: func(t *testing.T, env *testcore.TestEnv, cfg activityConfig, trace []model.Event) parityActivity {
 			return newWFADriver(t, env, cfg).driveTrace(t, trace)
 		},
@@ -36,11 +36,10 @@ var (
 	}
 
 	// allActivityImplementations is for behavior every activity shares.
-	allActivityImplementations = []activityImplementation{legacyWorkflowActivity, chasmWorkflowActivity, standaloneActivity}
+	allActivityImplementations = []activityImplementation{mutableStateWorkflowActivity, chasmWorkflowActivity, standaloneActivity}
 	// workflowActivityImplementations is for behavior that involves the parent workflow.
-	workflowActivityImplementations = []activityImplementation{legacyWorkflowActivity, chasmWorkflowActivity}
-	// chasmActivityImplementations is for behavior of the shared CHASM engine that legacy workflow
-	// activities do not have.
+	workflowActivityImplementations = []activityImplementation{mutableStateWorkflowActivity, chasmWorkflowActivity}
+	// chasmActivityImplementations is for behavior shared by the two CHASM-backed implementations.
 	chasmActivityImplementations = []activityImplementation{chasmWorkflowActivity, standaloneActivity}
 )
 
@@ -62,10 +61,10 @@ func (s *activityParityTestSuite) runParity(
 	}
 }
 
-// handOffFailingAttempts inserts a handoff into each attempt that the trace goes on to fail or time
-// out. Before handoff, such a failure is retried under the handoff retry policy and keeps the activity
-// attempt; only after handoff does it follow the main retry policy, as it does for an activity
-// without handoff options.
+// handOffFailingAttempts puts worker-reported failures and attempt timeouts in the post-handoff
+// phase for parity tests. Before handoff, worker-reported failures and heartbeat timeouts use the
+// handoff retry policy and keep the activity attempt number. The server's start-to-close timer uses
+// the activity retry policy in either phase.
 func handOffFailingAttempts(trace []model.Event) []model.Event {
 	result := make([]model.Event, 0, len(trace))
 	for i, e := range trace {
