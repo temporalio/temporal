@@ -19,6 +19,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -356,6 +357,11 @@ func (a *wfaHandle) pendingActivityInfo(t require.TestingT) *workflowpb.PendingA
 	return nil
 }
 
+// lastFailure is the failure retained by the activity while it is still pending.
+func (a *wfaHandle) lastFailure(t require.TestingT) *failurepb.Failure {
+	return a.pendingActivityInfo(t).GetLastFailure()
+}
+
 // activityInfo is the activity's PendingActivityInfo, projected down to a schema shared with
 // standalone activity.
 func (a *wfaHandle) activityInfo(t require.TestingT) activityInfo {
@@ -364,8 +370,8 @@ func (a *wfaHandle) activityInfo(t require.TestingT) activityInfo {
 	return info
 }
 
-// terminalOutcome waits for the activity to reach a terminal state and reports it. A workflow activity's
-// terminal status is not in PendingActivities, so it is read from the workflow-result error's cause.
+// terminalOutcome waits for and reports the activity's terminal status. It reads the terminal
+// history event for a directly driven workflow and the workflow result for an SDK-driven workflow.
 func (a *wfaHandle) terminalOutcome(t require.TestingT) activityTerminalOutcome {
 	if a.rawWorkflow {
 		event := a.terminalEvent()
@@ -380,10 +386,16 @@ func (a *wfaHandle) terminalOutcome(t require.TestingT) activityTerminalOutcome 
 				retryState: event.GetActivityTaskTimedOutEventAttributes().GetRetryState(),
 			}
 		default:
-			return activityTerminalOutcome{
+			attributes := event.GetActivityTaskFailedEventAttributes()
+			outcome := activityTerminalOutcome{
 				status:     enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
-				retryState: event.GetActivityTaskFailedEventAttributes().GetRetryState(),
+				retryState: attributes.GetRetryState(),
 			}
+			// Like the SDK error below, surface a timeout reported by the worker as timed out.
+			if attributes.GetFailure().GetTimeoutFailureInfo() != nil {
+				outcome.status = enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT
+			}
+			return outcome
 		}
 	}
 
@@ -631,6 +643,7 @@ func (a *wfaHandle) handoffInfo(t require.TestingT) activityHandoffInfo {
 	}
 
 	return activityHandoffInfo{
+		handoffAttempt:         info.GetHandoffAttempt(),
 		handoffTime:            info.GetHandoffTime(),
 		options:                info.GetActivityOptions().GetHandoffOptions(),
 		handedOff:              info.GetHandedOff(),

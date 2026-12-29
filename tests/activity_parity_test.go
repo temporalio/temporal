@@ -71,8 +71,8 @@ func (s *activityParityTestSuite) TestEagerActivityStartParity() {
 		RetryInterval: activityShortDispatchDelay,
 	}
 
-	// Both implementations return the first task already started. A retry of that task must then
-	// return to the ordinary Matching dispatch path before its second attempt starts.
+	// Eager dispatch returns the first task already started. The second attempt must go through
+	// ordinary Matching dispatch.
 	trace := []model.Event{
 		model.Heartbeat,
 		model.FailRetryably,
@@ -81,11 +81,9 @@ func (s *activityParityTestSuite) TestEagerActivityStartParity() {
 		model.Complete,
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		newWFADriver(s.T(), env, cfg).driveTrace(s.T(), trace)
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		newSAADriver(s.T(), env, cfg).driveTrace(s.T(), trace)
+	s.runParity(saaAndMutableStateWFAImplementations, env, cfg, trace, func(t *testing.T, a parityActivity) {
+		t.Helper()
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, a.terminalOutcome(t).status)
 	})
 }
 
@@ -134,21 +132,21 @@ func (s *activityParityTestSuite) TestEagerActivityMetricParity() {
 		}
 		s.Run(name, func(s *activityParityTestSuite) {
 			t := s.T()
-			wfa := capture(t, false, breakdownByTaskQueue)
+			mutableStateWFA := capture(t, false, breakdownByTaskQueue)
 			saa := capture(t, true, breakdownByTaskQueue)
-			require.Len(t, wfa.recordings, 1)
+			require.Len(t, mutableStateWFA.recordings, 1)
 			require.Len(t, saa.recordings, 1)
-			require.Equal(t, tagKeys(wfa.recordings[0]), tagKeys(saa.recordings[0]),
-				"WFA and SAA eager activity metrics must use the same label keys")
-			require.Equal(t, "Activity", wfa.recordings[0].Tags[metrics.TaskTypeTagName])
+			require.Equal(t, tagKeys(mutableStateWFA.recordings[0]), tagKeys(saa.recordings[0]),
+				"Mutable State WFA and SAA eager activity metrics must use the same label keys")
+			require.Equal(t, "Activity", mutableStateWFA.recordings[0].Tags[metrics.TaskTypeTagName])
 			require.Equal(t, "Activity", saa.recordings[0].Tags[metrics.TaskTypeTagName])
 
 			expectedTaskQueue := "__omitted__"
 			if breakdownByTaskQueue {
-				require.Equal(t, wfa.taskQueue, wfa.recordings[0].Tags["taskqueue"])
+				require.Equal(t, mutableStateWFA.taskQueue, mutableStateWFA.recordings[0].Tags["taskqueue"])
 				require.Equal(t, saa.taskQueue, saa.recordings[0].Tags["taskqueue"])
 			} else {
-				require.Equal(t, expectedTaskQueue, wfa.recordings[0].Tags["taskqueue"])
+				require.Equal(t, expectedTaskQueue, mutableStateWFA.recordings[0].Tags["taskqueue"])
 				require.Equal(t, expectedTaskQueue, saa.recordings[0].Tags["taskqueue"])
 			}
 		})
@@ -172,7 +170,7 @@ const nextRetryDelayOverride = 10 * time.Second
 func (s *activityParityTestSuite) TestNonRetryableErrorTypes() {
 	env := newActivityParityEnv(s.T())
 
-	testTimeoutWhileAttemptInProgress := func(t *testing.T, timeout model.Event, exclusion string) {
+	testTimeoutWhileAttemptInProgress := func(s *activityParityTestSuite, timeout model.Event, exclusion string) {
 		trace := []model.Event{model.Poll, timeout}
 		cfg := activityConfig{
 			MaxAttempts:            2,
@@ -187,12 +185,7 @@ func (s *activityParityTestSuite) TestNonRetryableErrorTypes() {
 				"a %s timeout marked non-retryable must fail the activity terminally, not retry it", timeoutType(timeout))
 		}
 
-		t.Run("WorkflowActivity", func(t *testing.T) {
-			check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-		})
-		t.Run("StandaloneActivity", func(t *testing.T) {
-			check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-		})
+		s.runParity(allActivityImplementations, env, cfg, trace, check)
 	}
 
 	// A timeout can also arrive as a failure reported through RespondActivityTaskFailedById, rather
@@ -201,7 +194,7 @@ func (s *activityParityTestSuite) TestNonRetryableErrorTypes() {
 	// NonRetryableErrorTypes list, so it too closes the activity rather than retrying it. WFA
 	// surfaces a reported timeout as timed out where SAA surfaces it as failed, so terminal status
 	// itself is not parity.
-	testTimeoutReportedByID := func(t *testing.T, timeout enumspb.TimeoutType, failureType model.FailureType) {
+	testTimeoutReportedByID := func(s *activityParityTestSuite, timeout enumspb.TimeoutType, failureType model.FailureType) {
 		trace := []model.Event{
 			model.Poll,
 			{Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: failureType}},
@@ -212,39 +205,36 @@ func (s *activityParityTestSuite) TestNonRetryableErrorTypes() {
 		}
 		const message = "a %s timeout marked non-retryable must close the activity, not retry it"
 
-		t.Run("WorkflowActivity", func(t *testing.T) {
-			require.Equalf(t, activityTerminalOutcome{
-				status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
-				retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-			}, newWFADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t), message, timeout)
-		})
-		t.Run("StandaloneActivity", func(t *testing.T) {
-			require.Equalf(t, activityTerminalOutcome{
-				status:     enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
-				retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-			}, newSAADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t), message, timeout)
-		})
+		check := func(status enumspb.ActivityExecutionStatus) func(*testing.T, parityActivity) {
+			return func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equalf(t, activityTerminalOutcome{
+					status:     status,
+					retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
+				}, a.terminalOutcome(t), message, timeout)
+			}
+		}
+		s.runParity(workflowActivityImplementations, env, cfg, trace, check(enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT))
+		s.runParity([]activityImplementation{standaloneActivity}, env, cfg, trace, check(enumspb.ACTIVITY_EXECUTION_STATUS_FAILED))
 	}
 
 	s.Run("StartToClose", func(s *activityParityTestSuite) {
-		t := s.T()
-		testTimeoutWhileAttemptInProgress(t, model.StartToCloseElapses, "TemporalTimeout:StartToClose")
+		testTimeoutWhileAttemptInProgress(s, model.StartToCloseElapses, "TemporalTimeout:StartToClose")
 	})
 	s.Run("Heartbeat", func(s *activityParityTestSuite) {
-		t := s.T()
-		testTimeoutWhileAttemptInProgress(t, model.HeartbeatElapses, "TemporalTimeout:Heartbeat")
+		testTimeoutWhileAttemptInProgress(s, model.HeartbeatElapses, "TemporalTimeout:Heartbeat")
 	})
 	s.Run("StartToCloseProtoName", func(s *activityParityTestSuite) {
-		testTimeoutWhileAttemptInProgress(s.T(), model.StartToCloseElapses, "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE")
+		testTimeoutWhileAttemptInProgress(s, model.StartToCloseElapses, "TemporalTimeout:TIMEOUT_TYPE_START_TO_CLOSE")
 	})
 	s.Run("HeartbeatProtoName", func(s *activityParityTestSuite) {
-		testTimeoutWhileAttemptInProgress(s.T(), model.HeartbeatElapses, "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT")
+		testTimeoutWhileAttemptInProgress(s, model.HeartbeatElapses, "TemporalTimeout:TIMEOUT_TYPE_HEARTBEAT")
 	})
 	s.Run("StartToCloseReportedByID", func(s *activityParityTestSuite) {
-		testTimeoutReportedByID(s.T(), enumspb.TIMEOUT_TYPE_START_TO_CLOSE, model.StartToCloseTimeoutFailureType)
+		testTimeoutReportedByID(s, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, model.StartToCloseTimeoutFailureType)
 	})
 	s.Run("HeartbeatReportedByID", func(s *activityParityTestSuite) {
-		testTimeoutReportedByID(s.T(), enumspb.TIMEOUT_TYPE_HEARTBEAT, model.HeartbeatTimeoutFailureType)
+		testTimeoutReportedByID(s, enumspb.TIMEOUT_TYPE_HEARTBEAT, model.HeartbeatTimeoutFailureType)
 	})
 }
 
@@ -271,14 +261,7 @@ func (s *activityParityTestSuite) TestRetryableServerFailureIsRetried() {
 			"a retryable ServerFailure must schedule another attempt, not fail terminally")
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-	})
+	s.runParity(allActivityImplementations, env, cfg, trace, check)
 }
 
 // Failures submitted through RespondActivityTaskFailedById use the same retry classification for
@@ -311,14 +294,7 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 				t.Helper()
 				require.Equal(t, wantRetry, a.activityInfo(t))
 			}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-			})
-			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-			})
+			s.runParity(allActivityImplementations, env, cfg, trace, check)
 		})
 	}
 
@@ -342,7 +318,7 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
 			reportFailure := model.Event{Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: tc.failureType}}
 			trace := []model.Event{model.Poll, reportFailure}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
 				t := s.T()
 				require.Equal(t, activityTerminalOutcome{
 					status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
@@ -386,7 +362,7 @@ func (s *activityParityTestSuite) TestTimeoutPreservesUnderlyingFailureCause() {
 		trace []model.Event,
 	) {
 		const message = "the terminal timeout must chain the underlying application failure as its Cause"
-		t.Run("WorkflowActivity", func(t *testing.T) {
+		t.Run(mutableStateWorkflowActivity.name, func(t *testing.T) {
 			activity := newWFADriver(t, env, cfg).driveTrace(t, trace)
 			timeout, ok := errors.AsType[*temporal.TimeoutError](activity.run.Get(activity.testContext(), nil))
 			require.True(t, ok)
@@ -395,6 +371,16 @@ func (s *activityParityTestSuite) TestTimeoutPreservesUnderlyingFailureCause() {
 			require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, activity.terminalOutcome(t).status, message)
 			require.Equal(t, "TestFailure", appErr.Type(), message)
 			require.Equal(t, "test failure", appErr.Message(), message)
+		})
+		t.Run(chasmWorkflowActivity.name, func(t *testing.T) {
+			cfg := cfg
+			cfg.HandoffOptions = &activitypb.HandoffOptions{}
+			activity := newWFADriver(t, env, cfg).driveTrace(t, handOffFailingAttempts(trace))
+			event := activity.terminalEvent()
+			require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, event.GetEventType(), message)
+			cause := event.GetActivityTaskTimedOutEventAttributes().GetFailure().GetCause()
+			require.Equal(t, "TestFailure", cause.GetApplicationFailureInfo().GetType(), message)
+			require.Equal(t, "test failure", cause.GetMessage(), message)
 		})
 		t.Run("StandaloneActivity", func(t *testing.T) {
 			activity := newSAADriver(t, env, cfg).driveTrace(t, trace)
@@ -452,19 +438,11 @@ func (s *activityParityTestSuite) TestRetriedTimeoutDoesNotChainPriorFailure() {
 				model.Poll,
 				timeout,
 			}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				activity := newWFADriver(t, env, cfg).driveTrace(t, trace)
-				lastFailure := activity.pendingActivityInfo(t).GetLastFailure()
-				s.NotNil(lastFailure)
-				s.Nil(lastFailure.GetCause())
-			})
-			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				activity := newSAADriver(t, env, cfg).driveTrace(t, trace)
-				lastFailure := activity.describe(t).GetInfo().GetLastFailure()
-				s.NotNil(lastFailure)
-				s.Nil(lastFailure.GetCause())
+			s.runParity(allActivityImplementations, env, cfg, trace, func(t *testing.T, a parityActivity) {
+				t.Helper()
+				lastFailure := a.lastFailure(t)
+				require.NotNil(t, lastFailure)
+				require.Nil(t, lastFailure.GetCause())
 			})
 		})
 	}
@@ -488,14 +466,7 @@ func (s *activityParityTestSuite) TestNilFailureIsRetryable() {
 		require.Equal(t, want, a.activityInfo(t))
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-	})
+	s.runParity(allActivityImplementations, env, cfg, trace, check)
 }
 
 // current_retry_interval and next_attempt_schedule_time are reported while a retry is backing off
@@ -504,17 +475,11 @@ func (s *activityParityTestSuite) TestNilFailureIsRetryable() {
 func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptScheduleTime() {
 	env := newActivityParityEnv(s.T())
 
-	// both drives a trace through both implementations, asserting each reports expected.
-	both := func(t *testing.T, cfg activityConfig, trace []model.Event, expected activityInfo) {
-		check := func(t *testing.T, a parityActivity) {
+	// run drives a trace through every implementation, asserting each reports expected.
+	run := func(s *activityParityTestSuite, cfg activityConfig, trace []model.Event, expected activityInfo) {
+		s.runParity(allActivityImplementations, env, cfg, trace, func(t *testing.T, a parityActivity) {
 			t.Helper()
 			require.Equal(t, expected, a.activityInfo(t))
-		}
-		t.Run("WorkflowActivity", func(t *testing.T) {
-			check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-		})
-		t.Run("StandaloneActivity", func(t *testing.T) {
-			check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
 		})
 	}
 
@@ -532,8 +497,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 
 	// First attempt running: no pending next dispatch, and no retry interval reported while running.
 	s.Run("FirstAttemptRunning", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_STARTED,
 				Attempt:  1,
@@ -543,8 +507,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 	// Backing off before the retry is dispatched: both the interval and the next-attempt schedule time
 	// are populated.
 	s.Run("BackingOff", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll, model.FailRetryably},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll, model.FailRetryably},
 			activityInfo{
 				RunState:                   enumspb.PENDING_ACTIVITY_STATE_SCHEDULED,
 				Attempt:                    2,
@@ -556,8 +519,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 	// Backing off after a worker-supplied next_retry_delay: the reported interval is the worker's
 	// override.
 	s.Run("NextRetryDelayOverride", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration, NextRetryDelay: nextRetryDelayOverride},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration, NextRetryDelay: nextRetryDelayOverride},
 			[]model.Event{model.Poll, model.FailRetryably},
 			activityInfo{
 				RunState:                   enumspb.PENDING_ACTIVITY_STATE_SCHEDULED,
@@ -571,8 +533,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 	// itself prove that the dispatch task reached Matching; the following running-attempt cases prove
 	// that with a Poll.
 	s.Run("RetryDue", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_SCHEDULED,
 				Attempt:  2,
@@ -581,8 +542,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 
 	// Retry attempt running with a further retry still permitted (max 3): nothing pending while running.
 	s.Run("RetryAttemptRunning", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Poll},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Poll},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_STARTED,
 				Attempt:  2,
@@ -591,8 +551,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 
 	// Final attempt running with no retry remaining (max 2): still nothing pending while running.
 	s.Run("FinalAttemptRunning", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 2, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Poll},
+		run(s, activityConfig{MaxAttempts: 2, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Poll},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_STARTED,
 				Attempt:  2,
@@ -602,8 +561,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 	// Paused while still backing off: dispatch will not occur while paused, so neither the interval nor
 	// the next-attempt schedule time should be reported.
 	s.Run("PausedBeforeDispatch", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll, model.FailRetryably, model.Pause},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityLongDuration}, []model.Event{model.Poll, model.FailRetryably, model.Pause},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_PAUSED,
 				Attempt:  2,
@@ -612,8 +570,7 @@ func (s *activityParityTestSuite) TestCurrentRetryIntervalAndNextAttemptSchedule
 
 	// Once the retry is due, pause keeps both fields absent even if dispatch has not reached Matching.
 	s.Run("PausedWhenRetryDue", func(s *activityParityTestSuite) {
-		t := s.T()
-		both(t, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Pause},
+		run(s, activityConfig{MaxAttempts: 3, RetryInterval: activityShortDispatchDelay}, []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Pause},
 			activityInfo{
 				RunState: enumspb.PENDING_ACTIVITY_STATE_PAUSED,
 				Attempt:  2,
@@ -632,11 +589,11 @@ func (s *activityParityTestSuite) TestPauseRequestedAfterResetKeepPaused() {
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, a.activityInfo(t).RunState)
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
-	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		chasmCfg := cfg
 		chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
@@ -654,7 +611,7 @@ func (s *activityParityTestSuite) TestPauseRequestedAfterResetKeepPaused() {
 			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, info.RunState)
 			require.EqualValues(t, 1, info.Attempt)
 		}
-		s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+		s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
 			t := s.T()
 			env := newActivityParityEnv(t)
 			chasmCfg := cfg
@@ -669,9 +626,9 @@ func (s *activityParityTestSuite) TestPauseRequestedAfterResetKeepPaused() {
 	})
 }
 
-// TestCancel drives a running activity through cancellation in both implementations. RequestCancel uses the
-// standalone activity RPC for SAA and workflow cancellation for WFA; the worker then acknowledges the
-// request with RespondActivityTaskCanceled.
+// TestCancel drives a running activity through cancellation in all three implementations. RequestCancel
+// uses the standalone activity RPC for SAA and a workflow command for both WFA implementations. The
+// worker then acknowledges the request with RespondActivityTaskCanceled.
 func (s *activityParityTestSuite) TestCancel() {
 	env := newActivityParityEnv(s.T())
 	trace := []model.Event{model.Poll, model.RequestCancel, model.RespondCanceled}
@@ -682,11 +639,11 @@ func (s *activityParityTestSuite) TestCancel() {
 		require.Equal(t, expected, a.terminalOutcome(t))
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 	})
-	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		chasmCfg := cfg
 		chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
@@ -701,64 +658,47 @@ func (s *activityParityTestSuite) TestCancel() {
 func (s *activityParityTestSuite) TestRespondCanceledWithoutRequest() {
 	env := newActivityParityEnv(s.T())
 	cfg := activityConfig{MaxAttempts: 1}
-	check := func(t *testing.T, a interface {
-		rpc(testing.TB, model.Event) error
-	}) {
+	check := func(t *testing.T, a parityActivity) {
 		t.Helper()
 		assertActivityTaskNotCancelRequested(t, a.rpc(t, model.RespondCanceled))
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
-	})
+	s.runParity(allActivityImplementations, env, cfg, []model.Event{model.Poll}, check)
 }
 
 func (s *activityParityTestSuite) TestRespondCanceledByIDWithoutRequest() {
 	env := newActivityParityEnv(s.T())
 	cfg := activityConfig{MaxAttempts: 1}
-	check := func(t *testing.T, a interface{ respondCanceledByID() error }) {
+	check := func(t *testing.T, a parityActivity) {
 		t.Helper()
 		assertActivityTaskNotCancelRequested(t, a.respondCanceledByID())
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		check(t, newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
-	})
+	s.runParity(allActivityImplementations, env, cfg, []model.Event{model.Poll}, check)
 }
 
-// Unpausing an activity that was never paused must be rejected with FailedPrecondition on both
-// surfaces. Workflow activities are served by the legacy unpause path, which silently skips a
-// non-paused activity and reports success.
+// Unpausing an activity that was never paused must be rejected with FailedPrecondition on every
+// surface. The unpause path for workflow activities silently skips a non-paused activity and reports
+// success, before it considers whether CHASM owns the activity.
 func (s *activityParityTestSuite) TestUnpauseWithoutPause() {
 	env := newActivityParityEnv(s.T())
 	cfg := activityConfig{MaxAttempts: 1}
+	trace := []model.Event{model.Poll}
 
-	assertUnpauseRejected := func(t testing.TB, err error) {
+	check := func(t *testing.T, a parityActivity) {
+		t.Helper()
 		var failedPreconditionErr *serviceerror.FailedPrecondition
-		require.ErrorAs(t, err, &failedPreconditionErr)
+		require.ErrorAs(t, a.rpc(t, model.Unpause), &failedPreconditionErr)
 	}
 
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		t.Skip("WFA should reject unpause on non-paused activity as FailedPrecondition")
-		handle := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertUnpauseRejected(t, handle.rpc(t, model.Unpause))
-	})
-	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-		t := s.T()
-		handle := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-		assertUnpauseRejected(t, handle.rpc(t, model.Unpause))
-	})
+	for _, implementation := range workflowActivityImplementations {
+		s.Run(implementation.name, func(s *activityParityTestSuite) {
+			t := s.T()
+			t.Skip("Both WFA implementations return success when unpausing an activity that is not paused. Expected FailedPrecondition.")
+			check(t, implementation.drive(t, env, cfg, trace))
+		})
+	}
+	s.runParity([]activityImplementation{standaloneActivity}, env, cfg, trace, check)
 }
 
 // TestActivityCore covers the core-activity (A) entries of the WFA/SAA parity survey.
@@ -794,6 +734,9 @@ func (s *activityParityTestSuite) TestActivityCore() {
 // parityActivity is the driver contract shared by workflow and standalone activity tests.
 type parityActivity interface {
 	driveEvent(testing.TB, model.Event)
+	rpc(testing.TB, model.Event) error
+	respondCanceledByID() error
+	lastFailure(require.TestingT) *failurepb.Failure
 	terminalOutcome(require.TestingT) activityTerminalOutcome
 	handoffInfo(require.TestingT) activityHandoffInfo
 	taskResponse() *workflowservice.PollActivityTaskQueueResponse
@@ -803,7 +746,7 @@ type parityActivity interface {
 	terminalFailureInfo(require.TestingT) activityFailureInfo
 }
 
-// parityDriveOutlivingActivity drives trace through both implementations and hands each resulting
+// parityDriveOutlivingActivity drives trace through every implementation and hands each resulting
 // activity to check. It is for a test that acts on the activity after it has closed: the WFA wrapper
 // workflow must outlive its activity, or the RPC under test is answered about a workflow that no
 // longer exists, which says nothing about how a closed activity behaves.
@@ -814,14 +757,17 @@ func parityDriveOutlivingActivity(
 	trace []model.Event,
 	check func(*testing.T, parityActivity),
 ) {
-	t.Run("WorkflowActivity", func(t *testing.T) {
+	t.Run(mutableStateWorkflowActivity.name, func(t *testing.T) {
 		d := newWFADriver(t, env, cfg)
 		d.holdOpen = true
 		check(t, d.driveTrace(t, trace))
 	})
-	t.Run("StandaloneActivity", func(t *testing.T) {
-		check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-	})
+	// The CHASM-backed driver's workflow always outlives its activity.
+	for _, implementation := range chasmActivityImplementations {
+		t.Run(implementation.name, func(t *testing.T) {
+			check(t, implementation.drive(t, env, cfg, trace))
+		})
+	}
 }
 
 // Force-completing an activity by ID must work whenever no attempt is in progress: while Scheduled
@@ -849,10 +795,7 @@ func (s *activityParityTestSuite) TestCompleteByID() {
 				t.Helper()
 				require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, a.terminalOutcome(t).status)
 			}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				check(t, newWFADriver(t, env, cfg).driveTrace(t, tc.trace))
-			})
+			s.runParity(workflowActivityImplementations, env, cfg, tc.trace, check)
 			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 				t := s.T()
 				a := newSAADriver(t, env, cfg).driveTrace(t, tc.trace)
@@ -878,14 +821,7 @@ func (s *activityParityTestSuite) TestLastHeartbeatDetailsPersistedOnAttemptFail
 				t.Helper()
 				require.Equal(t, expected, a.activityInfo(t).LastHeartbeatDetails)
 			}
-			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-			})
-			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-			})
+			s.runParity(allActivityImplementations, env, cfg, trace, check)
 		})
 	}
 }
@@ -916,14 +852,7 @@ func (s *activityParityTestSuite) TestResetHeartbeatDetails() {
 					t.Helper()
 					require.Equal(t, tc.expectedHeartbeatDetails, a.activityInfo(t).LastHeartbeatDetails)
 				}
-				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
-					t := s.T()
-					check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
-				})
-				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-					t := s.T()
-					check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-				})
+				s.runParity(allActivityImplementations, env, cfg, trace, check)
 			})
 			// Reset while a worker owns the attempt: deferred until that worker yields
 			s.Run("WhileStarted", func(s *activityParityTestSuite) {
@@ -935,15 +864,12 @@ func (s *activityParityTestSuite) TestResetHeartbeatDetails() {
 					a.driveEvent(t, model.FailRetryably)
 					require.Equal(t, tc.expectedHeartbeatDetails, a.activityInfo(t).LastHeartbeatDetails)
 				}
-				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+				s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
 					t := s.T()
-					t.Skip("WFA Reset currently has known differences from SAA Reset")
+					t.Skip("Mutable State WFA handles heartbeat details differently when an Activity Reset targets a running attempt")
 					check(t, newWFADriver(t, env, cfg).driveTrace(t, trace))
 				})
-				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-					t := s.T()
-					check(t, newSAADriver(t, env, cfg).driveTrace(t, trace))
-				})
+				s.runParity(chasmActivityImplementations, env, cfg, trace, check)
 			})
 		})
 	}
@@ -988,11 +914,11 @@ func (s *activityParityTestSuite) TestRetryableFailureTruncation() {
 		fail := model.Event{Type: model.RespondFailedType, Failure: &model.Failure{LargeMessage: true}}
 		trace := []model.Event{model.Poll, fail}
 
-		t.Run("WorkflowActivity", func(t *testing.T) {
+		t.Run(mutableStateWorkflowActivity.name, func(t *testing.T) {
 			a := newWFADriver(t, env, cfg).driveTrace(t, trace)
 			assertTruncated(t, a.pendingActivityInfo(t).GetLastFailure())
 		})
-		t.Run("ChasmWorkflowActivity", func(t *testing.T) {
+		t.Run(chasmWorkflowActivity.name, func(t *testing.T) {
 			chasmCfg := cfg
 			chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
 			a := newWFADriver(t, env, chasmCfg).driveTrace(t, []model.Event{model.Poll, model.Handoff, fail})
@@ -1011,7 +937,7 @@ func (s *activityParityTestSuite) TestRetryableFailureTruncation() {
 		fail := model.Event{Type: model.RespondFailedType, Failure: &model.Failure{LargeMessage: true}}
 		trace := []model.Event{model.Poll, fail, model.BackoffElapses, model.Poll, fail}
 
-		t.Run("WorkflowActivity", func(t *testing.T) {
+		t.Run(mutableStateWorkflowActivity.name, func(t *testing.T) {
 			a := newWFADriver(t, env, cfg).driveTrace(t, trace)
 			require.Equal(t, activityTerminalOutcome{
 				status:     enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
@@ -1023,7 +949,7 @@ func (s *activityParityTestSuite) TestRetryableFailureTruncation() {
 			require.Equal(t, activityLargeFailureMessage, appErr.Message(),
 				"a final failure must not be truncated")
 		})
-		t.Run("ChasmWorkflowActivity", func(t *testing.T) {
+		t.Run(chasmWorkflowActivity.name, func(t *testing.T) {
 			chasmCfg := cfg
 			chasmCfg.HandoffOptions = &activitypb.HandoffOptions{}
 			a := newWFADriver(t, env, chasmCfg).driveTrace(t, []model.Event{
@@ -1071,12 +997,12 @@ func (s *activityParityTestSuite) TestCompletionResultSizeLimit() {
 		require.Equal(t, common.FailureReasonCompleteResultExceedsLimit, a.terminalFailureInfo(t).recordedOutcome.GetFailure().GetMessage())
 	}
 	cfg := activityConfig{MaxAttempts: 1}
-	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(mutableStateWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		env := setup(t)
 		check(t, env, newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll}))
 	})
-	s.Run("ChasmWorkflowActivity", func(s *activityParityTestSuite) {
+	s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
 		t := s.T()
 		env := setup(t)
 		chasmCfg := cfg
@@ -1239,16 +1165,9 @@ func (s *activityParityTestSuite) TestTerminalRetryState() {
 
 	for _, tc := range testCases {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
-			t := s.T()
-			check := func(t *testing.T, a parityActivity) {
+			s.runParity(allActivityImplementations, env, tc.cfg, tc.trace, func(t *testing.T, a parityActivity) {
 				t.Helper()
 				require.Equal(t, tc.expected, a.terminalOutcome(t))
-			}
-			t.Run("WorkflowActivity", func(t *testing.T) {
-				check(t, newWFADriver(t, env, tc.cfg).driveTrace(t, tc.trace))
-			})
-			t.Run("StandaloneActivity", func(t *testing.T) {
-				check(t, newSAADriver(t, env, tc.cfg).driveTrace(t, tc.trace))
 			})
 		})
 	}
@@ -1530,86 +1449,129 @@ func (s *activityParityTestSuite) TestHandoff() {
 			})
 		})
 
+		options := &activitypb.HandoffOptions{
+			StartToHandoffTimeout: durationpb.New(time.Minute),
+			HandoffToCloseTimeout: durationpb.New(time.Hour),
+		}
+		testCases := []struct {
+			name       string
+			configured bool
+			trace      []model.Event
+		}{
+			{name: "AddBeforeHandoff", trace: []model.Event{model.Poll}},
+			{name: "AddAfterHandoff", trace: []model.Event{model.Poll, model.Handoff}},
+			{name: "EditBeforeHandoff", configured: true, trace: []model.Event{model.Poll}},
+			{name: "EditAfterHandoff", configured: true, trace: []model.Event{model.Poll, model.Handoff}},
+		}
+
+		checkUpdates := func(
+			t *testing.T,
+			env *testcore.TestEnv,
+			a parityActivity,
+			workflowID, runID, activityID string,
+			handoffEnabled dynamicconfig.NamespaceBoolSetting,
+			describe func() *activitypb.ActivityExecutionInfo,
+		) {
+			t.Helper()
+			before := describe()
+			token := a.taskResponse().GetTaskToken()
+			ctx := testcontext.For(t)
+			update := func(options *activitypb.ActivityOptions, restore bool, paths ...string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
+				request := &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: workflowID, ActivityId: activityID, RunId: runID,
+					ActivityOptions: options, RestoreOriginal: restore,
+				}
+				if !restore {
+					request.UpdateMask = &fieldmaskpb.FieldMask{Paths: paths}
+				}
+				return env.FrontendClient().UpdateActivityExecutionOptions(ctx, request)
+			}
+			setHandoffEnabled := func(enabled bool) {
+				env.GetTestCluster().OverrideDynamicConfig(t, handoffEnabled, []dynamicconfig.ConstrainedValue{
+					{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: enabled},
+				})
+			}
+
+			response, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.NoError(t, err)
+			require.NotNil(t, response.GetActivityOptions().GetHandoffOptions().GetRetryPolicy())
+
+			// Existing executions remain editable after disablement, including nested policy replacement.
+			setHandoffEnabled(false)
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{
+				HeartbeatTimeout: durationpb.New(time.Minute),
+				RetryPolicy:      &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
+			}}, false, "handoffOptions.heartbeatTimeout", "handoffOptions.retryPolicy")
+			require.NoError(t, err)
+			require.EqualValues(t, 3, describe().GetHandoffOptions().GetRetryPolicy().GetMaximumAttempts())
+
+			_, err = update(&activitypb.ActivityOptions{}, false, "handoff_options")
+			require.NoError(t, err)
+			removed := describe()
+			require.Nil(t, removed.GetHandoffOptions())
+			require.Zero(t, removed.GetHandoffAttempt())
+
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+			require.Nil(t, describe().GetHandoffOptions())
+
+			setHandoffEnabled(true)
+			_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, false, "handoff_options")
+			require.NoError(t, err)
+			_, err = update(nil, true)
+			require.NoError(t, err)
+
+			restored := describe()
+			protorequire.ProtoEqual(t, before.GetHandoffOptions(), restored.GetHandoffOptions())
+			require.Equal(t, before.GetAttempt(), restored.GetAttempt())
+			require.Equal(t, before.GetHandedOff(), restored.GetHandedOff())
+			protorequire.ProtoEqual(t, before.GetHandoffTime(), restored.GetHandoffTime())
+
+			// Complete using the original worker token after every presence and policy change.
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: token,
+			})
+			require.NoError(t, err)
+			require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}, a.terminalOutcome(t))
+		}
+
 		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-			for _, testCase := range []struct {
-				name                  string
-				configured, handedOff bool
-			}{
-				{name: "AddBeforeHandoff"},
-				{name: "AddAfterHandoff", handedOff: true},
-				{name: "EditBeforeHandoff", configured: true},
-				{name: "EditAfterHandoff", configured: true, handedOff: true},
-			} {
-				s.Run(testCase.name, func(s *activityParityTestSuite) {
+			for _, tc := range testCases {
+				s.Run(tc.name, func(s *activityParityTestSuite) {
 					t := s.T()
 					env := newActivityParityEnv(t)
 					cfg := activityConfig{}
-					options := &activitypb.HandoffOptions{
-						StartToHandoffTimeout: durationpb.New(time.Minute),
-						HandoffToCloseTimeout: durationpb.New(time.Hour),
-					}
-					if testCase.configured {
+					if tc.configured {
 						cfg.HandoffOptions = options
 					}
-					trace := []model.Event{model.Poll}
-					if testCase.handedOff {
-						trace = append(trace, model.Handoff)
-					}
-					a := newSAADriver(t, env, cfg).driveTrace(t, trace)
-					before := a.describe(t).GetInfo()
-					token := a.taskResponse().GetTaskToken()
-					ctx := testcontext.For(t)
-
-					update := func(options *activitypb.ActivityOptions, paths ...string) (*workflowservice.UpdateActivityExecutionOptionsResponse, error) {
-						return env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-							Namespace: env.Namespace().String(), ActivityId: a.activityID, RunId: a.runID,
-							ActivityOptions: options, UpdateMask: &fieldmaskpb.FieldMask{Paths: paths},
-						})
-					}
-
-					response, err := update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.NoError(t, err)
-					require.NotNil(t, response.GetActivityOptions().GetHandoffOptions().GetRetryPolicy())
-
-					// Existing executions remain editable after disablement, including nested policy replacement.
-					env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: false}})
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{
-						HeartbeatTimeout: durationpb.New(time.Minute),
-						RetryPolicy:      &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 3},
-					}}, "handoffOptions.heartbeatTimeout", "handoffOptions.retryPolicy")
-					require.NoError(t, err)
-					require.EqualValues(t, 3, a.describe(t).GetInfo().GetHandoffOptions().GetRetryPolicy().GetMaximumAttempts())
-
-					_, err = update(&activitypb.ActivityOptions{}, "handoff_options")
-					require.NoError(t, err)
-					removed := a.describe(t).GetInfo()
-					require.Nil(t, removed.GetHandoffOptions())
-					require.Zero(t, removed.GetHandoffAttempt())
-
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-					require.Nil(t, a.describe(t).GetInfo().GetHandoffOptions())
-
-					env.GetTestCluster().OverrideDynamicConfig(t, activity.StandaloneHandoffEnabled, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: true}})
-					_, err = update(&activitypb.ActivityOptions{HandoffOptions: options}, "handoff_options")
-					require.NoError(t, err)
-					_, err = env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-						Namespace: env.Namespace().String(), ActivityId: a.activityID, RunId: a.runID, RestoreOriginal: true,
+					a := newSAADriver(t, env, cfg).driveTrace(t, tc.trace)
+					checkUpdates(t, env, a, "", a.runID, a.activityID, activity.StandaloneHandoffEnabled, func() *activitypb.ActivityExecutionInfo {
+						return a.describe(t).GetInfo()
 					})
-					require.NoError(t, err)
-
-					restored := a.describe(t).GetInfo()
-					protorequire.ProtoEqual(t, before.GetHandoffOptions(), restored.GetHandoffOptions())
-					require.Equal(t, before.GetAttempt(), restored.GetAttempt())
-					require.Equal(t, before.GetHandedOff(), restored.GetHandedOff())
-					protorequire.ProtoEqual(t, before.GetHandoffTime(), restored.GetHandoffTime())
-
-					// Complete using the original worker token after every presence and policy change.
-					_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-						Namespace: env.Namespace().String(), TaskToken: token,
+				})
+			}
+		})
+		s.Run(chasmWorkflowActivity.name, func(s *activityParityTestSuite) {
+			for _, tc := range testCases {
+				if !tc.configured {
+					// Workflow activities must be scheduled with handoff options to use CHASM.
+					continue
+				}
+				s.Run(tc.name, func(s *activityParityTestSuite) {
+					t := s.T()
+					env := newActivityParityEnv(t)
+					a := newWFADriver(t, env, activityConfig{HandoffOptions: options}).driveTrace(t, tc.trace)
+					checkUpdates(t, env, a, a.workflowID, a.runID, a.activityID, dynamicconfig.WorkflowActivityHandoffEnabled, func() *activitypb.ActivityExecutionInfo {
+						info := a.pendingActivityInfo(t)
+						require.NotNil(t, info)
+						return &activitypb.ActivityExecutionInfo{
+							Attempt:        info.GetAttempt(),
+							HandoffAttempt: info.GetHandoffAttempt(),
+							HandoffOptions: info.GetActivityOptions().GetHandoffOptions(),
+							HandedOff:      info.GetHandedOff(),
+							HandoffTime:    info.GetHandoffTime(),
+						}
 					})
-					require.NoError(t, err)
-					require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}, a.terminalOutcome(t))
 				})
 			}
 		})
@@ -2633,10 +2595,10 @@ func (s *activityParityTestSuite) TestHandoffPausePendingWhenRetryPolicyExhauste
 			}
 			trace = append(trace, model.Pause, model.FailRetryably)
 			want := activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
-			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
-				t := s.T()
-				env := newActivityParityEnv(t)
-				require.Equal(t, want, newSAADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t))
+			env := newActivityParityEnv(s.T())
+			s.runParity(explicitHandoffActivityImplementations, env, cfg, trace, func(t *testing.T, a parityActivity) {
+				t.Helper()
+				require.Equal(t, want, a.terminalOutcome(t))
 			})
 		})
 	}
@@ -2658,64 +2620,67 @@ func (s *activityParityTestSuite) TestSAAReportingOnlyConfiguration() {
 	require.Nil(t, b.GetHandoffOptions())
 }
 
-func (s *activityParityTestSuite) TestSAATimeoutRetryHandoffTimestamp() {
-	t := s.T()
-	env := newActivityParityEnv(t)
-	cfg := activityConfig{MaxAttempts: 3, RetryInterval: 5 * time.Second, HandoffOptions: &activitypb.HandoffOptions{HandoffToCloseTimeout: durationpb.New(2 * time.Second)}}
-	trace := []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses}
-	a := newSAADriver(t, env, cfg).driveTrace(t, trace[:2])
-	before := a.handoffInfo(t).handoffTime
-	require.NotNil(t, before)
-	a.driveEvent(t, trace[2])
-	protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
-	a.driveEvent(t, model.BackoffElapses)
-	protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
-	a.driveEvent(t, model.Poll)
-	require.Nil(t, a.handoffInfo(t).handoffTime)
+func (s *activityParityTestSuite) TestTimeoutRetryHandoffTimestamp() {
+	env := newActivityParityEnv(s.T())
+	cfg := activityConfig{
+		MaxAttempts:    3,
+		RetryInterval:  5 * time.Second,
+		HandoffOptions: &activitypb.HandoffOptions{HandoffToCloseTimeout: durationpb.New(2 * time.Second)},
+	}
+	s.runParity(explicitHandoffActivityImplementations, env, cfg, []model.Event{model.Poll, model.Handoff}, func(t *testing.T, a parityActivity) {
+		t.Helper()
+		before := a.handoffInfo(t).handoffTime
+		require.NotNil(t, before)
+		a.driveEvent(t, model.HandoffToCloseElapses)
+		protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
+		a.driveEvent(t, model.BackoffElapses)
+		protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
+		a.driveEvent(t, model.Poll)
+		require.Nil(t, a.handoffInfo(t).handoffTime)
+	})
 }
 
-func (s *activityParityTestSuite) TestSAAScheduleTimeoutAfterHandoff() {
-	t := s.T()
-	env := newActivityParityEnv(t)
-	cfg := activityConfig{ScheduleToClose: 4 * time.Second, MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 3}}}
-	trace := []model.Event{model.Poll, model.Handoff, model.ScheduleToCloseElapses}
-	a := newSAADriver(t, env, cfg).driveTrace(t, trace[:2])
-	token := a.taskResponse().GetTaskToken()
-	a.driveEvent(t, trace[2])
-	require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, a.timeoutInfo(t).outcomeTimeout)
-	require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, a.terminalOutcome(t).status)
-	_, err := env.FrontendClient().RespondActivityTaskCompleted(a.testContext(), &workflowservice.RespondActivityTaskCompletedRequest{Namespace: env.Namespace().String(), TaskToken: token})
-	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+func (s *activityParityTestSuite) TestScheduleToCloseAfterHandoff() {
+	env := newActivityParityEnv(s.T())
+	cfg := activityConfig{
+		ScheduleToClose: 4 * time.Second,
+		MaxAttempts:     3,
+		HandoffOptions:  &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 3}},
+	}
+	s.runParity(explicitHandoffActivityImplementations, env, cfg, []model.Event{model.Poll, model.Handoff}, func(t *testing.T, a parityActivity) {
+		t.Helper()
+		token := a.taskResponse().GetTaskToken()
+		a.driveEvent(t, model.ScheduleToCloseElapses)
+		require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, a.timeoutInfo(t).outcomeTimeout)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, a.terminalOutcome(t).status)
+		_, err := env.FrontendClient().RespondActivityTaskCompleted(testcontext.For(t), &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: token,
+		})
+		require.ErrorAs(t, err, new(*serviceerror.NotFound))
+	})
 }
 
-func (s *activityParityTestSuite) TestSAACreationOptions() {
-	t := s.T()
-	env := newActivityParityEnv(t)
+func (s *activityParityTestSuite) TestHandoffCreationOptions() {
+	env := newActivityParityEnv(s.T())
 	options := &activitypb.HandoffOptions{
-		StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(2 * time.Hour),
-		HeartbeatTimeout: durationpb.New(20 * time.Second), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(7 * time.Second), MaximumAttempts: 3},
+		StartToHandoffTimeout: durationpb.New(time.Minute),
+		HandoffToCloseTimeout: durationpb.New(2 * time.Hour),
+		HeartbeatTimeout:      durationpb.New(20 * time.Second),
+		RetryPolicy:           &commonpb.RetryPolicy{InitialInterval: durationpb.New(7 * time.Second), MaximumAttempts: 3},
 	}
 	cfg := activityConfig{StartToClose: 3 * time.Hour, HandoffOptions: options}
-	a := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
-	task := a.taskResponse()
-	require.EqualValues(t, 1, task.GetHandoffAttempt())
-	got := task.GetHandoffOptions()
-	require.Equal(t, time.Minute, got.GetStartToHandoffTimeout().AsDuration())
-	require.Equal(t, 2*time.Hour, got.GetHandoffToCloseTimeout().AsDuration())
-	require.Equal(t, 20*time.Second, got.GetHeartbeatTimeout().AsDuration())
-	require.EqualValues(t, 3, got.GetRetryPolicy().GetMaximumAttempts())
-	require.Equal(t, 7*time.Second, got.GetRetryPolicy().GetInitialInterval().AsDuration())
-	info := a.describe(t).GetInfo()
-	require.EqualValues(t, 1, info.GetHandoffAttempt())
-	protorequire.ProtoEqual(t, got, info.GetHandoffOptions())
-}
-
-func (s *activityParityTestSuite) TestSAAStartToCloseDuringBackoffRetriesExhausted() {
-	t := s.T()
-	env := newActivityParityEnv(t)
-	cfg := activityConfig{StartToClose: 10 * time.Second, RetryInterval: time.Second, MaxAttempts: 1,
-		HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Minute)}}}
-	trace := []model.Event{model.Poll, model.FailRetryably, model.StartToCloseElapses}
-	a := newSAADriver(t, env, cfg).driveTrace(t, trace)
-	require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}, a.terminalOutcome(t))
+	s.runParity(explicitHandoffActivityImplementations, env, cfg, []model.Event{model.Poll}, func(t *testing.T, a parityActivity) {
+		t.Helper()
+		task := a.taskResponse()
+		require.EqualValues(t, 1, task.GetHandoffAttempt())
+		got := task.GetHandoffOptions()
+		require.Equal(t, time.Minute, got.GetStartToHandoffTimeout().AsDuration())
+		require.Equal(t, 2*time.Hour, got.GetHandoffToCloseTimeout().AsDuration())
+		require.Equal(t, 20*time.Second, got.GetHeartbeatTimeout().AsDuration())
+		require.EqualValues(t, 3, got.GetRetryPolicy().GetMaximumAttempts())
+		require.Equal(t, 7*time.Second, got.GetRetryPolicy().GetInitialInterval().AsDuration())
+		info := a.handoffInfo(t)
+		require.EqualValues(t, 1, info.handoffAttempt)
+		protorequire.ProtoEqual(t, got, info.options)
+	})
 }
