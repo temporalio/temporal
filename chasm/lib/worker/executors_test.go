@@ -137,7 +137,7 @@ func TestRescheduleBatchTaskRetriesFailedTokens(t *testing.T) {
 			ShardId:     1,
 			TaskTokens:  tokens,
 		}).Return(&historyservice.RescheduleActivityTasksResponse{FailedTaskTokens: tokens[1:]}, nil),
-		// Only the attempt that failed is sent again.
+		// Only the attempt History couldn't reschedule is sent again.
 		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), &historyservice.RescheduleActivityTasksRequest{
 			NamespaceId: namespaceID,
 			ShardId:     1,

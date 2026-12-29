@@ -70,7 +70,7 @@ func (e *rescheduleBatchTaskExecutor) Execute(
 		if _, _, err := chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).retain, failed); err != nil {
 			return err
 		}
-		// Fail the task so that it retries the remaining attempts.
+		// Return an error so that the task retries the remaining attempts.
 		return serviceerror.NewUnavailablef("%d of %d activities were not rescheduled", len(failed), len(batch.GetTaskTokens()))
 	}
 	_, _, err = chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).complete, nil)

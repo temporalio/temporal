@@ -351,7 +351,7 @@ type rescheduleToken struct {
 }
 
 // compareRescheduleTokens orders tokens by workflow ID, run ID and activity ID, so that a batch holds each workflow's
-// tokens together and History can fail them in one update. Standalone activities sort by their business ID.
+// tokens together and History can reschedule them in one update. Standalone activities sort by their business ID.
 // Identical tokens end up next to each other.
 func compareRescheduleTokens(a, b rescheduleToken) int {
 	return cmp.Or(
