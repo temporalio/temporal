@@ -141,4 +141,6 @@ var ignoredBytes = map[protoreflect.FullName]string{
 		"counts, one compact8 byte each (service/matching/scale_manager.go)",
 	"temporal.server.chasm.lib.workflow.proto.v1.NexusOperationParentData.scheduled_event_token": "serialized " +
 		"HistoryEventRef, an event ID and batch ID (MutableStateImpl.GenerateEventLoadToken)",
+	"temporal.server.chasm.lib.set.proto.v1.SetState.values": "elements of a CHASM string set " +
+		"(chasm/lib/set), which holds identifiers such as activity task tokens, not payloads or failures",
 }

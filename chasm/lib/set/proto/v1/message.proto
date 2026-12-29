@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.set.proto.v1;
+
+option go_package = "go.temporal.io/server/chasm/lib/set/gen/setpb;setpb";
+
+// SetState stores unordered, unique values. We store bytes so that the set can support
+// any data type.
+message SetState {
+  repeated bytes values = 1;
+}

@@ -22,6 +22,7 @@ import (
 	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 )
@@ -273,6 +274,7 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*schedulerpb.SchedulerIdleTask]():                                     {},
 	reflect.TypeFor[*schedulerpb.SchedulerMigrateToWorkflowTask]():                        {},
 	reflect.TypeFor[*schedulerpb.SchedulerState]():                                        {},
+	reflect.TypeFor[*setpb.SetState]():                                                    {},
 	reflect.TypeFor[*workerpb.LeaseExpiryTask]():                                          {},
 	reflect.TypeFor[*workerpb.WorkerGroupState]():                                         {},
 	reflect.TypeFor[*workflowpb.IncomingSignalData]():                                     {},
@@ -1855,6 +1857,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*schedulerpb.SchedulerCallbacksTask,
 			*schedulerpb.SchedulerIdleTask,
 			*schedulerpb.SchedulerMigrateToWorkflowTask,
+			*setpb.SetState,
 			*workerpb.LeaseExpiryTask,
 			*workerpb.WorkerGroupState,
 			*workflowpb.IncomingSignalData,
