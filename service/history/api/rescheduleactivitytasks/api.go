@@ -35,8 +35,8 @@ type rescheduledAttempt struct {
 }
 
 // Invoke reschedules attempts of one workflow's activities after their worker's lease expires. Like
-// respondactivitytaskfailed.Invoke, it reschedules each attempt by failing it with a retryable failure, but it
-// updates the workflow once for the whole batch. Attempts that already ended are skipped. Every token must belong to
+// respondactivitytaskfailed.Invoke, it reschedules each attempt with a retryable failure, but it updates the
+// workflow once for the whole batch. Attempts that already ended are skipped. Every token must belong to
 // the same workflow execution.
 func Invoke(
 	ctx context.Context,
