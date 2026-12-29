@@ -193,3 +193,30 @@ func (s *ActivityDriverSuite) TestActivityModelHandoffRetryFit() {
 		})
 	}
 }
+
+func (s *ActivityDriverSuite) TestHandOffFailingAttempts() {
+	for _, tc := range []struct {
+		name            string
+		trace, expected []model.Event
+	}{
+		{
+			name:     "OnlyAttemptsThatFail",
+			trace:    []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.Poll, model.Complete},
+			expected: []model.Event{model.Poll, model.Handoff, model.FailRetryably, model.BackoffElapses, model.Poll, model.Complete},
+		},
+		{
+			name:     "ImmediatelyAfterPickup",
+			trace:    []model.Event{model.Poll, model.Heartbeat, model.HeartbeatElapses},
+			expected: []model.Event{model.Poll, model.Handoff, model.Heartbeat, model.HeartbeatElapses},
+		},
+		{
+			name:     "NotForScheduleToClose",
+			trace:    []model.Event{model.Poll, model.ScheduleToCloseElapses},
+			expected: []model.Event{model.Poll, model.ScheduleToCloseElapses},
+		},
+	} {
+		s.Run(tc.name, func(s *ActivityDriverSuite) {
+			s.Equal(tc.expected, handOffFailingAttempts(tc.trace))
+		})
+	}
+}
