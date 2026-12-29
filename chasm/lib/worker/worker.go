@@ -93,6 +93,7 @@ func (g *WorkerGroup) applyActivityBindings(
 		}
 		activities, ok := g.ActivitiesPerWorker[workerKey]
 		if !ok {
+			// Optimization: delay creating a worker until it has any activities.
 			if len(mutation.Add) == 0 {
 				continue
 			}
