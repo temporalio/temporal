@@ -8029,13 +8029,13 @@ func newLivenessHeartbeatRequest(
 ) *workflowservice.RecordWorkerHeartbeatRequest {
 	heartbeats := request.GetWorkerHeartbeat()
 	groupRequest := &workflowservice.RecordWorkerHeartbeatRequest{
-		Namespace:       request.GetNamespace(),
-		Identity:        request.GetIdentity(),
-		ResourceId:      groupingKey,
-		WorkerHeartbeat: make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+		Namespace:        request.GetNamespace(),
+		Identity:         request.GetIdentity(),
+		ResourceId:       groupingKey,
+		WorkerHeartbeat:  make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+		Version:          request.GetVersion(),
+		HeartbeatTimeout: request.GetHeartbeatTimeout(),
 	}
-	groupRequest.Version = request.GetVersion()
-	groupRequest.HeartbeatTimeout = request.GetHeartbeatTimeout()
 	for _, heartbeat := range heartbeats {
 		groupRequest.WorkerHeartbeat = append(groupRequest.WorkerHeartbeat, &workerpb.WorkerHeartbeat{
 			WorkerInstanceKey: heartbeat.GetWorkerInstanceKey(),
