@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -7961,6 +7960,8 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 		})
 	}
 
+	// Remove task tokens from the request before sending to Matching. This way, Matching doesn't
+	// store them in memory, and DescribeWorker and ListWorkers don't include them.
 	_, err = wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
 		NamespaceId:       namespaceID.String(),
 		HeartbeartRequest: withoutActivityInfo(request),
@@ -7980,14 +7981,8 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 }
 
-// withoutActivityInfo returns the request without task tokens. Matching doesn't need them,
-// and DescribeWorker and ListWorkers must not return them.
+// withoutActivityInfo returns the request without task tokens.
 func withoutActivityInfo(request *workflowservice.RecordWorkerHeartbeatRequest) *workflowservice.RecordWorkerHeartbeatRequest {
-	if !slices.ContainsFunc(request.GetWorkerHeartbeat(), func(heartbeat *workerpb.WorkerHeartbeat) bool {
-		return heartbeat.GetActivityInfo() != nil
-	}) {
-		return request
-	}
 	request = common.CloneProto(request)
 	for _, heartbeat := range request.GetWorkerHeartbeat() {
 		heartbeat.ActivityInfo = nil
