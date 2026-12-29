@@ -616,22 +616,24 @@ func (c *ContextImpl) CreateWorkflowExecution(
 		NewWorkflowEvents:   newWorkflowEvents,
 	}
 
-	_, err := createWorkflowExecution(
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return err
+	}
+
+	_, err = createWorkflowExecution(
 		ctx,
 		shardContext,
 		newMutableState.GetCurrentVersion(),
 		createRequest,
 		newMutableState.IsWorkflow(),
 	)
+	if persistence.OperationPossiblySucceeded(err) {
+		NotifyOnExecutionSnapshot(engine, c.archetypeID, newWorkflow)
+	}
 	if err != nil {
 		return err
 	}
-
-	engine, err := shardContext.GetEngine(ctx)
-	if err != nil {
-		return err
-	}
-	NotifyOnExecutionSnapshot(engine, c.archetypeID, newWorkflow)
 	emitStateTransitionCount(c.metricsHandler, shardContext.GetClusterMetadata(), newMutableState)
 
 	return nil

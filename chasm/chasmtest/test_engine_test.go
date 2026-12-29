@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,7 @@ import (
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/tasks"
 )
@@ -44,6 +46,40 @@ func TestTasksArePhysicallyGenerated(t *testing.T) {
 			}, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, countTasks(t, e, ref, tasks.CategoryTimer))
+	})
+}
+
+func TestPollComponentWaitForExecution(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		registry := chasm.NewRegistry(log.NewNoopLogger())
+		require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+		require.NoError(t, registry.Register(tests.Library))
+		engine := chasmtest.NewEngine(t, registry)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ref := chasm.NewComponentRef[*tests.PayloadStore](chasm.ExecutionKey{NamespaceID: "test-ns", BusinessID: "store"})
+		type result struct {
+			token []byte
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			token, err := engine.PollComponent(ctx, ref,
+				func(chasm.Context, chasm.Component) (bool, error) { return true, nil },
+				chasm.WithWaitForExecution())
+			done <- result{token, err}
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+
+		started, err := engine.StartExecution(ctx, ref, func(ctx chasm.MutableContext) (chasm.RootComponent, error) {
+			return tests.NewPayloadStore(ctx)
+		})
+		require.NoError(t, err)
+		got := await.Rcv(t, done)
+		require.NoError(t, got.err)
+		require.Equal(t, started.ExecutionRef, got.token)
 	})
 }
 

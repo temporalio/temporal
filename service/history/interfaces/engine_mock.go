@@ -427,6 +427,18 @@ func (mr *MockEngineMockRecorder) NotifyChasmExecution(executionKey, componentRe
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyChasmExecution", reflect.TypeOf((*MockEngine)(nil).NotifyChasmExecution), executionKey, componentRef)
 }
 
+// NotifyChasmExecutionCreated mocks base method.
+func (m *MockEngine) NotifyChasmExecutionCreated(executionKey chasm.ExecutionKey, archetypeID chasm.ArchetypeID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "NotifyChasmExecutionCreated", executionKey, archetypeID)
+}
+
+// NotifyChasmExecutionCreated indicates an expected call of NotifyChasmExecutionCreated.
+func (mr *MockEngineMockRecorder) NotifyChasmExecutionCreated(executionKey, archetypeID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NotifyChasmExecutionCreated", reflect.TypeOf((*MockEngine)(nil).NotifyChasmExecutionCreated), executionKey, archetypeID)
+}
+
 // NotifyFastForwardUpdate mocks base method.
 func (m *MockEngine) NotifyFastForwardUpdate(key notification.TimeSkippingNotificationKey, fastforwardNotification *notification.TimeSkippingFastForwardNotification) {
 	m.ctrl.T.Helper()

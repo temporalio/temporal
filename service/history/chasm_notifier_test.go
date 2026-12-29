@@ -71,6 +71,44 @@ func TestChasmNotifier_KeyIsolation(t *testing.T) {
 	}
 }
 
+func TestChasmNotifierCreation(t *testing.T) {
+	t.Parallel()
+	notifier := NewChasmNotifier()
+	key := chasm.ExecutionKey{NamespaceID: "ns", BusinessID: "payments"}
+	creation := chasmNotificationKey{ExecutionKey: key, archetypeID: chasm.WorkflowArchetypeID}
+	created, cancel := notifier.subscribe(creation)
+	defer cancel()
+	other, unsubscribe := notifier.subscribe(creation)
+	require.Equal(t, created, other)
+	unsubscribe()
+
+	key.RunID = "run"
+	notifier.Notify(key)
+	notifier.NotifyCreated(key, chasm.SchedulerArchetypeID)
+	notifier.NotifyCreated(chasm.ExecutionKey{NamespaceID: "other", BusinessID: key.BusinessID, RunID: "run"}, creation.archetypeID)
+	select {
+	case <-created:
+		t.Fatal("a mutation or an unrelated snapshot woke the creation poll")
+	default:
+	}
+
+	run, release := notifier.Subscribe(key)
+	defer release()
+	notifier.NotifyCreated(key, creation.archetypeID)
+	select {
+	case <-created:
+	default:
+		t.Fatal("creation notification did not wake the creation poll")
+	}
+	select {
+	case <-run:
+		t.Fatal("creation notification woke a run-specific poll")
+	default:
+	}
+	notifier.Notify(key)
+	require.Empty(t, notifier.executions)
+}
+
 func TestChasmNotifier_ConstantMemory(t *testing.T) {
 	key := chasm.ExecutionKey{
 		NamespaceID: "ns",

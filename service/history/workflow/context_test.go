@@ -89,6 +89,63 @@ func (s *contextSuite) SetupTest() {
 	)
 }
 
+// Creation waiters only learn about a new run from the snapshot notification, so it must also be
+// sent when the write may have been committed despite the error.
+func (s *contextSuite) TestCreateWorkflowExecution_NotifiesWhenPossiblySucceeded() {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		notify bool
+	}{
+		{name: "timeout", err: &persistence.TimeoutError{}, notify: true},
+		{name: "definite failure", err: &persistence.CurrentWorkflowConditionFailedError{}},
+	} {
+		s.Run(tc.name, func() {
+			controller := gomock.NewController(s.T())
+			engine := historyi.NewMockEngine(controller)
+			shardContext := historyi.NewMockShardContext(controller)
+			shardContext.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
+			shardContext.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+			shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil).AnyTimes()
+			shardContext.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, tc.err)
+			mutableState := historyi.NewMockMutableState(controller)
+			mutableState.EXPECT().GetCurrentVersion().Return(common.EmptyVersion).AnyTimes()
+			mutableState.EXPECT().IsWorkflow().Return(false).AnyTimes()
+
+			if tc.notify {
+				key := chasm.ExecutionKey{
+					NamespaceID: tests.NamespaceID.String(),
+					BusinessID:  tests.WorkflowID,
+					RunID:       tests.RunID,
+				}
+				engine.EXPECT().NotifyNewTasks(gomock.Any())
+				engine.EXPECT().NotifyChasmExecution(key, nil)
+				engine.EXPECT().NotifyChasmExecutionCreated(key, chasm.WorkflowArchetypeID)
+			}
+
+			err := s.workflowContext.CreateWorkflowExecution(
+				context.Background(),
+				shardContext,
+				persistence.CreateWorkflowModeBrandNew,
+				"", // prevRunID
+				0,  // prevLastWriteVersion
+				mutableState,
+				&persistence.WorkflowSnapshot{
+					ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+						NamespaceId: tests.NamespaceID.String(),
+						WorkflowId:  tests.WorkflowID,
+					},
+					ExecutionState: &persistencespb.WorkflowExecutionState{RunId: tests.RunID},
+					ChasmNodes:     map[string]*persistencespb.ChasmNode{"": {}},
+				},
+				nil, // newWorkflowEvents
+				historyi.TransactionPolicyPassive,
+			)
+			s.Equal(tc.err, err)
+		})
+	}
+}
+
 func (s *contextSuite) TestMergeReplicationTasks_NoNewRun() {
 	currentWorkflowMutation := &persistence.WorkflowMutation{
 		ExecutionState: &persistencespb.WorkflowExecutionState{

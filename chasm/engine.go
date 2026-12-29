@@ -56,6 +56,12 @@ type Engine interface {
 
 	// NotifyExecution notifies any PollComponent callers waiting on the execution.
 	NotifyExecution(ExecutionKey)
+
+	// NotifyExecutionCreated wakes callers waiting for a current run of the given archetype.
+	NotifyExecutionCreated(
+		ExecutionKey,
+		ArchetypeID,
+	)
 }
 
 // DeleteExecutionRequest is the request for [DeleteExecution]. TerminateComponentRequest will only be
@@ -115,6 +121,7 @@ type TransitionOptions struct {
 	RequestID        string
 	Speculative      bool
 	AssumeNew        bool
+	WaitForExecution bool
 }
 
 type TransitionOption func(*TransitionOptions)
@@ -194,6 +201,14 @@ func WithSpeculative() TransitionOption {
 func WithAssumeNew() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.AssumeNew = true
+	}
+}
+
+// WithWaitForExecution makes [PollComponent] wait for a missing execution before evaluating
+// the predicate. It applies only to references without a run ID.
+func WithWaitForExecution() TransitionOption {
+	return func(opts *TransitionOptions) {
+		opts.WaitForExecution = true
 	}
 }
 
@@ -455,7 +470,8 @@ func ReadComponent[C any, R []byte | ComponentRef, I any, O any](
 // changing only ephemeral components doesn't wake waiting pollers. Ephemeral components are also
 // lost when the execution is evicted, so a satisfied predicate must stay satisfied without them,
 // e.g. by falling back to the persisted state that changed with them. If the predicate is true at
-// the outset then PollComponent returns immediately. opts are currently ignored.
+// the outset then PollComponent returns immediately. A missing execution returns NotFound
+// unless the caller specifies [WithWaitForExecution] without a run ID.
 func PollComponent[C any, R []byte | ComponentRef, I any, O any](
 	ctx context.Context,
 	r R,
