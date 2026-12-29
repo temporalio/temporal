@@ -41,16 +41,18 @@ type workerCommandDispatchTaskHandlerOptions struct {
 }
 
 func newWorkerCommandDispatchTaskHandler(opts workerCommandDispatchTaskHandlerOptions) *workerCommandDispatchTaskHandler {
+	// Use the operation tag that outbound_queue_active_task_executor.go applies to worker command dispatch.
+	metricsHandler := opts.MetricsHandler.WithTags(metrics.OperationTag(metrics.OperationOutboundQueueProcessorScope))
 	return &workerCommandDispatchTaskHandler{
 		dispatcher: workercommands.NewDispatcher(
 			opts.MatchingClient,
 			opts.Config,
-			opts.MetricsHandler,
+			metricsHandler,
 			opts.Logger,
 		),
 		namespaceRegistry: opts.NamespaceRegistry,
 		config:            opts.Config,
-		metricsHandler:    opts.MetricsHandler,
+		metricsHandler:    metricsHandler,
 		logger:            opts.Logger,
 	}
 }

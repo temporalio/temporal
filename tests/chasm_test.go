@@ -112,7 +112,7 @@ func (s *ChasmSuite) TestPollComponentWaitForExecution() {
 
 	// Ensure the poll has looked up the missing execution before creating it.
 	lookup := cenv.InjectFailpoint(faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetCurrentExecution").After())
-	waitBlocked := lookup.Block()
+	gate := lookup.Block()
 	emptyStore := make(chan struct{}, 1)
 	type result struct {
 		runID string
@@ -133,7 +133,7 @@ func (s *ChasmSuite) TestPollComponentWaitForExecution() {
 			}, nil, chasm.WithWaitForExecution())
 		done <- result{runID, err}
 	}()
-	s.NoError(waitBlocked(ctx))
+	s.NoError(gate.WaitBlocked(ctx))
 	lookup.Disable()
 	started, err := tests.NewPayloadStoreHandler(ctx, tests.NewPayloadStoreRequest{
 		NamespaceID: cenv.NamespaceID(),

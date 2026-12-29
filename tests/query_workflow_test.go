@@ -3,7 +3,6 @@ package tests
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -371,64 +370,60 @@ func (s *QueryWorkflowSuite) TestQueryWorkflowResult_ContainsWorkflowLink() {
 func (s *QueryWorkflowSuite) TestQueryWorkflow_QueryWhileBackoff() {
 	env := testcore.NewEnv(s.T())
 	tv := testvars.New(s.T())
+	const queryResult = "query handled"
 	workflowFn := func(ctx workflow.Context) error {
-		_ = workflow.SetQueryHandler(ctx, tv.QueryType(), func() (string, error) {
-			return tv.Any().String(), nil
+		return workflow.SetQueryHandler(ctx, tv.QueryType(), func() (string, error) {
+			return queryResult, nil
 		})
-		return nil
 	}
 	env.SdkWorker().RegisterWorkflow(workflowFn)
 
 	testCases := []struct {
-		testName       string
-		contextTimeout time.Duration
-		startDelay     time.Duration
-		err            error
+		name         string
+		queryTimeout time.Duration
+		startDelay   time.Duration
+		wantErr      error
 	}{
 		{
-			testName:       "backoff query will fail",
-			contextTimeout: 10 * time.Second,
-			startDelay:     5 * time.Second,
-			err:            nil,
+			name:         "query waits for the first workflow task",
+			queryTimeout: 30 * time.Second,
+			startDelay:   5 * time.Second,
 		},
 		{
-			testName:       "backoff query will pass",
-			contextTimeout: 8 * time.Second,
-			startDelay:     10 * time.Second,
-			err:            consts.ErrWorkflowTaskNotScheduled,
+			name:         "query deadline precedes the first workflow task",
+			queryTimeout: 5 * time.Second,
+			startDelay:   30 * time.Second,
+			wantErr:      consts.ErrWorkflowTaskNotScheduled,
 		},
 	}
 
-	for tci, tc := range testCases {
-		tvi := tv.WithWorkflowIDNumber(tci)
-		s.Run(tc.testName, func(s *QueryWorkflowSuite) {
-			workflowOptions := sdkclient.StartWorkflowOptions{
+	for i, tc := range testCases {
+		tvi := tv.WithWorkflowIDNumber(i)
+		s.Run(tc.name, func(s *QueryWorkflowSuite) {
+			run, err := env.SdkClient().ExecuteWorkflow(s.Context(), sdkclient.StartWorkflowOptions{
 				ID:         tvi.WorkflowID(),
 				TaskQueue:  env.WorkerTaskQueue(),
 				StartDelay: tc.startDelay,
-			}
+			}, workflowFn)
+			s.NoError(err)
 
-			// contextTimeout is not going to be the provided timeout.
-			// It is going to be timeout / 2. See newGRPCContext implementation.
-			ctx, cancel := context.WithTimeout(context.Background(), 2*tc.contextTimeout)
+			// Use the frontend RPC so the test controls the deadline seen by the server.
+			queryCtx, cancel := context.WithTimeout(s.Context(), tc.queryTimeout)
 			defer cancel()
+			resp, err := env.FrontendClient().QueryWorkflow(queryCtx, &workflowservice.QueryWorkflowRequest{
+				Namespace: env.Namespace().String(),
+				Execution: tvi.WithRunID(run.GetRunID()).WorkflowExecution(),
+				Query:     &querypb.WorkflowQuery{QueryType: tv.QueryType()},
+			})
 
-			env.Logger.Info(fmt.Sprintf("Start workflow with delay %v", tc.startDelay))
-			workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-			s.NoError(err, "Start workflow failed")
-			s.NotNil(workflowRun)
-			s.NotEmpty(workflowRun.GetRunID())
-
-			queryResp, err := env.SdkClient().QueryWorkflow(ctx, tvi.WorkflowID(), workflowRun.GetRunID(), tvi.QueryType())
-
-			if tc.err != nil {
-				s.Error(err)
-				s.ErrorContains(err, tc.err.Error())
-				s.Nil(queryResp)
-			} else {
-				s.NoError(err)
-				s.NotNil(queryResp)
+			if tc.wantErr != nil {
+				var notReady *serviceerror.WorkflowNotReady
+				s.ErrorAs(err, &notReady)
+				s.Equal(tc.wantErr.Error(), notReady.Error())
+				return
 			}
+			s.NoError(err)
+			s.Equal(queryResult, testcore.DecodeString(s.T(), resp.GetQueryResult()))
 		})
 	}
 }

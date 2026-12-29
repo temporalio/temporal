@@ -269,12 +269,12 @@ func TestValidateMainBranch(t *testing.T) {
 			"go.temporal.io/api": "v1.40.0",
 			"go.temporal.io/sdk": "v1.31.0",
 		}))
-		require.NoError(t, validateMainBranch(context.Background(), f))
+		require.NoError(t, validateMainBranch(context.Background(), f, nil))
 	})
 
 	t.Run("missing module fails", func(t *testing.T) {
 		f := parseGoMod(t, "module test\n\ngo 1.21\n")
-		err := validateMainBranch(context.Background(), f)
+		err := validateMainBranch(context.Background(), f, nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "go.temporal.io/api")
 	})
@@ -289,7 +289,7 @@ func TestValidateMainBranch(t *testing.T) {
 			"go.temporal.io/api": ver,
 			"go.temporal.io/sdk": ver,
 		}))
-		require.NoError(t, validateMainBranch(context.Background(), f))
+		require.NoError(t, validateMainBranch(context.Background(), f, nil))
 	})
 
 	t.Run("pseudo-version not on default branch fails", func(t *testing.T) {
@@ -298,10 +298,82 @@ func TestValidateMainBranch(t *testing.T) {
 			"go.temporal.io/api": ver,
 			"go.temporal.io/sdk": ver,
 		}))
-		err := validateMainBranch(context.Background(), f)
+		err := validateMainBranch(context.Background(), f, nil)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "not on the default branch")
 	})
+}
+
+// TestValidateMainBranchReleasedPin covers the API pin that api-go has since
+// released under a later tag. initLocalRepo tags v1.2.4 after onBranchHash, so
+// a v1.2.4 pseudo-version on that commit names a tag that already contains it.
+func TestValidateMainBranchReleasedPin(t *testing.T) {
+	const branch = "master"
+	repo := initLocalRepo(t, branch)
+	setupLocalKnownModules(t, repo, branch)
+
+	pseudo := func(tag, hash string) string {
+		return fmt.Sprintf("%s-0.20240101000000-%s", tag, hash[:12])
+	}
+	released := pseudo("v1.2.4", repo.onBranchHash)
+	unreleased := pseudo("v1.2.5", repo.untaggedHash)
+	goMod := func(api, sdk string) string {
+		return makeGoMod(map[string]string{
+			"go.temporal.io/api": api,
+			"go.temporal.io/sdk": sdk,
+		})
+	}
+
+	tests := []struct {
+		name        string
+		goMod       string
+		baseGoMod   string // empty means the base is not known
+		errContains string
+	}{
+		{
+			name:        "released pin fails when the base is not known",
+			goMod:       goMod(released, "v1.31.0"),
+			errContains: "already released as part of v1.2.4; pin go.temporal.io/api@v1.2.4 or later",
+		},
+		{
+			name:        "released pin fails when the pull request changes it",
+			goMod:       goMod(released, "v1.31.0"),
+			baseGoMod:   goMod(unreleased, "v1.31.0"),
+			errContains: "already released as part of v1.2.4",
+		},
+		{
+			// A tag created since the base pinned this would otherwise fail
+			// every pull request, including ones that never touch go.mod.
+			name:      "released pin passes when unchanged from the base",
+			goMod:     goMod(released, "v1.31.0"),
+			baseGoMod: goMod(released, "v1.30.0"),
+		},
+		{
+			name:  "unreleased pin passes",
+			goMod: goMod(unreleased, "v1.31.0"),
+		},
+		{
+			// Only the API has release automation that a cloud branch depends
+			// on, so the SDK keeps main's original policy.
+			name:  "released SDK pin is not checked",
+			goMod: goMod("v1.40.0", released),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var base *modfile.File
+			if tc.baseGoMod != "" {
+				base = parseGoMod(t, tc.baseGoMod)
+			}
+			err := validateMainBranch(context.Background(), parseGoMod(t, tc.goMod), base)
+			if tc.errContains != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.errContains)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestReleaseTagsForCommit(t *testing.T) {

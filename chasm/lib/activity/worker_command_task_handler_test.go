@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/service/history/configs"
 )
 
@@ -131,4 +132,44 @@ func TestAddWorkerCommandDispatchTask_NoControlQueue(t *testing.T) {
 	})
 
 	require.Empty(t, ctx.Tasks, "no task should be created when worker has no control queue")
+}
+
+// Verify that CHASM records worker_commands_sent with operation=OutboundQueueProcessor when
+// it drops a cancellation after exhausting retries. A missing operation label can cause
+// the metrics reporter to drop samples because the outbound queue records the same counter.
+func TestWorkerCommandRetryExhaustionUsesOutboundQueueMetricLabels(t *testing.T) {
+	t.Parallel()
+
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+
+	// Use the constructor so the capture sees the operation scope applied in production.
+	handler := newWorkerCommandDispatchTaskHandler(workerCommandDispatchTaskHandlerOptions{
+		Config:         &configs.Config{WorkerCommandsMaxAttempts: dynamicconfig.GetIntPropertyFn(1)},
+		MetricsHandler: metricsHandler,
+		Logger:         log.NewNoopLogger(),
+	})
+	activity := &Activity{
+		ActivityState: &activitypb.ActivityState{Status: activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED},
+	}
+	ctx := &chasm.MockContext{HandleExecutionKey: func() chasm.ExecutionKey { return chasm.ExecutionKey{} }}
+	task := &activitypb.WorkerCommandDispatchTask{
+		Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
+	}
+
+	// Exercise retry exhaustion by validating a cancellation task on attempt 2 with a limit of 1.
+	valid, err := handler.Validate(ctx, activity, chasm.TaskInvocation{Attempt: 2}, task)
+	require.NoError(t, err)
+	require.False(t, valid)
+
+	recordings := capture.SnapshotMetric(metrics.WorkerCommandsSent.Name())
+	require.Len(t, recordings, 1)
+	require.Equal(t, int64(1), recordings[0].Value)
+	require.Equal(t, map[string]string{
+		"command_type": "cancel_activity",
+		"namespace":    "unknown",
+		"operation":    metrics.OperationOutboundQueueProcessorScope,
+		"outcome":      "max_attempts_exceeded",
+	}, recordings[0].Tags)
 }

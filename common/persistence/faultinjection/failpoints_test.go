@@ -195,7 +195,7 @@ func (s *injectorSuite) TestAfterHookPreservesOrReplacesStoreResult() {
 func (s *injectorSuite) TestGetMetadataBeforeRuleAndNilHookArgument() {
 	registry := failpoint.NewRegistry()
 	errInjected := errors.New("injected")
-	s.NoError(registry.SetRules(errorRules("persistence.MetadataStore.GetMetadata.before", failpoint.AnyScope, errInjected)))
+	s.NoError(registry.SetRules(errorRules("persistence.metadata_store.get_metadata.before", failpoint.AnyScope, errInjected)))
 	factory, baseFactory, ctrl := s.newFactory(registry)
 	baseFactory.EXPECT().NewMetadataStore().Return(mock.NewMockMetadataStore(ctrl), nil)
 	store, err := factory.NewMetadataStore()

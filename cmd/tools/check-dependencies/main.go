@@ -79,6 +79,10 @@ func main() {
 			`"plan-api-release", to decide whether a cloud branch needs an api-go release`)
 	baseBranch := flag.String("base-branch", "", "Branch the policy applies to (e.g. main, release/v1.31, cloud/v1.32.0-163)")
 	goModPath := flag.String("go-mod", defaultGoModPath, "Path to go.mod")
+	baseGoModPath := flag.String("base-go-mod", "",
+		"Path to the base branch's go.mod. On main, a dependency pinned there at the same version "+
+			"is not checked for having been released since, so a new release elsewhere does not fail "+
+			"every pull request")
 	flag.Parse()
 
 	// Checked before reading go.mod so that a missing flag is reported as
@@ -89,17 +93,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	modPath := strings.TrimSpace(*goModPath)
-	goModData, err := os.ReadFile(modPath)
+	modFile, err := readGoMod(strings.TrimSpace(*goModPath))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: failed to read %s: %v\n", modPath, err)
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 
-	modFile, err := modfile.Parse(modPath, goModData, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: failed to parse %s: %v\n", modPath, err)
-		os.Exit(1)
+	var baseModFile *modfile.File
+	if basePath := strings.TrimSpace(*baseGoModPath); basePath != "" {
+		baseModFile, err = readGoMod(basePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -108,7 +114,7 @@ func main() {
 	var runErr error
 	switch *mode {
 	case modeCheck:
-		runErr = runCheck(ctx, branch, modFile)
+		runErr = runCheck(ctx, branch, modFile, baseModFile)
 	case modePlanAPIRelease:
 		runErr = runPlanAPIRelease(ctx, branch, modFile)
 	default:
@@ -121,14 +127,28 @@ func main() {
 	}
 }
 
-func runCheck(ctx context.Context, branch string, modFile *modfile.File) error {
+func readGoMod(path string) (*modfile.File, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", path, err)
+	}
+	f, err := modfile.Parse(path, data, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// runCheck validates modFile against branch's policy. baseModFile is the
+// branch's own go.mod, or nil when it is not known.
+func runCheck(ctx context.Context, branch string, modFile, baseModFile *modfile.File) error {
 	switch {
 	case strings.HasPrefix(branch, releaseBranchPrefix):
 		return validateReleaseBranch(modFile)
 	case strings.HasPrefix(branch, cloudBranchPrefix):
 		return validateCloudBranch(ctx, modFile)
 	case branch == mainBranch:
-		return validateMainBranch(ctx, modFile)
+		return validateMainBranch(ctx, modFile, baseModFile)
 	default:
 		fmt.Printf("No dependency policy for base branch %q; skipping validation\n", branch)
 		return nil
@@ -317,13 +337,16 @@ func releaseTagsForCommit(ctx context.Context, mod moduleSpec, shortHash string)
 	return releaseTagsAt(tags, shortHash), nil
 }
 
+// validateMainBranch checks modFile against main's policy. baseModFile is
+// main's own go.mod, or nil when it is not known; see validateMainModule.
 func validateMainBranch(
 	ctx context.Context,
 	modFile *modfile.File,
+	baseModFile *modfile.File,
 ) error {
 	var failures []string
 	for _, mod := range knownModules {
-		if err := validateMainModule(ctx, modFile, mod); err != nil {
+		if err := validateMainModule(ctx, modFile, baseModFile, mod); err != nil {
 			failures = append(failures, err.Error())
 		}
 	}
@@ -336,9 +359,22 @@ func validateMainBranch(
 	return nil
 }
 
+// validateMainModule checks one dependency against main's policy.
+//
+// The API module is also checked for a pseudo-version pin whose commit an
+// existing api-go release already contains. Cloud branches are cut from main
+// and must pin a tagged api-go release, and such a commit can never get a tag
+// of its own: the tag its pseudo-version names is taken, and any higher tag
+// would carry an older api-go than the release it claims to follow. So it is
+// caught here rather than when the next release candidate is cut. A release
+// can be tagged at any time, though, and failing every pull request until
+// someone bumps the pin would block unrelated work, so the check applies only
+// when the pin differs from baseModFile's. With baseModFile nil it always
+// applies.
 func validateMainModule(
 	ctx context.Context,
 	modFile *modfile.File,
+	baseModFile *modfile.File,
 	mod moduleSpec,
 ) error {
 	modVersion, ok := findRequiredModuleVersion(modFile, mod.modulePath)
@@ -373,6 +409,36 @@ func validateMainModule(
 	}
 
 	fmt.Printf("  - %s@%s is on %s (ok)\n", mod.modulePath, version, mod.defaultBranch)
+
+	if mod.modulePath != apiModulePath {
+		return nil
+	}
+	if baseModFile != nil {
+		if baseVersion, ok := findRequiredModuleVersion(baseModFile, mod.modulePath); ok && baseVersion.Version == version {
+			fmt.Printf("  - %s@%s is unchanged from the base branch; not checking for a later release\n",
+				mod.modulePath, version)
+			return nil
+		}
+	}
+
+	// A pseudo-version with no release tag to propose (no reachable tag, or a
+	// prerelease base) is allowed on main, so there is nothing to check.
+	rel, err := derivePseudoRelease(version)
+	if err != nil {
+		return nil
+	}
+	tags, err := remoteTags(ctx, mod)
+	if err != nil {
+		return fmt.Errorf("%s@%s: failed to list tags for %s: %v", mod.modulePath, version, mod.repoURL, err)
+	}
+	released, err := tagContains(ctx, mod, tags, rel.tag, rel.rev)
+	if err != nil {
+		return fmt.Errorf("%s@%s: %v", mod.modulePath, version, err)
+	}
+	if released {
+		return fmt.Errorf("%s@%s: commit %s is already released as part of %s; pin %s@%s or later instead",
+			mod.modulePath, version, rel.rev, rel.tag, mod.modulePath, rel.tag)
+	}
 	return nil
 }
 

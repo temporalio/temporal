@@ -65,14 +65,14 @@ func (s *applierSuite) TestApplier() {
 			}},
 		})
 		s.NoError(a.start(s.Context()))
-		s.True(testKey.Trip(registry, failpointscope.NamespaceScope("id-1")...))
-		s.False(testKey.Trip(registry, failpointscope.NamespaceScope("id-2")...))
+		s.True(testKey.Trip(s.Context(), registry, failpointscope.NamespaceScope("id-1")...))
+		s.False(testKey.Trip(s.Context(), registry, failpointscope.NamespaceScope("id-2")...))
 	})
 
 	s.Run("refuses to start with an invalid value", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(rulesValue(1, "failpointrules.undeclared", nil))
 		s.ErrorContains(a.start(s.Context()), dynamicconfig.TestingFailpointRules.Key().String())
-		s.False(testKey.Trip(registry))
+		s.False(testKey.Trip(s.Context(), registry))
 	})
 
 	s.Run("keeps the previous rules after an invalid update", func(s *applierSuite) {
@@ -81,11 +81,11 @@ func (s *applierSuite) TestApplier() {
 
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 2))
 		s.Error(a.watcher.Update())
-		s.True(testKey.Trip(registry))
+		s.True(testKey.Trip(s.Context(), registry))
 
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 0))
 		s.NoError(a.watcher.Update())
-		s.False(testKey.Trip(registry))
+		s.False(testKey.Trip(s.Context(), registry))
 	})
 
 	s.Run("keeps the previous rules when an update has only constrained values", func(s *applierSuite) {
@@ -94,28 +94,28 @@ func (s *applierSuite) TestApplier() {
 
 		a.watcher.client = constrainedClient{value: rulesValue(1, testKey.Name(), 0)}
 		s.ErrorContains(a.watcher.Update(), "takes no constraints")
-		s.True(testKey.Trip(registry))
+		s.True(testKey.Trip(s.Context(), registry))
 	})
 
 	s.Run("removing the setting removes the rules that it applied", func(s *applierSuite) {
 		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
-		s.True(testKey.Trip(registry))
+		s.True(testKey.Trip(s.Context(), registry))
 
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, nil)
 		s.NoError(a.watcher.Update())
-		s.False(testKey.Trip(registry))
+		s.False(testKey.Trip(s.Context(), registry))
 	})
 
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {
 		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 		s.NoError(a.stop(s.Context()))
-		s.False(testKey.Trip(registry))
+		s.False(testKey.Trip(s.Context(), registry))
 
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 1))
 		s.NoError(a.watcher.Update())
-		s.False(testKey.Trip(registry))
+		s.False(testKey.Trip(s.Context(), registry))
 	})
 }
 
@@ -150,12 +150,12 @@ func (s *applierSuite) TestModuleAppliesTheRulesWhenTheServerStarts() {
 		),
 		Module,
 		fx.Invoke(func(registry *failpoint.Registry) {
-			s.False(testKey.Trip(registry), "the graph is constructed before the rules apply")
+			s.False(testKey.Trip(s.Context(), registry), "the graph is constructed before the rules apply")
 		}),
 	)
-	s.False(testKey.Trip(registry))
+	s.False(testKey.Trip(s.Context(), registry))
 	app.RequireStart()
-	s.True(testKey.Trip(registry))
+	s.True(testKey.Trip(s.Context(), registry))
 	app.RequireStop()
-	s.False(testKey.Trip(registry))
+	s.False(testKey.Trip(s.Context(), registry))
 }

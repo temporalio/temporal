@@ -27,6 +27,6 @@ func TestModuleProvidesTheHooksOfTheRegistry(t *testing.T) {
 		scope,
 	))
 
-	testhooks.Call(provided, testhooks.UpdateWithStartInBetweenLockAndStart, scope)
+	testhooks.CallLegacy(provided, testhooks.UpdateWithStartInBetweenLockAndStart, scope)
 	require.True(t, called)
 }

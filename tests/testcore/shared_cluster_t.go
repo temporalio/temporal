@@ -19,7 +19,10 @@ type sharedClusterT struct {
 	// In CI, fanout Log/Logf to every active t
 	logFanout bool
 
-	mu          sync.Mutex
+	// mu guards activeTests and cleanups. Logging takes it for reading, so many
+	// goroutines can log at once, while addTest and removeTest take it for writing and
+	// so wait for lines in flight: a test never finishes while a line is sent to it.
+	mu          sync.RWMutex
 	activeTests []testlogger.CleanupCapableT
 	cleanups    []func()
 
@@ -46,7 +49,7 @@ func (s *sharedClusterT) removeTest(t testlogger.CleanupCapableT) (wasLast bool)
 
 // logTargets returns the tests that should receive Log/Logf, or nil when no
 // test target applies and the caller should write to stderr. The caller must
-// hold s.mu while using the returned slice.
+// hold s.mu, for reading at least, while using the returned slice.
 func (s *sharedClusterT) logTargets() []testlogger.CleanupCapableT {
 	if s.logFanout {
 		if len(s.activeTests) > 0 {
@@ -61,8 +64,8 @@ func (s *sharedClusterT) logTargets() []testlogger.CleanupCapableT {
 }
 
 func (s *sharedClusterT) Logf(format string, args ...any) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	targets := s.logTargets()
 	if targets == nil {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -74,8 +77,8 @@ func (s *sharedClusterT) Logf(format string, args ...any) {
 }
 
 func (s *sharedClusterT) Log(args ...any) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	targets := s.logTargets()
 	if targets == nil {
 		fmt.Fprintln(os.Stderr, args...)
@@ -87,16 +90,16 @@ func (s *sharedClusterT) Log(args ...any) {
 }
 
 func (s *sharedClusterT) Errorf(format string, args ...any) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, t := range s.activeTests {
 		t.Errorf(format, args...)
 	}
 }
 
 func (s *sharedClusterT) Fail() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, t := range s.activeTests {
 		t.Fail()
 	}

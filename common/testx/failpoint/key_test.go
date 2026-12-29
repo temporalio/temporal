@@ -30,6 +30,9 @@ func (s *keySuite) TestSwitch() {
 		{name: "duplicate name", key: "test.switch", description: "test key"},
 		{name: "empty name", description: "test key"},
 		{name: "wildcard in the name", key: "test.*", description: "test key"},
+		{name: "uppercase in the name", key: "test.Upper", description: "test key"},
+		{name: "invalid character in the name", key: "test.dash-name", description: "test key"},
+		{name: "empty segment in the name", key: "test..empty", description: "test key"},
 		{name: "empty description", key: "test.undescribed"},
 	} {
 		s.Run(tc.name+" panics", func(s *keySuite) {

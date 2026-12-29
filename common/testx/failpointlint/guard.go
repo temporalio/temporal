@@ -23,7 +23,7 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 		" != nil`, so its arguments are not built when failpoints are off"
 	if lazyMethods[c.calledFunc(call).Name()] {
 		msg = "failpoint call must be guarded by `" + types.ExprString(reg) + " != nil`, or its arguments " +
-			"must be identifiers, fields, getters, constants or function literals, so they cost nothing when failpoints are off"
+			"must be plain expressions or function literals, so they cost nothing when failpoints are off"
 	}
 	if !stable(reg) {
 		msg = "failpoint registry `" + types.ExprString(reg) + "` cannot be matched to a guard: " +
@@ -32,8 +32,8 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 	c.pass.Report(analysis.Diagnostic{Pos: pos, End: call.End(), Message: msg})
 }
 
-// registryArg returns the registry argument of a checked failpoint method, matched by the
-// *failpoint.Registry parameter so key type names do not matter.
+// registryArg returns the registry argument of a checked core failpoint method, matched by the
+// *failpoint.Registry parameter so key type names do not matter. The facade uses the Enabled guard.
 func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	sel, ok := callTarget(call.Fun).(*ast.SelectorExpr)
 	if !ok {
@@ -56,10 +56,14 @@ func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	return nil
 }
 
-var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true, "Wrap": true, "Do": true}
+var checkedMethods = map[string]bool{
+	"Trip": true, "Fail": true, "FailWith": true,
+	"Execute": true, "ExecuteWith": true,
+	"Wrap": true, "Do": true,
+}
 
-// lazyMethods are the calls that do nothing for a nil registry, so an unguarded call costs only the
-// work of building its arguments. They need no guard if every argument is cheap.
+// lazyMethods run only the wrapped call for a nil registry. They need no guard if every argument
+// is cheap.
 var lazyMethods = map[string]bool{"Wrap": true, "Do": true}
 
 // cheapArgs reports whether the arguments of call cost nothing to build: plain expressions, and
@@ -78,7 +82,7 @@ func isRegistryPointer(t types.Type) bool {
 	if !ok {
 		return false
 	}
-	named, ok := ptr.Elem().(*types.Named)
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 	return ok && named.Obj().Name() == "Registry" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == failpointPath
 }
 
@@ -90,10 +94,10 @@ func (c *checker) guarded(reg ast.Expr) bool {
 	}
 	for k := len(c.stack) - 2; k >= 0; k-- {
 		child := c.stack[k+1]
-		if end, ok := c.guardAt(c.stack[k], child, reg); ok && !c.reassigned(k, reg, end) {
+		if end := c.guardAt(c.stack[k], child, reg); end.IsValid() && !c.reassigned(k, reg, end) {
 			return true
 		}
-		if end, ok := c.earlyExitBefore(c.stack[k], child, reg); ok && !c.reassigned(k, reg, end) {
+		if end := c.earlyExitBefore(c.stack[k], child, reg); end.IsValid() && !c.reassigned(k, reg, end) {
 			return true
 		}
 	}
@@ -101,39 +105,40 @@ func (c *checker) guarded(reg ast.Expr) bool {
 }
 
 // guardAt reports whether n proves reg non-nil within child, and where the guard ends.
-func (c *checker) guardAt(n, child ast.Node, reg ast.Expr) (token.Pos, bool) {
+func (c *checker) guardAt(n, child ast.Node, reg ast.Expr) token.Pos {
 	switch n := n.(type) {
 	case *ast.BinaryExpr:
-		if child != n.Y {
-			return 0, false
-		}
-		if n.Op == token.LAND && c.nonNilIfTrue(n.X, reg) || n.Op == token.LOR && c.nonNilIfFalse(n.X, reg) {
-			return n.X.End(), true
+		if child == n.Y && (n.Op == token.LAND || n.Op == token.LOR) {
+			return c.nonNilGuardEnd(n.X, reg, n.Op == token.LAND)
 		}
 	case *ast.IfStmt:
-		if child == n.Body && c.nonNilIfTrue(n.Cond, reg) || child == n.Else && c.nonNilIfFalse(n.Cond, reg) {
-			return n.Cond.End(), true
+		if child == n.Body || child == n.Else {
+			return c.nonNilGuardEnd(n.Cond, reg, child == n.Body)
 		}
 	default:
 	}
-	return 0, false
+	return token.NoPos
 }
 
 // earlyExitBefore looks, nearest first, for an earlier statement in the list n holds that
 // returns, or otherwise leaves the list, unless reg is non-nil. The guard ends with the if body:
 // a reachable else may still write reg.
-func (c *checker) earlyExitBefore(n, child ast.Node, reg ast.Expr) (token.Pos, bool) {
+func (c *checker) earlyExitBefore(n, child ast.Node, reg ast.Expr) token.Pos {
 	list := stmtList(n)
 	i := slices.IndexFunc(list, func(s ast.Stmt) bool { return s == child })
 	if i < 0 {
-		return 0, false
+		return token.NoPos
 	}
 	for _, stmt := range slices.Backward(list[:i]) {
-		if ifs, ok := stmt.(*ast.IfStmt); ok && terminates(ifs.Body) && c.nonNilIfFalse(ifs.Cond, reg) {
-			return ifs.Body.End(), true
+		ifs, ok := stmt.(*ast.IfStmt)
+		if !ok || !c.terminates(ifs.Body) {
+			continue
+		}
+		if end := c.nonNilGuardEnd(ifs.Cond, reg, false); end.IsValid() && !c.mayMutate(ifs.Cond, reg, end, ifs.Cond.End()) {
+			return ifs.Body.End()
 		}
 	}
-	return 0, false
+	return token.NoPos
 }
 
 func stmtList(n ast.Node) []ast.Stmt {
@@ -150,7 +155,7 @@ func stmtList(n ast.Node) []ast.Stmt {
 }
 
 // terminates reports whether control never falls out of the end of body.
-func terminates(body *ast.BlockStmt) bool {
+func (c *checker) terminates(body *ast.BlockStmt) bool {
 	if len(body.List) == 0 {
 		return false
 	}
@@ -164,47 +169,45 @@ func terminates(body *ast.BlockStmt) bool {
 		if !ok {
 			return false
 		}
-		id, ok := call.Fun.(*ast.Ident)
-		return ok && id.Name == "panic"
+		id, ok := ast.Unparen(call.Fun).(*ast.Ident)
+		return ok && c.pass.TypesInfo.Uses[id] == types.Universe.Lookup("panic")
 	default:
 		return false
 	}
 }
 
-// nonNilIfTrue reports whether cond being true implies reg != nil.
-func (c *checker) nonNilIfTrue(cond, reg ast.Expr) bool {
+// nonNilGuardEnd returns where cond proves reg non-nil for the given result, or NoPos if it
+// cannot prove it. The caller checks for mutations from that position onward.
+func (c *checker) nonNilGuardEnd(cond, reg ast.Expr, result bool) token.Pos {
 	switch e := ast.Unparen(cond).(type) {
 	case *ast.BinaryExpr:
-		if e.Op == token.LAND {
-			return c.nonNilIfTrue(e.X, reg) || c.nonNilIfTrue(e.Y, reg)
+		switch e.Op {
+		case token.LAND, token.LOR:
+			if (e.Op == token.LAND) == result {
+				// Both operands must be evaluated. Prefer the later proof if it exists.
+				if end := c.nonNilGuardEnd(e.Y, reg, result); end.IsValid() {
+					return end
+				}
+				return c.nonNilGuardEnd(e.X, reg, result)
+			}
+			// Either operand can determine the result. Both must prove non-nil, and
+			// the scan starts at the earlier proof to cover both paths.
+			if end := c.nonNilGuardEnd(e.X, reg, result); end.IsValid() && c.nonNilGuardEnd(e.Y, reg, result).IsValid() {
+				return end
+			}
+		case token.EQL, token.NEQ:
+			if (e.Op == token.NEQ) == result && c.nilCompare(e, reg) {
+				return e.End()
+			}
+		default:
 		}
-		if e.Op == token.LOR {
-			return c.nonNilIfTrue(e.X, reg) && c.nonNilIfTrue(e.Y, reg)
-		}
-		return e.Op == token.NEQ && c.nilCompare(e, reg)
 	case *ast.UnaryExpr:
-		return e.Op == token.NOT && c.nonNilIfFalse(e.X, reg)
-	default:
-		return false
-	}
-}
-
-// nonNilIfFalse reports whether cond being false implies reg != nil.
-func (c *checker) nonNilIfFalse(cond, reg ast.Expr) bool {
-	switch e := ast.Unparen(cond).(type) {
-	case *ast.BinaryExpr:
-		if e.Op == token.LOR {
-			return c.nonNilIfFalse(e.X, reg) || c.nonNilIfFalse(e.Y, reg)
+		if e.Op == token.NOT {
+			return c.nonNilGuardEnd(e.X, reg, !result)
 		}
-		if e.Op == token.LAND {
-			return c.nonNilIfFalse(e.X, reg) && c.nonNilIfFalse(e.Y, reg)
-		}
-		return e.Op == token.EQL && c.nilCompare(e, reg)
-	case *ast.UnaryExpr:
-		return e.Op == token.NOT && c.nonNilIfTrue(e.X, reg)
 	default:
-		return false
 	}
+	return token.NoPos
 }
 
 // nilCompare reports whether e compares reg with nil, in either operand order.
@@ -292,12 +295,16 @@ func (c *checker) reassigned(k int, reg ast.Expr, guardEnd token.Pos) bool {
 			end = max(end, n.End())
 		}
 	}
+	return c.mayMutate(fn, reg, guardEnd, end)
+}
+
+func (c *checker) mayMutate(root ast.Node, reg ast.Expr, start, end token.Pos) bool {
 	changed := false
-	ast.Inspect(fn, func(n ast.Node) bool {
-		if changed || n == nil || n.End() <= guardEnd || n.Pos() >= end {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if changed || n == nil || n.End() <= start || n.Pos() >= end {
 			return false
 		}
-		changed = n.Pos() >= guardEnd && c.mutates(n, reg)
+		changed = n.Pos() >= start && c.mutates(n, reg)
 		return !changed
 	})
 	return changed
