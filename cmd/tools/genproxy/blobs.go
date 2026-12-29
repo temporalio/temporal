@@ -143,4 +143,8 @@ var ignoredBytes = map[protoreflect.FullName]string{
 		"HistoryEventRef, an event ID and batch ID (MutableStateImpl.GenerateEventLoadToken)",
 	"temporal.server.chasm.lib.set.proto.v1.SetState.values": "elements of a CHASM string set " +
 		"(chasm/lib/set), which holds identifiers such as activity task tokens, not payloads or failures",
+	"temporal.server.chasm.lib.worker.proto.v1.WorkerGroupState.heartbeat_ack_token": "8-byte heartbeat " +
+		"version followed by its HMAC-SHA256 (chasm/lib/worker/worker.go heartbeatAckToken)",
+	"temporal.server.chasm.lib.worker.proto.v1.WorkerGroupState.heartbeat_ack_key": "random HMAC key " +
+		"for heartbeat acknowledgments (chasm/lib/worker/worker.go recordHeartbeat)",
 }
