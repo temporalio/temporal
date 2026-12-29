@@ -102,13 +102,13 @@ func (s *localExecutionSuite) TestCancelsInSameTask() {
 		cancelLocalExecutionTimer(),
 		requestLocalExecutionActivityCancellation("activity"),
 		&commandpb.Command{
-			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED, LocalExecutionActivationIndex: 1,
-			Attributes: &commandpb.Command_LocalExecutionActivityFailedCommandAttributes{
-				LocalExecutionActivityFailedCommandAttributes: &commandpb.LocalExecutionActivityFailedCommandAttributes{
-					ActivityId: "activity", LastAttempt: localExecutionAttempt(1), FailureTimeOffset: durationpb.New(0),
-					Failure: &failurepb.Failure{FailureInfo: &failurepb.Failure_CanceledFailureInfo{
+			CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, LocalExecutionActivationIndex: 1,
+			Attributes: &commandpb.Command_LocalExecutionActivityResolvedCommandAttributes{
+				LocalExecutionActivityResolvedCommandAttributes: &commandpb.LocalExecutionActivityResolvedCommandAttributes{
+					ActivityId: "activity", LastAttempt: localExecutionAttempt(1), ResolutionTimeOffset: durationpb.New(0),
+					Outcome: failedLocalExecutionOutcome(&failurepb.Failure{FailureInfo: &failurepb.Failure_CanceledFailureInfo{
 						CanceledFailureInfo: &failurepb.CanceledFailureInfo{},
-					}},
+					}}, enumspb.RETRY_STATE_UNSPECIFIED),
 				},
 			},
 		},
@@ -197,7 +197,12 @@ func (s *localExecutionSuite) TestAdoptsAndCancelsLater() {
 				},
 			},
 		},
-		cancelLocalExecutionTimer(),
+		&commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_CANCEL_TIMER,
+			Attributes: &commandpb.Command_CancelTimerCommandAttributes{
+				CancelTimerCommandAttributes: &commandpb.CancelTimerCommandAttributes{TimerId: "timer"},
+			},
+		},
 	))
 	require.NoError(t, err)
 	heartbeat, err := env.FrontendClient().RecordActivityTaskHeartbeat(testcontext.For(t), &workflowservice.RecordActivityTaskHeartbeatRequest{
@@ -321,9 +326,9 @@ func (s *localExecutionSuite) TestReportsTerminalFailureWithoutRetryCommands() {
 	schedule := scheduleActivityForLocalExecution(queue)
 	schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().RetryPolicy = &commonpb.RetryPolicy{MaximumAttempts: 5}
 	request := localExecutionCompletion(env, task, schedule,
-		failActivityForLocalExecution(&commandpb.LocalExecutionActivityFailedCommandAttributes{
-			ActivityId: "activity", LastAttempt: localExecutionAttempt(5), FailureTimeOffset: durationpb.New(0),
-			Failure: &failurepb.Failure{Message: "attempts exhausted"}, RetryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED,
+		failActivityForLocalExecution(&commandpb.LocalExecutionActivityResolvedCommandAttributes{
+			ActivityId: "activity", LastAttempt: localExecutionAttempt(5), ResolutionTimeOffset: durationpb.New(0),
+			Outcome: failedLocalExecutionOutcome(&failurepb.Failure{Message: "attempts exhausted"}, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED),
 		}),
 	)
 	request.ReturnNewWorkflowTask = true
@@ -347,12 +352,11 @@ func (s *localExecutionSuite) TestReportsTerminalTimeoutOnNextWorkflowTask() {
 	schedule := scheduleActivityForLocalExecution(queue)
 	schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().StartToCloseTimeout = durationpb.New(timeout)
 	request := localExecutionCompletion(env, task, schedule,
-		failActivityForLocalExecution(&commandpb.LocalExecutionActivityFailedCommandAttributes{
-			ActivityId: "activity", LastAttempt: localExecutionAttempt(1), FailureTimeOffset: durationpb.New(timeout),
-			Failure: &failurepb.Failure{FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
+		failActivityForLocalExecution(&commandpb.LocalExecutionActivityResolvedCommandAttributes{
+			ActivityId: "activity", LastAttempt: localExecutionAttempt(1), ResolutionTimeOffset: durationpb.New(timeout),
+			Outcome: failedLocalExecutionOutcome(&failurepb.Failure{FailureInfo: &failurepb.Failure_TimeoutFailureInfo{
 				TimeoutFailureInfo: &failurepb.TimeoutFailureInfo{TimeoutType: timeoutType},
-			}},
-			RetryState: enumspb.RETRY_STATE_TIMEOUT,
+			}}, enumspb.RETRY_STATE_TIMEOUT),
 		}),
 	)
 	request.ReturnNewWorkflowTask = true
@@ -790,6 +794,41 @@ func (s *localExecutionSuite) TestAdvertisesOnEagerStart() {
 	}
 }
 
+func (s *localExecutionSuite) TestRejectsMismatchedTimerCancellation() {
+	plainCancel := &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_CANCEL_TIMER,
+		Attributes: &commandpb.Command_CancelTimerCommandAttributes{
+			CancelTimerCommandAttributes: &commandpb.CancelTimerCommandAttributes{TimerId: "timer"},
+		},
+	}
+	for name, commands := range map[string][]*commandpb.Command{
+		"ordinary cancellation of a locally started timer": {startLocalExecutionTimer(time.Hour), plainCancel},
+		"local cancellation of an ordinary timer": {
+			{
+				CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+				Attributes: &commandpb.Command_StartTimerCommandAttributes{
+					StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{TimerId: "timer", StartToFireTimeout: durationpb.New(time.Hour)},
+				},
+			},
+			cancelLocalExecutionTimer(),
+		},
+	} {
+		s.Run(name, func(s *localExecutionSuite) {
+			t := s.T()
+			env, _, execution, task := startLocalExecutionWorkflow(t)
+			_, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), localExecutionCompletion(env, task, commands...))
+			require.Error(t, err)
+			var failedCause enumspb.WorkflowTaskFailedCause
+			for _, event := range localExecutionHistory(t, env, execution) {
+				if attrs := event.GetWorkflowTaskFailedEventAttributes(); attrs != nil {
+					failedCause = attrs.GetCause()
+				}
+			}
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_LOCAL_EXECUTION_ATTRIBUTES, failedCause)
+		})
+	}
+}
+
 func (s *localExecutionSuite) TestOfferIsFixedAtTaskStart() {
 	t := s.T()
 	env, _, execution, offered := startLocalExecutionWorkflow(t, testcore.WithDedicatedCluster())
@@ -901,21 +940,32 @@ func scheduleActivityForLocalExecution(queue *taskqueuepb.TaskQueue) *commandpb.
 
 func completeActivityForLocalExecution(activityID string, result *commonpb.Payloads) *commandpb.Command {
 	return &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, LocalExecutionActivationIndex: 1,
-		Attributes: &commandpb.Command_LocalExecutionActivityCompletedCommandAttributes{
-			LocalExecutionActivityCompletedCommandAttributes: &commandpb.LocalExecutionActivityCompletedCommandAttributes{
-				ActivityId: activityID, LastAttempt: localExecutionAttempt(1), CompletionTimeOffset: durationpb.New(0), Result: result,
+		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED, LocalExecutionActivationIndex: 1,
+		Attributes: &commandpb.Command_LocalExecutionActivityResolvedCommandAttributes{
+			LocalExecutionActivityResolvedCommandAttributes: &commandpb.LocalExecutionActivityResolvedCommandAttributes{
+				ActivityId: activityID, LastAttempt: localExecutionAttempt(1), ResolutionTimeOffset: durationpb.New(0),
+				Outcome: &commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed_{
+					Completed: &commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed{Result: result},
+				},
 			},
 		},
 	}
 }
 
-func failActivityForLocalExecution(failed *commandpb.LocalExecutionActivityFailedCommandAttributes) *commandpb.Command {
+func failActivityForLocalExecution(resolved *commandpb.LocalExecutionActivityResolvedCommandAttributes) *commandpb.Command {
 	return &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
-		Attributes: &commandpb.Command_LocalExecutionActivityFailedCommandAttributes{
-			LocalExecutionActivityFailedCommandAttributes: failed,
+		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED,
+		Attributes: &commandpb.Command_LocalExecutionActivityResolvedCommandAttributes{
+			LocalExecutionActivityResolvedCommandAttributes: resolved,
 		},
+	}
+}
+
+func failedLocalExecutionOutcome(
+	failure *failurepb.Failure, retryState enumspb.RetryState,
+) *commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed_ {
+	return &commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed_{
+		Failed: &commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed{Failure: failure, RetryState: retryState},
 	}
 }
 
@@ -943,10 +993,11 @@ func retryLocalExecutionHandoff(backoff *commandpb.LocalExecutionActivityHandoff
 
 func startLocalExecutionTimer(duration time.Duration) *commandpb.Command {
 	return &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_START_TIMER,
-		Attributes: &commandpb.Command_StartTimerCommandAttributes{
-			StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
-				TimerId: "timer", LocalExecutionStartTimeOffset: durationpb.New(0), StartToFireTimeout: durationpb.New(duration),
+		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED,
+		Attributes: &commandpb.Command_LocalExecutionTimerStartedCommandAttributes{
+			LocalExecutionTimerStartedCommandAttributes: &commandpb.LocalExecutionTimerStartedCommandAttributes{
+				Timer:           &commandpb.StartTimerCommandAttributes{TimerId: "timer", StartToFireTimeout: durationpb.New(duration)},
+				StartTimeOffset: durationpb.New(0),
 			},
 		},
 	}
@@ -954,9 +1005,9 @@ func startLocalExecutionTimer(duration time.Duration) *commandpb.Command {
 
 func cancelLocalExecutionTimer() *commandpb.Command {
 	return &commandpb.Command{
-		CommandType: enumspb.COMMAND_TYPE_CANCEL_TIMER,
-		Attributes: &commandpb.Command_CancelTimerCommandAttributes{
-			CancelTimerCommandAttributes: &commandpb.CancelTimerCommandAttributes{TimerId: "timer"},
+		CommandType: enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED,
+		Attributes: &commandpb.Command_LocalExecutionTimerCanceledCommandAttributes{
+			LocalExecutionTimerCanceledCommandAttributes: &commandpb.LocalExecutionTimerCanceledCommandAttributes{TimerId: "timer"},
 		},
 	}
 }

@@ -46,7 +46,8 @@ func usesLocalExecution(commands []*commandpb.Command, metadata *sdkpb.WorkflowT
 	for _, cmd := range commands {
 		if _, local := localExecutionCommandOffset(cmd); local ||
 			cmd.GetLocalExecutionActivationIndex() != 0 ||
-			cmd.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY {
+			cmd.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
+			cmd.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED {
 			return true
 		}
 	}
@@ -57,13 +58,10 @@ func localExecutionCommandOffset(cmd *commandpb.Command) (*durationpb.Duration, 
 	switch cmd.GetCommandType() {
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED:
 		return cmd.GetLocalExecutionActivityScheduledCommandAttributes().GetScheduleTimeOffset(), true
-	case enumspb.COMMAND_TYPE_START_TIMER:
-		offset := cmd.GetStartTimerCommandAttributes().GetLocalExecutionStartTimeOffset()
-		return offset, offset != nil
-	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED:
-		return cmd.GetLocalExecutionActivityCompletedCommandAttributes().GetCompletionTimeOffset(), true
-	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED:
-		return cmd.GetLocalExecutionActivityFailedCommandAttributes().GetFailureTimeOffset(), true
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED:
+		return cmd.GetLocalExecutionTimerStartedCommandAttributes().GetStartTimeOffset(), true
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED:
+		return cmd.GetLocalExecutionActivityResolvedCommandAttributes().GetResolutionTimeOffset(), true
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED:
 		return cmd.GetLocalExecutionTimerFiredCommandAttributes().GetFireTimeOffset(), true
 	default:
@@ -121,7 +119,7 @@ func prepareLocalExecution(
 	}, nil
 }
 
-const localExecutionFailureCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
+const localExecutionFailureCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_LOCAL_EXECUTION_ATTRIBUTES
 
 func localExecutionRejection(message string) *workflowTaskFailedCause {
 	return newWorkflowTaskFailedCause(localExecutionFailureCause, serviceerror.NewInvalidArgument(message), false)
@@ -306,46 +304,61 @@ func (handler *workflowTaskCompletedHandler) recordLocalExecutionAttempt(
 	})
 }
 
-func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityCompleted(
-	attr *commandpb.LocalExecutionActivityCompletedCommandAttributes,
+func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityResolved(
+	attr *commandpb.LocalExecutionActivityResolvedCommandAttributes,
 ) (*historypb.HistoryEvent, error) {
 	ai, err := handler.pendingLocalExecutionActivity(attr.GetActivityId())
 	if err != nil || handler.stopProcessing {
 		return nil, err
 	}
-	finished, _ := handler.localExecution.offsetTime(attr.GetCompletionTimeOffset())
-	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED.String()
-	if err := handler.checkLocalExecutionPayload(report, attr.GetResult(), attr.GetLastAttempt().GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
+	finished, _ := handler.localExecution.offsetTime(attr.GetResolutionTimeOffset())
+	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED.String()
+	switch outcome := attr.GetOutcome().(type) {
+	case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed_:
+		return handler.completeLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Completed, finished, report)
+	case *commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed_:
+		return handler.failLocalExecutionActivity(ai, attr.GetLastAttempt(), outcome.Failed, finished, report)
+	default:
+		return nil, handler.badLocalExecution("local Activity resolution is missing its outcome")
+	}
+}
+
+func (handler *workflowTaskCompletedHandler) completeLocalExecutionActivity(
+	ai *persistencespb.ActivityInfo,
+	lastAttempt *commandpb.LocalExecutionActivityAttempt,
+	completed *commandpb.LocalExecutionActivityResolvedCommandAttributes_Completed,
+	finished time.Time,
+	report string,
+) (*historypb.HistoryEvent, error) {
+	if err := handler.checkLocalExecutionPayload(report, completed.GetResult(), lastAttempt.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
 		return nil, err
 	}
-	if err := handler.recordLocalExecutionAttempt(ai, attr.GetLastAttempt(), finished, false, report); err != nil || handler.stopProcessing {
+	if err := handler.recordLocalExecutionAttempt(ai, lastAttempt, finished, false, report); err != nil || handler.stopProcessing {
 		return nil, err
 	}
 	return handler.mutableState.AddActivityTaskCompletedEvent(ai.GetScheduledEventId(), ai.GetStartedEventId(),
-		&workflowservice.RespondActivityTaskCompletedRequest{Identity: handler.identity, Result: attr.GetResult()})
+		&workflowservice.RespondActivityTaskCompletedRequest{Identity: handler.identity, Result: completed.GetResult()})
 }
 
-func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityFailed(
-	attr *commandpb.LocalExecutionActivityFailedCommandAttributes,
+func (handler *workflowTaskCompletedHandler) failLocalExecutionActivity(
+	ai *persistencespb.ActivityInfo,
+	lastAttempt *commandpb.LocalExecutionActivityAttempt,
+	failed *commandpb.LocalExecutionActivityResolvedCommandAttributes_Failed,
+	finished time.Time,
+	report string,
 ) (*historypb.HistoryEvent, error) {
-	ai, err := handler.pendingLocalExecutionActivity(attr.GetActivityId())
-	if err != nil || handler.stopProcessing {
-		return nil, err
-	}
-	finished, _ := handler.localExecution.offsetTime(attr.GetFailureTimeOffset())
-	activityFailure := attr.GetFailure()
+	activityFailure := failed.GetFailure()
 	if activityFailure == nil {
 		return nil, handler.badLocalExecution("invalid failure for a locally executed Activity")
 	}
-	report := enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED.String()
-	if err := handler.checkLocalExecutionPayload(report, activityFailure, attr.GetLastAttempt().GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
+	if err := handler.checkLocalExecutionPayload(report, activityFailure, lastAttempt.GetLastHeartbeatDetails()); err != nil || handler.stopProcessing {
 		return nil, err
 	}
 	canceled := activityFailure.GetCanceledFailureInfo()
 	if canceled != nil && !ai.GetCancelRequested() {
 		return nil, handler.badLocalExecution("cancellation of a locally executed Activity requires a preceding cancellation request")
 	}
-	if err := handler.recordLocalExecutionAttempt(ai, attr.GetLastAttempt(), finished, canceled != nil, report); err != nil || handler.stopProcessing {
+	if err := handler.recordLocalExecutionAttempt(ai, lastAttempt, finished, canceled != nil, report); err != nil || handler.stopProcessing {
 		return nil, err
 	}
 	if canceled != nil {
@@ -353,7 +366,7 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionActivityFailed(
 			ai.GetScheduledEventId(), ai.GetStartedEventId(), ai.GetCancelRequestId(), canceled.GetDetails(), handler.identity,
 		)
 	}
-	retryState := attr.GetRetryState()
+	retryState := failed.GetRetryState()
 	switch retryState {
 	case enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, enumspb.RETRY_STATE_TIMEOUT, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED,
 		enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET, enumspb.RETRY_STATE_CANCEL_REQUESTED:
@@ -386,10 +399,14 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionCommand(ctx con
 		return handler.handleLocalExecutionActivityScheduled(ctx, command.GetLocalExecutionActivityScheduledCommandAttributes())
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 		return handler.handleLocalExecutionActivityCancellation(command.GetRequestCancelLocalExecutionActivityCommandAttributes())
-	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED:
-		event, err = handler.handleLocalExecutionActivityCompleted(command.GetLocalExecutionActivityCompletedCommandAttributes())
-	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED:
-		event, err = handler.handleLocalExecutionActivityFailed(command.GetLocalExecutionActivityFailedCommandAttributes())
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED:
+		return handler.handleLocalExecutionTimerStarted(ctx, command.GetLocalExecutionTimerStartedCommandAttributes())
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
+		return handler.handleLocalExecutionTimerCanceled(
+			ctx, command.GetLocalExecutionTimerCanceledCommandAttributes(), command.GetLocalExecutionActivationIndex(),
+		)
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED:
+		event, err = handler.handleLocalExecutionActivityResolved(command.GetLocalExecutionActivityResolvedCommandAttributes())
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED:
 		event, err = handler.handleLocalExecutionTimerFired(command.GetLocalExecutionTimerFiredCommandAttributes())
 	default:
@@ -402,28 +419,46 @@ func (handler *workflowTaskCompletedHandler) handleLocalExecutionCommand(ctx con
 	return event, err
 }
 
-func (handler *workflowTaskCompletedHandler) cancelTimer(
-	ctx context.Context, attr *commandpb.CancelTimerCommandAttributes, activationIndex int32,
+func (handler *workflowTaskCompletedHandler) handleLocalExecutionTimerStarted(
+	ctx context.Context,
+	attr *commandpb.LocalExecutionTimerStartedCommandAttributes,
 ) (*historypb.HistoryEvent, error) {
-	var tracked bool
-	if s := handler.localExecution; s != nil {
-		var startedID int64
-		startedID, tracked = s.timers[attr.GetTimerId()]
-		if tracked {
-			timer, ok := handler.mutableState.GetUserTimerInfo(attr.GetTimerId())
-			if !ok || timer.GetStartedEventId() != startedID {
-				return nil, handler.badLocalExecution("only a pending locally armed timer can be canceled")
-			}
-		}
+	event, err := handler.handleCommandStartTimer(ctx, attr.GetTimer())
+	if err != nil || handler.stopProcessing {
+		return nil, err
 	}
-	if activationIndex != 0 && !tracked {
-		return nil, handler.badLocalExecution("activation index on a cancellation for a timer not armed locally")
+	handler.localExecution.timers[attr.GetTimer().GetTimerId()] = event.GetEventId()
+	return event, nil
+}
+
+func (handler *workflowTaskCompletedHandler) handleLocalExecutionTimerCanceled(
+	ctx context.Context,
+	attr *commandpb.LocalExecutionTimerCanceledCommandAttributes,
+	activationIndex int32,
+) (*historypb.HistoryEvent, error) {
+	startedID, tracked := handler.localExecution.timers[attr.GetTimerId()]
+	timer, pending := handler.mutableState.GetUserTimerInfo(attr.GetTimerId())
+	if !tracked || !pending || timer.GetStartedEventId() != startedID {
+		return nil, handler.badLocalExecution("only a pending timer started locally in this completion can be canceled by a local timer cancellation")
 	}
-	event, err := handler.handleCommandCancelTimer(ctx, attr)
+	event, err := handler.handleCommandCancelTimer(ctx, &commandpb.CancelTimerCommandAttributes{TimerId: attr.GetTimerId()})
 	if err == nil && !handler.stopProcessing && activationIndex != 0 {
 		err = handler.recordLocalExecutionOutcome(activationIndex, event)
 	}
 	return event, err
+}
+
+func (handler *workflowTaskCompletedHandler) cancelTimer(
+	ctx context.Context, attr *commandpb.CancelTimerCommandAttributes,
+) (*historypb.HistoryEvent, error) {
+	if s := handler.localExecution; s != nil {
+		if startedID, tracked := s.timers[attr.GetTimerId()]; tracked {
+			if timer, ok := handler.mutableState.GetUserTimerInfo(attr.GetTimerId()); ok && timer.GetStartedEventId() == startedID {
+				return nil, handler.badLocalExecution("a timer started locally in this completion must be canceled with a local timer cancellation")
+			}
+		}
+	}
+	return handler.handleCommandCancelTimer(ctx, attr)
 }
 
 func (handler *workflowTaskCompletedHandler) finishLocalExecution() (workflowTaskResponseMutation, error) {

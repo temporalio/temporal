@@ -295,8 +295,8 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	}
 	if command.GetLocalExecutionActivationIndex() != 0 {
 		switch command.GetCommandType() {
-		case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
-			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_CANCEL_TIMER:
+		case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED,
+			enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
 		default:
 			return nil, handler.badLocalExecution("only local execution outcomes can supply an activation index")
 		}
@@ -309,7 +309,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		}
 		eventTime = t
 	} else if command.GetCommandType() == enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY ||
-		s.timers[command.GetCancelTimerCommandAttributes().GetTimerId()] != common.EmptyEventID {
+		command.GetCommandType() == enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED {
 		eventTime = s.completedTime
 	}
 	if eventTime.IsZero() {
@@ -359,11 +359,12 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 		historyEvent, err = handler.handleCommandRequestCancelActivity(command.GetRequestCancelActivityTaskCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
-		historyEvent, err = handler.cancelTimer(ctx, command.GetCancelTimerCommandAttributes(), command.GetLocalExecutionActivationIndex())
+		historyEvent, err = handler.cancelTimer(ctx, command.GetCancelTimerCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED,
-		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_COMPLETED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_FAILED,
-		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
+		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED,
+		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED,
+		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
 		historyEvent, err = handler.handleLocalExecutionCommand(ctx, command)
 
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
@@ -977,9 +978,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartTimer(
 	if err != nil {
 		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_START_TIMER_DUPLICATE_ID, err)
 	}
-	if attr.GetLocalExecutionStartTimeOffset() != nil {
-		handler.localExecution.timers[attr.GetTimerId()] = event.GetEventId()
-	} else if handler.localExecution != nil {
+	if handler.localExecution != nil {
 		delete(handler.localExecution.timers, attr.GetTimerId())
 	}
 	return event, nil
