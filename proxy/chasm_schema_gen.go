@@ -12,6 +12,7 @@ import (
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	workercontrollerpb "go.temporal.io/server/chasm/lib/workercontroller/gen/workercontrollerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	proto "google.golang.org/protobuf/proto"
 )
@@ -62,6 +63,11 @@ var chasmComponents = map[uint32]*chasmComponent{
 			"EventLog": {kind: chasmFieldComponent, componentID: 3354203524},
 		},
 	},
+	766900579: {
+		fqn:     "workercontroller.scaling_group",
+		newData: func() proto.Message { return &workercontrollerpb.ScalingGroupState{} },
+		fields:  map[string]chasmField{},
+	},
 	1675796142: {
 		fqn:     "flowcontrol.concurrency_limiter",
 		newData: func() proto.Message { return &flowcontrolpb.ConcurrencyState{} },
@@ -77,6 +83,14 @@ var chasmComponents = map[uint32]*chasmComponent{
 		newData: func() proto.Message { return &schedulerpb.InvokerState{} },
 		fields: map[string]chasmField{
 			"EventLog": {kind: chasmFieldComponent, componentID: 3354203524},
+		},
+	},
+	2645398574: {
+		fqn:     "workercontroller.controller",
+		newData: func() proto.Message { return &workercontrollerpb.WorkerControllerInstanceState{} },
+		fields: map[string]chasmField{
+			"ScalingGroups": {kind: chasmFieldMapComponent, componentID: 766900579},
+			"Visibility":    {kind: chasmFieldComponent, componentID: 2662156547},
 		},
 	},
 	2662156547: {
@@ -142,7 +156,9 @@ var chasmTasks = map[uint32]func() proto.Message{
 	521879099:  func() proto.Message { return &nexusoperationpb.StartToCloseTimeoutTask{} },
 	546477723:  func() proto.Message { return &namespacereplicationpb.ApplyPeerTask{} },
 	609420246:  func() proto.Message { return &activitypb.StartToCloseTimeoutTask{} },
+	818729392:  func() proto.Message { return &workercontrollerpb.ValidateSpecTask{} },
 	1045589797: func() proto.Message { return &callbackpb.BackoffTask{} },
+	1099142631: func() proto.Message { return &workercontrollerpb.InvokeTask{} },
 	1117050829: func() proto.Message { return &schedulerpb.InvokerProcessBufferTask{} },
 	1417182614: func() proto.Message { return &schedulerpb.GeneratorTask{} },
 	1478948562: func() proto.Message { return &callbackpb.InvocationTask{} },
@@ -151,6 +167,8 @@ var chasmTasks = map[uint32]func() proto.Message{
 	1767777021: func() proto.Message { return &nexusoperationpb.ScheduleToStartTimeoutTask{} },
 	1797225624: func() proto.Message { return &activitypb.ScheduleToStartTimeoutTask{} },
 	1823922043: nil,
+	1860654865: func() proto.Message { return &workercontrollerpb.DeferredDecisionTask{} },
+	1922340109: func() proto.Message { return &workercontrollerpb.ValidateGroupTask{} },
 	1927867764: func() proto.Message { return &namespacereplicationpb.ApplyLocalTask{} },
 	2144537953: func() proto.Message { return &nexusoperationpb.ScheduleToCloseTimeoutTask{} },
 	2302132467: func() proto.Message { return &schedulerpb.BackfillerTask{} },
@@ -159,9 +177,14 @@ var chasmTasks = map[uint32]func() proto.Message{
 	2382424449: func() proto.Message { return &activitypb.WorkerCommandDispatchTask{} },
 	2448892034: func() proto.Message { return &activitypb.ScheduleToCloseTimeoutTask{} },
 	2628039524: func() proto.Message { return &activitypb.ActivityDispatchTask{} },
+	2731315329: func() proto.Message { return &workercontrollerpb.ResizeTask{} },
 	3057960134: func() proto.Message { return &schedulerpb.SchedulerIdleTask{} },
+	3410145875: func() proto.Message { return &workercontrollerpb.ScalingGroupBackoffTask{} },
 	3541984805: func() proto.Message { return &nexusoperationpb.InvocationBackoffTask{} },
 	3690321049: func() proto.Message { return &schedulerpb.InvokerExecuteTask{} },
+	4111821520: func() proto.Message { return &workercontrollerpb.InvokeBackoffTask{} },
 	4135035266: func() proto.Message { return &nexusoperationpb.CancellationTask{} },
+	4181846268: func() proto.Message { return &workercontrollerpb.SignalVersionWorkflowTask{} },
+	4187491067: func() proto.Message { return &workercontrollerpb.MetricsPollTimerTask{} },
 	4193112626: func() proto.Message { return &persistence.ChasmVisibilityTaskData{} },
 }

@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/worker"
+	"go.temporal.io/server/chasm/lib/workercontroller"
 	"go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/log"
 )
@@ -33,6 +34,7 @@ func NewNilRegistry(logger log.Logger) (*chasm.Registry, error) {
 		nexusoperation.NewNilLibrary(),
 		scheduler.NewNilLibrary(),
 		worker.NewNilLibrary(),
+		workercontroller.NewNilLibrary(),
 		workflow.NewNilLibrary(),
 	}
 
