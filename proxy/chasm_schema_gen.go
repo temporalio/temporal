@@ -63,6 +63,11 @@ var chasmComponents = map[uint32]*chasmComponent{
 			"EventLog": {kind: chasmFieldComponent, componentID: 3354203524},
 		},
 	},
+	1300257405: {
+		fqn:     "worker.reschedule_batch",
+		newData: func() proto.Message { return &workerpb.RescheduleBatchState{} },
+		fields:  map[string]chasmField{},
+	},
 	1675796142: {
 		fqn:     "flowcontrol.concurrency_limiter",
 		newData: func() proto.Message { return &flowcontrolpb.ConcurrencyState{} },
@@ -78,6 +83,7 @@ var chasmComponents = map[uint32]*chasmComponent{
 		newData: func() proto.Message { return &workerpb.WorkerGroupState{} },
 		fields: map[string]chasmField{
 			"ActivitiesPerWorker": {kind: chasmFieldUntyped},
+			"RescheduleBatches":   {kind: chasmFieldMapComponent, componentID: 1300257405},
 		},
 	},
 	2628858954: {
@@ -150,6 +156,7 @@ var chasmTasks = map[uint32]func() proto.Message{
 	521879099:  func() proto.Message { return &nexusoperationpb.StartToCloseTimeoutTask{} },
 	546477723:  func() proto.Message { return &namespacereplicationpb.ApplyPeerTask{} },
 	609420246:  func() proto.Message { return &activitypb.StartToCloseTimeoutTask{} },
+	1020705308: func() proto.Message { return &workerpb.RescheduleBatchTask{} },
 	1045589797: func() proto.Message { return &callbackpb.BackoffTask{} },
 	1117050829: func() proto.Message { return &schedulerpb.InvokerProcessBufferTask{} },
 	1417182614: func() proto.Message { return &schedulerpb.GeneratorTask{} },
