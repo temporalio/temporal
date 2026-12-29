@@ -3,6 +3,7 @@ package tests
 import (
 	"time"
 
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -35,14 +36,19 @@ func (s *TaskQueueSuite) TestTaskValidatorBacklog() {
 		{name: "full_valid_prefix_then_invalid", tasks: 5, invalid: []int{3, 4}, pollBeforeCleanup: 3},
 	} {
 		s.Run(tc.name, func(s *TaskQueueSuite) {
-			s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_WORKFLOW, tc.tasks, tc.invalid, tc.pollBeforeCleanup)
-			s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, tc.tasks, tc.invalid, tc.pollBeforeCleanup)
+			s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_WORKFLOW, tc.tasks, tc.invalid, tc.pollBeforeCleanup, nil)
+			s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, tc.tasks, tc.invalid, tc.pollBeforeCleanup, nil)
 		})
 	}
 }
 
-func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType, taskCount int, invalidPositions []int, pollBeforeCleanup int) {
+func (s *TaskQueueSuite) TestTaskValidatorCHASMActivityBacklog() {
+	s.testTaskValidatorBacklog(enumspb.TASK_QUEUE_TYPE_ACTIVITY, 4, []int{0, 2}, 0, &activitypb.HandoffOptions{})
+}
+
+func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType, taskCount int, invalidPositions []int, pollBeforeCleanup int, handoffOptions *activitypb.HandoffOptions) {
 	env := s.newTestEnv(
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, handoffOptions != nil),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingEnableFairness, false),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
@@ -111,6 +117,7 @@ func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType
 									TaskQueue:              tv.TaskQueue(),
 									ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
 									StartToCloseTimeout:    durationpb.New(10 * time.Second),
+									HandoffOptions:         handoffOptions,
 								},
 							},
 						}},
