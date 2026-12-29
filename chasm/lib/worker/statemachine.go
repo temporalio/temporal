@@ -32,7 +32,7 @@ var transitionLeaseExpired = chasm.NewTransition(
 	[]workerstatepb.WorkerGroupStatus{workerstatepb.WORKER_GROUP_STATUS_ACTIVE},
 	workerstatepb.WORKER_GROUP_STATUS_INACTIVE,
 	func(g *WorkerGroup, ctx chasm.MutableContext, event eventLeaseExpired) error {
-		return g.scheduleActivityRecovery(ctx, event.numShards)
+		return g.createRescheduleBatches(ctx, event.numShards)
 	},
 )
 

@@ -25,9 +25,9 @@ func TestLeaseExpiry(t *testing.T) {
 	require.Equal(t, chasm.LifecycleStateCompleted, group.LifecycleState(ctx))
 }
 
-func TestLeaseExpiryRecoveryBatches(t *testing.T) {
+func TestLeaseExpiryRescheduleBatches(t *testing.T) {
 	t.Parallel()
-	const recoveryBatchSize = tasktoken.MaxForceRescheduleActivityTokens
+	const rescheduleBatchSize = tasktoken.MaxRescheduleActivityTaskTokens
 	for _, tc := range []struct {
 		name      string
 		close     func(chasm.MutableContext, *WorkerGroup) error
@@ -38,7 +38,7 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			close: func(ctx chasm.MutableContext, group *WorkerGroup) error {
 				return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: 1})
 			},
-			wantSizes: []int{recoveryBatchSize, 1},
+			wantSizes: []int{rescheduleBatchSize, 1},
 		},
 		{
 			name: "termination",
@@ -52,9 +52,9 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			t.Parallel()
 			tree := newTestTree(t)
 			serializer := tasktoken.NewSerializer()
-			tokens := make([]string, 0, recoveryBatchSize+1)
-			wantTokens := make([][]byte, 0, recoveryBatchSize+1)
-			for i := range recoveryBatchSize + 1 {
+			tokens := make([]string, 0, rescheduleBatchSize+1)
+			wantTokens := make([][]byte, 0, rescheduleBatchSize+1)
+			for i := range rescheduleBatchSize + 1 {
 				token, err := serializer.Serialize(&tokenspb.Task{
 					NamespaceId:      "ns-id",
 					WorkflowId:       fmt.Sprintf("workflow-%03d", i),
@@ -78,9 +78,9 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			standaloneToken, err := serializer.Serialize(standalone)
 			require.NoError(t, err)
 			tree.update(map[string]set.Mutation[string]{
-				"worker-1": {Add: tokens[:recoveryBatchSize]},
+				"worker-1": {Add: tokens[:rescheduleBatchSize]},
 				"worker-2": {
-					Add: []string{tokens[0], tokens[recoveryBatchSize], "\xff", string(wrongNamespaceToken), string(standaloneToken)},
+					Add: []string{tokens[0], tokens[rescheduleBatchSize], "\xff", string(wrongNamespaceToken), string(standaloneToken)},
 				},
 			})
 			bindings := tree.read()
@@ -105,10 +105,10 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			require.NoError(t, err)
 			group = component.(*WorkerGroup)
 			require.Equal(t, chasm.LifecycleStateCompleted, group.LifecycleState(readCtx))
-			require.Len(t, group.RecoveryBatches, len(tc.wantSizes))
+			require.Len(t, group.RescheduleBatches, len(tc.wantSizes))
 			var actualTokens [][]byte
 			for i, size := range tc.wantSizes {
-				batch := group.RecoveryBatches[i].Get(readCtx)
+				batch := group.RescheduleBatches[i].Get(readCtx)
 				require.Len(t, batch.State.GetTaskTokens(), size)
 				require.Equal(t, int32(1), batch.State.GetShardId())
 				actualTokens = append(actualTokens, batch.State.GetTaskTokens()...)
@@ -120,7 +120,7 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 	}
 }
 
-func TestLeaseExpirySortsRecoveryTokensByWorkflow(t *testing.T) {
+func TestLeaseExpirySortsRescheduleTokensByWorkflow(t *testing.T) {
 	t.Parallel()
 	const namespaceID = "ns-id"
 	serializer := tasktoken.NewSerializer()
@@ -159,15 +159,15 @@ func TestLeaseExpirySortsRecoveryTokensByWorkflow(t *testing.T) {
 	component, err = tree.root.Component(readCtx, chasm.ComponentRef{})
 	require.NoError(t, err)
 	group = component.(*WorkerGroup)
-	require.Len(t, group.RecoveryBatches, 1)
+	require.Len(t, group.RescheduleBatches, 1)
 	var got []string
-	for _, token := range group.RecoveryBatches[0].Get(readCtx).State.GetTaskTokens() {
+	for _, token := range group.RescheduleBatches[0].Get(readCtx).State.GetTaskTokens() {
 		got = append(got, string(token))
 	}
 	require.Equal(t, []string{standalone, wf10a, wf10b, wf9a, wf9b}, got)
 }
 
-func TestLeaseExpiryGroupsRecoveryByShard(t *testing.T) {
+func TestLeaseExpiryGroupsRescheduleBatchesByShard(t *testing.T) {
 	t.Parallel()
 	const (
 		namespaceID = "ns-id"
@@ -212,7 +212,7 @@ func TestLeaseExpiryGroupsRecoveryByShard(t *testing.T) {
 	require.NoError(t, err)
 	group = component.(*WorkerGroup)
 	gotByShard := make(map[int32][][]byte)
-	for _, field := range group.RecoveryBatches {
+	for _, field := range group.RescheduleBatches {
 		state := field.Get(readCtx).State
 		require.NotContains(t, gotByShard, state.GetShardId())
 		gotByShard[state.GetShardId()] = state.GetTaskTokens()

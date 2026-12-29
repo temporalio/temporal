@@ -42,8 +42,8 @@ type WorkerGroup struct {
 	// ActivitiesPerWorker stores each worker's activity task tokens by worker instance key.
 	ActivitiesPerWorker chasm.Map[string, set.Set[string]]
 
-	// RecoveryBatches is keyed by batch index within the expired run.
-	RecoveryBatches chasm.Map[int, *recoveryBatch]
+	// RescheduleBatches is keyed by batch index within the expired run.
+	RescheduleBatches chasm.Map[int, *rescheduleBatch]
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -294,12 +294,12 @@ func (g *WorkerGroup) applyActivityBindings(ctx chasm.MutableContext, workerKey 
 	return activities.Get(ctx).Update(ctx, mutation)
 }
 
-// scheduleActivityRecovery moves eligible bindings into durable recovery batches as the group closes.
+// createRescheduleBatches moves eligible bindings into durable reschedule batches as the group closes.
 // Each batch holds tokens for one History shard, so its request goes to a single shard.
-func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShards int32) error {
+func (g *WorkerGroup) createRescheduleBatches(ctx chasm.MutableContext, numShards int32) error {
 	namespaceID := ctx.ExecutionKey().NamespaceID
 	serializer := tasktoken.NewSerializer()
-	tokensByShard := make(map[int32][]recoveryToken)
+	tokensByShard := make(map[int32][]rescheduleToken)
 	for _, field := range g.ActivitiesPerWorker {
 		bindings, err := field.Get(ctx).Read(ctx)
 		if err != nil {
@@ -307,53 +307,53 @@ func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext, numShar
 		}
 		for _, binding := range bindings {
 			// History rejects a batch with any token it can't use.
-			token, err := serializer.DeserializeForceRescheduleActivityToken(namespaceID, []byte(binding))
+			token, err := serializer.DeserializeRescheduleActivityTaskToken(namespaceID, []byte(binding))
 			if err != nil {
 				continue
 			}
 			businessID := tasktoken.BusinessID(token)
 			shardID := common.WorkflowIDToHistoryShard(namespaceID, businessID, numShards)
-			tokensByShard[shardID] = append(tokensByShard[shardID], recoveryToken{
+			tokensByShard[shardID] = append(tokensByShard[shardID], rescheduleToken{
 				businessID: businessID,
 				token:      token,
 				data:       []byte(binding),
 			})
 		}
 	}
-	// After expiry the batches own recovery. Release the source nodes in this transaction.
+	// After expiry the batches own rescheduling. Release the source nodes in this transaction.
 	g.ActivitiesPerWorker = nil
 	if len(tokensByShard) == 0 {
 		return nil
 	}
-	g.RecoveryBatches = make(chasm.Map[int, *recoveryBatch])
+	g.RescheduleBatches = make(chasm.Map[int, *rescheduleBatch])
 	for _, shardID := range slices.Sorted(maps.Keys(tokensByShard)) {
 		tokens := tokensByShard[shardID]
-		slices.SortFunc(tokens, compareRecoveryTokens)
-		tokens = slices.CompactFunc(tokens, func(a, b recoveryToken) bool { return bytes.Equal(a.data, b.data) })
-		for chunk := range slices.Chunk(tokens, tasktoken.MaxForceRescheduleActivityTokens) {
+		slices.SortFunc(tokens, compareRescheduleTokens)
+		tokens = slices.CompactFunc(tokens, func(a, b rescheduleToken) bool { return bytes.Equal(a.data, b.data) })
+		for chunk := range slices.Chunk(tokens, tasktoken.MaxRescheduleActivityTaskTokens) {
 			data := make([][]byte, len(chunk))
 			for i, token := range chunk {
 				data[i] = token.data
 			}
-			batch := &recoveryBatch{State: &workerstatepb.RecoveryBatchState{ShardId: shardID, TaskTokens: data}}
-			g.RecoveryBatches[len(g.RecoveryBatches)] = chasm.NewComponentField(ctx, batch)
-			ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RecoverActivitiesTask{})
+			batch := &rescheduleBatch{State: &workerstatepb.RescheduleBatchState{ShardId: shardID, TaskTokens: data}}
+			g.RescheduleBatches[len(g.RescheduleBatches)] = chasm.NewComponentField(ctx, batch)
+			ctx.AddTask(batch, chasm.TaskAttributes{}, &workerstatepb.RescheduleBatchTask{})
 		}
 	}
 	return nil
 }
 
-// recoveryToken is an activity task token to recover, with the fields it is sorted by.
-type recoveryToken struct {
+// rescheduleToken is an activity task token to reschedule, with the fields it is sorted by.
+type rescheduleToken struct {
 	businessID string
 	token      *tokenspb.Task
 	data       []byte
 }
 
-// compareRecoveryTokens orders tokens by workflow ID, run ID and activity ID, so that a batch holds each workflow's
+// compareRescheduleTokens orders tokens by workflow ID, run ID and activity ID, so that a batch holds each workflow's
 // tokens together and History can fail them in one update. Standalone activities sort by their business ID.
 // Identical tokens end up next to each other.
-func compareRecoveryTokens(a, b recoveryToken) int {
+func compareRescheduleTokens(a, b rescheduleToken) int {
 	return cmp.Or(
 		strings.Compare(a.businessID, b.businessID),
 		strings.Compare(a.token.GetRunId(), b.token.GetRunId()),
@@ -362,30 +362,30 @@ func compareRecoveryTokens(a, b recoveryToken) int {
 	)
 }
 
-// recoveryBatch is detached so that its task can run after the WorkerGroup closes.
-type recoveryBatch struct {
+// rescheduleBatch is detached so that its task can run after the WorkerGroup closes.
+type rescheduleBatch struct {
 	chasm.UnimplementedComponent
-	State *workerstatepb.RecoveryBatchState
+	State *workerstatepb.RescheduleBatchState
 }
 
-func (b *recoveryBatch) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+func (b *rescheduleBatch) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	if len(b.State.GetTaskTokens()) == 0 {
 		return chasm.LifecycleStateCompleted
 	}
 	return chasm.LifecycleStateRunning
 }
 
-func (b *recoveryBatch) loadTokens(_ chasm.Context, _ chasm.NoValue) (*workerstatepb.RecoveryBatchState, error) {
+func (b *rescheduleBatch) loadTokens(_ chasm.Context, _ chasm.NoValue) (*workerstatepb.RescheduleBatchState, error) {
 	return common.CloneProto(b.State), nil
 }
 
-func (b *recoveryBatch) complete(_ chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
-	b.State = &workerstatepb.RecoveryBatchState{}
+func (b *rescheduleBatch) complete(_ chasm.MutableContext, _ chasm.NoValue) (chasm.NoValue, error) {
+	b.State = &workerstatepb.RescheduleBatchState{}
 	return nil, nil
 }
 
 // retain keeps only the tokens that History could not reschedule, so that the next attempt retries just those.
-func (b *recoveryBatch) retain(_ chasm.MutableContext, failedTokens [][]byte) (chasm.NoValue, error) {
+func (b *rescheduleBatch) retain(_ chasm.MutableContext, failedTokens [][]byte) (chasm.NoValue, error) {
 	b.State.TaskTokens = failedTokens
 	return nil, nil
 }

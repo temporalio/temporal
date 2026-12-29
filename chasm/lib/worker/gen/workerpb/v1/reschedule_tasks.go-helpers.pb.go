@@ -5,35 +5,35 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Marshal an object of type RecoveryBatchState to the protobuf v3 wire format
-func (val *RecoveryBatchState) Marshal() ([]byte, error) {
+// Marshal an object of type RescheduleBatchState to the protobuf v3 wire format
+func (val *RescheduleBatchState) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type RecoveryBatchState from the protobuf v3 wire format
-func (val *RecoveryBatchState) Unmarshal(buf []byte) error {
+// Unmarshal an object of type RescheduleBatchState from the protobuf v3 wire format
+func (val *RescheduleBatchState) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *RecoveryBatchState) Size() int {
+func (val *RescheduleBatchState) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two RecoveryBatchState values are equivalent by recursively
+// Equal returns whether two RescheduleBatchState values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *RecoveryBatchState) Equal(that interface{}) bool {
+func (this *RescheduleBatchState) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *RecoveryBatchState
+	var that1 *RescheduleBatchState
 	switch t := that.(type) {
-	case *RecoveryBatchState:
+	case *RescheduleBatchState:
 		that1 = t
-	case RecoveryBatchState:
+	case RescheduleBatchState:
 		that1 = &t
 	default:
 		return false
@@ -42,35 +42,35 @@ func (this *RecoveryBatchState) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type RecoverActivitiesTask to the protobuf v3 wire format
-func (val *RecoverActivitiesTask) Marshal() ([]byte, error) {
+// Marshal an object of type RescheduleBatchTask to the protobuf v3 wire format
+func (val *RescheduleBatchTask) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type RecoverActivitiesTask from the protobuf v3 wire format
-func (val *RecoverActivitiesTask) Unmarshal(buf []byte) error {
+// Unmarshal an object of type RescheduleBatchTask from the protobuf v3 wire format
+func (val *RescheduleBatchTask) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *RecoverActivitiesTask) Size() int {
+func (val *RescheduleBatchTask) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two RecoverActivitiesTask values are equivalent by recursively
+// Equal returns whether two RescheduleBatchTask values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *RecoverActivitiesTask) Equal(that interface{}) bool {
+func (this *RescheduleBatchTask) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *RecoverActivitiesTask
+	var that1 *RescheduleBatchTask
 	switch t := that.(type) {
-	case *RecoverActivitiesTask:
+	case *RescheduleBatchTask:
 		that1 = t
-	case RecoverActivitiesTask:
+	case RescheduleBatchTask:
 		that1 = &t
 	default:
 		return false

@@ -13,10 +13,10 @@ import (
 type Library struct {
 	chasm.UnimplementedLibrary
 
-	config                        *Config
-	handler                       *handler
-	leaseExpiryTaskExecutor       *leaseExpiryTaskExecutor
-	recoverActivitiesTaskExecutor *recoverActivitiesTaskExecutor
+	config                      *Config
+	handler                     *handler
+	leaseExpiryTaskExecutor     *leaseExpiryTaskExecutor
+	rescheduleBatchTaskExecutor *rescheduleBatchTaskExecutor
 }
 
 // NewNilLibrary registers persisted component and task types for offline readers.
@@ -26,10 +26,10 @@ func NewNilLibrary() *Library {
 
 func newLibrary(handler *handler, config *Config, historyClient resource.HistoryClient) *Library {
 	return &Library{
-		config:                        config,
-		handler:                       handler,
-		leaseExpiryTaskExecutor:       &leaseExpiryTaskExecutor{numShards: config.NumHistoryShards},
-		recoverActivitiesTaskExecutor: &recoverActivitiesTaskExecutor{historyClient: historyClient},
+		config:                      config,
+		handler:                     handler,
+		leaseExpiryTaskExecutor:     &leaseExpiryTaskExecutor{numShards: config.NumHistoryShards},
+		rescheduleBatchTaskExecutor: &rescheduleBatchTaskExecutor{historyClient: historyClient},
 	}
 }
 
@@ -49,7 +49,7 @@ func (l *Library) Components() []*chasm.RegistrableComponent {
 	}
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*WorkerGroup](groupComponentName, groupOptions...),
-		chasm.NewRegistrableComponent[*recoveryBatch]("recovery_batch", chasm.WithDetached()),
+		chasm.NewRegistrableComponent[*rescheduleBatch]("reschedule_batch", chasm.WithDetached()),
 	}
 }
 
@@ -61,8 +61,8 @@ func (l *Library) Tasks() []*chasm.RegistrableTask {
 			chasm.WithSingletonTask(chasm.SingletonTaskModeReplace),
 		),
 		chasm.NewRegistrableSideEffectTask(
-			"recover_activities",
-			l.recoverActivitiesTaskExecutor,
+			"reschedule_batch_task",
+			l.rescheduleBatchTaskExecutor,
 		),
 	}
 }

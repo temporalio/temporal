@@ -42,9 +42,9 @@ func TestLeaseExpiryValidation(t *testing.T) {
 	}
 }
 
-// newExpiredRecoveryBatch binds activities with tokens to a worker, expires the worker's lease, and returns the
-// resulting recovery batch.
-func newExpiredRecoveryBatch(t *testing.T, newTokens func(namespaceID string) [][]byte) (context.Context, *chasmtest.Engine, *recoveryBatch, string, [][]byte) {
+// newExpiredRescheduleBatch binds activities with tokens to a worker, expires the worker's lease, and returns the
+// resulting reschedule batch.
+func newExpiredRescheduleBatch(t *testing.T, newTokens func(namespaceID string) [][]byte) (context.Context, *chasmtest.Engine, *rescheduleBatch, string, [][]byte) {
 	t.Helper()
 	h, ctx, engine, timeSource := newHeartbeatTestHandler(t)
 	request := newGroupHeartbeatRequest("group", "worker")
@@ -71,8 +71,8 @@ func newExpiredRecoveryBatch(t *testing.T, newTokens func(namespaceID string) []
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateCompleted, readHeartbeatGroup(ctx, t, group.key).state)
 	batch, err := chasm.ReadComponent(ctx, groupRef,
-		func(group *WorkerGroup, ctx chasm.Context, _ chasm.NoValue) (*recoveryBatch, error) {
-			return group.RecoveryBatches[0].Get(ctx), nil
+		func(group *WorkerGroup, ctx chasm.Context, _ chasm.NoValue) (*rescheduleBatch, error) {
+			return group.RescheduleBatches[0].Get(ctx), nil
 		}, nil)
 	require.NoError(t, err)
 	return ctx, engine, batch, group.key.NamespaceID, tokens
@@ -91,25 +91,25 @@ func newWorkflowActivityToken(t *testing.T, namespaceID string, activityID strin
 	return token
 }
 
-func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
+func TestRescheduleBatchTaskRetriesAfterExpiry(t *testing.T) {
 	t.Parallel()
-	ctx, engine, batch, namespaceID, tokens := newExpiredRecoveryBatch(t, func(namespaceID string) [][]byte {
+	ctx, engine, batch, namespaceID, tokens := newExpiredRescheduleBatch(t, func(namespaceID string) [][]byte {
 		return [][]byte{newWorkflowActivityToken(t, namespaceID, "activity-id")}
 	})
 
 	historyClient := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
-	expected := &historyservice.ForceRescheduleActivitiesRequest{
+	expected := &historyservice.RescheduleActivityTasksRequest{
 		NamespaceId: namespaceID,
 		ShardId:     1,
 		TaskTokens:  tokens,
 	}
 	transportErr := serviceerror.NewUnavailable("response lost")
 	gomock.InOrder(
-		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), expected).Return(nil, transportErr),
-		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), expected).Return(&historyservice.ForceRescheduleActivitiesResponse{}, nil),
+		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), expected).Return(nil, transportErr),
+		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), expected).Return(&historyservice.RescheduleActivityTasksResponse{}, nil),
 	)
-	executor := &recoverActivitiesTaskExecutor{historyClient: historyClient}
-	task := &workerpb.RecoverActivitiesTask{}
+	executor := &rescheduleBatchTaskExecutor{historyClient: historyClient}
+	task := &workerpb.RescheduleBatchTask{}
 	dropped, err := chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
 	require.False(t, dropped)
 	require.ErrorIs(t, err, transportErr)
@@ -121,9 +121,9 @@ func TestRecoverActivitiesTaskRetriesAfterExpiry(t *testing.T) {
 	require.True(t, dropped)
 }
 
-func TestRecoverActivitiesTaskRetriesFailedTokens(t *testing.T) {
+func TestRescheduleBatchTaskRetriesFailedTokens(t *testing.T) {
 	t.Parallel()
-	ctx, engine, batch, namespaceID, tokens := newExpiredRecoveryBatch(t, func(namespaceID string) [][]byte {
+	ctx, engine, batch, namespaceID, tokens := newExpiredRescheduleBatch(t, func(namespaceID string) [][]byte {
 		return [][]byte{
 			newWorkflowActivityToken(t, namespaceID, "activity-a"),
 			newWorkflowActivityToken(t, namespaceID, "activity-b"),
@@ -132,20 +132,20 @@ func TestRecoverActivitiesTaskRetriesFailedTokens(t *testing.T) {
 
 	historyClient := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
 	gomock.InOrder(
-		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), &historyservice.ForceRescheduleActivitiesRequest{
+		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), &historyservice.RescheduleActivityTasksRequest{
 			NamespaceId: namespaceID,
 			ShardId:     1,
 			TaskTokens:  tokens,
-		}).Return(&historyservice.ForceRescheduleActivitiesResponse{FailedTaskTokens: tokens[1:]}, nil),
+		}).Return(&historyservice.RescheduleActivityTasksResponse{FailedTaskTokens: tokens[1:]}, nil),
 		// Only the attempt that failed is sent again.
-		historyClient.EXPECT().ForceRescheduleActivities(gomock.Any(), &historyservice.ForceRescheduleActivitiesRequest{
+		historyClient.EXPECT().RescheduleActivityTasks(gomock.Any(), &historyservice.RescheduleActivityTasksRequest{
 			NamespaceId: namespaceID,
 			ShardId:     1,
 			TaskTokens:  tokens[1:],
-		}).Return(&historyservice.ForceRescheduleActivitiesResponse{}, nil),
+		}).Return(&historyservice.RescheduleActivityTasksResponse{}, nil),
 	)
-	executor := &recoverActivitiesTaskExecutor{historyClient: historyClient}
-	task := &workerpb.RecoverActivitiesTask{}
+	executor := &rescheduleBatchTaskExecutor{historyClient: historyClient}
+	task := &workerpb.RescheduleBatchTask{}
 	dropped, err := chasmtest.ExecuteSideEffectTask(ctx, engine, batch, executor, chasm.TaskAttributes{}, task)
 	require.False(t, dropped)
 	var unavailable *serviceerror.Unavailable

@@ -32,33 +32,33 @@ func (e *leaseExpiryTaskExecutor) Execute(
 	return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{numShards: e.numShards})
 }
 
-type recoverActivitiesTaskExecutor struct {
-	chasm.SideEffectTaskHandlerBase[*workerpb.RecoverActivitiesTask]
+type rescheduleBatchTaskExecutor struct {
+	chasm.SideEffectTaskHandlerBase[*workerpb.RescheduleBatchTask]
 	historyClient historyservice.HistoryServiceClient
 }
 
-func (*recoverActivitiesTaskExecutor) Validate(
+func (*rescheduleBatchTaskExecutor) Validate(
 	ctx chasm.Context,
-	batch *recoveryBatch,
+	batch *rescheduleBatch,
 	_ chasm.TaskInvocation,
-	_ *workerpb.RecoverActivitiesTask,
+	_ *workerpb.RescheduleBatchTask,
 ) (bool, error) {
 	return batch.LifecycleState(ctx) == chasm.LifecycleStateRunning, nil
 }
 
-func (e *recoverActivitiesTaskExecutor) Execute(
+func (e *rescheduleBatchTaskExecutor) Execute(
 	ctx context.Context,
 	ref chasm.ComponentRef,
 	_ chasm.TaskAttributes,
-	_ *workerpb.RecoverActivitiesTask,
+	_ *workerpb.RescheduleBatchTask,
 ) error {
-	batch, err := chasm.ReadComponent(ctx, ref, (*recoveryBatch).loadTokens, nil)
+	batch, err := chasm.ReadComponent(ctx, ref, (*rescheduleBatch).loadTokens, nil)
 	if err != nil {
 		return err
 	}
 	// A lost response or failed completion write can replay the exact same attempts.
 	// History uses the attempt tokens to make those replays safe.
-	response, err := e.historyClient.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
+	response, err := e.historyClient.RescheduleActivityTasks(ctx, &historyservice.RescheduleActivityTasksRequest{
 		NamespaceId: ref.NamespaceID,
 		ShardId:     batch.GetShardId(),
 		TaskTokens:  batch.GetTaskTokens(),
@@ -67,12 +67,12 @@ func (e *recoverActivitiesTaskExecutor) Execute(
 		return err
 	}
 	if failed := response.GetFailedTaskTokens(); len(failed) > 0 {
-		if _, _, err := chasm.UpdateComponent(ctx, ref, (*recoveryBatch).retain, failed); err != nil {
+		if _, _, err := chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).retain, failed); err != nil {
 			return err
 		}
 		// Fail the task so that it retries the remaining attempts.
 		return serviceerror.NewUnavailablef("%d of %d activities were not rescheduled", len(failed), len(batch.GetTaskTokens()))
 	}
-	_, _, err = chasm.UpdateComponent(ctx, ref, (*recoveryBatch).complete, nil)
+	_, _, err = chasm.UpdateComponent(ctx, ref, (*rescheduleBatch).complete, nil)
 	return err
 }

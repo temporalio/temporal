@@ -22,8 +22,8 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// RecoveryBatchState holds the pending request for one batch of activity attempts on one History shard.
-type RecoveryBatchState struct {
+// RescheduleBatchState holds the pending request for one batch of activity attempts on one History shard.
+type RescheduleBatchState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Tokens acknowledged by the expired lease. An empty batch has completed.
 	TaskTokens [][]byte `protobuf:"bytes,1,rep,name=task_tokens,json=taskTokens,proto3" json:"task_tokens,omitempty"`
@@ -33,20 +33,20 @@ type RecoveryBatchState struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RecoveryBatchState) Reset() {
-	*x = RecoveryBatchState{}
+func (x *RescheduleBatchState) Reset() {
+	*x = RescheduleBatchState{}
 	mi := &file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RecoveryBatchState) String() string {
+func (x *RescheduleBatchState) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RecoveryBatchState) ProtoMessage() {}
+func (*RescheduleBatchState) ProtoMessage() {}
 
-func (x *RecoveryBatchState) ProtoReflect() protoreflect.Message {
+func (x *RescheduleBatchState) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -58,46 +58,46 @@ func (x *RecoveryBatchState) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RecoveryBatchState.ProtoReflect.Descriptor instead.
-func (*RecoveryBatchState) Descriptor() ([]byte, []int) {
+// Deprecated: Use RescheduleBatchState.ProtoReflect.Descriptor instead.
+func (*RescheduleBatchState) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *RecoveryBatchState) GetTaskTokens() [][]byte {
+func (x *RescheduleBatchState) GetTaskTokens() [][]byte {
 	if x != nil {
 		return x.TaskTokens
 	}
 	return nil
 }
 
-func (x *RecoveryBatchState) GetShardId() int32 {
+func (x *RescheduleBatchState) GetShardId() int32 {
 	if x != nil {
 		return x.ShardId
 	}
 	return 0
 }
 
-// RecoverActivitiesTask submits a recovery batch to History.
-type RecoverActivitiesTask struct {
+// RescheduleBatchTask submits a reschedule batch to History.
+type RescheduleBatchTask struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RecoverActivitiesTask) Reset() {
-	*x = RecoverActivitiesTask{}
+func (x *RescheduleBatchTask) Reset() {
+	*x = RescheduleBatchTask{}
 	mi := &file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RecoverActivitiesTask) String() string {
+func (x *RescheduleBatchTask) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RecoverActivitiesTask) ProtoMessage() {}
+func (*RescheduleBatchTask) ProtoMessage() {}
 
-func (x *RecoverActivitiesTask) ProtoReflect() protoreflect.Message {
+func (x *RescheduleBatchTask) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -109,8 +109,8 @@ func (x *RecoverActivitiesTask) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RecoverActivitiesTask.ProtoReflect.Descriptor instead.
-func (*RecoverActivitiesTask) Descriptor() ([]byte, []int) {
+// Deprecated: Use RescheduleBatchTask.ProtoReflect.Descriptor instead.
+func (*RescheduleBatchTask) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_rawDescGZIP(), []int{1}
 }
 
@@ -118,12 +118,12 @@ var File_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto protor
 
 const file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_rawDesc = "" +
 	"\n" +
-	"@temporal/server/chasm/lib/worker/proto/v1/reschedule_tasks.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"P\n" +
-	"\x12RecoveryBatchState\x12\x1f\n" +
+	"@temporal/server/chasm/lib/worker/proto/v1/reschedule_tasks.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"R\n" +
+	"\x14RescheduleBatchState\x12\x1f\n" +
 	"\vtask_tokens\x18\x01 \x03(\fR\n" +
 	"taskTokens\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\x05R\ashardId\"\x17\n" +
-	"\x15RecoverActivitiesTaskB>Z<go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerpbb\x06proto3"
+	"\bshard_id\x18\x02 \x01(\x05R\ashardId\"\x15\n" +
+	"\x13RescheduleBatchTaskB>Z<go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerpbb\x06proto3"
 
 var (
 	file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_rawDescOnce sync.Once
@@ -139,8 +139,8 @@ func file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_rawDe
 
 var file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_goTypes = []any{
-	(*RecoveryBatchState)(nil),    // 0: temporal.server.chasm.lib.worker.proto.v1.RecoveryBatchState
-	(*RecoverActivitiesTask)(nil), // 1: temporal.server.chasm.lib.worker.proto.v1.RecoverActivitiesTask
+	(*RescheduleBatchState)(nil), // 0: temporal.server.chasm.lib.worker.proto.v1.RescheduleBatchState
+	(*RescheduleBatchTask)(nil),  // 1: temporal.server.chasm.lib.worker.proto.v1.RescheduleBatchTask
 }
 var file_temporal_server_chasm_lib_worker_proto_v1_reschedule_tasks_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
