@@ -694,8 +694,8 @@ func (e *historyEngineImpl) RespondActivityTaskFailed(
 	return respondactivitytaskfailed.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
 }
 
-// RescheduleActivities fails the running attempts of one workflow's activities in a single update.
-func (e *historyEngineImpl) RescheduleActivities(
+// RescheduleActivityTasks reschedules the running attempts of one workflow's activities in a single update.
+func (e *historyEngineImpl) RescheduleActivityTasks(
 	ctx context.Context,
 	namespaceID namespace.ID,
 	tokens []*tokenspb.Task,

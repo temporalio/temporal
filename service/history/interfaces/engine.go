@@ -40,9 +40,9 @@ type (
 		RespondWorkflowTaskFailed(ctx context.Context, request *historyservice.RespondWorkflowTaskFailedRequest) error
 		RespondActivityTaskCompleted(ctx context.Context, request *historyservice.RespondActivityTaskCompletedRequest) (*historyservice.RespondActivityTaskCompletedResponse, error)
 		RespondActivityTaskFailed(ctx context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error)
-		// RescheduleActivities fails the running attempts among tokens, which all belong to one workflow execution,
-		// in a single update so that they are retried.
-		RescheduleActivities(ctx context.Context, namespaceID namespace.ID, tokens []*tokenspb.Task) error
+		// RescheduleActivityTasks reschedules the running attempts among tokens, which all belong to one workflow
+		// execution, in a single update.
+		RescheduleActivityTasks(ctx context.Context, namespaceID namespace.ID, tokens []*tokenspb.Task) error
 		RespondActivityTaskCanceled(ctx context.Context, request *historyservice.RespondActivityTaskCanceledRequest) (*historyservice.RespondActivityTaskCanceledResponse, error)
 		RecordActivityTaskHeartbeat(ctx context.Context, request *historyservice.RecordActivityTaskHeartbeatRequest) (*historyservice.RecordActivityTaskHeartbeatResponse, error)
 		RequestCancelWorkflowExecution(ctx context.Context, request *historyservice.RequestCancelWorkflowExecutionRequest) (*historyservice.RequestCancelWorkflowExecutionResponse, error)

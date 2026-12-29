@@ -757,18 +757,18 @@ func (mr *MockEngineMockRecorder) RequestCancelWorkflowExecution(ctx, request an
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequestCancelWorkflowExecution", reflect.TypeOf((*MockEngine)(nil).RequestCancelWorkflowExecution), ctx, request)
 }
 
-// RescheduleActivities mocks base method.
-func (m *MockEngine) RescheduleActivities(ctx context.Context, namespaceID namespace.ID, tokens []*token.Task) error {
+// RescheduleActivityTasks mocks base method.
+func (m *MockEngine) RescheduleActivityTasks(ctx context.Context, namespaceID namespace.ID, tokens []*token.Task) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RescheduleActivities", ctx, namespaceID, tokens)
+	ret := m.ctrl.Call(m, "RescheduleActivityTasks", ctx, namespaceID, tokens)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// RescheduleActivities indicates an expected call of RescheduleActivities.
-func (mr *MockEngineMockRecorder) RescheduleActivities(ctx, namespaceID, tokens any) *gomock.Call {
+// RescheduleActivityTasks indicates an expected call of RescheduleActivityTasks.
+func (mr *MockEngineMockRecorder) RescheduleActivityTasks(ctx, namespaceID, tokens any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RescheduleActivities", reflect.TypeOf((*MockEngine)(nil).RescheduleActivities), ctx, namespaceID, tokens)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RescheduleActivityTasks", reflect.TypeOf((*MockEngine)(nil).RescheduleActivityTasks), ctx, namespaceID, tokens)
 }
 
 // ResetActivity mocks base method.

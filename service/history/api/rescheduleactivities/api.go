@@ -145,7 +145,7 @@ func failAttempt(
 	if !activityRunning && scheduledEventID >= mutableState.GetNextEventID() {
 		metrics.StaleMutableStateCounter.With(shard.GetMetricsHandler()).Record(
 			1,
-			metrics.OperationTag(metrics.HistoryForceRescheduleActivitiesScope))
+			metrics.OperationTag(metrics.HistoryRescheduleActivityTasksScope))
 		return failedAttempt{}, false, consts.ErrStaleState
 	}
 	if !activityRunning || api.IsActivityTaskNotFoundForToken(token, ai, nil) {
@@ -203,7 +203,7 @@ func recordMetrics(
 				Behavior: versioningBehavior,
 			},
 		},
-		metrics.OperationTag(metrics.HistoryForceRescheduleActivitiesScope),
+		metrics.OperationTag(metrics.HistoryRescheduleActivityTasksScope),
 		metrics.WorkflowTypeTag(workflowTypeName),
 		metrics.ActivityTypeTag(attempt.token.GetActivityType()),
 	)
