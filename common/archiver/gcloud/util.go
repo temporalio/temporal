@@ -54,7 +54,7 @@ func constructTimeBasedSearchKey(namespaceID, tag string, t time.Time, precision
 		timeFormat = "2006-01-02T" + timeFormat
 	}
 
-	return fmt.Sprintf("%s_%s", constructVisibilityFilenamePrefix(namespaceID, tag), t.Format(timeFormat))
+	return fmt.Sprintf("%s_%s", constructVisibilityFilenamePrefix(namespaceID, tag), t.UTC().Format(timeFormat))
 }
 
 func hash(s string) (result string) {

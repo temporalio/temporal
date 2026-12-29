@@ -145,7 +145,7 @@ func constructTimeBasedSearchKey(path, namespaceID, primaryIndexKey, primaryInde
 	return fmt.Sprintf(
 		"%s/%s",
 		constructIndexedVisibilitySearchPrefix(path, namespaceID, primaryIndexKey, primaryIndexValue, secondaryIndexKey),
-		t.Format(timeFormat),
+		t.UTC().Format(timeFormat),
 	)
 }
 
