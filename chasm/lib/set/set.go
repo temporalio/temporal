@@ -10,8 +10,6 @@ import (
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
 )
 
-// Value is a type that a Set can store. Only strings are supported for now. To support another type, add it here,
-// convert it in encode and decode, and register its set type in the library.
 type Value interface {
 	string
 }
@@ -25,8 +23,8 @@ func (m Mutation[K]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
 }
 
-// Set is a CHASM component holding unique values. Update is idempotent, and a value in both Add and
-// Remove of one mutation ends up absent.
+// Set is an unordered collection of values. Modify the set by applying a mutation,
+// which is a batch of add/remove deltas.
 type Set[K comparable] interface {
 	chasm.Component
 
@@ -34,15 +32,11 @@ type Set[K comparable] interface {
 	Read(ctx chasm.Context) ([]K, error)
 }
 
-var _ Set[string] = (*set[string])(nil)
-
-// set stores every value in one node, so each change rewrites the whole set.
 type set[K comparable] struct {
 	chasm.UnimplementedComponent
 	*setpb.SetState
 }
 
-// New returns an empty set. The library registers a set type for every Value type.
 func New[K Value]() Set[K] {
 	return newSet[K]()
 }
@@ -55,8 +49,11 @@ func (s *set[K]) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
 }
 
+// Update applies a mutation to the set.
+// If a value is present in both the Add and Remove lists, the value is removed.
 func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
 	values := make(map[K][]byte, len(s.Values)+len(mutation.Add))
+
 	for _, data := range s.Values {
 		value, err := decode[K](data)
 		if err != nil {
@@ -64,6 +61,7 @@ func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
 		}
 		values[value] = data
 	}
+
 	for _, value := range mutation.Add {
 		data, err := encode(value)
 		if err != nil {
@@ -71,16 +69,20 @@ func (s *set[K]) Update(_ chasm.MutableContext, mutation Mutation[K]) error {
 		}
 		values[value] = data
 	}
-	// Removing after adding makes a value in both lists end up absent.
+
 	for _, value := range mutation.Remove {
 		delete(values, value)
 	}
+
 	s.Values = slices.Collect(maps.Values(values))
+
 	return nil
 }
 
+// Read fetches the values stored in the set.
 func (s *set[K]) Read(_ chasm.Context) ([]K, error) {
 	values := make([]K, len(s.Values))
+
 	for i, data := range s.Values {
 		value, err := decode[K](data)
 		if err != nil {
@@ -88,6 +90,7 @@ func (s *set[K]) Read(_ chasm.Context) ([]K, error) {
 		}
 		values[i] = value
 	}
+
 	return values, nil
 }
 
