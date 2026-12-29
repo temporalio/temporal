@@ -45,6 +45,8 @@ type (
 const (
 	RequestUnauthorized = "Request unauthorized."
 
+	maxLoggedNamespaceLength = 255
+
 	defaultAuthHeaderName      = "authorization"
 	defaultAuthExtraHeaderName = "authorization-extras"
 )
@@ -330,6 +332,7 @@ func (a *Interceptor) Authorize(ctx context.Context, claims *Claims, ct *CallTar
 		if nfErr, ok := errors.AsType[*notFoundError](err); ok {
 			// A NotFound rejection is the authorizer's decision, not an error in authorizing.
 			metrics.ServiceErrUnauthorizedCounter.With(mh).Record(1)
+			a.logUnauthorized(claims, ct)
 			return nil, nfErr
 		}
 		metrics.ServiceErrAuthorizeFailedCounter.With(mh).Record(1)
@@ -343,6 +346,7 @@ func (a *Interceptor) Authorize(ctx context.Context, claims *Claims, ct *CallTar
 	}
 	if result.Decision != DecisionAllow {
 		metrics.ServiceErrUnauthorizedCounter.With(mh).Record(1)
+		a.logUnauthorized(claims, ct)
 		// if a reason is included in the result, include it in the error message
 		if result.Reason != "" {
 			return nil, serviceerror.NewPermissionDenied(RequestUnauthorized, result.Reason)
@@ -350,6 +354,20 @@ func (a *Interceptor) Authorize(ctx context.Context, claims *Claims, ct *CallTar
 		return nil, errUnauthorized // return a generic error to the caller without disclosing details
 	}
 	return result.Principal, nil
+}
+
+// logUnauthorized records who was denied what. The namespace comes from the request and has not been
+// validated yet, so its length is bounded.
+func (a *Interceptor) logUnauthorized(claims *Claims, ct *CallTarget) {
+	subject := ""
+	if claims != nil {
+		subject = claims.Subject
+	}
+	a.logger.Warn("Request unauthorized",
+		tag.Operation(ct.APIName),
+		tag.WorkflowNamespace(ct.Namespace[:min(len(ct.Namespace), maxLoggedNamespaceLength)]),
+		tag.NewStringTag("subject", subject),
+	)
 }
 
 // getMetricsHandler returns a metrics handler with a namespace tag
