@@ -3,6 +3,8 @@
 package worker
 
 import (
+	"go.temporal.io/api/serviceerror"
+	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -64,9 +66,9 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat renews the shared lease.
-// TODO: When tracking activity bindings, handle ordering so that older heartbeats
-// cannot undo newer activity updates and retried heartbeats are not applied twice.
+// recordHeartbeat renews the shared lease and applies the activity bindings each worker reports.
+// TODO: Handle ordering so that older heartbeats cannot undo newer activity updates and retried
+// heartbeats are not applied twice.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
@@ -75,37 +77,64 @@ func (g *WorkerGroup) recordHeartbeat(
 	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
 	// Use the minimum allowed timeout for now.
 	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	// TODO: Apply the activity bindings when the server accepts versioned heartbeat reports.
-	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
+	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
-	})
-}
-
-// applyActivityBindings applies mutations by worker instance key. Empty mutations leave the
-// worker's nodes untouched.
-func (g *WorkerGroup) applyActivityBindings(
-	ctx chasm.MutableContext,
-	byWorker map[string]set.Mutation[string],
-) error {
-	for workerKey, mutation := range byWorker {
-		if mutation.IsEmpty() {
-			continue
+	}); err != nil {
+		return nil, err
+	}
+	for _, heartbeat := range req.GetFrontendRequest().GetWorkerHeartbeat() {
+		mutation, err := activityBindingMutation(heartbeat)
+		if err != nil {
+			return nil, err
 		}
-		activities, ok := g.ActivitiesPerWorker[workerKey]
-		if !ok {
-			// Optimization: delay creating a worker until it has any activities.
-			if len(mutation.Add) == 0 {
-				continue
-			}
-			if g.ActivitiesPerWorker == nil {
-				g.ActivitiesPerWorker = make(chasm.Map[string, set.Set[string]])
-			}
-			activities = chasm.NewComponentField(ctx, set.NewStringSet())
-			g.ActivitiesPerWorker[workerKey] = activities
-		}
-		if err := activities.Get(ctx).Update(ctx, mutation); err != nil {
-			return err
+		if err := g.applyActivityBindings(ctx, heartbeat.GetWorkerInstanceKey(), mutation); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+// activityBindingMutation turns one worker's reported bindings into a mutation, keeping the last
+// operation on each token.
+func activityBindingMutation(heartbeat *workerpb.WorkerHeartbeat) (set.Mutation[string], error) {
+	var mutation set.Mutation[string]
+	added := make(map[string]bool)
+	for _, binding := range heartbeat.GetActivityInfo().GetDelta().GetBindings() {
+		op := binding.GetOperation()
+		if op != workerpb.TaskBinding_OPERATION_ADD && op != workerpb.TaskBinding_OPERATION_REMOVE {
+			continue
+		}
+		if heartbeat.GetWorkerInstanceKey() == "" || len(binding.GetTaskToken()) == 0 {
+			return mutation, serviceerror.NewInvalidArgument("activity binding requires a worker instance key and task token")
+		}
+		added[string(binding.GetTaskToken())] = op == workerpb.TaskBinding_OPERATION_ADD
+	}
+	for token, add := range added {
+		if add {
+			mutation.Add = append(mutation.Add, token)
+		} else {
+			mutation.Remove = append(mutation.Remove, token)
+		}
+	}
+	return mutation, nil
+}
+
+// applyActivityBindings applies one worker's mutation, creating its set on the first addition.
+func (g *WorkerGroup) applyActivityBindings(ctx chasm.MutableContext, workerKey string, mutation set.Mutation[string]) error {
+	if mutation.IsEmpty() {
+		return nil
+	}
+	activities, ok := g.ActivitiesPerWorker[workerKey]
+	if !ok {
+		// Optimization: delay creating a worker until it has any activities.
+		if len(mutation.Add) == 0 {
+			return nil
+		}
+		if g.ActivitiesPerWorker == nil {
+			g.ActivitiesPerWorker = make(chasm.Map[string, set.Set[string]])
+		}
+		activities = chasm.NewComponentField(ctx, set.NewStringSet())
+		g.ActivitiesPerWorker[workerKey] = activities
+	}
+	return activities.Get(ctx).Update(ctx, mutation)
 }

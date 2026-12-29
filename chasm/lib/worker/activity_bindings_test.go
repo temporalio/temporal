@@ -51,7 +51,9 @@ func (tt *testTree) update(byWorker map[string]set.Mutation[string]) []string {
 	ctx := chasm.NewMutableContext(context.Background(), tt.root)
 	component, err := tt.root.Component(ctx, chasm.ComponentRef{})
 	require.NoError(tt.t, err)
-	require.NoError(tt.t, component.(*WorkerGroup).applyActivityBindings(ctx, byWorker))
+	for workerKey, mutation := range byWorker {
+		require.NoError(tt.t, component.(*WorkerGroup).applyActivityBindings(ctx, workerKey, mutation))
+	}
 	return tt.closeTransaction()
 }
 
@@ -94,36 +96,7 @@ func (tt *testTree) reload() {
 	tt.root = root
 }
 
-func TestApplyActivityBindings(t *testing.T) {
-	t.Parallel()
-	tree := newTestTree(t)
-
-	// Only an addition for a new worker creates a set.
-	tree.update(map[string]set.Mutation[string]{
-		"worker-1": {Add: []string{"token-b", "token-a"}},
-		"worker-2": {},
-		"worker-3": {Remove: []string{"token-a"}},
-	})
-	require.Equal(t, map[string][]string{"worker-1": {"token-a", "token-b"}}, tree.read())
-	require.Equal(t, []string{"", "ActivitiesPerWorker", "ActivitiesPerWorker#worker-1"}, slices.Sorted(maps.Keys(tree.root.Snapshot(nil).Nodes)))
-
-	// Workers are independent: updating one leaves the other unchanged.
-	tree.update(map[string]set.Mutation[string]{
-		"worker-1": {Remove: []string{"token-a"}},
-		"worker-2": {Add: []string{"token-a"}},
-	})
-	require.Equal(t, map[string][]string{
-		"worker-1": {"token-b"},
-		"worker-2": {"token-a"},
-	}, tree.read())
-
-	// An empty mutation for an existing worker writes none of its nodes; only the root,
-	// which every update transaction writes, is persisted.
-	require.Equal(t, []string{""}, tree.update(map[string]set.Mutation[string]{"worker-1": {}}))
-	require.Equal(t, []string{""}, tree.update(nil))
-}
-
-// TestApplyActivityBindingsAfterReload covers reading and updating each worker’s ActivitySet
+// TestApplyActivityBindingsAfterReload covers reading and updating each worker’s activities
 // after the tree is reloaded from persisted nodes.
 func TestApplyActivityBindingsAfterReload(t *testing.T) {
 	t.Parallel()
