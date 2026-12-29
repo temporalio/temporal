@@ -284,37 +284,8 @@ func (handler *workflowTaskCompletedHandler) rejectUnprocessedUpdates(
 	// All updates which were sent on this WT are processed by worker or rejected by server.
 }
 
-func (handler *workflowTaskCompletedHandler) handleCommand(
-	ctx context.Context,
-	command *commandpb.Command,
-	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
-) (*handleCommandResponse, error) {
-	s := handler.localExecution
-	if s == nil {
-		return handler.applyCommand(ctx, command, msgs)
-	}
-	var eventTime time.Time
-	if offset, local := localExecutionCommandOffset(command); local {
-		t, ok := s.offsetTime(offset)
-		if !ok || t.After(s.completedTime) {
-			return nil, handler.badLocalExecution("invalid local execution command time")
-		}
-		eventTime = t
-	}
-	if eventTime.IsZero() {
-		return handler.applyCommand(ctx, command, msgs)
-	}
-	var response *handleCommandResponse
-	err := handler.mutableState.WithLocalExecutionHistoryEvents(eventTime, func() error {
-		var err error
-		response, err = handler.applyCommand(ctx, command, msgs)
-		return err
-	})
-	return response, err
-}
-
 //revive:disable:cyclomatic grandfathered
-func (handler *workflowTaskCompletedHandler) applyCommand(
+func (handler *workflowTaskCompletedHandler) handleCommand(
 	ctx context.Context,
 	command *commandpb.Command,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
@@ -325,6 +296,7 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 	var response *handleCommandResponse
 	var historyEvent *historypb.HistoryEvent
 	var err error
+	var localExecutionOutcome bool
 
 	// TODO: ideally history events should not be exposed here. We should be passing the command
 	// all the way down but it requires a bigger refactor of the mutable state interface.
@@ -350,11 +322,25 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
 		historyEvent, err = handler.cancelTimer(ctx, command.GetCancelTimerCommandAttributes())
 
-	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED,
-		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED,
-		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED, enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED,
-		enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED, enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
-		historyEvent, err = handler.handleLocalExecutionCommand(ctx, command)
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_SCHEDULED:
+		historyEvent, err = handler.handleCommandScheduleLocalExecutionActivity(ctx, command.GetLocalExecutionActivityScheduledCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_LOCAL_EXECUTION_ACTIVITY:
+		historyEvent, err = handler.handleCommandRequestCancelLocalExecutionActivity(command.GetRequestCancelLocalExecutionActivityCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_ACTIVITY_RESOLVED:
+		historyEvent, err = handler.handleCommandResolveLocalExecutionActivity(command.GetLocalExecutionActivityResolvedCommandAttributes())
+		localExecutionOutcome = true
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_STARTED:
+		historyEvent, err = handler.handleCommandStartLocalExecutionTimer(ctx, command.GetLocalExecutionTimerStartedCommandAttributes())
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_FIRED:
+		historyEvent, err = handler.handleCommandFireLocalExecutionTimer(command.GetLocalExecutionTimerFiredCommandAttributes())
+		localExecutionOutcome = true
+
+	case enumspb.COMMAND_TYPE_LOCAL_EXECUTION_TIMER_CANCELED:
+		historyEvent, err = handler.handleCommandCancelLocalExecutionTimer(ctx, command.GetLocalExecutionTimerCanceledCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		historyEvent, err = handler.handleCommandRecordMarker(ctx, command.GetRecordMarkerCommandAttributes())
@@ -388,6 +374,12 @@ func (handler *workflowTaskCompletedHandler) applyCommand(
 		return nil, err
 	}
 
+	if localExecutionOutcome && historyEvent != nil {
+		historyEvent.ActivationIndex = command.ActivationIndex
+		if command.ActivationIndex == nil {
+			handler.localExecution.undeliveredOutcome = true
+		}
+	}
 	if historyEvent != nil && command.UserMetadata != nil {
 		historyEvent.UserMetadata = command.UserMetadata
 	}

@@ -361,9 +361,13 @@ func (s *localExecutionSuite) TestReportsTerminalFailureWithoutRetryCommands() {
 	env, queue, execution, task := startLocalExecutionWorkflow(t)
 	schedule := scheduleActivityForLocalExecution(queue)
 	schedule.GetLocalExecutionActivityScheduledCommandAttributes().GetActivity().RetryPolicy = &commonpb.RetryPolicy{MaximumAttempts: 5}
+	const startOffset = time.Nanosecond
+	const outcomeOffset = 2 * time.Nanosecond
+	attempt := localExecutionAttempt(5)
+	attempt.StartTimeOffset = durationpb.New(startOffset)
 	request := localExecutionCompletion(env, task, schedule,
 		failActivityForLocalExecution(&commandpb.LocalExecutionActivityResolvedCommandAttributes{
-			ActivityId: "activity", LastAttempt: localExecutionAttempt(5), ResolutionTimeOffset: durationpb.New(0),
+			ActivityId: "activity", LastAttempt: attempt, ResolutionTimeOffset: durationpb.New(outcomeOffset),
 			Outcome: failedLocalExecutionOutcome(&failurepb.Failure{Message: "attempts exhausted"}, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED),
 		}),
 	)
@@ -374,11 +378,14 @@ func (s *localExecutionSuite) TestReportsTerminalFailureWithoutRetryCommands() {
 
 	events := localExecutionHistory(t, env, execution)
 	require.NotEmpty(t, response.GetWorkflowTask().GetTaskToken())
-	started := events[5].GetActivityTaskStartedEventAttributes()
-	failed := events[6].GetActivityTaskFailedEventAttributes()
-	require.Nil(t, events[6].ActivationIndex)
-	require.EqualValues(t, 5, started.GetAttempt())
-	require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, failed.GetRetryState())
+	started, failed := events[5], events[6]
+	taskStart := task.GetStartedTime().AsTime()
+	require.Nil(t, failed.ActivationIndex)
+	require.Equal(t, taskStart.Add(startOffset), started.GetEventTime().AsTime())
+	require.Equal(t, taskStart.Add(outcomeOffset), failed.GetEventTime().AsTime())
+	require.EqualValues(t, 5, started.GetActivityTaskStartedEventAttributes().GetAttempt())
+	require.Equal(t, started.GetEventId(), failed.GetActivityTaskFailedEventAttributes().GetStartedEventId())
+	require.Equal(t, enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED, failed.GetActivityTaskFailedEventAttributes().GetRetryState())
 }
 
 func (s *localExecutionSuite) TestReportsTerminalTimeoutOnNextWorkflowTask() {
@@ -692,6 +699,40 @@ func (s *localExecutionSuite) TestRejectsInvalidHandoff() {
 			resp, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), localExecutionCompletion(env, task, schedule))
 			require.ErrorContains(t, err, tc.message)
 			require.Nil(t, resp)
+			requireLocalExecutionRollback(t, env, execution)
+		})
+	}
+}
+
+func (s *localExecutionSuite) TestRejectsInvalidCommandTimeOffset() {
+	for _, tc := range []struct {
+		name    string
+		command func(*taskqueuepb.TaskQueue) *commandpb.Command
+	}{
+		{
+			name: "missing Activity schedule offset",
+			command: func(queue *taskqueuepb.TaskQueue) *commandpb.Command {
+				schedule := scheduleRunningActivityForLocalExecution(queue, localExecutionAttempt(1))
+				schedule.GetLocalExecutionActivityScheduledCommandAttributes().ScheduleTimeOffset = nil
+				return schedule
+			},
+		},
+		{
+			name: "future Timer start offset",
+			command: func(*taskqueuepb.TaskQueue) *commandpb.Command {
+				timer := startLocalExecutionTimer(time.Hour)
+				timer.GetLocalExecutionTimerStartedCommandAttributes().StartTimeOffset = durationpb.New(24 * time.Hour)
+				return timer
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *localExecutionSuite) {
+			t := s.T()
+			env, queue, execution, task := startLocalExecutionWorkflow(t)
+			request := localExecutionCompletion(env, task, tc.command(queue))
+			_, err := env.FrontendClient().RespondWorkflowTaskCompleted(testcontext.For(t), request)
+			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+			require.ErrorContains(t, err, "invalid local execution command time")
 			requireLocalExecutionRollback(t, env, execution)
 		})
 	}
