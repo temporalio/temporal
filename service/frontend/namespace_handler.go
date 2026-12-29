@@ -142,7 +142,7 @@ func (d *namespaceHandler) replicationClusters(detail *persistencespb.NamespaceD
 }
 
 // automaticActivityRescheduling reports whether SDKs should send activity bindings in worker heartbeats.
-// Multi-cluster namespaces are excluded because the worker group's state replicates asynchronously.
+// Disabled for multi-cluster namespaces until we add MCN support.
 func (d *namespaceHandler) automaticActivityRescheduling(name string) bool {
 	if !d.config.WorkerHeartbeatsEnabled(name) ||
 		!d.config.EnableChasm(name) ||
